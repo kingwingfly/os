@@ -1183,6 +1183,7 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             max_layers_per_shard: None,
             allow_public_unencrypted: false,
             expected_root_sha384: None,
+            tenant: None,
             attach_signature: None,
         };
         assert_eq!(
@@ -1200,6 +1201,7 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             max_layers_per_shard: None,
             allow_public_unencrypted: true,
             expected_root_sha384: None,
+            tenant: None,
             attach_signature: None,
         };
         assert_eq!(
@@ -1216,6 +1218,7 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             max_layers_per_shard: None,
             allow_public_unencrypted: true,
             expected_root_sha384: Some("ff".repeat(48)),
+            tenant: None,
             attach_signature: None,
         };
         assert_eq!(
@@ -1232,6 +1235,7 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             max_layers_per_shard: None,
             allow_public_unencrypted: true,
             expected_root_sha384: None,
+            tenant: None,
             attach_signature: None,
         };
         let push_resp: CowfsOciPushResp =
@@ -1790,6 +1794,7 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
                     max_layers_per_shard: None,
                     allow_public_unencrypted: allow_pub,
                     expected_root_sha384: None,
+                    tenant: None,
                     attach_signature: None,
                 };
                 assert_eq!(
@@ -1818,6 +1823,7 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
             max_layers_per_shard: None,
             allow_public_unencrypted: true,
             expected_root_sha384: None,
+            tenant: None,
             attach_signature: None,
         };
         assert_eq!(
@@ -1875,6 +1881,7 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
                     max_layers_per_shard: None,
                     allow_public_unencrypted: false,
                     expected_root_sha384: None,
+                    tenant: None,
                     attach_signature: None,
                 },
                 reg.transport("reg"),
@@ -1893,6 +1900,7 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
                 max_layers_per_shard: None,
                 allow_public_unencrypted: true,
                 expected_root_sha384: None,
+                tenant: None,
                 attach_signature: None,
             },
             reg.transport("reg"),
@@ -1927,6 +1935,7 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
                     max_layers_per_shard: None,
                     allow_public_unencrypted: true,
                     expected_root_sha384: None,
+                    tenant: None,
                     attach_signature: None,
                 },
                 reg.transport("reg"),
@@ -2207,6 +2216,7 @@ fn wave_e_h8_ioctl_pull_forwards_initial_epoch_and_adopts_lineage() {
                 max_layers_per_shard: None,
                 allow_public_unencrypted: false,
                 expected_root_sha384: None,
+                tenant: None,
                 attach_signature: None,
             },
             reg.transport("reg"),

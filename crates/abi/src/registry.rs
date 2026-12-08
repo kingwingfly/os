@@ -45,6 +45,11 @@ pub struct CowfsOciPushReq {
     /// Fails closed (`ESTALE`) when the pinned head differs from this expectation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_root_sha384: Option<String>,
+    /// Optional target registry workspace tenant (`org-<slug>`, `org-personal-0`, or
+    /// `org-personal-<uid>`; `#134` R5-H19). Validated by the kernel against credential org pins
+    /// before uploading snapshot manifests/packs or attaching OCI signature referrers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     /// When present, attaches a detached `os.oci.artifact.v4` dual signature referrer for an
     /// already-uploaded manifest digest without re-uploading `COWP` packs (`#134` R2-B3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,5 +236,33 @@ mod tests {
         let decoded: CowfsOciPullReq = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, with_epoch);
         assert_eq!(decoded.initial_epoch, Some(upd));
+    }
+
+    #[test]
+    fn oci_push_req_tenant_roundtrip_and_default_omission() {
+        let minimal: CowfsOciPushReq =
+            serde_json::from_str(r#"{"reference":"acme/app:v1"}"#).unwrap();
+        assert!(minimal.tenant.is_none());
+        let encoded_min = serde_json::to_string(&minimal).unwrap();
+        assert!(
+            !encoded_min.contains("tenant"),
+            "None tenant must be omitted: {encoded_min}"
+        );
+
+        let with_tenant = CowfsOciPushReq {
+            reference: "acme/app:v1".into(),
+            volume: Some("vol-1".into()),
+            snapshot: None,
+            tar: false,
+            max_layers_per_shard: None,
+            allow_public_unencrypted: false,
+            expected_root_sha384: None,
+            tenant: Some("org-acme".into()),
+            attach_signature: None,
+        };
+        let encoded = serde_json::to_string(&with_tenant).unwrap();
+        assert!(encoded.contains(r#""tenant":"org-acme""#), "{encoded}");
+        let decoded: CowfsOciPushReq = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_tenant);
     }
 }

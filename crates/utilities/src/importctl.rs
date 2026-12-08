@@ -19,7 +19,7 @@ use abi::registry::{
     CowfsOciAttachSig, CowfsOciImportReq, CowfsOciImportResp, CowfsOciPushReq, CowfsOciPushResp,
 };
 use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
-use abi::volume::{CowfsFsckReq, CowfsFsckResp};
+use abi::volume::{CowfsFsckReq, CowfsFsckResp, CowfsInfoResp};
 use abi::{Call, Errno};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
@@ -51,6 +51,19 @@ const MAX_RAW_ARCHIVE_READ_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_META_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// FIPS 204 ML-DSA-87 encoded public key length in bytes.
 const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
+/// FIPS 204 ML-DSA-87 encoded signature length in bytes (`#134` R5-H8).
+const ML_DSA_87_SIG_LEN: usize = 4627;
+/// FIPS 205 SLH-DSA-SHA2-256s encoded signature length in bytes (`#134` R5-H8).
+const SLH_DSA_SHA2_256S_SIG_LEN: usize = 29_792;
+/// Canonical signing domain / FIPS 204+205 context for `POST /api/cloud/catalog/stage-official-volume`.
+const SIGNING_DOMAIN_OFFICIAL_STAGE_V4: &str = "os.catalog.official.stage.v4";
+/// Canonical workspace tenant for `official_public` staging and registry pushes.
+const OFFICIAL_STAGING_TENANT: &str = "org-personal-0";
+const OFFICIAL_STAGING_MIN_TTL_SECS: u64 = 60;
+const OFFICIAL_STAGING_MAX_TTL_SECS: u64 = 3600;
+const OFFICIAL_STAGING_DEFAULT_TTL_SECS: u64 = 900;
+/// Maximum catalog `volume_id` length (`crates/worker/src/catalog.rs:72`, `#1214`).
+const MAX_CATALOG_VOLUME_ID_LEN: usize = 128;
 
 const USAGE: &str = "\
 Usage:
@@ -66,7 +79,9 @@ Usage:
       [--delegation-id <ID>] [--description <TEXT>] [--arch <ARCH>]
       [--sign-key <BUNDLE_FILE>] [--release-key <BUNDLE_FILE>]
       [--trust <TRUST_JSON>] [--trust-sha384 <96_HEX>]
-      [--stage-official-volume] [--stage-ttl-secs <60..=3600>]
+      [--stage-official-volume] [--stage-revision <N>]
+      [--stage-ttl-secs <60..=3600> | --stage-expires-at-ms <EPOCH_MS>]
+      [--root-sha384 <96_HEX>]
       [--manifest-out <PATH>] [--sig-out <PATH>]
       [--register] [--json]
   importctl pull-oci <CATALOG_ID_OR_REF>
@@ -85,12 +100,14 @@ Usage:
       [--delegation-id <ID>] [--description <TEXT>] [--arch <ARCH>]
       [--sign-key <BUNDLE_FILE>] [--release-key <BUNDLE_FILE>]
       [--trust <TRUST_JSON>] [--trust-sha384 <96_HEX>]
-      [--stage-official-volume] [--stage-ttl-secs <60..=3600>]
+      [--stage-official-volume] [--stage-revision <N>]
+      [--stage-ttl-secs <60..=3600> | --stage-expires-at-ms <EPOCH_MS>]
       [--manifest-out <PATH>] [--sig-out <PATH>]
       [--register] [--json]
-  importctl stage-official-volume --volume-id <VOL> [--tenant <TENANT>]
-      (--delegation-id <ID> | --publisher-key-id <ID> --key-epoch <N>)
-      [--root-sha384 <96_HEX>] [--ttl-secs <60..=3600>] [--json]
+  importctl stage-official-volume --volume-id <VOL> [--tenant org-personal-0]
+      --delegation-id <ID> [--publisher-key-id <ID>] [--key-epoch <N>]
+      --root-sha384 <96_HEX> --revision <N> --sign-key <BUNDLE_FILE>
+      [--ttl-secs <60..=3600> | --expires-at-ms <EPOCH_MS>] [--json]
   importctl verify-manifest <MANIFEST_JSON> --sig <SIG_JSON> --pin <PINS_OR_TRUST_JSON>
       [--delegation <DELEGATION_JSON>] [--trust-sha384 <96_HEX>] [--now <UNIX_SECS>] [--json]
   importctl list [--scope official_public|private|org]
@@ -129,6 +146,238 @@ fn normalize_org_id(raw: &str) -> String {
         raw.to_owned()
     } else {
         format!("org:{raw}")
+    }
+}
+
+/// Strip an optional `org:` prefix and validate a canonical organization/workspace slug (`R5-M16`).
+fn canonical_org_slug(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let slug = trimmed.strip_prefix("org:").unwrap_or(trimmed);
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.contains(':')
+        || slug.chars().any(char::is_whitespace)
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid organization slug '{raw}' for {label}"));
+    }
+    Ok(slug.to_owned())
+}
+
+fn is_personal_workspace_slug(slug: &str) -> bool {
+    slug.strip_prefix("personal-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u32>().is_ok())
+}
+
+fn valid_catalog_volume_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_CATALOG_VOLUME_ID_LEN
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Canonical `pqc_common::encode_fields` framing: `u32_be(fields.len()) || (u32_be(f.len()) || f)*`.
+fn encode_transcript_fields(fields: &[&[u8]]) -> Result<Vec<u8>, String> {
+    let count = u32::try_from(fields.len()).map_err(|_| "transcript field count overflow".to_owned())?;
+    let mut total = 4usize;
+    for field in fields {
+        let _ = u32::try_from(field.len()).map_err(|_| "transcript field length overflow".to_owned())?;
+        total = total
+            .checked_add(4)
+            .and_then(|n| n.checked_add(field.len()))
+            .ok_or_else(|| "transcript total length overflow".to_owned())?;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&count.to_be_bytes());
+    for field in fields {
+        out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    Ok(out)
+}
+
+/// Canonical `os.catalog.official.stage.v4` signing transcript (`#134` R5-H8 / `#1213`).
+fn official_stage_v4_transcript(
+    tenant: &str,
+    volume_id: &str,
+    expected_root_sha384: &str,
+    delegation_id: &str,
+    revision: u64,
+    expires_at_ms: u64,
+) -> Result<Vec<u8>, String> {
+    let rev_be = revision.to_be_bytes();
+    let exp_be = expires_at_ms.to_be_bytes();
+    encode_transcript_fields(&[
+        SIGNING_DOMAIN_OFFICIAL_STAGE_V4.as_bytes(),
+        b"4",
+        tenant.as_bytes(),
+        volume_id.as_bytes(),
+        expected_root_sha384.as_bytes(),
+        delegation_id.as_bytes(),
+        &rev_be,
+        &exp_be,
+    ])
+}
+
+struct ResolvedPublishIdentity {
+    publisher: String,
+    org_slug: Option<String>,
+    workspace_tenant: String,
+}
+
+fn fetch_caller_personal_slug() -> Result<String, String> {
+    let body = check_status(cloud_api("GET", "/api/cloud/context", None)?)
+        .map_err(|e| format!("failed to resolve caller personal workspace via /api/cloud/context: {e}"))?;
+    if body["signed_in"].as_bool() != Some(true) {
+        return Err(
+            "private scope requires an authenticated cloud session or explicit --org personal-<uid> / --publisher org:personal-<uid>"
+                .into(),
+        );
+    }
+    let uid = body["uid"]
+        .as_u64()
+        .and_then(|u| u32::try_from(u).ok())
+        .ok_or_else(|| {
+            "cloud context response missing valid numeric uid for private workspace".to_owned()
+        })?;
+    Ok(format!("personal-{uid}"))
+}
+
+/// Resolve canonical publisher ID, optional org slug, and registry workspace tenant ONCE across
+/// preflight, OCI push, signature attachment, and catalog registration (`R5-H19`, `R5-M16`).
+fn resolve_publish_identity(
+    meta: &PublishMetaArgs,
+    scope: CatalogScope,
+    allow_cloud_lookup: bool,
+) -> Result<ResolvedPublishIdentity, String> {
+    match scope {
+        CatalogScope::OfficialPublic => {
+            if let Some(p) = meta.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && p != OFFICIAL_PUBLISHER
+            {
+                return Err("official_public scope strictly requires --publisher root".into());
+            }
+            if let Some(t) = meta.tenant.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && t != OFFICIAL_STAGING_TENANT
+            {
+                return Err(format!(
+                    "official_public scope requires tenant '{OFFICIAL_STAGING_TENANT}', got '{t}'"
+                ));
+            }
+            Ok(ResolvedPublishIdentity {
+                publisher: OFFICIAL_PUBLISHER.to_owned(),
+                org_slug: None,
+                workspace_tenant: OFFICIAL_STAGING_TENANT.to_owned(),
+            })
+        }
+        CatalogScope::Org => {
+            let from_org = meta
+                .org
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| canonical_org_slug(raw, "--org"))
+                .transpose()?;
+            let from_pub = match meta.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => {
+                    let rest = p.strip_prefix("org:").ok_or_else(|| {
+                        format!("org scope --publisher '{p}' must use canonical 'org:<slug>' format")
+                    })?;
+                    Some(canonical_org_slug(rest, "--publisher")?)
+                }
+                None => None,
+            };
+            if let (Some(o), Some(p)) = (from_org.as_deref(), from_pub.as_deref())
+                && o != p
+            {
+                return Err(format!(
+                    "--org ('{o}') and --publisher ('org:{p}') disagree on organization slug"
+                ));
+            }
+            let slug = from_org
+                .or(from_pub)
+                .ok_or_else(|| "org scope requires --org <ORG> or --publisher <PUB>".to_owned())?;
+            let workspace_tenant = format!("org-{slug}");
+            if let Some(t) = meta.tenant.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && t != workspace_tenant
+            {
+                return Err(format!(
+                    "--tenant '{t}' disagrees with organization slug '{slug}' (expected '{workspace_tenant}')"
+                ));
+            }
+            Ok(ResolvedPublishIdentity {
+                publisher: format!("org:{slug}"),
+                org_slug: Some(slug),
+                workspace_tenant,
+            })
+        }
+        CatalogScope::Private => {
+            let from_org = meta
+                .org
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| canonical_org_slug(raw, "--org"))
+                .transpose()?;
+            let from_pub = match meta.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => {
+                    let rest = p.strip_prefix("org:").ok_or_else(|| {
+                        format!(
+                            "private scope --publisher '{p}' must use canonical 'org:personal-<uid>' format"
+                        )
+                    })?;
+                    Some(canonical_org_slug(rest, "--publisher")?)
+                }
+                None => None,
+            };
+            let from_tenant = match meta.tenant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(t) => {
+                    let rest = t.strip_prefix("org-").ok_or_else(|| {
+                        format!(
+                            "private scope --tenant '{t}' must use canonical 'org-personal-<uid>' format"
+                        )
+                    })?;
+                    Some(canonical_org_slug(rest, "--tenant")?)
+                }
+                None => None,
+            };
+            let mut resolved: Option<String> = None;
+            for cand in [from_org, from_pub, from_tenant].into_iter().flatten() {
+                if let Some(prev) = resolved.as_deref()
+                    && prev != cand
+                {
+                    return Err(format!(
+                        "--org, --publisher, and --tenant disagree on private workspace ('{prev}' vs '{cand}')"
+                    ));
+                }
+                resolved = Some(cand);
+            }
+            let slug = match resolved {
+                Some(s) => s,
+                None if allow_cloud_lookup => fetch_caller_personal_slug()?,
+                None => {
+                    return Err(
+                        "private scope requires --org personal-<uid> or --publisher org:personal-<uid> (bare 'org:personal' is rejected by Worker)"
+                            .into(),
+                    );
+                }
+            };
+            if !is_personal_workspace_slug(&slug) {
+                return Err(format!(
+                    "private scope workspace '{slug}' must use canonical 'personal-<uid>' format"
+                ));
+            }
+            Ok(ResolvedPublishIdentity {
+                publisher: format!("org:{slug}"),
+                org_slug: Some(slug.clone()),
+                workspace_tenant: format!("org-{slug}"),
+            })
+        }
     }
 }
 
@@ -236,6 +485,13 @@ fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -598,14 +854,55 @@ fn batch_call(call: Call) -> Result<Value, abi::Error> {
     if let Some(res) = tests::mock_batch_call(&call) {
         return res;
     }
-    let reply = os_posix::batch(&[call])
-        .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
+    let reply = os_posix::batch(&[call]).map_err(|e| {
+        let errno = if e.kind() == std::io::ErrorKind::Unsupported {
+            Errno::ENOSYS
+        } else {
+            os_posix::errno_of(&e).unwrap_or(Errno::EIO)
+        };
+        abi::Error::because(errno, e.to_string())
+    })?;
     reply
         .results
         .into_iter()
         .next()
         .ok_or_else(|| abi::Error::from(Errno::EIO))?
         .into_result()
+}
+
+/// Run authoritative kernel `COWFS_IOC_FSCK` on an already-open descriptor (`#134` R5-H18).
+fn fsck_cowfs_snapshot_on_fd(
+    fd: u32,
+    target_label: &str,
+    expected_volume: Option<String>,
+    snapshot: Option<String>,
+    archive: bool,
+) -> Result<CowfsFsckResp, String> {
+    let req = CowfsFsckReq {
+        volume: expected_volume,
+        snapshot,
+        archive,
+    };
+    let resp = batch_call(Call::Ioctl {
+        fd: fd.into(),
+        request: cowfs_ioctl::COWFS_IOC_FSCK,
+        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
+    })
+    .map_err(|e| format!("COWFS_IOC_FSCK failed on '{target_label}': {e}"))
+    .and_then(|v| serde_json::from_value::<CowfsFsckResp>(v).map_err(|e| e.to_string()))?;
+    if !resp.ok {
+        return Err(format!(
+            "cowfs Merkle fsck failed on '{target_label}': {}",
+            resp.errors.join("; ")
+        ));
+    }
+    if !is_lower_hex_96(&resp.root) || resp.root.bytes().all(|b| b == b'0') {
+        return Err(format!(
+            "cowfs fsck returned invalid or zero cowtree root digest '{}'",
+            resp.root
+        ));
+    }
+    Ok(resp)
 }
 
 /// Run authoritative kernel `COWFS_IOC_FSCK` against a `/dev/...` `os-cowfs` device or an
@@ -635,48 +932,71 @@ fn fsck_cowfs_snapshot(
     let fd = opened["fd"]
         .as_u64()
         .ok_or_else(|| "cowfs target open returned no fd".to_owned())? as u32;
-    let req = CowfsFsckReq {
-        volume: expected_volume,
-        snapshot,
-        archive,
-    };
-    let res = batch_call(Call::Ioctl {
-        fd: fd.into(),
-        request: cowfs_ioctl::COWFS_IOC_FSCK,
-        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
-    })
-    .map_err(|e| format!("COWFS_IOC_FSCK failed on '{target_path}': {e}"))
-    .and_then(|v| serde_json::from_value::<CowfsFsckResp>(v).map_err(|e| e.to_string()));
+    let res = fsck_cowfs_snapshot_on_fd(fd, target_path, expected_volume, snapshot, archive);
     let _ = batch_call(Call::Close { fd: fd.into() });
-    let resp = res?;
-    if !resp.ok {
-        return Err(format!(
-            "cowfs Merkle fsck failed on '{target_path}': {}",
-            resp.errors.join("; ")
-        ));
-    }
-    if !is_lower_hex_96(&resp.root) || resp.root.bytes().all(|b| b == b'0') {
-        return Err(format!(
-            "cowfs fsck returned invalid or zero cowtree root digest '{}'",
-            resp.root
-        ));
-    }
-    Ok(resp)
+    res
 }
 
-/// Upload native `COWP` snapshot packs from an attached `/dev/...` `os-cowfs` device via
-/// `COWFS_IOC_OCI_PUSH` (`#134` H9 / R2-H10). `allow_public_unencrypted` is enabled strictly for
-/// `official_public`; `private` and `org` snapshots always remain ZK-encrypted. Validates
-/// `expected_volume` against the opened device inside the ioctl and returns the kernel receipt
-/// carrying the exact uploaded `volume`, `root_sha384`, `manifest_digest`, and `manifest_bytes_b64`.
-fn push_cowfs_packs_oci(
-    dev_path: &str,
+#[allow(clippy::too_many_arguments)]
+fn push_cowfs_packs_oci_on_fd(
+    fd: u32,
+    dev_label: &str,
     reference: &str,
     expected_volume: Option<String>,
     snapshot: Option<String>,
     expected_root_sha384: Option<String>,
+    tenant: Option<String>,
     scope: CatalogScope,
 ) -> Result<CowfsOciPushResp, String> {
+    let req = CowfsOciPushReq {
+        reference: reference.to_owned(),
+        volume: expected_volume,
+        snapshot,
+        tar: false,
+        max_layers_per_shard: None,
+        allow_public_unencrypted: scope == CatalogScope::OfficialPublic,
+        expected_root_sha384,
+        tenant,
+        attach_signature: None,
+    };
+    batch_call(Call::Ioctl {
+        fd: fd.into(),
+        request: cowfs_ioctl::COWFS_IOC_OCI_PUSH,
+        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
+    })
+    .map_err(|e| format!("COWP snapshot upload (COWFS_IOC_OCI_PUSH) failed on '{dev_label}': {e}"))
+    .and_then(|v| serde_json::from_value::<CowfsOciPushResp>(v).map_err(|e| e.to_string()))
+}
+
+/// Upload native `COWP` snapshot packs from an attached `/dev/...` `os-cowfs` device via
+/// `COWFS_IOC_OCI_PUSH` (`#134` H9 / R2-H10 / R5-H19). `allow_public_unencrypted` is enabled
+/// strictly for `official_public`; `private` and `org` snapshots always remain ZK-encrypted.
+/// Validates `expected_volume` against the opened device inside the ioctl, carries the verified
+/// target registry `tenant`, and returns the kernel receipt carrying the exact uploaded `volume`,
+/// `root_sha384`, `manifest_digest`, and `manifest_bytes_b64`.
+#[allow(clippy::too_many_arguments)]
+fn push_cowfs_packs_oci(
+    dev_path: &str,
+    open_fd: Option<u32>,
+    reference: &str,
+    expected_volume: Option<String>,
+    snapshot: Option<String>,
+    expected_root_sha384: Option<String>,
+    tenant: Option<String>,
+    scope: CatalogScope,
+) -> Result<CowfsOciPushResp, String> {
+    if let Some(fd) = open_fd {
+        return push_cowfs_packs_oci_on_fd(
+            fd,
+            dev_path,
+            reference,
+            expected_volume,
+            snapshot,
+            expected_root_sha384,
+            tenant,
+            scope,
+        );
+    }
     let opened = batch_call(Call::Open {
         path: dev_path.to_owned(),
         flags: abi::O_RDONLY,
@@ -695,23 +1015,16 @@ fn push_cowfs_packs_oci(
     let fd = opened["fd"]
         .as_u64()
         .ok_or_else(|| "cowfs device open returned no fd".to_owned())? as u32;
-    let req = CowfsOciPushReq {
-        reference: reference.to_owned(),
-        volume: expected_volume,
+    let res = push_cowfs_packs_oci_on_fd(
+        fd,
+        dev_path,
+        reference,
+        expected_volume,
         snapshot,
-        tar: false,
-        max_layers_per_shard: None,
-        allow_public_unencrypted: scope == CatalogScope::OfficialPublic,
         expected_root_sha384,
-        attach_signature: None,
-    };
-    let res = batch_call(Call::Ioctl {
-        fd: fd.into(),
-        request: cowfs_ioctl::COWFS_IOC_OCI_PUSH,
-        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
-    })
-    .map_err(|e| format!("COWP snapshot upload (COWFS_IOC_OCI_PUSH) failed on '{dev_path}': {e}"))
-    .and_then(|v| serde_json::from_value::<CowfsOciPushResp>(v).map_err(|e| e.to_string()));
+        tenant,
+        scope,
+    );
     let _ = batch_call(Call::Close { fd: fd.into() });
     res
 }
@@ -719,12 +1032,14 @@ fn push_cowfs_packs_oci(
 /// Dual-sign the exact uploaded OCI manifest/index bytes locally under `os.oci.artifact.v4`,
 /// optionally verify the generated dual signature against a pinned `os.trust` bundle over those
 /// exact bytes (`#134` R4-H14), and attach the mandatory `application/vnd.os.signature.v4+json`
-/// referrer via `COWFS_IOC_OCI_PUSH` (`#134` R2-B3). Private signing keys never cross the ioctl
-/// boundary.
+/// referrer via `COWFS_IOC_OCI_PUSH` (`#134` R2-B3 / R5-H19). Private signing keys never cross
+/// the ioctl boundary.
 fn sign_and_attach_oci_signature_referrer(
     dev_path: &str,
+    open_fd: Option<u32>,
     pushed: &CowfsOciPushResp,
     expected_volume: Option<String>,
+    tenant: Option<String>,
     bundle: &PublisherKeyBundle,
     verify_trust: Option<&Trust>,
 ) -> Result<String, String> {
@@ -770,18 +1085,6 @@ fn sign_and_attach_oci_signature_referrer(
             })?;
     }
     let pinned_ref = format!("{}@{}", pushed.repo, pushed.manifest_digest);
-    let opened = batch_call(Call::Open {
-        path: dev_path.to_owned(),
-        flags: abi::O_RDONLY,
-        mode: 0,
-        size: None,
-        sha256: None,
-        version: None,
-    })
-    .map_err(|e| format!("cannot open cowfs device '{dev_path}' to attach OCI signature: {e}"))?;
-    let fd = opened["fd"]
-        .as_u64()
-        .ok_or_else(|| "cowfs device open returned no fd".to_owned())? as u32;
     let req = CowfsOciPushReq {
         reference: pinned_ref,
         volume: expected_volume,
@@ -790,12 +1093,34 @@ fn sign_and_attach_oci_signature_referrer(
         max_layers_per_shard: None,
         allow_public_unencrypted: false,
         expected_root_sha384: None,
+        tenant,
         attach_signature: Some(CowfsOciAttachSig {
             subject_digest: pushed.manifest_digest.clone(),
             subject_media_type: pushed.media_type.clone(),
             subject_size: manifest_bytes.len() as u64,
             signature_json: sig_json,
         }),
+    };
+    let (fd, must_close) = match open_fd {
+        Some(existing) => (existing, false),
+        None => {
+            let opened = batch_call(Call::Open {
+                path: dev_path.to_owned(),
+                flags: abi::O_RDONLY,
+                mode: 0,
+                size: None,
+                sha256: None,
+                version: None,
+            })
+            .map_err(|e| {
+                format!("cannot open cowfs device '{dev_path}' to attach OCI signature: {e}")
+            })?;
+            let fd = opened["fd"]
+                .as_u64()
+                .ok_or_else(|| "cowfs device open returned no fd".to_owned())?
+                as u32;
+            (fd, true)
+        }
     };
     let res = batch_call(Call::Ioctl {
         fd: fd.into(),
@@ -807,7 +1132,9 @@ fn sign_and_attach_oci_signature_referrer(
     })
     .and_then(|v| serde_json::from_value::<CowfsOciPushResp>(v).map_err(|e| e.to_string()))
     .map(|r| r.manifest_digest);
-    let _ = batch_call(Call::Close { fd: fd.into() });
+    if must_close {
+        let _ = batch_call(Call::Close { fd: fd.into() });
+    }
     res
 }
 
@@ -837,7 +1164,7 @@ fn verified_push_receipt_root(
         && !ct_eq_str(exp, root)
     {
         return Err(format!(
-            "--root-sha384 ({exp}) disagrees with uploaded cowfs Merkle root ({root})"
+            "expected cowfs Merkle root ({exp}) disagrees with uploaded cowfs Merkle root ({root})"
         ));
     }
     let pinned_ref = format!("{}@{}", pushed.repo, pushed.manifest_digest);
@@ -946,67 +1273,127 @@ fn verify_remote_backing_volume_exists(
     Ok(resp_tenant.to_owned())
 }
 
-/// Request a bounded-TTL `official_public` volume staging grant via
-/// `POST /api/cloud/catalog/stage-official-volume` (`#134` R4-H10 / R4-H13) so a fresh
+/// Request a signed, bounded-TTL `official_public` volume staging grant via
+/// `POST /api/cloud/catalog/stage-official-volume` (`#134` R4-H10 / R5-H8 / `#1213`) so a fresh
 /// non-sysroot volume may seal its initial `PublicUnencrypted` head before catalog publication.
+/// Dual-signs canonical transcript `os.catalog.official.stage.v4` with the delegation's publisher
+/// keypair (`ML-DSA-87` + `SLH-DSA-SHA2-256s`).
+#[allow(clippy::too_many_arguments)]
 fn stage_official_public_volume(
     volume_id: &str,
     tenant: Option<&str>,
-    delegation_id: Option<&str>,
+    delegation_id: &str,
     publisher_key_id: Option<&str>,
     key_epoch: Option<u32>,
-    expected_root_sha384: Option<&str>,
+    expected_root_sha384: &str,
+    revision: u64,
     ttl_secs: Option<u64>,
+    explicit_expires_at_ms: Option<u64>,
+    bundle: &PublisherKeyBundle,
 ) -> Result<Value, String> {
     let volume_id = volume_id.trim();
-    if volume_id.is_empty() {
-        return Err("stage-official-volume requires a non-empty --volume-id".into());
+    if !valid_catalog_volume_id(volume_id) || volume_id.starts_with("sr_") {
+        return Err(format!(
+            "stage-official-volume invalid --volume-id '{volume_id}' (must be 1..={MAX_CATALOG_VOLUME_ID_LEN} [A-Za-z0-9._-], not '.'/'..', not 'sr_*')"
+        ));
     }
-    let del_id = delegation_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(t) = tenant.map(str::trim).filter(|s| !s.is_empty())
+        && t != OFFICIAL_STAGING_TENANT
+    {
+        return Err(format!(
+            "stage-official-volume --tenant must be '{OFFICIAL_STAGING_TENANT}', got '{t}'"
+        ));
+    }
+    let del_id = delegation_id.trim();
+    if del_id.is_empty() {
+        return Err("stage-official-volume requires a non-empty --delegation-id <ID>".into());
+    }
     let pub_kid = publisher_key_id.map(str::trim).filter(|s| !s.is_empty());
-    if del_id.is_none() && !(pub_kid.is_some() && key_epoch.is_some()) {
-        return Err(
-            "stage-official-volume requires --delegation-id <ID> or both --publisher-key-id <ID> and --key-epoch <N>"
-                .into(),
-        );
-    }
     if let Some(epoch) = key_epoch
         && epoch == 0
     {
         return Err("--key-epoch must be >= 1".into());
     }
-    if let Some(root) = expected_root_sha384
-        && (!is_lower_hex_96(root) || root.bytes().all(|b| b == b'0'))
-    {
+    let expected_root_sha384 = expected_root_sha384.trim();
+    if !is_lower_hex_96(expected_root_sha384) || expected_root_sha384.bytes().all(|b| b == b'0') {
         return Err(format!(
-            "stage-official-volume --root-sha384 must be a non-zero 96-hex SHA-384 digest, got '{root}'"
+            "stage-official-volume requires a non-zero lowercase 96-hex --root-sha384, got '{expected_root_sha384}'"
         ));
     }
-    if let Some(ttl) = ttl_secs
-        && !(60..=3600).contains(&ttl)
-    {
+    if revision == 0 {
+        return Err("stage-official-volume --revision must be >= 1".into());
+    }
+    if ttl_secs.is_some() && explicit_expires_at_ms.is_some() {
+        return Err(
+            "stage-official-volume accepts either --ttl-secs or --expires-at-ms, not both".into(),
+        );
+    }
+    let now_ms = current_unix_ms();
+    let min_exp_ms = now_ms
+        .checked_add(OFFICIAL_STAGING_MIN_TTL_SECS * 1000)
+        .ok_or_else(|| "staging expiry timestamp overflow".to_owned())?;
+    let max_exp_ms = now_ms
+        .checked_add(OFFICIAL_STAGING_MAX_TTL_SECS * 1000)
+        .ok_or_else(|| "staging expiry timestamp overflow".to_owned())?;
+    let expires_at_ms = match explicit_expires_at_ms {
+        Some(exp) => {
+            if exp < min_exp_ms || exp > max_exp_ms {
+                return Err(format!(
+                    "stage-official-volume --expires-at-ms ({exp}) must be between {min_exp_ms} and {max_exp_ms} (60..=3600s from now)"
+                ));
+            }
+            exp
+        }
+        None => {
+            let ttl = ttl_secs.unwrap_or(OFFICIAL_STAGING_DEFAULT_TTL_SECS);
+            if !(OFFICIAL_STAGING_MIN_TTL_SECS..=OFFICIAL_STAGING_MAX_TTL_SECS).contains(&ttl) {
+                return Err(format!(
+                    "stage-official-volume TTL must be between {OFFICIAL_STAGING_MIN_TTL_SECS} and {OFFICIAL_STAGING_MAX_TTL_SECS} seconds, got {ttl}"
+                ));
+            }
+            let delta_ms = ttl
+                .checked_mul(1000)
+                .ok_or_else(|| "staging TTL overflow".to_owned())?;
+            now_ms
+                .checked_add(delta_ms)
+                .ok_or_else(|| "staging expiry timestamp overflow".to_owned())?
+        }
+    };
+    let transcript = official_stage_v4_transcript(
+        OFFICIAL_STAGING_TENANT,
+        volume_id,
+        expected_root_sha384,
+        del_id,
+        revision,
+        expires_at_ms,
+    )?;
+    let (mldsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+        bundle,
+        &transcript,
+        SIGNING_DOMAIN_OFFICIAL_STAGE_V4.as_bytes(),
+    )?;
+    if mldsa_sig.len() != ML_DSA_87_SIG_LEN || slh_sig.len() != SLH_DSA_SHA2_256S_SIG_LEN {
         return Err(format!(
-            "stage-official-volume TTL must be between 60 and 3600 seconds, got {ttl}"
+            "unexpected dual signature lengths for os.catalog.official.stage.v4 (mldsa={}, slh={})",
+            mldsa_sig.len(),
+            slh_sig.len()
         ));
     }
-    let mut req = json!({ "volume_id": volume_id });
-    if let Some(t) = tenant.map(str::trim).filter(|s| !s.is_empty()) {
-        req["tenant"] = json!(t);
-    }
-    if let Some(id) = del_id {
-        req["delegation_id"] = json!(id);
-    }
+    let mut req = json!({
+        "volume_id": volume_id,
+        "tenant": OFFICIAL_STAGING_TENANT,
+        "delegation_id": del_id,
+        "expected_root_sha384": expected_root_sha384,
+        "revision": revision,
+        "expires_at_ms": expires_at_ms,
+        "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&mldsa_sig),
+        "slh_sig_b64": URL_SAFE_NO_PAD.encode(&slh_sig),
+    });
     if let Some(kid) = pub_kid {
         req["publisher_key_id"] = json!(kid);
     }
     if let Some(epoch) = key_epoch {
         req["key_epoch"] = json!(epoch);
-    }
-    if let Some(root) = expected_root_sha384 {
-        req["expected_root_sha384"] = json!(root);
-    }
-    if let Some(ttl) = ttl_secs {
-        req["ttl_secs"] = json!(ttl);
     }
     let body = check_status(cloud_api(
         "POST",
@@ -1014,13 +1401,19 @@ fn stage_official_public_volume(
         Some(req),
     )?)
     .map_err(|e| format!("failed to stage official_public volume '{volume_id}': {e}"))?;
+    let resp_root_ok = body["expected_root_sha384"]
+        .as_str()
+        .is_some_and(|r| is_lower_hex_96(r) && ct_eq_str(r, expected_root_sha384));
+    let resp_exp_ok = body["expires_at_ms"]
+        .as_u64()
+        .is_some_and(|exp| exp > 0 && exp <= expires_at_ms);
     if body["ok"].as_bool() != Some(true)
         || body["volume_id"].as_str() != Some(volume_id)
-        || body["tenant"].as_str().is_none_or(|s| s.trim().is_empty())
-        || body["delegation_id"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
-        || body["expires_at_ms"].as_u64().is_none()
+        || body["tenant"].as_str() != Some(OFFICIAL_STAGING_TENANT)
+        || body["delegation_id"].as_str() != Some(del_id)
+        || !resp_root_ok
+        || body["revision"].as_u64() != Some(revision)
+        || !resp_exp_ok
     {
         return Err(format!(
             "malformed stage-official-volume response for volume '{volume_id}': {body}"
@@ -1029,44 +1422,73 @@ fn stage_official_public_volume(
     Ok(body)
 }
 
-fn maybe_stage_official_volume_for_meta(
-    meta: &PublishMetaArgs,
-    volume_id: &str,
-    expected_root_sha384: Option<&str>,
-) -> Result<Option<Value>, String> {
+fn validate_no_orphan_stage_flags(meta: &PublishMetaArgs) -> Result<(), String> {
     if !meta.stage_official_volume {
         if meta.stage_ttl_secs.is_some() {
             return Err("--stage-ttl-secs requires --stage-official-volume".into());
         }
+        if meta.stage_expires_at_ms.is_some() {
+            return Err("--stage-expires-at-ms requires --stage-official-volume".into());
+        }
+        if meta.stage_revision.is_some() {
+            return Err("--stage-revision requires --stage-official-volume".into());
+        }
+    }
+    Ok(())
+}
+
+fn maybe_stage_official_volume_for_meta(
+    meta: &PublishMetaArgs,
+    volume_id: &str,
+    expected_root_sha384: &str,
+    preloaded_key: Option<&LoadedSignBundle>,
+) -> Result<Option<String>, String> {
+    validate_no_orphan_stage_flags(meta)?;
+    if !meta.stage_official_volume {
         return Ok(None);
     }
     if meta.scope != Some(CatalogScope::OfficialPublic) {
         return Err("--stage-official-volume applies only to --scope official_public".into());
     }
-    let loaded = if meta.delegation_id.is_none()
-        && (meta.publisher_key_id.is_none() || meta.key_epoch.is_none())
-    {
-        meta.sign_key.as_deref().map(load_sign_bundle).transpose()?
-    } else {
-        None
+    let del_id = meta
+        .delegation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("--stage-official-volume requires --delegation-id <ID>")?;
+    let owned_key;
+    let key = match preloaded_key {
+        Some(k) => k,
+        None => {
+            let sign_path = meta.sign_key.as_deref().ok_or(
+                "--stage-official-volume requires --sign-key <BUNDLE_FILE> to dual-sign os.catalog.official.stage.v4",
+            )?;
+            owned_key = load_sign_bundle(sign_path)?;
+            &owned_key
+        }
     };
     let pub_kid = meta
         .publisher_key_id
         .as_deref()
-        .or_else(|| loaded.as_ref().and_then(|k| k.publisher_key_id.as_deref()));
-    let key_epoch = meta
-        .key_epoch
-        .or_else(|| loaded.as_ref().and_then(|k| k.key_epoch));
-    stage_official_public_volume(
+        .or(key.publisher_key_id.as_deref());
+    let key_epoch = meta.key_epoch.or(key.key_epoch);
+    let revision = meta.stage_revision.unwrap_or(1);
+    let body = stage_official_public_volume(
         volume_id,
         meta.tenant.as_deref(),
-        meta.delegation_id.as_deref(),
+        del_id,
         pub_kid,
         key_epoch,
         expected_root_sha384,
+        revision,
         meta.stage_ttl_secs,
-    )
-    .map(Some)
+        meta.stage_expires_at_ms,
+        &key.bundle,
+    )?;
+    let staged_tenant = body["tenant"]
+        .as_str()
+        .ok_or_else(|| "stage-official-volume response missing tenant".to_owned())?;
+    Ok(Some(staged_tenant.to_owned()))
 }
 
 fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
@@ -1131,8 +1553,33 @@ fn check_status(resp: CloudApiIoctlResp) -> Result<Value, String> {
     }
 }
 
+struct FdGuard(u32);
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        let _ = batch_call(Call::Close { fd: self.0.into() });
+    }
+}
+
+fn open_archive_ro(tar_path: &str) -> Result<FdGuard, String> {
+    let in_open = batch_call(Call::Open {
+        path: tar_path.to_owned(),
+        flags: abi::O_RDONLY,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    })
+    .map_err(|e| format!("cannot open archive '{tar_path}': {e}"))?;
+    let in_fd = in_open["fd"]
+        .as_u64()
+        .ok_or_else(|| "archive open returned no fd".to_owned())? as u32;
+    Ok(FdGuard(in_fd))
+}
+
 fn import_tar_into_cowfs_device(
     tar_path: &str,
+    preopened_tar: Option<FdGuard>,
     dev_path: &str,
     snapshot_name: Option<String>,
     target_volume: Option<String>,
@@ -1153,46 +1600,31 @@ fn import_tar_into_cowfs_device(
             format!("cannot open cowfs device '{dev_path}': {e}")
         }
     })?;
-    let dev_fd = dev_open["fd"]
-        .as_u64()
-        .ok_or_else(|| "device open returned no fd".to_owned())? as u32;
-    let in_open = batch_call(Call::Open {
-        path: tar_path.to_owned(),
-        flags: abi::O_RDONLY,
-        mode: 0,
-        size: None,
-        sha256: None,
-        version: None,
-    });
-    let in_fd = match in_open {
-        Ok(v) => match v["fd"].as_u64() {
-            Some(f) => f as u32,
-            None => {
-                let _ = batch_call(Call::Close { fd: dev_fd.into() });
-                return Err("archive open returned no fd".into());
-            }
-        },
-        Err(e) => {
-            let _ = batch_call(Call::Close { fd: dev_fd.into() });
-            return Err(format!("cannot open archive '{tar_path}': {e}"));
-        }
+    let dev_fd = FdGuard(
+        dev_open["fd"]
+            .as_u64()
+            .ok_or_else(|| "device open returned no fd".to_owned())? as u32,
+    );
+    let in_fd = match preopened_tar {
+        Some(g) => g,
+        None => open_archive_ro(tar_path)?,
     };
     let req = CowfsOciImportReq {
-        stream_fd: in_fd,
+        stream_fd: in_fd.0,
         snapshot_name,
         target_volume,
         strip_setuid,
         expected_diff_id: None,
     };
     let res = batch_call(Call::Ioctl {
-        fd: dev_fd.into(),
+        fd: dev_fd.0.into(),
         request: cowfs_ioctl::COWFS_IOC_OCI_IMPORT,
         arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
     })
     .map_err(|e| format!("cowfs OCI import failed on '{dev_path}': {e}"))
     .and_then(|v| serde_json::from_value::<CowfsOciImportResp>(v).map_err(|e| e.to_string()));
-    let _ = batch_call(Call::Close { fd: in_fd.into() });
-    let _ = batch_call(Call::Close { fd: dev_fd.into() });
+    drop(in_fd);
+    drop(dev_fd);
     res
 }
 
@@ -1342,7 +1774,9 @@ struct PublishMetaArgs {
     trust: Option<String>,
     trust_sha384: Option<String>,
     stage_official_volume: bool,
+    stage_revision: Option<u64>,
     stage_ttl_secs: Option<u64>,
+    stage_expires_at_ms: Option<u64>,
     manifest_out: Option<String>,
     sig_out: Option<String>,
     register: bool,
@@ -1388,15 +1822,23 @@ fn parse_publish_flag(
         "--trust" => meta.trust = Some(take(i, "--trust")?),
         "--trust-sha384" => meta.trust_sha384 = Some(take(i, "--trust-sha384")?),
         "--stage-official-volume" => meta.stage_official_volume = true,
+        "--stage-revision" => {
+            let raw = take(i, "--stage-revision")?;
+            meta.stage_revision = Some(parse_positive_u64("--stage-revision", &raw)?);
+        }
         "--stage-ttl-secs" => {
             let raw = take(i, "--stage-ttl-secs")?;
             let n = parse_positive_u64("--stage-ttl-secs", &raw)?;
-            if !(60..=3600).contains(&n) {
+            if !(OFFICIAL_STAGING_MIN_TTL_SECS..=OFFICIAL_STAGING_MAX_TTL_SECS).contains(&n) {
                 return Err(format!(
-                    "--stage-ttl-secs must be between 60 and 3600, got {n}"
+                    "--stage-ttl-secs must be between {OFFICIAL_STAGING_MIN_TTL_SECS} and {OFFICIAL_STAGING_MAX_TTL_SECS}, got {n}"
                 ));
             }
             meta.stage_ttl_secs = Some(n);
+        }
+        "--stage-expires-at-ms" => {
+            let raw = take(i, "--stage-expires-at-ms")?;
+            meta.stage_expires_at_ms = Some(parse_positive_u64("--stage-expires-at-ms", &raw)?);
         }
         "--manifest-out" => meta.manifest_out = Some(take(i, "--manifest-out")?),
         "--sig-out" => meta.sig_out = Some(take(i, "--sig-out")?),
@@ -1453,20 +1895,8 @@ fn build_sign_and_maybe_register(
                 .into(),
         );
     }
-    let publisher = match (scope, meta.publisher.as_deref(), meta.org.as_deref()) {
-        (CatalogScope::OfficialPublic, Some(p), _) if p != OFFICIAL_PUBLISHER => {
-            return Err("official_public scope strictly requires --publisher root".into());
-        }
-        (CatalogScope::OfficialPublic, _, _) => OFFICIAL_PUBLISHER.to_owned(),
-        (CatalogScope::Org, Some(p), _) => p.to_owned(),
-        (CatalogScope::Org, None, Some(o)) => normalize_org_id(o),
-        (CatalogScope::Org, None, None) => {
-            return Err("org scope requires --org <ORG> or --publisher <PUB>".into());
-        }
-        (CatalogScope::Private, Some(p), _) => p.to_owned(),
-        (CatalogScope::Private, None, Some(o)) => normalize_org_id(o),
-        (CatalogScope::Private, None, None) => "org:personal".to_owned(),
-    };
+    let identity = resolve_publish_identity(meta, scope, meta.register)?;
+    let publisher = identity.publisher;
     let publisher_key_id = meta
         .publisher_key_id
         .clone()
@@ -1543,8 +1973,10 @@ fn build_sign_and_maybe_register(
             "slh_sig_b64": sig.slh.signature,
             "encryption_mode": encryption_mode,
         });
-        if let Some(ref org) = meta.org {
-            req["org"] = json!(org);
+        if (scope == CatalogScope::Org || meta.org.is_some())
+            && let Some(ref org_slug) = identity.org_slug
+        {
+            req["org"] = json!(org_slug);
         }
         if let Some(ref tenant) = meta.tenant {
             req["tenant"] = json!(tenant);
@@ -1581,6 +2013,7 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
     let mut strip_setuid = false;
     let mut rooted_symlinks = false;
     let mut snapshot: Option<String> = None;
+    let mut expected_import_root: Option<String> = None;
     let mut meta = PublishMetaArgs::default();
 
     let mut i = 1;
@@ -1615,6 +2048,17 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                 i += 1;
                 snapshot = Some(args.get(i).ok_or("missing value for --snapshot")?.clone());
             }
+            "--root-sha384" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --root-sha384")?;
+                if !is_lower_hex_96(raw) || raw.bytes().all(|b| b == b'0') {
+                    return Err(
+                        "--root-sha384 must be a non-zero 96-character lowercase hex SHA-384 digest"
+                            .into(),
+                    );
+                }
+                expected_import_root = Some(raw.clone());
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -1633,29 +2077,68 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
     }
 
     let is_cowfs_dev = target.starts_with("/dev/");
+    if expected_import_root.is_some() && !is_cowfs_dev {
+        return Err("--root-sha384 applies only when importing into a /dev/... cowfs volume".into());
+    }
+    validate_no_orphan_stage_flags(&meta)?;
+    let mut preopened_tar: Option<FdGuard> = None;
+    let mut preloaded_key: Option<LoadedSignBundle> = None;
     if meta.stage_official_volume {
         if !is_cowfs_dev {
             return Err(
                 "--stage-official-volume requires importing into a /dev/... cowfs volume".into(),
             );
         }
+        if meta.scope != Some(CatalogScope::OfficialPublic) {
+            return Err("--stage-official-volume applies only to --scope official_public".into());
+        }
         let stage_vol = meta
             .volume_id
-            .as_deref()
+            .clone()
+            .filter(|v| !v.trim().is_empty())
             .ok_or("--stage-official-volume requires --volume-id <VOL>")?;
-        let _ = maybe_stage_official_volume_for_meta(&meta, stage_vol, None)?;
-    } else if meta.stage_ttl_secs.is_some() {
-        return Err("--stage-ttl-secs requires --stage-official-volume".into());
+        // R5-H8 / R5-M18 (#134): Never upsert an empty-root staging grant or stage before
+        // validating signing keys and opening the local archive.
+        let stage_root = expected_import_root.as_deref().ok_or(
+            "--stage-official-volume with import-tar requires --root-sha384 <96_HEX> (signed staging grants require an explicit non-zero expected_root_sha384; refusing empty-root staging)",
+        )?;
+        let sign_path = meta.sign_key.as_deref().ok_or(
+            "--stage-official-volume requires --sign-key <BUNDLE_FILE> to dual-sign os.catalog.official.stage.v4",
+        )?;
+        let loaded = load_sign_bundle(sign_path)?;
+        if meta.register && meta.oci_ref.is_some() {
+            let _ = load_oci_referrer_sign_bundle(&meta, CatalogScope::OfficialPublic, &loaded)?;
+        }
+        let tar_guard = open_archive_ro(tar_path)?;
+        if let Some(staged_tenant) =
+            maybe_stage_official_volume_for_meta(&meta, &stage_vol, stage_root, Some(&loaded))?
+        {
+            // R5-M19 (#134): Preserve the returned official tenant & volume so staging with
+            // `--oci-ref` never silently downgrades to a registry-only publication.
+            meta.tenant = Some(staged_tenant);
+            meta.volume_id = Some(stage_vol);
+        }
+        preopened_tar = Some(tar_guard);
+        preloaded_key = Some(loaded);
     }
     let (entries_imported, uncompressed_bytes, diff_id, root_sha384, inodes_created, volume_out) =
         if is_cowfs_dev {
             let resp = import_tar_into_cowfs_device(
                 tar_path,
+                preopened_tar,
                 &target,
                 snapshot.clone(),
                 meta.volume_id.clone(),
                 strip_setuid,
             )?;
+            if let Some(ref exp_root) = expected_import_root
+                && !ct_eq_str(exp_root, &resp.root)
+            {
+                return Err(format!(
+                    "--root-sha384 ({exp_root}) disagrees with imported cowfs Merkle root ({})",
+                    resp.root
+                ));
+            }
             if meta.volume_id.is_none() {
                 meta.volume_id = Some(resp.volume.clone());
             }
@@ -1772,20 +2255,35 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
             .scope
             .ok_or("missing required --scope <official_public|private|org>")?;
         if let Some(ref raw_ref) = meta.oci_ref.clone() {
-            let sign_key_path = meta.sign_key.as_deref().ok_or(
-                "--register with --oci-ref requires --sign-key <bundle-file> for mandatory v4 dual signing and OCI signature referrer attachment",
-            )?;
-            let loaded_key = load_sign_bundle(sign_key_path)?;
+            let loaded_key = match preloaded_key.take() {
+                Some(k) => k,
+                None => {
+                    let sign_key_path = meta.sign_key.as_deref().ok_or(
+                        "--register with --oci-ref requires --sign-key <bundle-file> for mandatory v4 dual signing and OCI signature referrer attachment",
+                    )?;
+                    load_sign_bundle(sign_key_path)?
+                }
+            };
             let (oci_referrer_key, referrer_trust) =
                 load_oci_referrer_sign_bundle(&meta, scope, &loaded_key)?;
+            // R5-H19 / R5-M16 (#134): Resolve canonical org slug & workspace tenant once for
+            // preflight, OCI pack push, signature referrer attachment, and catalog registration.
+            let identity = resolve_publish_identity(&meta, scope, true)?;
+            if scope == CatalogScope::Private
+                && meta.publisher.is_none()
+                && meta.org.is_none()
+                && meta.tenant.is_none()
+            {
+                meta.publisher = Some(identity.publisher.clone());
+            }
             let expected_vol = meta
                 .volume_id
                 .clone()
                 .or_else(|| volume_out.clone())
                 .unwrap_or_default();
             let vol_filter = (!expected_vol.is_empty()).then_some(expected_vol.clone());
-            // R4-H13 (#134): When `--tenant` is supplied alongside `--oci-ref`, run authoritative
-            // Worker backing preflight (`POST /api/cloud/catalog/verify-backing`) BEFORE pushing
+            // R4-H13 / R5-M19 (#134): When `--tenant` is supplied (or returned by staging)
+            // alongside `--oci-ref`, run authoritative Worker backing preflight BEFORE pushing
             // any OCI packs/manifests so failed checks leave zero orphaned registry artifacts.
             let preflight_vol_and_tenant = if meta.tenant.is_some() {
                 let vol_id = meta
@@ -1797,60 +2295,82 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                 let verified_tenant = verify_remote_backing_volume_exists(
                     &vol_id,
                     meta.tenant.as_deref(),
-                    meta.org.as_deref(),
+                    identity.org_slug.as_deref(),
                     &root_sha384,
                     scope,
                 )?;
+                if verified_tenant != identity.workspace_tenant {
+                    return Err(format!(
+                        "backing remote cowfs volume '{vol_id}' resolved tenant '{verified_tenant}' disagrees with target workspace tenant '{}'",
+                        identity.workspace_tenant
+                    ));
+                }
                 Some((vol_id, verified_tenant))
             } else {
                 None
             };
+            let oci_tenant = preflight_vol_and_tenant
+                .as_ref()
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| identity.workspace_tenant.clone());
             let pushed = push_cowfs_packs_oci(
                 &target,
+                None,
                 raw_ref,
                 vol_filter.clone(),
                 snapshot.clone(),
                 Some(root_sha384.clone()),
+                Some(oci_tenant.clone()),
                 scope,
             )?;
-            let (uploaded_root, pinned_ref) = verified_push_receipt_root(
-                &pushed,
-                pushed.volume.as_deref().unwrap_or(&expected_vol),
-                Some(&root_sha384),
-            )?;
+            let check_vol = if !expected_vol.is_empty() {
+                expected_vol.as_str()
+            } else {
+                pushed.volume.as_deref().unwrap_or("")
+            };
+            let (uploaded_root, pinned_ref) =
+                verified_push_receipt_root(&pushed, check_vol, Some(&root_sha384))?;
             let ref_dig = sign_and_attach_oci_signature_referrer(
                 &target,
+                None,
                 &pushed,
                 vol_filter,
+                Some(oci_tenant),
                 &oci_referrer_key.bundle,
                 referrer_trust.as_ref(),
             )?;
-            if let Some((vol_id, mut verified_tenant)) = preflight_vol_and_tenant {
-                if !ct_eq_str(&uploaded_root, &root_sha384) {
-                    verified_tenant = verify_remote_backing_volume_exists(
-                        &vol_id,
-                        Some(&verified_tenant),
-                        meta.org.as_deref(),
-                        &uploaded_root,
-                        scope,
-                    )?;
-                }
+            if let Some((vol_id, verified_tenant)) = preflight_vol_and_tenant {
                 meta.volume_id = Some(vol_id);
                 meta.tenant = Some(verified_tenant);
             } else {
                 // R2-H11 / R3-H6 (#134): On digest-pinned registry-only publish (no explicit
-                // `--tenant`), omit BOTH `volume_id` and `tenant`.
+                // `--tenant` or staging), omit BOTH `volume_id` and `tenant`.
                 meta.volume_id = None;
+                meta.tenant = None;
             }
             root_sha384 = uploaded_root;
             meta.oci_ref = Some(pinned_ref);
             referrer_digest = Some(ref_dig);
             push_resp = Some(pushed);
         } else if let Some(ref vol_id) = meta.volume_id.clone() {
+            let org_for_preflight = match scope {
+                CatalogScope::OfficialPublic => {
+                    let _ = resolve_publish_identity(&meta, scope, false)?;
+                    None
+                }
+                CatalogScope::Org => resolve_publish_identity(&meta, scope, false)?.org_slug,
+                CatalogScope::Private => {
+                    if meta.org.is_some() || meta.publisher.is_some() || meta.tenant.is_some() {
+                        resolve_publish_identity(&meta, scope, false)?.org_slug
+                    } else {
+                        None
+                    }
+                }
+            };
             let tenant = verify_remote_backing_volume_exists(
                 vol_id,
                 meta.tenant.as_deref(),
-                meta.org.as_deref(),
+                org_for_preflight.as_deref(),
                 &root_sha384,
                 scope,
             )?;
@@ -1907,30 +2427,65 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
     }
 }
 
-fn is_mounted_cowfs_dir(path: &str) -> bool {
-    let Ok(opened) = batch_call(Call::Open {
+struct OpenedMountedCowfs {
+    fd: FdGuard,
+    info: CowfsInfoResp,
+}
+
+/// Probe whether `path` is a mounted `FsType::Cowfs` directory (`#134` R5-H18 / R5-L7).
+/// Keeps the opened `O_RDONLY | O_NOFOLLOW` descriptor and parsed `COWFS_IOC_INFO` volume ID so
+/// the caller compares `info.volume` against `--volume-id` and runs `COWFS_IOC_FSCK` (and any
+/// subsequent `COWFS_IOC_OCI_PUSH`) on that exact open descriptor with `volume: None`.
+/// Real permission / I/O errors are propagated instead of being flattened to "plain host directory".
+fn probe_mounted_cowfs_dir(path: &str) -> Result<Option<OpenedMountedCowfs>, String> {
+    let opened = match batch_call(Call::Open {
         path: path.to_owned(),
-        flags: abi::O_RDONLY,
+        flags: abi::O_RDONLY | abi::O_NOFOLLOW,
         mode: 0,
         size: None,
         sha256: None,
         version: None,
-    }) else {
-        return false;
+    }) {
+        Ok(v) => v,
+        Err(e) if e.errno == Errno::ENOSYS => return Ok(None),
+        Err(e) if matches!(e.errno, Errno::EACCES | Errno::EPERM) => {
+            return Err(format!("permission denied on {path}; re-run with sudo"));
+        }
+        Err(e) => return Err(format!("cannot open directory '{path}': {e}")),
     };
-    let Some(fd) = opened["fd"].as_u64() else {
-        return false;
-    };
-    let ok = batch_call(Call::Ioctl {
-        fd: (fd as u32).into(),
+    let fd = FdGuard(
+        opened["fd"]
+            .as_u64()
+            .ok_or_else(|| format!("directory open returned no fd for '{path}'"))? as u32,
+    );
+    match batch_call(Call::Ioctl {
+        fd: fd.0.into(),
         request: cowfs_ioctl::COWFS_IOC_INFO,
         arg: Value::Null,
-    })
-    .is_ok();
-    let _ = batch_call(Call::Close {
-        fd: (fd as u32).into(),
-    });
-    ok
+    }) {
+        Ok(val) => {
+            let info: CowfsInfoResp = serde_json::from_value(val)
+                .map_err(|e| format!("invalid COWFS_IOC_INFO response on '{path}': {e}"))?;
+            if info.volume.trim().is_empty() {
+                return Err(format!(
+                    "COWFS_IOC_INFO returned empty volume identifier on '{path}'"
+                ));
+            }
+            Ok(Some(OpenedMountedCowfs { fd, info }))
+        }
+        Err(e)
+            if matches!(
+                e.errno,
+                Errno::ENOTTY | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::ENOTBLK
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) if matches!(e.errno, Errno::EACCES | Errno::EPERM) => {
+            Err(format!("permission denied probing cowfs mount '{path}'; re-run with sudo"))
+        }
+        Err(e) => Err(format!("COWFS_IOC_INFO failed on '{path}': {e}")),
+    }
 }
 
 fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
@@ -1974,15 +2529,14 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
         i += 1;
     }
 
-    // H9 / R4-H13 (#134): Never substitute a plain directory hash (`compute_directory_tree_sha384`)
-    // or unchecked `--root-sha384` for an authentic `os-cowfs` cowtree Merkle root head, and never
-    // register catalog metadata without uploading `COWP` packs or verifying a committed backing
-    // remote `cowfs` volume! Mounted `FsType::Cowfs` directories (e.g. from `sysrootctl attach`)
-    // are identified via kernel `COWFS_IOC_INFO` and verified via `COWFS_IOC_FSCK`.
+    // H9 / R4-H13 / R5-H18 / R5-L7 (#134): Never substitute a plain directory hash
+    // (`compute_directory_tree_sha384`) or unchecked `--root-sha384` for an authentic `os-cowfs`
+    // cowtree Merkle root head, and never discard the opened mounted FD / `COWFS_IOC_INFO` volume
+    // identity. Real permission and I/O errors fail closed instead of mimicking a plain directory.
     let mounted_cowfs_source = if device.is_none() && !archive && !source.starts_with("/dev/") {
         if Path::new(source).is_dir() {
-            if is_mounted_cowfs_dir(source) {
-                Some((source.clone(), None))
+            if let Some(opened) = probe_mounted_cowfs_dir(source)? {
+                Some((source.clone(), None, opened))
             } else {
                 return Err(format!(
                     "cannot push plain host directory '{source}': directory tree hashes are NOT os-cowfs cowtree Merkle roots; import into a /dev/... cowfs volume first (e.g. `importctl import-tar <tar> --target /dev/vdN --snapshot <snap>`)"
@@ -1992,9 +2546,9 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
             && !dir_part.is_empty()
             && !snap_part.is_empty()
             && Path::new(dir_part).is_dir()
-            && is_mounted_cowfs_dir(dir_part)
         {
-            Some((dir_part.to_owned(), Some(snap_part.to_owned())))
+            probe_mounted_cowfs_dir(dir_part)?
+                .map(|opened| (dir_part.to_owned(), Some(snap_part.to_owned()), opened))
         } else {
             None
         }
@@ -2006,13 +2560,16 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
         None
     };
 
-    let (target_path, is_cowfs_dev, is_archive) = if let Some((dir_path, snap_opt)) =
-        mounted_cowfs_source
+    let (target_path, is_cowfs_dev, is_archive, mounted_cowfs) = if let Some((
+        dir_path,
+        snap_opt,
+        opened,
+    )) = mounted_cowfs_source
     {
         if snapshot.is_none() {
             snapshot = snap_opt;
         }
-        (dir_path, true, false)
+        (dir_path, true, false, Some(opened))
     } else if let Some(ref dev) = device {
         if !dev.starts_with("/dev/") {
             return Err(format!("--device '{dev}' must be a /dev/... cowfs device"));
@@ -2027,15 +2584,15 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
         } else if meta.volume_id.is_none() && !source.contains('/') {
             meta.volume_id = Some(source.clone());
         }
-        (dev.clone(), true, false)
+        (dev.clone(), true, false, None)
     } else if source.starts_with("/dev/") {
         if let Some((dev_part, snap_part)) = source.split_once('@') {
             if snapshot.is_none() && !snap_part.is_empty() {
                 snapshot = Some(snap_part.to_owned());
             }
-            (dev_part.to_owned(), true, false)
+            (dev_part.to_owned(), true, false, None)
         } else {
-            (source.clone(), true, false)
+            (source.clone(), true, false, None)
         }
     } else if archive || source.ends_with(".cowpack") {
         if meta.register {
@@ -2044,21 +2601,51 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
                     .into(),
             );
         }
-        (source.clone(), false, true)
+        (source.clone(), false, true, None)
     } else {
         return Err(format!(
             "push-snapshot requires an attached /dev/... cowfs device (or --device /dev/vdN, or a .cowpack archive) to verify the authentic cowtree Merkle root and upload COWP packs; refusing unchecked metadata-only publish for '{source}'"
         ));
     };
 
+    validate_no_orphan_stage_flags(&meta)?;
     let explicit_volume_id = meta.volume_id.clone();
-    let explicit_tenant = meta.tenant.clone();
-    let fsck = fsck_cowfs_snapshot(
-        &target_path,
-        explicit_volume_id.clone(),
-        snapshot.clone(),
-        is_archive,
-    )?;
+    // R5-H18 (#134): On a mounted cowfs directory, compare `--volume-id` against the open FD's
+    // `COWFS_IOC_INFO` volume ID and issue `COWFS_IOC_FSCK` on THAT SAME open FD with
+    // `volume: None` (matching `cowfsck.rs:224-233`) so kernel checks the exact mounted RO head
+    // instead of using `req.volume` to select a sibling volume. Also keep `volume: None` for
+    // direct `/dev/vdN` paths (`device.is_none()`) so `--volume-id` verifies rather than overrides.
+    let fsck = if let Some(ref opened) = mounted_cowfs {
+        if let Some(ref existing_vol) = explicit_volume_id
+            && existing_vol != &opened.info.volume
+        {
+            return Err(format!(
+                "--volume-id '{existing_vol}' disagrees with mounted cowfs volume '{}' at '{target_path}'",
+                opened.info.volume
+            ));
+        }
+        let resp = fsck_cowfs_snapshot_on_fd(
+            opened.fd.0,
+            &target_path,
+            None,
+            snapshot.clone(),
+            false,
+        )?;
+        if resp.volume != opened.info.volume {
+            return Err(format!(
+                "COWFS_IOC_FSCK volume '{}' disagrees with COWFS_IOC_INFO volume '{}' on '{target_path}'",
+                resp.volume, opened.info.volume
+            ));
+        }
+        resp
+    } else {
+        let selector_volume = if device.is_some() {
+            explicit_volume_id.clone()
+        } else {
+            None
+        };
+        fsck_cowfs_snapshot(&target_path, selector_volume, snapshot.clone(), is_archive)?
+    };
     if let Some(ref supplied) = root_sha384
         && !ct_eq_str(supplied, &fsck.root)
     {
@@ -2083,34 +2670,58 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
     let mut size_bytes: Option<u64> = None;
     let mut push_resp: Option<CowfsOciPushResp> = None;
     let mut referrer_digest: Option<String> = None;
+    let mounted_fd = mounted_cowfs.as_ref().map(|m| m.fd.0);
     if is_cowfs_dev {
+        // R2-B3 / R4-H14 / R5-M18 (#134): Validate `--sign-key`, `--release-key`, and pinned
+        // `--trust` BEFORE creating any staging grant or pushing any packs/manifests.
+        let mut preloaded_oci_keys: Option<(LoadedSignBundle, LoadedSignBundle, Option<Trust>)> =
+            if meta.oci_ref.is_some() {
+                let sign_key_path = meta.sign_key.as_deref().ok_or(
+                    "push-snapshot with --oci-ref requires --sign-key <bundle-file> to attach mandatory v4 dual-signed OCI signature referrer (os.oci.artifact.v4)",
+                )?;
+                let loaded_key = load_sign_bundle(sign_key_path)?;
+                let (oci_referrer_key, referrer_trust) =
+                    load_oci_referrer_sign_bundle(&meta, scope, &loaded_key)?;
+                Some((loaded_key, oci_referrer_key, referrer_trust))
+            } else {
+                None
+            };
         if meta.stage_official_volume {
             let stage_vol = meta
                 .volume_id
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .unwrap_or(&fsck.volume);
-            let _ = maybe_stage_official_volume_for_meta(
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| fsck.volume.clone());
+            if let Some(staged_tenant) = maybe_stage_official_volume_for_meta(
                 &meta,
-                stage_vol,
-                Some(&resolved_root),
-            )?;
-        } else if meta.stage_ttl_secs.is_some() {
-            return Err("--stage-ttl-secs requires --stage-official-volume".into());
+                &stage_vol,
+                &resolved_root,
+                preloaded_oci_keys.as_ref().map(|(k, _, _)| k),
+            )? {
+                // R5-M19 (#134): Preserve returned official tenant & volume so staging with
+                // `--oci-ref` triggers volume-backed verification and registers `(tenant, volume_id)`.
+                meta.tenant = Some(staged_tenant);
+                meta.volume_id = Some(stage_vol);
+            }
         }
+        let has_volume_backing = meta.tenant.is_some();
         if let Some(raw_ref) = meta.oci_ref.clone() {
-            // R2-B3 / R4-H14 (#134): Production OCI registry snapshot pull requires a dual-signed
-            // v4 `application/vnd.os.signature.v4+json` referrer; validate `--sign-key`,
-            // `--release-key`, and pinned `--trust` BEFORE pushing any packs/manifests.
-            let sign_key_path = meta.sign_key.as_deref().ok_or(
-                "push-snapshot with --oci-ref requires --sign-key <bundle-file> to attach mandatory v4 dual-signed OCI signature referrer (os.oci.artifact.v4)",
-            )?;
-            let loaded_key = load_sign_bundle(sign_key_path)?;
-            let (oci_referrer_key, referrer_trust) =
-                load_oci_referrer_sign_bundle(&meta, scope, &loaded_key)?;
-            // R4-H13 (#134): Run authoritative `POST /api/cloud/catalog/verify-backing` preflight
-            // BEFORE pushing `--oci-ref` artifacts when `--tenant` is supplied alongside `--oci-ref`.
-            let preflight_vol_and_tenant = if explicit_tenant.is_some() {
+            let (_, oci_referrer_key, referrer_trust) =
+                preloaded_oci_keys.take().expect("validated above");
+            // R5-H19 / R5-M16 (#134): Resolve canonical org slug & workspace tenant once for
+            // preflight, OCI pack push, signature referrer attachment, and catalog registration.
+            let identity = resolve_publish_identity(&meta, scope, true)?;
+            if scope == CatalogScope::Private
+                && meta.publisher.is_none()
+                && meta.org.is_none()
+                && meta.tenant.is_none()
+            {
+                meta.publisher = Some(identity.publisher.clone());
+            }
+            // R4-H13 / R5-M19 (#134): Run authoritative `POST /api/cloud/catalog/verify-backing`
+            // preflight BEFORE pushing `--oci-ref` artifacts whenever `--tenant` (or staging)
+            // requests volume-backed publication.
+            let preflight_vol_and_tenant = if has_volume_backing {
                 let vol_id = meta
                     .volume_id
                     .clone()
@@ -2120,49 +2731,63 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
                 let verified_tenant = verify_remote_backing_volume_exists(
                     &vol_id,
                     meta.tenant.as_deref(),
-                    meta.org.as_deref(),
+                    identity.org_slug.as_deref(),
                     &resolved_root,
                     scope,
                 )?;
+                if verified_tenant != identity.workspace_tenant {
+                    return Err(format!(
+                        "backing remote cowfs volume '{vol_id}' resolved tenant '{verified_tenant}' disagrees with target workspace tenant '{}'",
+                        identity.workspace_tenant
+                    ));
+                }
                 Some((vol_id, verified_tenant))
             } else {
                 None
             };
+            // R5-H16 (#134): For volume-backed pushes, ALWAYS pin `expected_root_sha384` to the
+            // preflighted `resolved_root` and require the upload receipt's returned root to equal
+            // `resolved_root` BEFORE attaching the OCI signature referrer, so writable commit
+            // drift fails with `ESTALE` / mismatch before leaving stray registry artifacts.
+            let push_expected_root = if preflight_vol_and_tenant.is_some() {
+                Some(resolved_root.clone())
+            } else {
+                root_sha384.clone()
+            };
+            let oci_tenant = preflight_vol_and_tenant
+                .as_ref()
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| identity.workspace_tenant.clone());
             let pushed = push_cowfs_packs_oci(
                 &target_path,
+                mounted_fd,
                 &raw_ref,
                 Some(fsck.volume.clone()),
                 snapshot.clone(),
-                root_sha384.clone(),
+                push_expected_root.clone(),
+                Some(oci_tenant.clone()),
                 scope,
             )?;
-            // R2-H10 (#134): Sign the exact committed cowtree head returned by the push receipt
-            // (never a stale pre-commit fsck head or mismatched volume).
+            // R2-H10 / R5-H16 (#134): Validate exact committed cowtree head returned by the push
+            // receipt BEFORE attaching the OCI signature referrer!
             let (uploaded_root, pinned_ref) =
-                verified_push_receipt_root(&pushed, &fsck.volume, root_sha384.as_deref())?;
+                verified_push_receipt_root(&pushed, &fsck.volume, push_expected_root.as_deref())?;
             let ref_dig = sign_and_attach_oci_signature_referrer(
                 &target_path,
+                mounted_fd,
                 &pushed,
                 Some(fsck.volume.clone()),
+                Some(oci_tenant),
                 &oci_referrer_key.bundle,
                 referrer_trust.as_ref(),
             )?;
-            if let Some((vol_id, mut verified_tenant)) = preflight_vol_and_tenant {
-                if !ct_eq_str(&uploaded_root, &resolved_root) {
-                    verified_tenant = verify_remote_backing_volume_exists(
-                        &vol_id,
-                        Some(&verified_tenant),
-                        meta.org.as_deref(),
-                        &uploaded_root,
-                        scope,
-                    )?;
-                }
+            if let Some((vol_id, verified_tenant)) = preflight_vol_and_tenant {
                 meta.volume_id = Some(vol_id);
                 meta.tenant = Some(verified_tenant);
             } else {
                 // R2-H11 / R3-H6 (#134): On digest-pinned registry-only publish (no explicit
-                // `--tenant`), omit BOTH `volume_id` and `tenant` (`None`, never `volume_id: Some`
-                // with `tenant: None` which Worker rejects with HTTP 400).
+                // `--tenant` or staging), omit BOTH `volume_id` and `tenant` (`None`, never
+                // `volume_id: Some` with `tenant: None` which Worker rejects with HTTP 400).
                 meta.volume_id = None;
                 meta.tenant = None;
             }
@@ -2178,17 +2803,31 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
             let vol_id = meta.volume_id.clone().ok_or(
                 "--register without --oci-ref requires a verified remote cowfs --volume-id",
             )?;
+            let org_for_preflight = match scope {
+                CatalogScope::OfficialPublic => {
+                    let _ = resolve_publish_identity(&meta, scope, false)?;
+                    None
+                }
+                CatalogScope::Org => resolve_publish_identity(&meta, scope, false)?.org_slug,
+                CatalogScope::Private => {
+                    if meta.org.is_some() || meta.publisher.is_some() || meta.tenant.is_some() {
+                        resolve_publish_identity(&meta, scope, false)?.org_slug
+                    } else {
+                        None
+                    }
+                }
+            };
             let tenant = verify_remote_backing_volume_exists(
                 &vol_id,
                 meta.tenant.as_deref(),
-                meta.org.as_deref(),
+                org_for_preflight.as_deref(),
                 &resolved_root,
                 scope,
             )?;
             if meta.tenant.is_none() {
                 meta.tenant = Some(tenant);
             }
-        } else if explicit_tenant.is_none() {
+        } else if !has_volume_backing {
             // Detached local manifest generation without `--tenant`: avoid emitting unpaired
             // `volume_id: Some` with `tenant: None`.
             meta.volume_id = None;
@@ -2196,13 +2835,18 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
             meta.volume_id = Some(fsck.volume.clone());
         }
     } else {
-        if meta.stage_official_volume || meta.stage_ttl_secs.is_some() {
+        if meta.stage_official_volume
+            || meta.stage_ttl_secs.is_some()
+            || meta.stage_expires_at_ms.is_some()
+            || meta.stage_revision.is_some()
+        {
             return Err("--stage-official-volume requires an attached /dev/... cowfs device".into());
         }
-        if explicit_tenant.is_none() {
+        if meta.tenant.is_none() {
             meta.volume_id = None;
         }
     }
+    drop(mounted_cowfs);
 
     let (manifest_json, dual_sig, registered) =
         build_sign_and_maybe_register(&meta, &resolved_root, size_bytes)?;
@@ -2896,7 +3540,10 @@ fn cmd_stage_official_volume(args: &[String], as_json: bool) -> Result<String, S
     let mut publisher_key_id: Option<String> = None;
     let mut key_epoch: Option<u32> = None;
     let mut expected_root_sha384: Option<String> = None;
+    let mut revision: Option<u64> = None;
     let mut ttl_secs: Option<u64> = None;
+    let mut expires_at_ms: Option<u64> = None;
+    let mut sign_key: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let take = |idx: &mut usize, flag: &str| -> Result<String, String> {
@@ -2930,23 +3577,46 @@ fn cmd_stage_official_volume(args: &[String], as_json: bool) -> Result<String, S
                 }
                 expected_root_sha384 = Some(raw);
             }
+            "--revision" => {
+                let raw = take(&mut i, "--revision")?;
+                revision = Some(parse_positive_u64("--revision", &raw)?);
+            }
             "--ttl-secs" => {
                 let raw = take(&mut i, "--ttl-secs")?;
                 ttl_secs = Some(parse_positive_u64("--ttl-secs", &raw)?);
             }
+            "--expires-at-ms" => {
+                let raw = take(&mut i, "--expires-at-ms")?;
+                expires_at_ms = Some(parse_positive_u64("--expires-at-ms", &raw)?);
+            }
+            "--sign-key" => sign_key = Some(take(&mut i, "--sign-key")?),
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
     let vol = volume_id.ok_or("stage-official-volume requires --volume-id <VOL>")?;
+    let del_id = delegation_id.ok_or("stage-official-volume requires --delegation-id <ID>")?;
+    let root = expected_root_sha384.ok_or("stage-official-volume requires --root-sha384 <96_HEX>")?;
+    let rev = revision.ok_or("stage-official-volume requires --revision <N> (>= 1)")?;
+    let sign_key_path = sign_key.ok_or(
+        "stage-official-volume requires --sign-key <BUNDLE_FILE> to dual-sign os.catalog.official.stage.v4",
+    )?;
+    let loaded = load_sign_bundle(&sign_key_path)?;
+    let pub_kid = publisher_key_id
+        .as_deref()
+        .or(loaded.publisher_key_id.as_deref());
+    let epoch = key_epoch.or(loaded.key_epoch);
     let body = stage_official_public_volume(
         &vol,
         tenant.as_deref(),
-        delegation_id.as_deref(),
-        publisher_key_id.as_deref(),
-        key_epoch,
-        expected_root_sha384.as_deref(),
+        &del_id,
+        pub_kid,
+        epoch,
+        &root,
+        rev,
         ttl_secs,
+        expires_at_ms,
+        &loaded.bundle,
     )?;
     if as_json {
         serde_json::to_string_pretty(&body)
@@ -2954,10 +3624,11 @@ fn cmd_stage_official_volume(args: &[String], as_json: bool) -> Result<String, S
             .map_err(|e| e.to_string())
     } else {
         Ok(format!(
-            "staged official_public volume '{}' in tenant '{}' (delegation={}, expires_at_ms={})\n",
+            "staged official_public volume '{}' in tenant '{}' (delegation={}, revision={}, expires_at_ms={})\n",
             body["volume_id"].as_str().unwrap_or(&vol),
             body["tenant"].as_str().unwrap_or(""),
             body["delegation_id"].as_str().unwrap_or(""),
+            body["revision"].as_u64().unwrap_or(rev),
             body["expires_at_ms"].as_u64().unwrap_or(0),
         ))
     }
@@ -3523,6 +4194,8 @@ mod tests {
                     let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
                     let n = push_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert_eq!(req.volume.as_deref(), Some("sr_acme_default_app"));
+                    // R5-H19: verified target workspace tenant MUST reach both push & attach ioctls!
+                    assert_eq!(req.tenant.as_deref(), Some("org-acme"));
                     if n == 0 {
                         assert_eq!(req.reference, "acme/app:1.0.0");
                         assert_eq!(req.snapshot.as_deref(), Some("v1"));
@@ -4000,9 +4673,12 @@ mod tests {
             "{oci_tenant_err}"
         );
 
-        // 3. R4-H10 / R4-H13: `stage-official-volume` subcommand emits exact `#1185` JSON schema
-        //    and validates bounds/required delegation coordinates.
+        // 3. R4-H10 / R4-H13 / R5-H8: `stage-official-volume` subcommand emits exact `#1213`
+        //    signed-coordinate JSON schema (no `ttl_secs`, mandatory `expected_root_sha384`,
+        //    `revision`, `expires_at_ms`, and dual ML-DSA-87 + SLH-DSA-SHA2-256s signature over
+        //    canonical 8-field `os.catalog.official.stage.v4` transcript).
         let head_stage = head.clone();
+        let cat_pks = cat_bundle.public_keys();
         let stage_out = with_mock(
             move |method, path, body| {
                 assert_eq!(method, "POST");
@@ -4012,7 +4688,45 @@ mod tests {
                 assert_eq!(b["tenant"], "org-personal-0");
                 assert_eq!(b["delegation_id"], "del-2026-01");
                 assert_eq!(b["expected_root_sha384"], head_stage);
-                assert_eq!(b["ttl_secs"], 600);
+                assert_eq!(b["revision"], 1);
+                assert!(b.get("ttl_secs").is_none(), "ttl_secs must not be sent: {b}");
+                let exp_ms = b["expires_at_ms"].as_u64().expect("expires_at_ms u64");
+                let mldsa_raw = URL_SAFE_NO_PAD
+                    .decode(b["mldsa_sig_b64"].as_str().expect("mldsa_sig_b64"))
+                    .expect("valid b64url mldsa");
+                let slh_raw = URL_SAFE_NO_PAD
+                    .decode(b["slh_sig_b64"].as_str().expect("slh_sig_b64"))
+                    .expect("valid b64url slh");
+                assert_eq!(mldsa_raw.len(), ML_DSA_87_SIG_LEN);
+                assert_eq!(slh_raw.len(), SLH_DSA_SHA2_256S_SIG_LEN);
+                // Independently assemble exact `u32_be(8) || (u32_be(len) || field)*` transcript.
+                let fields: [&[u8]; 8] = [
+                    b"os.catalog.official.stage.v4",
+                    b"4",
+                    b"org-personal-0",
+                    b"vol-official-fresh",
+                    head_stage.as_bytes(),
+                    b"del-2026-01",
+                    &1u64.to_be_bytes(),
+                    &exp_ms.to_be_bytes(),
+                ];
+                let mut raw_tx = Vec::new();
+                raw_tx.extend_from_slice(&8u32.to_be_bytes());
+                for f in fields {
+                    raw_tx.extend_from_slice(&(f.len() as u32).to_be_bytes());
+                    raw_tx.extend_from_slice(f);
+                }
+                assert!(
+                    pqc_auth::publisher_key::verify_dual_with_publisher_keys_ctx(
+                        &cat_pks.ml_dsa_87_pk,
+                        &cat_pks.slh_dsa_sha2_256s_pk,
+                        &raw_tx,
+                        b"os.catalog.official.stage.v4",
+                        &mldsa_raw,
+                        &slh_raw,
+                    ),
+                    "os.catalog.official.stage.v4 dual signature must verify against publisher keys"
+                );
                 Ok(CloudApiIoctlResp {
                     status: 200,
                     body: json!({
@@ -4021,7 +4735,8 @@ mod tests {
                         "volume_id": "vol-official-fresh",
                         "delegation_id": "del-2026-01",
                         "expected_root_sha384": head_stage,
-                        "expires_at_ms": 1_900_000_000_000u64,
+                        "revision": 1,
+                        "expires_at_ms": exp_ms,
                     }),
                 })
             },
@@ -4036,6 +4751,10 @@ mod tests {
                     "del-2026-01",
                     "--root-sha384",
                     &head,
+                    "--revision",
+                    "1",
+                    "--sign-key",
+                    cat_path.to_str().unwrap(),
                     "--ttl-secs",
                     "600",
                     "--json",
@@ -4046,11 +4765,128 @@ mod tests {
         let stage_json: Value = serde_json::from_str(&stage_out).unwrap();
         assert_eq!(stage_json["ok"], true);
         assert_eq!(stage_json["volume_id"], "vol-official-fresh");
+        assert_eq!(stage_json["revision"], 1);
+        // Reject out-of-range TTL, zero revision, empty delegation, empty/zero root, sr_* volume,
+        // `..`, wrong tenant, and both ttl_secs + expires_at_ms simultaneously.
         assert!(
-            stage_official_public_volume("v", None, Some("d"), None, None, None, Some(30)).is_err()
+            stage_official_public_volume(
+                "v",
+                None,
+                "d",
+                None,
+                None,
+                &head,
+                1,
+                Some(30),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
         );
         assert!(
-            stage_official_public_volume("v", None, None, Some("kid"), None, None, None).is_err()
+            stage_official_public_volume(
+                "v",
+                None,
+                "d",
+                None,
+                None,
+                &head,
+                0,
+                Some(600),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "v",
+                None,
+                "",
+                None,
+                None,
+                &head,
+                1,
+                Some(600),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "v",
+                None,
+                "d",
+                None,
+                None,
+                &"00".repeat(48),
+                1,
+                Some(600),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "sr_sysroot",
+                None,
+                "d",
+                None,
+                None,
+                &head,
+                1,
+                Some(600),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "..",
+                None,
+                "d",
+                None,
+                None,
+                &head,
+                1,
+                Some(600),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "v",
+                Some("org-acme"),
+                "d",
+                None,
+                None,
+                &head,
+                1,
+                Some(600),
+                None,
+                &cat_bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "v",
+                None,
+                "d",
+                None,
+                None,
+                &head,
+                1,
+                Some(600),
+                Some(current_unix_ms() + 600_000),
+                &cat_bundle,
+            )
+            .is_err()
         );
 
         // 4. R4-H14: `official_public` OCI referrer requires distinct `--release-key` AND
@@ -4241,8 +5077,10 @@ mod tests {
             || {
                 sign_and_attach_oci_signature_referrer(
                     "/dev/vd1",
+                    None,
                     &pushed_receipt,
                     Some("vol-official-1".into()),
+                    Some("org-personal-0".into()),
                     &picked.bundle,
                     Some(&revoked_trust),
                 )
@@ -4262,6 +5100,7 @@ mod tests {
                 Call::Open { .. } => Ok(json!({ "fd": 11 })),
                 Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
                     let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
+                    assert_eq!(req.tenant.as_deref(), Some("org-personal-0"));
                     let attach = req.attach_signature.expect("attach_signature");
                     *captured_sig_c.lock().unwrap() = Some(attach.signature_json);
                     Ok(serde_json::to_value(CowfsOciPushResp {
@@ -4285,8 +5124,10 @@ mod tests {
             || {
                 sign_and_attach_oci_signature_referrer(
                     "/dev/vd1",
+                    None,
                     &pushed_receipt,
                     Some("vol-official-1".into()),
+                    Some("org-personal-0".into()),
                     &picked.bundle,
                     Some(&pinned_trust),
                 )
@@ -4302,6 +5143,743 @@ mod tests {
                 sig_json.as_bytes(),
             )
             .unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r5_h8_h16_h18_h19_cli_security_closures() {
+        use abi::contract::{Durability, WriterModel};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let base = std::env::temp_dir().join(format!("importctl-r5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mnt_dir = base.join("mnt-cowfs");
+        fs::create_dir_all(&mnt_dir).unwrap();
+
+        let pub_bundle = PublisherKeyBundle::generate().unwrap();
+        let rel_bundle = PublisherKeyBundle::generate().unwrap();
+        let root_bundle = PublisherKeyBundle::generate().unwrap();
+        let rel_pks = rel_bundle.public_keys();
+        let root_pks = root_bundle.public_keys();
+        let pub_key_path = base.join("pub.key.json");
+        let rel_key_path = base.join("rel.key");
+        fs::write(
+            &pub_key_path,
+            serde_json::to_vec(&json!({
+                "publisher_key_id": "pk-r5",
+                "key_epoch": 1,
+                "offline_bundle_b64": URL_SAFE_NO_PAD.encode(pub_bundle.to_bytes().as_slice()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(&rel_key_path, URL_SAFE_NO_PAD.encode(rel_bundle.to_bytes())).unwrap();
+        let mut trust = Trust::default();
+        trust.add_root_mldsa_key(&root_pks.ml_dsa_87_pk).unwrap();
+        trust.add_root_slh_key(&root_pks.slh_dsa_sha2_256s_pk).unwrap();
+        trust.add_release_key(&rel_pks.ml_dsa_87_pk).unwrap();
+        trust.add_release_slh_key(&rel_pks.slh_dsa_sha2_256s_pk).unwrap();
+        let trust_bytes = serde_json::to_vec(&trust).unwrap();
+        let trust_sha = sha384_hex_local(&trust_bytes);
+        let trust_path = base.join("os.trust.json");
+        fs::write(&trust_path, &trust_bytes).unwrap();
+
+        let root_a = "1a".repeat(48);
+        let root_b = "2b".repeat(48);
+        let fake_manifest =
+            br#"{"schemaVersion":2,"artifactType":"application/vnd.os.cowfs.snapshot.v1"}"#;
+        let fake_digest = cowfs::oci_sha256(fake_manifest).to_prefixed();
+        let fake_manifest_b64 = BASE64_STD.encode(fake_manifest);
+        let ref_sig_digest = format!("sha256:{}", "cc".repeat(32));
+
+        let mk_info = |vol: &str, root: &str| {
+            serde_json::to_value(CowfsInfoResp {
+                snapshot: None,
+                format_version: 2,
+                volume: vol.into(),
+                root: root.into(),
+                incarnation: 1,
+                fence: 1,
+                epoch: 2,
+                writer_model: WriterModel::Fenced,
+                durability: Durability::FencedCommit,
+                read_only: true,
+                parent_volume: None,
+            })
+            .unwrap()
+        };
+        let mk_fsck = |vol: &str, root: &str| {
+            serde_json::to_value(CowfsFsckResp {
+                ok: true,
+                volume: vol.into(),
+                format_version: 2,
+                epoch: 2,
+                root: root.into(),
+                subvols_checked: 1,
+                nodes_verified: 4,
+                extents_verified: 2,
+                packs_verified: 1,
+                orphan_inodes: 0,
+                errors: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        // 1. R5-H16: Volume-backed `push-snapshot --oci-ref --tenant` (WITHOUT `--root-sha384`)
+        //    pins `expected_root_sha384 = Some(resolved_root)` and rejects drifted push receipt
+        //    BEFORE calling `sign_and_attach_oci_signature_referrer` (0 attach calls!).
+        let push_calls = Arc::new(AtomicUsize::new(0));
+        let push_calls_c = push_calls.clone();
+        let ra = root_a.clone();
+        let rb = root_b.clone();
+        let fd_dig = fake_digest.clone();
+        let fmb = fake_manifest_b64.clone();
+        let ra_api = root_a.clone();
+        let (drift_err, _) = with_mock_batch(
+            move |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 21 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    Ok(mk_fsck("vol-acme", &ra))
+                }
+                Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
+                    let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
+                    let n = push_calls_c.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(n, 0, "must NOT call attach_signature after receipt root mismatch");
+                    assert!(req.attach_signature.is_none());
+                    assert_eq!(req.expected_root_sha384.as_deref(), Some(ra.as_str()));
+                    assert_eq!(req.tenant.as_deref(), Some("org-acme"));
+                    Ok(serde_json::to_value(CowfsOciPushResp {
+                        repo: "acme/app".into(),
+                        reference: "1.0.0".into(),
+                        manifest_digest: fd_dig.clone(),
+                        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                        shards: 1,
+                        packs_pushed: 1,
+                        bytes_pushed: 512,
+                        volume: Some("vol-acme".into()),
+                        root_sha384: Some(rb.clone()),
+                        manifest_size: Some(fake_manifest.len() as u64),
+                        manifest_bytes_b64: Some(fmb.clone()),
+                    })
+                    .unwrap())
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                with_mock(
+                    move |method, path, body| {
+                        assert_eq!(method, "POST");
+                        assert_eq!(path, "/api/cloud/catalog/verify-backing");
+                        let b = body.unwrap();
+                        assert_eq!(b["org"], "acme");
+                        assert_eq!(b["tenant"], "org-acme");
+                        Ok(CloudApiIoctlResp {
+                            status: 200,
+                            body: json!({
+                                "ok": true,
+                                "tenant": "org-acme",
+                                "root_digest": ra_api,
+                                "encryption_mode": "encrypted",
+                                "zk_encrypted": true,
+                            }),
+                        })
+                    },
+                    || {
+                        run_inner(&sv(&[
+                            "push-snapshot",
+                            "/dev/vd1",
+                            "--kind",
+                            "rootfs",
+                            "--scope",
+                            "org",
+                            "--org",
+                            "org:acme",
+                            "--slug",
+                            "app",
+                            "--version",
+                            "1.0.0",
+                            "--tenant",
+                            "org-acme",
+                            "--oci-ref",
+                            "acme/app:1.0.0",
+                            "--sign-key",
+                            pub_key_path.to_str().unwrap(),
+                            "--register",
+                        ]))
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(push_calls.load(Ordering::SeqCst), 1);
+        assert!(drift_err.contains("disagrees with uploaded"), "{drift_err}");
+
+        // 2. R5-H18 + R5-L7: Mounted cowfs dir keeps single open FD from `COWFS_IOC_INFO`, checks
+        //    `--volume-id` against `info.volume`, sends `volume: None` to `COWFS_IOC_FSCK` on THAT
+        //    SAME FD, reuses that FD for OCI push & referrer attach, and closes it once.
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let opens_c = opens.clone();
+        let closes_c = closes.clone();
+        let ra = root_a.clone();
+        let fd_dig = fake_digest.clone();
+        let fmb = fake_manifest_b64.clone();
+        let rsd = ref_sig_digest.clone();
+        let ra_api = root_a.clone();
+        let push_tenants: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let push_tenants_c = push_tenants.clone();
+        let mnt_ok = with_mock_batch(
+            move |call| match call {
+                Call::Open { flags, .. } => {
+                    assert_ne!(*flags & abi::O_NOFOLLOW, 0, "mounted probe must use O_NOFOLLOW");
+                    let n = opens_c.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(n, 0, "mounted cowfs dir must stay pinned on a single open FD");
+                    Ok(json!({ "fd": 77 }))
+                }
+                Call::Ioctl { fd, request, .. } if *request == cowfs_ioctl::COWFS_IOC_INFO => {
+                    assert_eq!(*fd, 77u32.into());
+                    Ok(mk_info("vol-mounted", &ra))
+                }
+                Call::Ioctl { fd, request, arg } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    assert_eq!(*fd, 77u32.into());
+                    let req: CowfsFsckReq = serde_json::from_value(arg.clone()).unwrap();
+                    assert!(
+                        req.volume.is_none(),
+                        "mounted FSCK must pass volume: None to pin exact RO head, got {req:?}"
+                    );
+                    Ok(mk_fsck("vol-mounted", &ra))
+                }
+                Call::Ioctl { fd, request, arg } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
+                    assert_eq!(*fd, 77u32.into());
+                    let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
+                    push_tenants_c.lock().unwrap().push(req.tenant.clone());
+                    if req.attach_signature.is_none() {
+                        assert_eq!(req.expected_root_sha384.as_deref(), Some(ra.as_str()));
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "acme/app".into(),
+                            reference: "1.0.0".into(),
+                            manifest_digest: fd_dig.clone(),
+                            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                            shards: 1,
+                            packs_pushed: 1,
+                            bytes_pushed: 256,
+                            volume: Some("vol-mounted".into()),
+                            root_sha384: Some(ra.clone()),
+                            manifest_size: Some(fake_manifest.len() as u64),
+                            manifest_bytes_b64: Some(fmb.clone()),
+                        })
+                        .unwrap())
+                    } else {
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "acme/app".into(),
+                            reference: fd_dig.clone(),
+                            manifest_digest: rsd.clone(),
+                            media_type: "application/vnd.os.signature.v4+json".into(),
+                            shards: 0,
+                            packs_pushed: 0,
+                            bytes_pushed: 64,
+                            volume: Some("vol-mounted".into()),
+                            root_sha384: None,
+                            manifest_size: None,
+                            manifest_bytes_b64: None,
+                        })
+                        .unwrap())
+                    }
+                }
+                Call::Close { fd } => {
+                    assert_eq!(*fd, 77u32.into());
+                    closes_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                // Also exercises R5-M16: `--publisher org:acme` alone (no `--org`) passes
+                // canonical `"org": "acme"` to BOTH `verify-backing` and `POST /api/cloud/catalog`!
+                with_mock(
+                    move |method, path, body| {
+                        assert_eq!(method, "POST");
+                        let b = body.unwrap();
+                        assert_eq!(b["org"], "acme", "canonical org slug required on {path}: {b}");
+                        if path == "/api/cloud/catalog/verify-backing" {
+                            Ok(CloudApiIoctlResp {
+                                status: 200,
+                                body: json!({
+                                    "ok": true,
+                                    "tenant": "org-acme",
+                                    "root_digest": ra_api,
+                                    "encryption_mode": "encrypted",
+                                    "zk_encrypted": true,
+                                }),
+                            })
+                        } else if path == "/api/cloud/catalog" {
+                            assert_eq!(b["publisher"], "org:acme");
+                            assert_eq!(b["tenant"], "org-acme");
+                            assert_eq!(b["volume_id"], "vol-mounted");
+                            Ok(CloudApiIoctlResp {
+                                status: 201,
+                                body: json!({ "item": { "id": "ddi:acme:app:2.0.0" } }),
+                            })
+                        } else {
+                            panic!("unexpected API call {method} {path}");
+                        }
+                    },
+                    || {
+                        run_inner(&sv(&[
+                            "push-snapshot",
+                            mnt_dir.to_str().unwrap(),
+                            "--kind",
+                            "rootfs",
+                            "--scope",
+                            "org",
+                            "--publisher",
+                            "org:acme",
+                            "--slug",
+                            "app",
+                            "--version",
+                            "2.0.0",
+                            "--tenant",
+                            "org-acme",
+                            "--volume-id",
+                            "vol-mounted",
+                            "--oci-ref",
+                            "acme/app:2.0.0",
+                            "--sign-key",
+                            pub_key_path.to_str().unwrap(),
+                            "--register",
+                            "--json",
+                        ]))
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert!(mnt_ok.contains("ddi:acme:app:2.0.0"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *push_tenants.lock().unwrap(),
+            vec![Some("org-acme".to_owned()), Some("org-acme".to_owned())]
+        );
+
+        // Mismatched `--volume-id` on mounted cowfs dir fails BEFORE `COWFS_IOC_FSCK`!
+        let ra = root_a.clone();
+        let (vol_mismatch_err, _) = with_mock_batch(
+            move |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 78 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_INFO => {
+                    Ok(mk_info("vol-mounted", &ra))
+                }
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    panic!("must NOT run FSCK when --volume-id disagrees with COWFS_IOC_INFO");
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "push-snapshot",
+                    mnt_dir.to_str().unwrap(),
+                    "--kind",
+                    "rootfs",
+                    "--scope",
+                    "org",
+                    "--org",
+                    "acme",
+                    "--slug",
+                    "app",
+                    "--version",
+                    "2.0.1",
+                    "--volume-id",
+                    "vol-sibling",
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert!(vol_mismatch_err.contains("disagrees with mounted cowfs volume"), "{vol_mismatch_err}");
+
+        // R5-L7: Permission and I/O errors during `probe_mounted_cowfs_dir` propagate (NOT "plain host directory").
+        let eacces = with_mock_batch(
+            |_| Err(abi::Error::from(Errno::EACCES)),
+            || probe_mounted_cowfs_dir(mnt_dir.to_str().unwrap()),
+        )
+        .err()
+        .expect("EACCES must propagate");
+        assert!(eacces.contains("permission denied"), "{eacces}");
+        let eio = with_mock_batch(
+            |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 79 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_INFO => {
+                    Err(abi::Error::from(Errno::EIO))
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || probe_mounted_cowfs_dir(mnt_dir.to_str().unwrap()),
+        )
+        .err()
+        .expect("EIO must propagate");
+        assert!(eio.contains("COWFS_IOC_INFO failed"), "{eio}");
+        let enotty = with_mock_batch(
+            |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 80 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_INFO => {
+                    Err(abi::Error::from(Errno::ENOTTY))
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || probe_mounted_cowfs_dir(mnt_dir.to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(enotty.is_none());
+
+        // 3. R5-H19 + `#1204` line 200: Private registry-only publish with BOTH `--org` and
+        //    `--publisher` omitted resolves `personal-42` via `/api/cloud/context`, populates
+        //    `tenant: Some("org-personal-42")` on both push & attach, and signs `org:personal-42`.
+        let ra = root_a.clone();
+        let fd_dig = fake_digest.clone();
+        let fmb = fake_manifest_b64.clone();
+        let rsd = ref_sig_digest.clone();
+        let ctx_calls = Arc::new(AtomicUsize::new(0));
+        let ctx_calls_c = ctx_calls.clone();
+        let priv_tenants: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let priv_tenants_c = priv_tenants.clone();
+        let priv_out = with_mock_batch(
+            move |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 81 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    Ok(mk_fsck("vol-priv", &ra))
+                }
+                Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
+                    let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
+                    priv_tenants_c.lock().unwrap().push(req.tenant.clone());
+                    if req.attach_signature.is_none() {
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "me/priv".into(),
+                            reference: "1.0.0".into(),
+                            manifest_digest: fd_dig.clone(),
+                            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                            shards: 1,
+                            packs_pushed: 1,
+                            bytes_pushed: 128,
+                            volume: Some("vol-priv".into()),
+                            root_sha384: Some(ra.clone()),
+                            manifest_size: Some(fake_manifest.len() as u64),
+                            manifest_bytes_b64: Some(fmb.clone()),
+                        })
+                        .unwrap())
+                    } else {
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "me/priv".into(),
+                            reference: fd_dig.clone(),
+                            manifest_digest: rsd.clone(),
+                            media_type: "application/vnd.os.signature.v4+json".into(),
+                            shards: 0,
+                            packs_pushed: 0,
+                            bytes_pushed: 64,
+                            volume: Some("vol-priv".into()),
+                            root_sha384: None,
+                            manifest_size: None,
+                            manifest_bytes_b64: None,
+                        })
+                        .unwrap())
+                    }
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                with_mock(
+                    move |method, path, body| match (method, path) {
+                        ("GET", "/api/cloud/context") => {
+                            ctx_calls_c.fetch_add(1, Ordering::SeqCst);
+                            Ok(CloudApiIoctlResp {
+                                status: 200,
+                                body: json!({ "signed_in": true, "uid": 42 }),
+                            })
+                        }
+                        ("POST", "/api/cloud/catalog") => {
+                            let b = body.unwrap();
+                            assert_eq!(b["publisher"], "org:personal-42");
+                            assert!(b.get("tenant").is_none());
+                            assert!(b.get("volume_id").is_none());
+                            Ok(CloudApiIoctlResp {
+                                status: 201,
+                                body: json!({ "item": { "id": "ddi:personal-42:priv:1.0.0" } }),
+                            })
+                        }
+                        _ => panic!("unexpected call {method} {path}"),
+                    },
+                    || {
+                        run_inner(&sv(&[
+                            "push-snapshot",
+                            "/dev/vd1",
+                            "--kind",
+                            "rootfs",
+                            "--scope",
+                            "private",
+                            "--slug",
+                            "priv",
+                            "--version",
+                            "1.0.0",
+                            "--oci-ref",
+                            "me/priv:1.0.0",
+                            "--sign-key",
+                            pub_key_path.to_str().unwrap(),
+                            "--register",
+                            "--json",
+                        ]))
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert!(priv_out.contains("ddi:personal-42:priv:1.0.0"));
+        assert_eq!(ctx_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *priv_tenants.lock().unwrap(),
+            vec![
+                Some("org-personal-42".to_owned()),
+                Some("org-personal-42".to_owned()),
+            ]
+        );
+
+        // 4. R5-M16: conflicting `--org` and `--publisher` fails closed.
+        let conflict_meta = PublishMetaArgs {
+            org: Some("acme".into()),
+            publisher: Some("org:beta".into()),
+            ..Default::default()
+        };
+        assert!(resolve_publish_identity(&conflict_meta, CatalogScope::Org, false).is_err());
+
+        // 5. R5-M18: `import-tar --stage-official-volume` without `--root-sha384` fails closed
+        //    with ZERO staging HTTP calls.
+        let (no_root_stage_err, _) = with_mock(
+            |m, p, _| panic!("must NOT call {m} {p} without --root-sha384"),
+            || {
+                run_inner(&sv(&[
+                    "import-tar",
+                    "/tmp/missing.tar",
+                    "--target",
+                    "/dev/vd1",
+                    "--scope",
+                    "official_public",
+                    "--volume-id",
+                    "vol-official-1",
+                    "--delegation-id",
+                    "del-1",
+                    "--sign-key",
+                    pub_key_path.to_str().unwrap(),
+                    "--stage-official-volume",
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert!(no_root_stage_err.contains("--root-sha384"), "{no_root_stage_err}");
+
+        // Missing archive with `--root-sha384` ALSO fails BEFORE staging HTTP call (`R5-M18`).
+        let (missing_tar_err, _) = with_mock_batch(
+            |call| match call {
+                Call::Open { .. } => Err(abi::Error::from(Errno::ENOENT)),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                with_mock(
+                    |m, p, _| panic!("must NOT call {m} {p} when archive cannot be opened"),
+                    || {
+                        run_inner(&sv(&[
+                            "import-tar",
+                            "/tmp/missing.tar",
+                            "--target",
+                            "/dev/vd1",
+                            "--scope",
+                            "official_public",
+                            "--volume-id",
+                            "vol-official-1",
+                            "--delegation-id",
+                            "del-1",
+                            "--root-sha384",
+                            &root_a,
+                            "--sign-key",
+                            pub_key_path.to_str().unwrap(),
+                            "--stage-official-volume",
+                        ]))
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(missing_tar_err.contains("cannot open archive"), "{missing_tar_err}");
+
+        // 6. R5-M19 + R5-H8 + R5-H19: `push-snapshot --stage-official-volume --oci-ref` WITHOUT
+        //    explicit `--tenant` preserves returned `org-personal-0` tenant & volume ID, runs
+        //    `verify-backing`, pins `expected_root_sha384`, sets `tenant: "org-personal-0"` on both
+        //    push and signature attach, and registers `(tenant, volume_id)` on the manifest!
+        let ra = root_a.clone();
+        let fd_dig = fake_digest.clone();
+        let fmb = fake_manifest_b64.clone();
+        let rsd = ref_sig_digest.clone();
+        let ra_api = root_a.clone();
+        let off_tenants: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let off_tenants_c = off_tenants.clone();
+        let api_seq: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let api_seq_c = api_seq.clone();
+        let off_out = with_mock_batch(
+            move |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 82 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    Ok(mk_fsck("vol-official-staged", &ra))
+                }
+                Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
+                    let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
+                    off_tenants_c.lock().unwrap().push(req.tenant.clone());
+                    if req.attach_signature.is_none() {
+                        assert_eq!(req.expected_root_sha384.as_deref(), Some(ra.as_str()));
+                        assert!(req.allow_public_unencrypted);
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "official/base".into(),
+                            reference: "1.0.0".into(),
+                            manifest_digest: fd_dig.clone(),
+                            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                            shards: 1,
+                            packs_pushed: 1,
+                            bytes_pushed: 1024,
+                            volume: Some("vol-official-staged".into()),
+                            root_sha384: Some(ra.clone()),
+                            manifest_size: Some(fake_manifest.len() as u64),
+                            manifest_bytes_b64: Some(fmb.clone()),
+                        })
+                        .unwrap())
+                    } else {
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "official/base".into(),
+                            reference: fd_dig.clone(),
+                            manifest_digest: rsd.clone(),
+                            media_type: "application/vnd.os.signature.v4+json".into(),
+                            shards: 0,
+                            packs_pushed: 0,
+                            bytes_pushed: 64,
+                            volume: Some("vol-official-staged".into()),
+                            root_sha384: None,
+                            manifest_size: None,
+                            manifest_bytes_b64: None,
+                        })
+                        .unwrap())
+                    }
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                with_mock(
+                    move |method, path, body| {
+                        assert_eq!(method, "POST");
+                        api_seq_c.lock().unwrap().push(path.to_owned());
+                        let b = body.unwrap();
+                        match path {
+                            "/api/cloud/catalog/stage-official-volume" => {
+                                assert_eq!(b["volume_id"], "vol-official-staged");
+                                assert_eq!(b["revision"], 3);
+                                assert_eq!(b["expected_root_sha384"], ra_api);
+                                assert!(b.get("ttl_secs").is_none());
+                                Ok(CloudApiIoctlResp {
+                                    status: 200,
+                                    body: json!({
+                                        "ok": true,
+                                        "tenant": "org-personal-0",
+                                        "volume_id": "vol-official-staged",
+                                        "delegation_id": "del-off-1",
+                                        "expected_root_sha384": ra_api,
+                                        "revision": 3,
+                                        "expires_at_ms": b["expires_at_ms"],
+                                    }),
+                                })
+                            }
+                            "/api/cloud/catalog/verify-backing" => {
+                                assert_eq!(b["tenant"], "org-personal-0");
+                                assert_eq!(b["volume_id"], "vol-official-staged");
+                                Ok(CloudApiIoctlResp {
+                                    status: 200,
+                                    body: json!({
+                                        "ok": true,
+                                        "tenant": "org-personal-0",
+                                        "root_digest": ra_api,
+                                        "encryption_mode": "public_unencrypted",
+                                        "zk_encrypted": false,
+                                    }),
+                                })
+                            }
+                            "/api/cloud/catalog" => {
+                                assert_eq!(b["tenant"], "org-personal-0");
+                                assert_eq!(b["volume_id"], "vol-official-staged");
+                                assert_eq!(b["publisher"], "root");
+                                Ok(CloudApiIoctlResp {
+                                    status: 201,
+                                    body: json!({
+                                        "item": { "id": "ddi:official_public:base:1.0.0" }
+                                    }),
+                                })
+                            }
+                            _ => panic!("unexpected path {path}"),
+                        }
+                    },
+                    || {
+                        run_inner(&sv(&[
+                            "push-snapshot",
+                            "/dev/vd1",
+                            "--kind",
+                            "rootfs",
+                            "--scope",
+                            "official_public",
+                            "--slug",
+                            "base",
+                            "--version",
+                            "1.0.0",
+                            "--delegation-id",
+                            "del-off-1",
+                            "--stage-official-volume",
+                            "--stage-revision",
+                            "3",
+                            "--oci-ref",
+                            "official/base:1.0.0",
+                            "--sign-key",
+                            pub_key_path.to_str().unwrap(),
+                            "--release-key",
+                            rel_key_path.to_str().unwrap(),
+                            "--trust",
+                            trust_path.to_str().unwrap(),
+                            "--trust-sha384",
+                            &trust_sha,
+                            "--register",
+                            "--json",
+                        ]))
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert!(off_out.contains("ddi:official_public:base:1.0.0"));
+        assert_eq!(
+            *api_seq.lock().unwrap(),
+            vec![
+                "/api/cloud/catalog/stage-official-volume",
+                "/api/cloud/catalog/verify-backing",
+                "/api/cloud/catalog",
+            ]
+        );
+        assert_eq!(
+            *off_tenants.lock().unwrap(),
+            vec![
+                Some("org-personal-0".to_owned()),
+                Some("org-personal-0".to_owned()),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

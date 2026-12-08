@@ -2063,6 +2063,24 @@ impl Vfs {
         flags: u64,
         data: Option<&str>,
     ) -> Result<()> {
+        self.mount_returning_id(pid, source, target, fstype, flags, data)
+            .await
+            .map(|_| ())
+    }
+
+    /// Execute a mount transaction and return the exact affected [`MountId`] directly from the
+    /// transaction (`#134` R5-H13): the newly allocated root `MountId` for `MS_BIND` and new
+    /// filesystem mounts, `src_pin.id()` for `MS_MOVE`, and `pin.id()` for `MS_REMOUNT` and
+    /// propagation-only `MS_PRIVATE`.
+    pub async fn mount_returning_id(
+        &self,
+        pid: u32,
+        source: &str,
+        target: &str,
+        fstype: Option<&str>,
+        flags: u64,
+        data: Option<&str>,
+    ) -> Result<MountId> {
         self.with_caller(pid, async move {
             let clean_with_priv = mount_flags::accepted(flags)?;
             let (cred, ns, fs_ctx, fds) = self.snapshot_proc(pid)?;
@@ -2093,7 +2111,7 @@ impl Vfs {
                 if cred.identity.id != 0 {
                     return Err(Errno::EPERM);
                 }
-                return Ok(());
+                return Ok(pin.id());
             }
 
             let clean = non_priv;
@@ -2238,7 +2256,7 @@ impl Vfs {
                     child.slot().set_flags(cf);
                 }
                 ns.borrow_mut().bump_generation();
-                return Ok(());
+                return Ok(pin.id());
             }
 
             // 2. `MS_BIND` (`| MS_REC`)
@@ -2458,7 +2476,7 @@ impl Vfs {
                     .releases
                     .flush_scoped(cred.identity.id, &[])
                     .await;
-                return Ok(());
+                return Ok(bind_id);
             }
 
             // 3. `MS_MOVE` (including `switch_root` move onto `"/"`)
@@ -2565,7 +2583,7 @@ impl Vfs {
                     .releases
                     .flush_scoped(cred.identity.id, &[])
                     .await;
-                return Ok(());
+                return Ok(src_pin.id());
             }
 
             // 4. New filesystem mount (`fstype` required)
@@ -2706,7 +2724,7 @@ impl Vfs {
                 .releases
                 .flush_scoped(cred.identity.id, &[mounted_prov])
                 .await;
-            Ok(())
+            Ok(mount_id)
         })
         .await
     }
@@ -5629,6 +5647,117 @@ mod r3_mount_tests {
         assert_eq!(
             run(vfs.umount2(1, &overlong, umount_flags::UMOUNT_NOFOLLOW)),
             Err(Errno::ENAMETOOLONG)
+        );
+    }
+
+    #[test]
+    fn r5_h13_mount_returning_id_tracks_exact_mount_across_stack_remount_and_move() {
+        let vfs = new_tmpfs_vfs();
+        for dir in ["/m_src_a", "/m_src_b", "/m_dst", "/m_moved", "/m_new"] {
+            run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+        }
+        let new_id = run(vfs.mount_returning_id(1, "tmpfs", "/m_new", Some("tmpfs"), 0, None))
+            .expect("new tmpfs mount");
+        let mi_new = read_mountinfo(&vfs, 1);
+        let parsed_new = mi_new
+            .lines()
+            .find(|l| l.split_whitespace().nth(4) == Some("/m_new"))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("/m_new present in mountinfo");
+        assert_eq!(new_id, MountId(parsed_new));
+
+        // Propagation-only MS_PRIVATE and MS_REMOUNT return the target mount's exact MountId.
+        assert_eq!(
+            run(vfs.mount_returning_id(1, "", "/m_new", None, mount_flags::MS_PRIVATE, None))
+                .unwrap(),
+            new_id
+        );
+        assert_eq!(
+            run(vfs.mount_returning_id(
+                1,
+                "",
+                "/m_new",
+                None,
+                mount_flags::MS_REMOUNT | mount_flags::MS_RDONLY,
+                None,
+            ))
+            .unwrap(),
+            new_id
+        );
+        // MS_MOVE returns the moved source MountId.
+        assert_eq!(
+            run(vfs.mount_returning_id(1, "/m_new", "/m_moved", None, mount_flags::MS_MOVE, None))
+                .unwrap(),
+            new_id
+        );
+
+        // Stacked bind mounts return distinct MountIds; umount2_expected uses exact IDs without
+        // needing a second pathname walk.
+        let bind_a = run(vfs.mount_returning_id(
+            1,
+            "/m_src_a",
+            "/m_dst",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_RDONLY,
+            None,
+        ))
+        .unwrap();
+        let bind_b = run(vfs.mount_returning_id(
+            1,
+            "/m_src_b",
+            "/m_dst",
+            None,
+            mount_flags::MS_BIND,
+            None,
+        ))
+        .unwrap();
+        assert_ne!(bind_a, bind_b);
+
+        // Trying to detach `bind_a` while `bind_b` sits on top must be a no-op (does NOT detach `bind_b`).
+        run(vfs.umount2_expected(
+            1,
+            "/m_dst",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            Some(bind_a),
+        ))
+        .unwrap();
+        let mi_stack = read_mountinfo(&vfs, 1);
+        assert_eq!(
+            mi_stack
+                .lines()
+                .filter(|l| l.split_whitespace().nth(4) == Some("/m_dst"))
+                .count(),
+            2
+        );
+
+        // Unwinding in reverse order with exact returned MountIds removes `bind_b` then `bind_a`.
+        run(vfs.umount2_expected(
+            1,
+            "/m_dst",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            Some(bind_b),
+        ))
+        .unwrap();
+        let mi_one = read_mountinfo(&vfs, 1);
+        let remaining_ids: Vec<u64> = mi_one
+            .lines()
+            .filter(|l| l.split_whitespace().nth(4) == Some("/m_dst"))
+            .filter_map(|l| l.split_whitespace().next()?.parse::<u64>().ok())
+            .collect();
+        assert_eq!(remaining_ids, vec![bind_a.0]);
+
+        run(vfs.umount2_expected(
+            1,
+            "/m_dst",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            Some(bind_a),
+        ))
+        .unwrap();
+        assert!(
+            !read_mountinfo(&vfs, 1)
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/m_dst"))
         );
     }
 }

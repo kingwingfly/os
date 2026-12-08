@@ -6769,12 +6769,25 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         .ok_or_else(|| fail("missing ro src-dt mountpoint"))?
         .to_owned();
     let org_key_b64 = URL_SAFE_NO_PAD.encode(org_pub_bundle.to_bytes());
+    let key_dir = format!("/tmp/p3-org-pub-{suffix}-{}", unique_suffix());
+    let key_path = format!("{key_dir}/org-pub.key");
     let seed_key = exec_sh(
         page,
-        &format!("umask 077 && printf '%s' '{org_key_b64}' > /tmp/p3-org-pub.key"),
+        &format!(
+            "umask 077 && mkdir '{key_dir}' && printf '%s' '{org_key_b64}' > '{key_path}'"
+        ),
         sudo.clone(),
-    )?;
-    ensure_eq(seed_key.status, 0, &format!("seed org publisher key: {seed_key:?}"))?;
+    );
+    let seed_key = match seed_key {
+        Ok(out) if out.status == 0 => out,
+        other => {
+            let _ = exec_cmd(page, &["rm", "-rf", &key_dir], sudo.clone());
+            let _ = exec_cmd(page, &["umount", &cli_mp], sudo.clone());
+            let out = other?;
+            return Err(fail(format!("seed org publisher key: {out:?}")));
+        }
+    };
+    let _ = seed_key;
     let cli_pub_res = exec_cmd(
         page,
         &[
@@ -6800,12 +6813,12 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
             "--volume-id",
             &src_vol_id,
             "--sign-key",
-            "/tmp/p3-org-pub.key",
+            &key_path,
             "--register",
             "--json",
         ],
         sudo.clone(),
-    )?;
+    );
     let cli_bad_root_res = exec_cmd(
         page,
         &[
@@ -6833,14 +6846,23 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
             "--volume-id",
             &src_vol_id,
             "--sign-key",
-            "/tmp/p3-org-pub.key",
+            &key_path,
             "--register",
             "--json",
         ],
         sudo.clone(),
+    );
+    let rm_key_res = exec_cmd(page, &["rm", "-rf", &key_dir], sudo.clone());
+    let umount_res = exec_cmd_ok(page, &["umount", &cli_mp], sudo.clone());
+    let cli_pub_res = cli_pub_res?;
+    let cli_bad_root_res = cli_bad_root_res?;
+    let rm_key_out = rm_key_res?;
+    ensure_eq(
+        rm_key_out.status,
+        0,
+        &format!("cleanup temp org publisher key dir '{key_dir}': {rm_key_out:?}"),
     )?;
-    let _ = exec_sh(page, "rm -f /tmp/p3-org-pub.key", sudo.clone());
-    exec_cmd_ok(page, &["umount", &cli_mp], sudo.clone())?;
+    umount_res?;
     ensure_eq(
         cli_pub_res.status,
         0,
