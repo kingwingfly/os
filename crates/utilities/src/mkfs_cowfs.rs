@@ -256,6 +256,7 @@ pub(crate) fn run_with(
         force: parsed.force,
         label: parsed.label,
         volume: None,
+        role: None,
     };
     let info = match backend.mkfs(&target, &req) {
         Ok(info) => info,
@@ -387,6 +388,7 @@ mod tests {
             force: true,
             label: None,
             volume: None,
+            role: None,
         };
         mkfs.mkfs("/dev/vd1", &request).unwrap();
         assert!(formatted.get());

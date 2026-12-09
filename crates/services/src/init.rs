@@ -3314,6 +3314,9 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
         let policy_json = serde_json::to_string(&policy).unwrap();
         let mut crypt_map = std::collections::BTreeMap::new();
@@ -3469,6 +3472,9 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
         let empty = std::collections::BTreeSet::new();
 

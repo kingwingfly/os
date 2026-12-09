@@ -2745,10 +2745,12 @@ impl Vfs {
             // 4. New filesystem mount (`fstype` required)
             let fstype_str = fstype.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
             let kind = FsType::parse(fstype_str)?;
-            // INTEGRATION SEAM (P4-A): wire FsType::Overlay => self.mount_overlay_from_options(...)
-            // if kind == FsType::Overlay {
-            //     return Ok(vec![self.mount_overlay_from_options(pid, target, flags, data.unwrap_or("")).await?]);
-            // }
+            if kind == FsType::Overlay {
+                return Ok(vec![
+                    self.mount_overlay_from_options(pid, target, flags, data.unwrap_or(""))
+                        .await?,
+                ]);
+            }
             let is_unpriv = cred.identity.id != 0;
             let (dst_pin, dst_entry, dst_last_step) = self
                 .walk_mount_target_no_symlinks(
@@ -3084,9 +3086,7 @@ impl Vfs {
                 }
             };
 
-            // INTEGRATION SEAM (P4-A): replace `FsType::TmpFs` with `FsType::Overlay` once
-            // `p4-a-abi-image` lands `FsType::Overlay` in `crates/abi/src/contract.rs`.
-            let overlay_fstype = FsType::TmpFs;
+            let overlay_fstype = FsType::Overlay;
             let backing = Rc::new(MountBacking::new(Rc::clone(&overlay_fs), overlay_fstype));
             backing.add_release_guard(Box::new(pins));
 

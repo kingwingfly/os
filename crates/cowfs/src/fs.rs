@@ -46,13 +46,13 @@ pub const DIRTY_COMMIT_DEADLINE_SECS: u64 = 5;
 pub const XATTR_COWFS_LABEL: &str = "trusted.cowfs.label";
 /// Root-inode xattr recording the Discoverable Partition Specification (DPS) volume role
 /// (`esp`, `root`, `usr`, `var`, or `home`).
-pub const XATTR_COWFS_ROLE: &str = "trusted.cowfs.role";
+pub const XATTR_COWFS_ROLE: &str = abi::volume::XATTR_COWFS_ROLE;
 /// Root-inode xattr recording the root layout version (e.g. `"amutable-v1"`).
-pub const XATTR_COWFS_LAYOUT_VERSION: &str = "trusted.cowfs.layout_version";
+pub const XATTR_COWFS_LAYOUT_VERSION: &str = abi::volume::XATTR_COWFS_LAYOUT_VERSION;
 /// Root-inode xattr recording the 96-hex SHA-384 digest of the immutable base `/etc` manifest.
-pub const XATTR_COWFS_ETC_SHA384: &str = "trusted.cowfs.etc_sha384";
+pub const XATTR_COWFS_ETC_SHA384: &str = abi::volume::XATTR_COWFS_ETC_SHA384;
 /// Canonical Phase 4 amutable root layout version stamped on fresh roots.
-pub const AMUTABLE_LAYOUT_VERSION: &str = "amutable-v1";
+pub const AMUTABLE_LAYOUT_VERSION: &str = abi::volume::AMUTABLE_LAYOUT_V1;
 /// Allowed values for [`XATTR_COWFS_ROLE`] (`trusted.cowfs.role`).
 pub const VALID_COWFS_ROLES: [&str; 5] = ["esp", "root", "usr", "var", "home"];
 

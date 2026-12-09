@@ -257,7 +257,6 @@ fn fs_types_mount_flags_propagation_and_tmpfs_options() {
     for bad in [
         "",
         "ext4",
-        "overlay",
         "TMPFS",
         "pipefs",
         "sockfs",

@@ -158,6 +158,9 @@ pub fn build_locked_boot_policy(
         volatile_mode,
         init_path,
         locked_at_stage: "stage1".to_string(),
+        sysext_selectors: Vec::new(),
+        confext_selectors: Vec::new(),
+        homed_signer_pins: Vec::new(),
     };
     policy
         .validate()
@@ -6578,6 +6581,9 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
 
         // Symlink `/mnt/link -> /usr` rejected by both ancestor probe and desktop bind validator.
@@ -6838,6 +6844,9 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
 
         // R4-H20: Initial atomic MS_BIND | MS_RDONLY (without follow-up remount) enforces EROFS
@@ -7102,6 +7111,9 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             volatile_mode: false,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
 
         // (a) R6-H10: Foreign child attached BENEATH an owned bind (NOT overmounting its root)
@@ -7325,6 +7337,9 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
 
         // Upfront validation catches locked paths and writable volatile targets before any MS_MOVE.

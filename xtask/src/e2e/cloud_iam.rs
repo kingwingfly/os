@@ -6346,6 +6346,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         min_delegation_revocation_seq: 2,
         revoked_delegations: std::collections::BTreeSet::new(),
         delegations: Vec::new(),
+        homed_keys: std::collections::BTreeMap::new(),
     };
     dummy_trust.root_mldsa_keys.insert(
         decoy_pks.dsa_kid_hex.clone(),

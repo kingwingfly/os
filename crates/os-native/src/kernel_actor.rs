@@ -2145,6 +2145,9 @@ async fn resolve_native_stage1_esp_with_policy(
             volatile_mode,
             init_path,
             locked_at_stage: "stage1".to_string(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
         };
         locked_policy
             .validate()
