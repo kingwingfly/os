@@ -70,8 +70,6 @@ impl KernMounts {
 }
 
 /// Render Linux `/proc/filesystems` directly from [`FsType::ALL`].
-// INTEGRATION SEAM (P4-A): `FsType::Overlay` ("overlay", `nodev`) is automatically exposed here
-// once `p4-a-abi-image` adds it to `FsType::ALL` in `crates/abi/src/contract.rs`.
 pub fn format_proc_filesystems() -> String {
     let mut out = String::new();
     for &ft in FsType::ALL {

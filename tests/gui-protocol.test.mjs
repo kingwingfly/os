@@ -535,10 +535,11 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     }
   });
   const sys = async (op, sudo = false) => (await call('mount_sys', { calls: [op], sudo }))[0];
+  const seatSession = await call('source_session');
   for (const path of ['/dev/display', '/dev/input']) {
     const stat = (await sys({ stat: { path } })).ok;
     assert.deepEqual([stat.uid, stat.gid, stat.mode & 0o777], [0, 0, 0o600]);
-    assert.equal((await sys({ open: { path, flags: 0 } })).err.errno, 'EACCES');
+    assert.equal((await sys({ open: { path, flags: 0 } })).err.errno, seatSession.uid === 0 ? 'EPERM' : 'EACCES');
     assert.equal((await sys({ open: { path, flags: 0 } }, true)).err.errno, 'EPERM');
     const handle = (await sys({ open: { path, flags: 0o10000000 } })).ok;
     assert.ok(handle.fd >= 0);

@@ -22,7 +22,7 @@ use abi::homed::{
     HomedUpdateReq, HomedUpdateResp, HomedUserState, HomedUserSummary, SignedHomedRecord,
     valid_homed_username,
 };
-use os_core::userdb::{GroupEntry, PasswdEntry, parse_group, parse_passwd};
+use os_kernel::accounts::{GroupEntry, PasswdEntry, parse_group, parse_passwd};
 use os_cowfs::{
     BlockStore, CowFs, CowFsConfig, CowFsOpenMode, DmCryptBlockBacking, VolumeId, WriterMode,
     format_block_store, open_block_store,
@@ -217,9 +217,9 @@ async fn read_static_passwd_group(vfs: &Vfs) -> Result<(Vec<PasswdEntry>, Vec<Gr
     let gr_bytes = crate::accounts::read_vfs_file_as_root(vfs, "/etc/group")
         .await
         .unwrap_or_default();
-    let pw_text = std::str::from_utf8(&pw_bytes).unwrap_or("");
-    let gr_text = std::str::from_utf8(&gr_bytes).unwrap_or("");
-    Ok((parse_passwd(pw_text), parse_group(gr_text)))
+    let pw_text = std::str::from_utf8(&pw_bytes).map_err(|_| abi::Error::from(Errno::EINVAL))?;
+    let gr_text = std::str::from_utf8(&gr_bytes).map_err(|_| abi::Error::from(Errno::EINVAL))?;
+    Ok((parse_passwd(pw_text)?, parse_group(gr_text)?))
 }
 
 async fn ensure_dir_0755_root_no_symlink(vfs: &Vfs, path: &str) -> Result<(), abi::Error> {

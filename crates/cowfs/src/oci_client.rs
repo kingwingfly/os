@@ -17,8 +17,8 @@ pub use os_image::{
     ColdRootDelegationV4, DdiKind, Detached, DualSignatureV4, ENCRYPTION_MODE_ENCRYPTED,
     ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OFFICIAL_PUBLISHER, SIGNING_DOMAIN_CATALOG_DDI_V4,
     SIGNING_DOMAIN_DELEGATION_V4, SIGNING_DOMAIN_OCI_ARTIFACT_V4, SIGNATURE_VERSION,
-    SignedColdRootDelegationV4, Trust, catalog_ddi_v4_transcript, verify_catalog_ddi_v4,
-    verify_official_catalog_ddi_v4,
+    SignedColdRootDelegationV4, Trust, catalog_ddi_v4_transcript, is_forbidden_extension_entry,
+    verify_catalog_ddi_v4, verify_official_catalog_ddi_v4,
 };
 use cowtree::{oci_sha256, oci_sha256_from_hex, oci_sha256_to_hex};
 use std::cell::RefCell;

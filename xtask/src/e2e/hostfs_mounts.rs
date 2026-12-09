@@ -2009,11 +2009,18 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
     );
 
     // 6. M-10 + E-01: Offline mount & exportd IPC lifecycle with zero outbound requests.
+    // `exportd` publish & per-user `exportd.service` strictly require a non-root session (`owner_user`).
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(owner_user),
+        json!(owner_pass)
+    ))?;
+    wait_for_desktop_ready(page)?;
     for cmd in ["mountctl", "mount", "umount", "findmnt", "mounts", "service", "ps", "cat", "exportctl"] {
         let _ = exec_cmd(page, &[cmd, "--help"], ExecOpts::default());
     }
     let _ = exec_cmd_ok(page, &["/usr/bin/cat", "/usr/share/gui/mounts/mounts.json"], ExecOpts::default())?;
-    let offline_dir = format!("/root/export-off-{}", unique_suffix());
+    let offline_dir = format!("/home/{owner_user}/export-off-{}", unique_suffix());
     exec_cmd_ok(page, &["/usr/bin/mkdir", &offline_dir], ExecOpts::default())?;
     exec_cmd_ok(
         page,

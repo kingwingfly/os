@@ -1143,93 +1143,107 @@ test('kernel pipe transfer, pinned mounts and secondary close retries preserve d
   const pid = 1;
   const rootFd = 0x7ffffffd;
   const {mounted_root} = JSON.parse(await k.boot_cowfs_root(store, undefined, JSON.stringify({ allowUnsignedKernel: true })));
-  await wasm.cowfs_format_volume(store, 'secondary', 0o755);
-  for (const path of ['/tmp/secondary', '/tmp/other', '/tmp/pinned']) {
-    await k.proc_mkdirat(pid, rootFd, path, 0o755);
-  }
-  const mount = () => k.sys_mount(pid, 'volume:secondary', '/tmp/secondary', 'cowfs', 0n, '');
-  const open = async (path, flags) => (await k.proc_openat(pid, rootFd, path, flags, 0o644, false)).kfd;
-  await mount();
-  const file = await open('/tmp/secondary/large', 0o102);
-  const block = Uint8Array.from({ length: 65536 }, (_, i) => (i >> 4) ^ i);
-  await k.kfd_write(pid, file, block);
-  await k.kfd_write(pid, file, block);
-  await k.kfd_fsync(pid, file, false);
-
-  await expectErrno(() => k.sys_mount(pid, 'volume:secondary', '/tmp/pinned', 'cowfs', 0n, 'excl'), 'EBUSY');
-  await k.sys_mount(pid, 'volume:secondary', '/tmp/pinned', 'cowfs', 1n, '');
-  await k.kfd_pwrite(pid, file, Uint8Array.of(21), 0n);
-  await k.kfd_fsync(pid, file, false);
-  await k.kfd_close(pid, file);
-  const readPinned = async () => {
-    const fd = await open('/tmp/pinned/large', 0);
-    try {
-      return (await k.kfd_pread(pid, fd, 1, 0n))[0];
-    } finally {
-      await k.kfd_close(pid, fd);
+  try {
+    await wasm.cowfs_format_volume(store, 'secondary', 0o755);
+    for (const path of ['/tmp/secondary', '/tmp/other', '/tmp/pinned']) {
+      await k.proc_mkdirat(pid, rootFd, path, 0o755);
     }
-  };
-  assert.equal(await readPinned(), block[0]);
-  await k.sys_mount(pid, 'volume:secondary', '/tmp/pinned', 'cowfs', 33n, 'refresh');
-  assert.equal(await readPinned(), 21);
-  await k.sys_umount2(pid, '/tmp/pinned', 0);
+    const mount = () => k.sys_mount(pid, 'volume:secondary', '/tmp/secondary', 'cowfs', 0n, '');
+    const open = async (path, flags) => (await k.proc_openat(pid, rootFd, path, flags, 0o644, false)).kfd;
+    await mount();
+    const file = await open('/tmp/secondary/large', 0o102);
+    const block = Uint8Array.from({ length: 65536 }, (_, i) => (i >> 4) ^ i);
+    await k.kfd_write(pid, file, block);
+    await k.kfd_write(pid, file, block);
+    await k.kfd_fsync(pid, file, false);
 
-  const dir = await open('/tmp/secondary', 0o200000);
-  const transfer = (request, arg) => beginStorageTransfer(adapter =>
-    k.proc_cowfs_stream(pid, dir, request, JSON.stringify(arg), adapter));
-  const send = 0x54570209;
-  const receive = 0x5457020a;
-  const pending = transfer(receive, { stream_fd: 0 });
-  assert.equal((await pending.first).read, 65536);
-  await expectErrno(() => k.sys_mount(pid, '', '/tmp/secondary', 'cowfs', 33n, ''), 'EBUSY');
-  assert.equal((await pending.advance(new Uint8Array())).result.err.errno, 'EIO');
+    await expectErrno(() => k.sys_mount(pid, 'volume:secondary', '/tmp/pinned', 'cowfs', 0n, 'excl'), 'EBUSY');
+    await k.sys_mount(pid, 'volume:secondary', '/tmp/pinned', 'cowfs', 1n, '');
+    await k.kfd_pwrite(pid, file, Uint8Array.of(21), 0n);
+    await k.kfd_fsync(pid, file, false);
+    await k.kfd_close(pid, file);
+    const readPinned = async () => {
+      const fd = await open('/tmp/pinned/large', 0);
+      try {
+        return (await k.kfd_pread(pid, fd, 1, 0n))[0];
+      } finally {
+        await k.kfd_close(pid, fd);
+      }
+    };
+    assert.equal(await readPinned(), block[0]);
+    await k.sys_mount(pid, 'volume:secondary', '/tmp/pinned', 'cowfs', 33n, 'refresh');
+    assert.equal(await readPinned(), 21);
+    await k.sys_umount2(pid, '/tmp/pinned', 0);
 
-  const tx = transfer(send, { snapshot: '@', stream_fd: 1, archive: false });
-  const rx = transfer(receive, { target_volume: 'received', snapshot_name: 'saved', stream_fd: 0 });
-  let write = await tx.first;
-  let read = await rx.first;
-  let total = 0;
-  while (!write.result) {
-    assert.equal(read.read, 65536);
-    const bytes = Uint8Array.from(Buffer.from(write.write, 'base64'));
-    assert.ok(bytes.length > 0 && bytes.length <= read.read);
-    total += bytes.length;
-    [read, write] = await Promise.all([rx.advance(bytes), tx.advance(bytes.length)]);
+    const dir = await open('/tmp/secondary', 0o200000);
+    const transfer = (request, arg) => beginStorageTransfer(adapter =>
+      k.proc_cowfs_stream(pid, dir, request, JSON.stringify(arg), adapter));
+    const send = 0x54570209;
+    const receive = 0x5457020a;
+    const pending = transfer(receive, { stream_fd: 0 });
+    assert.equal((await pending.first).read, 65536);
+    await expectErrno(() => k.sys_mount(pid, '', '/tmp/secondary', 'cowfs', 33n, ''), 'EBUSY');
+    assert.equal((await pending.advance(new Uint8Array())).result.err.errno, 'EIO');
+
+    const tx = transfer(send, { snapshot: '@', stream_fd: 1, archive: false });
+    const rx = transfer(receive, { target_volume: 'received', snapshot_name: 'saved', stream_fd: 0 });
+    let write = await tx.first;
+    let read = await rx.first;
+    let total = 0;
+    while (!write.result) {
+      assert.equal(read.read, 65536);
+      const bytes = Uint8Array.from(Buffer.from(write.write, 'base64'));
+      assert.ok(bytes.length > 0 && bytes.length <= read.read);
+      total += bytes.length;
+      [read, write] = await Promise.all([rx.advance(bytes), tx.advance(bytes.length)]);
+    }
+    assert.ok(total > 65536);
+    assert.equal(write.result.ok.bytes_written, total);
+    read = await rx.advance(new Uint8Array());
+    assert.equal(read.result.ok.bytes_read, total);
+    assert.deepEqual((await store.getSnapshot('received', 'saved')).root, (await store.readHead('secondary')).root);
+    await k.kfd_close(pid, dir);
+
+    const held = await open('/tmp/secondary/large', 2);
+    await k.sys_umount2(pid, '/tmp/secondary', 2);
+    await k.sys_mount(pid, 'tmpfs', '/tmp/other', 'tmpfs', 0n, '');
+    await k.sys_umount2(pid, '/tmp/other', 0);
+    assert.equal(await k.kfd_pwrite(pid, held, Uint8Array.of(61), 0n), 1);
+    await k.kfd_fsync(pid, held, false);
+    await k.kfd_close(pid, held);
+    await k.sys_mount(pid, 'tmpfs', '/tmp/other', 'tmpfs', 0n, '');
+    await k.sys_umount2(pid, '/tmp/other', 0);
+
+    await mount();
+    const dirty = await open('/tmp/secondary/retry', 0o102);
+    await k.kfd_write(pid, dirty, Uint8Array.of(65));
+    await k.kfd_close(pid, dirty);
+    fail = true;
+    await expectErrno(() => k.sys_umount2(pid, '/tmp/secondary', 0), 'ENOSPC');
+    // Phase 4 Amutable layout mounts `/` strictly RO while `@var` on the root volume is RW.
+    await expectErrno(() => open('/shutdown-data', 0o102), 'EROFS');
+    const local = await open('/var/shutdown-data', 0o102);
+    await k.kfd_write(pid, local, Uint8Array.of(66));
+    await k.kfd_close(pid, local);
+    await assert.rejects(() => k.close_clean_root(), err => JSON.parse(err).errno === 'ENOSPC');
+    await k.sys_mount(pid, `volume:${mounted_root.volume_uuid}`, '/tmp/pinned', 'cowfs', 1n, 'subvol=@var');
+    const flushedFd = await open('/tmp/pinned/shutdown-data', 0);
+    try {
+      assert.deepEqual(await k.kfd_pread(pid, flushedFd, 1, 0n), Uint8Array.of(66));
+    } finally {
+      await k.kfd_close(pid, flushedFd);
+      await k.sys_umount2(pid, '/tmp/pinned', 0);
+    }
+    fail = false;
+    const closed = JSON.parse(await k.close_clean_root());
+    assert.equal(closed.clean, true);
+    const restored = await wasm.CowFsVolume.open_ro(store, 'secondary');
+    assert.deepEqual(await restored.read_file('/retry', null), Uint8Array.of(65));
+    await restored.close_clean();
+  } finally {
+    fail = false;
+    try {
+      await k.close_clean_root();
+    } catch {}
   }
-  assert.ok(total > 65536);
-  assert.equal(write.result.ok.bytes_written, total);
-  read = await rx.advance(new Uint8Array());
-  assert.equal(read.result.ok.bytes_read, total);
-  assert.deepEqual((await store.getSnapshot('received', 'saved')).root, (await store.readHead('secondary')).root);
-  await k.kfd_close(pid, dir);
-
-  const held = await open('/tmp/secondary/large', 2);
-  await k.sys_umount2(pid, '/tmp/secondary', 2);
-  await k.sys_mount(pid, 'tmpfs', '/tmp/other', 'tmpfs', 0n, '');
-  await k.sys_umount2(pid, '/tmp/other', 0);
-  assert.equal(await k.kfd_pwrite(pid, held, Uint8Array.of(61), 0n), 1);
-  await k.kfd_fsync(pid, held, false);
-  await k.kfd_close(pid, held);
-  await k.sys_mount(pid, 'tmpfs', '/tmp/other', 'tmpfs', 0n, '');
-  await k.sys_umount2(pid, '/tmp/other', 0);
-
-  await mount();
-  const dirty = await open('/tmp/secondary/retry', 0o102);
-  await k.kfd_write(pid, dirty, Uint8Array.of(65));
-  await k.kfd_close(pid, dirty);
-  fail = true;
-  await expectErrno(() => k.sys_umount2(pid, '/tmp/secondary', 0), 'ENOSPC');
-  const local = await open('/shutdown-data', 0o102);
-  await k.kfd_write(pid, local, Uint8Array.of(66));
-  await k.kfd_close(pid, local);
-  await assert.rejects(() => k.close_clean_root(), err => JSON.parse(err).errno === 'ENOSPC');
-  const flushed = await wasm.CowFsVolume.open_ro(store, mounted_root.volume_uuid);
-  assert.deepEqual(await flushed.read_file('/shutdown-data', null), Uint8Array.of(66));
-  await flushed.close_clean();
-  fail = false;
-  const closed = JSON.parse(await k.close_clean_root());
-  assert.equal(closed.clean, true);
-  const restored = await wasm.CowFsVolume.open_ro(store, 'secondary');
-  assert.deepEqual(await restored.read_file('/retry', null), Uint8Array.of(65));
-  await restored.close_clean();
 });

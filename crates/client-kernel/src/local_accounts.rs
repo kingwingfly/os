@@ -35,74 +35,23 @@ const SUDOERS_PATH: &str = "/etc/sudoers";
 /// `/usr/lib/os-release` (Phase 4 #135).
 pub(crate) const UNIFIED_OS_RELEASE: &str =
     "NAME=\"OS\"\nID=\"os\"\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n";
-// INTEGRATION SEAM (P4-B): swap `FIRST_BOOT_PASSWD` / `FIRST_BOOT_GROUP` / `FIRST_BOOT_SHADOW`
-// directly to `kernel::accounts::{DEFAULT_PASSWD, DEFAULT_GROUP, DEFAULT_SHADOW}` once
-// `p4-b-kernel` (`619e0b3`) merges.
-/// Root-only first-boot `/etc/passwd` (no pre-created `user:1000`; human accounts use `homectl`).
-pub(crate) const FIRST_BOOT_PASSWD: &str = "\
-root:x:0:0:root:/root:/bin/sh
-exportd:x:998:998:Export service:/nonexistent:/sbin/nologin
-nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin
-";
-/// Root-only first-boot `/etc/group`.
-pub(crate) const FIRST_BOOT_GROUP: &str = "\
-root:x:0:
-wheel:x:10:
-exportd:x:998:
-nogroup:x:65534:
-";
-/// Root-only first-boot `/etc/shadow`: passwordless `root::0:0:99999:7:::` for trusted local
-/// TTY/seat bootstrap only (never accepted for remote/cloud auth!).
-const FIRST_BOOT_SHADOW: &str = "\
-root::0:0:99999:7:::
-exportd:*:0:0:99999:7:::
-nobody:*:0:0:99999:7:::
-";
+/// Root-only first-boot `/etc/passwd`, `/etc/group`, and `/etc/shadow` (no pre-created
+/// `user:1000`; passwordless `root::0:0:99999:7:::` for trusted local TTY/seat bootstrap only).
+pub(crate) use kernel::accounts::{
+    DEFAULT_GROUP as FIRST_BOOT_GROUP, DEFAULT_PASSWD as FIRST_BOOT_PASSWD,
+};
+use kernel::accounts::DEFAULT_SHADOW as FIRST_BOOT_SHADOW;
 
-// INTEGRATION SEAM (P4-B): swap body to
-// `kernel::accounts::authenticate_local_bootstrap_at(fs, username, password, now_secs)`
-// once `p4-b-kernel` (`619e0b3`) merges.
 /// Authenticate a trusted local TTY/seat bootstrap login, permitting an empty password
 /// **strictly** when `uid == 0 && shadow.password_hash.is_empty()` and the account/password
-/// is unexpired at `now_secs`. Rejects non-empty passwords against passwordless root, locked
-/// hashes (`!`, `*`), expired accounts, and all non-root empty hashes. NEVER use for remote auth!
+/// is unexpired at `now_secs`. NEVER use for remote auth!
 pub(crate) fn authenticate_local_bootstrap_at(
     fs: &dyn AccountFs,
     username: &str,
     password: &str,
     now_secs: u64,
 ) -> Result<Identity, Error> {
-    let denied = || Error::because(Errno::EACCES, "invalid username or password");
-    let raw_pw = fs.read_file(PASSWD_PATH).map_err(|_| denied())?;
-    let passwd =
-        parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| denied())?).map_err(|_| denied())?;
-    let Some(pw_rec) = passwd.iter().find(|r| r.name == username) else {
-        return Err(denied());
-    };
-    if pw_rec.uid == 0 {
-        let raw_sh = fs.read_file(SHADOW_PATH).map_err(|_| denied())?;
-        let shadows = parse_shadow(std::str::from_utf8(&raw_sh).map_err(|_| denied())?)
-            .map_err(|_| denied())?;
-        let Some(row) = shadows.iter().find(|r| r.name == username) else {
-            return Err(denied());
-        };
-        if row.password_hash.is_empty() {
-            if !password.is_empty() {
-                return Err(denied());
-            }
-            let aging = row.aging();
-            let today = now_secs / 86_400;
-            if aging.is_account_expired(today) || aging.is_password_expired(today) {
-                return Err(denied());
-            }
-            let raw_gr = fs.read_file(GROUP_PATH).map_err(|_| denied())?;
-            let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| denied())?)
-                .map_err(|_| denied())?;
-            let (id, _, _) = identity_for_passwd(pw_rec, &groups);
-            return Ok(id);
-        }
-    }
-    LocalAccountStore::new().authenticate_at(fs, username, password, now_secs)
+    kernel::accounts::authenticate_local_bootstrap_at(fs, username, password, now_secs)
 }
 
 fn merge_tables_with_homed(
