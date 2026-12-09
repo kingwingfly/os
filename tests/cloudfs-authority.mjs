@@ -23,6 +23,7 @@ const TEST_BROWSER_PLACEMENT = JSON.stringify({
   instance_id: TEST_INSTANCE_ID,
   cgroup: '/',
   scope: { cloud_fs: true },
+  pin_provenance_v2: true,
 });
 
 function makeWorkerConfig(name, { adminPassword = randomUUID(), extraExports = {}, extraEnv = {}, assetsHandler } = {}) {

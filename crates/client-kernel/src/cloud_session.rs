@@ -521,7 +521,8 @@ impl Stage1BootAttempt {
             // fail closed with `EBUSY` and preserve both `/sysroot` and its backing handles.
             let mut owned = self.owned_mount_ids.clone();
             owned.insert(id);
-            match ns.borrow_mut().detach_subtree_if_owned(id, &owned) {
+            let detach_res = ns.borrow_mut().detach_subtree_if_owned(id, &owned);
+            match detach_res {
                 Ok(_detached) => {}
                 Err(Errno::EBUSY) => {
                     self.preserve_sysroot_on_cleanup = true;
@@ -13496,6 +13497,11 @@ mod stage1_validation_tests {
             assert_eq!(attempt.detach_sysroot_on_cleanup(&kns), Ok(()));
             assert!(!kns.borrow().contains_mount(sr_id));
             assert!(!kns.borrow().contains_mount(boot_id));
+            // R8-H2: Calling `detach_sysroot_on_cleanup` when `/sysroot` is already detached
+            // returns `Err(Errno::EINVAL)` without panicking on a live `RefMut` borrow, and leaves
+            // `preserve_sysroot_on_cleanup == false` so backing handles can still close cleanly.
+            assert_eq!(attempt.detach_sysroot_on_cleanup(&kns), Err(Errno::EINVAL));
+            assert!(!attempt.preserve_sysroot_on_cleanup);
             let closed = finalize_root_cowfs_on_cleanup(
                 false,
                 Rc::clone(&sr_cowfs),
@@ -13623,6 +13629,99 @@ mod stage1_validation_tests {
                 crate::ServiceMintKind::CloudControl,
             ),
             crate::CachedRemoteDecision::Reuse
+        );
+
+        // R8-H3: Under a `cloud_fs: true, volumes: false` session, intersecting with a pinned
+        // `{ cloud_fs: true, volumes: true, volume_ids: ["vol-a"] }` cap or request MUST fail
+        // symmetrically across `issued_scope_fits`, deferred `execs_of`, and parented `execs_of`.
+        let volumeless_session = RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            ..RemoteScope::default()
+        };
+        let pinned_req_a = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["vol-a".into()],
+            ..RemoteScope::default()
+        };
+        assert!(!crate::issued_scope_fits(
+            &volumeless_session,
+            Some(&pinned_req_a),
+            &volumeless_session,
+        ));
+        let mut r8_account = LocalAccount::default();
+        r8_account.uid = 1000;
+        let r8_id = r8_account.identity();
+        let volumeless_cs = crate::CloudSession {
+            cloud_user: "alice".into(),
+            cloud_uid: 1000,
+            cloud_gid: 1000,
+            cloud_groups: vec![1000],
+            local_uid: 1000,
+            login_generation: 1,
+            scope: volumeless_session.clone(),
+            page_token: "page-tok-r8-volumeless".into(),
+            signed_in_at: 100,
+            revoked: false,
+        };
+        assert_eq!(
+            crate::resolve_deferred_exec_cred(
+                r8_id.clone(),
+                Some(&volumeless_cs),
+                true,
+                false,
+                Some(&pinned_req_a),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EACCES
+        );
+        let parent_pinned = LocalCred {
+            identity: r8_id,
+            umask: 0o022,
+            remote: None,
+            cloud_access: true,
+            allowed_remote_scope: Some(pinned_req_a.clone()),
+        };
+        assert_eq!(
+            crate::resolve_parented_exec_cred(
+                parent_pinned,
+                Some(&pinned_req_a),
+                Some(&volumeless_cs),
+                true,
+                false,
+                Some(&pinned_req_a),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EACCES
+        );
+
+        // R8-H5: Raw `cs.scope` is validated against `scope_cap` in
+        // `decide_cached_remote_for_service` so a volume-less `scope_cap` + matching cached bearer
+        // under a volume-pinned session returns `Deny` (matching fresh `mint_for_service`).
+        let pinned_ct_session = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["vol-a".into()],
+            containers: true,
+            ..RemoteScope::default()
+        };
+        let ct_only_cap = RemoteScope {
+            containers: true,
+            volumes: false,
+            ..RemoteScope::default()
+        };
+        let ct_only_cred = mk_cred("tok-ct-only", ct_only_cap.clone(), false);
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &ct_only_cred,
+                false,
+                Some(&pinned_ct_session),
+                Some(&ct_only_cap),
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::Deny
         );
 
         // R7-H15: `validate_explicit_remote_against_ceiling` rejects malformed `volumes: false` +

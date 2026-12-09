@@ -104,6 +104,9 @@ if (IS_WORKER) {
   let kernel = null;
   let closingRuntime = false;
   let inFlightClosePromise = null;
+  const ONESHOT_DIRTY = Symbol('oneshot-dirty');
+  let pendingLocalOneshotEntry = null;
+  let oneshotWriteSeq = 0;
   const CLAIM_PENDING_BOOT = Symbol('pending-volume-claim');
   let pendingVolumeClaimUuid = null;
   let wasmBindgenCached = null;
@@ -463,6 +466,75 @@ if (IS_WORKER) {
     }
   }
 
+  // Phase 3 R8 (`R8-H6`): Keep non-isolated `/boot/loader/oneshot` synchronized across retryable
+  // close failures (`closingRuntime === true` with `runtime` still open) and in-flight closes, so
+  // retrying `reboot_with_boot_entry` with entry B (or clearing to default) never boots stale A.
+  async function syncLocalOneshotBeforeClose(targetOneshot) {
+    if (!targetOneshot && !pendingLocalOneshotEntry) return;
+    const waitedOnClose = Boolean(inFlightClosePromise);
+    while (inFlightClosePromise) {
+      try {
+        await inFlightClosePromise;
+      } catch {
+        // Retryable prior close failure retains `runtime` for oneshot update + close retry below.
+      }
+    }
+    if (targetOneshot) {
+      const activeRuntime = runtime;
+      if (!activeRuntime) {
+        if (
+          (pendingLocalOneshotEntry !== null && pendingLocalOneshotEntry !== targetOneshot)
+          || (waitedOnClose && pendingLocalOneshotEntry !== targetOneshot)
+        ) {
+          throw Object.assign(
+            new Error('Runtime already closed before writing /boot/loader/oneshot for requested boot entry.'),
+            { errno: 'EBUSY' },
+          );
+        }
+        return;
+      }
+      const seq = ++oneshotWriteSeq;
+      pendingLocalOneshotEntry = ONESHOT_DIRTY;
+      await activeRuntime.write_file(
+        '/boot/loader/oneshot',
+        new TextEncoder().encode(`${targetOneshot}\n`),
+        0o644,
+        true,
+      );
+      if (oneshotWriteSeq !== seq || runtime !== activeRuntime || inFlightClosePromise) {
+        throw Object.assign(
+          new Error('Runtime closed or changed concurrently while updating /boot/loader/oneshot.'),
+          { errno: 'EBUSY' },
+        );
+      }
+      pendingLocalOneshotEntry = targetOneshot;
+    } else if (pendingLocalOneshotEntry) {
+      const activeRuntime = runtime;
+      if (!activeRuntime || typeof activeRuntime.unlink !== 'function') {
+        throw Object.assign(
+          new Error('Stale /boot/loader/oneshot entry cannot be cleared before rebooting default entry.'),
+          { errno: 'EBUSY' },
+        );
+      }
+      const seq = ++oneshotWriteSeq;
+      pendingLocalOneshotEntry = ONESHOT_DIRTY;
+      try {
+        await activeRuntime.unlink('/boot/loader/oneshot');
+      } catch (err) {
+        if (err?.errno !== 'ENOENT' && !/\bENOENT\b/.test(String(err?.message ?? err))) {
+          throw err;
+        }
+      }
+      if (oneshotWriteSeq !== seq || runtime !== activeRuntime || inFlightClosePromise) {
+        throw Object.assign(
+          new Error('Runtime closed or changed concurrently while clearing /boot/loader/oneshot.'),
+          { errno: 'EBUSY' },
+        );
+      }
+      pendingLocalOneshotEntry = null;
+    }
+  }
+
   async function ensureClosedForReboot() {
     if (inFlightClosePromise || kernel || runtime) {
       const outcome = await closeActiveRuntime();
@@ -766,6 +838,7 @@ if (IS_WORKER) {
           if (globalThis.crossOriginIsolated) {
             result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs, { expectVolumeClaim });
           } else {
+            await syncLocalOneshotBeforeClose('');
             await ensureClosedForReboot();
             pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
@@ -784,6 +857,7 @@ if (IS_WORKER) {
               lastBootArgs.initramfsDescText ?? undefined,
               lastBootArgs.initramfsSigText ?? undefined,
             );
+            pendingLocalOneshotEntry = null;
             result = {
               status: runtime.status(),
               // Never mark a release healthy without real PID 1 readiness (Codex Finding #10).
@@ -819,6 +893,7 @@ if (IS_WORKER) {
           if (globalThis.crossOriginIsolated) {
             result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, lastBootArgs, { expectVolumeClaim });
           } else {
+            await syncLocalOneshotBeforeClose('');
             await ensureClosedForReboot();
             pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
@@ -837,6 +912,7 @@ if (IS_WORKER) {
               lastBootArgs.initramfsDescText ?? undefined,
               lastBootArgs.initramfsSigText ?? undefined,
             );
+            pendingLocalOneshotEntry = null;
             result = {
               status: runtime.status(),
               bootHealthy: false,
@@ -891,14 +967,7 @@ if (IS_WORKER) {
                 { errno: 'EOPNOTSUPP' },
               );
             }
-            if (runtime && !closingRuntime && rawEntry) {
-              await runtime.write_file(
-                '/boot/loader/oneshot',
-                new TextEncoder().encode(`${stripLocalPrefix(rawEntry)}\n`),
-                0o644,
-                true,
-              );
-            }
+            await syncLocalOneshotBeforeClose(rawEntry ? stripLocalPrefix(rawEntry) : '');
             await ensureClosedForReboot();
             pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
@@ -917,6 +986,7 @@ if (IS_WORKER) {
               lastBootArgs.initramfsDescText ?? undefined,
               lastBootArgs.initramfsSigText ?? undefined,
             );
+            pendingLocalOneshotEntry = null;
             result = {
               status: runtime.status(),
               bootHealthy: false,

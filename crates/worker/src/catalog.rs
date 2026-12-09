@@ -6395,6 +6395,26 @@ fn parse_scope_str(raw: &str) -> Option<CatalogScope> {
     }
 }
 
+/// Pre-body authorization predicate for `POST /api/cloud/catalog/verify-backing` (`R8-H1`,
+/// `#1249`/`#1250`). Permits explicitly `volume_ids`-pinned callers (`volumes == true`, no
+/// namespace/sysroot pin, and not `volume_pin_restricted`) past the pre-body gate so
+/// [`prepare_verify_backing_preflight_db`] can enforce exact `body.volume_id` membership.
+pub(crate) fn caller_allows_verify_backing_pre_body(caller: &ApiCaller) -> bool {
+    if is_guest_id(caller.uid) || caller.machine_credential() || caller.forced_ro() {
+        return false;
+    }
+    if !caller.has_narrow_resource_pin() {
+        return true;
+    }
+    caller.pinned_ns().is_none()
+        && caller.pinned_sr().is_none()
+        && !caller.is_volume_pin_restricted()
+        && caller
+            .scope
+            .as_ref()
+            .is_some_and(|sc| sc.volumes && !sc.volume_ids.is_empty())
+}
+
 /// Authorize caller and normalize a read-only `POST /api/cloud/catalog/verify-backing` preflight
 /// request into a `CatalogVerifyBackingRequest` for `STORAGE` DO.
 pub(crate) fn prepare_verify_backing_preflight_db(
@@ -7203,11 +7223,7 @@ pub(crate) async fn handle_top_route(
                     expected_uid,
                 ) {
                     Ok(Some(c)) => {
-                        if is_guest_id(c.uid)
-                            || c.machine_credential()
-                            || c.forced_ro()
-                            || c.has_narrow_resource_pin()
-                        {
+                        if !caller_allows_verify_backing_pre_body(&c) {
                             Err(Reply::error(
                                 "Credential scope does not permit catalog backing verification",
                                 403,
@@ -13285,5 +13301,70 @@ pub(super) mod tests {
             .status,
             403
         );
+
+        // R8-H1 (#1249/#1250): Verify HTTP pre-body auth gate predicate admits unpinned cookies,
+        // stripped `CloudControl` tokens, and explicit positive `volume_ids` desktop `Volumes`
+        // tokens (so `prepare_verify_backing_preflight_db` can enforce exact `body.volume_id`),
+        // while rejecting `pinned_ns`, `pinned_sr`, `volume_pin_restricted`, malformed
+        // `!volumes && !volume_ids.is_empty()`, `forced_ro`, machine, and guest callers pre-body.
+        assert!(caller_allows_verify_backing_pre_body(&alice));
+        assert!(caller_allows_verify_backing_pre_body(&desktop_vol_alice));
+        let make_browser_cred = |scope: &RemoteScope, volume_pin_restricted: bool| {
+            let placement = serde_json::json!({
+                "kind": "browser",
+                "instance_id": "inst-test",
+                "cgroup": "/user.slice",
+                "scope": scope,
+                "volume_pin_restricted": volume_pin_restricted,
+                "pin_provenance_v2": true,
+            })
+            .to_string();
+            serde_json::from_value::<crate::creds::Credential>(serde_json::json!({
+                "token": "tok-hash",
+                "ns": "session.test",
+                "pid": 0,
+                "uid": alice.uid,
+                "gid": alice.uid,
+                "groups": "",
+                "umask": 18,
+                "started": 1,
+                "generation": null,
+                "cloud_access": 2,
+                "placement": placement,
+                "owner": "session.test",
+            }))
+            .expect("valid browser credential json")
+        };
+        let mut probe = desktop_vol_alice;
+        let base_scope = probe.scope.clone().unwrap();
+        probe.cred = Some(make_browser_cred(&base_scope, false));
+        assert!(!probe.is_volume_pin_restricted());
+        assert!(caller_allows_verify_backing_pre_body(&probe));
+        probe.cred = Some(make_browser_cred(&base_scope, true));
+        assert!(probe.is_volume_pin_restricted());
+        assert!(!caller_allows_verify_backing_pre_body(&probe));
+        probe.cred = None;
+
+        probe.scope.as_mut().unwrap().namespace_id = Some("ns:acme:default".into());
+        assert!(!caller_allows_verify_backing_pre_body(&probe));
+        probe.scope.as_mut().unwrap().namespace_id = None;
+
+        probe.scope.as_mut().unwrap().sysroot_id = Some("sr:acme:default:src".into());
+        assert!(!caller_allows_verify_backing_pre_body(&probe));
+        probe.scope.as_mut().unwrap().sysroot_id = None;
+
+        probe.scope.as_mut().unwrap().volumes = false;
+        assert!(!caller_allows_verify_backing_pre_body(&probe));
+        probe.scope.as_mut().unwrap().volume_ids.clear();
+        assert!(
+            caller_allows_verify_backing_pre_body(&probe),
+            "unpinned CloudControl token (volumes=false, volume_ids=[]) passes pre-body gate"
+        );
+        probe.scope = Some(base_scope);
+
+        probe.scope.as_mut().unwrap().sysroot_ro = true;
+        assert!(!caller_allows_verify_backing_pre_body(&probe));
+        probe.scope.as_mut().unwrap().sysroot_ro = false;
+        assert!(caller_allows_verify_backing_pre_body(&probe));
     }
 }

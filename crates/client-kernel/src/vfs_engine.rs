@@ -6907,14 +6907,14 @@ impl Kernel {
                     let narrowed = kernel::proc_table::intersect_remote_scope(&eff_cap, &scope);
                     if !eff_cap.contains(&scope)
                         || !eff_cap.contains(&narrowed)
-                        || !eff_cap.preserves_volume_pin_for_control(&scope, &narrowed)
+                        || !crate::intersection_preserves_volume_pin(&eff_cap, &scope, &narrowed)
                     {
                         return Err(map_errno(Errno::EPERM));
                     }
                 }
                 if let Some(cs) = st.cloud_session.as_ref().filter(|cs| !cs.revoked) {
                     let narrowed = kernel::proc_table::intersect_remote_scope(&cs.scope, &scope);
-                    if !cs.scope.preserves_volume_pin_for_control(&scope, &narrowed) {
+                    if !crate::intersection_preserves_volume_pin(&cs.scope, &scope, &narrowed) {
                         return Err(map_errno(Errno::EPERM));
                     }
                 }

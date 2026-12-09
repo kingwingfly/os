@@ -1963,7 +1963,19 @@ impl LocalProcessTable {
             let old_token = proc.cred.remote.as_ref().map(|r| r.token.clone());
             proc.cred.cloud_access &= effective.cloud_fs;
             let clear_remote = proc.cred.remote.as_ref().is_some_and(|rem| {
-                (rem.cloud_access && !effective.cloud_fs) || !effective.contains(&rem.scope)
+                let narrowed = intersect_remote_scope(&effective, &rem.scope);
+                (rem.cloud_access && !effective.cloud_fs)
+                    || !effective.contains(&rem.scope)
+                    || !effective.preserves_volume_pin_for_control(&rem.scope, &narrowed)
+                    || (!effective.volume_ids.is_empty()
+                        && !(rem.scope.volumes && !rem.scope.volume_ids.is_empty())
+                        && (rem.scope.cloud_fs
+                            || rem.scope.registry_pull
+                            || rem.scope.registry_push
+                            || rem.scope.containers
+                            || rem.scope.relay
+                            || !rem.scope.devices.is_empty()
+                            || rem.scope.has_cluster()))
             });
             if clear_remote || effective.is_empty() {
                 proc.cred.remote = None;
@@ -4180,5 +4192,39 @@ mod tests {
         assert!(!p_cap.has_net());
         assert_eq!(p_cap.ro_volume_ids, vec!["vol-esp".to_string()]);
         assert!(!t.is_refresh_pending(p));
+
+        // R8-H4: Installing a positive `volume_ids` pin via `set_remote_scope_cap` MUST clear and
+        // return for revocation an already-cached unpinned `volumes: false, cloud_fs: true` bearer.
+        let mut pin_cred = LocalCred::local_only(id(1000), 0o022);
+        pin_cred.cloud_access = true;
+        pin_cred.remote = Some(RemoteCredRef {
+            token: "tok-unpinned-ctrl".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "inst-1".into(),
+            lineage: "lin-1".into(),
+            cloud_access: true,
+            scope: RemoteScope {
+                cloud_fs: true,
+                volumes: false,
+                ..RemoteScope::default()
+            },
+        });
+        let pin_pid = t
+            .spawn(SpawnSpec::new("/usr/bin/pin-test", pin_cred, "host-a"), 14)
+            .unwrap()
+            .pid;
+        let pinned_cap = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["vol-a".into()],
+            ..RemoteScope::default()
+        };
+        let revoked = t
+            .set_remote_scope_cap("host-a", pin_pid, pinned_cap)
+            .unwrap();
+        assert_eq!(revoked, vec!["tok-unpinned-ctrl".to_string()]);
+        assert!(t.proc(pin_pid).unwrap().cred.remote.is_none());
     }
 }

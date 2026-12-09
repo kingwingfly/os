@@ -6768,7 +6768,13 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
             return v;
           },
           async mkdir() { dataCallCount += 1; },
-          async unlink() { dataCallCount += 1; },
+          async unlink(path) {
+            if (path === '/boot/loader/oneshot') {
+              espOneshot = null;
+              return;
+            }
+            dataCallCount += 1;
+          },
           async stat() { dataCallCount += 1; return { mode: 0o644 }; },
           async statfs() { dataCallCount += 1; return { blocks: 1 }; },
           async readdir() { dataCallCount += 1; return []; },
@@ -7437,5 +7443,76 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       assert.equal(claimRetryEnv.activeLeases.has(leakedUuid), false);
       assert.equal(claimRetryEnv.getTerminateCount(), 1);
     }
+
+    // (f) R8-H6: Non-isolated `reboot_with_boot_entry` retry after failed / `{ closed: false }`
+    //     close MUST overwrite `/boot/loader/oneshot` with the newly requested entry (and unlink on
+    //     empty entry), never silently booting the stale first entry.
+    for (const failKind of ['throw', 'deferred']) {
+      let failFirst = true;
+      const oneshotEnv = launchStandalonePair({
+        isolated: false,
+        initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+        onCloseHook: async () => {
+          if (failFirst) {
+            failFirst = false;
+            if (failKind === 'throw') throw Object.assign(new Error('flush failed'), { errno: 'EIO' });
+            return { closed: false, reason: 'busy' };
+          }
+          return { closed: true, pruned: false };
+        },
+      });
+      await oneshotEnv.api.ready;
+      await assert.rejects(
+        () => oneshotEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:first.conf' }),
+        err => (failKind === 'throw' ? err?.errno === 'EIO' : err?.errno === 'EBUSY'),
+      );
+      // Public data RPCs remain blocked while `closingRuntime === true`.
+      await assert.rejects(
+        () => oneshotEnv.api.writeFile('/etc/blocked-during-retry', 'no'),
+        err => err?.errno === 'ENODEV',
+      );
+      // Retry choosing `second.conf` MUST overwrite `first.conf` before closing and boot `second.conf`.
+      await oneshotEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' });
+      assert.equal(oneshotEnv.bootLog.length, 2);
+      assert.equal(
+        oneshotEnv.bootLog[1].oneshot,
+        'second.conf',
+        `R8-H6 (${failKind}): retry must overwrite /boot/loader/oneshot with second.conf`,
+      );
+      // Also verify retrying with empty bootEntry after a failed close clears stale oneshot.
+      failFirst = true;
+      await assert.rejects(
+        () => oneshotEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:stale.conf' }),
+        err => (failKind === 'throw' ? err?.errno === 'EIO' : err?.errno === 'EBUSY'),
+      );
+      await oneshotEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: '' });
+      assert.equal(oneshotEnv.bootLog.length, 3);
+      assert.equal(
+        oneshotEnv.bootLog[2].oneshot,
+        null,
+        `R8-H6 (${failKind}): empty bootEntry retry must clear stale /boot/loader/oneshot`,
+      );
+    }
+
+    // (f2) R8-H6: If an in-flight close completes (`runtime === null`) before `second.conf` can be
+    //      written, `reboot_with_boot_entry('second.conf')` fails closed with `EBUSY`.
+    const raceGate = deferred();
+    const raceEnv = launchStandalonePair({
+      isolated: false,
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6-race', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      onCloseHook: async () => {
+        await raceGate.promise;
+        return { closed: true, pruned: false };
+      },
+    });
+    await raceEnv.api.ready;
+    const closeP = raceEnv.callWorkerDirect('close_clean_with_prune', {});
+    await flushMicrotasks();
+    const staleBootP = raceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' });
+    await flushMicrotasks();
+    raceGate.resolve();
+    await closeP;
+    await assert.rejects(() => staleBootP, err => err?.errno === 'EBUSY');
+    assert.equal(raceEnv.bootLog.length, 1, 'R8-H6 race: must NOT boot default after runtime closed pre-oneshot');
   });
 });

@@ -478,7 +478,7 @@ pub(crate) fn issued_scope_fits(
                 return false;
             }
             let eff = kernel::proc_table::intersect_remote_scope(session, cap);
-            if !session.preserves_volume_pin_for_control(cap, &eff) {
+            if !intersection_preserves_volume_pin(session, cap, &eff) {
                 return false;
             }
             eff
@@ -486,7 +486,22 @@ pub(crate) fn issued_scope_fits(
         None => session.clone(),
     };
     let narrowed = allowed.attenuate(issued);
-    narrowed == *issued && allowed.preserves_volume_pin_for_control(issued, &narrowed)
+    narrowed == *issued && intersection_preserves_volume_pin(&allowed, issued, &narrowed)
+}
+
+/// Symmetric positive `volume_ids` pin-preservation guard for browser/client-kernel scope
+/// intersections (`#134` R6-H12 / R7-H14 / R8-H3). Rejects clearing either operand's non-empty
+/// positive `volume_ids` pin while control-plane or registry capabilities remain (browser
+/// `MintServiceCred` tokens carry no parent-derived `volume_pin_restricted` bit).
+pub(crate) fn intersection_preserves_volume_pin(
+    a: &RemoteScope,
+    b: &RemoteScope,
+    effective: &RemoteScope,
+) -> bool {
+    a.preserves_volume_pin_for_control(b, effective)
+        && b.preserves_volume_pin_for_control(a, effective)
+        && !drops_positive_volume_pin_with_control_caps(a, effective)
+        && !drops_positive_volume_pin_with_control_caps(b, effective)
 }
 
 /// Returns `true` when attenuating `parent` into `child` erases a non-empty positive `volume_ids`
@@ -543,8 +558,7 @@ pub(crate) fn validate_explicit_remote_against_ceiling(
         let normalized = kernel::proc_table::intersect_remote_scope(cap, rem_scope);
         if !cap.contains(rem_scope)
             || !cap.contains(&normalized)
-            || !cap.preserves_volume_pin_for_control(rem_scope, &normalized)
-            || drops_positive_volume_pin_with_control_caps(cap, &normalized)
+            || !intersection_preserves_volume_pin(cap, rem_scope, &normalized)
         {
             return Err(Error::because(
                 Errno::EACCES,
@@ -587,9 +601,7 @@ pub(crate) fn resolve_parented_exec_cred(
         let active_cs = cloud_session.filter(|cs| !cs.revoked);
         if let Some(cap) = parent_eff_cap {
             let narrowed = kernel::proc_table::intersect_remote_scope(cap, req_scope);
-            if !cap.preserves_volume_pin_for_control(req_scope, &narrowed)
-                || drops_positive_volume_pin_with_control_caps(cap, &narrowed)
-            {
+            if !intersection_preserves_volume_pin(cap, req_scope, &narrowed) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "cannot drop positive volume_ids pin while retaining control-plane capabilities",
@@ -598,13 +610,20 @@ pub(crate) fn resolve_parented_exec_cred(
         }
         if let Some(cs) = active_cs {
             let session_base = match parent_eff_cap {
-                Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
+                Some(cap) => {
+                    let base = kernel::proc_table::intersect_remote_scope(&cs.scope, cap);
+                    if !intersection_preserves_volume_pin(&cs.scope, cap, &base) {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                        ));
+                    }
+                    base
+                }
                 None => cs.scope.clone(),
             };
             let narrowed_s = kernel::proc_table::intersect_remote_scope(&session_base, req_scope);
-            if !session_base.preserves_volume_pin_for_control(req_scope, &narrowed_s)
-                || drops_positive_volume_pin_with_control_caps(&session_base, &narrowed_s)
-            {
+            if !intersection_preserves_volume_pin(&session_base, req_scope, &narrowed_s) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "cannot drop positive volume_ids pin while retaining control-plane capabilities",
@@ -613,9 +632,7 @@ pub(crate) fn resolve_parented_exec_cred(
         }
         if let Some(ref rem) = c.remote {
             let narrowed_r = kernel::proc_table::intersect_remote_scope(&rem.scope, req_scope);
-            if !rem.scope.preserves_volume_pin_for_control(req_scope, &narrowed_r)
-                || drops_positive_volume_pin_with_control_caps(&rem.scope, &narrowed_r)
-            {
+            if !intersection_preserves_volume_pin(&rem.scope, req_scope, &narrowed_r) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "cannot drop positive volume_ids pin while retaining control-plane capabilities",
@@ -627,7 +644,14 @@ pub(crate) fn resolve_parented_exec_cred(
             None => req_scope.clone(),
         };
         if let Some(cs) = active_cs {
-            applied = kernel::proc_table::intersect_remote_scope(&cs.scope, &applied);
+            let next = kernel::proc_table::intersect_remote_scope(&cs.scope, &applied);
+            if !intersection_preserves_volume_pin(&cs.scope, &applied, &next) {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                ));
+            }
+            applied = next;
         }
         if !parent_had_cloud && !parent_had_table_cap {
             applied = kernel::proc_table::intersect_remote_scope(&applied, &RemoteScope::default());
@@ -638,8 +662,7 @@ pub(crate) fn resolve_parented_exec_cred(
             let narrowed = kernel::proc_table::intersect_remote_scope(&applied, &rem.scope);
             !applied.is_empty()
                 && applied.contains(&rem.scope)
-                && applied.preserves_volume_pin_for_control(&rem.scope, &narrowed)
-                && !drops_positive_volume_pin_with_control_caps(&applied, &rem.scope)
+                && intersection_preserves_volume_pin(&applied, &rem.scope, &narrowed)
                 && (!rem.cloud_access || c.cloud_access)
                 && (c.cloud_access || rem.scope.has_net() || rem.scope.has_overlay())
         });
@@ -687,9 +710,7 @@ pub(crate) fn resolve_deferred_exec_cred(
         let active_cs = cloud_session.filter(|cs| !cs.revoked);
         let mut applied = if let Some(cs) = active_cs {
             let eff = cs.scope.attenuate(req_scope);
-            if !cs.scope.preserves_volume_pin_for_control(req_scope, &eff)
-                || drops_positive_volume_pin_with_control_caps(&cs.scope, &eff)
-            {
+            if !intersection_preserves_volume_pin(&cs.scope, req_scope, &eff) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "cannot drop positive volume_ids pin while retaining control-plane capabilities",
@@ -809,43 +830,64 @@ pub(crate) enum CachedRemoteDecision {
 pub(crate) fn decide_cached_remote_for_service(
     cached: &RemoteCredRef,
     cached_stripped_for_cloud_control: bool,
-    session_effective_scope: Option<&RemoteScope>,
+    session_scope: Option<&RemoteScope>,
     scope_cap: Option<&RemoteScope>,
     kind: ServiceMintKind,
 ) -> CachedRemoteDecision {
     if validate_remote_scope_well_formed(&cached.scope).is_err() {
         return CachedRemoteDecision::Deny;
     }
+    // R8-H5 (#134): Compute `session_effective_scope` from raw `cs.scope` here and enforce
+    // symmetric volume-pin preservation identically to the fresh-mint path in `mint_for_service`,
+    // so a volume-less `scope_cap` under a volume-pinned session can never bypass strip provenance.
+    let session_effective_scope = match (session_scope, scope_cap) {
+        (Some(raw), Some(cap)) => {
+            if validate_remote_scope_well_formed(cap).is_err() {
+                return CachedRemoteDecision::Deny;
+            }
+            let eff = kernel::proc_table::intersect_remote_scope(raw, cap);
+            if !intersection_preserves_volume_pin(raw, cap, &eff) {
+                return CachedRemoteDecision::Deny;
+            }
+            Some(eff)
+        }
+        (Some(raw), None) => Some(raw.clone()),
+        (None, _) => None,
+    };
     let cap_ok = scope_cap.is_none_or(|cap| {
+        if validate_remote_scope_well_formed(cap).is_err() {
+            return false;
+        }
         let narrowed = cap.attenuate(&cached.scope);
-        narrowed == cached.scope
-            && cap.preserves_volume_pin_for_control(&cached.scope, &narrowed)
-            && !drops_positive_volume_pin_with_control_caps(cap, &cached.scope)
+        narrowed == cached.scope && intersection_preserves_volume_pin(cap, &cached.scope, &narrowed)
     });
     if !cap_ok {
         return CachedRemoteDecision::Deny;
     }
     let strip_for_control = matches!(kind, ServiceMintKind::CloudControl)
         && session_effective_scope
+            .as_ref()
             .is_some_and(|s| should_strip_volume_pin_for_cloud_control(s, scope_cap));
     // R5-H14 (#134): Strip `volume_ids` for `CloudControl` ONLY when the cached credential
     // represents the FULL eligible session scope. An explicitly narrowed per-process `volume_ids`
     // allowlist (even when the process has no separate `scope_cap`) MUST keep its pin intact!
     let can_strip_existing = strip_for_control
-        && session_effective_scope.is_some_and(|eff| {
+        && session_effective_scope.as_ref().is_some_and(|eff| {
             cached.cloud_access == eff.cloud_fs && scope_matches_effective(&cached.scope, eff)
         });
     let ok = match kind {
         ServiceMintKind::CloudFs => cached.cloud_access,
         ServiceMintKind::CloudControl => {
-            // R7-H14 (#134): Disallow reusing pure `net`/`overlay` transport tokens as
+            // R7-H14 / R8-H5 (#134): Disallow reusing pure `net`/`overlay` transport tokens as
             // `CloudControl`, AND require recorded `stripped_control_tokens` provenance whenever
-            // reusing a volume-less token under a volume-pinned session.
-            let unpinned_without_strip_provenance = session_effective_scope.is_some_and(|eff| {
-                !eff.volume_ids.is_empty()
-                    && !(cached.scope.volumes && !cached.scope.volume_ids.is_empty())
-                    && !(cached_stripped_for_cloud_control && strip_for_control)
-            });
+            // reusing a volume-less token under a volume-pinned raw session or effective scope.
+            let has_volume_pin = session_scope.is_some_and(|raw| !raw.volume_ids.is_empty())
+                || session_effective_scope
+                    .as_ref()
+                    .is_some_and(|eff| !eff.volume_ids.is_empty());
+            let unpinned_without_strip_provenance = has_volume_pin
+                && !(cached.scope.volumes && !cached.scope.volume_ids.is_empty())
+                && !(cached_stripped_for_cloud_control && strip_for_control);
             is_cloud_control_eligible(&cached.scope)
                 && !unpinned_without_strip_provenance
                 && (!can_strip_existing
@@ -865,7 +907,7 @@ pub(crate) fn decide_cached_remote_for_service(
     if ok {
         return CachedRemoteDecision::Reuse;
     }
-    let Some(eff) = session_effective_scope else {
+    let Some(ref eff) = session_effective_scope else {
         return CachedRemoteDecision::Deny;
     };
     if !can_transition_control_strip_cache(
@@ -981,11 +1023,13 @@ pub(crate) async fn mint_for_service(
             s.cloud_root_active,
         )
     };
-    let session_effective_scope = cloud_session.as_ref().filter(|cs| !cs.revoked).map(|cs| {
-        match &scope_cap {
-            Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
-            None => cs.scope.clone(),
-        }
+    let raw_session_scope = cloud_session
+        .as_ref()
+        .filter(|cs| !cs.revoked)
+        .map(|cs| &cs.scope);
+    let session_effective_scope = raw_session_scope.map(|raw| match &scope_cap {
+        Some(cap) => kernel::proc_table::intersect_remote_scope(raw, cap),
+        None => raw.clone(),
     });
     let mut strip_for_control = matches!(kind, ServiceMintKind::CloudControl)
         && session_effective_scope
@@ -996,7 +1040,7 @@ pub(crate) async fn mint_for_service(
         match decide_cached_remote_for_service(
             &rem,
             existing_stripped,
-            session_effective_scope.as_ref(),
+            raw_session_scope,
             scope_cap.as_ref(),
             kind,
         ) {
@@ -1041,7 +1085,7 @@ pub(crate) async fn mint_for_service(
         Some(cap) => {
             validate_remote_scope_well_formed(cap)?;
             let eff = kernel::proc_table::intersect_remote_scope(&cs.scope, cap);
-            if !cs.scope.preserves_volume_pin_for_control(cap, &eff) {
+            if !intersection_preserves_volume_pin(&cs.scope, cap, &eff) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "service scope cannot drop positive volume_ids pin while retaining control-plane capabilities",
@@ -1235,8 +1279,7 @@ pub(crate) async fn mint_for_service(
                                 .and_then(|()| {
                                     let eff =
                                         kernel::proc_table::intersect_remote_scope(&cs.scope, cap);
-                                    cs.scope
-                                        .preserves_volume_pin_for_control(cap, &eff)
+                                    intersection_preserves_volume_pin(&cs.scope, cap, &eff)
                                         .then_some(eff)
                                 }),
                             None => Some(cs.scope.clone()),
@@ -3918,7 +3961,17 @@ impl Kernel {
         };
         validate_remote_scope_well_formed(&requested_scope).map_err(fail)?;
         let unattenuated_session_eff = match &scope_cap {
-            Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
+            Some(cap) => {
+                validate_remote_scope_well_formed(cap).map_err(fail)?;
+                let eff = kernel::proc_table::intersect_remote_scope(&cs.scope, cap);
+                if !intersection_preserves_volume_pin(&cs.scope, cap, &eff) {
+                    return Err(fail(Error::because(
+                        Errno::EACCES,
+                        "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                    )));
+                }
+                eff
+            }
             None => cs.scope.clone(),
         };
         let session_capped =
@@ -3933,15 +3986,13 @@ impl Kernel {
                 "service cloud_scope forbids requested remote access",
             )));
         }
-        // R6-H12 / R7-H14 (#134): Reject attenuations that erase a non-empty positive `volume_ids`
-        // pin (via `volumes = false` or disjoint `volume_ids`) while retaining control-plane caps.
-        if !unattenuated_session_eff
-            .preserves_volume_pin_for_control(&requested_scope, &effective_scope)
-            || drops_positive_volume_pin_with_control_caps(
-                &unattenuated_session_eff,
-                &effective_scope,
-            )
-        {
+        // R6-H12 / R7-H14 / R8-H3 (#134): Reject attenuations that erase a non-empty positive
+        // `volume_ids` pin from either side while retaining control-plane or registry caps.
+        if !intersection_preserves_volume_pin(
+            &unattenuated_session_eff,
+            &requested_scope,
+            &effective_scope,
+        ) {
             return Err(fail(Error::because(
                 Errno::EACCES,
                 "cannot drop positive volume_ids pin while retaining control-plane capabilities",
@@ -5053,13 +5104,9 @@ impl Kernel {
                 let req_scope = explicit_scope.unwrap();
                 let req_policy_epoch = req_scope.policy_epoch;
                 let effective_scope = cs.scope.attenuate(&req_scope);
-                // R7-H14 (#134): Reject eager `execs_of` scope requests that erase a non-empty
-                // positive `volume_ids` pin while retaining control-plane capabilities.
-                if !cs
-                    .scope
-                    .preserves_volume_pin_for_control(&req_scope, &effective_scope)
-                    || drops_positive_volume_pin_with_control_caps(&cs.scope, &effective_scope)
-                {
+                // R7-H14 / R8-H3 (#134): Reject eager `execs_of` scope intersections that erase a
+                // non-empty positive `volume_ids` pin from either side while retaining control caps.
+                if !intersection_preserves_volume_pin(&cs.scope, &req_scope, &effective_scope) {
                     Err(Error::because(
                         Errno::EACCES,
                         "cannot drop positive volume_ids pin while retaining control-plane capabilities",

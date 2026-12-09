@@ -497,44 +497,50 @@ impl RemoteScope {
         self.devices.iter().any(|d| d == driver)
     }
 
-    /// Returns `true` when deriving `effective` from `self` with `requested` does NOT erase a
-    /// non-empty positive `volume_ids` pin (via `volumes: false` or disjoint `volume_ids`) while
-    /// retaining control-plane capabilities (`R6-H12`). A pure single exact-repo OCI registry
-    /// transport scope (`!cloud_fs && !volumes && registry_repos.len() == 1` without `*`) is
-    /// permitted strictly when the server records a monotonic `volume_pin_restricted` bit so
-    /// `has_narrow_resource_pin()` stays enforced on control-plane routes.
+    /// Returns `true` when intersecting `self` and `requested` into `effective` does NOT erase a
+    /// non-empty positive `volume_ids` pin from either side (via `volumes: false` or disjoint
+    /// `volume_ids`) while retaining control-plane capabilities (`R6-H12`, `R8-H3`). A pure single
+    /// exact-repo OCI registry transport scope (`!cloud_fs && !volumes && registry_repos.len() == 1`
+    /// without `*`) is permitted strictly when the server records a monotonic
+    /// `volume_pin_restricted` bit so `has_narrow_resource_pin()` stays enforced on control-plane
+    /// routes.
     pub fn preserves_volume_pin_for_control(
         &self,
         requested: &RemoteScope,
         effective: &RemoteScope,
     ) -> bool {
-        if self.volume_ids.is_empty() || !effective.volume_ids.is_empty() {
-            return true;
-        }
-        // Disjoint positive volume_ids intersection collapsed to empty: always reject.
-        if requested.volumes && !requested.volume_ids.is_empty() {
-            return false;
-        }
-        if effective.cloud_fs
-            || effective.containers
-            || effective.relay
-            || !effective.devices.is_empty()
-            || effective.cluster_read
-            || effective.cluster_write
-            || effective.cluster_watch
-            || effective.cluster_lease
-            || effective.cluster_compact
-        {
-            return false;
-        }
-        if effective.registry_pull || effective.registry_push {
-            let single_exact_repo = effective.registry_repos.len() == 1
-                && !effective.registry_repos[0].contains('*');
-            if !single_exact_repo {
+        fn one_way(pin_side: &RemoteScope, other: &RemoteScope, effective: &RemoteScope) -> bool {
+            if pin_side.volume_ids.is_empty()
+                || (effective.volumes && !effective.volume_ids.is_empty())
+            {
+                return true;
+            }
+            // Disjoint positive volume_ids intersection collapsed to empty: always reject.
+            if other.volumes && !other.volume_ids.is_empty() {
                 return false;
             }
+            if effective.cloud_fs
+                || effective.containers
+                || effective.relay
+                || !effective.devices.is_empty()
+                || effective.cluster_read
+                || effective.cluster_write
+                || effective.cluster_watch
+                || effective.cluster_lease
+                || effective.cluster_compact
+            {
+                return false;
+            }
+            if effective.registry_pull || effective.registry_push {
+                let single_exact_repo = effective.registry_repos.len() == 1
+                    && !effective.registry_repos[0].contains('*');
+                if !single_exact_repo {
+                    return false;
+                }
+            }
+            true
         }
-        true
+        one_way(self, requested, effective) && one_way(requested, self, effective)
     }
 
     /// Monotonic attenuation without `NetScope` intersection (always collapses `net` to `None`,
@@ -1901,5 +1907,22 @@ mod tests {
             &single_repo,
             &parent.attenuate_without_net(&single_repo)
         ));
+        // R8-H3: Symmetric check rejects intersecting a `volumes: false` `cloud_fs` parent with a
+        // volume-pinned request/cap that would erase `requested.volume_ids` while keeping control.
+        let unpinned_cfs = RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            ..Default::default()
+        };
+        let pinned_req = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["v1".into()],
+            ..Default::default()
+        };
+        let dropped_req_eff = unpinned_cfs.attenuate_without_net(&pinned_req);
+        assert!(dropped_req_eff.volume_ids.is_empty() && dropped_req_eff.cloud_fs);
+        assert!(!unpinned_cfs.preserves_volume_pin_for_control(&pinned_req, &dropped_req_eff));
+        assert!(!pinned_req.preserves_volume_pin_for_control(&unpinned_cfs, &dropped_req_eff));
     }
 }
