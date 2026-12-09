@@ -4959,6 +4959,82 @@ fn validate_and_prepare_extension_entries(
     Ok((parsed, true))
 }
 
+/// Returns `true` when an archive entry (non-symlink, non-whiteout) is not world-readable
+/// (`0o004` missing for files; `0o005` read+traverse incomplete for dirs — catching `0640`,
+/// `0750`, `0600`, `0700`, etc.) so the written `.raw` archive must be restricted to `0o600`.
+fn is_restricted_archive_mode(is_dir: bool, mode: u16) -> bool {
+    if is_dir {
+        (mode & 0o005) != 0o005
+    } else {
+        (mode & 0o004) == 0
+    }
+}
+
+fn scan_cowpack_has_restricted_entry(
+    raw_bytes: &[u8],
+    class: DdiKind,
+    slug: &str,
+) -> Result<bool, String> {
+    let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+    let cowfs_fs = futures::executor::block_on(open_archive_cowfs(
+        reader,
+        format!("{}-{}", class.as_str(), slug),
+        CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+    ))
+    .map_err(|e| format!("cannot open OSCOWA2 archive for mode scan ({e:?})"))?;
+
+    let cred = Cred::root();
+    let root = cowfs_fs.root();
+    let root_meta = futures::executor::block_on(cowfs_fs.metadata(&cred, &root))
+        .map_err(|e| format!("cannot stat archive root ({e:?})"))?;
+    if is_restricted_archive_mode(true, root_meta.mode) {
+        return Ok(true);
+    }
+    let mut seen_dirs: BTreeSet<u64> = BTreeSet::from([root.node.ino]);
+    let mut stack = vec![(root, String::new(), 0usize)];
+    let limits = CowPackLimits::default();
+    let mut seen_inodes: u64 = 1;
+
+    while let Some((dir_handle, prefix, depth)) = stack.pop() {
+        let mut dirents = futures::executor::block_on(cowfs_fs.read_dir(&cred, &dir_handle))
+            .map_err(|e| format!("cannot read archive dir '{prefix}' ({e:?})"))?;
+        dirents.sort_by(|a, b| a.name.cmp(&b.name));
+        for de in dirents {
+            if de.name == "." || de.name == ".." {
+                continue;
+            }
+            let child_depth = depth + 1;
+            if child_depth > limits.max_depth {
+                return Err("archive directory depth exceeds limit".into());
+            }
+            seen_inodes = seen_inodes.saturating_add(1);
+            if seen_inodes > limits.max_inodes {
+                return Err("archive inode count exceeds limit".into());
+            }
+            let abs = if prefix.is_empty() {
+                format!("/{}", de.name)
+            } else {
+                format!("{prefix}/{}", de.name)
+            };
+            let looked =
+                futures::executor::block_on(cowfs_fs.lookup(&cred, &dir_handle, &de.name))
+                    .map_err(|e| format!("cannot lookup '{abs}' in archive ({e:?})"))?;
+            let meta = looked.metadata;
+            if !matches!(
+                meta.file_type,
+                AbiFileType::Symlink | AbiFileType::CharDevice
+            ) && is_restricted_archive_mode(meta.file_type == AbiFileType::Dir, meta.mode)
+            {
+                return Ok(true);
+            }
+            if meta.file_type == AbiFileType::Dir && seen_dirs.insert(looked.handle.node.ino) {
+                stack.push((looked.handle, abs, child_depth));
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn verify_cowpack_extension_contents_inner(
     raw_bytes: &[u8],
     class: DdiKind,
@@ -5019,7 +5095,7 @@ fn verify_cowpack_extension_contents_inner(
             if !matches!(
                 meta.file_type,
                 AbiFileType::Symlink | AbiFileType::CharDevice
-            ) && (meta.mode & 0o077) == 0
+            ) && is_restricted_archive_mode(meta.file_type == AbiFileType::Dir, meta.mode)
             {
                 has_restricted_entry = true;
             }
@@ -5189,7 +5265,7 @@ fn stage_verified_cowpack_triad(
     let has_restricted_entry = if matches!(manifest.kind, DdiKind::Sysext | DdiKind::Confext) {
         verify_cowpack_extension_contents_inner(raw_bytes, manifest.kind, &manifest.slug)?.1
     } else {
-        false
+        scan_cowpack_has_restricted_entry(raw_bytes, manifest.kind, &manifest.slug)?
     };
     let raw_mode = if manifest.scope == CatalogScope::Private || has_restricted_entry {
         0o600
@@ -5387,7 +5463,7 @@ fn build_and_stage_cowpack_from_entries(
 
     let has_restricted_entry = entries.iter().any(|e| {
         !matches!(e.kind, CowPackEntryKind::Symlink(_) | CowPackEntryKind::Whiteout)
-            && (e.mode & 0o077) == 0
+            && is_restricted_archive_mode(matches!(e.kind, CowPackEntryKind::Directory), e.mode)
     });
     let raw_mode = if scope == CatalogScope::Private || has_restricted_entry {
         0o600
@@ -5968,6 +6044,47 @@ fn remove_triad_for_raw(raw_path: &Path, removed: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Phase 4 R4 (`R3-M12`): Canonicalize/normalize `--class=home` store directories before deciding
+/// whether removal targets managed `/home` (catching `/home/`, `/./home`, `/var/../home`, and
+/// symlinks pointing to `/home`).
+fn is_managed_home_dir(store_dir: &Path, default_home_dir: &Path) -> bool {
+    if let (Ok(c_store), Ok(c_def)) = (fs::canonicalize(store_dir), fs::canonicalize(default_home_dir))
+        && c_store == c_def
+    {
+        return true;
+    }
+    normalize_path_lexical(store_dir) == normalize_path_lexical(default_home_dir)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remove_local_image_with<F, H, R>(
     class: DdiKind,
@@ -6035,11 +6152,15 @@ where
         }
     }
 
-    // Phase 4 R3 (R2-M36): For managed `--class=home` (default `/home`), route removal atomically
-    // through `HOMED_IOC_REMOVE` under the kernel's `op_lock` (no `HOMED_IOC_LIST` + `unlink`
-    // race window). For non-default `--dir <DIR>`, fail closed against `HOMED_IOC_LIST` before
-    // unlinking the staging image.
-    if class == DdiKind::Home && managed_home {
+    // Phase 4 R3 (R2-M36) + R4 (R3-M12): For managed `--class=home` (default `/home`, including
+    // alternate spellings like `/home/`, `/./home`, `/var/../home`, or symlinks to `/home`), route
+    // removal atomically through `HOMED_IOC_REMOVE` under the kernel's `op_lock` (no
+    // `HOMED_IOC_LIST` + `unlink` race window). For non-default `--dir <DIR>`, fail closed against
+    // `HOMED_IOC_LIST` before unlinking the staging image.
+    let effective_managed_home = class == DdiKind::Home
+        && (managed_home
+            || is_managed_home_dir(store_dir, Path::new(default_writable_store_dir(DdiKind::Home))));
+    if class == DdiKind::Home && effective_managed_home {
         let resp = remove_homed(&HomedRemoveReq {
             user_name: name.to_owned(),
             purge_storage: true,
@@ -6282,7 +6403,8 @@ fn cmd_remove(args: &[String], as_json: bool) -> Result<String, String> {
             .unwrap_or_else(|| default_writable_store_dir(class)),
     );
     let managed_home = class == DdiKind::Home
-        && (custom_dir.is_none() || store_dir == Path::new(default_writable_store_dir(DdiKind::Home)));
+        && (custom_dir.is_none()
+            || is_managed_home_dir(&store_dir, Path::new(default_writable_store_dir(DdiKind::Home))));
     let (removed_files, removed_vdir) = remove_local_image_with(
         class,
         name,
@@ -10428,6 +10550,300 @@ mod tests {
             pax_err.contains("PAX record length out of bounds"),
             "R2-M34: unexpected pax_err={pax_err}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r4_h12_and_m12_restricted_modes_and_canonical_home_remove() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "os-importctl-r4-{}",
+            random_hex_8().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (bundle_path, _, _) = write_test_publisher_bundle(&root);
+        let loaded = load_sign_bundle(bundle_path.to_str().unwrap()).unwrap();
+
+        // 1. R3-H12 predicate: catches 0640/0750/0600/0700/0751/0754 while allowing 0644/0755.
+        assert!(is_restricted_archive_mode(false, 0o640));
+        assert!(is_restricted_archive_mode(false, 0o600));
+        assert!(!is_restricted_archive_mode(false, 0o644));
+        assert!(!is_restricted_archive_mode(false, 0o755));
+        assert!(is_restricted_archive_mode(true, 0o750));
+        assert!(is_restricted_archive_mode(true, 0o700));
+        assert!(is_restricted_archive_mode(true, 0o751));
+        assert!(is_restricted_archive_mode(true, 0o754));
+        assert!(!is_restricted_archive_mode(true, 0o755));
+
+        // 2. Local build with 0640 file OR 0750 dir -> `.raw` gets 0o600 even under --scope org!
+        let src_0640 = root.join("src-0640");
+        fs::create_dir_all(src_0640.join("etc/app")).unwrap();
+        fs::write(src_0640.join("etc/app/group.key"), b"group-secret").unwrap();
+        fs::set_permissions(
+            src_0640.join("etc/app/group.key"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let out_0640 = root.join("out-0640");
+        run_inner(&sv(&[
+            "build-confext",
+            src_0640.to_str().unwrap(),
+            "--name",
+            "grpfile",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_0640.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(out_0640.join("grpfile_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: local build containing 0640 file must write .raw as 0600"
+        );
+
+        let src_0750 = root.join("src-0750");
+        fs::create_dir_all(src_0750.join("etc/privdir")).unwrap();
+        fs::set_permissions(
+            src_0750.join("etc/privdir"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        fs::write(src_0750.join("etc/privdir/a.conf"), b"x=1\n").unwrap();
+        fs::set_permissions(
+            src_0750.join("etc/privdir/a.conf"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let out_0750 = root.join("out-0750");
+        run_inner(&sv(&[
+            "build-confext",
+            src_0750.to_str().unwrap(),
+            "--name",
+            "grpdir",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_0750.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(out_0750.join("grpdir_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: local build containing 0750 dir must write .raw as 0600"
+        );
+
+        // 3. Pulled `rootfs` & `boot` archives MUST be scanned (not hardcoded false!), so inner
+        //    0600/0640/0750 entries yield 0o600 `.raw` while world-readable ones yield 0o644.
+        let stage_pulled = |kind: DdiKind, slug: &str, entries: Vec<CowPackEntry>, out: &Path| {
+            let (raw_bytes, pack_res) =
+                pack_entries_to_cowpack_vec(&entries, &CowPackOptions::default()).unwrap();
+            let root_digest = cowfs::digest_to_hex(&pack_res.root_digest);
+            let manifest = CatalogDdiManifestV4 {
+                schema_version: CATALOG_DDI_VERSION,
+                publisher: "org:acme".into(),
+                scope: CatalogScope::Org,
+                kind,
+                slug: slug.into(),
+                version: "1.0.0".into(),
+                publisher_key_id: loaded.publisher_key_id.clone().unwrap_or_else(|| "k1".into()),
+                key_epoch: 1,
+                root_digest_sha384: root_digest,
+                encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+                oci_ref: None,
+                volume_id: None,
+                tenant: None,
+                description: None,
+                architecture: Some(EXPECTED_EXTENSION_ARCH.into()),
+                size_bytes: Some(raw_bytes.len() as u64),
+                created_at: Some(1_700_000_000),
+            };
+            let manifest_json = serde_json::to_string(&manifest).unwrap();
+            let sig = sign_catalog_manifest_dual(&manifest_json, &loaded.bundle).unwrap();
+            stage_verified_cowpack_triad(
+                &manifest,
+                manifest_json.as_bytes(),
+                &sig,
+                None,
+                &raw_bytes,
+                out,
+            )
+            .unwrap()
+        };
+
+        let ts = Timespec { sec: 0, nsec: 0 };
+        let rootfs_secret_entries = vec![
+            CowPackEntry {
+                path: "etc".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "etc/shadow".into(),
+                kind: CowPackEntryKind::File(b"root:*:0:0:99999:7:::\n".to_vec()),
+                mode: 0o640,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let pulled_rootfs = stage_pulled(
+            DdiKind::Rootfs,
+            "secroot",
+            rootfs_secret_entries,
+            &root.join("pulled-rootfs-sec"),
+        );
+        assert_eq!(
+            fs::symlink_metadata(&pulled_rootfs.raw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: pulled rootfs containing 0640 file must be written 0600"
+        );
+
+        let boot_secret_entries = vec![
+            CowPackEntry {
+                path: "boot".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o700,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "boot/secret.key".into(),
+                kind: CowPackEntryKind::File(b"boot-secret".to_vec()),
+                mode: 0o600,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let pulled_boot = stage_pulled(
+            DdiKind::Boot,
+            "secboot",
+            boot_secret_entries,
+            &root.join("pulled-boot-sec"),
+        );
+        assert_eq!(
+            fs::symlink_metadata(&pulled_boot.raw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: pulled boot archive containing 0700/0600 entries must be written 0600"
+        );
+
+        let rootfs_public_entries = vec![
+            CowPackEntry {
+                path: "usr".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "usr/readme.txt".into(),
+                kind: CowPackEntryKind::File(b"public\n".to_vec()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let pulled_pub_rootfs = stage_pulled(
+            DdiKind::Rootfs,
+            "pubroot",
+            rootfs_public_entries,
+            &root.join("pulled-rootfs-pub"),
+        );
+        assert_eq!(
+            fs::symlink_metadata(&pulled_pub_rootfs.raw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644,
+            "R3-H12: pulled org rootfs with only world-readable entries stays 0644"
+        );
+
+        // 4. R3-M12: Canonicalized/normalized alternate spellings of `/home` route through
+        //    `HOMED_IOC_REMOVE` rather than falling back to `HOMED_IOC_LIST` + direct `unlink`.
+        let default_home = Path::new("/home");
+        for spelling in ["/home/", "/./home", "/var/../home", "/home/."] {
+            assert!(
+                is_managed_home_dir(Path::new(spelling), default_home),
+                "R3-M12: '{spelling}' must match managed /home"
+            );
+            let mut routed = false;
+            let (removed, _) = remove_local_image_with(
+                DdiKind::Home,
+                "alice",
+                None,
+                false,
+                Path::new(spelling),
+                false,
+                |_| unreachable!(),
+                || unreachable!("R3-M12: '{spelling}' must route through HOMED_IOC_REMOVE"),
+                |req| {
+                    routed = true;
+                    Ok(HomedRemoveResp {
+                        user_name: req.user_name.clone(),
+                        removed_storage: true,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(routed);
+            assert!(!removed.is_empty());
+        }
+        let target_home = root.join("real-home");
+        let link_home = root.join("link-home");
+        fs::create_dir_all(&target_home).unwrap();
+        std::os::unix::fs::symlink(&target_home, &link_home).unwrap();
+        assert!(
+            is_managed_home_dir(&link_home, &target_home),
+            "R3-M12: symlink to managed home dir must match via canonicalize"
+        );
+        assert!(!is_managed_home_dir(&root.join("other-home"), &target_home));
 
         let _ = fs::remove_dir_all(&root);
     }

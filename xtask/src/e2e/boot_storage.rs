@@ -1064,8 +1064,9 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("expected / and /tmp in /etc/fstab: {fstab_list}"),
     )?;
 
-    let pub_key = crate::e2e::common::enroll_local_publisher_pin(
+    let pub_key = crate::e2e::common::enroll_local_publisher_pin_and_reboot(
         page,
+        url,
         "/var/tmp/vault-boot-pub.key",
         "e2e-vault-boot-key",
         "org:personal-0",
@@ -1820,12 +1821,18 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         drop(server);
 
         let boot1 = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
+        // Phase 4 Amutable root seeding commits RootTemplate + layout stamp + @var/@home/@root
+        // subvolumes (base_epoch == 5 vs Phase 3's 1); assert >= 1 here and verify strict
+        // monotonicity across suspend flush, sync, and cold reload below.
+        let boot1_base_epoch = boot1["status"]["mounted_root"]["base_epoch"]
+            .as_u64()
+            .unwrap_or(0);
         check(
             boot1["error"].is_null()
                 && boot1["status"]["stage"] == "stage2"
                 && boot1["releaseId"] == rel.release_id
                 && boot1["status"]["mounted_root"]["first_boot_seeded"] == true
-                && boot1["status"]["mounted_root"]["base_epoch"] == 1
+                && boot1_base_epoch >= 1
                 && boot1["bootProfile"]["root"]["cow_fs"]["volume_uuid"]
                     == boot1["status"]["mounted_root"]["volume_uuid"]
                 && boot1["pagerStats"]["totalNetworkFetches"] == 0
@@ -1955,8 +1962,9 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 && inspect["bootHealthyText"]
                     .as_str()
                     .is_some_and(|s| s.contains("healthy"))
-                && inspect["suspendEpoch"].as_u64().unwrap_or(0) > 1
-                && inspect["syncedEpoch"].as_u64().unwrap_or(0) > 1
+                && inspect["suspendEpoch"].as_u64().unwrap_or(0) > boot1_base_epoch
+                && inspect["syncedEpoch"].as_u64().unwrap_or(0)
+                    > inspect["suspendEpoch"].as_u64().unwrap_or(0)
                 && inspect["rootDirMode"] == 0o700
                 && inspect["rootDirUid"] == 0
                 && inspect["rootDirGid"] == 0
@@ -1997,7 +2005,11 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             boot2["error"].is_null()
                 && boot2["status"]["stage"] == "stage2"
                 && &boot2["status"]["mounted_root"]["volume_uuid"] == vol_uuid
-                && boot2["status"]["mounted_root"]["first_boot_seeded"] == false,
+                && boot2["status"]["mounted_root"]["first_boot_seeded"] == false
+                && boot2["status"]["mounted_root"]["base_epoch"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= inspect["syncedEpoch"].as_u64().unwrap_or(0),
             format!("unexpected offline boot2: {boot2}"),
         )?;
         let persisted = page.evaluate_async(
@@ -2496,8 +2508,16 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
 
                 const devEntries = await must('readdir /dev', () => c.readdir('/dev'));
 
+                // Provision an unprivileged `homed` user (`cowuser`, uid 60010) so non-root EPERM
+                // checks (`mkNonRoot`, `deniedStream`, `deniedArchive`, `loNonRoot`) exercise real
+                // non-root privilege checks rather than Phase 4's default `root` console session.
+                await must('write /var/tmp/cowuser.pw', () => c.writeFile('/var/tmp/cowuser.pw', 'cowfs-e2e-pass\n', 0o600));
+                const homedKeygen = await run('homectl keygen --out /var/tmp/cowfs-e2e.key --label cowfs-e2e --force --json');
+                const homedEnroll = await run('homectl enroll-signer /var/tmp/cowfs-e2e.key.pub.json --json');
+                const homedCreate = await run('homectl create cowuser --storage=luks2 --uid 60010 --image-size-mib 4 --signer-key /var/tmp/cowfs-e2e.key --password-file /var/tmp/cowuser.pw --pbkdf-memory 47104 --pbkdf-force-iterations 1 --pbkdf-parallel 1 --activate --json');
+
                 // C-02: mkfs.cowfs permissions, non-block refusal, mounted refusal, format, EEXIST, symlink, -f reformat.
-                const mkNonRoot = await run('mkfs.cowfs /dev/vd1');
+                const mkNonRoot = await run("su -s /bin/sh cowuser -c 'mkfs.cowfs /dev/vd1'");
                 const mkDir = await run('sudo mkfs.cowfs /tmp');
                 const mkMounted = await run('sudo mkfs.cowfs /dev/vd0');
                 const mkOk = await run('sudo mkfs.cowfs --label data-vol --json /dev/vd1');
@@ -2513,8 +2533,8 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
                 const heldExclusive = await run('sudo mount -t cowfs -o rw,excl /dev/vd1 /mnt/replica');
                 const svDelRoot = await run('sudo cowfs subvol delete /mnt/data @');
                 const mntSub1 = await run('sudo mount -t cowfs -o subvol=sub1 /dev/vd1 /mnt/subdata');
-                const deniedStream = await run('cowfs send -o /tmp/denied /mnt/subdata @');
-                const deniedArchive = await run('cowfs send --archive -o /tmp/denied /mnt/subdata @');
+                const deniedStream = await run("su -s /bin/sh cowuser -c 'cowfs send -o /tmp/denied /mnt/subdata @'");
+                const deniedArchive = await run("su -s /bin/sh cowuser -c 'cowfs send --archive -o /tmp/denied /mnt/subdata @'");
                 const subWrite = await run('sudo sh -c "echo in-root > /mnt/data/root.txt && echo in-sub1 > /mnt/subdata/sub.txt"');
                 const subCheck = await run('cat /mnt/data/root.txt && cat /mnt/subdata/sub.txt && test ! -e /mnt/data/sub.txt');
                 const svDelSub1Busy = await run('sudo cowfs subvol delete /mnt/data sub1');
@@ -2591,7 +2611,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
                 // C-07, C-08, C-09: send --archive, cowfsck --archive, losetup, RO /dev/loop0 mount, corrupt .cowpack exit 4.
                 const sendArchive = await run('sudo cowfs send --archive -o /tmp/release.cowpack /mnt/data snapB');
                 const fsckArchiveOk = await run('cowfsck --archive --json /tmp/release.cowpack');
-                const loNonRoot = await run('losetup -f');
+                const loNonRoot = await run("su -s /bin/sh cowuser -c 'losetup -f'");
                 const loAttach = await run('sudo losetup -f --show /tmp/release.cowpack');
                 const loList = await run('sudo losetup -a -J');
                 const mkLoop = await run('sudo mkfs.cowfs /dev/loop0');
@@ -2627,7 +2647,8 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
                 const fsckArchiveBad = await run('cowfsck --archive /tmp/corrupt.cowpack');
 
                 return {
-                    devEntries, mkNonRoot, mkDir, mkMounted, mkOk, mkExist, symlinkFormat, mkForce,
+                    devEntries, homedKeygen, homedEnroll, homedCreate,
+                    mkNonRoot, mkDir, mkMounted, mkOk, mkExist, symlinkFormat, mkForce,
                     mntPrep, mntVd1, svCreate, svList, heldExclusive, svDelRoot, mntSub1,
                     deniedStream, deniedArchive, subWrite, subCheck, svDelSub1Busy, umntDataFirst,
                     subStillAlive, umntSub1, remntVd1, svDelSub1, unattachedInfo, unattachedSend,
@@ -2682,6 +2703,9 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         };
 
         // C-02
+        ok_code("homedKeygen")?;
+        ok_code("homedEnroll")?;
+        ok_code("homedCreate")?;
         err_out("mkNonRoot", &["EPERM", "Operation not permitted"])?;
         err_out("mkDir", &["ENOTBLK", "Block device required"])?;
         err_out("mkMounted", &["EBUSY", "Device or resource busy"])?;

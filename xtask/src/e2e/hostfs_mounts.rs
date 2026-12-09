@@ -1900,9 +1900,18 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
     let _ = page.evaluate_async("window.__m06Sleep");
 
     // 5. M-11: root-gated allow_other via signed `/etc/fuse.conf` confext (UI + multi-user POSIX sharing).
-    // Switch back to `root` to provision test users, verify `allow_other` denial via `su`, and install the confext.
+    // Switch back to `root`, enroll the local publisher pin and perform a clean reboot FIRST so
+    // Stage 0 pins `/boot/publisher-pins.json` (`R2-H3` strict boot-time pinning) before we
+    // provision active `homed` users and test `user_allow_other` enforcement!
     page.evaluate_async(r#"window.osDesktop.switchLocalUser('root', '')"#)?;
     wait_for_desktop_ready(page)?;
+    let fuse_pub_key = crate::e2e::common::enroll_local_publisher_pin_and_reboot(
+        page,
+        ctx.base_url,
+        "/var/tmp/fuse-allow-pub.key",
+        "e2e-fuse-allow-key",
+        "org:personal-0",
+    )?;
     let owner_user = format!("mown{}", &unique_suffix()[..4]);
     let owner_pass = "allow-other-owner-1";
     let other_user = format!("louis{}", &unique_suffix()[..4]);
@@ -1923,15 +1932,25 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
         Some(60005),
         &[],
     )?;
+    // Run the unprivileged `mount -t opfs -o allow_other` test while `owner_user` IS the active
+    // desktop login session so `mountd_bridge` authorizes the session caller and reaches
+    // `vfs_engine`'s `/etc/fuse.conf` (`user_allow_other`) check!
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(owner_user),
+        json!(owner_pass)
+    ))?;
+    wait_for_desktop_ready(page)?;
     let allow_denied = exec_cmd(
         page,
         &[
-            "/usr/bin/su",
-            "-s",
-            "/bin/sh",
-            &owner_user,
-            "-c",
-            "/usr/bin/mount -t opfs -o allow_other opfs:root /mnt/local/pub",
+            "/usr/bin/mount",
+            "-t",
+            "opfs",
+            "-o",
+            "allow_other",
+            "opfs:root",
+            "/mnt/local/pub",
         ],
         ExecOpts::default(),
     )?;
@@ -1941,6 +1960,8 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
                 || allow_denied.stderr.contains("fuse.conf")),
         format!("expected fuse.conf refusal for unprivileged user: {allow_denied:?}"),
     )?;
+    page.evaluate_async(r#"window.osDesktop.switchLocalUser('root', '')"#)?;
+    wait_for_desktop_ready(page)?;
     let fuse_ro = exec_cmd(
         page,
         &["/usr/bin/sh", "-c", r#"printf "user_allow_other\n" > /etc/fuse.conf"#],
@@ -1949,12 +1970,6 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
     assert_true(
         fuse_ro.status != 0,
         format!("expected EROFS writing strict RO /etc/fuse.conf directly: {fuse_ro:?}"),
-    )?;
-    let fuse_pub_key = crate::e2e::common::enroll_local_publisher_pin(
-        page,
-        "/var/tmp/fuse-allow-pub.key",
-        "e2e-fuse-allow-key",
-        "org:personal-0",
     )?;
     exec_cmd_ok(
         page,

@@ -2224,6 +2224,43 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         wait_frame_text(&pf, ".diff-added", "+new line")?;
         close_preview(page)?;
 
+        let wait_preview_place = |page: &Page<'_>,
+                                  file_path: &str,
+                                  label: &str,
+                                  pred: &dyn Fn(&Value, &Value) -> bool|
+         -> Result<()> {
+            let places_path = "/root/.local/state/os/preview/places.json";
+            let deadline = Instant::now() + READY;
+            let mut last_raw = None;
+            loop {
+                if let Some(raw) = page_get_text(page, places_path)? {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                        let entry = parsed["entries"]
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find_map(|item| {
+                                    (item.get(0).and_then(Value::as_str) == Some(file_path))
+                                        .then(|| item.get(1))
+                                        .flatten()
+                                })
+                            })
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        if pred(&parsed, &entry) {
+                            return Ok(());
+                        }
+                    }
+                    last_raw = Some(raw);
+                }
+                if Instant::now() >= deadline {
+                    return Err(fail(format!(
+                        "timed out waiting for preview places.json persistence ({label}) for {file_path}; last={last_raw:?}"
+                    )));
+                }
+                thread::sleep(POLL);
+            }
+        };
+
         // Slides 2D navigation, YAML separator preservation, slide theme persistence & scroll restore.
         run_terminal(page, &format!("open {base}/deck.slides.md"), true)?;
         let pf = preview_frame(page)?;
@@ -2275,6 +2312,12 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
             r#"[...document.querySelectorAll('.slides-current .slide')].some(e => e.checkVisibility() && (e.querySelector('h1')?.innerText || '').trim() === 'Two, below' && !(e.innerText || '').includes('not shown'))"#,
         )?;
         wait_frame_text(&pf, ".slides-bar [role=status]", "2 / 2 · 2 / 2")?;
+        wait_preview_place(
+            page,
+            &format!("{base}/deck.slides.md"),
+            "slides [1,1] + sepia",
+            &|places, entry| places["slide_theme"] == "sepia" && entry["slide"] == json!([1, 1]),
+        )?;
         close_preview(page)?;
 
         // Reopen slides: restores slide index & theme!
@@ -2334,6 +2377,12 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
                 .unwrap_or(Value::Null);
             return Err(fail(format!("{err}; pdf_diag={diag} page={pdiag}")));
         }
+        wait_preview_place(
+            page,
+            &format!("{base}/two.pdf"),
+            "pdf page 2",
+            &|_places, entry| entry["page"] == 2,
+        )?;
         close_preview(page)?;
         run_terminal(page, &format!("open {base}/two.pdf"), true)?;
         let pf = preview_frame(page)?;
@@ -2352,6 +2401,12 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         let pf = preview_frame(page)?;
         wait_frame_visible(&pf, ".text-preview")?;
         pf.evaluate("document.querySelector('#viewer-content').scrollTop = 2000")?;
+        wait_preview_place(
+            page,
+            &format!("{base}/long.txt"),
+            "long.txt scroll > 1500",
+            &|_places, entry| entry["scroll"].as_i64().unwrap_or(0) > 1500,
+        )?;
         close_preview(page)?;
         run_terminal(page, &format!("open {base}/long.txt"), true)?;
         let pf = preview_frame(page)?;

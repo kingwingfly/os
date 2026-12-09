@@ -1957,7 +1957,7 @@ pub fn provision_homed_user(
         username.into(),
         "--storage=luks2".into(),
         "--image-size-mib".into(),
-        "2".into(),
+        "8".into(),
         "--signer-key".into(),
         signer_key_path.into(),
         "--password-stdin".into(),
@@ -2070,6 +2070,29 @@ pub fn enroll_local_publisher_pin(
         mldsa_87_pk_b64: generated.ml_dsa_87_pk_b64.clone(),
         slh_dsa_sha2_256s_pk_b64: generated.slh_dsa_sha2_256s_pk_b64.clone(),
     })
+}
+
+/// Cleanly close the mounted root and reload the desktop tab so Stage 0 re-reads and pins
+/// updated `/boot/publisher-pins.json` (`R2-H3` strict Stage 0 boot-time pinning).
+pub fn reboot_desktop_clean(page: &Page<'_>, url: &str) -> Result<()> {
+    page.evaluate_async("window.os.closeCleanRoot()")?;
+    page.navigate(&format!("{url}/"))?;
+    wait_for_desktop_ready(page)
+}
+
+/// Enroll a local dual publisher key in `/boot/publisher-pins.json` AND perform a clean reboot so
+/// Stage 0 pins the new `/boot/publisher-pins.json` SHA-384 digest before `systemd-confext` or
+/// `systemd-sysext` runs (`R2-H3` strict boot-time pinning).
+pub fn enroll_local_publisher_pin_and_reboot(
+    page: &Page<'_>,
+    url: &str,
+    key_path: &str,
+    key_id: &str,
+    publisher: &str,
+) -> Result<LocalPublisherKey> {
+    let key = enroll_local_publisher_pin(page, key_path, key_id, publisher)?;
+    reboot_desktop_clean(page, url)?;
+    Ok(key)
 }
 
 /// Build a dual-signed `confext` DDI from `src_dir` using `importctl build-confext` into

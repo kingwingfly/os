@@ -3,7 +3,7 @@
 
 use super::common::{
     ExecOpts, LocalPublisherKey, POLL, READY, SuiteContext, VOLATILE_CMDLINE_QUERY,
-    build_signed_confext, enroll_local_publisher_pin, exec_cmd, exec_cmd_ok, exec_sh,
+    build_signed_confext, enroll_local_publisher_pin_and_reboot, exec_cmd, exec_cmd_ok, exec_sh,
     no_exceptions, page_errno, page_get_bytes, page_put, run_terminal, unique_suffix,
     wait_for_desktop_ready,
 };
@@ -329,8 +329,9 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     //    (`/etc/os-release` override, `VERSION_ID` mismatch, single-sig), `vpick`
     //    `v1` -> `v2`, live `systemd-confext` + `systemd-sysext` + `importctl remove` `EBUSY`.
     // -----------------------------------------------------------------------
-    let pub_key = enroll_local_publisher_pin(
+    let pub_key = enroll_local_publisher_pin_and_reboot(
         page,
+        url,
         "/var/tmp/p4-ext-pub.key",
         "e2e-p4-ext-key",
         "org:personal-0",
@@ -833,12 +834,13 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         "sysext-v1",
         "live sysext v1 /usr content",
     )?;
+    exec_cmd_ok(page, &["test", "-x", "/opt/p4tool/hello.sh"], ExecOpts::default())?;
     ensure_eq(
-        exec_cmd_ok(page, &["sh", "/opt/p4tool/hello.sh"], ExecOpts::default())?
+        exec_cmd_ok(page, &["/opt/p4tool/hello.sh"], ExecOpts::default())?
             .stdout
             .trim(),
         "sysext-v1",
-        "live sysext v1 /opt script execution",
+        "live sysext v1 /opt direct executable script execution",
     )?;
     ensure_eq(
         exec_cmd_ok(page, &["cat", "/opt/private/p4-keep.txt"], ExecOpts::default())?
@@ -911,12 +913,13 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         "sysext-v2",
         "live sysext v2 /usr content without reboot",
     )?;
+    exec_cmd_ok(page, &["test", "-x", "/opt/p4tool/hello.sh"], ExecOpts::default())?;
     ensure_eq(
-        exec_cmd_ok(page, &["sh", "/opt/p4tool/hello.sh"], ExecOpts::default())?
+        exec_cmd_ok(page, &["/opt/p4tool/hello.sh"], ExecOpts::default())?
             .stdout
             .trim(),
         "sysext-v2",
-        "live sysext v2 /opt script execution without reboot",
+        "live sysext v2 /opt direct executable script execution without reboot",
     )?;
     ensure_eq(
         exec_cmd_ok(page, &["cat", "/opt/private/p4-keep.txt"], ExecOpts::default())?

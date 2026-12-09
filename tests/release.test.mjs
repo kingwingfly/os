@@ -8324,3 +8324,387 @@ test('Phase 4 R3 (R2-B1): validateSystemComposition accepts Base /lib -> usr/lib
     'confext symlink to protected ancestor /etc/os must be rejected',
   );
 });
+
+test('Phase 4 R4 (R3-H11, R3-H14, machine_reboot deadlock): fail-closed desktop-shell teardown, unclean close_clean_root, and non-deadlocking Stage 1 reboot', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const bundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_BUILD_ASSET_SIZES__: JSON.stringify({}),
+      __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundled.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  async function spawnClientWorker({
+    closeCleanImpl,
+    rebootBootStage = 'stage2',
+    onStage1Exec = null,
+    controlRpcImpl = null,
+    localSwitchImpl = null,
+    lockStatusUid = () => 0,
+    loginState = { uid: 0, gid: 0, id: 'sid-0', user: 'root', generation: 1 },
+    crossOriginIsolated = true,
+  } = {}) {
+    let vmJsonParse;
+    let bootVfsCalls = 0;
+    let bootCowfsCalls = 0;
+    let localSwitchCalls = 0;
+    let loginResetCalls = 0;
+    let stage2AfterSwitch = false;
+    const rpcLog = [];
+
+    class MockKernel {
+      set_trust() {}
+      set_allow_unsigned_oci_dev() {}
+      async boot_vfs() { bootVfsCalls += 1; return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root() {
+        bootCowfsCalls += 1;
+        const stage = bootCowfsCalls === 1 ? 'stage2' : rebootBootStage;
+        return JSON.stringify({ stage, mounted_root: { volume_uuid: 'v-r4' } });
+      }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() {
+        return JSON.stringify({ stage: stage2AfterSwitch || bootCowfsCalls <= 1 ? 'stage2' : rebootBootStage });
+      }
+      authorize_machine_reboot() {}
+      async machine_init_action(reqJson) {
+        const req = JSON.parse(reqJson);
+        return JSON.stringify({ boot: req.op === 'reboot' ? 'b-2' : 'b-1', services: [] });
+      }
+      async close_clean_root() {
+        if (closeCleanImpl) return closeCleanImpl();
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+      async gui_local_lock_status() { return { uid: lockStatusUid(), username: lockStatusUid() === 0 ? 'root' : 'alice' }; }
+      async gui_local_switch_user(username, password) {
+        localSwitchCalls += 1;
+        if (localSwitchImpl) return localSwitchImpl(username, password);
+        return { username, uid: username === 'root' ? 0 : 60001, gid: username === 'root' ? 0 : 60001, home: username === 'root' ? '/root' : '/home/alice' };
+      }
+      async ensure_user_session_rpc() { return { status: 'ok' }; }
+      gui_session_helper() { return 77; }
+      async gui_service_control_rpc(isSystem, sid, reqJson) {
+        const req = JSON.parse(reqJson);
+        rpcLog.push({ isSystem, sid, op: req.op, unit: req.unit });
+        if (controlRpcImpl) return controlRpcImpl(isSystem, sid, req);
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active' } };
+        return { status: 'ok' };
+      }
+      async reexec() {
+        stage2AfterSwitch = true;
+        return JSON.stringify({ pid: 1, path: '/usr/bin/init' });
+      }
+      is_service_image() { return false; }
+      async exec() { return JSON.stringify({ pid: 1 }); }
+      async proc_statat() { return JSON.stringify({ mode: 0o100644 }); }
+      gui_modal_active() { return false; }
+    }
+
+    const wasmBindgenFn = async () => {};
+    wasmBindgenFn.Kernel = MockKernel;
+    const fakeTestStores = {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    };
+
+    const responses = new Map();
+    let reqId = 1;
+    const activeTimers = new Set();
+    const sandbox = {
+      location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+      crossOriginIsolated,
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => vmJsonParse(JSON.stringify(v)),
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      clearTimeout: t => {
+        activeTimers.delete(t);
+        clearTimeout(t);
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      indexedDB: undefined,
+      navigator: {},
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      __osTestStores: fakeTestStores,
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('offline-installer.js')) {
+          return {
+            createOfflineInstaller: () => ({
+              async getState() {
+                return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+              },
+            }),
+          };
+        }
+        if (s.includes('executor-host.js')) {
+          return {
+            async resetMountHost() {},
+            async reconcile() {},
+            async currentWorkspace() {
+              return { id: loginState.id, identity: { uid: loginState.uid, gid: loginState.gid, user: loginState.user } };
+            },
+            mountSocketOp: async () => ({}),
+            async exec(argv, opts) {
+              const firstBin = Array.isArray(argv?.[0]) ? argv[0][0] : argv?.[0];
+              if (firstBin === '/init' && onStage1Exec) {
+                return onStage1Exec(opts, sandbox.kernelRequest);
+              }
+              let finishPid1;
+              const done = new Promise(resolve => { finishPid1 = resolve; });
+              opts?.onJob?.({
+                started: true,
+                pids: [1],
+                signal: () => finishPid1({ status: 0 }),
+              });
+              return done;
+            },
+          };
+        }
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              async reset() {
+                loginResetCalls += 1;
+                return { session: { ...loginState } };
+              }
+              async tick() {}
+              async call() { return {}; }
+              current() { return { session: { ...loginState } }; }
+            },
+          };
+        }
+        return {};
+      },
+      fetch: async () => new Response(null, { status: 404 }),
+      onmessage: null,
+      postMessage(msg) {
+        if (msg && msg.id != null && responses.has(msg.id)) {
+          const { resolve, reject } = responses.get(msg.id);
+          responses.delete(msg.id);
+          if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+          else resolve(msg.ok);
+        }
+      },
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vmJsonParse = vm.runInContext('JSON.parse', ctx);
+    vm.runInContext(workerBundleCode, ctx);
+
+    const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+      const id = reqId++;
+      responses.set(id, { resolve, reject });
+      sandbox.onmessage({ data: { v: 2, id, type, args } });
+    });
+    await rpc('init');
+    return {
+      rpc,
+      dispose: () => {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      },
+      stats: () => ({ bootVfsCalls, bootCowfsCalls, localSwitchCalls, loginResetCalls, rpcLog }),
+    };
+  }
+
+  // 1. R3-H14: machine_reboot MUST propagate close_clean_root() rejection without remounting.
+  {
+    const h = await spawnClientWorker({
+      closeCleanImpl: async () => { throw new Error('ENOSPC flushing root'); },
+    });
+    try {
+      const before = h.stats();
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => /clean root close failed/.test(err.message),
+        'R3-H14: close_clean_root rejection must fail machine_reboot',
+      );
+      const after = h.stats();
+      assert.equal(after.bootVfsCalls, before.bootVfsCalls, 'R3-H14: must not remount VFS after close_clean_root failure');
+      assert.equal(after.bootCowfsCalls, before.bootCowfsCalls, 'R3-H14: must not remount root CowFS after close_clean_root failure');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 2. R3-H14: machine_reboot MUST reject `{ shutdown: { clean: false } }` without remounting.
+  {
+    const h = await spawnClientWorker({
+      closeCleanImpl: async () => JSON.stringify({ closed: true, clean: false, shutdown: { clean: false, mode: 'reboot' } }),
+    });
+    try {
+      const before = h.stats();
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EIO' && /unclean shutdown/.test(err.message),
+        'R3-H14: unclean shutdown marker must fail machine_reboot',
+      );
+      const after = h.stats();
+      assert.equal(after.bootVfsCalls, before.bootVfsCalls, 'R3-H14: must not remount VFS after unclean shutdown marker');
+      assert.equal(after.bootCowfsCalls, before.bootCowfsCalls, 'R3-H14: must not remount root CowFS after unclean shutdown marker');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 3. svc-lifecycle-policies regression: Stage 1 reboot invoking serialized `reexec` via
+  //    `kernelRequest` MUST NOT deadlock on `serially` queue!
+  {
+    assert.ok(clientSrc.includes("'system_power_action', 'machine_reboot'"), 'machine_reboot must be in isConcurrentCall');
+    let stage1ReexecRan = false;
+    const h = await spawnClientWorker({
+      rebootBootStage: 'stage1',
+      onStage1Exec: async (_opts, kernelRequest) => {
+        // Call a `serially`-queued RPC (`reexec`) from inside Stage 1 boot during `machine_reboot`.
+        await kernelRequest('reexec', { pid: 1, path: '/usr/bin/init', argv: ['/usr/bin/init'] });
+        stage1ReexecRan = true;
+        return new Promise(() => {}); // PID 1 keeps running after switch_root handoff
+      },
+    });
+    let timer;
+    try {
+      const res = await Promise.race([
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('machine_reboot deadlocked!')), 3000);
+          timer.unref?.();
+        }),
+      ]);
+      assert.equal(stage1ReexecRan, true, 'Stage 1 reexec must run without serially deadlock during machine_reboot');
+      assert.equal(res.boot, 'b-2');
+    } finally {
+      clearTimeout(timer);
+      h.dispose();
+    }
+  }
+
+  // 4. R3-H11: gui_greeter_switch_user MUST NOT swallow stopDesktopShellForOwner failures
+  //    or proceed calling gui_local_switch_user while prior shell may still be running.
+  {
+    const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+    let failStop = false;
+    let failNextStart = false;
+    const h = await spawnClientWorker({
+      loginState,
+      lockStatusUid: () => loginState.uid,
+      controlRpcImpl: async (_isSystem, _sid, req) => {
+        if (req.op === 'stop' && failStop) {
+          return { status: 'error', errno: 'EPERM', message: 'stop desktop-shell denied' };
+        }
+        if (req.op === 'start' && req.unit === 'graphical.target' && failNextStart) {
+          return { status: 'error', errno: 'EIO', message: 'new desktop-shell failed to start' };
+        }
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active' } };
+        return { status: 'ok' };
+      },
+      localSwitchImpl: async username => {
+        loginState.uid = username === 'root' ? 0 : 60001;
+        loginState.gid = loginState.uid;
+        loginState.id = `sid-${username}`;
+        loginState.user = username;
+        loginState.generation += 1;
+        return { username, uid: loginState.uid, gid: loginState.gid, home: username === 'root' ? '/root' : '/home/alice' };
+      },
+    });
+    await h.rpc('gui_start_desktop', {});
+
+    failStop = true;
+    await assert.rejects(
+      h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+      err => err.errno === 'EPERM',
+      'R3-H11: gui_greeter_switch_user must propagate stopDesktopShellForOwner error',
+    );
+    assert.equal(h.stats().localSwitchCalls, 0, 'R3-H11: must not call gui_local_switch_user when outgoing shell stop fails');
+
+    // Also test login_refresh when outgoing shell stop fails!
+    loginState.uid = 60001;
+    loginState.gid = 60001;
+    loginState.id = 'sid-alice';
+    loginState.user = 'alice';
+    const resetsBefore = h.stats().loginResetCalls;
+    await assert.rejects(
+      h.rpc('login_refresh', {}),
+      err => err.errno === 'EPERM',
+      'R3-H11: login_refresh must propagate stopDesktopShellForOwner error',
+    );
+    assert.equal(h.stats().loginResetCalls, resetsBefore, 'R3-H11: login_refresh must not call login.reset() after stop failure');
+
+    // Now allow stop, but fail starting alice's new shell -> activeDesktopShell must NOT be
+    // updated to alice (subsequent switch back to root must not fail trying to stop non-existent alice shell).
+    loginState.uid = 0;
+    loginState.gid = 0;
+    loginState.id = 'sid-root';
+    loginState.user = 'root';
+    failStop = false;
+    failNextStart = true;
+    await assert.rejects(
+      h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+      err => err.errno === 'EIO',
+      'R3-H11: start failure must propagate and not silently update activeDesktopShell',
+    );
+    // Outgoing shell for alice never became active, so even with failStop=true switching back to root
+    // does not attempt to stop a non-existent shell!
+    failStop = true;
+    failNextStart = false;
+    const switchedBack = await h.rpc('gui_greeter_switch_user', { username: 'root', password: '' });
+    assert.equal(switchedBack.uid, 0);
+    h.dispose();
+  }
+});

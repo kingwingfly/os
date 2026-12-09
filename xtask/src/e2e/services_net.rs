@@ -2687,8 +2687,9 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("expected EROFS creating /etc/kubelet on strict RO /etc, got {ro_etc:?}"),
         )?;
 
-        let kubelet_pub_key = crate::e2e::common::enroll_local_publisher_pin(
+        let kubelet_pub_key = crate::e2e::common::enroll_local_publisher_pin_and_reboot(
             page,
+            url,
             "/var/tmp/kubelet-cfg-pub.key",
             "e2e-kubelet-cfg-key",
             "org:personal-0",

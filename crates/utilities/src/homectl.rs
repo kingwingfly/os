@@ -666,6 +666,85 @@ fn install_staged_file(tmp_path: &Path, path: &Path, force: bool) -> Result<(), 
     }
 }
 
+fn publish_staged_keypair_with<FBackup, FInstall>(
+    out_path: &Path,
+    pub_path: &Path,
+    tmp_priv: &Path,
+    tmp_pub: &Path,
+    force: bool,
+    mut backup_link: FBackup,
+    mut install_file: FInstall,
+) -> Result<(), String>
+where
+    FBackup: FnMut(&Path, &Path) -> io::Result<()>,
+    FInstall: FnMut(&Path, &Path, bool) -> Result<(), String>,
+{
+    let existed_before = match fs::symlink_metadata(out_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_file(tmp_priv);
+            let _ = fs::remove_file(tmp_pub);
+            return Err(format!(
+                "cannot inspect existing private key '{}': {e}",
+                out_path.display()
+            ));
+        }
+    };
+
+    // Phase 4 R4 (R3-M10): If `--force` is replacing an existing private key, require the backup
+    // hard link to succeed BEFORE overwriting `out_path` so a subsequent `pub_path` install error
+    // can never leave both old and new private keys destroyed.
+    let backup_priv = if force && existed_before {
+        let mut rand_suffix = [0u8; 8];
+        getrandom::fill(&mut rand_suffix).map_err(|e| {
+            let _ = fs::remove_file(tmp_priv);
+            let _ = fs::remove_file(tmp_pub);
+            format!("CSPRNG unavailable: {e}")
+        })?;
+        let fname = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("key");
+        let bak = out_path.with_file_name(format!(".{fname}.bak.{}", encode_hex_lower(&rand_suffix)));
+        if let Err(e) = backup_link(out_path, &bak) {
+            let _ = fs::remove_file(tmp_priv);
+            let _ = fs::remove_file(tmp_pub);
+            return Err(format!(
+                "cannot back up existing private key '{}' before --force replacement: {e}",
+                out_path.display()
+            ));
+        }
+        Some(bak)
+    } else {
+        None
+    };
+
+    // When `!existed_before`, install `out_path` with NOREPLACE (`false`) so a concurrently
+    // created file cannot be overwritten without a backup.
+    if let Err(e) = install_file(tmp_priv, out_path, force && existed_before) {
+        let _ = fs::remove_file(tmp_pub);
+        if let Some(ref bak) = backup_priv {
+            let _ = fs::remove_file(bak);
+        }
+        return Err(e);
+    }
+    if let Err(e) = install_file(tmp_pub, pub_path, force) {
+        // Phase 4 R3 (R2-M29) + R4 (R3-M10): Restore the backed-up prior private key when
+        // replacing, or unlink only the newly created private key when `!existed_before`.
+        if let Some(ref bak) = backup_priv {
+            let _ = fs::rename(bak, out_path);
+        } else {
+            let _ = fs::remove_file(out_path);
+        }
+        return Err(e);
+    }
+    if let Some(ref bak) = backup_priv {
+        let _ = fs::remove_file(bak);
+    }
+    Ok(())
+}
+
 /// Generate a fresh `ML-DSA-87` `homed` signer keypair, writing the `0600` private seed file at
 /// `out_path` and the `0644` public [`HomedSignerKey`] JSON at `pub_path`.
 pub fn generate_signer_key_files(
@@ -705,48 +784,15 @@ pub fn generate_signer_key_files(
         }
     };
 
-    // If `--force` is replacing an existing private key, keep a temporary backup hard link so we
-    // can restore the prior private key if installing `pub_path` fails.
-    let backup_priv = if force && fs::symlink_metadata(out_path).is_ok() {
-        let mut rand_suffix = [0u8; 8];
-        getrandom::fill(&mut rand_suffix).map_err(|e| {
-            let _ = fs::remove_file(&tmp_priv);
-            let _ = fs::remove_file(&tmp_pub);
-            format!("CSPRNG unavailable: {e}")
-        })?;
-        let fname = out_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("key");
-        let bak = out_path.with_file_name(format!(".{fname}.bak.{}", encode_hex_lower(&rand_suffix)));
-        match fs::hard_link(out_path, &bak) {
-            Ok(()) => Some(bak),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    if let Err(e) = install_staged_file(&tmp_priv, out_path, force) {
-        let _ = fs::remove_file(&tmp_pub);
-        if let Some(ref bak) = backup_priv {
-            let _ = fs::remove_file(bak);
-        }
-        return Err(e);
-    }
-    if let Err(e) = install_staged_file(&tmp_pub, pub_path, force) {
-        // Phase 4 R3 (R2-M29): Roll back the newly installed private half when publishing the
-        // public half fails so the private key is never left orphaned without its public record.
-        if let Some(ref bak) = backup_priv {
-            let _ = fs::rename(bak, out_path);
-        } else {
-            let _ = fs::remove_file(out_path);
-        }
-        return Err(e);
-    }
-    if let Some(ref bak) = backup_priv {
-        let _ = fs::remove_file(bak);
-    }
+    publish_staged_keypair_with(
+        out_path,
+        pub_path,
+        &tmp_priv,
+        &tmp_pub,
+        force,
+        |src, dst| fs::hard_link(src, dst),
+        install_staged_file,
+    )?;
     Ok(pub_record)
 }
 
@@ -3254,6 +3300,98 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
             assert_eq!(key_mode, 0o600);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_m10_force_keygen_fails_before_overwrite_when_backup_link_fails() {
+        let dir = temp_dir("os-homectl-r4-m10");
+        let priv_path = dir.join("signer.private");
+        let pub_path = dir.join("signer.pub.json");
+        fs::write(&priv_path, b"original-private-key").unwrap();
+        fs::write(&pub_path, b"original-public-key").unwrap();
+
+        // 1. Backup hard_link fails -> fail BEFORE overwriting `priv_path`, preserving prior key.
+        let tmp_priv = stage_temp_file(&priv_path, b"new-private-key", 0o600).unwrap();
+        let tmp_pub = stage_temp_file(&pub_path, b"new-public-key", 0o644).unwrap();
+        let mut install_called = false;
+        let err = publish_staged_keypair_with(
+            &priv_path,
+            &pub_path,
+            &tmp_priv,
+            &tmp_pub,
+            true,
+            |_src, _dst| Err(io::Error::new(io::ErrorKind::Unsupported, "hardlink unsupported")),
+            |_src, _dst, _force| {
+                install_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot back up existing private key"), "err={err}");
+        assert!(!install_called, "must not overwrite priv_path if backup failed");
+        assert_eq!(fs::read(&priv_path).unwrap(), b"original-private-key");
+        assert_eq!(fs::read(&pub_path).unwrap(), b"original-public-key");
+        assert!(!tmp_priv.exists() && !tmp_pub.exists());
+
+        // 2. Backup succeeds, `pub_path` install fails -> original `priv_path` restored!
+        let tmp_priv2 = stage_temp_file(&priv_path, b"new-private-key-2", 0o600).unwrap();
+        let tmp_pub2 = stage_temp_file(&pub_path, b"new-public-key-2", 0o644).unwrap();
+        let mut step = 0usize;
+        let err2 = publish_staged_keypair_with(
+            &priv_path,
+            &pub_path,
+            &tmp_priv2,
+            &tmp_pub2,
+            true,
+            |src, dst| fs::hard_link(src, dst),
+            |src, dst, f| {
+                step += 1;
+                if step == 1 {
+                    install_staged_file(src, dst, f)
+                } else {
+                    let _ = fs::remove_file(src);
+                    Err("simulated pub rename failure".into())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err2.contains("simulated pub rename failure"), "err2={err2}");
+        assert_eq!(
+            fs::read(&priv_path).unwrap(),
+            b"original-private-key",
+            "prior private key must be restored on pub_path install failure"
+        );
+        assert_eq!(fs::read(&pub_path).unwrap(), b"original-public-key");
+
+        // 3. Fresh keygen (`!existed_before`) where `pub_path` fails -> newly created `priv_path` unlinked!
+        let fresh_priv = dir.join("fresh.private");
+        let fresh_pub = dir.join("fresh.pub.json");
+        let tmp_fp = stage_temp_file(&fresh_priv, b"fresh-priv", 0o600).unwrap();
+        let tmp_fpub = stage_temp_file(&fresh_pub, b"fresh-pub", 0o644).unwrap();
+        let mut fstep = 0usize;
+        let err3 = publish_staged_keypair_with(
+            &fresh_priv,
+            &fresh_pub,
+            &tmp_fp,
+            &tmp_fpub,
+            true,
+            |src, dst| fs::hard_link(src, dst),
+            |src, dst, f| {
+                fstep += 1;
+                if fstep == 1 {
+                    assert!(!f, "fresh install must use NOREPLACE even under --force");
+                    install_staged_file(src, dst, f)
+                } else {
+                    let _ = fs::remove_file(src);
+                    Err("simulated fresh pub failure".into())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err3.contains("simulated fresh pub failure"), "err3={err3}");
+        assert!(!fresh_priv.exists(), "newly created private key must be unlinked on rollback");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
