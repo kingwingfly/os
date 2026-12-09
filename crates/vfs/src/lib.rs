@@ -67,7 +67,7 @@ pub use fs::overlayfs::{
     MAX_OVERLAY_LOWERS, MAX_OVERLAY_STACK_DEPTH, OVERLAY_OPAQUE_XATTR, OVERLAY_WH_OPAQUE,
     OVERLAY_WH_PREFIX, OVERLAY_XATTR_PREFIX, OverlayConfig, OverlayFs, OverlayLayer,
     OverlayMountOpts, OverlayUpper, default_locked_base_paths_for_target,
-    parse_overlay_mount_options,
+    is_locked_base_mount_target, parse_overlay_mount_options, target_shadows_locked_base_path,
 };
 pub use fs::pipefs::{PIPE_BUF, PIPE_CAPACITY, PIPE_MAX_CAPACITY, PipeChannel, PipeFile};
 pub use fs::securityfs::{SecurityFs, SecurityFsOps, new_securityfs};

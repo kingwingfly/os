@@ -21,6 +21,9 @@ pub const EXT_IOC_MERGE: u32 = 0x5457_0403;
 pub const EXT_IOC_UNMERGE: u32 = 0x5457_0404;
 /// Atomically re-discover, verify, and swap extension overlays (RW, live caller `uid == 0` only).
 pub const EXT_IOC_REFRESH: u32 = 0x5457_0405;
+/// Trigger Stage 2 automatic extension merge after `/etc/fstab` mounts (including `/var`) are
+/// active (RW, live caller `uid == 0` only).
+pub const EXT_IOC_STAGE2_AUTO_MERGE: u32 = 0x5457_0406;
 
 /// Maximum permitted byte length of an `os-release` or `extension-release` file (64 KiB).
 pub const MAX_OS_RELEASE_BYTES: usize = 64 * 1024;
@@ -314,6 +317,18 @@ pub struct ExtRefreshResp {
     pub rejected: Vec<ExtCandidateInfo>,
     #[serde(default)]
     pub reload_manager_requested: bool,
+}
+
+/// Request payload for [`EXT_IOC_STAGE2_AUTO_MERGE`] (empty JSON object `{}`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtStage2AutoMergeReq {}
+
+/// Response payload for [`EXT_IOC_STAGE2_AUTO_MERGE`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtStage2AutoMergeResp {
+    pub merged: bool,
 }
 
 // ============================================================================
@@ -768,8 +783,9 @@ impl ExtensionRelease {
     ///   `VERSION_ID` on the extension against `host`).
     /// - Otherwise `ID` must equal `host.id` or an entry in `host.id_like`.
     /// - For `class`, if either extension or host sets `SYSEXT_LEVEL` (for `Sysext`) or
-    ///   `CONFEXT_LEVEL` (for `Confext`), both must set it and match exactly; otherwise both must
-    ///   set `VERSION_ID` and match exactly.
+    ///   `CONFEXT_LEVEL` (for `Confext`), both must set it and match exactly; if the extension
+    ///   also explicitly sets `VERSION_ID`, it must still match `host.version_id` (`R2-M3`).
+    ///   Otherwise both must set `VERSION_ID` and match exactly.
     pub fn matches_host(
         &self,
         host: &OsRelease,
@@ -807,7 +823,6 @@ impl ExtensionRelease {
                 ));
             }
             if let Some(ev) = &self.version_id
-                && ext_level.is_none()
                 && host.version_id.as_deref() != Some(ev.as_str())
             {
                 return Err(format!(
@@ -832,6 +847,15 @@ impl ExtensionRelease {
                     "extension {level_key}={ext_level:?} does not match host {level_key}={host_level:?}"
                 ));
             }
+            if let Some(ev) = &self.version_id
+                && host.version_id.as_deref() != Some(ev.as_str())
+            {
+                return Err(format!(
+                    "extension VERSION_ID={:?} does not match host VERSION_ID={:?}",
+                    Some(ev),
+                    host.version_id
+                ));
+            }
             return Ok(());
         }
 
@@ -844,14 +868,56 @@ impl ExtensionRelease {
     }
 }
 
+/// Known non-`wasm32` architecture tokens rejected when appearing as a trailing `_<arch>` suffix
+/// in a `vpick` filename.
+const UNSUPPORTED_VPICK_ARCHES: &[&str] = &[
+    "x86-64",
+    "x86_64",
+    "x86",
+    "amd64",
+    "i386",
+    "i686",
+    "arm64",
+    "aarch64",
+    "arm",
+    "arm-be",
+    "arm64-be",
+    "riscv64",
+    "riscv32",
+    "s390x",
+    "s390",
+    "ppc64",
+    "ppc64-le",
+    "ppc64le",
+    "ppc",
+    "ppc-le",
+    "loongarch64",
+    "mips64",
+    "mips64-le",
+    "mips",
+    "mips-le",
+    "sparc64",
+    "sparc",
+    "ia64",
+    "alpha",
+    "m68k",
+    "sh4",
+    "parisc",
+    "parisc64",
+    "arc",
+    "wasm64",
+];
+
 /// Parse a flat (`<name>.raw`) or `vpick`-versioned (`<name>_<version>[_wasm32].raw`) extension
 /// filename for `expected_name`.
 ///
 /// Returns:
 /// - `Some("")` for flat `<expected_name>.raw` (version comes from the sibling signed manifest),
-/// - `Some(version)` for `<expected_name>_<version>.raw` or `<expected_name>_<version>_wasm32.raw`,
+/// - `Some(version)` for `<expected_name>_<version>.raw` or `<expected_name>_<version>_wasm32.raw`
+///   (supporting `_` inside `<version>` per [`valid_vpick_version`]),
 /// - `None` for dotfiles, path traversal (`..`, `/`, `\`), control/whitespace characters, invalid
-///   slugs or versions, unsupported architecture suffixes (e.g. `_x86-64`), or mismatched names.
+///   slugs or versions, unsupported architecture suffixes (e.g. `_x86-64`, `_arm64`), or mismatched
+///   names.
 pub fn parse_vpick_filename(stem: &str, expected_name: &str) -> Option<String> {
     if !valid_ext_selector_slug(expected_name) {
         return None;
@@ -870,22 +936,34 @@ pub fn parse_vpick_filename(stem: &str, expected_name: &str) -> Option<String> {
         return Some(String::new());
     }
     let rest = base.strip_prefix(expected_name)?.strip_prefix('_')?;
-    if rest.is_empty() {
+    if rest.is_empty() || rest == EXPECTED_EXTENSION_ARCH || rest.ends_with('_') {
         return None;
     }
-    if let Some((ver, arch)) = rest.split_once('_') {
-        if arch != EXPECTED_EXTENSION_ARCH {
+    let ver = if let Some(v) = rest.strip_suffix("_wasm32") {
+        if v.is_empty()
+            || v == EXPECTED_EXTENSION_ARCH
+            || v.ends_with('_')
+            || v.ends_with("_wasm32")
+        {
             return None;
         }
-        if !valid_vpick_version(ver) || ver.contains('_') {
-            return None;
-        }
-        return Some(ver.to_string());
-    }
-    if rest == EXPECTED_EXTENSION_ARCH || !valid_vpick_version(rest) {
+        v
+    } else {
+        rest
+    };
+    if ver.ends_with('_')
+        || ver.split('_').any(|seg| seg.is_empty() || seg == EXPECTED_EXTENSION_ARCH)
+        || UNSUPPORTED_VPICK_ARCHES.iter().any(|arch| {
+            ver == *arch
+                || ver
+                    .strip_suffix(arch)
+                    .is_some_and(|prefix| prefix.ends_with('_'))
+        })
+        || !valid_vpick_version(ver)
+    {
         return None;
     }
-    Some(rest.to_string())
+    Some(ver.to_string())
 }
 
 #[cfg(test)]
@@ -900,6 +978,7 @@ mod tests {
         assert_eq!(EXT_IOC_MERGE, 0x5457_0403);
         assert_eq!(EXT_IOC_UNMERGE, 0x5457_0404);
         assert_eq!(EXT_IOC_REFRESH, 0x5457_0405);
+        assert_eq!(EXT_IOC_STAGE2_AUTO_MERGE, 0x5457_0406);
 
         assert_eq!(ExtensionClass::parse("sysext"), Some(ExtensionClass::Sysext));
         assert_eq!(
@@ -1021,6 +1100,24 @@ mod tests {
         assert!(
             serde_json::from_str::<ExtMergeResp>(r#"{"class":"sysext","active":[],"extra":1}"#)
                 .is_err()
+        );
+        let stage2_req = ExtStage2AutoMergeReq::default();
+        assert_eq!(serde_json::to_string(&stage2_req).unwrap(), "{}");
+        assert_eq!(
+            serde_json::from_str::<ExtStage2AutoMergeReq>("{}").unwrap(),
+            stage2_req
+        );
+        assert!(serde_json::from_str::<ExtStage2AutoMergeReq>(r#"{"extra":1}"#).is_err());
+        let stage2_resp = ExtStage2AutoMergeResp { merged: true };
+        assert_eq!(
+            serde_json::from_str::<ExtStage2AutoMergeResp>(
+                &serde_json::to_string(&stage2_resp).unwrap()
+            )
+            .unwrap(),
+            stage2_resp
+        );
+        assert!(
+            serde_json::from_str::<ExtStage2AutoMergeResp>(r#"{"merged":true,"extra":1}"#).is_err()
         );
     }
 
@@ -1175,6 +1272,39 @@ HOME_URL=https://example.org/os
             ext.matches_host(&host_leveled, ExtensionClass::Sysext, ExtensionScope::System)
                 .is_err()
         );
+        // R2-M3: explicit VERSION_ID mismatch MUST be rejected even when SYSEXT_LEVEL/CONFEXT_LEVEL matches.
+        let ext_level_bad_ver = ExtensionRelease::parse(
+            "ID=os\nVERSION_ID=99\nSYSEXT_LEVEL=2.1\nARCHITECTURE=wasm32\n",
+        )
+        .unwrap();
+        assert!(
+            ext_level_bad_ver
+                .matches_host(&host_leveled, ExtensionClass::Sysext, ExtensionScope::System)
+                .is_err()
+        );
+        let ext_level_good_ver = ExtensionRelease::parse(
+            "ID=os\nVERSION_ID=3\nSYSEXT_LEVEL=2.1\nARCHITECTURE=wasm32\n",
+        )
+        .unwrap();
+        ext_level_good_ver
+            .matches_host(&host_leveled, ExtensionClass::Sysext, ExtensionScope::System)
+            .unwrap();
+        let any_level_bad_ver = ExtensionRelease::parse(
+            "ID=_any\nVERSION_ID=99\nCONFEXT_LEVEL=4\nARCHITECTURE=wasm32\n",
+        )
+        .unwrap();
+        assert!(
+            any_level_bad_ver
+                .matches_host(&host_leveled, ExtensionClass::Confext, ExtensionScope::System)
+                .is_err()
+        );
+        let any_level_good_ver = ExtensionRelease::parse(
+            "ID=_any\nVERSION_ID=3\nCONFEXT_LEVEL=4\nARCHITECTURE=wasm32\n",
+        )
+        .unwrap();
+        any_level_good_ver
+            .matches_host(&host_leveled, ExtensionClass::Confext, ExtensionScope::System)
+            .unwrap();
 
         // Invalid arch, scope, bool, or conflicting SYSEXT_SCOPE/CONFEXT_SCOPE rejected.
         for bad in [
@@ -1212,6 +1342,19 @@ HOME_URL=https://example.org/os
             parse_vpick_filename("demo_1.0^patch2.raw", "demo"),
             Some("1.0^patch2".into())
         );
+        // R2-L4: versions containing `_` (matching `valid_vpick_version`) work with & without `_wasm32`.
+        assert_eq!(
+            parse_vpick_filename("demo_1_rc1.raw", "demo"),
+            Some("1_rc1".into())
+        );
+        assert_eq!(
+            parse_vpick_filename("demo_1_rc1_wasm32.raw", "demo"),
+            Some("1_rc1".into())
+        );
+        assert_eq!(
+            parse_vpick_filename("demo_1.0_patch_2_wasm32.raw", "demo"),
+            Some("1.0_patch_2".into())
+        );
 
         for (file, name) in [
             ("", "demo"),
@@ -1221,11 +1364,17 @@ HOME_URL=https://example.org/os
             ("sub/demo.raw", "demo"),
             ("demo_1..2.raw", "demo"),
             ("demo_.raw", "demo"),
+            ("demo_1.0_.raw", "demo"),
+            ("demo_1__2.raw", "demo"),
             ("demo__wasm32.raw", "demo"),
+            ("demo_1.0__wasm32.raw", "demo"),
             ("demo_wasm32.raw", "demo"),
             ("demo_1.0_x86-64.raw", "demo"),
+            ("demo_1.0_x86_64.raw", "demo"),
+            ("demo_1.0_arm64.raw", "demo"),
+            ("demo_1.0_x86-64_wasm32.raw", "demo"),
             ("demo_1.0_wasm32_wasm32.raw", "demo"),
-            ("demo_1.0_extra.raw", "demo"),
+            ("demo_1.0_wasm32_extra.raw", "demo"),
             ("demo_~rc1.raw", "demo"),
             ("demo.raw.bak", "demo"),
             ("demo", "demo"),

@@ -10,7 +10,9 @@
 //! - Password fields are unconditionally stripped to `"x"` so hashes are never exposed.
 //! - Malformed lines and lines containing NUL or control characters are safely skipped.
 
-use abi::homed::{valid_homed_uid, valid_homed_username};
+use abi::homed::{
+    valid_homed_real_name, valid_homed_shell, valid_homed_uid, valid_homed_username,
+};
 use std::collections::BTreeSet;
 
 /// Parsed public `passwd` entry (password field is intentionally omitted and always emitted as `"x"`).
@@ -60,6 +62,7 @@ fn valid_abs_field_path(path: &str) -> bool {
         && path.len() <= abi::PATH_MAX
         && !path.contains(':')
         && !has_control_or_nul(path)
+        && !path.bytes().any(|b| b.is_ascii_whitespace())
         && (path == "/"
             || path[1..]
                 .split('/')
@@ -194,10 +197,14 @@ pub fn merge_passwd_entries(static_etc: &str, dynamic_userdb: &str) -> Vec<Passw
     }
 
     for entry in parse_passwd(dynamic_userdb) {
+        let expected_home = format!("/home/{}", entry.name);
         if !valid_homed_username(&entry.name)
             || !valid_homed_uid(entry.uid)
             || !valid_homed_uid(entry.gid)
+            || !valid_homed_real_name(&entry.gecos)
+            || entry.home != expected_home
             || !valid_abs_field_path(&entry.home)
+            || !valid_homed_shell(&entry.shell)
             || !valid_abs_field_path(&entry.shell)
         {
             continue;
@@ -348,6 +355,11 @@ badshell:x:60026:60026:NoSh:/home/badshell:
 ctrlchar:x:60027:60027:Bad\x1bName:/home/ctrlchar:/bin/sh
 nulchar:x:60028:60028:Bad\0Name:/home/nulchar:/bin/sh
 crchar:x:60029:60029:Bad:/home/crchar:/bin/sh\r
+spacehome:x:60033:60033:Space:/home/space home:/bin/sh
+otherhome:x:60034:60034:Other:/home/alice:/bin/sh
+roothome:x:60035:60035:RootH:/root:/bin/sh
+evilshell:x:60036:60036:Evil:/home/evilshell:/tmp/evilsh
+spaceshell:x:60037:60037:SpaceSh:/home/spaceshell:/bin/sh -i
 too:few:fields:60030
 too:x:60031:60031:many:fields:/bin/sh:extra
 carol:x:60032:60032:Carol:/home/carol:/bin/sh

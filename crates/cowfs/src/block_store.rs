@@ -190,7 +190,16 @@ impl<T: Read + Write + Seek> BlockBacking for SyncBlockBacking<T> {
                 .min(usize::try_from(self.byte_len - offset).unwrap_or(usize::MAX));
             let mut inner = self.inner.borrow_mut();
             inner.seek(SeekFrom::Start(offset)).map_err(|_| Errno::EIO)?;
-            inner.read(&mut dst[..want]).map_err(|_| Errno::EIO)
+            let mut done = 0usize;
+            while done < want {
+                match inner.read(&mut dst[done..want]) {
+                    Ok(0) => return Err(Errno::EIO),
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(Errno::EIO),
+                }
+            }
+            Ok(done)
         })
     }
 
@@ -212,7 +221,16 @@ impl<T: Read + Write + Seek> BlockBacking for SyncBlockBacking<T> {
             }
             let mut inner = self.inner.borrow_mut();
             inner.seek(SeekFrom::Start(offset)).map_err(|_| Errno::EIO)?;
-            inner.write(src).map_err(|_| Errno::EIO)
+            let mut done = 0usize;
+            while done < src.len() {
+                match inner.write(&src[done..]) {
+                    Ok(0) => return Err(Errno::EIO),
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(Errno::EIO),
+                }
+            }
+            Ok(done)
         })
     }
 
@@ -1991,7 +2009,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 return Err(Errno::ENOENT);
             }
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let (next_slot, next_seqno, new_tail, committed_index) = match self
                 .persist_batch_and_superblock(
                     base_off,
                     &req.put_nodes,
@@ -2003,7 +2021,18 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     cur_slot,
                     cur_seqno,
                 )
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let mut st = self.inner.state.borrow_mut();
+                    st.staging_tail = st.log_tail;
+                    st.staged_nodes.clear();
+                    st.staged_packs.clear();
+                    st.staged_blocks.clear();
+                    return Err(err);
+                }
+            };
 
             let mut st = self.inner.state.borrow_mut();
             st.active_slot = next_slot;
@@ -2113,7 +2142,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                             st.sector_size,
                             st.active_slot,
                             st.seqno,
-                            st.staging_tail,
+                            st.log_tail,
                             st.index.clone(),
                         )
                     }
@@ -2143,6 +2172,9 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
             st.staging_tail = new_tail;
             st.head = Some(updated.clone());
             st.index = committed_index;
+            st.staged_nodes.clear();
+            st.staged_packs.clear();
+            st.staged_blocks.clear();
             let token = st.next_lock_token;
             st.next_lock_token = st.next_lock_token.saturating_add(1);
             st.active_writer = Some(token);
@@ -2307,7 +2339,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 head: next_head.clone(),
             });
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let (next_slot, next_seqno, new_tail, committed_index) = match self
                 .persist_batch_and_superblock(
                     base_off,
                     &req.put_nodes,
@@ -2319,7 +2351,18 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     cur_slot,
                     cur_seqno,
                 )
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let mut st = self.inner.state.borrow_mut();
+                    st.staging_tail = st.log_tail;
+                    st.staged_nodes.clear();
+                    st.staged_packs.clear();
+                    st.staged_blocks.clear();
+                    return Err(err);
+                }
+            };
 
             let mut st = self.inner.state.borrow_mut();
             st.active_slot = next_slot;
@@ -2327,10 +2370,9 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
             st.log_tail = new_tail;
             st.staging_tail = new_tail;
             st.head = Some(next_head.clone());
-            // Remove promoted packs from `staged_packs`.
-            for pd in committed_index.packs.keys() {
-                st.staged_packs.remove(pd);
-            }
+            st.staged_nodes.clear();
+            st.staged_packs.clear();
+            st.staged_blocks.clear();
             st.index = committed_index;
             Ok(next_head)
         })
@@ -3651,6 +3693,177 @@ mod tests {
             let reopened = BlockStore::open(corrupted_backing).await.unwrap();
             assert_eq!(reopened.seqno(), active_seqno);
             assert_eq!(reopened.active_superblock_slot(), active_slot);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sync_block_backing_completes_short_unaligned_reads_and_writes() {
+        struct ShortIoStream {
+            inner: std::io::Cursor<Vec<u8>>,
+            max_chunk: usize,
+        }
+        impl Read for ShortIoStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let cap = buf.len().min(self.max_chunk);
+                self.inner.read(&mut buf[..cap])
+            }
+        }
+        impl Write for ShortIoStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let cap = buf.len().min(self.max_chunk);
+                self.inner.write(&buf[..cap])
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl Seek for ShortIoStream {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        now_or_never(async {
+            let stream = ShortIoStream {
+                inner: std::io::Cursor::new(vec![0u8; 64 * 1024]),
+                max_chunk: 13,
+            };
+            let backing = Rc::new(SyncBlockBacking::new(stream, 64 * 1024, 4096, false).unwrap());
+            let vol = VolumeId("short-io-vol".into());
+            let now = test_now();
+            let store = Rc::new(format_block_store(backing.clone(), vol.clone()).await.unwrap());
+            CowFs::format_volume(&*store, &*store, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let report = verify_volume(&*store, &*store, &vol).await.unwrap();
+            assert!(report.ok, "short-I/O volume fsck failed: {:?}", report.errors);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_commit_and_force_takeover_reclaim_abandoned_staging() {
+        now_or_never(async {
+            let vol = VolumeId("staging-cleanup-vol".into());
+            let now = test_now();
+            let backing = Rc::new(MemBlockBacking::new(128 * 1024, 4096).unwrap());
+            let store = Rc::new(format_block_store(backing.clone(), vol.clone()).await.unwrap());
+            CowFs::format_volume(&*store, &*store, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+
+            let lease1 = store
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let base_tail = store.inner.state.borrow().log_tail;
+
+            let orphan_bytes = vec![0x55u8; 4096];
+            let orphan_dig = sha384(&orphan_bytes);
+            store
+                .stage_objects(&[(orphan_dig, orphan_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+            assert!(store.inner.state.borrow().staging_tail > base_tail);
+            assert!(store.inner.state.borrow().staged_nodes.contains_key(&orphan_dig));
+
+            // R2-L3: ForceTakeover reclaims abandoned staging (`base_off = log_tail`, clears maps).
+            let lease2 = store
+                .acquire_writer(&vol, WriterMode::ForceTakeover)
+                .await
+                .unwrap();
+            {
+                let st = store.inner.state.borrow();
+                assert!(st.staged_nodes.is_empty());
+                assert!(st.staged_packs.is_empty());
+                assert!(st.staged_blocks.is_empty());
+                assert_eq!(st.staging_tail, st.log_tail);
+            }
+            drop(lease1);
+            drop(lease2);
+
+            // R2-L3: Failed `commit_head` resets `staging_tail` and clears staged maps.
+            struct FaultBacking {
+                inner: Rc<MemBlockBacking>,
+                write_calls: std::cell::Cell<usize>,
+                fail_write_at_call: std::cell::Cell<Option<usize>>,
+            }
+            impl FaultBacking {
+                fn new(inner: Rc<MemBlockBacking>) -> Self {
+                    Self {
+                        inner,
+                        write_calls: std::cell::Cell::new(0),
+                        fail_write_at_call: std::cell::Cell::new(None),
+                    }
+                }
+            }
+            impl BlockBacking for FaultBacking {
+                fn byte_len(&self) -> u64 {
+                    self.inner.byte_len()
+                }
+                fn sector_size(&self) -> u32 {
+                    self.inner.sector_size()
+                }
+                fn is_read_only(&self) -> bool {
+                    self.inner.is_read_only()
+                }
+                fn read_at<'a>(&'a self, offset: u64, dst: &'a mut [u8]) -> BoxFuture<'a, usize> {
+                    self.inner.read_at(offset, dst)
+                }
+                fn write_at<'a>(&'a self, offset: u64, src: &'a [u8]) -> BoxFuture<'a, usize> {
+                    let call = self.write_calls.get() + 1;
+                    self.write_calls.set(call);
+                    if self.fail_write_at_call.get() == Some(call) {
+                        return Box::pin(async { Err(Errno::EIO) });
+                    }
+                    self.inner.write_at(offset, src)
+                }
+                fn flush(&self) -> BoxFuture<'_, ()> {
+                    self.inner.flush()
+                }
+            }
+            let mem2 = Rc::new(MemBlockBacking::new(128 * 1024, 4096).unwrap());
+            let fault = Rc::new(FaultBacking::new(mem2.clone()));
+            let store2 = Rc::new(format_block_store(fault.clone(), vol.clone()).await.unwrap());
+            CowFs::format_volume(&*store2, &*store2, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let head = store2.read_head(&vol).await.unwrap();
+            let log_before = store2.inner.state.borrow().log_tail;
+            let staged_bytes = vec![0x77u8; 4096];
+            let staged_dig = sha384(&staged_bytes);
+            store2
+                .stage_objects(&[(staged_dig, staged_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+            assert!(store2.inner.state.borrow().staging_tail > log_before);
+
+            fault.write_calls.set(0);
+            fault.fail_write_at_call.set(Some(1));
+            let err = store2
+                .commit_head(&CommitRequest {
+                    volume: vol.clone(),
+                    expected_incarnation: head.incarnation,
+                    expected_fence: head.fence,
+                    expected_epoch: head.epoch,
+                    op_id: [9u8; 16],
+                    new_root: head.root,
+                    put_nodes: vec![],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err, Errno::EIO);
+            {
+                let st = store2.inner.state.borrow();
+                assert_eq!(st.staging_tail, st.log_tail);
+                assert!(st.staged_nodes.is_empty());
+                assert!(st.staged_packs.is_empty());
+                assert!(st.staged_blocks.is_empty());
+            }
         })
         .unwrap();
     }

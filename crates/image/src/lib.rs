@@ -890,6 +890,136 @@ pub fn is_forbidden_extension_entry(
     false
 }
 
+/// Iteratively audit all symlinks in a `sysext` or `confext` extension tree against multi-hop
+/// symlink chain escapes, symlink loops (`> 40` hops), protected paths, protected ancestor
+/// directories, and whiteout targets (`R2-H14`).
+///
+/// `symlinks` yields canonical `(link_path, target)` pairs for every symlink in the extension
+/// tree (and may also include any known lower-layer symlinks). Every symlink is validated both
+/// lexically via [`is_forbidden_extension_symlink`] and physically by expanding intermediate and
+/// final symlinks iteratively so shallower intermediate links (e.g., `/etc/a/b/c/l1 -> /etc/x` +
+/// `/etc/a/b/c/l2 -> l1/../../var/...`, or `/etc/l1 -> /etc/os/sub` +
+/// `/etc/l2 -> /etc/l1/../homed-keys`) cannot escape extension roots or target protected paths.
+pub fn audit_extension_tree_symlinks<'a, I>(class: DdiKind, symlinks: I) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    require(
+        matches!(class, DdiKind::Sysext | DdiKind::Confext),
+        "extension symlink audit requires sysext or confext class",
+    )?;
+    let mut map: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    for (link_path, target) in symlinks {
+        if is_forbidden_extension_symlink(link_path, target, class) {
+            return Err(Error(format!(
+                "forbidden {class} symlink '{link_path}' -> '{target}'"
+            )));
+        }
+        if map.insert(link_path, target).is_some() {
+            return Err(Error(format!(
+                "duplicate {class} symlink entry '{link_path}'"
+            )));
+        }
+    }
+
+    for &link_path in map.keys() {
+        let mut anc = parent(link_path);
+        while anc != "/" {
+            if map.contains_key(anc) {
+                return Err(Error(format!(
+                    "extension symlink '{link_path}' lies beneath symlink ancestor '{anc}'"
+                )));
+            }
+            anc = parent(anc);
+        }
+    }
+
+    for &link_path in map.keys() {
+        let mut todo: std::collections::VecDeque<String> = link_path[1..]
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut hops: usize = 0;
+
+        while let Some(seg) = todo.pop_front() {
+            match seg.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    if parts.is_empty() {
+                        return Err(Error(format!(
+                            "extension symlink '{link_path}' escapes filesystem root"
+                        )));
+                    }
+                    if !path_in_extension_roots(&format!("/{}", parts[0]), class) {
+                        return Err(Error(format!(
+                            "extension symlink '{link_path}' traverses outside {class} roots"
+                        )));
+                    }
+                    parts.pop();
+                    continue;
+                }
+                name => {
+                    if name.len() > 255 || name.contains('\0') {
+                        return Err(Error(format!(
+                            "extension symlink '{link_path}' contains invalid component"
+                        )));
+                    }
+                    parts.push(name.to_string());
+                }
+            }
+
+            let current = format!("/{}", parts.join("/"));
+            if let Some(&target) = map.get(current.as_str()) {
+                hops += 1;
+                if hops > 40 {
+                    return Err(Error(format!(
+                        "extension symlink '{link_path}' exceeds maximum hop depth (loop)"
+                    )));
+                }
+                if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+                    return Err(Error(format!(
+                        "extension symlink '{link_path}' expands invalid target"
+                    )));
+                }
+                parts.pop();
+                if target.starts_with('/') {
+                    parts.clear();
+                }
+                for tseg in target.split('/').rev() {
+                    todo.push_front(tseg.to_string());
+                }
+            } else if !todo.is_empty()
+                && (!path_in_extension_roots(&format!("/{}", parts[0]), class)
+                    || protected(&current)
+                    || has_forbidden_whiteout_or_opaque(&current, true))
+            {
+                return Err(Error(format!(
+                    "extension symlink '{link_path}' traverses forbidden intermediate path '{current}'"
+                )));
+            }
+        }
+
+        let resolved = if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        };
+        if resolved == "/"
+            || is_protected_ancestor(&resolved)
+            || is_forbidden_extension_path(&resolved, class)
+            || has_forbidden_whiteout_or_opaque(&resolved, true)
+        {
+            return Err(Error(format!(
+                "extension symlink '{link_path}' physically resolves to forbidden target '{resolved}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -1049,6 +1179,17 @@ impl Image {
                     }
                 }
             }
+        }
+        if let Some(ddi_kind) = match self.kind {
+            Kind::Sysext => Some(DdiKind::Sysext),
+            Kind::Confext => Some(DdiKind::Confext),
+            _ => None,
+        } {
+            let symlinks = self.entries.iter().filter_map(|e| match &e.node {
+                Node::Symlink { target } => Some((e.path.as_str(), target.as_str())),
+                _ => None,
+            });
+            audit_extension_tree_symlinks(ddi_kind, symlinks)?;
         }
         Ok(())
     }

@@ -57,7 +57,7 @@ pub const HOMED_IOC_CREATE: u32 = 0x5457_0503;
 pub const HOMED_IOC_ACTIVATE: u32 = 0x5457_0504;
 /// Commit, unmount, and deactivate an active `homed` user home (RW, live `uid == 0` only).
 pub const HOMED_IOC_DEACTIVATE: u32 = 0x5457_0505;
-/// Rotate passphrase and update signed `homed` record (`uid == 0` or authenticated self).
+/// Rotate passphrase and update signed `homed` record (RW, live `uid == 0` only).
 pub const HOMED_IOC_PASSWD: u32 = 0x5457_0506;
 /// Update a `homed` user's signed metadata with monotonic revision (RW, live `uid == 0` only).
 pub const HOMED_IOC_UPDATE: u32 = 0x5457_0507;
@@ -113,6 +113,33 @@ pub const HOMED_RESERVED_NAMES: &[&str] = &[
 
 /// Reserved username prefixes rejected for `homed` users (`#1291`).
 pub const HOMED_RESERVED_PREFIXES: &[&str] = &["root-", "guest-", "systemd-"];
+
+/// Reserved system group names rejected in [`HomedRecord::member_of`] (`R2-M10`), while
+/// permitting `"wheel"` and ordinary user groups.
+pub const HOMED_RESERVED_GROUPS: &[&str] = &[
+    "root",
+    "shadow",
+    "gshadow",
+    "nobody",
+    "nogroup",
+    "exportd",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "mail",
+    "www-data",
+    "sshd",
+    "adm",
+    "disk",
+    "kmem",
+    "tty",
+    "utmp",
+    "operator",
+    "system",
+    "sysadmin",
+    "security",
+];
 
 /// Maximum number of supplementary groups in [`HomedRecord::member_of`].
 pub const MAX_HOMED_GROUPS: usize = 32;
@@ -172,9 +199,28 @@ pub fn valid_homed_real_name(real_name: &str) -> bool {
         && !real_name.chars().any(char::is_control)
 }
 
-/// Validate a supplementary group name (`member_of` may include e.g. `wheel`).
+/// Validate a supplementary group name (`member_of` may include e.g. `wheel`, but rejects
+/// reserved system groups such as `root`, `shadow`, `gshadow`, and `systemd-*` prefixes).
 pub fn valid_homed_group_name(group: &str) -> bool {
     valid_posix_account_syntax(group)
+        && !HOMED_RESERVED_GROUPS.contains(&group)
+        && !HOMED_RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| group.starts_with(prefix))
+}
+
+/// Volatile-zero every initialized byte of a secret `String` and clear it (zero-dependency
+/// equivalent of `zeroize::Zeroize`).
+fn wipe_secret_string(s: &mut String) {
+    // SAFETY: Writing `0u8` over every initialized byte keeps the `String` valid UTF-8 before
+    // `clear()`; `write_volatile` + `SeqCst` compiler fence prevent dead-store elimination.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    s.clear();
 }
 
 /// Validate a lowercase RFC 4122 UUID (`8-4-4-4-12` lowercase hex), matching `os-luks2`.
@@ -507,6 +553,15 @@ impl fmt::Debug for HomedPrivileged {
     }
 }
 
+impl Drop for HomedPrivileged {
+    fn drop(&mut self) {
+        for h in &mut self.hashed_password {
+            wipe_secret_string(h);
+        }
+        self.hashed_password.clear();
+    }
+}
+
 /// Detached `ML-DSA-87` signature over [`encode_homed_record_transcript`] under context
 /// [`SIGNING_DOMAIN_HOMED_RECORD_V1`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,6 +873,14 @@ impl fmt::Debug for HomedCreateReq {
     }
 }
 
+impl Drop for HomedCreateReq {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.passphrase {
+            wipe_secret_string(pw);
+        }
+    }
+}
+
 /// Response payload for [`HOMED_IOC_CREATE`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -843,6 +906,14 @@ impl fmt::Debug for HomedActivateReq {
                 &self.passphrase.as_ref().map(|_| "<redacted>"),
             )
             .finish()
+    }
+}
+
+impl Drop for HomedActivateReq {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.passphrase {
+            wipe_secret_string(pw);
+        }
     }
 }
 
@@ -889,6 +960,13 @@ impl fmt::Debug for HomedPasswdReq {
             .field("new_passphrase", &"<redacted>")
             .field("signed_record", &self.signed_record)
             .finish()
+    }
+}
+
+impl Drop for HomedPasswdReq {
+    fn drop(&mut self) {
+        wipe_secret_string(&mut self.old_passphrase);
+        wipe_secret_string(&mut self.new_passphrase);
     }
 }
 
@@ -973,6 +1051,14 @@ impl fmt::Debug for HomedImportReq {
                 &self.passphrase.as_ref().map(|_| "<redacted>"),
             )
             .finish()
+    }
+}
+
+impl Drop for HomedImportReq {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.passphrase {
+            wipe_secret_string(pw);
+        }
     }
 }
 
@@ -1450,5 +1536,47 @@ mod tests {
         let mut sv = serde_json::to_value(&signed).unwrap();
         sv["extra"] = serde_json::json!(true);
         assert!(serde_json::from_value::<SignedHomedRecord>(sv).is_err());
+    }
+
+    #[test]
+    fn reserved_system_groups_rejected_and_secret_drop_wipes() {
+        // R2-M10: reserved system groups & prefixes forbidden in `member_of`, `wheel`/user ok.
+        assert!(valid_homed_group_name("wheel"));
+        assert!(valid_homed_group_name("devs"));
+        assert!(valid_homed_group_name("alice"));
+        for forbidden in [
+            "root",
+            "shadow",
+            "gshadow",
+            "daemon",
+            "exportd",
+            "nobody",
+            "nogroup",
+            "systemd-journal",
+            "systemd-network",
+            "root-admin",
+            "guest-0",
+        ] {
+            assert!(
+                !valid_homed_group_name(forbidden),
+                "expected forbidden group '{forbidden}'"
+            );
+            let mut rec = sample_record();
+            rec.member_of = vec![forbidden.into()];
+            assert!(
+                rec.validate().is_err(),
+                "HomedRecord::validate must reject member_of=['{forbidden}']"
+            );
+        }
+
+        // R2-L6: `wipe_secret_string` zeroes backing bytes and clears length; Drop compiles on all DTOs.
+        let mut s = String::from("top-secret-password");
+        wipe_secret_string(&mut s);
+        assert!(s.is_empty());
+        assert!(std::mem::needs_drop::<HomedPrivileged>());
+        assert!(std::mem::needs_drop::<HomedCreateReq>());
+        assert!(std::mem::needs_drop::<HomedActivateReq>());
+        assert!(std::mem::needs_drop::<HomedPasswdReq>());
+        assert!(std::mem::needs_drop::<HomedImportReq>());
     }
 }

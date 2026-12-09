@@ -907,8 +907,12 @@ pub fn validate_header_structure(
     }
 
     // Validate token IDs and basic LUKS2 token object structure (`"type"` string).
+    // Reject leading-zero and out-of-range IDs consistently with `validate_token_id` (`R2-L2`).
     for (tok_id, tok_val) in &metadata.tokens {
-        if !is_decimal_id(tok_id) {
+        if !is_decimal_id(tok_id)
+            || (tok_id.len() > 1 && tok_id.starts_with('0'))
+            || tok_id.parse::<u32>().is_err()
+        {
             return Err(Luks2Error::InvalidHeader(format!(
                 "invalid token id '{tok_id}'"
             )));

@@ -1825,6 +1825,22 @@ impl LockedBootPolicy {
         for pin in &self.homed_signer_pins {
             pin.validate()
                 .map_err(|e| format!("locked boot policy homed_signer_pins: {e}"))?;
+            if pin.kind != "homed-key" {
+                return Err(format!(
+                    "locked boot policy homed_signer_pins entry '{}' has invalid kind '{}' (expected 'homed-key')",
+                    pin.name, pin.kind
+                ));
+            }
+            if pin
+                .path
+                .strip_prefix("/boot/homed-keys/")
+                .is_none_or(str::is_empty)
+            {
+                return Err(format!(
+                    "locked boot policy homed_signer_pins entry '{}' has invalid path '{}' (expected '/boot/homed-keys/<file>')",
+                    pin.name, pin.path
+                ));
+            }
         }
         if !valid_boot_cmdline(&self.effective_cmdline) {
             return Err("locked boot policy effective_cmdline is invalid".into());
@@ -3838,6 +3854,17 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         let mut bad_pin = policy.clone();
         bad_pin.homed_signer_pins[0].sha384 = "ABCD".into();
         assert!(bad_pin.validate().is_err());
+
+        // R2-L5: homed_signer_pins MUST enforce kind == "homed-key" and "/boot/homed-keys/" prefix.
+        let mut bad_pin_kind = policy.clone();
+        bad_pin_kind.homed_signer_pins[0].kind = "addon".into();
+        assert!(bad_pin_kind.validate().is_err());
+        let mut bad_pin_path = policy.clone();
+        bad_pin_path.homed_signer_pins[0].path = "/boot/loader/entries/local-host.json".into();
+        assert!(bad_pin_path.validate().is_err());
+        let mut bad_pin_dir = policy.clone();
+        bad_pin_dir.homed_signer_pins[0].path = "/boot/homed-keys/".into();
+        assert!(bad_pin_dir.validate().is_err());
 
         let mut bad_ver = policy.clone();
         bad_ver.version = 2;

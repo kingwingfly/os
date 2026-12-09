@@ -162,10 +162,43 @@ pub fn default_locked_base_paths_for_target(target: &str) -> Vec<String> {
             "/os-trust".into(),
             "/os/homed-keys".into(),
         ],
+        "/etc/os" | "/sysroot/etc/os" => vec!["/homed-keys".into()],
         "/usr" | "/sysroot/usr" => vec!["/lib/os-release".into(), "/lib/initrd-release".into()],
         "/usr/lib" | "/sysroot/usr/lib" => vec!["/os-release".into(), "/initrd-release".into()],
         _ => Vec::new(),
     }
+}
+
+/// Returns `true` when `target` normalizes to (or beneath) an immutable system base path that
+/// must never be directly overmounted (`R2-B5`).
+pub fn is_locked_base_mount_target(target: &str) -> bool {
+    let normalized = normalize_target_path(target);
+    const LOCKED_TARGETS: &[&str] = &[
+        "/etc/os-release",
+        "/etc/initrd-release",
+        "/etc/os-trust",
+        "/etc/os/homed-keys",
+        "/usr/lib/os-release",
+        "/usr/lib/initrd-release",
+        "/sysroot/etc/os-release",
+        "/sysroot/etc/initrd-release",
+        "/sysroot/etc/os-trust",
+        "/sysroot/etc/os/homed-keys",
+        "/sysroot/usr/lib/os-release",
+        "/sysroot/usr/lib/initrd-release",
+    ];
+    LOCKED_TARGETS.iter().any(|locked| {
+        normalized == *locked
+            || normalized
+                .strip_prefix(locked)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Returns `true` when mounting a non-overlay filesystem onto `target` would either directly
+/// replace or shadow any immutable system base path (`R2-B5`).
+pub fn target_shadows_locked_base_path(target: &str) -> bool {
+    is_locked_base_mount_target(target) || !default_locked_base_paths_for_target(target).is_empty()
 }
 
 fn normalize_target_path(target: &str) -> String {
@@ -332,7 +365,7 @@ async fn is_handle_ancestor_async(
     let mut seen = HashSet::new();
     for _ in 0..MAX_ANCESTOR_HOPS {
         if !seen.insert(cur.node) {
-            return Ok(false);
+            return Err(Errno::ELOOP);
         }
         match fs.parent(cred, &cur).await {
             Ok(Some((parent_entry, _))) => {
@@ -346,17 +379,21 @@ async fn is_handle_ancestor_async(
             Err(e) => return Err(e),
         }
     }
-    Ok(false)
+    Err(Errno::ELOOP)
 }
 
-fn handles_overlap_sync_best_effort(fs: &Rc<dyn Filesystem>, a: &Handle, b: &Handle) -> bool {
+fn handles_overlap_sync_checked(fs: &Rc<dyn Filesystem>, a: &Handle, b: &Handle) -> Result<bool> {
     if a.fs != b.fs {
-        return false;
+        return Ok(false);
     }
     if a.node == b.node {
-        return true;
+        return Ok(true);
     }
-    matches!(now_or_never(handles_overlap(fs, a, b)), Some(Ok(true)))
+    match now_or_never(handles_overlap(fs, a, b)) {
+        Some(res) => res,
+        // Fail closed when an async backing driver cannot prove disjointness synchronously.
+        None => Err(Errno::EINVAL),
+    }
 }
 
 fn is_whiteout_name(name: &str) -> bool {
@@ -400,15 +437,49 @@ async fn perm_node_of(
     meta: &Metadata,
 ) -> PermNode {
     let mut node = meta_to_perm_node(meta);
-    if meta.acl {
-        let root = root_cred_raw();
-        if let Ok(bytes) = fs.getxattr(&root, handle, abi::ACL_ACCESS).await
-            && let Ok(entries) = serde_json::from_slice::<AclEntries>(&bytes)
-        {
-            node.set_entries(&entries);
-        }
+    let root = root_cred_raw();
+    if meta.acl
+        && let Ok(bytes) = fs.getxattr(&root, handle, abi::ACL_ACCESS).await
+        && let Ok(entries) = serde_json::from_slice::<AclEntries>(&bytes)
+    {
+        node.set_entries(&entries);
+    }
+    if meta.is_dir()
+        && let Ok(bytes) = fs.getxattr(&root, handle, abi::ACL_DEFAULT).await
+        && let Ok(entries) = serde_json::from_slice::<AclEntries>(&bytes)
+    {
+        node.default_acl = Some(entries);
     }
     node
+}
+
+async fn apply_created_acls(
+    fs: &Rc<dyn Filesystem>,
+    handle: &Handle,
+    new_meta: &PermNode,
+) -> Result<()> {
+    let root = root_cred_raw();
+    if new_meta.acl.is_some() {
+        let bytes = serde_json::to_vec(&new_meta.entries()).map_err(|_| Errno::EINVAL)?;
+        match fs
+            .setxattr(&root, handle, abi::ACL_ACCESS, &bytes, XattrFlags::empty())
+            .await
+        {
+            Ok(()) | Err(Errno::EOPNOTSUPP | Errno::ENOSYS) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(ref def) = new_meta.default_acl {
+        let bytes = serde_json::to_vec(def).map_err(|_| Errno::EINVAL)?;
+        match fs
+            .setxattr(&root, handle, abi::ACL_DEFAULT, &bytes, XattrFlags::empty())
+            .await
+        {
+            Ok(()) | Err(Errno::EOPNOTSUPP | Errno::ENOSYS) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -553,10 +624,22 @@ enum BackendOpen {
 }
 
 #[derive(Clone, Debug)]
+struct LowerAlias {
+    origin_ino: u64,
+    origin_generation: u64,
+    current_ino: u64,
+    path: Vec<String>,
+    parent_ino: u64,
+    name: String,
+    unlinked: bool,
+}
+
+#[derive(Clone, Debug)]
 struct OverlayOpen {
     ino: u64,
     generation: u64,
     access: Access,
+    alias_id: Option<u64>,
     backend: BackendOpen,
 }
 
@@ -604,10 +687,16 @@ struct OverlayState {
     next_open: u64,
     next_work_seq: u64,
     next_waiter: u64,
+    next_alias_id: u64,
     nodes: HashMap<u64, OverlayNode>,
     path_to_ino: HashMap<Vec<String>, u64>,
+    /// Per-path alias records for lower-only non-directory handles so lower hardlinks preserve
+    /// shared `st_ino` / lock domain / same-file `rename` no-op BEFORE copy-up while copying up
+    /// strictly at the specific alias path when one link diverges (`R2-H12`).
+    aliases: HashMap<u64, LowerAlias>,
+    path_to_alias: HashMap<Vec<String>, u64>,
     /// Maps `(layer_id, backend_node)` (`None` = upper, `Some(idx)` = lower) to overlay `ino` for
-    /// non-directory, non-locked nodes so hard links and post-copy-up handles preserve `st_ino`.
+    /// non-directory, non-locked nodes so both upper and lower hardlinks preserve `st_ino`.
     by_origin: HashMap<(Option<usize>, NodeId), u64>,
     opens: HashMap<u64, OverlayOpen>,
     locks: HashMap<u64, Vec<LockEntry>>,
@@ -687,6 +776,11 @@ impl OverlayState {
     }
 
     fn unlink_path(&mut self, path: &[String]) {
+        if let Some(aid) = self.path_to_alias.remove(path)
+            && let Some(alias) = self.aliases.get_mut(&aid)
+        {
+            alias.unlinked = true;
+        }
         let Some(ino) = self.path_to_ino.remove(path) else {
             return;
         };
@@ -718,6 +812,8 @@ impl OverlayState {
         if should_drop {
             self.nodes.remove(&ino);
             self.locks.remove(&ino);
+            self.aliases
+                .retain(|_, a| !(a.unlinked && (a.current_ino == ino || a.origin_ino == ino)));
         }
     }
 
@@ -730,6 +826,8 @@ impl OverlayState {
             self.nodes.remove(&ino);
             self.locks.remove(&ino);
             self.remove_origin_for_ino(ino);
+            self.aliases
+                .retain(|_, a| !(a.unlinked && (a.current_ino == ino || a.origin_ino == ino)));
         }
     }
 }
@@ -819,7 +917,7 @@ impl OverlayFs {
             }
             max_child_depth = max_child_depth.max(layer.fs.stack_depth());
             for prev in &lowers[..i] {
-                if handles_overlap_sync_best_effort(&layer.fs, &prev.root, &layer.root) {
+                if handles_overlap_sync_checked(&layer.fs, &prev.root, &layer.root)? {
                     return Err(Errno::EINVAL);
                 }
             }
@@ -832,12 +930,12 @@ impl OverlayFs {
             if u.fs.capabilities().writer_model == WriterModel::Immutable {
                 return Err(Errno::EROFS);
             }
-            if handles_overlap_sync_best_effort(&u.fs, &u.upper_root, &u.work_root) {
+            if handles_overlap_sync_checked(&u.fs, &u.upper_root, &u.work_root)? {
                 return Err(Errno::EINVAL);
             }
             for layer in &lowers {
-                if handles_overlap_sync_best_effort(&u.fs, &layer.root, &u.upper_root)
-                    || handles_overlap_sync_best_effort(&u.fs, &layer.root, &u.work_root)
+                if handles_overlap_sync_checked(&u.fs, &layer.root, &u.upper_root)?
+                    || handles_overlap_sync_checked(&u.fs, &layer.root, &u.work_root)?
                 {
                     return Err(Errno::EINVAL);
                 }
@@ -903,8 +1001,11 @@ impl OverlayFs {
                 next_open: 1,
                 next_work_seq: 1,
                 next_waiter: 1,
+                next_alias_id: 1,
                 nodes,
                 path_to_ino,
+                aliases: HashMap::new(),
+                path_to_alias: HashMap::new(),
                 by_origin: HashMap::new(),
                 opens: HashMap::new(),
                 locks: HashMap::new(),
@@ -925,17 +1026,49 @@ impl OverlayFs {
         }
     }
 
-    fn check_handle_snapshot(&self, handle: &Handle) -> Result<OverlayNode> {
-        if handle.fs != self.id || !handle.proof.is_empty() {
+    fn make_handle_with_alias(&self, node: NodeId, alias_id: Option<u64>) -> Handle {
+        Handle {
+            fs: self.id.clone(),
+            node,
+            proof: alias_id.map_or_else(String::new, |id| format!("p{id}")),
+        }
+    }
+
+    fn resolve_handle_snapshot(
+        &self,
+        handle: &Handle,
+    ) -> Result<(OverlayNode, Option<(u64, LowerAlias)>)> {
+        if handle.fs != self.id {
             return Err(Errno::EACCES);
         }
         let state = self.state.borrow();
+        if handle.proof.is_empty() {
+            let node = state
+                .nodes
+                .get(&handle.node.ino)
+                .filter(|n| n.generation == handle.node.generation)
+                .ok_or(Errno::ESTALE)?;
+            return Ok((node.clone(), None));
+        }
+        let alias_id = handle
+            .proof
+            .strip_prefix('p')
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(Errno::EACCES)?;
+        let alias = state.aliases.get(&alias_id).ok_or(Errno::EACCES)?;
+        if alias.origin_ino != handle.node.ino || alias.origin_generation != handle.node.generation
+        {
+            return Err(Errno::EACCES);
+        }
         let node = state
             .nodes
-            .get(&handle.node.ino)
-            .filter(|n| n.generation == handle.node.generation)
+            .get(&alias.current_ino)
             .ok_or(Errno::ESTALE)?;
-        Ok(node.clone())
+        Ok((node.clone(), Some((alias_id, alias.clone()))))
+    }
+
+    fn check_handle_snapshot(&self, handle: &Handle) -> Result<OverlayNode> {
+        self.resolve_handle_snapshot(handle).map(|(node, _)| node)
     }
 
     fn check_live_dir(&self, dir: &Handle) -> Result<OverlayNode> {
@@ -1339,19 +1472,59 @@ impl OverlayFs {
         parent_path: &[String],
         name: &str,
         resolved: &ResolvedChild,
-    ) -> Result<NodeId> {
+    ) -> Result<(NodeId, Option<u64>)> {
         let mut child_path = parent_path.to_vec();
         child_path.push(name.to_string());
         let mut state = self.state.borrow_mut();
 
-        // Only coalesce hardlinks via `by_origin` when backed by an `upper` handle (Linux
-        // `index=off` semantics, H13). Lower-only hardlinks receive independent overlay nodes per
-        // path so copying up, unlinking, or renaming one lower alias never mutates or breaks a
-        // sibling lower alias (`ESTALE`/`ENOENT`).
+        // Coalesce non-directory, non-locked hardlinks via `by_origin` for BOTH upper-backed and
+        // lower-only entries (`R2-H12`) so lower hardlinks preserve shared `st_ino`, shared
+        // advisory lock domain, and POSIX same-file `rename("a", "b")` no-op BEFORE copy-up.
+        // Lower-only handles also carry a per-path `LowerAlias` proof so copy-up/mutation of one
+        // alias diverges cleanly at its own path without mutating or breaking sibling aliases.
+        let is_lower_non_dir =
+            !resolved.locked && resolved.file_type != FileType::Dir && resolved.upper.is_none();
         let origin_key = if !resolved.locked && resolved.file_type != FileType::Dir {
-            resolved.upper.as_ref().map(|u| (None, u.node))
+            if let Some(u) = &resolved.upper {
+                Some((None, u.node))
+            } else {
+                resolved.lowers.first().map(|(idx, h)| (Some(*idx), h.node))
+            }
         } else {
             None
+        };
+
+        let ensure_lower_alias = |state: &mut OverlayState, node_id: NodeId| -> Option<u64> {
+            if !is_lower_non_dir {
+                return None;
+            }
+            if let Some(&existing_aid) = state.path_to_alias.get(&child_path)
+                && let Some(alias) = state.aliases.get_mut(&existing_aid)
+                && !alias.unlinked
+                && alias.origin_ino == node_id.ino
+                && alias.origin_generation == node_id.generation
+                && alias.current_ino == node_id.ino
+            {
+                alias.parent_ino = parent_ino;
+                alias.name = name.to_string();
+                return Some(existing_aid);
+            }
+            let aid = state.next_alias_id;
+            state.next_alias_id += 1;
+            state.aliases.insert(
+                aid,
+                LowerAlias {
+                    origin_ino: node_id.ino,
+                    origin_generation: node_id.generation,
+                    current_ino: node_id.ino,
+                    path: child_path.clone(),
+                    parent_ino,
+                    name: name.to_string(),
+                    unlinked: false,
+                },
+            );
+            state.path_to_alias.insert(child_path.clone(), aid);
+            Some(aid)
         };
 
         // 1. Check hard-link / post-copy-up origin table for non-directory, non-locked entries.
@@ -1361,13 +1534,15 @@ impl OverlayFs {
             && !existing.unlinked
             && !existing.locked
             && existing.file_type == resolved.file_type
+            && (resolved.upper.is_some() || existing.upper.is_none())
         {
             if resolved.upper.is_some() {
                 existing.upper = resolved.upper.clone();
             }
             let node_id = existing.node_id();
-            state.path_to_ino.insert(child_path, existing_ino);
-            return Ok(node_id);
+            state.path_to_ino.insert(child_path.clone(), existing_ino);
+            let alias_id = ensure_lower_alias(&mut state, node_id);
+            return Ok((node_id, alias_id));
         }
 
         // 2. Check existing path entry.
@@ -1398,7 +1573,8 @@ impl OverlayFs {
                 if let Some(key) = origin_key {
                     state.by_origin.insert(key, existing_ino);
                 }
-                return Ok(node_id);
+                let alias_id = ensure_lower_alias(&mut state, node_id);
+                return Ok((node_id, alias_id));
             }
             // Path was externally replaced; retire old path mapping.
             state.unlink_path(&child_path);
@@ -1423,11 +1599,12 @@ impl OverlayFs {
         };
         let node_id = node.node_id();
         state.nodes.insert(ino, node);
-        state.path_to_ino.insert(child_path, ino);
+        state.path_to_ino.insert(child_path.clone(), ino);
         if let Some(key) = origin_key {
             state.by_origin.insert(key, ino);
         }
-        Ok(node_id)
+        let alias_id = ensure_lower_alias(&mut state, node_id);
+        Ok((node_id, alias_id))
     }
 
     fn register_new_upper(
@@ -1545,6 +1722,19 @@ impl OverlayFs {
                 Err(Errno::ENOENT) => {
                     let (l_idx, l_handle, l_meta) = self.find_winning_lower_dir(prefix).await?;
                     let l_fs = &self.lowers[l_idx].fs;
+                    // R2-M6: Persist `trusted.overlay.opaque = b"y"` whenever materializing a
+                    // locked ancestor synthesized as opaque in memory OR any child of an opaque
+                    // upper directory so previously hidden unlocked lower entries stay hidden.
+                    let cached_opaque = {
+                        let state = self.state.borrow();
+                        state
+                            .path_to_ino
+                            .get(prefix)
+                            .and_then(|ino| state.nodes.get(ino))
+                            .is_some_and(|n| n.upper_opaque)
+                    };
+                    let need_opaque =
+                        cached_opaque || is_layer_dir_opaque(&upper.fs, &cur_upper).await?;
                     let tmp_name = self.state.borrow_mut().alloc_work_name();
                     let tmp_entry = upper
                         .fs
@@ -1553,6 +1743,18 @@ impl OverlayFs {
                     let stage_res: Result<()> = async {
                         copy_non_overlay_xattrs(l_fs, &l_handle, &upper.fs, &tmp_entry.handle)
                             .await?;
+                        if need_opaque {
+                            upper
+                                .fs
+                                .setxattr(
+                                    &root,
+                                    &tmp_entry.handle,
+                                    OVERLAY_OPAQUE_XATTR,
+                                    b"y",
+                                    XattrFlags::empty(),
+                                )
+                                .await?;
+                        }
                         apply_preserved_attrs(&upper.fs, &tmp_entry.handle, &l_meta).await?;
                         upper
                             .fs
@@ -1580,6 +1782,16 @@ impl OverlayFs {
                         }
                     } else {
                         cur_upper = tmp_entry.handle;
+                        if need_opaque {
+                            let mut state = self.state.borrow_mut();
+                            if let Some(&cached_ino) = state.path_to_ino.get(prefix)
+                                && let Some(cached_node) = state.nodes.get_mut(&cached_ino)
+                                && cached_node.file_type == FileType::Dir
+                                && !cached_node.locked
+                            {
+                                cached_node.upper_opaque = true;
+                            }
+                        }
                     }
                 }
                 Err(e) => return Err(e),
@@ -1603,18 +1815,36 @@ impl OverlayFs {
     }
 
     /// Atomically copy up `node_ino` into `upper` via `work_root`, preserving `uid`/`gid`/`mode`/
-    /// `atime`/`mtime` and non-`trusted.overlay.*` xattrs, and eagerly redirecting any active lower
-    /// open references on `node_ino` to the new upper handle.
-    async fn copy_up_node(&self, node_ino: u64, skip_data: bool) -> Result<Handle> {
-        self.copy_up_node_at(node_ino, None, skip_data).await
+    /// `atime`/`mtime` and non-`trusted.overlay.*` xattrs, diverging cleanly to a fresh upper
+    /// inode if sibling lower hardlinks still reference `node_ino` (`R2-H12`), and eagerly
+    /// redirecting active lower open references for this path to the new upper handle.
+    async fn copy_up_node_with_alias(
+        &self,
+        node_ino: u64,
+        alias_opt: Option<&(u64, LowerAlias)>,
+        skip_data: bool,
+    ) -> Result<(u64, Handle)> {
+        if let Some((aid, alias)) = alias_opt {
+            if alias.unlinked {
+                return Err(Errno::ENOENT);
+            }
+            self.copy_up_node_at(
+                node_ino,
+                Some((alias.parent_ino, &alias.name, alias.path.clone(), Some(*aid))),
+                skip_data,
+            )
+            .await
+        } else {
+            self.copy_up_node_at(node_ino, None, skip_data).await
+        }
     }
 
     async fn copy_up_node_at(
         &self,
         node_ino: u64,
-        target_loc: Option<(u64, &str)>,
+        target_loc: Option<(u64, &str, Vec<String>, Option<u64>)>,
         skip_data: bool,
-    ) -> Result<Handle> {
+    ) -> Result<(u64, Handle)> {
         let upper = self.require_rw()?;
         let snapshot = {
             let state = self.state.borrow();
@@ -1627,17 +1857,26 @@ impl OverlayFs {
             return Err(Errno::ENOENT);
         }
         if let Some(u) = snapshot.upper {
-            return Ok(u);
+            return Ok((node_ino, u));
         }
         if snapshot.file_type == FileType::Dir {
-            return self.ensure_upper_dir(node_ino).await;
+            let u = self.ensure_upper_dir(node_ino).await?;
+            return Ok((node_ino, u));
         }
 
         let (lower_idx, lower_handle) = snapshot.lowers.first().cloned().ok_or(Errno::ESTALE)?;
-        let (parent_ino, name) = match target_loc {
-            Some((p_ino, n)) => (p_ino, n.to_string()),
-            None => (snapshot.parent_ino.ok_or(Errno::EINVAL)?, snapshot.name.clone()),
+        let (parent_ino, name, target_path, alias_id) = match target_loc {
+            Some((p_ino, n, t_path, aid)) => (p_ino, n.to_string(), t_path, aid),
+            None => (
+                snapshot.parent_ino.ok_or(Errno::EINVAL)?,
+                snapshot.name.clone(),
+                snapshot.path.clone(),
+                None,
+            ),
         };
+        if self.is_locked_path(&target_path) {
+            return Err(Errno::EROFS);
+        }
         check_component(&name)?;
         if is_whiteout_name(&name) {
             return Err(Errno::EINVAL);
@@ -1645,15 +1884,17 @@ impl OverlayFs {
 
         let upper_parent = self.ensure_upper_dir(parent_ino).await?;
 
-        // Re-check if a concurrent task finished copying up while we awaited parent creation.
-        if let Some(u) = self
-            .state
-            .borrow()
-            .nodes
-            .get(&node_ino)
-            .and_then(|n| n.upper.clone())
+        // Re-check if a concurrent task finished copying up THIS path while we awaited parent creation.
         {
-            return Ok(u);
+            let state = self.state.borrow();
+            if let Some(&cur_path_ino) = state.path_to_ino.get(&target_path)
+                && let Some(u) = state
+                    .nodes
+                    .get(&cur_path_ino)
+                    .and_then(|n| n.upper.clone())
+            {
+                return Ok((cur_path_ino, u));
+            }
         }
 
         let l_fs = &self.lowers[lower_idx].fs;
@@ -1783,46 +2024,141 @@ impl OverlayFs {
             Ok(h) => h,
             Err(e) => {
                 let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_name).await;
-                if e == Errno::EEXIST
-                    && let Some(raced_upper) = self
-                        .state
-                        .borrow()
-                        .nodes
-                        .get(&node_ino)
-                        .and_then(|n| n.upper.clone())
-                {
-                    return Ok(raced_upper);
+                if e == Errno::EEXIST {
+                    {
+                        let state = self.state.borrow();
+                        if let Some(&cur_path_ino) = state.path_to_ino.get(&target_path)
+                            && let Some(raced_upper) = state
+                                .nodes
+                                .get(&cur_path_ino)
+                                .and_then(|n| n.upper.clone())
+                        {
+                            return Ok((cur_path_ino, raced_upper));
+                        }
+                    }
+                    // R2-M4: Check the backing upper directory in case a concurrent task's rename
+                    // became visible on an async driver before publishing `node.upper`.
+                    if let Ok(raced_entry) = upper.fs.lookup(&root, &upper_parent, &name).await
+                        && !is_char_whiteout(&raced_entry.metadata)
+                        && raced_entry.metadata.file_type == l_meta.file_type
+                    {
+                        raced_entry.handle
+                    } else {
+                        return Err(e);
+                    }
+                } else {
+                    return Err(e);
                 }
-                return Err(e);
             }
         };
 
-        {
+        let (effective_ino, diverged) = {
             let mut state = self.state.borrow_mut();
-            if let Some(node) = state.nodes.get_mut(&node_ino) {
-                node.upper = Some(upper_handle.clone());
+            let sibling_path = state
+                .path_to_ino
+                .iter()
+                .find_map(|(p, &i)| (i == node_ino && p != &target_path).then(|| p.clone()));
+
+            if let Some(other_path) = sibling_path {
+                // R2-H12: Sibling lower hardlink(s) still share `node_ino`; fork a fresh upper
+                // inode for `target_path` while leaving `node_ino` and its sibling lower aliases
+                // completely intact!
+                let new_ino = state.alloc_ino()?;
+                let new_node = OverlayNode {
+                    ino: new_ino,
+                    generation: 1,
+                    file_type: snapshot.file_type,
+                    path: target_path.clone(),
+                    parent_ino: Some(parent_ino),
+                    name: name.clone(),
+                    upper: Some(upper_handle.clone()),
+                    lowers: snapshot.lowers.clone(),
+                    upper_opaque: false,
+                    locked: false,
+                    locked_ancestor: false,
+                    unlinked: false,
+                    opens: 0,
+                };
+                state.nodes.insert(new_ino, new_node);
+                state.path_to_ino.insert(target_path.clone(), new_ino);
+                state.by_origin.insert((None, upper_handle.node), new_ino);
+                for (&aid, alias) in state.aliases.iter_mut() {
+                    if !alias.unlinked
+                        && (alias_id == Some(aid) || alias.path == target_path)
+                    {
+                        alias.current_ino = new_ino;
+                    }
+                }
+                // Ensure the remaining lower node's primary path points to a surviving lower sibling.
+                let other_parent = if other_path.len() <= 1 {
+                    Some(ROOT_INO)
+                } else {
+                    state
+                        .path_to_ino
+                        .get(&other_path[..other_path.len() - 1])
+                        .copied()
+                };
+                let other_name = other_path.last().cloned().unwrap_or_default();
+                if let Some(orig) = state.nodes.get_mut(&node_ino)
+                    && orig.path == target_path
+                {
+                    orig.path = other_path;
+                    orig.parent_ino = other_parent;
+                    orig.name = other_name;
+                }
+                (new_ino, true)
+            } else {
+                // Sole cached path for `node_ino`: promote in place, and detach the lower origin
+                // key so any unseen lower hardlink looked up later gets a clean lower node.
+                if state.by_origin.get(&(Some(lower_idx), lower_handle.node)) == Some(&node_ino) {
+                    state.by_origin.remove(&(Some(lower_idx), lower_handle.node));
+                }
+                if let Some(node) = state.nodes.get_mut(&node_ino) {
+                    node.upper = Some(upper_handle.clone());
+                    node.path = target_path;
+                    node.parent_ino = Some(parent_ino);
+                    node.name = name;
+                }
+                state.by_origin.insert((None, upper_handle.node), node_ino);
+                (node_ino, false)
             }
-            state.by_origin.insert((None, upper_handle.node), node_ino);
-        }
+        };
 
-        // Eagerly redirect active lower open references on this inode to the new upper handle so
-        // open RO fds observe subsequent writes/metadata changes and survive a later unlink.
-        self.redirect_lower_opens(node_ino, &upper_handle).await;
+        // Eagerly redirect active lower open references for this path to the new upper handle.
+        self.redirect_lower_opens(
+            node_ino,
+            if diverged { alias_id } else { None },
+            diverged,
+            &upper_handle,
+        )
+        .await;
 
-        Ok(upper_handle)
+        Ok((effective_ino, upper_handle))
     }
 
-    async fn redirect_lower_opens(&self, node_ino: u64, upper_handle: &Handle) {
+    async fn redirect_lower_opens(
+        &self,
+        node_ino: u64,
+        only_alias_id: Option<u64>,
+        diverged: bool,
+        upper_handle: &Handle,
+    ) {
         let Some(ref upper) = self.upper else {
             return;
         };
+        if diverged && only_alias_id.is_none() {
+            return;
+        }
         let to_redirect: Vec<(u64, Access)> = {
             let state = self.state.borrow();
             state
                 .opens
                 .iter()
                 .filter_map(|(&id, rec)| {
-                    if rec.ino == node_ino && matches!(rec.backend, BackendOpen::Lower { .. }) {
+                    if rec.ino == node_ino
+                        && matches!(rec.backend, BackendOpen::Lower { .. })
+                        && (!diverged || rec.alias_id == only_alias_id)
+                    {
                         Some((id, rec.access))
                     } else {
                         None
@@ -2005,7 +2341,8 @@ impl OverlayFs {
                 }
 
                 if let ChildLookup::Found(resolved) = self.resolve_child(dir, &e.name).await? {
-                    let node_id = self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
+                    let (node_id, _) =
+                        self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
                     out.insert(
                         e.name.clone(),
                         DirEntry {
@@ -2038,7 +2375,7 @@ impl OverlayFs {
                 if !is_exact_locked && resolved.file_type != FileType::Dir {
                     continue;
                 }
-                let node_id = self.register_resolved(dir.ino, &dir.path, &name, &resolved)?;
+                let (node_id, _) = self.register_resolved(dir.ino, &dir.path, &name, &resolved)?;
                 out.insert(
                     name.clone(),
                     DirEntry {
@@ -2057,10 +2394,14 @@ impl OverlayFs {
         &self,
         cred: &Cred,
         node_ino: u64,
+        alias_opt: Option<(u64, LowerAlias)>,
         options: &OpenOptions,
     ) -> Result<OpenRef> {
         let access = options.access()?;
-        let wants_write = access.writes() || options.is_truncate() || options.is_create();
+        // R2-M5: `O_PATH` (`Access::Path`) ignores `O_TRUNC` / `O_CREAT` and never copies up.
+        let effective_truncate = access != Access::Path && options.is_truncate();
+        let wants_write =
+            access.writes() || effective_truncate || (access != Access::Path && options.is_create());
         if wants_write && self.upper.is_none() {
             return Err(Errno::EROFS);
         }
@@ -2074,28 +2415,47 @@ impl OverlayFs {
         }
 
         let (meta, pnode) = self.node_perm(&node).await?;
-        let mut mask = access.mask();
-        if options.is_truncate() {
-            if meta.is_dir() {
-                return Err(Errno::EISDIR);
+        if access != Access::Path {
+            // R2-M5: Reject sockets (`ENXIO`), symlinks (`ELOOP`), and write/truncate on dirs
+            // (`EISDIR`) strictly BEFORE triggering copy-up.
+            if meta.file_type == FileType::Socket {
+                return Err(Errno::ENXIO);
             }
             if meta.is_symlink() {
                 return Err(Errno::ELOOP);
             }
-            mask |= WRITE;
+            if meta.is_dir() && (access.writes() || effective_truncate) {
+                return Err(Errno::EISDIR);
+            }
+            let mut mask = access.mask();
+            if effective_truncate {
+                mask |= WRITE;
+            }
+            inode::may_open(&cred.identity, &pnode, mask)?;
         }
-        inode::may_open(&cred.identity, &pnode, mask)?;
 
         let mut backend_opts = *options;
-        // Strip creation flags before opening an already-resolved handle.
+        // Strip creation flags before opening an already-resolved handle; strip truncate on O_PATH.
         backend_opts.create(false).create_new(false);
+        if access == Access::Path {
+            backend_opts.truncate(false);
+        }
 
-        let backend = if access.writes() || options.is_truncate() {
+        let alias_id = alias_opt.as_ref().map(|(aid, _)| *aid);
+        let (open_ino, open_gen, backend) = if access.writes() || effective_truncate {
             let upper = self.require_rw()?;
-            let skip_data = options.is_truncate() && meta.is_file();
-            let u_handle = self.copy_up_node(node_ino, skip_data).await?;
+            let skip_data = effective_truncate && meta.is_file();
+            let (effective_ino, u_handle) = self
+                .copy_up_node_with_alias(node_ino, alias_opt.as_ref(), skip_data)
+                .await?;
             let u_open = upper.fs.open(cred, &u_handle, &backend_opts).await?;
-            BackendOpen::Upper(u_open)
+            let eff_gen = self
+                .state
+                .borrow()
+                .nodes
+                .get(&effective_ino)
+                .map_or(node.generation, |n| n.generation);
+            (effective_ino, eff_gen, BackendOpen::Upper(u_open))
         } else {
             let refreshed = {
                 let state = self.state.borrow();
@@ -2105,21 +2465,25 @@ impl OverlayFs {
                 && let (Some(u), Some(u_handle)) = (&self.upper, &refreshed.upper)
             {
                 let u_open = u.fs.open(cred, u_handle, &backend_opts).await?;
-                BackendOpen::Upper(u_open)
+                (refreshed.ino, refreshed.generation, BackendOpen::Upper(u_open))
             } else {
                 let (l_idx, l_handle) = refreshed.lowers.first().cloned().ok_or(Errno::ESTALE)?;
                 let l_open = self.lowers[l_idx]
                     .fs
                     .open(cred, &l_handle, &backend_opts)
                     .await?;
-                BackendOpen::Lower {
-                    layer_idx: l_idx,
-                    open: l_open,
-                }
+                (
+                    refreshed.ino,
+                    refreshed.generation,
+                    BackendOpen::Lower {
+                        layer_idx: l_idx,
+                        open: l_open,
+                    },
+                )
             }
         };
 
-        Ok(self.record_open(node_ino, node.generation, access, backend))
+        Ok(self.record_open(open_ino, open_gen, access, alias_id, backend))
     }
 
     fn record_open(
@@ -2127,6 +2491,7 @@ impl OverlayFs {
         ino: u64,
         generation: u64,
         access: Access,
+        alias_id: Option<u64>,
         backend: BackendOpen,
     ) -> OpenRef {
         let mut state = self.state.borrow_mut();
@@ -2138,6 +2503,7 @@ impl OverlayFs {
                 ino,
                 generation,
                 access,
+                alias_id,
                 backend,
             },
         );
@@ -2366,7 +2732,8 @@ impl OverlayFs {
         let ChildLookup::Found(resolved) = self.resolve_child(&dir_node, name).await? else {
             return Err(Errno::ENOENT);
         };
-        let victim_node_id = self.register_resolved(dir_node.ino, &dir_node.path, name, &resolved)?;
+        let (victim_node_id, _) =
+            self.register_resolved(dir_node.ino, &dir_node.path, name, &resolved)?;
         if expected.is_some_and(|exp| exp != victim_node_id) {
             return Err(Errno::ESTALE);
         }
@@ -2432,6 +2799,7 @@ impl OverlayFs {
                     ..SetAttr::default()
                 };
                 upper.fs.setattr(&root, &tmp_entry.handle, &mode_attr).await?;
+                apply_created_acls(&upper.fs, &tmp_entry.handle, &new_meta).await?;
             }
             let rename_flags = if has_chr_wh {
                 RenameFlags::empty()
@@ -2543,10 +2911,10 @@ impl Filesystem for OverlayFs {
             inode::require(&cred.identity, &dir_perm, EXEC)?;
             match self.resolve_child(&dir_node, name).await? {
                 ChildLookup::Found(resolved) => {
-                    let node_id =
+                    let (node_id, alias_id) =
                         self.register_resolved(dir_node.ino, &dir_node.path, name, &resolved)?;
                     Ok(Entry {
-                        handle: self.make_handle(node_id),
+                        handle: self.make_handle_with_alias(node_id, alias_id),
                         metadata: resolved.metadata,
                     })
                 }
@@ -2594,10 +2962,10 @@ impl Filesystem for OverlayFs {
                 inode::require(&cred.identity, &dir_perm, EXEC)?;
                 match self.resolve_child(&cur_node, name).await? {
                     ChildLookup::Found(resolved) => {
-                        let node_id =
+                        let (node_id, alias_id) =
                             self.register_resolved(cur_node.ino, &cur_node.path, name, &resolved)?;
                         let entry = Entry {
-                            handle: self.make_handle(node_id),
+                            handle: self.make_handle_with_alias(node_id, alias_id),
                             metadata: resolved.metadata,
                         };
                         cur_node = self
@@ -2680,13 +3048,15 @@ impl Filesystem for OverlayFs {
     ) -> BoxFuture<'a, Metadata> {
         Box::pin(async move {
             let upper = self.require_rw()?;
-            let node = self.check_handle_snapshot(handle)?;
+            let (node, alias_opt) = self.resolve_handle_snapshot(handle)?;
             if node.locked || self.is_locked_path(&node.path) {
                 return Err(Errno::EROFS);
             }
             self.precheck_setattr(cred, &node, attr, None).await?;
             let skip_data = attr.size == Some(0) && node.file_type == FileType::File;
-            let u_handle = self.copy_up_node(node.ino, skip_data).await?;
+            let (_, u_handle) = self
+                .copy_up_node_with_alias(node.ino, alias_opt.as_ref(), skip_data)
+                .await?;
             upper.fs.setattr(cred, &u_handle, attr).await
         })
     }
@@ -2700,9 +3070,15 @@ impl Filesystem for OverlayFs {
     ) -> BoxFuture<'a, Metadata> {
         Box::pin(async move {
             let upper = self.require_rw()?;
-            let node = self.check_handle_snapshot(handle)?;
+            let (node, alias_opt) = self.resolve_handle_snapshot(handle)?;
             let rec = self.check_open_snapshot(open)?;
-            if rec.ino != node.ino || rec.generation != node.generation {
+            let same_node = (rec.ino == node.ino && rec.generation == node.generation)
+                || alias_opt.as_ref().is_some_and(|(aid, a)| {
+                    rec.alias_id == Some(*aid)
+                        && rec.ino == a.origin_ino
+                        && rec.generation == a.origin_generation
+                });
+            if !same_node {
                 return Err(Errno::EBADF);
             }
             if node.locked || self.is_locked_path(&node.path) {
@@ -2711,7 +3087,9 @@ impl Filesystem for OverlayFs {
             self.precheck_setattr(cred, &node, attr, Some(rec.access.writes()))
                 .await?;
             let skip_data = attr.size == Some(0) && node.file_type == FileType::File;
-            let u_handle = self.copy_up_node(node.ino, skip_data).await?;
+            let (_, u_handle) = self
+                .copy_up_node_with_alias(node.ino, alias_opt.as_ref(), skip_data)
+                .await?;
             let refreshed = self.check_open_snapshot(open)?;
             match refreshed.backend {
                 BackendOpen::Upper(ref u_open) => {
@@ -2780,6 +3158,10 @@ impl Filesystem for OverlayFs {
         Box::pin(async move {
             let upper = self.require_rw()?;
             let access = options.access()?;
+            // R2-M5: `create` rejects `Access::Path | Access::Exec`, matching MemFs/Linux.
+            if matches!(access, Access::Path | Access::Exec) {
+                return Err(Errno::EINVAL);
+            }
             check_component(name)?;
             if is_whiteout_name(name) {
                 return Err(Errno::EINVAL);
@@ -2805,20 +3187,32 @@ impl Filesystem for OverlayFs {
                     if resolved.file_type == FileType::Symlink {
                         return Err(Errno::ELOOP);
                     }
-                    let node_id =
+                    let (node_id, alias_id) =
                         self.register_resolved(dir_node.ino, &dir_node.path, name, &resolved)?;
-                    let open_ref = self.open_existing_node(cred, node_id.ino, options).await?;
+                    let alias_opt = alias_id.and_then(|aid| {
+                        self.state
+                            .borrow()
+                            .aliases
+                            .get(&aid)
+                            .cloned()
+                            .map(|a| (aid, a))
+                    });
+                    let open_ref = self
+                        .open_existing_node(cred, node_id.ino, alias_opt, options)
+                        .await?;
+                    let eff_id = open_ref.node;
                     let fresh_node = self
                         .state
                         .borrow()
                         .nodes
-                        .get(&node_id.ino)
+                        .get(&eff_id.ino)
                         .cloned()
                         .ok_or(Errno::ESTALE)?;
                     let meta = self.node_metadata(&fresh_node).await?;
+                    let handle_alias = if eff_id == node_id { alias_id } else { None };
                     Ok((
                         Entry {
-                            handle: self.make_handle(node_id),
+                            handle: self.make_handle_with_alias(eff_id, handle_alias),
                             metadata: meta,
                         },
                         open_ref,
@@ -2875,6 +3269,7 @@ impl Filesystem for OverlayFs {
                                     },
                                 )
                                 .await?;
+                            apply_created_acls(&upper.fs, &tmp_entry.handle, &new_meta).await?;
                             let rename_flags = if has_chr_wh {
                                 RenameFlags::empty()
                             } else {
@@ -2931,6 +3326,7 @@ impl Filesystem for OverlayFs {
                         node_id.ino,
                         node_id.generation,
                         access,
+                        None,
                         BackendOpen::Upper(u_open),
                     );
                     Ok((
@@ -3025,6 +3421,7 @@ impl Filesystem for OverlayFs {
                             },
                         )
                         .await?;
+                    apply_created_acls(&upper.fs, &tmp_entry.handle, &new_meta).await?;
                     if has_chr_wh {
                         match upper
                             .fs
@@ -3324,7 +3721,7 @@ impl Filesystem for OverlayFs {
             if is_whiteout_name(name) {
                 return Err(Errno::EINVAL);
             }
-            let target_node = self.check_handle_snapshot(target)?;
+            let (target_node, target_alias) = self.resolve_handle_snapshot(target)?;
             if target_node.unlinked {
                 return Err(Errno::ENOENT);
             }
@@ -3347,7 +3744,9 @@ impl Filesystem for OverlayFs {
             inode::may_link(&cred.identity, &target_perm)?;
             inode::may_create(&cred.identity, &dir_perm, false)?;
 
-            let u_target = self.copy_up_node(target_node.ino, false).await?;
+            let (effective_ino, u_target) = self
+                .copy_up_node_with_alias(target_node.ino, target_alias.as_ref(), false)
+                .await?;
             let upper_dir = self.ensure_upper_dir(dir_node.ino).await?;
             let (has_chr_wh, has_wh_file) = self.upper_has_whiteout(&upper_dir, name).await?;
             let root = root_cred_raw();
@@ -3380,14 +3779,20 @@ impl Filesystem for OverlayFs {
                 self.clear_upper_wh_file(&upper_dir, name).await?;
             }
 
-            {
+            let linked_node_id = {
                 let mut state = self.state.borrow_mut();
-                state.path_to_ino.insert(child_path, target_node.ino);
-                state.by_origin.insert((None, u_target.node), target_node.ino);
-            }
+                state.path_to_ino.insert(child_path, effective_ino);
+                state
+                    .by_origin
+                    .insert((None, u_target.node), effective_ino);
+                state
+                    .nodes
+                    .get(&effective_ino)
+                    .map_or(target_node.node_id(), OverlayNode::node_id)
+            };
             let fresh_meta = upper.fs.metadata(&root, &u_target).await?;
             Ok(Entry {
-                handle: self.make_handle(target_node.node_id()),
+                handle: self.make_handle(linked_node_id),
                 metadata: fresh_meta,
             })
         })
@@ -3427,7 +3832,7 @@ impl Filesystem for OverlayFs {
             let ChildLookup::Found(resolved) = self.resolve_child(&dir_node, name).await? else {
                 return Err(Errno::ENOENT);
             };
-            let victim_id =
+            let (victim_id, _) =
                 self.register_resolved(dir_node.ino, &dir_node.path, name, &resolved)?;
             let victim_node = self
                 .state
@@ -3536,7 +3941,7 @@ impl Filesystem for OverlayFs {
             let ChildLookup::Found(src_res) = self.resolve_child(&from_node, from).await? else {
                 return Err(Errno::ENOENT);
             };
-            let src_id =
+            let (src_id, src_alias_id) =
                 self.register_resolved(from_node.ino, &from_node.path, from, &src_res)?;
             let src_node = self
                 .state
@@ -3551,7 +3956,7 @@ impl Filesystem for OverlayFs {
                     if flags.contains(RenameFlags::NOREPLACE) {
                         return Err(Errno::EEXIST);
                     }
-                    let dst_id =
+                    let (dst_id, _) =
                         self.register_resolved(to_node.ino, &to_node.path, to, &dst_res)?;
                     let dst_node = self
                         .state
@@ -3708,14 +4113,54 @@ impl Filesystem for OverlayFs {
                     return Err(e);
                 }
 
-                if to_wh_file {
-                    let _ = self.clear_upper_wh_file(&upper_to, to).await;
-                }
-                if from_need_wh {
-                    upper
+                // R2-H13: Roll back the moved source directory AND restore `parked_dst` /
+                // `unlinked_chr_wh` / `OVERLAY_OPAQUE_XATTR` if source whiteout creation fails
+                // (e.g. `ENOSPC`), keeping both the upper tree and `OverlayState` strictly consistent!
+                if from_need_wh
+                    && let Err(e) = upper
                         .fs
                         .mknod(&root, &upper_from, from, 0, WHITEOUT_RDEV)
-                        .await?;
+                        .await
+                {
+                    let _ = upper
+                        .fs
+                        .rename(
+                            &root,
+                            &upper_to,
+                            to,
+                            &upper_from,
+                            from,
+                            RenameFlags::NOREPLACE,
+                        )
+                        .await;
+                    if let Some((_, tmp_rm)) = parked_dst {
+                        let _ = upper
+                            .fs
+                            .rename(
+                                &root,
+                                &upper.work_root,
+                                &tmp_rm,
+                                &upper_to,
+                                to,
+                                RenameFlags::NOREPLACE,
+                            )
+                            .await;
+                    } else if unlinked_chr_wh {
+                        let _ = upper
+                            .fs
+                            .mknod(&root, &upper_to, to, 0, WHITEOUT_RDEV)
+                            .await;
+                    }
+                    if make_src_opaque && !had_opaque {
+                        let _ = upper
+                            .fs
+                            .removexattr(&root, &src_upper, OVERLAY_OPAQUE_XATTR)
+                            .await;
+                    }
+                    return Err(e);
+                }
+                if to_wh_file {
+                    let _ = self.clear_upper_wh_file(&upper_to, to).await;
                 }
                 if let Some((d_upper, tmp_rm)) = parked_dst {
                     self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
@@ -3735,16 +4180,47 @@ impl Filesystem for OverlayFs {
             }
 
             // Non-directory rename: copy up lower source explicitly at `(from_node.ino, from)`
-            // if needed, rename in upper, and whiteout `from` when `from` exists in lower layers.
-            if src_res.upper.is_none() {
-                self.copy_up_node_at(src_node.ino, Some((from_node.ino, from)), false)
+            // if needed (diverging cleanly from sibling lower hardlinks, `R2-H12`), park any
+            // existing upper destination or `0:0` whiteout into `work_root` so whiteout failure
+            // (`ENOSPC`) rolls back BOTH source and destination cleanly (`R2-H13`).
+            let effective_src_ino = if src_res.upper.is_none() {
+                let (eff_ino, _) = self
+                    .copy_up_node_at(
+                        src_node.ino,
+                        Some((from_node.ino, from, from_path.clone(), src_alias_id)),
+                        false,
+                    )
                     .await?;
-            }
+                eff_ino
+            } else {
+                src_node.ino
+            };
             let upper_from = self.ensure_upper_dir(from_node.ino).await?;
             let upper_to = self.ensure_upper_dir(to_node.ino).await?;
             let from_need_wh = self.exists_in_lowers(&from_node, from).await?;
+            let (to_chr_wh, to_wh_file) = self.upper_has_whiteout(&upper_to, to).await?;
+            let dst_has_upper = dst_opt
+                .as_ref()
+                .is_some_and(|(d_res, _)| d_res.upper.is_some());
 
-            upper
+            let mut parked_dst: Option<String> = None;
+            if dst_has_upper || to_chr_wh {
+                let tmp_rm = self.state.borrow_mut().alloc_work_name();
+                upper
+                    .fs
+                    .rename(
+                        &root,
+                        &upper_to,
+                        to,
+                        &upper.work_root,
+                        &tmp_rm,
+                        RenameFlags::NOREPLACE,
+                    )
+                    .await?;
+                parked_dst = Some(tmp_rm);
+            }
+
+            if let Err(e) = upper
                 .fs
                 .rename(
                     &root,
@@ -3752,25 +4228,19 @@ impl Filesystem for OverlayFs {
                     from,
                     &upper_to,
                     to,
-                    RenameFlags::empty(),
+                    RenameFlags::NOREPLACE,
                 )
-                .await?;
-            let _ = self.clear_upper_wh_file(&upper_to, to).await;
-            if from_need_wh
-                && let Err(e) = upper
-                    .fs
-                    .mknod(&root, &upper_from, from, 0, WHITEOUT_RDEV)
-                    .await
+                .await
             {
-                if dst_opt.is_none() {
+                if let Some(tmp_rm) = parked_dst {
                     let _ = upper
                         .fs
                         .rename(
                             &root,
+                            &upper.work_root,
+                            &tmp_rm,
                             &upper_to,
                             to,
-                            &upper_from,
-                            from,
                             RenameFlags::NOREPLACE,
                         )
                         .await;
@@ -3778,13 +4248,63 @@ impl Filesystem for OverlayFs {
                 return Err(e);
             }
 
+            if from_need_wh
+                && let Err(e) = upper
+                    .fs
+                    .mknod(&root, &upper_from, from, 0, WHITEOUT_RDEV)
+                    .await
+            {
+                let _ = upper
+                    .fs
+                    .rename(
+                        &root,
+                        &upper_to,
+                        to,
+                        &upper_from,
+                        from,
+                        RenameFlags::NOREPLACE,
+                    )
+                    .await;
+                if let Some(tmp_rm) = parked_dst {
+                    let _ = upper
+                        .fs
+                        .rename(
+                            &root,
+                            &upper.work_root,
+                            &tmp_rm,
+                            &upper_to,
+                            to,
+                            RenameFlags::NOREPLACE,
+                        )
+                        .await;
+                }
+                return Err(e);
+            }
+
+            if let Some(tmp_rm) = parked_dst {
+                let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
+            }
+            if to_wh_file {
+                let _ = self.clear_upper_wh_file(&upper_to, to).await;
+            }
+
             let mut state = self.state.borrow_mut();
             state.path_to_ino.remove(&from_path);
+            let moved_alias = state.path_to_alias.remove(&from_path);
             if dst_opt.is_some() {
                 state.unlink_path(&to_path);
             }
-            state.path_to_ino.insert(to_path.clone(), src_node.ino);
-            if let Some(n) = state.nodes.get_mut(&src_node.ino) {
+            state.path_to_ino.insert(to_path.clone(), effective_src_ino);
+            if let Some(aid) = moved_alias {
+                if let Some(alias) = state.aliases.get_mut(&aid) {
+                    alias.current_ino = effective_src_ino;
+                    alias.path = to_path.clone();
+                    alias.parent_ino = to_node.ino;
+                    alias.name = to.to_string();
+                }
+                state.path_to_alias.insert(to_path.clone(), aid);
+            }
+            if let Some(n) = state.nodes.get_mut(&effective_src_ino) {
                 if n.path == from_path {
                     n.path = to_path;
                     n.parent_ino = Some(to_node.ino);
@@ -3822,7 +4342,7 @@ impl Filesystem for OverlayFs {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let upper = self.require_rw()?;
-            let node = self.check_handle_snapshot(handle)?;
+            let (node, alias_opt) = self.resolve_handle_snapshot(handle)?;
             if node.locked || self.is_locked_path(&node.path) {
                 return Err(Errno::EROFS);
             }
@@ -3832,7 +4352,9 @@ impl Filesystem for OverlayFs {
             let sp = xattr::space(name)?;
             let (_, pnode) = self.node_perm(&node).await?;
             xattr::settable(&cred.identity, &pnode, sp)?;
-            let u_handle = self.copy_up_node(node.ino, false).await?;
+            let (_, u_handle) = self
+                .copy_up_node_with_alias(node.ino, alias_opt.as_ref(), false)
+                .await?;
             upper.fs.setxattr(cred, &u_handle, name, value, flags).await
         })
     }
@@ -3855,7 +4377,7 @@ impl Filesystem for OverlayFs {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let upper = self.require_rw()?;
-            let node = self.check_handle_snapshot(handle)?;
+            let (node, alias_opt) = self.resolve_handle_snapshot(handle)?;
             if node.locked || self.is_locked_path(&node.path) {
                 return Err(Errno::EROFS);
             }
@@ -3870,7 +4392,9 @@ impl Filesystem for OverlayFs {
                 let (fs, h) = self.authoritative_backend(&node)?;
                 fs.getxattr(&root_cred_raw(), &h, name).await?;
             }
-            let u_handle = self.copy_up_node(node.ino, false).await?;
+            let (_, u_handle) = self
+                .copy_up_node_with_alias(node.ino, alias_opt.as_ref(), false)
+                .await?;
             upper.fs.removexattr(cred, &u_handle, name).await
         })
     }
@@ -3899,16 +4423,19 @@ impl Filesystem for OverlayFs {
         options: &'a OpenOptions,
     ) -> BoxFuture<'a, OpenRef> {
         Box::pin(async move {
+            let access = options.access();
+            let is_path = matches!(access, Ok(Access::Path));
+            let writes = matches!(access, Ok(a) if a.writes());
             if self.upper.is_none()
-                && (options.is_truncate()
-                    || options.is_create()
-                    || options.access().is_ok_and(Access::writes))
+                && !is_path
+                && (writes || options.is_truncate() || options.is_create())
             {
                 return Err(Errno::EROFS);
             }
-            let _ = options.access()?;
-            let node = self.check_handle_snapshot(handle)?;
-            self.open_existing_node(cred, node.ino, options).await
+            let _ = access?;
+            let (node, alias_opt) = self.resolve_handle_snapshot(handle)?;
+            self.open_existing_node(cred, node.ino, alias_opt, options)
+                .await
         })
     }
 

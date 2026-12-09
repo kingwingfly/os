@@ -340,6 +340,7 @@ struct VfsInner {
     proc_list: RefCell<Option<ProcListHook>>,
     uptime_clock: RefCell<Option<UptimeHook>>,
     cmdline: RefCell<Option<CmdlineHook>>,
+    volatile_overlay_allowed: Cell<bool>,
 }
 
 impl VfsInner {
@@ -596,8 +597,127 @@ impl Vfs {
                 proc_list: RefCell::new(None),
                 uptime_clock: RefCell::new(None),
                 cmdline: RefCell::new(None),
+                volatile_overlay_allowed: Cell::new(false),
             }),
         })
+    }
+
+    /// Configure whether `mount -t overlay` may attach a writable volatile `upperdir=`/`workdir=`.
+    /// Defaults to `false` (fail-closed `EROFS` on non-volatile boots per Phase 4 / `R2-B5`).
+    pub fn set_volatile_overlay_allowed(&self, allowed: bool) {
+        self.inner.volatile_overlay_allowed.set(allowed);
+    }
+
+    /// Returns `true` when writable volatile `overlay` mounts (`upperdir=`) are permitted.
+    pub fn volatile_overlay_allowed(&self) -> bool {
+        self.inner.volatile_overlay_allowed.get()
+    }
+
+    /// Resolve `target` strictly without following intermediate or terminal symlinks and return
+    /// its canonical absolute path relative to the caller's mount namespace root (`R2-B5`).
+    pub async fn resolve_canonical_mount_target(&self, pid: u32, target: &str) -> Result<String> {
+        self.with_caller(pid, async move {
+            let (cred, ns, fs_ctx, fds) = self.snapshot_proc(pid)?;
+            let ctx_snap = fs_ctx.borrow().clone();
+            let (dst_pin, dst_entry, dst_last_step) = self
+                .walk_mount_target_no_symlinks(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    false,
+                    false,
+                )
+                .await?;
+            let dst_last_step = self
+                .resolve_fallback_last_step(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    &dst_pin,
+                    &dst_entry,
+                    dst_last_step,
+                )
+                .await;
+            let ns_root = ns.borrow().root_anchor();
+            self.canonical_mount_target_path(
+                &cred,
+                &ns,
+                &ns_root,
+                &dst_pin,
+                &dst_entry,
+                &dst_last_step,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn canonical_mount_target_path(
+        &self,
+        cred: &Cred,
+        ns: &Rc<RefCell<MountNamespace>>,
+        root_anchor: &PathAnchor,
+        dst_pin: &MountPin,
+        dst_entry: &Entry,
+        dst_last_step: &Option<(MountPin, Handle, String)>,
+    ) -> Result<String> {
+        if dst_entry.metadata.is_dir() {
+            return self
+                .canonical_path_to_root(
+                    cred,
+                    ns,
+                    root_anchor,
+                    dst_pin.clone(),
+                    dst_entry.handle.clone(),
+                )
+                .await;
+        }
+        let (parent_pin, parent_handle, leaf_name) = dst_last_step.as_ref().ok_or(Errno::ENOENT)?;
+        let parent_path = self
+            .canonical_path_to_root(
+                cred,
+                ns,
+                root_anchor,
+                parent_pin.clone(),
+                parent_handle.clone(),
+            )
+            .await?;
+        if parent_path == "/" {
+            Ok(format!("/{leaf_name}"))
+        } else {
+            Ok(format!("{parent_path}/{leaf_name}"))
+        }
+    }
+
+    /// Reject non-overlay mounts that directly overwrite or shadow immutable system base paths
+    /// (`R2-B5`), while preserving Stage 1 `/sysroot` and `/usr` setup prior to `switch_root`.
+    fn check_non_overlay_mount_target_policy(
+        ns: &Rc<RefCell<MountNamespace>>,
+        effective_target: &str,
+        allow_stage1_root_move: bool,
+    ) -> Result<()> {
+        if crate::overlayfs::is_locked_base_mount_target(effective_target) {
+            return Err(Errno::EPERM);
+        }
+        let is_switched = ns.borrow().is_root_switched();
+        if allow_stage1_root_move && !is_switched && effective_target == "/" {
+            return Ok(());
+        }
+        if !is_switched
+            && matches!(effective_target, "/sysroot" | "/sysroot/usr" | "/usr")
+        {
+            return Ok(());
+        }
+        if crate::overlayfs::target_shadows_locked_base_path(effective_target) {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
     }
 
     pub fn instance_id(&self) -> &str {
@@ -2471,6 +2591,18 @@ impl Vfs {
                         dst_last_step,
                     )
                     .await;
+                let ns_root = ns.borrow().root_anchor();
+                let effective_target = self
+                    .canonical_mount_target_path(
+                        &cred,
+                        &ns,
+                        &ns_root,
+                        &dst_pin,
+                        &dst_entry,
+                        &dst_last_step,
+                    )
+                    .await?;
+                Self::check_non_overlay_mount_target_policy(&ns, &effective_target, false)?;
 
                 let root_in_fs = self
                     .compute_root_in_fs(&cred, &ns, &src_pin, &src_entry, src_last_step)
@@ -2741,6 +2873,18 @@ impl Vfs {
                             dst_last_step,
                         )
                         .await;
+                    let ns_root = ns.borrow().root_anchor();
+                    let effective_target = self
+                        .canonical_mount_target_path(
+                            &cred,
+                            &ns,
+                            &ns_root,
+                            &dst_pin,
+                            &dst_entry,
+                            &dst_last_step,
+                        )
+                        .await?;
+                    Self::check_non_overlay_mount_target_policy(&ns, &effective_target, false)?;
                     let new_att = self
                         .build_attachment(&cred, dst_pin, &dst_entry, dst_last_step)
                         .await?;
@@ -2790,6 +2934,31 @@ impl Vfs {
                     is_unpriv,
                 )
                 .await?;
+            let dst_last_step = self
+                .resolve_fallback_last_step(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    &dst_pin,
+                    &dst_entry,
+                    dst_last_step,
+                )
+                .await;
+            let ns_root = ns.borrow().root_anchor();
+            let effective_target = self
+                .canonical_mount_target_path(
+                    &cred,
+                    &ns,
+                    &ns_root,
+                    &dst_pin,
+                    &dst_entry,
+                    &dst_last_step,
+                )
+                .await?;
+            Self::check_non_overlay_mount_target_policy(&ns, &effective_target, false)?;
 
             let mut mnt_flags = MountFlags::from_accepted(clean);
             let mut locked_flags = 0u64;
@@ -2978,6 +3147,28 @@ impl Vfs {
                 )
                 .await;
 
+            // Canonicalize the resolved mountpoint relative to the mount namespace root before
+            // enforcing locked-target, volatile-overlay, and default base-path lock policies
+            // (`B6` / `R2-B5`), defeating relative (`.`, `../etc`), aliased (`//etc`, `/etc/.`,
+            // `/etc/./os-release`), `"/"`, and chroot-bypass spellings.
+            let ns_root = ns.borrow().root_anchor();
+            let effective_target = self
+                .canonical_mount_target_path(
+                    &cred,
+                    &ns,
+                    &ns_root,
+                    &dst_pin,
+                    &dst_entry,
+                    &dst_last_step,
+                )
+                .await?;
+            if crate::overlayfs::is_locked_base_mount_target(&effective_target) {
+                return Err(Errno::EPERM);
+            }
+            if opts.upperdir.is_some() && !self.volatile_overlay_allowed() {
+                return Err(Errno::EROFS);
+            }
+
             let mut pins: Vec<MountPin> = Vec::with_capacity(opts.lowerdirs.len() + 2);
             let mut layers: Vec<crate::overlayfs::OverlayLayer> =
                 Vec::with_capacity(opts.lowerdirs.len());
@@ -3074,18 +3265,6 @@ impl Vfs {
             };
 
             let mut locked_base_paths = opts.locked_base_paths;
-            // Canonicalize the resolved mountpoint relative to the caller's root before deriving
-            // default locked base paths (B6), so relative targets like `.` or `../etc` from any
-            // `cwd` AND Stage 1 `/sysroot/*` targets cannot bypass immutable base-path locks.
-            let effective_target = self
-                .canonical_path_to_root(
-                    &cred,
-                    &ns,
-                    &ctx_snap.root,
-                    dst_pin.clone(),
-                    dst_entry.handle.clone(),
-                )
-                .await?;
             for p in crate::overlayfs::default_locked_base_paths_for_target(&effective_target) {
                 if !locked_base_paths.contains(&p) {
                     locked_base_paths.push(p);

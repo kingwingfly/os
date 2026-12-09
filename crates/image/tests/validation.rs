@@ -2322,6 +2322,96 @@ fn phase4_protected_paths_whiteouts_opaque_dirs_and_symlinks() {
     assert!(rt_img.allows("/etc/passwd", false));
     assert!(rt_img.allows("/etc/os/homed-keys/host.json", false));
     assert!(!rt_img.allows("/etc/os-trust", false));
+
+    // R2-H14: multi-hop symlink chain audit rejects physical escapes, protected targets, and loops.
+    // 1. Shallower intermediate link allows relative `..` chain to escape `/etc` into `/var`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [
+                ("/etc/a/b/c/l1", "/etc/x"),
+                ("/etc/a/b/c/l2", "l1/../../var/evil"),
+            ]
+        )
+        .is_err()
+    );
+    // 2. Intermediate link into `/etc/os/sub` + `..` reaches protected `/etc/os/homed-keys`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [
+                ("/etc/l1", "/etc/os/sub"),
+                ("/etc/l2", "/etc/l1/../homed-keys"),
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [
+                ("/etc/l1", "/etc/os/sub"),
+                ("/etc/l2", "l1/../homed-keys/local.json"),
+            ]
+        )
+        .is_err()
+    );
+    // 3. Intermediate link resolves to protected ancestor `/etc/os`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [("/etc/l1", "/etc/os/sub"), ("/etc/l2", "/etc/l1/..")]
+        )
+        .is_err()
+    );
+    // 4. Sysext multi-hop chain resolving to `/usr/lib/os-release`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Sysext,
+            [
+                ("/usr/a/l1", "/usr/lib/sub"),
+                ("/usr/a/l2", "l1/../os-release"),
+            ]
+        )
+        .is_err()
+    );
+    // 5. Symlink loop rejected via hop limit (> 40).
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [("/etc/a", "b"), ("/etc/b", "a")]
+        )
+        .is_err()
+    );
+    // 6. Image::validate also rejects multi-hop symlink escapes directly.
+    assert!(
+        image(
+            Kind::Confext,
+            vec![
+                link("/etc/l1", "/etc/os/sub"),
+                link("/etc/l2", "/etc/l1/../homed-keys"),
+            ]
+        )
+        .validate()
+        .is_err()
+    );
+    // 7. Legitimate multi-hop chain strictly within extension roots succeeds.
+    os_image::audit_extension_tree_symlinks(
+        DdiKind::Confext,
+        [
+            ("/etc/conf.d/cur", "next"),
+            ("/etc/conf.d/next", "/etc/conf.d/v2.conf"),
+        ],
+    )
+    .unwrap();
+    os_image::audit_extension_tree_symlinks(
+        DdiKind::Sysext,
+        [
+            ("/usr/bin/alias1", "alias2"),
+            ("/usr/bin/alias2", "../lib/tool/main"),
+        ],
+    )
+    .unwrap();
 }
 
 #[test]

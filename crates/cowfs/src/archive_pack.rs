@@ -727,6 +727,9 @@ pub struct CowPackOptions {
     pub root_mtime: Timespec,
     /// Optional `user.*` / `trusted.*` xattrs applied to `ROOT_INO`.
     pub root_xattrs: BTreeMap<String, Vec<u8>>,
+    /// Whether to preserve `0o6000` setuid/setgid mode bits on packed entries (`default: false`,
+    /// stripping `0o6000` to `mode & 0o1777` per `R2-M9`).
+    pub allow_setid_bits: bool,
 }
 
 impl Default for CowPackOptions {
@@ -739,6 +742,7 @@ impl Default for CowPackOptions {
             root_gid: 0,
             root_mtime: Timespec { sec: 0, nsec: 0 },
             root_xattrs: BTreeMap::new(),
+            allow_setid_bits: false,
         }
     }
 }
@@ -912,11 +916,18 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
         return Err(Errno::ENOSPC);
     }
 
+    let mode_mask: u16 = if opts.allow_setid_bits { 0o7777 } else { 0o1777 };
     let mut total_bytes = 0u64;
     validate_xattrs(&opts.root_xattrs, &opts.limits, &mut total_bytes)?;
 
     let mut tree: BTreeMap<Vec<String>, StagedNode<'_>> = BTreeMap::new();
     let mut accounted_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut distinct_inodes: u64 = 1; // ROOT_INO
+    let max_dirents = opts
+        .limits
+        .max_inodes
+        .saturating_mul(16)
+        .max(opts.limits.max_inodes);
     for entry in entries {
         let parts = normalize_pack_path(entry.path, opts.limits.max_depth)?;
         let is_duplicate_hardlink = entry
@@ -965,7 +976,10 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
                 Some(existing) if matches!(existing.kind, PackPayload::Directory) => {}
                 Some(_) => return Err(Errno::ENOTDIR),
                 None => {
-                    if (tree.len() as u64) + 2 > opts.limits.max_inodes {
+                    distinct_inodes = distinct_inodes.checked_add(1).ok_or(Errno::ENOSPC)?;
+                    if distinct_inodes > opts.limits.max_inodes
+                        || (tree.len() as u64) >= max_dirents
+                    {
                         return Err(Errno::ENOSPC);
                     }
                     tree.insert(
@@ -992,7 +1006,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
                 if !matches!(entry.kind, PackPayload::Directory) {
                     return Err(Errno::ENOTDIR);
                 }
-                existing.mode = entry.mode & 0o7777;
+                existing.mode = entry.mode & mode_mask;
                 existing.uid = entry.uid;
                 existing.gid = entry.gid;
                 existing.mtime = entry.mtime;
@@ -1000,14 +1014,20 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
                 existing.explicit = true;
             }
             None => {
-                if (tree.len() as u64) + 2 > opts.limits.max_inodes {
+                if !is_duplicate_hardlink {
+                    distinct_inodes = distinct_inodes.checked_add(1).ok_or(Errno::ENOSPC)?;
+                    if distinct_inodes > opts.limits.max_inodes {
+                        return Err(Errno::ENOSPC);
+                    }
+                }
+                if (tree.len() as u64) >= max_dirents {
                     return Err(Errno::ENOSPC);
                 }
                 tree.insert(
                     parts,
                     StagedNode {
                         kind: entry.kind,
-                        mode: entry.mode & 0o7777,
+                        mode: entry.mode & mode_mask,
                         uid: entry.uid,
                         gid: entry.gid,
                         mtime: entry.mtime,
@@ -1018,10 +1038,6 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
                 );
             }
         }
-    }
-
-    if (tree.len() as u64).checked_add(1).ok_or(Errno::ENOSPC)? > opts.limits.max_inodes {
-        return Err(Errno::ENOSPC);
     }
 
     // Assign deterministic monotonic inode numbers in sorted canonical path order, sharing a
@@ -1095,7 +1111,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
     let root_kid_count = root_kids.map_or(0, |m| m.len() as u64);
     let root_item = InodeItem {
         file_type: FileType::Dir,
-        mode: opts.root_mode & 0o7777,
+        mode: opts.root_mode & mode_mask,
         nlink: 2u32.saturating_add(root_subdir_count),
         uid: opts.root_uid,
         gid: opts.root_gid,
@@ -1197,7 +1213,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
                 }
                 InodeItem {
                     file_type: FileType::Dir,
-                    mode: node.mode & 0o7777,
+                    mode: node.mode & mode_mask,
                     nlink: 2u32.saturating_add(subdirs),
                     uid: node.uid,
                     gid: node.gid,
@@ -1255,7 +1271,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
                 }
                 InodeItem {
                     file_type: FileType::File,
-                    mode: node.mode & 0o7777,
+                    mode: node.mode & mode_mask,
                     nlink: ino_nlink.get(&ino).copied().unwrap_or(1),
                     uid: node.uid,
                     gid: node.gid,
@@ -1273,7 +1289,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
             }
             PackPayload::Symlink(target) => InodeItem {
                 file_type: FileType::Symlink,
-                mode: node.mode & 0o7777,
+                mode: node.mode & mode_mask,
                 nlink: ino_nlink.get(&ino).copied().unwrap_or(1),
                 uid: node.uid,
                 gid: node.gid,
@@ -1290,7 +1306,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
             },
             PackPayload::Whiteout => InodeItem {
                 file_type: FileType::CharDevice,
-                mode: node.mode & 0o7777,
+                mode: node.mode & mode_mask,
                 nlink: 1,
                 uid: node.uid,
                 gid: node.gid,
@@ -1595,6 +1611,13 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
     let mut xattr_maps: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
     let mut seen_hardlinks: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
     let mut walked: Vec<WalkedEntry> = Vec::new();
+    let mut distinct_inodes: u64 = 1; // ROOT_INO
+    let max_dirents = opts
+        .limits
+        .max_inodes
+        .saturating_mul(16)
+        .max(opts.limits.max_inodes);
+    let mode_mask: u16 = if opts.allow_setid_bits { 0o7777 } else { 0o1777 };
     let mut stack: Vec<(Handle, String, usize)> = vec![(root_dir.clone(), String::new(), 0)];
 
     while let Some((dir_handle, prefix, depth)) = stack.pop() {
@@ -1611,7 +1634,7 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
             if child_depth > opts.limits.max_depth {
                 return Err(Errno::ELOOP);
             }
-            if (walked.len() as u64) + 2 > opts.limits.max_inodes {
+            if (walked.len() as u64) >= max_dirents {
                 return Err(Errno::ENOSPC);
             }
             let child_path = if prefix.is_empty() {
@@ -1628,7 +1651,7 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
                     walked.push(WalkedEntry {
                         path: child_path,
                         kind: WalkedKind::File { blob_idx },
-                        mode: meta.mode & 0o7777,
+                        mode: meta.mode & mode_mask,
                         uid: meta.uid,
                         gid: meta.gid,
                         mtime: meta.mtime,
@@ -1637,6 +1660,11 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
                     });
                     continue;
                 }
+            }
+
+            distinct_inodes = distinct_inodes.checked_add(1).ok_or(Errno::ENOSPC)?;
+            if distinct_inodes > opts.limits.max_inodes {
+                return Err(Errno::ENOSPC);
             }
 
             let xattrs =
@@ -1724,7 +1752,7 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
             walked.push(WalkedEntry {
                 path: child_path,
                 kind,
-                mode: meta.mode & 0o7777,
+                mode: meta.mode & mode_mask,
                 uid: meta.uid,
                 gid: meta.gid,
                 mtime: meta.mtime,
@@ -2393,6 +2421,94 @@ mod tests {
             assert_eq!(a.handle.node, c.handle.node);
             assert_eq!(a.metadata.nlink, 3);
             assert_eq!(archive_fs.getxattr(&root, &c.handle, "user.tag").await.unwrap(), b"shared");
+
+            // R2-L7: max_inodes counts unique inodes (not directory entries): root + 1 file with
+            // 2 hardlink names needs only 2 inodes and MUST succeed with `max_inodes = 2`.
+            let hl_tight_fs = MemFs::new(FsId("mem-hl-tight".into()), 1, 0, 0, 0o755, Box::new(|| (0, 0)));
+            let (f1, fd1) = hl_tight_fs
+                .create(&root, &hl_tight_fs.root(), "a.bin", 0o4755, &rw)
+                .await
+                .unwrap();
+            hl_tight_fs.write_at(&fd1, b"hi", WriteAt::Offset(0)).await.unwrap();
+            hl_tight_fs.release(&fd1).await.unwrap();
+            hl_tight_fs
+                .link(&root, &f1.handle, &hl_tight_fs.root(), "b.bin")
+                .await
+                .unwrap();
+            let mut exact_opts = CowPackOptions::default();
+            exact_opts.limits.max_inodes = 2;
+            let mut exact_sink = VecSink::default();
+            let exact_res = pack_dir_tree_to_cowpack(
+                &hl_tight_fs,
+                &root,
+                &hl_tight_fs.root(),
+                &exact_opts,
+                &mut exact_sink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(exact_res.inode_count, 2);
+
+            // R2-M9: default `CowPackOptions` strips `0o6000` setuid/setgid while preserving `0o1777`.
+            let exact_reader = Rc::new(SliceArchiveReader(Rc::new(exact_sink.0)));
+            let exact_archive = open_archive_cowfs(
+                exact_reader,
+                "hl-tight".into(),
+                CowFsConfig::local_browser(Rc::new(move || now)),
+            )
+            .await
+            .unwrap();
+            let packed_a = exact_archive
+                .lookup(&root, &exact_archive.root(), "a.bin")
+                .await
+                .unwrap();
+            assert_eq!(packed_a.metadata.mode & 0o7777, 0o755);
+
+            // Explicit opt-in `allow_setid_bits: true` preserves setuid/setgid when requested.
+            let mut setid_opts = exact_opts.clone();
+            setid_opts.allow_setid_bits = true;
+            let mut setid_sink = VecSink::default();
+            pack_dir_tree_to_cowpack(
+                &hl_tight_fs,
+                &root,
+                &hl_tight_fs.root(),
+                &setid_opts,
+                &mut setid_sink,
+            )
+            .await
+            .unwrap();
+            let setid_archive = open_archive_cowfs(
+                Rc::new(SliceArchiveReader(Rc::new(setid_sink.0))),
+                "hl-setid".into(),
+                CowFsConfig::local_browser(Rc::new(move || now)),
+            )
+            .await
+            .unwrap();
+            let packed_setid = setid_archive
+                .lookup(&root, &setid_archive.root(), "a.bin")
+                .await
+                .unwrap();
+            assert_eq!(packed_setid.metadata.mode & 0o7777, 0o4755);
+
+            // Adding a second distinct file exceeds `max_inodes = 2` -> ENOSPC.
+            let (_f2, fd2) = hl_tight_fs
+                .create(&root, &hl_tight_fs.root(), "c.bin", 0o644, &rw)
+                .await
+                .unwrap();
+            hl_tight_fs.release(&fd2).await.unwrap();
+            let mut over_sink = VecSink::default();
+            assert_eq!(
+                pack_dir_tree_to_cowpack(
+                    &hl_tight_fs,
+                    &root,
+                    &hl_tight_fs.root(),
+                    &exact_opts,
+                    &mut over_sink,
+                )
+                .await
+                .err(),
+                Some(Errno::ENOSPC)
+            );
         })
         .unwrap();
     }

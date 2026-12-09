@@ -1077,6 +1077,253 @@ pub fn change_passphrase_with_limits<IO: Read + Write + Seek>(
     Ok(())
 }
 
+/// Phase 1 of crash-safe two-phase passphrase rotation using default [`KdfLimits`]: unlocks
+/// `old_passphrase`, allocates a disjoint keyslot ID and raw area for `new_passphrase`, keeps
+/// BOTH keyslots active in all digests referencing the unlocked slot, commits dual headers, and
+/// returns `(old_slot_id, new_slot_id)`.
+pub fn add_passphrase_keyslot<IO: Read + Write + Seek>(
+    io: &mut IO,
+    old_passphrase: &[u8],
+    new_passphrase: &[u8],
+    kdf_opts: &KdfParams,
+) -> Result<(String, String), Luks2Error> {
+    add_passphrase_keyslot_with_limits(
+        io,
+        old_passphrase,
+        new_passphrase,
+        kdf_opts,
+        &KdfLimits::default(),
+    )
+}
+
+/// Phase 1 of crash-safe two-phase passphrase rotation with explicit [`KdfLimits`].
+///
+/// Crash-safety protocol (`R2-B2`):
+/// 1. Unlocks `old_passphrase` (`old_slot_id`) and validates `kdf_opts` before touching disk.
+/// 2. Allocates a disjoint `new_slot_id` and 4096-byte aligned raw keyslot area, adding
+///    `new_slot_id` to every digest and token keyslot array referencing `old_slot_id` while
+///    **keeping `old_slot_id` active**.
+/// 3. Pre-validates dual headers and JSON size budget before writing the encrypted keyslot area
+///    and flushing.
+/// 4. Commits dual headers (`seqid + 1`, backup first + flush, then active + flush) and returns
+///    `(old_slot_id, new_slot_id)`.
+///
+/// After the caller durably updates any upper-layer identity file (e.g. encrypted `~/.identity`),
+/// complete rotation with [`kill_keyslot_and_put_token`].
+pub fn add_passphrase_keyslot_with_limits<IO: Read + Write + Seek>(
+    io: &mut IO,
+    old_passphrase: &[u8],
+    new_passphrase: &[u8],
+    kdf_opts: &KdfParams,
+    limits: &KdfLimits,
+) -> Result<(String, String), Luks2Error> {
+    limits.validate(kdf_opts)?;
+
+    let loaded = load_headers(io)?;
+    let unlocked = open_from_reader(io, old_passphrase, limits)?;
+    let active_bin = &loaded.active.binary;
+    let old_meta = &loaded.active.metadata;
+
+    let old_slot_id = unlocked.keyslot_id.as_str();
+    let old_ks = old_meta.keyslots.get(old_slot_id).ok_or_else(|| {
+        Luks2Error::InvalidHeader(format!("unlocked keyslot '{old_slot_id}' missing"))
+    })?;
+    let old_priority = old_ks.priority;
+
+    let primary_segment_id = old_meta
+        .segments
+        .keys()
+        .next()
+        .map(String::as_str)
+        .ok_or_else(|| Luks2Error::InvalidHeader("no crypt segment present".into()))?;
+    let has_primary_digest = old_meta.digests.values().any(|d| {
+        d.keyslots.iter().any(|k| k == old_slot_id)
+            && d.segments.iter().any(|s| s == primary_segment_id)
+    });
+    if !has_primary_digest {
+        return Err(Luks2Error::InvalidHeader(format!(
+            "no volume-key digest binds keyslot '{old_slot_id}' to segment '{primary_segment_id}'"
+        )));
+    }
+
+    let key_size = unlocked.volume_key.len();
+    let new_area_size = aligned_keyslot_area_size(key_size, DEFAULT_AF_STRIPES)?;
+    let new_slot_id = allocate_free_keyslot_id(old_meta)?;
+    let new_area_offset = allocate_free_keyslot_area(active_bin, old_meta, new_area_size)?;
+
+    let mut new_kdf_salt = Zeroizing::new([0u8; DEFAULT_SALT_LEN]);
+    fill_random(&mut *new_kdf_salt)?;
+
+    let mut new_meta = old_meta.clone();
+    new_meta.keyslots.insert(
+        new_slot_id.clone(),
+        Keyslot {
+            slot_type: "luks2".to_string(),
+            key_size,
+            af: Some(default_luks1_af()),
+            area: KeyslotArea {
+                area_type: "raw".to_string(),
+                offset: new_area_offset,
+                size: new_area_size,
+                encryption: Some(CIPHER_AES_XTS_PLAIN64.to_string()),
+                key_size: Some(key_size),
+            },
+            kdf: Some(KeyslotKdf::from_params(kdf_opts, &*new_kdf_salt)),
+            priority: old_priority,
+        },
+    );
+
+    // Add `new_slot_id` to all digests referencing `old_slot_id`, KEEPING `old_slot_id` active.
+    for dig in new_meta.digests.values_mut() {
+        if dig.keyslots.iter().any(|k| k == old_slot_id)
+            && !dig.keyslots.iter().any(|k| k == &new_slot_id)
+        {
+            dig.keyslots.push(new_slot_id.clone());
+        }
+    }
+
+    // Add `new_slot_id` to any token keyslot array referencing `old_slot_id` while keeping `old_slot_id`.
+    for token in new_meta.tokens.values_mut() {
+        if let Some(keyslots) = token
+            .get_mut("keyslots")
+            .and_then(serde_json::Value::as_array_mut)
+            && keyslots.iter().any(|v| v.as_str() == Some(old_slot_id))
+            && !keyslots
+                .iter()
+                .any(|v| v.as_str() == Some(new_slot_id.as_str()))
+        {
+            keyslots.push(serde_json::Value::String(new_slot_id.clone()));
+        }
+    }
+
+    let prepared = prepare_dual_headers(active_bin, &new_meta)?;
+
+    let area_key = derive_key(new_passphrase, &*new_kdf_salt, kdf_opts, key_size, limits)?;
+    let af_buf = af_split(
+        unlocked.volume_key.as_bytes(),
+        DEFAULT_AF_STRIPES,
+        AfHash::Sha512,
+    )?;
+    let enc_len = round_up_sector(af_buf.len() as u64, KEYSLOT_SECTOR_SIZE as u64)? as usize;
+    let mut encrypted_area = Zeroizing::new(vec![0u8; enc_len]);
+    encrypted_area[..af_buf.len()].copy_from_slice(&af_buf);
+    let area_cipher = XtsCipher::new(CIPHER_AES_XTS_PLAIN64, &area_key)?;
+    area_cipher.encrypt_area(0, 0, KEYSLOT_SECTOR_SIZE, &mut encrypted_area)?;
+
+    // Write new keyslot material to disjoint offset & flush before touching headers.
+    io.seek(SeekFrom::Start(new_area_offset))?;
+    io.write_all(&encrypted_area)?;
+    if new_area_size > encrypted_area.len() as u64 {
+        write_zeros(io, new_area_size - encrypted_area.len() as u64)?;
+    }
+    io.flush()?;
+
+    // Commit both headers atomically (`seqid + 1`).
+    write_prepared_dual_headers(io, active_bin.is_secondary, active_bin.hdr_size, &prepared)?;
+
+    Ok((old_slot_id.to_string(), new_slot_id))
+}
+
+/// Phase 2 of crash-safe two-phase passphrase rotation (`R2-B2`): removes `kill_slot_id` from
+/// keyslots, digests, and token keyslot arrays, optionally sets `token_id -> token_value` in the
+/// SAME atomic dual-header commit, flushes both headers, and finally zeroes `kill_slot_id`'s old
+/// keyslot area and flushes.
+///
+/// Fails closed BEFORE touching disk if:
+/// - `token_id` and `token_value` are not both `Some` or both `None`,
+/// - `kill_slot_id` does not exist in active metadata,
+/// - killing `kill_slot_id` would leave zero other active `"luks2"` keyslots bound to the primary
+///   segment digest, or
+/// - `token_value` is invalid or references `kill_slot_id`.
+pub fn kill_keyslot_and_put_token<IO: Read + Write + Seek>(
+    io: &mut IO,
+    kill_slot_id: &str,
+    token_id: Option<&str>,
+    token_value: Option<serde_json::Value>,
+) -> Result<(), Luks2Error> {
+    let token_update = match (token_id, token_value) {
+        (Some(tid), Some(tval)) => {
+            validate_token_id(tid)?;
+            validate_token_value(&tval)?;
+            if tval
+                .get("keyslots")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(kill_slot_id)))
+            {
+                return Err(Luks2Error::InvalidArgument(format!(
+                    "replacement token '{tid}' must not reference killed keyslot '{kill_slot_id}'"
+                )));
+            }
+            Some((tid.to_string(), tval))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Luks2Error::InvalidArgument(
+                "token_id and token_value must both be Some or both be None".into(),
+            ));
+        }
+    };
+
+    let loaded = load_headers(io)?;
+    let active_bin = &loaded.active.binary;
+    let old_meta = &loaded.active.metadata;
+
+    let kill_ks = old_meta.keyslots.get(kill_slot_id).ok_or_else(|| {
+        Luks2Error::InvalidArgument(format!("LUKS2 keyslot '{kill_slot_id}' does not exist"))
+    })?;
+    let kill_area_offset = kill_ks.area.offset;
+    let kill_area_size = kill_ks.area.size;
+
+    let primary_segment_id = old_meta
+        .segments
+        .keys()
+        .next()
+        .map(String::as_str)
+        .ok_or_else(|| Luks2Error::InvalidHeader("no crypt segment present".into()))?;
+    let has_other_active_slot = old_meta.digests.values().any(|dig| {
+        dig.segments.iter().any(|s| s == primary_segment_id)
+            && dig.keyslots.iter().any(|ks_id| {
+                ks_id != kill_slot_id
+                    && old_meta
+                        .keyslots
+                        .get(ks_id)
+                        .is_some_and(|ks| ks.slot_type == "luks2")
+            })
+    });
+    if !has_other_active_slot {
+        return Err(Luks2Error::InvalidArgument(format!(
+            "cannot kill keyslot '{kill_slot_id}': no other active LUKS2 keyslot remains in primary digest"
+        )));
+    }
+
+    let mut new_meta = old_meta.clone();
+    new_meta.keyslots.remove(kill_slot_id);
+    for dig in new_meta.digests.values_mut() {
+        dig.keyslots.retain(|ks_id| ks_id != kill_slot_id);
+    }
+    for token in new_meta.tokens.values_mut() {
+        if let Some(keyslots) = token
+            .get_mut("keyslots")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            keyslots.retain(|v| v.as_str() != Some(kill_slot_id));
+        }
+    }
+    if let Some((tid, tval)) = token_update {
+        new_meta.tokens.insert(tid, tval);
+    }
+
+    let prepared = prepare_dual_headers(active_bin, &new_meta)?;
+    write_prepared_dual_headers(io, active_bin.is_secondary, active_bin.hdr_size, &prepared)?;
+
+    if kill_area_size > 0 {
+        wipe_region_random_then_zero(io, kill_area_offset, kill_area_size)?;
+        io.flush()?;
+    }
+
+    Ok(())
+}
+
 struct PreparedDualHeaders {
     seqid: u64,
     primary_bytes: Vec<u8>,
@@ -1286,7 +1533,7 @@ fn wipe_region_random_then_zero<IO: Write + Seek>(
     offset: u64,
     len: u64,
 ) -> Result<(), Luks2Error> {
-    let mut rng_buf = Zeroizing::new(vec![0u8; 65_536.min(len as usize)]);
+    let mut rng_buf = Zeroizing::new(vec![0u8; len.min(65_536) as usize]);
     if !rng_buf.is_empty() {
         io.seek(SeekFrom::Start(offset))?;
         let mut rem = len;
@@ -1452,8 +1699,14 @@ fn resolve_format_layout(
             Ok((ks_sz, doff))
         }
         (None, None) => {
+            // Always reserve capacity for >= 2 keyslots in auto-sized layouts (including compact
+            // `< 32 MiB` containers with larger `hdr_size`, `R2-M7`) so passphrase rotation never
+            // fails with `NoSpace`.
+            let min_auto_keyslots_size = min_keyslots_size
+                .checked_mul(2)
+                .ok_or_else(|| Luks2Error::InvalidArgument("keyslots_size overflow".into()))?;
             let min_doff = keyslots_start
-                .checked_add(min_keyslots_size)
+                .checked_add(min_auto_keyslots_size)
                 .ok_or_else(|| Luks2Error::InvalidArgument("data_offset overflow".into()))?;
             if let Some(dev_sz) = device_size
                 && dev_sz < COMPACT_DEVICE_THRESHOLD
@@ -3054,5 +3307,132 @@ mod tests {
             info2.metadata.tokens["2"]["keyslots"],
             serde_json::json!([])
         );
+    }
+
+    #[test]
+    fn two_phase_passphrase_rotation_and_compact_large_hdr_capacity() {
+        // R2-M7: compact (< 32 MiB) container whose `2 * hdr_size` reaches/exceeds `1 MiB`
+        // MUST STILL reserve >= 2 keyslot areas so rotation never fails with `NoSpace`.
+        let compact_size = 4 * 1024 * 1024u64;
+        let mut backing = Cursor::new(vec![0u8; compact_size as usize]);
+        let mut opts = fast_pbkdf2_opts(compact_size);
+        opts.hdr_size = Some(512 * 1024); // 2 * 512 KiB = 1 MiB == COMPACT_DATA_OFFSET
+        opts.initial_tokens.insert(
+            "0".to_string(),
+            serde_json::json!({
+                "type": "os.homed.record",
+                "keyslots": ["0"],
+                "revision": 1
+            }),
+        );
+        let formatted = format_to_writer(&mut backing, b"pw-phase1", &opts).unwrap();
+        let ks_area = aligned_keyslot_area_size(64, DEFAULT_AF_STRIPES).unwrap();
+        assert!(
+            formatted.info.keyslots_size >= ks_area * 2,
+            "compact container must reserve >= 2 keyslot areas (got {}, need >= {})",
+            formatted.info.keyslots_size,
+            ks_area * 2
+        );
+
+        let kdf_fast = KdfParams::Pbkdf2 {
+            hash: "sha512".into(),
+            iterations: 1_000,
+        };
+        let limits = KdfLimits::default();
+
+        // Phase 0 guard: cannot kill the only active keyslot.
+        assert!(matches!(
+            kill_keyslot_and_put_token(&mut backing, "0", None, None),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+
+        // Phase 1: add new keyslot while KEEPING old keyslot active!
+        let (old_slot, new_slot) = add_passphrase_keyslot_with_limits(
+            &mut backing,
+            b"pw-phase1",
+            b"pw-phase2",
+            &kdf_fast,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(old_slot, "0");
+        assert_eq!(new_slot, "1");
+
+        // Record old keyslot area location to verify zeroing after Phase 2.
+        let mid_info = inspect_from_reader(&mut backing).unwrap();
+        assert!(mid_info.primary_valid && mid_info.secondary_valid);
+        assert_eq!(mid_info.keyslots.len(), 2);
+        let old_area = mid_info.metadata.keyslots[&old_slot].area.clone();
+
+        // BOTH old and new passphrases unlock the exact same volume key during transition!
+        let u_old = open_from_reader(&mut backing, b"pw-phase1", &limits).unwrap();
+        let u_new = open_from_reader(&mut backing, b"pw-phase2", &limits).unwrap();
+        assert_eq!(u_old.keyslot_id, old_slot);
+        assert_eq!(u_new.keyslot_id, new_slot);
+        assert_eq!(u_old.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+        assert_eq!(u_new.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+
+        // Mismatched token_id/token_value rejected without modifying headers.
+        assert!(matches!(
+            kill_keyslot_and_put_token(&mut backing, &old_slot, Some("0"), None),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+        // Replacement token referencing killed slot rejected.
+        assert!(matches!(
+            kill_keyslot_and_put_token(
+                &mut backing,
+                &old_slot,
+                Some("0"),
+                Some(serde_json::json!({"type": "os.homed.record", "keyslots": ["0"]})),
+            ),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+
+        // Phase 2: kill old keyslot + atomically update token "0" in ONE dual-header commit.
+        let new_tok = serde_json::json!({
+            "type": "os.homed.record",
+            "keyslots": [new_slot.clone()],
+            "revision": 2
+        });
+        kill_keyslot_and_put_token(&mut backing, &old_slot, Some("0"), Some(new_tok.clone()))
+            .unwrap();
+
+        // Old passphrase now fails; ONLY new passphrase unlocks; token updated; old area zeroed.
+        assert!(matches!(
+            open_from_reader(&mut backing, b"pw-phase1", &limits),
+            Err(Luks2Error::WrongPassphrase)
+        ));
+        let u_final = open_from_reader(&mut backing, b"pw-phase2", &limits).unwrap();
+        assert_eq!(u_final.keyslot_id, new_slot);
+        assert_eq!(
+            u_final.volume_key.as_bytes(),
+            formatted.volume_key.as_bytes()
+        );
+        let final_info = inspect_from_reader(&mut backing).unwrap();
+        assert!(final_info.primary_valid && final_info.secondary_valid);
+        assert_eq!(final_info.keyslots.len(), 1);
+        assert_eq!(final_info.metadata.digests["0"].keyslots, vec![new_slot]);
+        assert_eq!(final_info.metadata.tokens.get("0"), Some(&new_tok));
+        let raw = backing.into_inner();
+        let wiped = &raw[old_area.offset as usize..(old_area.offset + old_area.size) as usize];
+        assert!(wiped.iter().all(|&b| b == 0), "killed keyslot area must be zeroed");
+    }
+
+    #[test]
+    fn on_disk_leading_zero_token_id_rejected_consistently() {
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(2 * 1024 * 1024);
+        let formatted = format_to_writer(&mut backing, b"pw", &opts).unwrap();
+
+        let mut bad_meta = formatted.info.metadata.clone();
+        bad_meta.tokens.insert(
+            "01".to_string(),
+            serde_json::json!({ "type": "custom", "keyslots": [] }),
+        );
+        let loaded = load_headers(&mut backing).unwrap();
+        assert!(matches!(
+            header::validate_header_structure(&loaded.active.binary, &bad_meta),
+            Err(Luks2Error::InvalidHeader(_))
+        ));
     }
 }
