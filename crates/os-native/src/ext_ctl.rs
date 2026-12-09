@@ -1,4 +1,4 @@
-//! Native `/dev/ext-ctl` (`0x5457_0401..=0x5457_0405`) extension manager, `vpick` DDI scanner,
+//! Native `/dev/ext-ctl` (`0x5457_0401..=0x5457_0406`) extension manager, `vpick` DDI scanner,
 //! dual-signature (`ML-DSA-87 + SLH-DSA-SHA2-256s`) verifier, Stage 1 RO `/.extra/` stager, and
 //! atomic `OverlayFs` mount/refresh controller (Phase 4 #135).
 
@@ -9,10 +9,11 @@ use abi::boot::{
 use abi::contract::fs_magic;
 use abi::contract::mount_flags;
 use abi::ext_ctl::{
-    ActiveExtInfo, EXT_IOC_LIST, EXT_IOC_MERGE, EXT_IOC_REFRESH, EXT_IOC_STATUS, EXT_IOC_UNMERGE,
-    ExtCandidateInfo, ExtListReq, ExtListResp, ExtMergeReq, ExtMergeResp, ExtRefreshReq,
-    ExtRefreshResp, ExtStatusReq, ExtStatusResp, ExtUnmergeReq, ExtUnmergeResp, ExtensionClass,
-    ExtensionRelease, ExtensionScope, OsRelease, parse_vpick_filename,
+    ActiveExtInfo, EXT_IOC_LIST, EXT_IOC_MERGE, EXT_IOC_REFRESH, EXT_IOC_STAGE2_AUTO_MERGE,
+    EXT_IOC_STATUS, EXT_IOC_UNMERGE, ExtCandidateInfo, ExtListReq, ExtListResp, ExtMergeReq,
+    ExtMergeResp, ExtRefreshReq, ExtRefreshResp, ExtStage2AutoMergeReq, ExtStage2AutoMergeResp,
+    ExtStatusReq, ExtStatusResp, ExtUnmergeReq, ExtUnmergeResp, ExtensionClass, ExtensionRelease,
+    ExtensionScope, OsRelease, parse_vpick_filename,
 };
 use abi::fs::{Access, FileType, FsId, Handle, OpenOptions, SetAttr, WriteAt};
 use os_cowfs::{
@@ -77,12 +78,63 @@ pub fn empty_v4_trust() -> Trust {
     }
 }
 
-/// Returns `true` when `request` is one of the five `/dev/ext-ctl` ioctl numbers.
+/// Returns `true` when `request` is one of the six `/dev/ext-ctl` ioctl numbers.
 pub fn is_ext_ctl_ioctl(request: u32) -> bool {
     matches!(
         request,
-        EXT_IOC_STATUS | EXT_IOC_LIST | EXT_IOC_MERGE | EXT_IOC_UNMERGE | EXT_IOC_REFRESH
+        EXT_IOC_STATUS
+            | EXT_IOC_LIST
+            | EXT_IOC_MERGE
+            | EXT_IOC_UNMERGE
+            | EXT_IOC_REFRESH
+            | EXT_IOC_STAGE2_AUTO_MERGE
     )
+}
+
+/// Boot-captured state of ESP `/boot/publisher-pins.json` (`R2-H3`), locked at Stage 0/1 so
+/// post-boot tampering or creation on a writable ESP can NEVER alter trusted publishers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootEspPublisherPinsState {
+    /// `/boot/publisher-pins.json` was absent at Stage 0/1; post-boot creation MUST fail closed.
+    Absent,
+    /// `/boot/publisher-pins.json` was present at Stage 0/1 with these exact verified bytes & digest.
+    Present { bytes: Vec<u8>, sha384: String },
+}
+
+/// Constant-time byte-slice equality helper for digest verification.
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Capture and validate `/boot/publisher-pins.json` directly from an ESP [`Filesystem`] at
+/// Stage 0/1 boot (`R2-H3`).
+pub async fn capture_esp_publisher_pins_from_fs(
+    esp: &dyn Filesystem,
+) -> Result<BootEspPublisherPinsState, String> {
+    match read_fs_file_bounded(
+        esp,
+        &esp.root(),
+        &["publisher-pins.json"],
+        MAX_PUBLISHER_PINS_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => {
+            PublisherPin::parse_list(&bytes)
+                .map_err(|e| format!("invalid /boot/publisher-pins.json: {e}"))?;
+            let sha384 = os_image::digest(&bytes);
+            Ok(BootEspPublisherPinsState::Present { bytes, sha384 })
+        }
+        Err(Errno::ENOENT) => Ok(BootEspPublisherPinsState::Absent),
+        Err(e) => Err(format!("read /boot/publisher-pins.json: {e:?}")),
+    }
 }
 
 /// Bookkeeping for one live `OverlayFs` mount managed by [`NativeExtController`] (Stage 1/2
@@ -110,13 +162,23 @@ pub struct NativeExtController {
     pub base_etc: Option<OverlayLayer>,
     pub volatile_etc_upper: Option<OverlayUpper>,
     pub esp_fs: Option<Rc<dyn Filesystem>>,
+    /// Boot-locked snapshot of `/boot/publisher-pins.json` (`R2-H3`).
+    pub boot_esp_publisher_pins: Option<BootEspPublisherPinsState>,
     pub host_os_release: Option<OsRelease>,
     pub active_sysext: Vec<ActiveExtInfo>,
     pub active_confext: Vec<ActiveExtInfo>,
     pub sysext_merged: bool,
     pub confext_merged: bool,
+    /// Set `true` ONLY after Stage 2 `EXT_IOC_STAGE2_AUTO_MERGE` completes cleanly (`R2-B3`).
+    pub stage2_auto_merge_done: bool,
     pub overlay_mounts: BTreeMap<String, TrackedOverlayMount>,
     pub early_confext_mount_ids: Vec<(String, MountId)>,
+}
+
+#[derive(Debug)]
+struct SwapFailure {
+    err: abi::Error,
+    rollback_errors: Vec<String>,
 }
 
 struct VerifiedExtCandidate {
@@ -507,13 +569,19 @@ fn parse_selector_list(raw_selectors: &[String]) -> Result<Vec<ExtSelector>, abi
     let mut has_none = false;
     let mut has_positive = false;
     let mut seen_pins: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_positive_names: BTreeSet<String> = BTreeSet::new();
+    let mut seen_excluded_names: BTreeSet<String> = BTreeSet::new();
     for raw in raw_selectors {
         let sel = ExtSelector::parse(raw).map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
         match &sel {
             ExtSelector::None => has_none = true,
-            ExtSelector::Include(_) => has_positive = true,
+            ExtSelector::Include(name) => {
+                has_positive = true;
+                seen_positive_names.insert(name.clone());
+            }
             ExtSelector::PinVersion { name, version } => {
                 has_positive = true;
+                seen_positive_names.insert(name.clone());
                 if let Some(prev) = seen_pins.insert(name.clone(), version.clone())
                     && prev != *version
                 {
@@ -525,7 +593,9 @@ fn parse_selector_list(raw_selectors: &[String]) -> Result<Vec<ExtSelector>, abi
                     ));
                 }
             }
-            ExtSelector::Exclude(_) => {}
+            ExtSelector::Exclude(name) => {
+                seen_excluded_names.insert(name.clone());
+            }
         }
         parsed.push(sel);
     }
@@ -534,6 +604,15 @@ fn parse_selector_list(raw_selectors: &[String]) -> Result<Vec<ExtSelector>, abi
             Errno::EINVAL,
             "selector 'none' cannot be combined with explicit include/pin selectors",
         ));
+    }
+    // `R2-M23`: Reject conflicting include/pin + exclude selectors for the same extension name!
+    for name in &seen_positive_names {
+        if seen_excluded_names.contains(name) {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!("conflicting include/pin and exclude selectors for '{name}'"),
+            ));
+        }
     }
     Ok(parsed)
 }
@@ -551,16 +630,13 @@ fn decode_ext_ioctl_arg_bytes(arg: &Value) -> Result<Vec<u8>, abi::Error> {
 }
 
 /// Audit every path, mode (`0o6000` setuid/setgid rejected), special device/FIFO/socket,
-/// symlink target, whiteout (`CharDevice("0:0")` / `.wh.*`), directory cycle, and opaque dir
-/// marker (`trusted.overlay.opaque`) in an extension archive tree against
-/// [`os_image::is_forbidden_extension_entry`], and verify `extension-release.<NAME>` against the
-/// immutable host [`OsRelease`] (`H8`).
-pub async fn audit_extension_archive(
+/// full symlink chain (`os_image::audit_extension_tree_symlinks`, `R2-H14`), whiteout
+/// (`CharDevice("0:0")` / `.wh.*`), directory cycle, and opaque dir marker
+/// (`trusted.overlay.opaque`) in an extension archive tree, and parse `extension-release.<NAME>`.
+async fn audit_extension_archive_tree_and_release(
     archive_fs: &dyn Filesystem,
     class: ExtensionClass,
     name: &str,
-    host_os: &OsRelease,
-    scope: ExtensionScope,
 ) -> Result<(ExtensionRelease, Vec<String>), String> {
     let ddi_kind = match class {
         ExtensionClass::Sysext => DdiKind::Sysext,
@@ -573,6 +649,7 @@ pub async fn audit_extension_archive(
     seen_dirs.insert(root_h.node.ino);
     let mut visited = 0usize;
     let mut present_hierarchies: BTreeSet<String> = BTreeSet::new();
+    let mut symlinks: Vec<(String, String)> = Vec::new();
 
     while let Some((dir_path, dir_h, depth)) = stack.pop() {
         if depth > MAX_EXT_TREE_DEPTH {
@@ -681,6 +758,7 @@ pub async fn audit_extension_archive(
                         "extension symlink '{child_path}' -> '{target}' targets root or protected path"
                     ));
                 }
+                symlinks.push((child_path.clone(), target.clone()));
                 Some(target)
             } else {
                 None
@@ -711,6 +789,14 @@ pub async fn audit_extension_archive(
         ));
     }
 
+    // `R2-H14`: Audit the full symlink map across multi-hop chains so intermediate symlinks can
+    // never escape the extension root or redirect onto protected paths (`/etc/os/homed-keys`, etc.).
+    os_image::audit_extension_tree_symlinks(
+        ddi_kind,
+        symlinks.iter().map(|(p, t)| (p.as_str(), t.as_str())),
+    )
+    .map_err(|e| e.to_string())?;
+
     let rel_path = class.release_file_path(name);
     let rel_parts: Vec<&str> = rel_path.trim_start_matches('/').split('/').collect();
     let rel_bytes = read_fs_file_bounded(
@@ -722,8 +808,25 @@ pub async fn audit_extension_archive(
     .await
     .map_err(|e| format!("missing or unreadable {rel_path}: {e:?}"))?;
     let ext_rel = ExtensionRelease::parse_bytes(&rel_bytes)?;
-    ext_rel.matches_host(host_os, class, scope)?;
     Ok((ext_rel, present_hierarchies.into_iter().collect()))
+}
+
+/// Audit every path, mode (`0o6000` setuid/setgid rejected), special device/FIFO/socket,
+/// symlink chain (`R2-H14`), whiteout (`CharDevice("0:0")` / `.wh.*`), directory cycle, and
+/// opaque dir marker (`trusted.overlay.opaque`) in an extension archive tree against
+/// [`os_image::is_forbidden_extension_entry`], and verify `extension-release.<NAME>` against the
+/// immutable host [`OsRelease`] (`H8`).
+pub async fn audit_extension_archive(
+    archive_fs: &dyn Filesystem,
+    class: ExtensionClass,
+    name: &str,
+    host_os: &OsRelease,
+    scope: ExtensionScope,
+) -> Result<(ExtensionRelease, Vec<String>), String> {
+    let (ext_rel, hierarchies) =
+        audit_extension_archive_tree_and_release(archive_fs, class, name).await?;
+    ext_rel.matches_host(host_os, class, scope)?;
+    Ok((ext_rel, hierarchies))
 }
 
 impl NativeExtController {
@@ -794,8 +897,21 @@ impl NativeExtController {
         Err("missing immutable /etc/os-release and /usr/lib/os-release".into())
     }
 
-    /// Load trusted `PublisherPin` entries strictly from immutable base `/etc/os-trust/publisher-pins.json`
-    /// and Stage 0 ESP `/boot/publisher-pins.json` (NEVER from writable `/var`!).
+    /// Capture and lock the Stage 0/1 state of ESP `/boot/publisher-pins.json` (`R2-H3`).
+    pub async fn capture_boot_esp_publisher_pins(&mut self) -> Result<(), String> {
+        if let Some(ref esp) = self.esp_fs {
+            let state = capture_esp_publisher_pins_from_fs(esp.as_ref()).await?;
+            self.boot_esp_publisher_pins = Some(state);
+        } else {
+            self.boot_esp_publisher_pins = None;
+        }
+        Ok(())
+    }
+
+    /// Load trusted `PublisherPin` entries strictly from immutable base
+    /// `/etc/os-trust/publisher-pins.json` and Stage 0/1 boot-locked ESP
+    /// `/boot/publisher-pins.json` (NEVER from writable `/var` or unpinned post-boot ESP edits,
+    /// `R2-H3`!).
     pub async fn load_trusted_publisher_pins(&self) -> Result<Vec<PublisherPin>, String> {
         let mut pins = Vec::new();
         if let Some(ref etc) = self.base_etc {
@@ -822,23 +938,66 @@ impl NativeExtController {
             }
         }
         if let Some(ref esp) = self.esp_fs {
-            match read_fs_file_bounded(
+            let Some(ref locked_state) = self.boot_esp_publisher_pins else {
+                return Err(
+                    "ESP /boot/publisher-pins.json was not locked at Stage 0/1 boot".into(),
+                );
+            };
+            let live_read = read_fs_file_bounded(
                 esp.as_ref(),
                 &esp.root(),
                 &["publisher-pins.json"],
                 MAX_PUBLISHER_PINS_BYTES,
             )
-            .await
-            {
-                Ok(bytes) => {
+            .await;
+            match (locked_state, live_read) {
+                (BootEspPublisherPinsState::Absent, Err(Errno::ENOENT)) => {}
+                (BootEspPublisherPinsState::Absent, Ok(_)) => {
+                    return Err(
+                        "post-boot /boot/publisher-pins.json created after Stage 0/1 locked Absent"
+                            .into(),
+                    );
+                }
+                (BootEspPublisherPinsState::Absent, Err(e)) => {
+                    return Err(format!("read /boot/publisher-pins.json: {e:?}"));
+                }
+                (
+                    BootEspPublisherPinsState::Present {
+                        bytes: pinned_bytes,
+                        sha384: pinned_sha384,
+                    },
+                    Ok(live_bytes),
+                ) => {
+                    let live_sha384 = os_image::digest(&live_bytes);
+                    if !ct_eq_bytes(live_sha384.as_bytes(), pinned_sha384.as_bytes())
+                        || !ct_eq_bytes(&live_bytes, pinned_bytes)
+                    {
+                        return Err(
+                            "live /boot/publisher-pins.json SHA-384 mismatch against Stage 0/1 boot pin"
+                                .into(),
+                        );
+                    }
                     pins.extend(
-                        PublisherPin::parse_list(&bytes)
+                        PublisherPin::parse_list(pinned_bytes)
                             .map_err(|e| format!("invalid /boot/publisher-pins.json: {e}"))?,
                     );
                 }
-                Err(Errno::ENOENT) => {}
-                Err(e) => return Err(format!("read /boot/publisher-pins.json: {e:?}")),
+                (BootEspPublisherPinsState::Present { .. }, Err(Errno::ENOENT)) => {
+                    return Err(
+                        "boot-pinned /boot/publisher-pins.json removed from ESP after boot".into(),
+                    );
+                }
+                (BootEspPublisherPinsState::Present { .. }, Err(e)) => {
+                    return Err(format!("read /boot/publisher-pins.json: {e:?}"));
+                }
             }
+        } else if let Some(BootEspPublisherPinsState::Present { ref bytes, .. }) =
+            self.boot_esp_publisher_pins
+        {
+            pins.extend(
+                PublisherPin::parse_list(bytes)
+                    .map_err(|e| format!("invalid /boot/publisher-pins.json: {e}"))?,
+            );
         }
         Ok(pins)
     }
@@ -884,32 +1043,41 @@ impl NativeExtController {
         Ok(())
     }
 
-    /// Capture the volatile `/etc` overlay upper/work pair from [`VOLATILE_ETC_DIR`] (`H20`).
+    /// Capture the volatile `/etc` overlay upper/work pair from [`VOLATILE_ETC_DIR`] (`H20`),
+    /// closing any partially-opened descriptor cleanly on error (`R2-L11`).
     pub async fn try_capture_volatile_etc_upper(&mut self, vfs: &Vfs) -> Option<OverlayUpper> {
         if let Some(ref existing) = self.volatile_etc_upper {
             return Some(existing.clone());
         }
         let upper_path = format!("{VOLATILE_ETC_DIR}/upper");
         let work_path = format!("{VOLATILE_ETC_DIR}/work");
-        let (Ok(up_fd), Ok(wk_fd)) = (
-            vfs.openat(
+        let Ok(up_fd) = vfs
+            .openat(
                 1,
                 StartAnchor::Root,
                 &upper_path,
                 abi::O_PATH | abi::O_DIRECTORY | abi::O_NOFOLLOW,
                 0,
             )
-            .await,
-            vfs.openat(
+            .await
+        else {
+            return None;
+        };
+        let wk_fd = match vfs
+            .openat(
                 1,
                 StartAnchor::Root,
                 &work_path,
                 abi::O_PATH | abi::O_DIRECTORY | abi::O_NOFOLLOW,
                 0,
             )
-            .await,
-        ) else {
-            return None;
+            .await
+        {
+            Ok(fd) => fd,
+            Err(_) => {
+                let _ = vfs.close(1, up_fd).await;
+                return None;
+            }
         };
         let captured = match (vfs.get_file(1, up_fd), vfs.get_file(1, wk_fd)) {
             (Ok(up_file), Ok(wk_file)) => Some(OverlayUpper {
@@ -971,14 +1139,9 @@ impl NativeExtController {
             Ok(e) if e.metadata.file_type == FileType::Dir => e.handle,
             Ok(_) => return Err(abi::Error::new(Errno::ENOTDIR)),
             Err(Errno::ENOENT) => {
-                for req_name in &explicit_includes {
-                    if !excluded.contains(req_name) {
-                        return Err(abi::Error::because(
-                            Errno::ENOENT,
-                            format!("required early confext '{req_name}' not found in /.extra/confext"),
-                        ));
-                    }
-                }
+                // `R2-H4`: Missing `/.extra/confext` MUST NOT fail Stage 1 boot for `/var`-only
+                // or `System`-scoped confext selectors (those are enforced in Stage 2
+                // `EXT_IOC_STAGE2_AUTO_MERGE`).
                 return Ok((Vec::new(), Vec::new()));
             }
             Err(e) => return Err(abi::Error::from(e)),
@@ -1025,6 +1188,16 @@ impl NativeExtController {
         let effective_trust = trust.cloned().unwrap_or_else(empty_v4_trust);
         let mut selected_verified: BTreeMap<String, VerifiedEarlyConfext> = BTreeMap::new();
         let mut rejected: Vec<ExtCandidateInfo> = Vec::new();
+        // `R2-H4`: Track extension names present in `/.extra/confext` that are initrd-scoped (or
+        // failed non-scope verification). Selectors absent from `/.extra/confext` or strictly
+        // `System`-scoped are deferred to Stage 2 `EXT_IOC_STAGE2_AUTO_MERGE`.
+        let mut initrd_relevant_names: BTreeSet<String> = BTreeSet::new();
+
+        enum EarlyCheckOutcome {
+            Verified(Box<VerifiedExtCandidate>),
+            SkippedNonInitrd(String),
+            Rejected(String),
+        }
 
         for (ext_name, raw_candidates) in groups {
             let name_allowed = !excluded.contains(&ext_name)
@@ -1039,31 +1212,50 @@ impl NativeExtController {
                 let sig_name = format!("{base_stem}.sig.json");
                 let del_name = format!("{base_stem}.delegation.json");
 
-                let check: Result<VerifiedExtCandidate, String> = async {
-                    let raw_bytes = read_fs_file_bounded(
+                let check: EarlyCheckOutcome = async {
+                    let raw_bytes = match read_fs_file_bounded(
                         extra_fs,
                         &confext_dir,
                         &[fname.as_str()],
                         STAGE1_EXTRA_PER_FILE_MAX,
                     )
                     .await
-                    .map_err(|e| format!("read {raw_path}: {e:?}"))?;
-                    let manifest_bytes = read_fs_file_bounded(
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return EarlyCheckOutcome::Rejected(format!("read {raw_path}: {e:?}"));
+                        }
+                    };
+                    let manifest_bytes = match read_fs_file_bounded(
                         extra_fs,
                         &confext_dir,
                         &[manifest_name.as_str()],
                         os_image::MANIFEST_MAX,
                     )
                     .await
-                    .map_err(|e| format!("read /.extra/confext/{manifest_name}: {e:?}"))?;
-                    let sig_bytes = read_fs_file_bounded(
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return EarlyCheckOutcome::Rejected(format!(
+                                "read /.extra/confext/{manifest_name}: {e:?}"
+                            ));
+                        }
+                    };
+                    let sig_bytes = match read_fs_file_bounded(
                         extra_fs,
                         &confext_dir,
                         &[sig_name.as_str()],
                         os_image::MANIFEST_MAX,
                     )
                     .await
-                    .map_err(|e| format!("read /.extra/confext/{sig_name}: {e:?}"))?;
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return EarlyCheckOutcome::Rejected(format!(
+                                "read /.extra/confext/{sig_name}: {e:?}"
+                            ));
+                        }
+                    };
                     let del_bytes = match read_fs_file_bounded(
                         extra_fs,
                         &confext_dir,
@@ -1074,23 +1266,34 @@ impl NativeExtController {
                     {
                         Ok(b) => Some(b),
                         Err(Errno::ENOENT) => None,
-                        Err(e) => return Err(format!("read /.extra/confext/{del_name}: {e:?}")),
+                        Err(e) => {
+                            return EarlyCheckOutcome::Rejected(format!(
+                                "read /.extra/confext/{del_name}: {e:?}"
+                            ));
+                        }
                     };
 
                     let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes)));
                     let cfg = CowFsConfig::local_native(Rc::clone(&clock));
-                    let archive_cowfs = open_archive_cowfs(
+                    let archive_cowfs = match open_archive_cowfs(
                         reader,
                         format!("early-confext:{ext_name}"),
                         cfg,
                     )
                     .await
-                    .map_err(|e| format!("open archive {raw_path}: {e:?}"))?;
+                    {
+                        Ok(fs) => fs,
+                        Err(e) => {
+                            return EarlyCheckOutcome::Rejected(format!(
+                                "open archive {raw_path}: {e:?}"
+                            ));
+                        }
+                    };
                     let root_digest_sha384 =
                         os_cowfs::digest_to_hex(&archive_cowfs.current_head().root);
 
                     let (manifest, _dsa_kid, _slh_kid) =
-                        os_image::verify_local_extension_manifest_v4(
+                        match os_image::verify_local_extension_manifest_v4(
                             &manifest_bytes,
                             &sig_bytes,
                             DdiKind::Confext,
@@ -1100,25 +1303,42 @@ impl NativeExtController {
                             del_bytes.as_deref(),
                             pins,
                             now_secs,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => return EarlyCheckOutcome::Rejected(e.to_string()),
+                        };
                     if let Some(ref fv) = file_ver
                         && fv != &manifest.version
                     {
-                        return Err(format!(
+                        return EarlyCheckOutcome::Rejected(format!(
                             "vpick filename version '{fv}' mismatches signed manifest version '{}'",
                             manifest.version
                         ));
                     }
                     let archive_fs: Rc<dyn Filesystem> = Rc::new(archive_cowfs);
-                    let (ext_rel, hierarchies) = audit_extension_archive(
+                    let (ext_rel, hierarchies) = match audit_extension_archive_tree_and_release(
                         archive_fs.as_ref(),
                         ExtensionClass::Confext,
                         &ext_name,
-                        host_os,
-                        ExtensionScope::Initrd,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return EarlyCheckOutcome::Rejected(e),
+                    };
+                    if let Err(e) = ext_rel.validate() {
+                        return EarlyCheckOutcome::Rejected(e);
+                    }
+                    if !ext_rel.sysext_scope.contains(&ExtensionScope::Initrd) {
+                        return EarlyCheckOutcome::SkippedNonInitrd(
+                            "extension does not permit scope 'initrd'".into(),
+                        );
+                    }
+                    if let Err(e) =
+                        ext_rel.matches_host(host_os, ExtensionClass::Confext, ExtensionScope::Initrd)
+                    {
+                        return EarlyCheckOutcome::Rejected(e);
+                    }
                     let info = ExtCandidateInfo {
                         name: ext_name.clone(),
                         version: Some(manifest.version.clone()),
@@ -1133,33 +1353,55 @@ impl NativeExtController {
                         root_digest_sha384: Some(root_digest_sha384.clone()),
                         publisher: Some(manifest.publisher.clone()),
                     };
-                    Ok(VerifiedExtCandidate {
+                    EarlyCheckOutcome::Verified(Box::new(VerifiedExtCandidate {
                         info,
                         version: manifest.version,
                         publisher: manifest.publisher,
                         root_digest_sha384,
                         archive_fs,
                         hierarchies,
-                    })
+                    }))
                 }
                 .await;
 
                 match check {
-                    Ok(cand) => verified_for_name.push(cand),
-                    Err(reason) => rejected.push(ExtCandidateInfo {
-                        name: ext_name.clone(),
-                        version: file_ver,
-                        path: raw_path,
-                        source_dir: "/.extra/confext".to_string(),
-                        selected: false,
-                        merged: false,
-                        verified: false,
-                        rejection_reason: Some(reason),
-                        scope: Vec::new(),
-                        reload_manager: false,
-                        root_digest_sha384: None,
-                        publisher: None,
-                    }),
+                    EarlyCheckOutcome::Verified(cand) => {
+                        initrd_relevant_names.insert(ext_name.clone());
+                        verified_for_name.push(*cand);
+                    }
+                    EarlyCheckOutcome::SkippedNonInitrd(reason) => {
+                        rejected.push(ExtCandidateInfo {
+                            name: ext_name.clone(),
+                            version: file_ver,
+                            path: raw_path,
+                            source_dir: "/.extra/confext".to_string(),
+                            selected: false,
+                            merged: false,
+                            verified: false,
+                            rejection_reason: Some(reason),
+                            scope: Vec::new(),
+                            reload_manager: false,
+                            root_digest_sha384: None,
+                            publisher: None,
+                        });
+                    }
+                    EarlyCheckOutcome::Rejected(reason) => {
+                        initrd_relevant_names.insert(ext_name.clone());
+                        rejected.push(ExtCandidateInfo {
+                            name: ext_name.clone(),
+                            version: file_ver,
+                            path: raw_path,
+                            source_dir: "/.extra/confext".to_string(),
+                            selected: false,
+                            merged: false,
+                            verified: false,
+                            rejection_reason: Some(reason),
+                            scope: Vec::new(),
+                            reload_manager: false,
+                            root_digest_sha384: None,
+                            publisher: None,
+                        });
+                    }
                 }
             }
 
@@ -1194,9 +1436,11 @@ impl NativeExtController {
             }
         }
 
-        // Enforce explicit `os.confext=` include and pin selectors fail-closed!
+        // `R2-H4`: Enforce explicit `os.confext=` include and pin selectors ONLY for initrd-scoped
+        // (or tampered `/.extra/confext`) candidates; `/var`-only and `System`-scoped selectors
+        // are enforced in Stage 2 `EXT_IOC_STAGE2_AUTO_MERGE`!
         for req_name in &explicit_includes {
-            if excluded.contains(req_name) {
+            if !initrd_relevant_names.contains(req_name) {
                 continue;
             }
             if let Some(pin_ver) = pinned_versions.get(req_name) {
@@ -1260,7 +1504,10 @@ impl NativeExtController {
         }
         let cred = vfs.process_cred(pid).map_err(abi::Error::from)?;
 
-        let mutating = matches!(request, EXT_IOC_MERGE | EXT_IOC_UNMERGE | EXT_IOC_REFRESH);
+        let mutating = matches!(
+            request,
+            EXT_IOC_MERGE | EXT_IOC_UNMERGE | EXT_IOC_REFRESH | EXT_IOC_STAGE2_AUTO_MERGE
+        );
         if mutating {
             if !file.access().writes() {
                 return Err(abi::Error::new(Errno::EBADF));
@@ -1417,11 +1664,34 @@ impl NativeExtController {
                 };
                 serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
             }
+            EXT_IOC_STAGE2_AUTO_MERGE => {
+                let _req: ExtStage2AutoMergeReq = os_image::parse(&arg_bytes)
+                    .map_err(|e| abi::Error::because(Errno::EINVAL, e.to_string()))?;
+                if self.stage2_auto_merge_done {
+                    let resp = ExtStage2AutoMergeResp { merged: false };
+                    return serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO));
+                }
+                self.auto_merge_stage2(
+                    vfs,
+                    trust,
+                    clock,
+                    volatile_mode,
+                    policy_sysext_selectors,
+                    policy_confext_selectors,
+                    now_secs,
+                )
+                .await?;
+                self.stage2_auto_merge_done = true;
+                let resp = ExtStage2AutoMergeResp { merged: true };
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
             _ => Err(abi::Error::new(Errno::ENOTTY)),
         }
     }
 
-    /// Stage 2 automatic merge of `confext` and `sysext` (fail-closed on mandatory selectors, `B8`).
+    /// Stage 2 automatic merge of `confext` and `sysext` (fail-closed on mandatory selectors,
+    /// missing immutable `os-release` when mandatory selectors exist, or tampered boot pins,
+    /// `R2-B3` / `R2-H3` / `R2-H4`).
     #[allow(clippy::too_many_arguments)]
     pub async fn auto_merge_stage2(
         &mut self,
@@ -1436,9 +1706,28 @@ impl NativeExtController {
         self.ensure_base_layers_captured(vfs)
             .await
             .map_err(abi::Error::from)?;
-        if self.load_immutable_host_os_release().await.is_err() {
+        let parsed_sysext = parse_selector_list(policy_sysext_selectors)?;
+        let parsed_confext = parse_selector_list(policy_confext_selectors)?;
+        let has_mandatory = parsed_sysext
+            .iter()
+            .chain(parsed_confext.iter())
+            .any(|s| matches!(s, ExtSelector::Include(_) | ExtSelector::PinVersion { .. }));
+        if let Err(msg) = self.load_immutable_host_os_release().await {
+            if has_mandatory {
+                return Err(abi::Error::because(
+                    Errno::EIO,
+                    format!(
+                        "mandatory extension selectors require immutable host os-release: {msg}"
+                    ),
+                ));
+            }
             return Ok(());
         }
+        // Fail closed immediately if boot-pinned `/boot/publisher-pins.json` was tampered with (`R2-H3`).
+        let _ = self
+            .load_trusted_publisher_pins()
+            .await
+            .map_err(|e| abi::Error::because(Errno::EACCES, e))?;
         for (class, sels) in [
             (ExtensionClass::Confext, policy_confext_selectors),
             (ExtensionClass::Sysext, policy_sysext_selectors),
@@ -1782,12 +2071,9 @@ impl NativeExtController {
             }
         }
 
-        // Enforce explicit `Include` and `PinVersion` selectors fail-closed on merge/refresh (`M19`).
+        // Enforce explicit `Include` and `PinVersion` selectors fail-closed on merge/refresh (`M19`/`R2-M23`).
         if enforce_required_selectors && !disable_all {
             for req_name in &explicit_includes {
-                if excluded.contains(req_name) {
-                    continue;
-                }
                 if let Some(pin_ver) = pinned_versions.get(req_name) {
                     let matched = selected_verified
                         .get(req_name)
@@ -1879,14 +2165,14 @@ impl NativeExtController {
 
     /// Atomically swap the `OverlayFs` mount on `hierarchy` (`/etc`, `/usr`, or `/opt`),
     /// preserving `/opt/private` via `MS_MOVE`, retaining the previous verified `MountBacking`
-    /// for full rollback on mount OR `/opt/private` restore failure, and keeping open fds valid
-    /// on detached `MountPin`s (`H21`).
+    /// for full rollback on mount OR `/opt/private` restore failure, reporting ANY rollback
+    /// failure explicitly so live and reported state never silently diverge (`H21`/`R2-M18`).
     async fn atomic_swap_hierarchy_overlay(
         &mut self,
         vfs: &Vfs,
         hierarchy: &str,
         new_mount: Option<(Rc<MountBacking>, MountFlags, u64)>,
-    ) -> Result<Option<TrackedOverlayMount>, abi::Error> {
+    ) -> Result<Option<TrackedOverlayMount>, SwapFailure> {
         let sys_ns = vfs.system_namespace();
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
@@ -1907,7 +2193,12 @@ impl NativeExtController {
             let _ = vfs.mkdirat(1, StartAnchor::Root, "/run", 0o755).await;
             match vfs.mkdirat(1, StartAnchor::Root, OPT_PRIVATE_HOLD_PATH, 0o700).await {
                 Ok(_) | Err(Errno::EEXIST) => {}
-                Err(e) => return Err(abi::Error::from(e)),
+                Err(e) => {
+                    return Err(SwapFailure {
+                        err: abi::Error::from(e),
+                        rollback_errors: Vec::new(),
+                    });
+                }
             }
             vfs.mount(
                 1,
@@ -1918,33 +2209,50 @@ impl NativeExtController {
                 None,
             )
             .await
-            .map_err(abi::Error::from)?;
+            .map_err(|e| SwapFailure {
+                err: abi::Error::from(e),
+                rollback_errors: Vec::new(),
+            })?;
             moved_opt_private = true;
         }
 
-        if let Some(ref prev) = old
-            && let Err(e) = vfs
+        if let Some(ref prev) = old {
+            if let Err(e) = vfs
                 .umount2_expected(1, hierarchy, MNT_DETACH, Some(prev.mount_id))
                 .await
-            && e != Errno::EINVAL
-            && e != Errno::ENOENT
-        {
-            if moved_opt_private {
-                let _ = vfs
-                    .mount(
-                        1,
-                        OPT_PRIVATE_HOLD_PATH,
-                        "/opt/private",
-                        None,
-                        mount_flags::MS_MOVE,
-                        None,
-                    )
-                    .await;
-                let _ = vfs
-                    .unlinkat(1, StartAnchor::Root, OPT_PRIVATE_HOLD_PATH, true)
-                    .await;
+                && e != Errno::EINVAL
+                && e != Errno::ENOENT
+            {
+                let mut rollback_errors = Vec::new();
+                if moved_opt_private {
+                    if let Err(priv_err) = vfs
+                        .mount(
+                            1,
+                            OPT_PRIVATE_HOLD_PATH,
+                            "/opt/private",
+                            None,
+                            mount_flags::MS_MOVE,
+                            None,
+                        )
+                        .await
+                    {
+                        rollback_errors.push(format!(
+                            "restore /opt/private from {OPT_PRIVATE_HOLD_PATH}: {priv_err:?}"
+                        ));
+                    } else {
+                        let _ = vfs
+                            .unlinkat(1, StartAnchor::Root, OPT_PRIVATE_HOLD_PATH, true)
+                            .await;
+                    }
+                }
+                return Err(SwapFailure {
+                    err: abi::Error::from(e),
+                    rollback_errors,
+                });
             }
-            return Err(abi::Error::from(e));
+            // Detached: clear tracked mount immediately so a failed restore NEVER leaves a stale
+            // detached `MountId` in `self.overlay_mounts` (`R2-M18`).
+            self.overlay_mounts.remove(hierarchy);
         }
 
         let new_id_res: Result<Option<MountId>, abi::Error> = match new_mount {
@@ -1970,10 +2278,7 @@ impl NativeExtController {
                     Err(e) => Err(abi::Error::from(e)),
                 }
             }
-            None => {
-                self.overlay_mounts.remove(hierarchy);
-                Ok(None)
-            }
+            None => Ok(None),
         };
 
         let mut final_res: Result<(), abi::Error> = match &new_id_res {
@@ -2013,8 +2318,9 @@ impl NativeExtController {
         }
 
         if let Err(err) = final_res {
-            if let Some(ref prev) = old
-                && let Ok(rb_id) = vfs
+            let mut rollback_errors = Vec::new();
+            if let Some(ref prev) = old {
+                match vfs
                     .mount_on_namespace(
                         &sys_ns,
                         &root_cred,
@@ -2027,17 +2333,25 @@ impl NativeExtController {
                         None,
                     )
                     .await
-            {
-                self.record_overlay_mount(
-                    hierarchy,
-                    rb_id,
-                    Rc::clone(&prev.backing),
-                    prev.flags,
-                    prev.locked_flags,
-                );
+                {
+                    Ok(rb_id) => {
+                        self.record_overlay_mount(
+                            hierarchy,
+                            rb_id,
+                            Rc::clone(&prev.backing),
+                            prev.flags,
+                            prev.locked_flags,
+                        );
+                    }
+                    Err(rb_err) => {
+                        rollback_errors.push(format!(
+                            "restore prior {hierarchy} overlay mount: {rb_err:?}"
+                        ));
+                    }
+                }
             }
             if moved_opt_private {
-                let _ = vfs
+                match vfs
                     .mount(
                         1,
                         OPT_PRIVATE_HOLD_PATH,
@@ -2046,15 +2360,40 @@ impl NativeExtController {
                         mount_flags::MS_MOVE,
                         None,
                     )
-                    .await;
-                let _ = vfs
-                    .unlinkat(1, StartAnchor::Root, OPT_PRIVATE_HOLD_PATH, true)
-                    .await;
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = vfs
+                            .unlinkat(1, StartAnchor::Root, OPT_PRIVATE_HOLD_PATH, true)
+                            .await;
+                    }
+                    Err(priv_err) => {
+                        rollback_errors.push(format!(
+                            "restore /opt/private from {OPT_PRIVATE_HOLD_PATH}: {priv_err:?}"
+                        ));
+                    }
+                }
             }
-            return Err(err);
+            return Err(SwapFailure {
+                err,
+                rollback_errors,
+            });
         }
 
         Ok(old)
+    }
+
+    fn clear_degraded_class_state(&mut self, class: ExtensionClass) {
+        match class {
+            ExtensionClass::Sysext => {
+                self.sysext_merged = false;
+                self.active_sysext.clear();
+            }
+            ExtensionClass::Confext => {
+                self.confext_merged = false;
+                self.active_confext.clear();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2184,7 +2523,8 @@ impl NativeExtController {
         }
 
         // Apply swaps atomically; if any later hierarchy fails, roll back earlier swapped
-        // hierarchies back to their retained prior verified `MountBacking`s (`H21`).
+        // hierarchies back to their retained prior verified `MountBacking`s, explicitly reporting
+        // and reconciling any rollback failure so live/reported state never diverges (`H21`/`R2-M18`).
         let mut swapped: Vec<(&'static str, Option<TrackedOverlayMount>)> = Vec::new();
         for (hierarchy, new_mount) in planned {
             match self
@@ -2192,15 +2532,31 @@ impl NativeExtController {
                 .await
             {
                 Ok(prev) => swapped.push((hierarchy, prev)),
-                Err(err) => {
+                Err(mut swap_err) => {
                     for (rb_h, rb_prev) in swapped.into_iter().rev() {
-                        let rb_spec =
-                            rb_prev.map(|p| (p.backing, p.flags, p.locked_flags));
-                        let _ = self
+                        let rb_spec = rb_prev.map(|p| (p.backing, p.flags, p.locked_flags));
+                        if let Err(rb_fail) = self
                             .atomic_swap_hierarchy_overlay(vfs, rb_h, rb_spec)
-                            .await;
+                            .await
+                        {
+                            swap_err.rollback_errors.push(format!(
+                                "rollback {rb_h}: {}",
+                                rb_fail.err
+                            ));
+                            swap_err.rollback_errors.extend(rb_fail.rollback_errors);
+                        }
                     }
-                    return Err(err);
+                    if !swap_err.rollback_errors.is_empty() {
+                        self.clear_degraded_class_state(class);
+                        let detail = format!(
+                            "{}; rollback failed (mount state degraded): {}",
+                            swap_err.err,
+                            swap_err.rollback_errors.join("; ")
+                        );
+                        eprintln!("os-native: ext_ctl {class} swap rollback failure: {detail}");
+                        return Err(abi::Error::because(swap_err.err.errno, detail));
+                    }
+                    return Err(swap_err.err);
                 }
             }
         }
@@ -2290,14 +2646,31 @@ impl NativeExtController {
                 .await
             {
                 Ok(prev) => swapped.push((hierarchy, prev)),
-                Err(err) => {
+                Err(mut swap_err) => {
                     for (rb_h, rb_prev) in swapped.into_iter().rev() {
                         let rb_spec = rb_prev.map(|p| (p.backing, p.flags, p.locked_flags));
-                        let _ = self
+                        if let Err(rb_fail) = self
                             .atomic_swap_hierarchy_overlay(vfs, rb_h, rb_spec)
-                            .await;
+                            .await
+                        {
+                            swap_err.rollback_errors.push(format!(
+                                "rollback {rb_h}: {}",
+                                rb_fail.err
+                            ));
+                            swap_err.rollback_errors.extend(rb_fail.rollback_errors);
+                        }
                     }
-                    return Err(err);
+                    if !swap_err.rollback_errors.is_empty() {
+                        self.clear_degraded_class_state(class);
+                        let detail = format!(
+                            "{}; rollback failed (mount state degraded): {}",
+                            swap_err.err,
+                            swap_err.rollback_errors.join("; ")
+                        );
+                        eprintln!("os-native: ext_ctl {class} unmerge rollback failure: {detail}");
+                        return Err(abi::Error::because(swap_err.err.errno, detail));
+                    }
+                    return Err(swap_err.err);
                 }
             }
         }
@@ -2805,5 +3178,573 @@ mod tests {
         assert!(parse_selector_list(&["none".into(), "demo".into()]).is_err());
         assert!(parse_selector_list(&["demo@1.0".into(), "demo@2.0".into()]).is_err());
         assert!(parse_selector_list(&["demo@1.0".into(), "demo@1.0".into()]).is_ok());
+        // `R2-M23`: Conflicting include/pin + exclude for the same name MUST be rejected!
+        let conflict1 = parse_selector_list(&["demo".into(), "-demo".into()]).unwrap_err();
+        assert_eq!(conflict1.errno, Errno::EINVAL);
+        assert!(
+            conflict1.detail.as_deref().unwrap_or("").contains("conflicting"),
+            "expected conflict error, got: {conflict1:?}"
+        );
+        let conflict2 = parse_selector_list(&["demo@1.0".into(), "-demo".into()]).unwrap_err();
+        assert_eq!(conflict2.errno, Errno::EINVAL);
+        assert!(
+            conflict2.detail.as_deref().unwrap_or("").contains("conflicting"),
+            "expected conflict error, got: {conflict2:?}"
+        );
+        let conflict3 = parse_selector_list(&["-demo".into(), "demo".into()]).unwrap_err();
+        assert_eq!(conflict3.errno, Errno::EINVAL);
+        assert!(
+            conflict3.detail.as_deref().unwrap_or("").contains("conflicting"),
+            "expected conflict error, got: {conflict3:?}"
+        );
+        assert!(parse_selector_list(&["demo".into(), "-other".into()]).is_ok());
+    }
+
+    #[test]
+    fn r2_h14_audit_extension_archive_rejects_multi_hop_symlink_chains() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let host_os = OsRelease::parse_bytes(UNIFIED_HOST_OS_RELEASE.as_bytes()).unwrap();
+            let mut cred = Cred::root();
+            cred.umask = 0;
+            let mut wo = OpenOptions::new();
+            wo.write(true).create_new(true);
+
+            async fn build_confext(name: &str) -> (Rc<MemFs>, Handle) {
+                let mem = Rc::new(MemFs::new(
+                    FsId(format!("mem:confext-h14-{name}")),
+                    961,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                let mut c = Cred::root();
+                c.umask = 0;
+                let etc = mem.mkdir(&c, &mem.root(), "etc", 0o755).await.unwrap().handle;
+                let rd = mem
+                    .mkdir(&c, &etc, "extension-release.d", 0o755)
+                    .await
+                    .unwrap()
+                    .handle;
+                let mut w = OpenOptions::new();
+                w.write(true).create_new(true);
+                let (_, oh) = mem
+                    .create(&c, &rd, &format!("extension-release.{name}"), 0o644, &w)
+                    .await
+                    .unwrap();
+                mem.write_at(&oh, b"ID=os\nVERSION_ID=3\nARCHITECTURE=wasm32\n", WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                mem.release(&oh).await.unwrap();
+                (mem, etc)
+            }
+
+            // 1. Two-hop symlink targeting protected `/etc/os/homed-keys` via intermediate `/etc/l1`:
+            //    `/etc/l1 -> /etc/os/sub`, `/etc/l2 -> /etc/l1/../homed-keys`
+            let (mem1, etc1) = build_confext("hop1").await;
+            mem1.symlink(&cred, &etc1, "l1", "/etc/os/sub").await.unwrap();
+            mem1.symlink(&cred, &etc1, "l2", "/etc/l1/../homed-keys")
+                .await
+                .unwrap();
+            let err = audit_extension_archive(
+                mem1.as_ref(),
+                ExtensionClass::Confext,
+                "hop1",
+                &host_os,
+                ExtensionScope::System,
+            )
+            .await
+            .expect_err("multi-hop symlink targeting /etc/os/homed-keys must fail");
+            assert!(
+                err.contains("forbidden") || err.contains("symlink"),
+                "err={err}"
+            );
+
+            // 2. Two-hop symlink escaping `/etc` root into `/var/evil`:
+            //    `/etc/a/b/c/l1 -> /etc/x`, `/etc/a/b/c/l2 -> l1/../../var/evil`
+            let (mem2, etc2) = build_confext("hop2").await;
+            let a = mem2.mkdir(&cred, &etc2, "a", 0o755).await.unwrap().handle;
+            let b = mem2.mkdir(&cred, &a, "b", 0o755).await.unwrap().handle;
+            let cdir = mem2.mkdir(&cred, &b, "c", 0o755).await.unwrap().handle;
+            mem2.symlink(&cred, &cdir, "l1", "/etc/x").await.unwrap();
+            mem2.symlink(&cred, &cdir, "l2", "l1/../../var/evil")
+                .await
+                .unwrap();
+            let err = audit_extension_archive(
+                mem2.as_ref(),
+                ExtensionClass::Confext,
+                "hop2",
+                &host_os,
+                ExtensionScope::System,
+            )
+            .await
+            .expect_err("multi-hop symlink escaping /etc must fail");
+            assert!(
+                err.contains("forbidden") || err.contains("symlink"),
+                "err={err}"
+            );
+
+            // 3. Valid internal non-escaping symlink chain succeeds!
+            let (mem3, etc3) = build_confext("ok").await;
+            let (_, oh) = mem3
+                .create(&cred, &etc3, "real.conf", 0o644, &wo)
+                .await
+                .unwrap();
+            mem3.write_at(&oh, b"ok=1\n", WriteAt::Offset(0)).await.unwrap();
+            mem3.release(&oh).await.unwrap();
+            mem3.symlink(&cred, &etc3, "l1", "real.conf").await.unwrap();
+            mem3.symlink(&cred, &etc3, "l2", "l1").await.unwrap();
+            audit_extension_archive(
+                mem3.as_ref(),
+                ExtensionClass::Confext,
+                "ok",
+                &host_os,
+                ExtensionScope::System,
+            )
+            .await
+            .expect("safe internal symlink chain must pass");
+        }));
+    }
+
+    #[test]
+    fn r2_h3_boot_esp_publisher_pins_locked_absent_and_present() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut cred = Cred::root();
+            cred.umask = 0;
+            let mut wo = OpenOptions::new();
+            wo.write(true).create_new(true);
+
+            // 1. Stage 0/1 captured `Absent`: runtime allows absent, REJECTS post-boot creation!
+            let esp_absent = Rc::new(MemFs::new(
+                FsId("mem:esp-absent-h3".into()),
+                962,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut ctl = NativeExtController {
+                esp_fs: Some(Rc::clone(&esp_absent) as Rc<dyn Filesystem>),
+                ..NativeExtController::default()
+            };
+            // Uncaptured ESP MUST fail closed!
+            assert!(ctl.load_trusted_publisher_pins().await.is_err());
+
+            ctl.capture_boot_esp_publisher_pins().await.unwrap();
+            assert_eq!(
+                ctl.boot_esp_publisher_pins,
+                Some(BootEspPublisherPinsState::Absent)
+            );
+            assert!(ctl.load_trusted_publisher_pins().await.unwrap().is_empty());
+
+            // Post-boot attacker writes `/boot/publisher-pins.json` onto writable ESP -> REJECT!
+            let (_, oh) = esp_absent
+                .create(&cred, &esp_absent.root(), "publisher-pins.json", 0o644, &wo)
+                .await
+                .unwrap();
+            esp_absent
+                .write_at(&oh, b"[]", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            esp_absent.release(&oh).await.unwrap();
+            let err = ctl
+                .load_trusted_publisher_pins()
+                .await
+                .expect_err("post-boot creation after Absent must fail closed");
+            assert!(err.contains("Absent"), "err={err}");
+
+            // 2. Stage 0/1 captured `Present { bytes, sha384 }`: rejects tampering & deletion!
+            let esp_present = Rc::new(MemFs::new(
+                FsId("mem:esp-present-h3".into()),
+                963,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (_, oh) = esp_present
+                .create(&cred, &esp_present.root(), "publisher-pins.json", 0o644, &wo)
+                .await
+                .unwrap();
+            esp_present
+                .write_at(&oh, b"[]\n", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            esp_present.release(&oh).await.unwrap();
+
+            let mut ctl2 = NativeExtController {
+                esp_fs: Some(Rc::clone(&esp_present) as Rc<dyn Filesystem>),
+                ..NativeExtController::default()
+            };
+            ctl2.capture_boot_esp_publisher_pins().await.unwrap();
+            assert!(matches!(
+                ctl2.boot_esp_publisher_pins,
+                Some(BootEspPublisherPinsState::Present { .. })
+            ));
+            assert!(ctl2.load_trusted_publisher_pins().await.unwrap().is_empty());
+
+            // Tamper with `/boot/publisher-pins.json` -> SHA-384 mismatch MUST fail closed!
+            esp_present
+                .unlink(&cred, &esp_present.root(), "publisher-pins.json")
+                .await
+                .unwrap();
+            let (_, oh) = esp_present
+                .create(&cred, &esp_present.root(), "publisher-pins.json", 0o644, &wo)
+                .await
+                .unwrap();
+            esp_present
+                .write_at(&oh, b"  []  \n", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            esp_present.release(&oh).await.unwrap();
+            let err = ctl2
+                .load_trusted_publisher_pins()
+                .await
+                .expect_err("tampered /boot/publisher-pins.json must fail closed");
+            assert!(err.contains("mismatch"), "err={err}");
+
+            // Delete `/boot/publisher-pins.json` -> MUST fail closed!
+            esp_present
+                .unlink(&cred, &esp_present.root(), "publisher-pins.json")
+                .await
+                .unwrap();
+            let err = ctl2
+                .load_trusted_publisher_pins()
+                .await
+                .expect_err("deleted /boot/publisher-pins.json must fail closed");
+            assert!(err.contains("removed"), "err={err}");
+        }));
+    }
+
+    #[test]
+    fn r2_h4_stage1_defers_non_initrd_selectors_and_stage2_fails_closed_without_os_release() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let host_os = OsRelease::parse_bytes(UNIFIED_HOST_OS_RELEASE.as_bytes()).unwrap();
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            // 1. Stage 1 `verify_early_extra_confexts` with missing `/.extra/confext` MUST NOT
+            //    fail for a `/var`-only selector (`os.confext=var-only`).
+            let extra_empty = MemFs::new(
+                FsId("mem:extra-empty-h4".into()),
+                964,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            );
+            let ctl = NativeExtController::default();
+            let (ver, rej) = ctl
+                .verify_early_extra_confexts(
+                    &extra_empty,
+                    &host_os,
+                    None,
+                    &[],
+                    &["var-only".into()],
+                    Rc::clone(&clk),
+                    1_700_000_000,
+                )
+                .await
+                .expect("/var-only confext selector must not fail Stage 1");
+            assert!(ver.is_empty());
+            assert!(rej.is_empty());
+
+            // 2. Tampered candidate present in `/.extra/confext` for a required selector MUST
+            //    still fail closed in Stage 1 (`EACCES`).
+            let cdir = extra_empty
+                .mkdir(&cred, &extra_empty.root(), "confext", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let mut wo = OpenOptions::new();
+            wo.write(true).create_new(true);
+            let (_, oh) = extra_empty
+                .create(&cred, &cdir, "early-bad.raw", 0o644, &wo)
+                .await
+                .unwrap();
+            extra_empty
+                .write_at(&oh, b"not-a-cowpack", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            extra_empty.release(&oh).await.unwrap();
+            let err = ctl
+                .verify_early_extra_confexts(
+                    &extra_empty,
+                    &host_os,
+                    None,
+                    &[],
+                    &["early-bad".into()],
+                    Rc::clone(&clk),
+                    1_700_000_000,
+                )
+                .await
+                .err()
+                .expect("tampered early confext must fail closed");
+            assert_eq!(err.errno, Errno::EACCES);
+
+            // 3. Stage 2 `auto_merge_stage2` when immutable `os-release` is missing:
+            //    - MUST fail closed when mandatory selectors exist (`sysext` or `confext`),
+            //    - succeeds when no mandatory selectors exist.
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:stage2-no-osrel-h4".into()),
+                965,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["etc", "usr", "opt"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let vfs = Vfs::boot(
+                "ext-h4",
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+            let mut ctl2 = NativeExtController::default();
+            assert_eq!(
+                ctl2.auto_merge_stage2(
+                    &vfs,
+                    None,
+                    Rc::clone(&clk),
+                    false,
+                    &["required-tool".into()],
+                    &[],
+                    1_700_000_000,
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EIO,
+                "Stage 2 must fail closed without os-release when mandatory sysext selector exists"
+            );
+            assert_eq!(
+                ctl2.auto_merge_stage2(
+                    &vfs,
+                    None,
+                    Rc::clone(&clk),
+                    false,
+                    &[],
+                    &["required-cfg@1.0".into()],
+                    1_700_000_000,
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EIO,
+                "Stage 2 must fail closed without os-release when mandatory confext selector exists"
+            );
+            ctl2.auto_merge_stage2(
+                &vfs,
+                None,
+                Rc::clone(&clk),
+                false,
+                &[],
+                &[],
+                1_700_000_000,
+            )
+            .await
+            .expect("empty selectors may proceed without os-release");
+        }));
+    }
+
+    #[test]
+    fn r2_l11_try_capture_volatile_etc_upper_closes_fd_on_partial_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:l11-fd-leak".into()),
+                966,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut cred = Cred::root();
+            cred.umask = 0;
+            let run = root_mem
+                .mkdir(&cred, &root_mem.root(), "run", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let osd = root_mem.mkdir(&cred, &run, "os", 0o755).await.unwrap().handle;
+            let ev = root_mem
+                .mkdir(&cred, &osd, "etc-volatile", 0o700)
+                .await
+                .unwrap()
+                .handle;
+            // Create `upper` WITHOUT `work` so the second open fails.
+            root_mem.mkdir(&cred, &ev, "upper", 0o700).await.unwrap();
+
+            let vfs = Vfs::boot(
+                "ext-l11",
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+
+            let mut ctl = NativeExtController::default();
+            // Probe initial next FD number before partial failures.
+            let probe_before = vfs
+                .openat(1, StartAnchor::Root, "/run", abi::O_PATH | abi::O_DIRECTORY, 0)
+                .await
+                .unwrap();
+            vfs.close(1, probe_before).await.unwrap();
+
+            for _ in 0..8 {
+                assert!(ctl.try_capture_volatile_etc_upper(&vfs).await.is_none());
+            }
+
+            let probe_after = vfs
+                .openat(1, StartAnchor::Root, "/run", abi::O_PATH | abi::O_DIRECTORY, 0)
+                .await
+                .unwrap();
+            vfs.close(1, probe_after).await.unwrap();
+            assert_eq!(
+                probe_before, probe_after,
+                "partial volatile upper open must close up_fd without leaking descriptors"
+            );
+        }));
+    }
+
+    #[test]
+    fn r2_m18_swap_rollback_failure_clears_degraded_state_and_surfaces_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:m18-rollback".into()),
+                967,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut cred = Cred::root();
+            cred.umask = 0;
+            for d in ["usr", "opt", "run", "etc"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&cred, &root_mem.root(), "etc").await.unwrap().handle;
+            let mut wo = OpenOptions::new();
+            wo.write(true).create_new(true);
+            let (_, oh) = root_mem
+                .create(&cred, &etc_h, "os-release", 0o444, &wo)
+                .await
+                .unwrap();
+            root_mem
+                .write_at(&oh, UNIFIED_HOST_OS_RELEASE.as_bytes(), WriteAt::Offset(0))
+                .await
+                .unwrap();
+            root_mem.release(&oh).await.unwrap();
+
+            let vfs = Vfs::boot(
+                "ext-m18",
+                Rc::new(MountBacking::new(
+                    Rc::clone(&root_mem) as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+
+            let mut ctl = NativeExtController::default();
+            ctl.ensure_base_layers_captured(&vfs).await.unwrap();
+
+            // Mount a tracked `/usr` overlay, then delete the underlying `/usr` directory AFTER
+            // tracking so unmerging `/usr` fails restoring AND rolling back!
+            let base_usr = ctl.base_usr.clone().unwrap();
+            let (b_usr, f_usr, l_usr) = ctl
+                .build_hierarchy_overlay("/usr", Vec::new(), base_usr, None)
+                .unwrap();
+            ctl.atomic_swap_hierarchy_overlay(&vfs, "/usr", Some((b_usr, f_usr, l_usr)))
+                .await
+                .unwrap();
+            // Also track a non-existent `/opt` mountpoint where restoring fails!
+            let base_opt = ctl.base_opt.clone().unwrap();
+            let (b_opt, f_opt, l_opt) = ctl
+                .build_hierarchy_overlay("/opt", Vec::new(), base_opt, None)
+                .unwrap();
+            ctl.atomic_swap_hierarchy_overlay(&vfs, "/opt", Some((b_opt, f_opt, l_opt)))
+                .await
+                .unwrap();
+            ctl.sysext_merged = true;
+            ctl.active_sysext.push(ActiveExtInfo {
+                name: "demo".into(),
+                version: "1.0".into(),
+                path: "/var/lib/extensions/demo.raw".into(),
+                source_dir: "/var/lib/extensions".into(),
+                hierarchies: vec!["/usr".into(), "/opt".into()],
+                scope: vec![ExtensionScope::System],
+                reload_manager: false,
+                root_digest_sha384: "00".repeat(48),
+                publisher: "test".into(),
+            });
+
+            // Remove `/opt` directory on the underlying root so after detaching `/opt` overlay,
+            // both the replacement mount AND restoring `old` fail with ENOENT!
+            root_mem.rmdir(&cred, &root_mem.root(), "opt").await.unwrap();
+            let err = ctl
+                .unmerge_class(&vfs, ExtensionClass::Sysext, false)
+                .await
+                .expect_err("failed rollback must return degraded error");
+            assert!(
+                err.to_string().contains("rollback failed"),
+                "rollback error must not be discarded: {err}"
+            );
+            assert!(
+                !ctl.sysext_merged && ctl.active_sysext.is_empty(),
+                "degraded rollback must clear stale active_sysext state"
+            );
+            assert!(
+                !ctl.overlay_mounts.contains_key("/opt"),
+                "failed restore must not retain stale detached MountId"
+            );
+        }));
     }
 }

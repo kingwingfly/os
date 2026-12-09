@@ -330,8 +330,121 @@ mod helpers {
         }
     }
 
+    /// Maximum size for control/config text files read by PID 1 before string allocation (`R2-M25`).
+    pub const MAX_INIT_CONFIG_BYTES: usize = 256 * 1024;
+
+    /// Maximum size for `/proc/self/mountinfo` read by PID 1 (`R2-M25`).
+    pub const MAX_MOUNTINFO_BYTES: usize = 1024 * 1024;
+
+    /// Read at most `max_bytes` from `path` using `Read::take(max_bytes + 1)` BEFORE allocating
+    /// the full buffer or `String` (`R2-M25`), optionally refusing symlinks (`no_follow`).
+    pub fn read_bytes_bounded(
+        path: &Path,
+        max_bytes: usize,
+        no_follow: bool,
+    ) -> io::Result<Vec<u8>> {
+        if no_follow {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} must be a regular file (not symlink)", path.display()),
+                ));
+            }
+        }
+        let file = fs::File::open(path)?;
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} exceeds {max_bytes} byte limit (EFBIG)", path.display()),
+            ));
+        }
+        Ok(buf)
+    }
+
+    /// Read a UTF-8 file strictly bounded to `max_bytes` BEFORE allocating a `String` (`R2-M25`).
+    pub fn read_to_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+        let bytes = read_bytes_bounded(path, max_bytes, false)?;
+        String::from_utf8(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not valid UTF-8", path.display()),
+            )
+        })
+    }
+
+    /// Trigger Stage 2 automatic extension merge (`EXT_IOC_STAGE2_AUTO_MERGE`, `0x5457_0406`) on
+    /// `/dev/ext-ctl` right after `mount_system_fstab(false)` completes (`R2-B3`).
+    ///
+    /// Ignores `Errno::ENOENT` ONLY when `/dev/ext-ctl` does not exist (legacy non-ext hosts).
+    /// Any other open error, device mismatch, or ioctl failure returns `Err(...)` so PID 1
+    /// records a mandatory boot failure (`stage2-extensions.service`).
+    pub fn trigger_stage2_ext_auto_merge_with<F>(mut batch: F) -> Result<(), String>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        let open_reply = batch(&[abi::Call::Open {
+            path: abi::ext_ctl::EXT_CTL_DEVICE.to_string(),
+            flags: abi::O_RDWR | abi::O_NOFOLLOW,
+            mode: 0,
+            size: None,
+            sha256: None,
+            version: None,
+        }])
+        .map_err(|e| format!("open {}: {e}", abi::ext_ctl::EXT_CTL_DEVICE))?;
+        let open_val = match open_reply
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing /dev/ext-ctl open result".to_string())?
+            .into_result()
+        {
+            Ok(v) => v,
+            Err(e) if e.errno == Errno::ENOENT => return Ok(()),
+            Err(e) => return Err(format!("open {}: {e}", abi::ext_ctl::EXT_CTL_DEVICE)),
+        };
+        let fd = open_val["fd"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "invalid /dev/ext-ctl descriptor".to_string())?;
+        let stat = serde_json::from_value::<abi::Stat>(open_val["stat"].clone());
+        let is_ext_ctl = stat.is_ok_and(|st| {
+            (st.mode & abi::S_IFMT) == abi::S_IFCHR && st.rdev.as_deref() == Some("ext-ctl")
+        });
+        if !is_ext_ctl {
+            let _ = batch(&[abi::Call::Close { fd: fd.into() }]);
+            return Err(format!(
+                "{} is not the ext-ctl character device",
+                abi::ext_ctl::EXT_CTL_DEVICE
+            ));
+        }
+        let arg = serde_json::to_value(abi::ext_ctl::ExtStage2AutoMergeReq::default())
+            .map_err(|e| format!("encode EXT_IOC_STAGE2_AUTO_MERGE req: {e}"))?;
+        let ioctl_res = batch(&[abi::Call::Ioctl {
+            fd: fd.into(),
+            request: abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE,
+            arg,
+        }]);
+        let _ = batch(&[abi::Call::Close { fd: fd.into() }]);
+        let ioctl_reply =
+            ioctl_res.map_err(|e| format!("EXT_IOC_STAGE2_AUTO_MERGE ioctl: {e}"))?;
+        let ioctl_val = ioctl_reply
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing EXT_IOC_STAGE2_AUTO_MERGE reply".to_string())?
+            .into_result()
+            .map_err(|e| format!("Stage 2 extension auto-merge failed: {e}"))?;
+        let _resp: abi::ext_ctl::ExtStage2AutoMergeResp = serde_json::from_value(ioctl_val)
+            .map_err(|e| format!("invalid EXT_IOC_STAGE2_AUTO_MERGE response: {e}"))?;
+        Ok(())
+    }
+
     pub fn read_enabled_overrides(path: &Path) -> Result<BTreeMap<String, bool>, String> {
-        match fs::read(path) {
+        match read_bytes_bounded(path, MAX_INIT_CONFIG_BYTES, true) {
             Ok(raw) => {
                 serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
             }
@@ -1699,14 +1812,15 @@ mod helpers {
 #[cfg(target_os = "wasi")]
 mod runtime {
     use crate::helpers::{
-        ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
-        SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
-        admit_control, apply_enabled_overrides_map, build_graph, build_system_graph,
-        check_fstab_target_no_symlinks, dispatch_control, ensure_enabled_parent_dir,
-        ensure_user_mode_runtime_dir, exportd_identity, format_shutdown_record,
-        host_lstat_is_symlink, load_and_apply_fstab_with_policy, load_units_from_dir,
-        lookup_passwd_uid_gid, prepare_user_runtime_dir, read_enabled_overrides,
-        setup_service_cgroup, unmount_shutdown_targets,
+        ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, MAX_INIT_CONFIG_BYTES,
+        MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH, SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR,
+        SYSTEM_ENABLED_PATH, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
+        build_graph, build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
+        ensure_enabled_parent_dir, ensure_user_mode_runtime_dir, exportd_identity,
+        format_shutdown_record, host_lstat_is_symlink, load_and_apply_fstab_with_policy,
+        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
+        read_enabled_overrides, read_to_string_bounded, setup_service_cgroup,
+        trigger_stage2_ext_auto_merge_with, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -1802,11 +1916,14 @@ mod runtime {
     }
 
     fn resolve_default_uid() -> u32 {
-        let wanted_user = fs::read_to_string("/run/os/boot-profile.json")
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| v["default_user"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "root".to_owned());
+        let wanted_user = read_to_string_bounded(
+            Path::new("/run/os/boot-profile.json"),
+            MAX_INIT_CONFIG_BYTES,
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v["default_user"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "root".to_owned());
         if wanted_user == "root" {
             return 0;
         }
@@ -2610,11 +2727,22 @@ mod runtime {
     }
 
     fn mount_system_fstab(only_netdev: bool) -> Result<(), Vec<String>> {
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let mountinfo = read_to_string_bounded(Path::new("/proc/self/mountinfo"), MAX_MOUNTINFO_BYTES)
+            .unwrap_or_default();
         let res = load_and_apply_fstab_with_policy(
-            || fs::read_to_string(abi::boot::FSTAB_PATH),
-            || fs::read_to_string(abi::boot::BOOT_POLICY_PATH),
-            || fs::read_to_string(abi::boot::CRYPTTAB_STATUS_PATH),
+            || read_to_string_bounded(Path::new(abi::boot::FSTAB_PATH), MAX_INIT_CONFIG_BYTES),
+            || {
+                read_to_string_bounded(
+                    Path::new(abi::boot::BOOT_POLICY_PATH),
+                    MAX_INIT_CONFIG_BYTES,
+                )
+            },
+            || {
+                read_to_string_bounded(
+                    Path::new(abi::boot::CRYPTTAB_STATUS_PATH),
+                    MAX_INIT_CONFIG_BYTES,
+                )
+            },
             &mountinfo,
             only_netdev,
             || Path::new(abi::boot::BOOT_LOADER_CONF).is_file(),
@@ -2758,6 +2886,10 @@ mod runtime {
         // Distinguish ENOENT from unreadable `/etc/fstab` and record mandatory failures to block
         // `MarkBootHealthy` (`/run/os/boot-healthy`).
         let local_fstab_res = mount_system_fstab(false);
+        // `R2-B3`: Trigger Stage 2 automatic extension merge (`EXT_IOC_STAGE2_AUTO_MERGE`) ONLY
+        // AFTER `mount_system_fstab(false)` completes so `/var` (from `/etc/fstab` or DPS) is
+        // mounted and Stage 1 early confext `/etc/fstab` has already been read!
+        let stage2_ext_res = trigger_stage2_ext_auto_merge_with(os_posix::batch);
         let _ = ensure_enabled_parent_dir(Path::new(SYSTEM_ENABLED_DIR), true);
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
@@ -2781,6 +2913,9 @@ mod runtime {
                 "local-fstab.mount",
                 format!("mandatory local fstab mount failed: {}", errs.join("; ")),
             );
+        }
+        if let Err(err) = stage2_ext_res {
+            failed.record_mandatory_boot_failure("stage2-extensions.service", err);
         }
         let mut manager = ServiceManager::new_system(graph).map_err(|e| e.to_string())?;
         failed.boot_target(&mut manager, "multi-user.target")?;
@@ -4111,5 +4246,160 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             assert_eq!(errs.len(), 1, "expected EPERM for {line}: {errs:?}");
             assert!(errs[0].contains("EPERM"), "{errs:?}");
         }
+    }
+
+    #[test]
+    fn r2_b3_stage2_auto_merge_ignores_enoent_and_fails_mandatory_on_error() {
+        use abi::Call;
+        use serde_json::json;
+
+        let ok_stat = serde_json::to_value(abi::Stat {
+            size: 0,
+            mode: abi::S_IFCHR | 0o644,
+            uid: 0,
+            gid: 0,
+            rdev: Some("ext-ctl".into()),
+            ..abi::Stat::default()
+        })
+        .unwrap();
+
+        // 1. Missing `/dev/ext-ctl` (`ENOENT`) is ignored cleanly on legacy non-ext hosts.
+        let mut calls = Vec::new();
+        let res = trigger_stage2_ext_auto_merge_with(|batch| {
+            calls.extend_from_slice(batch);
+            Ok(abi::Results {
+                results: vec![abi::Return::Err(abi::Error::new(Errno::ENOENT))],
+            })
+        });
+        assert!(res.is_ok(), "ENOENT must be ignored: {res:?}");
+        assert_eq!(calls.len(), 1);
+
+        // 2. Non-`ENOENT` open error (`EACCES`) fails closed.
+        let err = trigger_stage2_ext_auto_merge_with(|_| {
+            Ok(abi::Results {
+                results: vec![abi::Return::Err(abi::Error::new(Errno::EACCES))],
+            })
+        })
+        .expect_err("non-ENOENT open error must fail closed");
+        assert!(err.contains("ext-ctl"), "err={err}");
+
+        // 3. Non-ext-ctl file at `/dev/ext-ctl` is rejected and FD closed.
+        let mut closed_bad = false;
+        let bad_stat = serde_json::to_value(abi::Stat {
+            mode: abi::S_IFREG | 0o644,
+            ..abi::Stat::default()
+        })
+        .unwrap();
+        let err = trigger_stage2_ext_auto_merge_with(|batch| match &batch[0] {
+            Call::Open { .. } => Ok(abi::Results {
+                results: vec![abi::Return::Ok(json!({ "fd": 9, "stat": bad_stat }))],
+            }),
+            Call::Close { fd } => {
+                assert_eq!(*fd, abi::FdRef::Fd(9));
+                closed_bad = true;
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(serde_json::Value::Null)],
+                })
+            }
+            other => panic!("unexpected call {other:?}"),
+        })
+        .expect_err("regular file at /dev/ext-ctl must be rejected");
+        assert!(closed_bad);
+        assert!(err.contains("not the ext-ctl character device"), "err={err}");
+
+        // 4. `EXT_IOC_STAGE2_AUTO_MERGE` failure closes FD and records mandatory boot failure.
+        let mut seen_req = None;
+        let mut closed_fail = false;
+        let err = trigger_stage2_ext_auto_merge_with(|batch| match &batch[0] {
+            Call::Open { path, flags, .. } => {
+                assert_eq!(path, abi::ext_ctl::EXT_CTL_DEVICE);
+                assert_eq!(*flags, abi::O_RDWR | abi::O_NOFOLLOW);
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(json!({ "fd": 11, "stat": ok_stat }))],
+                })
+            }
+            Call::Ioctl { request, arg, .. } => {
+                seen_req = Some((*request, arg.clone()));
+                Ok(abi::Results {
+                    results: vec![abi::Return::Err(abi::Error::because(
+                        Errno::EACCES,
+                        "required sysext missing",
+                    ))],
+                })
+            }
+            Call::Close { fd } => {
+                assert_eq!(*fd, abi::FdRef::Fd(11));
+                closed_fail = true;
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(serde_json::Value::Null)],
+                })
+            }
+            other => panic!("unexpected call {other:?}"),
+        })
+        .expect_err("failed EXT_IOC_STAGE2_AUTO_MERGE must return Err");
+        assert!(closed_fail);
+        assert_eq!(
+            seen_req,
+            Some((abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE, json!({})))
+        );
+        let mut failed = FailedUnits::default();
+        failed.record_mandatory_boot_failure("stage2-extensions.service", err);
+        let graph = os_services::graph::UnitGraph::build(default_system_units()).unwrap();
+        let manager = ServiceManager::new_system(graph).unwrap();
+        assert!(
+            !failed.permits_boot_health(&manager),
+            "mandatory stage2-extensions.service failure must block MarkBootHealthy"
+        );
+
+        // 5. Successful `EXT_IOC_STAGE2_AUTO_MERGE` returns Ok(()) and closes FD.
+        let mut closed_ok = false;
+        trigger_stage2_ext_auto_merge_with(|batch| match &batch[0] {
+            Call::Open { .. } => Ok(abi::Results {
+                results: vec![abi::Return::Ok(json!({ "fd": 12, "stat": ok_stat }))],
+            }),
+            Call::Ioctl { request, .. } => {
+                assert_eq!(*request, abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE);
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(json!({ "merged": true }))],
+                })
+            }
+            Call::Close { fd } => {
+                assert_eq!(*fd, abi::FdRef::Fd(12));
+                closed_ok = true;
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(serde_json::Value::Null)],
+                })
+            }
+            other => panic!("unexpected call {other:?}"),
+        })
+        .expect("valid EXT_IOC_STAGE2_AUTO_MERGE must succeed");
+        assert!(closed_ok);
+    }
+
+    #[test]
+    fn r2_m25_bounded_reads_enforce_size_limit_and_reject_symlinks() {
+        let dir = test_dir("r2-m25-bounded");
+        let small = dir.join("small.txt");
+        fs::write(&small, "hello-world").unwrap();
+        assert_eq!(read_to_string_bounded(&small, 64).unwrap(), "hello-world");
+
+        // Oversized file with invalid UTF-8 bytes past the limit MUST be rejected by byte cap
+        // before attempting UTF-8 decoding or full allocation.
+        let big = dir.join("big.bin");
+        let mut data = vec![b'a'; 128];
+        data.extend_from_slice(&[0xff, 0xfe, 0xff]);
+        fs::write(&big, &data).unwrap();
+        let err = read_to_string_bounded(&big, 64).expect_err("oversized file must fail");
+        assert!(err.to_string().contains("EFBIG"), "err={err}");
+
+        // `no_follow = true` refuses symlink overrides.
+        #[cfg(unix)]
+        {
+            let link = dir.join("enabled-link.json");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            let err = read_enabled_overrides(&link).expect_err("symlink must be rejected");
+            assert!(err.contains("symlink") || err.contains("regular file"), "err={err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

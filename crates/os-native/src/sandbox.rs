@@ -1139,15 +1139,7 @@ async fn boot_sandbox_actor(
         let gui_reg = Rc::clone(&dev_fs.backend().inner().registry);
         let tun_reg = Rc::clone(&dev_fs.backend().registry);
         {
-            let dev_root = dev_fs.root();
-            // Strip tty/console/ptmx/system/pts/shm so ONLY null/zero/full/random/urandom remain
-            // (plus `/dev/net/tun` ONLY when explicitly wired via CNI attachment!).
-            for drop_name in ["tty", "console", "ptmx", "system"] {
-                let _ = dev_fs.unlink(&root_cred, &dev_root, drop_name).await;
-            }
-            for drop_dir in ["pts", "shm"] {
-                let _ = dev_fs.rmdir(&root_cred, &dev_root, drop_dir).await;
-            }
+            strip_sandbox_dev_nodes(&dev_fs, &root_cred).await;
             if has_cni {
                 let _ = dev_fs.register_tun_device();
             }
@@ -1473,6 +1465,29 @@ async fn boot_sandbox_actor(
             let _ = head_store.delete_volume(&output_vol).await;
             Err(e)
         }
+    }
+}
+
+/// Strip host/control device nodes and shared memory/mqueue directories from a sandbox `/dev`
+/// (`R2-M24`), leaving ONLY safe virtual devices (`null`, `zero`, `full`, `random`, `urandom`).
+async fn strip_sandbox_dev_nodes<D: vfs::devfs::DeviceBackend>(
+    dev_fs: &DevTmpFs<D>,
+    root_cred: &Cred,
+) {
+    let dev_root = dev_fs.root();
+    for drop_name in [
+        "tty",
+        "console",
+        "ptmx",
+        "system",
+        "cloud-ctl",
+        "ext-ctl",
+        "homed-ctl",
+    ] {
+        let _ = dev_fs.unlink(root_cred, &dev_root, drop_name).await;
+    }
+    for drop_dir in ["pts", "shm", "mqueue"] {
+        let _ = dev_fs.rmdir(root_cred, &dev_root, drop_dir).await;
     }
 }
 
@@ -2280,5 +2295,46 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r2_m24_sandbox_dev_strips_control_nodes_and_mqueue() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let dev_fs = DevTmpFs::new(
+                FsId("devtmpfs:sandbox-m24".to_string()),
+                1,
+                Box::new(|| (1, 0)),
+                DefaultDeviceBackend,
+            );
+            let root_cred = Cred::root();
+            strip_sandbox_dev_nodes(&dev_fs, &root_cred).await;
+            let dev_root = dev_fs.root();
+            for removed in [
+                "tty",
+                "console",
+                "ptmx",
+                "system",
+                "cloud-ctl",
+                "ext-ctl",
+                "homed-ctl",
+                "pts",
+                "shm",
+                "mqueue",
+            ] {
+                assert_eq!(
+                    dev_fs.lookup(&root_cred, &dev_root, removed).await.unwrap_err(),
+                    Errno::ENOENT,
+                    "sandbox /dev/{removed} must be removed (R2-M24)"
+                );
+            }
+            for kept in ["null", "zero", "full", "random", "urandom"] {
+                assert!(dev_fs.lookup(&root_cred, &dev_root, kept).await.is_ok());
+            }
+        }));
     }
 }

@@ -120,9 +120,48 @@ pub enum EarlyBootOutcome {
     },
 }
 
+/// Hard safety cap for general Stage 1 text/config reads (`1 MiB`, `R2-M25`).
+const MAX_EARLY_INIT_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Read a UTF-8 file strictly bounded to `max_bytes` using `Read::take(max_bytes + 1)` BEFORE
+/// allocating a full `String` (`R2-M25`).
+fn read_file_bounded_fs(path: &str, max_bytes: usize) -> io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::other(os_posix::OsCallError(
+            abi::Error::because(
+                Errno::EFBIG,
+                format!("{path} exceeds {max_bytes} byte limit"),
+            ),
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{path} is not valid UTF-8"),
+        )
+    })
+}
+
 pub trait EarlyInitBackend {
     fn getpid(&self) -> io::Result<u32>;
     fn read_file(&self, path: &str) -> io::Result<String>;
+    fn read_file_bounded(&self, path: &str, max_bytes: usize) -> io::Result<String> {
+        let raw = self.read_file(path)?;
+        if raw.len() > max_bytes {
+            return Err(io::Error::other(os_posix::OsCallError(
+                abi::Error::because(
+                    Errno::EFBIG,
+                    format!("{path} exceeds {max_bytes} byte limit"),
+                ),
+            )));
+        }
+        Ok(raw)
+    }
     fn list_dir(&self, _path: &str) -> io::Result<Vec<String>> {
         Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
     }
@@ -178,7 +217,11 @@ impl EarlyInitBackend for OsEarlyInitBackend {
     }
 
     fn read_file(&self, path: &str) -> io::Result<String> {
-        std::fs::read_to_string(path)
+        read_file_bounded_fs(path, MAX_EARLY_INIT_TEXT_BYTES)
+    }
+
+    fn read_file_bounded(&self, path: &str, max_bytes: usize) -> io::Result<String> {
+        read_file_bounded_fs(path, max_bytes)
     }
 
     fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
@@ -601,7 +644,7 @@ fn validate_overlay_lower_path(raw: &str) -> Result<String, String> {
 fn read_early_confext_lowers(
     backend: &impl EarlyInitBackend,
 ) -> Result<Vec<String>, (String, Option<Errno>)> {
-    match backend.read_file(EARLY_CONFEXT_LOWERS_PATH) {
+    match backend.read_file_bounded(EARLY_CONFEXT_LOWERS_PATH, MAX_EARLY_CONFEXT_LOWERS_BYTES) {
         Ok(raw) => {
             if raw.len() > MAX_EARLY_CONFEXT_LOWERS_BYTES {
                 return Err((
@@ -948,7 +991,9 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 info
             }
             RootTarget::Ephemeral => {
-                let read_only = cmdline_has_flag(cmdline, "ro");
+                // `R2-H10`: Mount `--root ephemeral` strictly RO (`MS_RDONLY`) unless
+                // `systemd.volatile=yes` is explicitly active (and not overridden by `ro`)!
+                let read_only = !volatile_mode || cmdline_has_flag(cmdline, "ro");
                 let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
                 if let Err(err) = backend.mount(
                     Some("ephemeral"),
@@ -1257,11 +1302,18 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 }
             }
             RootSpec::Ephemeral => {
+                // `R2-H10`: Mount `--root ephemeral` strictly RO (`MS_RDONLY`) unless
+                // `systemd.volatile=yes` is explicitly active!
+                let flags = if volatile_mode {
+                    0
+                } else {
+                    mount_flags::MS_RDONLY
+                };
                 if let Err(err) = backend.mount(
                     Some("ephemeral"),
                     "/sysroot",
                     Some("tmpfs"),
-                    0,
+                    flags,
                     Some("mode=0755"),
                 ) {
                     let errno = os_posix::errno_of(&err);
@@ -1915,6 +1967,11 @@ mod tests {
         assert!(eph_mock.cowfsck_targets.is_empty());
         assert_eq!(eph_mock.mounts[0].0, "tmpfs:ephemeral");
         assert_eq!(eph_mock.mounts[0].1, "/sysroot");
+        assert_eq!(
+            eph_mock.mounts[0].2,
+            mount_flags::MS_RDONLY,
+            "non-volatile ephemeral root must mount strictly RO (R2-H10)"
+        );
         assert_eq!(eph_mock.mounts[1].1, "/sysroot/etc");
         assert_eq!(eph_mock.mounts[2].1, "/sysroot/usr");
         assert_eq!(eph_mock.mounts[3].1, "/sysroot/tmp");
@@ -2191,5 +2248,106 @@ mod tests {
             validate_overlay_lower_path("/run/os/early-confexts/10-net/etc").unwrap(),
             "/run/os/early-confexts/10-net/etc"
         );
+    }
+
+    #[test]
+    fn r2_h10_ephemeral_root_mounted_ro_unless_volatile_in_bls_and_profile() {
+        // 1. BLS `root=tmpfs:ephemeral rw` WITHOUT `systemd.volatile=yes` MUST mount RO (`MS_RDONLY`).
+        let mut bls_ro = MockEarlyInit::new(&BootProfile::default());
+        bls_ro.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=tmpfs:ephemeral rw os.usr=current init=/usr/bin/init\n".into(),
+        );
+        let out = run_early_init(&mut bls_ro).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::SwitchedToStage2 { .. }));
+        let sysroot_m = bls_ro
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot")
+            .expect("sysroot mount");
+        assert_eq!(sysroot_m.0, "tmpfs:ephemeral");
+        assert_ne!(
+            sysroot_m.2 & mount_flags::MS_RDONLY,
+            0,
+            "non-volatile BLS ephemeral root must enforce MS_RDONLY (R2-H10)"
+        );
+
+        // 2. BLS `root=tmpfs:ephemeral rw systemd.volatile=yes` mounts RW (`flags == 0`).
+        let mut bls_vol = MockEarlyInit::new(&BootProfile::default());
+        bls_vol.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=tmpfs:ephemeral rw systemd.volatile=yes os.usr=current init=/usr/bin/init\n".into(),
+        );
+        let out = run_early_init(&mut bls_vol).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::SwitchedToStage2 { .. }));
+        let sysroot_m = bls_vol
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot")
+            .expect("sysroot mount");
+        assert_eq!(sysroot_m.2, 0);
+
+        // 3. Profile-only `RootSpec::Ephemeral` WITH `systemd.volatile=yes` policy mounts RW.
+        let eph_profile = BootProfile {
+            root: RootSpec::Ephemeral,
+            ..BootProfile::default()
+        };
+        let mut prof_vol = MockEarlyInit::new(&eph_profile);
+        prof_vol.files.insert(
+            abi::boot::BOOT_POLICY_PATH.into(),
+            serde_json::to_string(&abi::boot::LockedBootPolicy {
+                version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: "local:os-local.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                entry_id: "os-local.conf".into(),
+                uki_sha384: "aa".repeat(48),
+                initrd_sha384: None,
+                default_cmdline: None,
+                expected_root_sha384: None,
+                extra_sidecars: Vec::new(),
+                effective_cmdline: "root=tmpfs:ephemeral rw systemd.volatile=yes".into(),
+                root_target: RootTarget::Ephemeral,
+                volatile_mode: true,
+                init_path: STAGE2_INIT_PATH.into(),
+                locked_at_stage: "stage1".into(),
+                sysext_selectors: Vec::new(),
+                confext_selectors: Vec::new(),
+                homed_signer_pins: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let out = run_early_init(&mut prof_vol).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::SwitchedToStage2 { .. }));
+        let sysroot_m = prof_vol
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot")
+            .expect("sysroot mount");
+        assert_eq!(sysroot_m.2, 0);
+    }
+
+    #[test]
+    fn r2_m25_early_init_bounded_fs_read_enforces_cap_before_string_alloc() {
+        let dir = std::env::temp_dir().join(format!(
+            "early-init-r2-m25-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("oversized-lowers.txt");
+        let mut payload = vec![b'x'; 256];
+        payload.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, &payload).unwrap();
+
+        let err = read_file_bounded_fs(path.to_str().unwrap(), 64)
+            .expect_err("oversized file must fail before full alloc / UTF-8 decode");
+        assert_eq!(os_posix::errno_of(&err), Some(Errno::EFBIG));
+
+        let ok_path = dir.join("small-lowers.txt");
+        std::fs::write(&ok_path, "/run/os/early-confexts/10-net/etc\n").unwrap();
+        assert_eq!(
+            read_file_bounded_fs(ok_path.to_str().unwrap(), 64).unwrap(),
+            "/run/os/early-confexts/10-net/etc\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

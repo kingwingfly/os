@@ -2849,13 +2849,7 @@ async fn boot_oci_actor(
         let gui_reg = Rc::clone(&dev_fs.backend().inner().registry);
         let tun_reg = Rc::clone(&dev_fs.backend().registry);
         {
-            let dev_root = dev_fs.root();
-            for drop_name in ["tty", "console", "ptmx", "system"] {
-                let _ = dev_fs.unlink(&root_cred, &dev_root, drop_name).await;
-            }
-            for drop_dir in ["pts", "shm"] {
-                let _ = dev_fs.rmdir(&root_cred, &dev_root, drop_dir).await;
-            }
+            strip_oci_dev_nodes(&dev_fs, &root_cred).await;
             if has_cni {
                 let _ = dev_fs.register_tun_device();
             }
@@ -3354,6 +3348,30 @@ async fn boot_oci_actor(
     }
 }
 
+/// Strip host/control device nodes and shared memory/mqueue directories from an OCI container
+/// `/dev` (`R2-M24`), leaving ONLY safe virtual devices (`null`, `zero`, `full`, `random`,
+/// `urandom`).
+async fn strip_oci_dev_nodes<D: vfs::devfs::DeviceBackend>(
+    dev_fs: &DevTmpFs<D>,
+    root_cred: &Cred,
+) {
+    let dev_root = dev_fs.root();
+    for drop_name in [
+        "tty",
+        "console",
+        "ptmx",
+        "system",
+        "cloud-ctl",
+        "ext-ctl",
+        "homed-ctl",
+    ] {
+        let _ = dev_fs.unlink(root_cred, &dev_root, drop_name).await;
+    }
+    for drop_dir in ["pts", "shm", "mqueue"] {
+        let _ = dev_fs.rmdir(root_cred, &dev_root, drop_dir).await;
+    }
+}
+
 #[test]
 fn host_file_open_rejects_symlinks_and_nonregular_truncation() {
     use std::os::unix::fs::symlink;
@@ -3620,4 +3638,45 @@ fn cowfs_mount_crypto_handoff_opens_encrypted_sqlite_and_fails_closed_without_ke
     });
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r2_m24_oci_dev_strips_control_nodes_and_mqueue() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let dev_fs = DevTmpFs::new(
+            FsId("devtmpfs:oci-m24".to_string()),
+            1,
+            Box::new(|| (1, 0)),
+            DefaultDeviceBackend,
+        );
+        let root_cred = Cred::root();
+        strip_oci_dev_nodes(&dev_fs, &root_cred).await;
+        let dev_root = dev_fs.root();
+        for removed in [
+            "tty",
+            "console",
+            "ptmx",
+            "system",
+            "cloud-ctl",
+            "ext-ctl",
+            "homed-ctl",
+            "pts",
+            "shm",
+            "mqueue",
+        ] {
+            assert_eq!(
+                dev_fs.lookup(&root_cred, &dev_root, removed).await.unwrap_err(),
+                Errno::ENOENT,
+                "OCI /dev/{removed} must be removed (R2-M24)"
+            );
+        }
+        for kept in ["null", "zero", "full", "random", "urandom"] {
+            assert!(dev_fs.lookup(&root_cred, &dev_root, kept).await.is_ok());
+        }
+    }));
 }
