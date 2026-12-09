@@ -1476,7 +1476,7 @@ impl NativeHomedController {
                     &mapper_name,
                     &image_path,
                     cowfs,
-                    req.signed_record,
+                    req.signed_record.clone(),
                     &static_pw,
                     &static_gr,
                 )
@@ -1864,8 +1864,8 @@ impl NativeHomedController {
             zeroize_signed_record_secrets(&mut req.signed_record);
             return Err(abi::Error::new(Errno::EINVAL));
         }
-        let old_pw = Zeroizing::new(req.old_passphrase.into_bytes());
-        let new_pw = Zeroizing::new(req.new_passphrase.into_bytes());
+        let old_pw = Zeroizing::new(std::mem::take(&mut req.old_passphrase).into_bytes());
+        let new_pw = Zeroizing::new(std::mem::take(&mut req.new_passphrase).into_bytes());
         if old_pw.is_empty() || new_pw.is_empty() {
             zeroize_signed_record_secrets(&mut req.signed_record);
             return Err(abi::Error::because(
@@ -2083,12 +2083,12 @@ impl NativeHomedController {
 
         let rev = req.signed_record.record.revision;
         self.registry
-            .update_active(req.signed_record)
+            .update_active(req.signed_record.clone())
             .map_err(abi::Error::from)?;
         revoke_sudo_for_uid(active_uid);
         project_userdb_atomic(vfs, &self.registry).await?;
         Ok(HomedPasswdResp {
-            user_name: req.user_name,
+            user_name: std::mem::take(&mut req.user_name),
             revision: rev,
         })
     }

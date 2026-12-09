@@ -748,8 +748,8 @@ impl HomedRegistry {
 
         let hashed_passwords = signed
             .privileged
-            .map(|p| {
-                p.hashed_password
+            .map(|mut p| {
+                std::mem::take(&mut p.hashed_password)
                     .into_iter()
                     .map(Zeroizing::new)
                     .collect::<Vec<_>>()
@@ -827,9 +827,8 @@ impl HomedRegistry {
         }
 
         let new_hashes = match signed.privileged {
-            Some(priv_rec) => Some(
-                priv_rec
-                    .hashed_password
+            Some(mut priv_rec) => Some(
+                std::mem::take(&mut priv_rec.hashed_password)
                     .into_iter()
                     .map(Zeroizing::new)
                     .collect::<Vec<_>>(),

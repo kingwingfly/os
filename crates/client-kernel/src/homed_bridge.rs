@@ -2168,10 +2168,10 @@ pub async fn passwd_homed_user_core(
     vfs: &Vfs,
     state: &Rc<RefCell<HomedManagerState>>,
     caller_uid: u32,
-    req: HomedPasswdReq,
+    mut req: HomedPasswdReq,
 ) -> Result<(u32, HomedPasswdResp), Error> {
-    let old_pw = Zeroizing::new(req.old_passphrase.into_bytes());
-    let new_pw = Zeroizing::new(req.new_passphrase.into_bytes());
+    let old_pw = Zeroizing::new(std::mem::take(&mut req.old_passphrase).into_bytes());
+    let new_pw = Zeroizing::new(std::mem::take(&mut req.new_passphrase).into_bytes());
     if !valid_homed_username(&req.user_name) || new_pw.is_empty() {
         return Err(Error::because(
             Errno::EINVAL,
@@ -2319,7 +2319,7 @@ pub async fn passwd_homed_user_core(
     Ok((
         active_uid,
         HomedPasswdResp {
-            user_name: req.user_name,
+            user_name: std::mem::take(&mut req.user_name),
             revision: rev,
         },
     ))
