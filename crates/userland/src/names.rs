@@ -10,12 +10,28 @@ pub struct Names {
     logins: Vec<(u32, u32)>,
 }
 impl Names {
-    /// The names, as /etc/passwd and /etc/group say now; none if they cannot be read.
+    /// The names, as merged `/etc/{passwd,group}` and optional `/run/systemd/userdb/{passwd,group}`
+    /// say now; none if they cannot be read.
     pub async fn read(sys: &impl Sys) -> Self {
-        let table = |bytes: Result<Vec<u8>, ()>| -> Vec<(String, u32)> {
-            String::from_utf8(bytes.unwrap_or_default())
-                .unwrap_or_default()
-                .lines()
+        let read_text = |res: Result<Vec<u8>, abi::Error>| -> String {
+            match res {
+                Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+                Err(err) if matches!(err.errno, abi::Errno::ENOENT | abi::Errno::ENOTDIR) => {
+                    String::new()
+                }
+                Err(_) => String::new(),
+            }
+        };
+        let static_passwd = read_text(sys.read("/etc/passwd").await);
+        let dynamic_passwd = read_text(sys.read(abi::homed::HOMED_USERDB_PASSWD).await);
+        let merged_passwd = os_core::userdb::merge_passwd(&static_passwd, &dynamic_passwd);
+
+        let static_group = read_text(sys.read("/etc/group").await);
+        let dynamic_group = read_text(sys.read(abi::homed::HOMED_USERDB_GROUP).await);
+        let merged_group = os_core::userdb::merge_group(&static_group, &dynamic_group);
+
+        let table = |text: &str| -> Vec<(String, u32)> {
+            text.lines()
                 .filter_map(|line| {
                     let mut fields = line.split(':');
                     let name = fields.next()?.to_string();
@@ -24,9 +40,7 @@ impl Names {
                 })
                 .collect()
         };
-        let passwd = String::from_utf8(sys.read("/etc/passwd").await.unwrap_or_default())
-            .unwrap_or_default();
-        let logins = passwd
+        let logins = merged_passwd
             .lines()
             .filter_map(|line| {
                 let fields: Vec<&str> = line.split(':').collect();
@@ -34,8 +48,8 @@ impl Names {
             })
             .collect();
         Self {
-            users: table(Ok::<_, ()>(passwd.into_bytes())),
-            groups: table(sys.read("/etc/group").await.map_err(|_| ())),
+            users: table(&merged_passwd),
+            groups: table(&merged_group),
             logins,
         }
     }

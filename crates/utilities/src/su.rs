@@ -119,8 +119,8 @@ impl SuBackend for OsSuBackend {
     }
 
     fn read_passwd(&mut self) -> Result<String, abi::Error> {
-        std::fs::read_to_string("/etc/passwd")
-            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))
+        crate::read_merged_passwd()
+            .map_err(|e| abi::Error::because(os_posix::errno_of(&e).unwrap_or(Errno::EIO), e.to_string()))
     }
 
     fn prompt_password(&mut self, prompt: &str) -> Result<String, String> {

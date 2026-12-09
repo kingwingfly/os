@@ -11,10 +11,10 @@
 
 use abi::Errno;
 use abi::contract::cowfs_ioctl;
-use abi::volume::{CowfsInfoResp, CowfsMkfsReq};
+use abi::volume::{CowfsInfoResp, CowfsMkfsReq, VolumeRole};
 use std::io;
 
-const USAGE: &str = "Usage: mkfs.cowfs [-f|--force] [-L|--label LABEL] [--json] TARGET\n\n\
+const USAGE: &str = "Usage: mkfs.cowfs [-f|--force] [-L|--label LABEL] [--role esp|root|usr|var|home] [--json] TARGET\n\n\
 Format a managed os-cowfs volume device (/dev/vdN, volume:<uuid> or remote:volume:<uuid>).\n\
 Requires root (uid 0). Refuses directories, files, symlinks, and non-block trees (ENOTBLK).\n";
 
@@ -175,7 +175,14 @@ struct ParsedArgs {
     force: bool,
     json: bool,
     label: Option<String>,
+    role: Option<VolumeRole>,
     target: Option<String>,
+}
+
+fn parse_role(raw: &str) -> Result<VolumeRole, String> {
+    VolumeRole::parse(raw).ok_or_else(|| {
+        format!("mkfs.cowfs: invalid --role '{raw}' (expected esp|root|usr|var|home)")
+    })
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
@@ -204,6 +211,15 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     return Err("mkfs.cowfs: invalid label (max 64 bytes, no NUL)".to_string());
                 }
                 parsed.label = Some(lbl.to_string());
+            }
+            "--role" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "mkfs.cowfs: --role requires an argument".to_string())?;
+                parsed.role = Some(parse_role(raw)?);
+            }
+            s if s.starts_with("--role=") => {
+                parsed.role = Some(parse_role(&s["--role=".len()..])?);
             }
             s if s.starts_with('-') => {
                 return Err(format!("mkfs.cowfs: unsupported option '{s}'"));
@@ -256,7 +272,7 @@ pub(crate) fn run_with(
         force: parsed.force,
         label: parsed.label,
         volume: None,
-        role: None,
+        role: parsed.role,
     };
     let info = match backend.mkfs(&target, &req) {
         Ok(info) => info,
@@ -268,9 +284,13 @@ pub(crate) fn run_with(
         return (out, Vec::new(), 0);
     }
     let short_root = &info.root[..info.root.len().min(12)];
+    let role_suffix = parsed
+        .role
+        .map(|r| format!(", role {r}"))
+        .unwrap_or_default();
     let out = format!(
-        "mkfs.cowfs: formatted volume {} on {} (format v{}, incarnation {}, root {})\n",
-        info.volume, target, info.format_version, info.incarnation, short_root
+        "mkfs.cowfs: formatted volume {} on {} (format v{}, incarnation {}, root {}{})\n",
+        info.volume, target, info.format_version, info.incarnation, short_root, role_suffix
     );
     (out, Vec::new(), 0)
 }
@@ -463,5 +483,36 @@ mod tests {
 
         let (_, _, usage_code) = run_with(&s(&[]), &mut mock);
         assert_eq!(usage_code, 2);
+    }
+
+    #[test]
+    fn mkfs_parses_and_forwards_dps_volume_role() {
+        for (raw, expected) in [
+            ("esp", VolumeRole::Esp),
+            ("root", VolumeRole::Root),
+            ("usr", VolumeRole::Usr),
+            ("var", VolumeRole::Var),
+            ("home", VolumeRole::Home),
+        ] {
+            let mut mock = MockMkfs::ok(0);
+            let (out, errs, code) = run_with(&s(&["--role", raw, "/dev/vd1"]), &mut mock);
+            assert_eq!(code, 0, "role={raw} errs={errs:?}");
+            assert_eq!(mock.seen[0].1.role, Some(expected));
+            assert!(out.contains(&format!("role {raw}")), "out={out}");
+
+            let mut mock_eq = MockMkfs::ok(0);
+            let eq_flag = format!("--role={raw}");
+            let (_, errs_eq, code_eq) = run_with(&s(&[&eq_flag, "--json", "/dev/vd1"]), &mut mock_eq);
+            assert_eq!(code_eq, 0, "role={raw} errs={errs_eq:?}");
+            assert_eq!(mock_eq.seen[0].1.role, Some(expected));
+        }
+
+        for bad in [&["--role"][..], &["--role", "swap", "/dev/vd1"], &["--role=ROOT", "/dev/vd1"], &["--role=", "/dev/vd1"]] {
+            let mut mock = MockMkfs::ok(0);
+            let (_, errs, code) = run_with(&s(bad), &mut mock);
+            assert_eq!(code, 2, "expected usage error for {bad:?}");
+            assert!(!errs.is_empty());
+            assert!(mock.seen.is_empty());
+        }
     }
 }

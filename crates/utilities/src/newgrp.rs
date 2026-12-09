@@ -63,13 +63,13 @@ impl NewgrpBackend for OsNewgrpBackend {
     }
 
     fn read_passwd(&mut self) -> Result<String, abi::Error> {
-        std::fs::read_to_string("/etc/passwd")
-            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))
+        crate::read_merged_passwd()
+            .map_err(|e| abi::Error::because(os_posix::errno_of(&e).unwrap_or(Errno::EIO), e.to_string()))
     }
 
     fn read_group(&mut self) -> Result<String, abi::Error> {
-        std::fs::read_to_string("/etc/group")
-            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))
+        crate::read_merged_group()
+            .map_err(|e| abi::Error::because(os_posix::errno_of(&e).unwrap_or(Errno::EIO), e.to_string()))
     }
 
     fn set_primary_gid(&mut self, gid: u32) -> Result<(), abi::Error> {
