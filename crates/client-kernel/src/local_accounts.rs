@@ -67,6 +67,7 @@ fn merge_tables_with_homed(
     let mut seen_groups: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
     let mut seen_gids: HashSet<u32> = groups.iter().map(|g| g.gid).collect();
 
+    let mut accepted: Vec<&abi::homed::HomedRecord> = Vec::new();
     for active in reg.list() {
         let r = active.record();
         if !abi::homed::valid_homed_username(&r.user_name)
@@ -97,6 +98,9 @@ fn merge_tables_with_homed(
                 members: vec![r.user_name.clone()],
             });
         }
+        accepted.push(r);
+    }
+    for r in accepted {
         for grp_name in &r.member_of {
             if let Some(g) = groups.iter_mut().find(|g| &g.name == grp_name)
                 && !g.members.iter().any(|m| m == &r.user_name)
@@ -1417,7 +1421,10 @@ fn authenticate_desktop(
     if same_uid && password.is_empty() && row.password_hash.is_empty() {
         let aging = row.aging();
         let today = now / 86_400;
-        if aging.is_account_expired(today) || aging.is_password_expired(today) {
+        if (now == 0 && aging.has_day_based_expiry())
+            || aging.is_account_expired(today)
+            || aging.is_password_expired(today)
+        {
             return Err(denied());
         }
         return Ok(());
@@ -1877,8 +1884,14 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
                             "invalid username or password",
                         ));
                     }
-                } else {
+                } else if is_page || caller_identity.id == 0 {
+                    // Trusted local seat/greeter bootstrap (`is_page`) or root (`uid == 0`)
+                    // may authenticate passwordless local `root` (empty `/etc/shadow` hash).
                     authenticate_local_bootstrap_at(&snap, &username, &password, now)?;
+                } else {
+                    // Unprivileged non-root processes MUST NEVER escalate to `root` via an empty
+                    // `/etc/shadow` hash; require strict Argon2id password authentication.
+                    store.authenticate_at(&snap, &username, &password, now)?;
                 }
             }
             let target_rec = passwd
@@ -1948,10 +1961,11 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             } else {
                 caller_sid
             };
+            let merged_fs = HomedMergedAccountFs::from_tables(&snap, &passwd, &groups)?;
             let check = {
                 let st = host.state().borrow();
                 store.check_sudo_with_timestamps(
-                    &snap,
+                    &merged_fs,
                     target_id.id,
                     &gid_vec,
                     post_sid,
@@ -5238,6 +5252,224 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(passwd_err.errno, Errno::EOPNOTSUPP);
+        });
+    }
+
+    #[test]
+    fn phase4_r2_b1_unprivileged_non_root_cannot_passwordless_login_root_and_homed_login_checks() {
+        block_on(async {
+            let (_fs, vfs) = seeded_faulty_vfs().await;
+            let kernel = TestAccountHost::new("inst-p4-r2-b1");
+
+            // Seed Phase 4 root-only `/etc/{passwd,group,shadow}` (`root::0:0:99999:7:::`).
+            write_vfs_file_as_root(
+                &vfs,
+                PASSWD_PATH,
+                kernel::accounts::DEFAULT_PASSWD.as_bytes(),
+                0o644,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            write_vfs_file_as_root(
+                &vfs,
+                GROUP_PATH,
+                kernel::accounts::DEFAULT_GROUP.as_bytes(),
+                0o644,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            write_vfs_file_as_root(
+                &vfs,
+                SHADOW_PATH,
+                kernel::accounts::DEFAULT_SHADOW.as_bytes(),
+                0o600,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+
+            // Register two active `homed` users: `alice` (60001, member_of `["wheel", "bob"]`)
+            // and `bob` (60002) — also tests L2 cross-homed `member_of` two-pass merge and M2
+            // post-login `can_sudo` evaluation against merged homed tables.
+            let pw_hash = kernel::accounts::hash_password("alice-secret-pw-1", [0x51u8; 16]);
+            let alice_priv = abi::homed::HomedPrivileged {
+                hashed_password: vec![pw_hash.clone()],
+            };
+            let alice_priv_sha = image::digest(
+                &abi::homed::encode_homed_privileged(&alice_priv).unwrap(),
+            );
+            let make_signed = |name: &str, uid: u32, member_of: Vec<String>| {
+                abi::homed::SignedHomedRecord {
+                    record: abi::homed::HomedRecord {
+                        format: abi::homed::HOMED_RECORD_FORMAT.into(),
+                        version: abi::homed::HOMED_RECORD_VERSION,
+                        user_name: name.into(),
+                        uid,
+                        gid: uid,
+                        real_name: name.into(),
+                        home_directory: format!("/home/{name}"),
+                        shell: "/bin/sh".into(),
+                        member_of,
+                        environment: Vec::new(),
+                        quota_bytes: None,
+                        storage: abi::homed::HomedStorage::Luks2 {
+                            image_path: format!("/home/{name}.home"),
+                            luks_uuid: format!("11111111-2222-3333-4444-{uid:012}"),
+                            luks_cipher: abi::homed::HOMED_LUKS_CIPHER.into(),
+                            luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                        },
+                        pqc_pubkey_b64: None,
+                        revision: 1,
+                        last_change_usec: 1_735_000_000_000_000,
+                        privileged_hash_sha384: alice_priv_sha.clone(),
+                    },
+                    signature: abi::homed::HomedSignature {
+                        alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.into(),
+                        signer_key_id: "0".repeat(96),
+                        sig_b64: image::b64url_encode(&vec![0u8; abi::homed::HOMED_ML_DSA_87_SIG_LEN]),
+                    },
+                    privileged: Some(alice_priv.clone()),
+                }
+            };
+            let mut reg = HomedRegistry::new();
+            let static_pw = parse_passwd(kernel::accounts::DEFAULT_PASSWD).unwrap();
+            let static_gr = parse_group(kernel::accounts::DEFAULT_GROUP).unwrap();
+            reg.register_active(
+                make_signed("alice", 60_001, vec!["wheel".into(), "bob".into()]),
+                &static_pw,
+                &static_gr,
+                "/home/alice",
+            )
+            .unwrap();
+            reg.register_active(
+                make_signed("bob", 60_002, Vec::new()),
+                &static_pw,
+                &static_gr,
+                "/home/bob",
+            )
+            .unwrap();
+            *kernel.homed_registry.borrow_mut() = Some(reg);
+
+            // B1: Unprivileged non-root process (`uid 60001`, `is_page == false`) MUST BE REJECTED
+            // with `EACCES` on `Call::Login { username: "root", password: "", force: false }`!
+            let unpriv_pid = spawn_proc(
+                &kernel,
+                Identity {
+                    id: 60_001,
+                    group: 60_001,
+                    groups: [60_001].into_iter().collect(),
+                },
+                70,
+            );
+            let esc_err = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    unpriv_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                esc_err.errno,
+                Errno::EACCES,
+                "unprivileged uid 60001 must not escalate to root via passwordless Call::Login"
+            );
+            assert_eq!(
+                kernel.state.borrow().table.proc(unpriv_pid).unwrap().cred.identity.id,
+                60_001,
+                "caller process UID must remain unprivileged after rejected login"
+            );
+
+            // Unprivileged `force: true` is rejected with `EPERM`.
+            let force_err = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    unpriv_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: true,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(force_err.errno, Errno::EPERM);
+
+            // Trusted root caller (`uid 0`) and trusted seat/page bootstrap (`page_sid: Some(...)`)
+            // still authenticate passwordless local `root` bootstrap cleanly.
+            let root_pid = spawn_proc(&kernel, Identity::root(), 71);
+            let root_ok = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(root_ok["uid"], 0);
+            let page_ok = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    SCOPED_PAGE_PID_BASE,
+                    Some("seat-greeter"),
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page_ok["uid"], 0);
+
+            // M2 + L2: Logging into `alice` (`uid 60001`, in `wheel` and `bob`) reports
+            // `can_sudo == true` and includes `bob`'s higher-UID private group (60002)!
+            let alice_login = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "alice".into(),
+                        password: "alice-secret-pw-1".into(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(alice_login["uid"], 60_001);
+            assert_eq!(alice_login["can_sudo"], true);
+            let gids: Vec<u64> = alice_login["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|g| g.as_u64())
+                .collect();
+            assert!(
+                gids.contains(&60_002),
+                "L2 cross-homed member_of must include bob's gid 60002: {gids:?}"
+            );
         });
     }
 }

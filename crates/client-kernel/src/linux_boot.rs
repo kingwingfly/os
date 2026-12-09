@@ -1574,21 +1574,48 @@ pub async fn discover_esp_homed_signer_pins_with_bytes_fs<F: Filesystem + ?Sized
     Ok(out)
 }
 
-/// Read optional root-only Stage 0 ESP `/boot/publisher-pins.json` directly from the opened ESP.
-pub async fn read_esp_publisher_pins_fs<F: Filesystem + ?Sized>(
+/// Read optional root-only Stage 0 ESP `/boot/publisher-pins.json` directly from the opened ESP,
+/// enforcing regular root-owned file (`uid == 0`, no group/world write `(mode & 0o022) == 0`,
+/// no symlinks) and returning `(pins, Some(sha384))` when present (`H5`).
+pub async fn read_esp_publisher_pins_with_digest_fs<F: Filesystem + ?Sized>(
     esp: &F,
-) -> vfs::Result<Vec<image::PublisherPin>> {
-    match esp_read_file_fs_capped(
+) -> vfs::Result<(Vec<image::PublisherPin>, Option<String>)> {
+    let cred = Cred::root();
+    let entry = match esp.lookup(&cred, &esp.root(), "publisher-pins.json").await {
+        Ok(e) => e,
+        Err(Errno::ENOENT) => return Ok((Vec::new(), None)),
+        Err(e) => return Err(e),
+    };
+    if entry.metadata.file_type == abi::fs::FileType::Symlink {
+        return Err(Errno::ELOOP);
+    }
+    if entry.metadata.file_type != abi::fs::FileType::File {
+        return Err(Errno::EINVAL);
+    }
+    if entry.metadata.uid != 0 || (entry.metadata.mode & 0o022) != 0 {
+        return Err(Errno::EACCES);
+    }
+    if entry.metadata.size > crate::ext_bridge::MAX_EXT_META_BYTES as u64 {
+        return Err(Errno::EFBIG);
+    }
+    let raw = esp_read_file_fs_capped(
         esp,
         &["publisher-pins.json"],
         crate::ext_bridge::MAX_EXT_META_BYTES,
     )
-    .await
-    {
-        Ok(raw) => image::PublisherPin::parse_list(&raw).map_err(|_| Errno::EINVAL),
-        Err(Errno::ENOENT) => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
+    .await?;
+    let sha384 = image::digest(&raw);
+    let pins = image::PublisherPin::parse_list(&raw).map_err(|_| Errno::EINVAL)?;
+    Ok((pins, Some(sha384)))
+}
+
+/// Read optional root-only Stage 0 ESP `/boot/publisher-pins.json` directly from the opened ESP.
+pub async fn read_esp_publisher_pins_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+) -> vfs::Result<Vec<image::PublisherPin>> {
+    read_esp_publisher_pins_with_digest_fs(esp)
+        .await
+        .map(|(pins, _)| pins)
 }
 
 /// Verify buffered ESP sidecars strictly 1-to-1 against `policy.extra_sidecars` (exact ordered
@@ -1835,6 +1862,55 @@ pub async fn mount_extra_ro_tmpfs(
         backing,
         None,
         "tmpfs:extra",
+        target,
+        flags,
+        locked,
+        None,
+    )
+    .await
+}
+
+/// Mount a writable `tmpfs` carrier (`0755 root:root`, `MS_NOSUID | MS_NODEV`) at `target`
+/// (e.g. `"/mnt"` or `"/sysroot/mnt"`), pre-creating `local`, `shared`, `public`, and `sysroots`
+/// submount directories inside that `tmpfs` so submounts and `sysrootctl attach` succeed on
+/// strictly read-only `/` (`#1338` #2).
+pub async fn mount_writable_mnt_tmpfs(
+    vfs: &Vfs,
+    target: &str,
+    fs_label: &str,
+    clock: Box<dyn Fn() -> (u64, u32)>,
+) -> vfs::Result<vfs::MountId> {
+    let sys_ns = vfs.system_namespace();
+    let mut cred = Cred::root();
+    cred.umask = 0;
+    let mnt_fs = Rc::new(vfs::memfs::MemFs::new(
+        abi::fs::FsId(format!("tmpfs:{fs_label}")),
+        90,
+        0,
+        0,
+        0o755,
+        clock,
+    ));
+    let root_h = mnt_fs.root();
+    for sub in ["local", "shared", "public", "sysroots"] {
+        let _ = mnt_fs.mkdir(&cred, &root_h, sub, 0o755).await?;
+    }
+    let backing = Rc::new(vfs::MountBacking::new(
+        mnt_fs as Rc<dyn Filesystem>,
+        vfs::FsType::TmpFs,
+    ));
+    let flags = vfs::MountFlags {
+        nosuid: true,
+        nodev: true,
+        ..vfs::MountFlags::default()
+    };
+    let locked = abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV;
+    vfs.mount_on_namespace(
+        &sys_ns,
+        &cred,
+        backing,
+        None,
+        "tmpfs",
         target,
         flags,
         locked,
@@ -3570,17 +3646,22 @@ pub fn validate_fstab_entry_against_policy(
         return Err(Errno::EPERM);
     }
 
-    // Under `systemd.volatile=yes`, disallow persistent read-write mounts over `/var` or `/etc`.
+    // Under `systemd.volatile=yes`, disallow persistent read-write mounts over `/var`, `/etc`,
+    // `/home`, or `/root` (`H4`).
     // R2-H9 (#134): For `MS_BIND` mounts, `entry.vfstype` is ignored by the mount layer, so NEVER
-    // allow a spoofed `vfstype == "tmpfs"` on a bind mount under volatile `/var`/`/etc`; only an
+    // allow a spoofed `vfstype == "tmpfs"` on a bind mount under volatile state paths; only an
     // explicit read-only bind (enforced post-bind with `MS_BIND | MS_REMOUNT | MS_RDONLY`) with
-    // `vfstype` of `"none"` or `"auto"` may target volatile `/var`.
+    // `vfstype` of `"none"` or `"auto"` may target volatile state directories.
     let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
     if policy.is_some_and(|p| p.volatile_mode)
         && (norm_target == "/var"
             || norm_target.starts_with("/var/")
             || norm_target == "/etc"
-            || norm_target.starts_with("/etc/"))
+            || norm_target.starts_with("/etc/")
+            || norm_target == "/home"
+            || norm_target.starts_with("/home/")
+            || norm_target == "/root"
+            || norm_target.starts_with("/root/"))
     {
         if is_bind {
             if !matches!(entry.vfstype.as_str(), "none" | "auto")
@@ -6722,6 +6803,8 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         assert!(check("tmpfs /mnt/scratch tmpfs rw,nodev,nosuid 0 0").is_ok());
         assert!(check("/dev/mapper/vault0 /mnt/vault cowfs rw,nodev,nosuid 0 0").is_ok());
         assert!(check("tmpfs /var tmpfs rw,nodev,nosuid 0 0").is_ok());
+        assert!(check("tmpfs /home tmpfs rw,nodev,nosuid 0 0").is_ok());
+        assert!(check("tmpfs /root tmpfs rw,nodev,nosuid 0 0").is_ok());
         assert!(check("remote:volume:v1 /mnt/rem cowfs rw,_netdev 0 0").is_ok());
 
         // Reject shadowing/remounting locked system paths & traversal!
@@ -6749,6 +6832,10 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             "remote:volume:v1 /mnt/rem cowfs rw 0 0", // missing _netdev
             "cloud-public /mnt/pub sharefs ro 0 0", // missing _netdev
             "/dev/mapper/vault0 /var cowfs rw 0 0", // RW non-tmpfs /var under systemd.volatile=yes
+            "/dev/mapper/vault0 /home cowfs rw 0 0", // H4: RW persistent /home under systemd.volatile=yes
+            "/dev/mapper/vault0 /home/alice cowfs rw 0 0", // H4: RW persistent /home subdir under volatile
+            "/dev/mapper/vault0 /root cowfs rw 0 0", // H4: RW persistent /root under systemd.volatile=yes
+            "/mnt/evil /home none bind 0 0", // H4: RW bind mount onto volatile /home
         ] {
             assert_eq!(
                 check(bad).unwrap_err(),

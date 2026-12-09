@@ -4545,3 +4545,1822 @@ fn phase4_homed_luks2_activation_userdb_and_security_rejections() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn phase4_r2_mnt_writable_tmpfs_on_ro_root_and_b9_h9_legacy_cutover() {
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_025_000);
+
+    // 1. Live `#1338` #2: Stage 2 on strictly RO `/` MUST mount writable `tmpfs` (`0755 root:root`,
+    //    `nosuid,nodev`) at `/mnt` with pre-created `local`, `shared`, `public`, `sysroots` so
+    //    `sysrootctl attach` creating `/mnt/sysroots/<org>/<ns>/<slug>` succeeds while `/` is EROFS!
+    let mut boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-mnt",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || "vol-p4-r2-legacy".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(boot.stage(), BootStage::Stage2);
+    let legacy_vol = boot.mounted_root().unwrap().volume_uuid.clone();
+    assert_eq!(legacy_vol, "vol-p4-r2-legacy");
+
+    let mnt_sfs = vfs::now_or_never(boot.vfs().statfs(1, vfs::StartAnchor::Root, "/mnt"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mnt_sfs.f_type,
+        vfs::FsType::TmpFs.magic(),
+        "/mnt must be mounted on a writable tmpfs"
+    );
+    let mnt_st = vfs::now_or_never(boot.stat_sudo("/mnt", false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(mnt_st.uid, 0);
+    assert_eq!(mnt_st.gid, 0);
+    assert_eq!(mnt_st.mode & 0o7777, 0o755);
+    for sub in ["/mnt/local", "/mnt/shared", "/mnt/public", "/mnt/sysroots"] {
+        let st = vfs::now_or_never(boot.stat_sudo(sub, false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.kind(), abi::S_IFDIR, "missing {sub} in /mnt tmpfs");
+    }
+    for dir in [
+        "/mnt/sysroots/acme",
+        "/mnt/sysroots/acme/prod",
+        "/mnt/sysroots/acme/prod/app",
+    ] {
+        vfs::now_or_never(boot.mkdir_sudo(dir, 0o755))
+            .unwrap()
+            .unwrap();
+    }
+    // `/` itself MUST remain strictly read-only (`EROFS`).
+    assert_eq!(
+        vfs::now_or_never(boot.write_file_sudo("/ro-root-probe", b"nope", 0o644))
+            .unwrap()
+            .unwrap_err(),
+        Errno::EROFS
+    );
+    // `B9`: In `Stage2`, `recovery_reset_legacy_root` MUST be rejected (`EPERM`).
+    assert_eq!(
+        vfs::now_or_never(boot.recovery_reset_legacy_root(&legacy_vol))
+            .unwrap()
+            .unwrap_err(),
+        Errno::EPERM
+    );
+
+    let _ = vfs::now_or_never(boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(boot);
+
+    // 2. Seed an unrelated persistent volume AND downgrade `legacy_vol` by clearing its
+    //    `trusted.cowfs.layout` xattr so it triggers `AmutableLegacyEtcResetRequired`.
+    let unrelated_vol = VolumeId("vol-unrelated-keep".into());
+    vfs::now_or_never(cowfs::CowFs::format_volume(
+        head.as_ref(),
+        pack.as_ref(),
+        unrelated_vol.clone(),
+        0,
+        0,
+        0o755,
+        clk(),
+    ))
+    .unwrap()
+    .unwrap();
+    {
+        let root_fs = vfs::now_or_never(cowfs::CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            VolumeId(legacy_vol.clone()),
+            cowfs::CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(root_fs.removexattr(
+            &vfs::Cred::root(),
+            &root_fs.root(),
+            abi::volume::XATTR_COWFS_LAYOUT_VERSION,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(root_fs.close_clean()).unwrap().unwrap();
+    }
+
+    let legacy_profile = BootProfile {
+        root: RootSpec::CowFs {
+            volume_uuid: Some(legacy_vol.clone()),
+            writer_mode: BootWriterMode::Exclusive,
+        },
+        default_user: "user".into(),
+        ..BootProfile::default()
+    };
+    let mut rec_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-cutover",
+        legacy_profile,
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not auto-provision while in legacy recovery"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_boot.stage(), BootStage::Stage1Recovery);
+    assert!(matches!(
+        rec_boot.recovery().unwrap().reason,
+        RecoveryReason::AmutableLegacyEtcResetRequired { .. }
+    ));
+
+    // 3. `B9`: Reject arbitrary volume deletion (`EPERM`) and ESP deletion (`EINVAL`)!
+    assert_eq!(
+        vfs::now_or_never(rec_boot.recovery_reset_legacy_root("vol-unrelated-keep"))
+            .unwrap()
+            .unwrap_err(),
+        Errno::EPERM,
+        "must reject deleting unrelated volume in legacy recovery"
+    );
+    assert!(
+        vfs::now_or_never(head.read_head(&unrelated_vol))
+            .unwrap()
+            .is_ok(),
+        "unrelated volume must remain untouched"
+    );
+    assert_eq!(
+        vfs::now_or_never(rec_boot.recovery_reset_legacy_root(abi::boot::ESP_VOLUME_ID))
+            .unwrap()
+            .unwrap_err(),
+        Errno::EINVAL,
+        "must reject deleting ESP volume"
+    );
+
+    // 4. `B9` + `H9`: Reset exact failing legacy volume -> deletes `legacy_vol`, resets
+    //    `boot_profile.default_user == "root"` and `volume_uuid == None`, resets ESP `os-local.conf`
+    //    to `UUID=auto`, and immediately re-boots into Stage 2 (matching `OfflineBootRuntime::reset_legacy_root_volume`)!
+    vfs::now_or_never(rec_boot.recovery_reset_legacy_root(&legacy_vol))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        vfs::now_or_never(head.read_head(&VolumeId(legacy_vol.clone())))
+            .unwrap()
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+    assert!(
+        vfs::now_or_never(head.read_head(&unrelated_vol))
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(rec_boot.boot_profile().default_user, "root");
+    assert_eq!(
+        rec_boot.boot_profile().root,
+        RootSpec::CowFs {
+            volume_uuid: None,
+            writer_mode: BootWriterMode::Exclusive,
+        }
+    );
+    // Exact `OfflineBootRuntime::reset_legacy_root_volume` continuation on the SAME runtime!
+    let next_stage = vfs::now_or_never(
+        rec_boot.prepare_cowfs_root(|| "vol-p4-r2-fresh-root".to_string()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(next_stage, BootStage::Stage1);
+    vfs::now_or_never(rec_boot.switch_root(
+        1,
+        "/sysroot",
+        "/sbin/init",
+        &["/sbin/init".to_string()],
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_boot.stage(), BootStage::Stage2);
+    assert_eq!(
+        rec_boot.mounted_root().unwrap().volume_uuid,
+        "vol-p4-r2-fresh-root"
+    );
+    // ESP `os-local.conf` was reset to `root=cowfs:UUID=auto` (never stuck on `legacy_vol`).
+    let loader_entry = String::from_utf8(
+        vfs::now_or_never(rec_boot.read_file("/boot/loader/entries/os-local.conf"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!loader_entry.contains(&legacy_vol));
+    assert!(loader_entry.contains("root=cowfs:UUID=auto"));
+
+    let _ = vfs::now_or_never(rec_boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
+    use abi::homed::{
+        HOMED_LUKS_CIPHER, HOMED_LUKS_VOLUME_KEY_SIZE, HOMED_RECORD_FORMAT, HOMED_RECORD_VERSION,
+        HOMED_SIG_ALG_ML_DSA_87, HOMED_USERDB_PASSWD, HomedExportReq, HomedImportReq,
+        HomedPasswdReq, HomedPrivileged, HomedRecord, HomedSignature, HomedSignerKey,
+        HomedStorage, HomedUpdateReq, SignedHomedRecord, encode_homed_privileged,
+    };
+    use os_client_kernel::homed_bridge::{
+        activate_homed_user_in_namespaces, activate_homed_user_local, create_homed_user_local,
+        deactivate_homed_user_core, deactivate_homed_user_with_namespaces,
+        enroll_homed_signer_core, export_homed_user_core, import_homed_user_local,
+        passwd_homed_user_core, update_homed_user_core,
+    };
+
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_026_000);
+
+    let mut boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-homed",
+        BootProfile::default(),
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || "vol-p4-r2-homed".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(boot.stage(), BootStage::Stage2);
+
+    // Enroll trusted ML-DSA-87 signer (`seed = [0x11; 32]`).
+    let trusted_seed = [0x11u8; image::ML_DSA_87_SEED_LEN];
+    let trusted_pk = image::mldsa87_public_key_from_seed(&trusted_seed);
+    let trusted_kid = image::key_id_hex(HOMED_SIG_ALG_ML_DSA_87, &trusted_pk);
+    let signer_key = HomedSignerKey {
+        key_id: trusted_kid.clone(),
+        alg: HOMED_SIG_ALG_ML_DSA_87.into(),
+        public_key_b64: image::b64url_encode(&trusted_pk),
+        label: Some("r2-homed-admin".into()),
+        revoked: false,
+    };
+    vfs::now_or_never(enroll_homed_signer_core(
+        boot.vfs(),
+        boot.homed_state(),
+        &signer_key,
+    ))
+    .unwrap()
+    .unwrap();
+
+    let old_pass = "alice-luks2-passphrase-123";
+    let new_pass = "alice-rotated-passphrase-456";
+    let old_priv = HomedPrivileged {
+        hashed_password: vec![kernel::accounts::hash_password(old_pass, [0xAAu8; 16])],
+    };
+    let new_priv = HomedPrivileged {
+        hashed_password: vec![kernel::accounts::hash_password(new_pass, [0xBBu8; 16])],
+    };
+    let old_sha = image::digest(&encode_homed_privileged(&old_priv).unwrap());
+    let new_sha = image::digest(&encode_homed_privileged(&new_priv).unwrap());
+
+    let mk_alice_rec = |rev: u64, ts: u64, real_name: &str, member_of: Vec<&str>, sha: &str| {
+        HomedRecord {
+            format: HOMED_RECORD_FORMAT.into(),
+            version: HOMED_RECORD_VERSION,
+            user_name: "alice".into(),
+            uid: 60_001,
+            gid: 60_001,
+            real_name: real_name.into(),
+            home_directory: "/home/alice".into(),
+            shell: "/bin/sh".into(),
+            member_of: member_of.into_iter().map(str::to_string).collect(),
+            environment: Vec::new(),
+            quota_bytes: None,
+            storage: HomedStorage::Luks2 {
+                image_path: "/home/alice.home".into(),
+                luks_uuid: "11111111-2222-3333-4444-555555555555".into(),
+                luks_cipher: HOMED_LUKS_CIPHER.into(),
+                luks_volume_key_size: HOMED_LUKS_VOLUME_KEY_SIZE,
+            },
+            pqc_pubkey_b64: None,
+            revision: rev,
+            last_change_usec: ts,
+            privileged_hash_sha384: sha.into(),
+        }
+    };
+    let mk_signed = |record: HomedRecord, sig_b64: &str, priv_opt: Option<HomedPrivileged>| {
+        SignedHomedRecord {
+            record,
+            signature: HomedSignature {
+                alg: HOMED_SIG_ALG_ML_DSA_87.into(),
+                signer_key_id: trusted_kid.clone(),
+                sig_b64: sig_b64.into(),
+            },
+            privileged: priv_opt,
+        }
+    };
+
+    let alice_r1 = mk_signed(
+        mk_alice_rec(1, 1_735_000_000_000_000, "Alice Homed", vec!["wheel"], &old_sha),
+        common::homed_vectors::ALICE_REV1_SIG_B64,
+        Some(old_priv.clone()),
+    );
+    let alice_r2_newpw = mk_signed(
+        mk_alice_rec(2, 1_735_000_002_000_000, "Alice Homed", vec!["wheel"], &new_sha),
+        common::homed_vectors::ALICE_REV2_NEWPW_SIG_B64,
+        Some(new_priv.clone()),
+    );
+    let alice_r2_meta = mk_signed(
+        mk_alice_rec(
+            2,
+            1_735_000_002_000_000,
+            "Alice Mutated",
+            vec!["wheel", "adm"],
+            &new_sha,
+        ),
+        common::homed_vectors::ALICE_REV2_MUTATED_META_SIG_B64,
+        Some(new_priv.clone()),
+    );
+    let alice_r3_name = mk_signed(
+        mk_alice_rec(3, 1_735_000_003_000_000, "Alice Updated", vec!["wheel"], &new_sha),
+        common::homed_vectors::ALICE_REV3_UPDATED_NAME_SIG_B64,
+        None,
+    );
+    let alice_r4_inactive = mk_signed(
+        mk_alice_rec(4, 1_735_000_004_000_000, "Alice Inactive", vec!["wheel"], &new_sha),
+        common::homed_vectors::ALICE_REV4_INACTIVE_SIG_B64,
+        None,
+    );
+
+    // Create `alice`, write a sentinel file inside `/home/alice`, and deactivate so we can test
+    // multi-namespace activation/deactivation propagation (`H1`).
+    vfs::now_or_never(create_homed_user_local(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        &alice_r1,
+        old_pass.as_bytes(),
+        Some(4 * 1024 * 1024),
+        true,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(boot.write_file_sudo(
+        "/home/alice/secret.txt",
+        b"encrypted-home-data\n",
+        0o600,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(deactivate_homed_user_core(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        "alice",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+
+    // 1. `H1`: Clone a separate session mount namespace (`sess_pid = 42`), propagate `/home/alice`
+    //    activation into BOTH `sys_ns` and `sess_ns`, verify `EBUSY` when ONLY `sess_pid` holds an
+    //    open FD in `sess_ns`, and verify clean unmount from BOTH namespaces once closed!
+    let sess_pid = 42u32;
+    boot.vfs()
+        .fork_process(1, sess_pid, abi::contract::unshare_flags::CLONE_NEWNS)
+        .unwrap();
+    let sess_ns = boot.vfs().process_namespace(sess_pid).unwrap();
+    vfs::now_or_never(activate_homed_user_in_namespaces(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        &[Rc::clone(&sess_ns)],
+        "alice",
+        Some(old_pass.as_bytes()),
+    ))
+    .unwrap()
+    .unwrap();
+
+    let sess_fd = vfs::now_or_never(boot.vfs().openat(
+        sess_pid,
+        vfs::StartAnchor::Root,
+        "/home/alice/secret.txt",
+        abi::O_RDONLY,
+        0,
+    ))
+    .unwrap()
+    .unwrap();
+    let mut sess_buf = [0u8; 64];
+    let n = vfs::now_or_never(boot.vfs().pread(sess_pid, sess_fd, &mut sess_buf, 0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&sess_buf[..n], b"encrypted-home-data\n");
+
+    // Deactivation MUST fail `EBUSY` while `sess_pid` holds open FD in cloned `sess_ns`,
+    // leaving `/home/alice` mounted in BOTH namespaces and `dm_reg` intact!
+    assert_eq!(
+        vfs::now_or_never(deactivate_homed_user_with_namespaces(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            &[Rc::clone(&sess_ns)],
+            "alice",
+            false,
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EBUSY
+    );
+    assert!(boot.dm_reg().get_device("home-alice").is_some());
+    assert_eq!(
+        vfs::now_or_never(boot.read_file_sudo("/home/alice/secret.txt"))
+            .unwrap()
+            .unwrap(),
+        b"encrypted-home-data\n"
+    );
+
+    vfs::now_or_never(boot.vfs().close(sess_pid, sess_fd))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(deactivate_homed_user_with_namespaces(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        &[Rc::clone(&sess_ns)],
+        "alice",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(boot.dm_reg().get_device("home-alice").is_none());
+    assert_eq!(
+        vfs::now_or_never(boot.vfs().openat(
+            sess_pid,
+            vfs::StartAnchor::Root,
+            "/home/alice/secret.txt",
+            abi::O_RDONLY,
+            0,
+        ))
+        .unwrap()
+        .unwrap_err(),
+        Errno::ENOENT
+    );
+
+    // 2. `B4` + `B2` (`passwd_homed_user_core`): authorization, non-password metadata lock,
+    //    old-pw check, monotonic revision, LUKS2 failure rollback, and self-service rotation!
+    vfs::now_or_never(activate_homed_user_local(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        "alice",
+        Some(old_pass.as_bytes()),
+    ))
+    .unwrap()
+    .unwrap();
+
+    // Unrelated non-root caller (`60002`) -> `EPERM`!
+    assert_eq!(
+        vfs::now_or_never(passwd_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            60_002,
+            HomedPasswdReq {
+                user_name: "alice".into(),
+                old_passphrase: old_pass.into(),
+                new_passphrase: new_pass.into(),
+                signed_record: alice_r2_newpw.clone(),
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EPERM
+    );
+    // Self-service caller (`60001`) mutating `real_name`/`member_of` -> `EPERM`!
+    assert_eq!(
+        vfs::now_or_never(passwd_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            60_001,
+            HomedPasswdReq {
+                user_name: "alice".into(),
+                old_passphrase: old_pass.into(),
+                new_passphrase: new_pass.into(),
+                signed_record: alice_r2_meta,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EPERM
+    );
+    // Wrong old passphrase -> `EACCES`!
+    assert_eq!(
+        vfs::now_or_never(passwd_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            60_001,
+            HomedPasswdReq {
+                user_name: "alice".into(),
+                old_passphrase: "wrong-old-passphrase".into(),
+                new_passphrase: new_pass.into(),
+                signed_record: alice_r2_newpw.clone(),
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    // Non-monotonic revision (`revision == 1 <= 1`) -> `EACCES`!
+    assert_eq!(
+        vfs::now_or_never(passwd_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            60_001,
+            HomedPasswdReq {
+                user_name: "alice".into(),
+                old_passphrase: old_pass.into(),
+                new_passphrase: old_pass.into(),
+                signed_record: alice_r1.clone(),
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    // Simulated LUKS2 write failure -> rolls back `~/.identity` + commits so `revision == 1` stays intact!
+    vfs::now_or_never(boot.vfs().renameat(
+        1,
+        vfs::StartAnchor::Root,
+        "/home/alice.home",
+        vfs::StartAnchor::Root,
+        "/home/alice.home.tmp-hide",
+        vfs::RenameFlags::empty(),
+    ))
+    .unwrap()
+    .unwrap();
+    let failed_pw = vfs::now_or_never(passwd_homed_user_core(
+        boot.vfs(),
+        boot.homed_state(),
+        60_001,
+        HomedPasswdReq {
+            user_name: "alice".into(),
+            old_passphrase: old_pass.into(),
+            new_passphrase: new_pass.into(),
+            signed_record: alice_r2_newpw.clone(),
+        },
+    ))
+    .unwrap();
+    assert!(failed_pw.is_err());
+    vfs::now_or_never(boot.vfs().renameat(
+        1,
+        vfs::StartAnchor::Root,
+        "/home/alice.home.tmp-hide",
+        vfs::StartAnchor::Root,
+        "/home/alice.home",
+        vfs::RenameFlags::empty(),
+    ))
+    .unwrap()
+    .unwrap();
+    let rolled_back_id: SignedHomedRecord = serde_json::from_slice(
+        &vfs::now_or_never(boot.read_file_sudo("/home/alice/.identity"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rolled_back_id.record.revision, 1,
+        "LUKS2 failure must roll back ~/.identity to revision 1"
+    );
+
+    // Self-service `caller_uid == 60001` rotates `rev 1 -> 2` cleanly!
+    let (rot_uid, rot_resp) = vfs::now_or_never(passwd_homed_user_core(
+        boot.vfs(),
+        boot.homed_state(),
+        60_001,
+        HomedPasswdReq {
+            user_name: "alice".into(),
+            old_passphrase: old_pass.into(),
+            new_passphrase: new_pass.into(),
+            signed_record: alice_r2_newpw,
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(rot_uid, 60_001);
+    assert_eq!(rot_resp.revision, 2);
+
+    // Deactivate: old passphrase MUST now fail `EACCES`, new passphrase MUST activate cleanly!
+    vfs::now_or_never(deactivate_homed_user_core(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        "alice",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        vfs::now_or_never(activate_homed_user_local(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            "alice",
+            Some(old_pass.as_bytes()),
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    vfs::now_or_never(activate_homed_user_local(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        "alice",
+        Some(new_pass.as_bytes()),
+    ))
+    .unwrap()
+    .unwrap();
+
+    // 3. `B2` (`update_homed_user_core`): active rollback on LUKS2 error, active success `rev 2 -> 3`,
+    //    and inactive LUKS2 user rejected with `EBUSY`!
+    vfs::now_or_never(boot.vfs().renameat(
+        1,
+        vfs::StartAnchor::Root,
+        "/home/alice.home",
+        vfs::StartAnchor::Root,
+        "/home/alice.home.tmp-hide",
+        vfs::RenameFlags::empty(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(
+        vfs::now_or_never(update_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            HomedUpdateReq {
+                signed_record: alice_r3_name.clone(),
+            },
+        ))
+        .unwrap()
+        .is_err()
+    );
+    vfs::now_or_never(boot.vfs().renameat(
+        1,
+        vfs::StartAnchor::Root,
+        "/home/alice.home.tmp-hide",
+        vfs::StartAnchor::Root,
+        "/home/alice.home",
+        vfs::RenameFlags::empty(),
+    ))
+    .unwrap()
+    .unwrap();
+    let rolled_back_id2: SignedHomedRecord = serde_json::from_slice(
+        &vfs::now_or_never(boot.read_file_sudo("/home/alice/.identity"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rolled_back_id2.record.revision, 2);
+
+    let upd = vfs::now_or_never(update_homed_user_core(
+        boot.vfs(),
+        boot.homed_state(),
+        HomedUpdateReq {
+            signed_record: alice_r3_name,
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(upd.user.revision, 3);
+    let userdb_after_upd = String::from_utf8(
+        vfs::now_or_never(boot.read_file(HOMED_USERDB_PASSWD))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(userdb_after_upd.contains("Alice Updated"));
+
+    vfs::now_or_never(deactivate_homed_user_core(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        "alice",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+    // Inactive LUKS2 user `HOMED_IOC_UPDATE` MUST fail closed with `EBUSY`!
+    assert_eq!(
+        vfs::now_or_never(update_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            HomedUpdateReq {
+                signed_record: alice_r4_inactive,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EBUSY
+    );
+
+    // 4. `H6` (`export_homed_user_core` & `import_homed_user_local`): atomic temp+fsync+rename export,
+    //    and TOCTOU-free copy-first validation on import (alignment, symlink, LUKS2 UUID mismatch,
+    //    NOREPLACE collision, and successful import+activate)!
+    let exp = vfs::now_or_never(export_homed_user_core(
+        boot.vfs(),
+        boot.homed_state(),
+        HomedExportReq {
+            user_name: "alice".into(),
+            dest_path: "/var/alice-export.home".into(),
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(exp.bytes_written, 4 * 1024 * 1024);
+    let exp_bytes = vfs::now_or_never(boot.read_file_sudo("/var/alice-export.home"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exp.sha384, image::digest(&exp_bytes));
+
+    // Reject out-of-bounds source (`4097` B -> `EFBIG`) AND in-bounds non-4096-aligned source
+    // (`2 MiB + 1` B -> `EINVAL`), leaving zero leftover temp files in `/home`.
+    vfs::now_or_never(boot.write_file_sudo("/var/too-small.home", &vec![0u8; 4097], 0o600))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        vfs::now_or_never(import_homed_user_local(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            &[],
+            HomedImportReq {
+                src_path: "/var/too-small.home".into(),
+                overwrite: false,
+                activate: false,
+                passphrase: None,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EFBIG
+    );
+    vfs::now_or_never(boot.write_file_sudo(
+        "/var/unaligned.home",
+        &vec![0u8; 2 * 1024 * 1024 + 1],
+        0o600,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        vfs::now_or_never(import_homed_user_local(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            &[],
+            HomedImportReq {
+                src_path: "/var/unaligned.home".into(),
+                overwrite: false,
+                activate: false,
+                passphrase: None,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EINVAL
+    );
+    let home_entries = vfs::now_or_never(boot.vfs().readdir(1, vfs::StartAnchor::Root, "/home"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !home_entries.iter().any(|e| e.name.starts_with(".import.")),
+        "failed import must unlink temp file"
+    );
+
+    // Reject symlink source with `ELOOP`.
+    vfs::now_or_never(boot.vfs().symlinkat(
+        1,
+        "/var/alice-export.home",
+        vfs::StartAnchor::Root,
+        "/var/alice-link.home",
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        vfs::now_or_never(import_homed_user_local(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            &[],
+            HomedImportReq {
+                src_path: "/var/alice-link.home".into(),
+                overwrite: false,
+                activate: false,
+                passphrase: None,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::ELOOP
+    );
+
+    // Reject LUKS2 header `luks_uuid` mismatch against signed token (`EACCES`)!
+    {
+        let mut mismatch_img = exp_bytes.clone();
+        let info = {
+            let mut cur = std::io::Cursor::new(&mismatch_img);
+            os_luks2::inspect_from_reader(&mut cur).unwrap()
+        };
+        let data_off = info.data_offset as usize;
+        let charlie_rec = HomedRecord {
+            format: HOMED_RECORD_FORMAT.into(),
+            version: HOMED_RECORD_VERSION,
+            user_name: "charlie".into(),
+            uid: 60_003,
+            gid: 60_003,
+            real_name: "Charlie Mismatch".into(),
+            home_directory: "/home/charlie".into(),
+            shell: "/bin/sh".into(),
+            member_of: Vec::new(),
+            environment: Vec::new(),
+            quota_bytes: None,
+            storage: HomedStorage::Luks2 {
+                image_path: "/home/charlie.home".into(),
+                luks_uuid: "99999999-8888-7777-6666-555555555555".into(),
+                luks_cipher: HOMED_LUKS_CIPHER.into(),
+                luks_volume_key_size: HOMED_LUKS_VOLUME_KEY_SIZE,
+            },
+            pqc_pubkey_b64: None,
+            revision: 1,
+            last_change_usec: 1_735_000_000_000_000,
+            privileged_hash_sha384: old_sha,
+        };
+        let tok_val = serde_json::json!({
+            "type": HOMED_RECORD_FORMAT,
+            "keyslots": [],
+            "record": charlie_rec,
+            "signature": HomedSignature {
+                alg: HOMED_SIG_ALG_ML_DSA_87.into(),
+                signer_key_id: trusted_kid,
+                sig_b64: common::homed_vectors::CHARLIE_WRONG_UUID_SIG_B64.into(),
+            },
+        });
+        let mut cur = std::io::Cursor::new(&mut mismatch_img[..data_off]);
+        os_luks2::write_token(&mut cur, "0", tok_val).unwrap();
+        vfs::now_or_never(boot.write_file_sudo("/var/charlie-mismatch.home", &mismatch_img, 0o600))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vfs::now_or_never(import_homed_user_local(
+                boot.vfs(),
+                boot.dm_reg(),
+                boot.homed_state(),
+                &[],
+                HomedImportReq {
+                    src_path: "/var/charlie-mismatch.home".into(),
+                    overwrite: false,
+                    activate: false,
+                    passphrase: None,
+                },
+            ))
+            .unwrap()
+            .unwrap_err()
+            .errno,
+            Errno::EACCES
+        );
+    }
+
+    // Reject colliding `/home/alice.home` when `overwrite == false` (`EEXIST`).
+    assert_eq!(
+        vfs::now_or_never(import_homed_user_local(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            &[],
+            HomedImportReq {
+                src_path: "/var/alice-export.home".into(),
+                overwrite: false,
+                activate: false,
+                passphrase: None,
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EEXIST
+    );
+
+    // Unlink `/home/alice.home`, import + activate cleanly -> restores `/home/alice/secret.txt`!
+    vfs::now_or_never(boot.vfs().unlinkat(
+        1,
+        vfs::StartAnchor::Root,
+        "/home/alice.home",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+    let imp = vfs::now_or_never(import_homed_user_local(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        &[],
+        HomedImportReq {
+            src_path: "/var/alice-export.home".into(),
+            overwrite: false,
+            activate: true,
+            passphrase: Some(new_pass.into()),
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(imp.user.user_name, "alice");
+    assert_eq!(imp.user.revision, 3);
+    assert_eq!(
+        vfs::now_or_never(boot.read_file_sudo("/home/alice/secret.txt"))
+            .unwrap()
+            .unwrap(),
+        b"encrypted-home-data\n"
+    );
+
+    // 5. `H2`: Tamper `~/.identity` mode to `0o644` inside encrypted `CowFs`, commit & deactivate ->
+    //    pre-mount verification MUST fail closed (`EACCES`) BEFORE mounting `/home/alice` into VFS!
+    {
+        let id_fd = vfs::now_or_never(boot.vfs().openat(
+            1,
+            vfs::StartAnchor::Root,
+            "/home/alice/.identity",
+            abi::O_RDWR | abi::O_NOFOLLOW,
+            0,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(boot.vfs().fsetattr(
+            1,
+            id_fd,
+            &vfs::SetAttr {
+                mode: Some(0o644),
+                ..vfs::SetAttr::default()
+            },
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(boot.vfs().close(1, id_fd))
+            .unwrap()
+            .unwrap();
+    }
+    vfs::now_or_never(deactivate_homed_user_core(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        "alice",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+    let home_dir_dev = vfs::now_or_never(boot.stat_sudo("/home", false))
+        .unwrap()
+        .unwrap()
+        .dev;
+    assert_eq!(
+        vfs::now_or_never(activate_homed_user_local(
+            boot.vfs(),
+            boot.dm_reg(),
+            boot.homed_state(),
+            "alice",
+            Some(new_pass.as_bytes()),
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    assert!(boot.dm_reg().get_device("home-alice").is_none());
+    if let Ok(alice_st) = vfs::now_or_never(boot.stat_sudo("/home/alice", false)).unwrap() {
+        assert_eq!(
+            alice_st.dev, home_dir_dev,
+            "failed pre-mount verification must never attach a mount at /home/alice"
+        );
+    }
+
+    let _ = vfs::now_or_never(boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
+    use abi::ext_ctl::{ExtensionClass, ExtensionScope};
+    use abi::homed::{HOMED_SIG_ALG_ML_DSA_87, HomedSignerKey};
+    use cowfs::archive_pack::{
+        CowPackEntry, CowPackEntryKind, CowPackOptions, pack_entries_to_cowpack_vec,
+    };
+    use image::{CatalogDdiManifestV4, CatalogScope, DdiKind, PublisherPin};
+    use os_client_kernel::ext_bridge::{
+        build_hierarchy_overlay, list_extensions_core, load_effective_publisher_pins,
+        merge_or_refresh_extensions_in_namespaces, unmerge_extensions_in_namespaces,
+        validate_extension_tree,
+    };
+    use os_client_kernel::homed_bridge::{
+        enroll_homed_signer_core, enroll_homed_signer_volatile_checked,
+    };
+
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_027_000);
+    let now_u64 = 1_735_027_000u64;
+
+    // 1. `H8`: `validate_extension_tree` rejects SUID/SGID, non-0:0 char device, FIFO, socket,
+    //    and `/opt/private` whiteout; `build_hierarchy_overlay("/usr"|"/opt")` enforces `MS_NOSUID`!
+    struct VecReader(Vec<u8>);
+    impl cowtree::archive::ArchiveReader for VecReader {
+        fn size(&self) -> BoxFuture<'_, u64> {
+            let n = self.0.len() as u64;
+            Box::pin(async move { Ok(n) })
+        }
+        fn read_at<'a>(&'a self, offset: u64, len: usize) -> BoxFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                let s = offset as usize;
+                Ok(self.0[s..s + len].to_vec())
+            })
+        }
+    }
+    let mk_file = |path: &str, mode: u16, data: &[u8]| CowPackEntry {
+        path: path.into(),
+        kind: CowPackEntryKind::File(data.to_vec()),
+        mode,
+        uid: 0,
+        gid: 0,
+        mtime: Timespec { sec: 0, nsec: 0 },
+        xattrs: BTreeMap::new(),
+    };
+    let mut bad_cases: Vec<(&str, ExtensionClass, Vec<CowPackEntry>)> = vec![
+        (
+            "suid",
+            ExtensionClass::Sysext,
+            vec![mk_file("usr/bin/suid-tool", 0o4755, WASM_STUB)],
+        ),
+        (
+            "sgid",
+            ExtensionClass::Sysext,
+            vec![mk_file("usr/bin/sgid-tool", 0o2755, WASM_STUB)],
+        ),
+        (
+            "opt-private-whiteout",
+            ExtensionClass::Sysext,
+            vec![CowPackEntry {
+                path: "opt/private".into(),
+                kind: CowPackEntryKind::Whiteout,
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                mtime: Timespec { sec: 0, nsec: 0 },
+                xattrs: BTreeMap::new(),
+            }],
+        ),
+        (
+            "opt-private-child-whiteout",
+            ExtensionClass::Sysext,
+            vec![CowPackEntry {
+                path: "opt/private/wipe".into(),
+                kind: CowPackEntryKind::Whiteout,
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                mtime: Timespec { sec: 0, nsec: 0 },
+                xattrs: BTreeMap::new(),
+            }],
+        ),
+    ];
+    for (label, cls, entries) in bad_cases.drain(..) {
+        let (raw, _) = pack_entries_to_cowpack_vec(&entries, &CowPackOptions::default()).unwrap();
+        let fs = vfs::now_or_never(cowfs::archive_pack::open_archive_cowfs(
+            Rc::new(VecReader(raw)),
+            "h8-bad-ext".into(),
+            cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(
+            vfs::now_or_never(validate_extension_tree(&fs, cls))
+                .unwrap()
+                .is_err(),
+            "H8: forbidden extension entry '{label}' must fail validation"
+        );
+    }
+    // Also verify non-`0:0` CharDevice and Socket nodes are rejected by `validate_extension_tree`.
+    {
+        let mut rc = vfs::Cred::root();
+        rc.umask = 0;
+        let chr_fs = vfs::fs::memfs::MemFs::new(
+            vfs::FsId("h8-chr".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(move || (now_u64, 0)),
+        );
+        let usr_e = vfs::now_or_never(chr_fs.mkdir(&rc, &chr_fs.root(), "usr", 0o755))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(chr_fs.mknod(&rc, &usr_e.handle, "bad-chr", 0o600, "1:3"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            vfs::now_or_never(validate_extension_tree(&chr_fs, ExtensionClass::Sysext))
+                .unwrap()
+                .is_err(),
+            "H8: non-0:0 char device must be rejected"
+        );
+
+        let sock_fs = vfs::fs::memfs::MemFs::new(
+            vfs::FsId("h8-sock".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(move || (now_u64, 0)),
+        );
+        let usr_s = vfs::now_or_never(sock_fs.mkdir(&rc, &sock_fs.root(), "usr", 0o755))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(sock_fs.mksock(&rc, &usr_s.handle, "bad-sock", 0o644))
+            .unwrap()
+            .unwrap();
+        assert!(
+            vfs::now_or_never(validate_extension_tree(&sock_fs, ExtensionClass::Sysext))
+                .unwrap()
+                .is_err(),
+            "H8: socket entry must be rejected"
+        );
+    }
+    let dummy_mem = Rc::new(vfs::fs::memfs::MemFs::new(
+        vfs::FsId("h8-dummy".into()),
+        1,
+        0,
+        0,
+        0o755,
+        Box::new(move || (now_u64, 0)),
+    ));
+    let dummy_layer = vfs::OverlayLayer {
+        fs: dummy_mem.clone() as Rc<dyn vfs::Filesystem>,
+        root: dummy_mem.root(),
+        label: "h8-dummy".into(),
+    };
+    for target in ["/usr", "/opt", "/etc"] {
+        let (_backing, flags, locked) =
+            build_hierarchy_overlay(target, vec![dummy_layer.clone()], None).unwrap();
+        assert!(flags.nosuid, "{target} overlay must set MS_NOSUID");
+        assert!(
+            (locked & abi::contract::mount_flags::MS_NOSUID) != 0,
+            "{target} overlay must lock MS_NOSUID"
+        );
+    }
+
+    // Dual-PQC publisher keypair pinned on ESP for `H1`, `H5`, `H7`.
+    let mldsa_seed = [0x41u8; image::ML_DSA_87_SEED_LEN];
+    let slh_sk: [u8; image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN] = image::unhex::<128>(
+        "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f\
+         61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d\
+         6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970b\
+         a60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b",
+    )
+    .unwrap();
+    let mldsa_pk = image::mldsa87_public_key_from_seed(&mldsa_seed);
+    let slh_pk = image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+    let pub_key_id = "r2-pub-k1".to_string();
+    let pin = PublisherPin {
+        key_id: pub_key_id.clone(),
+        mldsa_87_pk_b64: image::b64url_encode(&mldsa_pk),
+        slh_dsa_sha2_256s_pk_b64: image::b64url_encode(&slh_pk),
+        scope: CatalogScope::Private,
+        publisher: "r2-pub".into(),
+        revoked: false,
+    };
+    let pins_json = serde_json::to_vec(&vec![pin]).unwrap();
+    let pins_sha384 = image::digest(&pins_json);
+
+    let build_signed_ddi = |kind: DdiKind, slug: &str, version: &str, entries: &[CowPackEntry]| {
+        let (raw, res) = pack_entries_to_cowpack_vec(entries, &CowPackOptions::default()).unwrap();
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: image::CATALOG_DDI_VERSION,
+            publisher: "r2-pub".into(),
+            scope: CatalogScope::Private,
+            kind,
+            slug: slug.into(),
+            version: version.into(),
+            publisher_key_id: pub_key_id.clone(),
+            key_epoch: 1,
+            root_digest_sha384: res.root_digest.to_hex(),
+            encryption_mode: None,
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(raw.len() as u64),
+            created_at: Some(now_u64),
+        };
+        let man_bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig = image::sign_catalog_ddi_v4(&man_bytes, &mldsa_seed, &slh_sk).unwrap();
+        let sig_bytes = serde_json::to_vec(&sig).unwrap();
+        (raw, man_bytes, sig_bytes)
+    };
+
+    let (cfg_raw, cfg_man, cfg_sig) = build_signed_ddi(
+        DdiKind::Confext,
+        "10-r2cfg",
+        "1.0.0",
+        &[
+            mk_file(
+                "etc/extension-release.d/extension-release.10-r2cfg",
+                0o644,
+                b"ID=os\nVERSION_ID=3\nARCHITECTURE=wasm32\n",
+            ),
+            mk_file("etc/r2-ext.conf", 0o644, b"from-r2-confext\n"),
+        ],
+    );
+    let (sys_raw, sys_man, sys_sig) = build_signed_ddi(
+        DdiKind::Sysext,
+        "20-r2sys",
+        "1.0.0",
+        &[
+            mk_file(
+                "usr/lib/extension-release.d/extension-release.20-r2sys",
+                0o644,
+                b"ID=os\nVERSION_ID=3\nARCHITECTURE=wasm32\n",
+            ),
+            mk_file("usr/bin/r2-tool", 0o755, WASM_STUB),
+            mk_file("opt/r2-app/data", 0o644, b"from-r2-sysext\n"),
+        ],
+    );
+
+    let mut boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-ext",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || "vol-p4-r2-ext".to_string(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(boot.stage(), BootStage::Stage2);
+    let vol_uuid = boot.mounted_root().unwrap().volume_uuid.clone();
+
+    vfs::now_or_never(boot.write_file_sudo("/boot/publisher-pins.json", &pins_json, 0o644))
+        .unwrap()
+        .unwrap();
+    for dir in ["/var/lib", "/var/lib/confexts", "/var/lib/extensions"] {
+        let _ = vfs::now_or_never(boot.mkdir_sudo(dir, 0o755)).unwrap();
+    }
+    for (p, b) in [
+        ("/var/lib/confexts/10-r2cfg.raw", &cfg_raw),
+        ("/var/lib/confexts/10-r2cfg.manifest.json", &cfg_man),
+        ("/var/lib/confexts/10-r2cfg.sig.json", &cfg_sig),
+        ("/var/lib/extensions/20-r2sys.raw", &sys_raw),
+        ("/var/lib/extensions/20-r2sys.manifest.json", &sys_man),
+        ("/var/lib/extensions/20-r2sys.sig.json", &sys_sig),
+    ] {
+        vfs::now_or_never(boot.write_file_sudo(p, b, 0o644))
+            .unwrap()
+            .unwrap();
+    }
+
+    // 2. `H7`: Offline `list_extensions_core` (with `boot_trust: None`, `fallback_trust: None`)
+    //    verifies publisher-pinned extensions using `empty_v4_trust()`!
+    let list_root = vfs::now_or_never(list_extensions_core(
+        boot.vfs(),
+        boot.ext_state(),
+        ExtensionClass::Confext,
+        0,
+        None,
+        now_u64,
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(
+        list_root
+            .candidates
+            .iter()
+            .any(|c| c.name == "10-r2cfg" && c.verified && c.selected),
+        "H7: offline publisher-pinned extension must verify under empty_v4_trust"
+    );
+
+    // Unprivileged `list_extensions_core` caps candidate scan budget at `32`.
+    for i in 0..35 {
+        let dummy_path = format!("/var/lib/confexts/zz-dummy-{i:02}.raw");
+        vfs::now_or_never(boot.write_file_sudo(&dummy_path, b"not-a-cowpack", 0o644))
+            .unwrap()
+            .unwrap();
+    }
+    let list_unpriv = vfs::now_or_never(list_extensions_core(
+        boot.vfs(),
+        boot.ext_state(),
+        ExtensionClass::Confext,
+        60_001,
+        None,
+        now_u64,
+    ))
+    .unwrap()
+    .unwrap();
+    let budget_rejected = list_unpriv
+        .candidates
+        .iter()
+        .filter(|c| {
+            c.rejection_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("budget exceeded (32 candidates)"))
+        })
+        .count();
+    assert_eq!(
+        budget_rejected, 4,
+        "H7: unprivileged EXT_IOC_LIST must skip opening candidates past the 32-candidate budget"
+    );
+    for i in 0..35 {
+        let dummy_path = format!("/var/lib/confexts/zz-dummy-{i:02}.raw");
+        let _ = vfs::now_or_never(boot.vfs().unlinkat(
+            1,
+            vfs::StartAnchor::Root,
+            &dummy_path,
+            false,
+        ))
+        .unwrap();
+    }
+
+    // 3. `H1` [ext]: Fork a cloned session namespace (`sess_pid = 55`) with its own private
+    //    `/opt/private` tmpfs mount; merge & unmerge confext/sysext and verify propagation into
+    //    `sess_ns` WHILE preserving `/opt/private/session-marker`!
+    let sess_pid = 55u32;
+    boot.vfs()
+        .fork_process(1, sess_pid, abi::contract::unshare_flags::CLONE_NEWNS)
+        .unwrap();
+    let sess_ns = boot.vfs().process_namespace(sess_pid).unwrap();
+    {
+        let priv_fs = Rc::new(vfs::fs::memfs::MemFs::new(
+            vfs::FsId("sess-opt-priv".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(move || (now_u64, 0)),
+        ));
+        let mut root_cred = vfs::Cred::root();
+        root_cred.umask = 0;
+        let priv_backing = Rc::new(vfs::MountBacking::new(
+            priv_fs as Rc<dyn vfs::Filesystem>,
+            vfs::FsType::TmpFs,
+        ));
+        vfs::now_or_never(boot.vfs().mount_on_namespace(
+            &sess_ns,
+            &root_cred,
+            priv_backing,
+            None,
+            "tmpfs-opt-priv",
+            "/opt/private",
+            vfs::MountFlags {
+                nosuid: true,
+                nodev: true,
+                ..vfs::MountFlags::default()
+            },
+            0,
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        let mfd = vfs::now_or_never(boot.vfs().openat(
+            sess_pid,
+            vfs::StartAnchor::Root,
+            "/opt/private/session-marker",
+            abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+            0o644,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(boot.vfs().pwrite(sess_pid, mfd, b"keep-me\n", 0))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(boot.vfs().close(sess_pid, mfd))
+            .unwrap()
+            .unwrap();
+    }
+
+    let read_as = |pid: u32, path: &str| -> Result<Vec<u8>, Errno> {
+        let fd = vfs::now_or_never(boot.vfs().openat(
+            pid,
+            vfs::StartAnchor::Root,
+            path,
+            abi::O_RDONLY,
+            0,
+        ))
+        .unwrap()?;
+        let mut out = vec![0u8; 128];
+        let n = vfs::now_or_never(boot.vfs().pread(pid, fd, &mut out, 0)).unwrap()?;
+        let _ = vfs::now_or_never(boot.vfs().close(pid, fd)).unwrap();
+        out.truncate(n);
+        Ok(out)
+    };
+
+    vfs::now_or_never(merge_or_refresh_extensions_in_namespaces(
+        boot.vfs(),
+        boot.ext_state(),
+        &[Rc::clone(&sess_ns)],
+        ExtensionClass::Confext,
+        ExtensionScope::System,
+        None,
+        true,
+        None,
+        now_u64,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(read_as(sess_pid, "/etc/r2-ext.conf").unwrap(), b"from-r2-confext\n");
+
+    vfs::now_or_never(merge_or_refresh_extensions_in_namespaces(
+        boot.vfs(),
+        boot.ext_state(),
+        &[Rc::clone(&sess_ns)],
+        ExtensionClass::Sysext,
+        ExtensionScope::System,
+        None,
+        true,
+        None,
+        now_u64,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(read_as(sess_pid, "/opt/r2-app/data").unwrap(), b"from-r2-sysext\n");
+    assert_eq!(
+        read_as(sess_pid, "/opt/private/session-marker").unwrap(),
+        b"keep-me\n",
+        "H1: session /opt/private mount must survive sysext overlay swap"
+    );
+
+    vfs::now_or_never(unmerge_extensions_in_namespaces(
+        boot.vfs(),
+        boot.ext_state(),
+        &[Rc::clone(&sess_ns)],
+        ExtensionClass::Sysext,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(read_as(sess_pid, "/opt/r2-app/data").unwrap_err(), Errno::ENOENT);
+    assert_eq!(
+        read_as(sess_pid, "/opt/private/session-marker").unwrap(),
+        b"keep-me\n",
+        "H1: session /opt/private mount must survive sysext unmerge"
+    );
+
+    // 4. `H5`: `load_effective_publisher_pins` enforces SHA-384 pin, non-group/world-writable mode,
+    //    and `O_NOFOLLOW`!
+    assert_eq!(
+        vfs::now_or_never(load_effective_publisher_pins(
+            boot.vfs(),
+            &[],
+            Some(&pins_sha384),
+        ))
+        .unwrap()
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        vfs::now_or_never(load_effective_publisher_pins(
+            boot.vfs(),
+            &[],
+            Some("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    {
+        let pfd = vfs::now_or_never(boot.vfs().openat(
+            1,
+            vfs::StartAnchor::Root,
+            "/boot/publisher-pins.json",
+            abi::O_RDWR | abi::O_NOFOLLOW,
+            0,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(boot.vfs().fsetattr(
+            1,
+            pfd,
+            &vfs::SetAttr {
+                mode: Some(0o666),
+                ..vfs::SetAttr::default()
+            },
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(boot.vfs().close(1, pfd))
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        vfs::now_or_never(load_effective_publisher_pins(boot.vfs(), &[], None))
+            .unwrap()
+            .unwrap_err()
+            .errno,
+        Errno::EACCES
+    );
+    vfs::now_or_never(boot.vfs().unlinkat(
+        1,
+        vfs::StartAnchor::Root,
+        "/boot/publisher-pins.json",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(boot.vfs().symlinkat(
+        1,
+        "/var/lib/confexts/10-r2cfg.manifest.json",
+        vfs::StartAnchor::Root,
+        "/boot/publisher-pins.json",
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        vfs::now_or_never(load_effective_publisher_pins(boot.vfs(), &[], None))
+            .unwrap()
+            .unwrap_err()
+            .errno,
+        Errno::ELOOP
+    );
+    vfs::now_or_never(boot.vfs().unlinkat(
+        1,
+        vfs::StartAnchor::Root,
+        "/boot/publisher-pins.json",
+        false,
+    ))
+    .unwrap()
+    .unwrap();
+
+    // 5. `H4` + `M6`: `MAX_HOMED_SIGNER_PINS` (32) fails closed (`EFBIG`) BEFORE mutating in-memory
+    //    `signers`!
+    let _ = vfs::now_or_never(boot.mkdir_sudo("/boot/homed-keys", 0o755)).unwrap();
+    for i in 0..abi::boot::MAX_HOMED_SIGNER_PINS {
+        let dummy = format!("/boot/homed-keys/dummy-{i:02}.json");
+        vfs::now_or_never(boot.write_file_sudo(&dummy, b"{}", 0o600))
+            .unwrap()
+            .unwrap();
+    }
+    let extra_seed = [0x55u8; image::ML_DSA_87_SEED_LEN];
+    let extra_pk = image::mldsa87_public_key_from_seed(&extra_seed);
+    let extra_kid = image::key_id_hex(HOMED_SIG_ALG_ML_DSA_87, &extra_pk);
+    let extra_signer = HomedSignerKey {
+        key_id: extra_kid.clone(),
+        alg: HOMED_SIG_ALG_ML_DSA_87.into(),
+        public_key_b64: image::b64url_encode(&extra_pk),
+        label: Some("overflow-signer".into()),
+        revoked: false,
+    };
+    assert_eq!(
+        vfs::now_or_never(enroll_homed_signer_core(
+            boot.vfs(),
+            boot.homed_state(),
+            &extra_signer,
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EFBIG
+    );
+    assert!(
+        !boot.homed_state().borrow().signers().is_trusted(&extra_kid),
+        "failed signer enrollment must not mutate in-memory signers"
+    );
+    for i in 0..abi::boot::MAX_HOMED_SIGNER_PINS {
+        let dummy = format!("/boot/homed-keys/dummy-{i:02}.json");
+        let _ = vfs::now_or_never(boot.vfs().unlinkat(1, vfs::StartAnchor::Root, &dummy, false))
+            .unwrap();
+    }
+
+    // 6. `H3`: Mandatory `os.sysext=missing-required-ext` oneshot entry MUST fail closed at Stage 2
+    //    `switch_root` (`Err(Errno::ENOENT)`) instead of swallowing `auto_merge_stage2_extensions`!
+    let h3_entry = format!(
+        "title H3 Mandatory Ext\nversion 3.0.0-os\nlinux /boot/vmlinuz-os-wasm\noptions root=cowfs:UUID={vol_uuid} ro os.sysext=missing-required-ext quiet\n"
+    );
+    vfs::now_or_never(boot.write_file_sudo(
+        "/boot/loader/entries/h3-fail.conf",
+        h3_entry.as_bytes(),
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(boot.write_file_sudo("/boot/loader/oneshot", b"h3-fail.conf\n", 0o644))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(boot.esp_cowfs().unwrap().commit_tx_group())
+        .unwrap()
+        .unwrap();
+    let _ = vfs::now_or_never(boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(boot);
+
+    let h3_res = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-h3",
+        BootProfile {
+            root: RootSpec::CowFs {
+                volume_uuid: Some(vol_uuid.clone()),
+                writer_mode: BootWriterMode::Exclusive,
+            },
+            ..BootProfile::default()
+        },
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not provision"),
+    ))
+    .unwrap();
+    assert_eq!(
+        h3_res.err(),
+        Some(Errno::ENOENT),
+        "H3: missing mandatory os.sysext selector must fail closed instead of being swallowed"
+    );
+
+    // 7. `H4`: Under `systemd.volatile=yes`:
+    //    (a) `root=cowfs:UUID=auto` with NO profile volume refuses to provision/write persistent storage (`Stage1Recovery`),
+    //    (b) `root=cowfs:UUID=auto` with existing profile `vol_uuid` opens the backing CowFs strictly RO,
+    //        mounts `/boot` ESP RO (`EROFS`), mounts `/home` as ephemeral `tmpfs`, and rejects
+    //        `enroll_homed_signer_volatile_checked(..., true)` (`EROFS`) without mutating in-memory `signers`!
+    let arm_h4_oneshot = || {
+        let esp_fs = vfs::now_or_never(cowfs::CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            VolumeId(abi::boot::ESP_VOLUME_ID.into()),
+            cowfs::CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(cowfs_put_file(
+            &esp_fs,
+            "/loader/entries/h4-volatile.conf",
+            b"title H4 Volatile\nversion 3.0.0-os\nlinux /boot/vmlinuz-os-wasm\noptions root=cowfs:UUID=auto ro systemd.volatile=yes quiet\n",
+            0o644,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(cowfs_put_file(&esp_fs, "/loader/oneshot", b"h4-volatile.conf\n", 0o644))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(esp_fs.close_clean()).unwrap().unwrap();
+    };
+    arm_h4_oneshot();
+    let vol_unprovisioned = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-h4-noprovision",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("H4: systemd.volatile=yes must never provision a new persistent CowFs volume"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        vol_unprovisioned.stage(),
+        BootStage::Stage1Recovery,
+        "H4: UUID=auto with no existing volume must refuse persistent provisioning under systemd.volatile=yes"
+    );
+    drop(vol_unprovisioned);
+
+    arm_h4_oneshot();
+    let mut vol_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-h4",
+        BootProfile {
+            root: RootSpec::CowFs {
+                volume_uuid: Some(vol_uuid.clone()),
+                writer_mode: BootWriterMode::Exclusive,
+            },
+            ..BootProfile::default()
+        },
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not provision when existing volume is opened RO under systemd.volatile=yes"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(vol_boot.stage(), BootStage::Stage2);
+    assert!(vol_boot.locked_boot_policy().unwrap().volatile_mode);
+    assert!(
+        vol_boot.cowfs().unwrap().is_read_only(),
+        "H4: backing root CowFs must be opened strictly ReadOnly under systemd.volatile=yes"
+    );
+    assert_eq!(
+        vfs::now_or_never(vol_boot.write_file_sudo("/boot/volatile-probe", b"no", 0o644))
+            .unwrap()
+            .unwrap_err(),
+        Errno::EROFS,
+        "H4: /boot ESP must be mounted RO under systemd.volatile=yes"
+    );
+    let home_sfs = vfs::now_or_never(vol_boot.vfs().statfs(1, vfs::StartAnchor::Root, "/home"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        home_sfs.f_type,
+        vfs::FsType::TmpFs.magic(),
+        "H4: /home must be ephemeral tmpfs under systemd.volatile=yes"
+    );
+    assert_eq!(
+        vfs::now_or_never(enroll_homed_signer_volatile_checked(
+            vol_boot.vfs(),
+            vol_boot.homed_state(),
+            &extra_signer,
+            true,
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EROFS
+    );
+    assert!(!vol_boot.homed_state().borrow().signers().is_trusted(&extra_kid));
+    let _ = vfs::now_or_never(vol_boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(vol_boot);
+
+    // 8. `H5`: Corrupt `/etc/os/homed-keys/corrupt.json` (unreadable symlink) on base root MUST
+    //    fail closed into `Stage1Recovery` instead of silently dropping key revocations!
+    {
+        let root_fs = vfs::now_or_never(cowfs::CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            VolumeId(vol_uuid.clone()),
+            cowfs::CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+        ))
+        .unwrap()
+        .unwrap();
+        let rc = vfs::Cred::root();
+        let etc_h = vfs::now_or_never(root_fs.lookup(&rc, &root_fs.root(), "etc"))
+            .unwrap()
+            .unwrap()
+            .handle;
+        let os_h = match vfs::now_or_never(root_fs.lookup(&rc, &etc_h, "os")).unwrap() {
+            Ok(e) => e.handle,
+            Err(_) => vfs::now_or_never(root_fs.mkdir(&rc, &etc_h, "os", 0o755))
+                .unwrap()
+                .unwrap()
+                .handle,
+        };
+        let hk_h = match vfs::now_or_never(root_fs.lookup(&rc, &os_h, "homed-keys")).unwrap() {
+            Ok(e) => e.handle,
+            Err(_) => vfs::now_or_never(root_fs.mkdir(&rc, &os_h, "homed-keys", 0o755))
+                .unwrap()
+                .unwrap()
+                .handle,
+        };
+        vfs::now_or_never(root_fs.symlink(&rc, &hk_h, "bad-revocation.json", "/etc/passwd"))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(root_fs.close_clean()).unwrap().unwrap();
+    }
+    let bad_hk_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p4-r2-h5-hk",
+        BootProfile {
+            root: RootSpec::CowFs {
+                volume_uuid: Some(vol_uuid),
+                writer_mode: BootWriterMode::Exclusive,
+            },
+            ..BootProfile::default()
+        },
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not provision"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bad_hk_boot.stage(),
+        BootStage::Stage1Recovery,
+        "H5: unreadable/symlink /etc/os/homed-keys entry must fail closed into Stage1Recovery"
+    );
+}

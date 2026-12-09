@@ -33,7 +33,7 @@ use abi::homed::{
 use abi::{Errno, Error, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG};
 use cowfs::block_store::{BlockStore, DmCryptBlockBacking, format_block_store, open_block_store};
 use cowfs::{CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice};
-use cowtree::{ArenaConfig, VolumeId, WriterMode};
+use cowtree::{ArenaConfig, HeadStore, VolumeId, WriterMode};
 use futures_util::lock::Mutex;
 use kernel::accounts::{GroupEntry, PasswdEntry, parse_group, parse_passwd};
 use os_luks2::FormatOptions;
@@ -48,8 +48,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use vfs::dmcrypt::{DmCryptRegistry, DmMountGuard};
 use vfs::{
-    Cred, FileRef, Filesystem, FsType, MountBacking, MountFlags, MountId, OpenOptions, RenameFlags,
-    SetAttr, StartAnchor, Vfs, WriteAt,
+    Cred, FileRef, Filesystem, FsType, MountBacking, MountFlags, MountId, MountNamespace,
+    OpenOptions, RenameFlags, SetAttr, StartAnchor, Vfs, WriteAt,
 };
 use zeroize::Zeroizing;
 
@@ -102,11 +102,11 @@ pub(crate) fn summary_from_signed(
 
 type DmCowFs = CowFs<BlockStore<DmCryptBlockBacking>, BlockStore<DmCryptBlockBacking>>;
 
+#[derive(Clone)]
 pub(crate) enum ActiveHomedFs {
     Luks2 {
         fs: Rc<DmCowFs>,
         backing: Rc<DmCryptBlockBacking>,
-        _dm_guard: DmMountGuard,
     },
     Cloud {
         fs: Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
@@ -120,7 +120,7 @@ pub(crate) enum ActiveHomedFs {
 impl ActiveHomedFs {
     pub(crate) async fn commit(&self) -> vfs::Result<()> {
         match self {
-            Self::Luks2 { fs, backing, .. } => {
+            Self::Luks2 { fs, backing } => {
                 let _ = fs.commit_tx_group().await?;
                 backing.0.sync_all().await
             }
@@ -134,12 +134,36 @@ impl ActiveHomedFs {
 
     pub(crate) async fn close_clean(&self) -> vfs::Result<()> {
         match self {
-            Self::Luks2 { fs, backing, .. } => {
+            Self::Luks2 { fs, backing } => {
                 fs.close_clean().await?;
                 backing.0.sync_all().await
             }
             Self::Cloud { fs } => fs.close_clean().await,
             Self::Mem { .. } => Ok(()),
+        }
+    }
+
+    pub(crate) async fn read_identity_raw(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        match self {
+            Self::Luks2 { fs, .. } => read_identity_raw_in_fs(&**fs).await,
+            Self::Cloud { fs } => read_identity_raw_in_fs(&**fs).await,
+            Self::Mem { fs } => read_identity_raw_in_fs(&**fs).await,
+        }
+    }
+
+    pub(crate) async fn write_identity_raw(&self, bytes: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Luks2 { fs, .. } => write_identity_raw_in_fs(&**fs, bytes).await,
+            Self::Cloud { fs } => write_identity_raw_in_fs(&**fs, bytes).await,
+            Self::Mem { fs } => write_identity_raw_in_fs(&**fs, bytes).await,
+        }
+    }
+
+    pub(crate) async fn write_identity(&self, signed: &SignedHomedRecord) -> Result<(), Error> {
+        match self {
+            Self::Luks2 { fs, .. } => write_identity_in_fs(&**fs, signed).await,
+            Self::Cloud { fs } => write_identity_in_fs(&**fs, signed).await,
+            Self::Mem { fs } => write_identity_in_fs(&**fs, signed).await,
         }
     }
 }
@@ -181,6 +205,7 @@ pub(crate) async fn commit_all_active_homed(
 pub(crate) struct ActiveHomedMount {
     pub(crate) mount_point: String,
     pub(crate) mount_id: MountId,
+    pub(crate) backing: Rc<MountBacking>,
     pub(crate) mapper_name: Option<String>,
     pub(crate) fs: ActiveHomedFs,
 }
@@ -350,10 +375,40 @@ pub(crate) fn encode_homed_luks_token(signed: &SignedHomedRecord) -> Result<Valu
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
     Ok(json!({
         "type": HOMED_RECORD_FORMAT,
-        "keyslots": ["0"],
+        "keyslots": [],
         "record": public.record,
         "signature": public.signature,
     }))
+}
+
+/// Non-short-circuiting passphrase verification against all Argon2id PHC verifiers.
+fn verify_passphrase_any(passphrase: &[u8], hashes: &[String]) -> bool {
+    let mut matched = 0u8;
+    for h in hashes {
+        if verify_argon2id_phc(passphrase, h) {
+            matched |= 1;
+        }
+    }
+    matched == 1
+}
+
+/// Returns `true` iff every non-password metadata field of `new` matches `old` verbatim
+/// (required for self-service non-root `HOMED_IOC_PASSWD` so unprivileged callers cannot mutate
+/// groups, shell, quota, environment, or storage metadata even with a signed record).
+fn non_password_metadata_unchanged(old: &HomedRecord, new: &HomedRecord) -> bool {
+    old.format == new.format
+        && old.version == new.version
+        && old.user_name == new.user_name
+        && old.uid == new.uid
+        && old.gid == new.gid
+        && old.real_name == new.real_name
+        && old.home_directory == new.home_directory
+        && old.shell == new.shell
+        && old.member_of == new.member_of
+        && old.environment == new.environment
+        && old.quota_bytes == new.quota_bytes
+        && old.storage == new.storage
+        && old.pqc_pubkey_b64 == new.pqc_pubkey_b64
 }
 
 /// Strictly decode the single secret-free `os.homed.record` token from a LUKS2 token map.
@@ -695,6 +750,17 @@ async fn read_luks2_metadata_prefix(file: &FileRef) -> Result<(Vec<u8>, u64), Er
     Ok((dual_bytes, meta.size))
 }
 
+async fn read_luks2_info_and_tokens_from_file(
+    file: &FileRef,
+) -> Result<(os_luks2::Luks2Info, BTreeMap<String, Value>, u64), Error> {
+    let (dual_bytes, file_size) = read_luks2_metadata_prefix(file).await?;
+    let mut info_cur = Cursor::new(&dual_bytes);
+    let info = os_luks2::inspect_from_reader(&mut info_cur).map_err(map_luks_err)?;
+    let mut tok_cur = Cursor::new(&dual_bytes);
+    let tokens = os_luks2::read_tokens(&mut tok_cur).map_err(map_luks_err)?;
+    Ok((info, tokens, file_size))
+}
+
 async fn read_luks2_tokens_from_file(
     file: &FileRef,
 ) -> Result<BTreeMap<String, Value>, Error> {
@@ -716,20 +782,24 @@ async fn write_luks2_token_to_file(
     token_value: Value,
 ) -> Result<(), Error> {
     let (dual_bytes, _) = read_luks2_metadata_prefix(file).await?;
-    let mut cursor = Cursor::new(dual_bytes);
+    let backup = Zeroizing::new(dual_bytes);
+    let mut cursor = Cursor::new(backup.to_vec());
     os_luks2::write_token(&mut cursor, token_id, token_value).map_err(map_luks_err)?;
-    let updated = cursor.into_inner();
-    write_file_ref_exact(file, 0, &updated)
-        .await
-        .map_err(Error::from)?;
+    let updated = Zeroizing::new(cursor.into_inner());
+    if let Err(e) = write_file_ref_exact(file, 0, &updated).await {
+        let _ = write_file_ref_exact(file, 0, &backup).await;
+        return Err(Error::from(e));
+    }
     Ok(())
 }
 
-async fn change_luks2_passphrase_on_file(
+async fn change_luks2_passphrase_and_token_on_file(
     file: &FileRef,
     old_passphrase: &[u8],
     new_passphrase: &[u8],
     kdf: &KdfParams,
+    token_id: &str,
+    token_value: Value,
 ) -> Result<(), Error> {
     let data_offset = read_luks2_data_offset(file).await?;
     if data_offset as usize > MAX_LUKS2_META_PREFIX_BYTES {
@@ -738,24 +808,26 @@ async fn change_luks2_passphrase_on_file(
             "LUKS2 keyslot area exceeds metadata prefix cap",
         ));
     }
-    let prefix = Zeroizing::new(
+    let backup = Zeroizing::new(
         read_file_ref_exact(file, 0, data_offset as usize)
             .await
             .map_err(Error::from)?,
     );
-    let mut cursor = Cursor::new(prefix.to_vec());
+    let mut cursor = Cursor::new(backup.to_vec());
     let res = os_luks2::change_passphrase_with_limits(
         &mut cursor,
         old_passphrase,
         new_passphrase,
         kdf,
         &KdfLimits::default(),
-    );
+    )
+    .and_then(|_| os_luks2::write_token(&mut cursor, token_id, token_value));
     let updated = Zeroizing::new(cursor.into_inner());
     res.map_err(map_luks_err)?;
-    write_file_ref_exact(file, 0, &updated)
-        .await
-        .map_err(Error::from)?;
+    if let Err(e) = write_file_ref_exact(file, 0, &updated).await {
+        let _ = write_file_ref_exact(file, 0, &backup).await;
+        return Err(Error::from(e));
+    }
     Ok(())
 }
 
@@ -844,15 +916,101 @@ async fn prepare_home_mountpoint(vfs: &Vfs, user_name: &str) -> Result<String, E
     Ok(mount_point)
 }
 
-async fn write_identity_in_fs<F: Filesystem + ?Sized>(
+async fn read_identity_raw_in_fs<F: Filesystem + ?Sized>(
     fs: &F,
-    signed: &SignedHomedRecord,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let cred = Cred::root();
+    let root = fs.root();
+    let entry = fs
+        .lookup(&cred, &root, ".identity")
+        .await
+        .map_err(|e| Error::because(e, "failed to lookup ~/.identity"))?;
+    if entry.metadata.file_type == abi::fs::FileType::Symlink {
+        return Err(Error::because(Errno::ELOOP, "~/.identity must not be a symlink"));
+    }
+    if entry.metadata.file_type != abi::fs::FileType::File {
+        return Err(Error::because(
+            Errno::EACCES,
+            "~/.identity must be a regular file",
+        ));
+    }
+    if entry.metadata.uid != 0
+        || entry.metadata.gid != 0
+        || (entry.metadata.mode & 0o7777) != 0o600
+    {
+        return Err(Error::because(
+            Errno::EACCES,
+            "~/.identity must be owned by root:root with mode 0600",
+        ));
+    }
+    if entry.metadata.size > MAX_HOMED_RECORD_JSON_BYTES as u64 {
+        return Err(Error::because(Errno::EFBIG, "~/.identity exceeds maximum size"));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let open = fs
+        .open(&cred, &entry.handle, &opts)
+        .await
+        .map_err(|e| Error::because(e, "failed to open ~/.identity"))?;
+    let mut out = Zeroizing::new(Vec::with_capacity((entry.metadata.size as usize).min(65_536)));
+    let mut chunk = Zeroizing::new(vec![0u8; 16_384]);
+    let mut off = 0u64;
+    let read_res: Result<(), Error> = async {
+        loop {
+            let n = fs
+                .read_at(&open, &mut chunk, off)
+                .await
+                .map_err(|e| Error::because(e, "failed to read ~/.identity"))?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > MAX_HOMED_RECORD_JSON_BYTES {
+                return Err(Error::because(Errno::EFBIG, "~/.identity exceeds maximum size"));
+            }
+            out.extend_from_slice(&chunk[..n]);
+            off += n as u64;
+        }
+        Ok(())
+    }
+    .await;
+    let _ = fs.release(&open).await;
+    read_res?;
+    Ok(out)
+}
+
+async fn verify_identity_in_fs<F: Filesystem + ?Sized>(
+    fs: &F,
+    signers: &TrustedHomedSignerStore,
+    token: &SignedHomedRecord,
+    passphrase_opt: Option<&[u8]>,
+) -> Result<SignedHomedRecord, Error> {
+    let id_bytes = read_identity_raw_in_fs(fs).await?;
+    let identity = parse_signed_homed_record_strict(&id_bytes)?;
+    verify_signed_homed_record(&identity, signers, true)?;
+    verify_identity_matches_token(token, &identity)?;
+    if let Some(pw) = passphrase_opt {
+        let priv_hashes = identity
+            .privileged
+            .as_ref()
+            .map(|p| p.hashed_password.as_slice())
+            .unwrap_or(&[]);
+        if !verify_passphrase_any(pw, priv_hashes) {
+            return Err(Error::because(
+                Errno::EACCES,
+                "passphrase failed ~/.identity verifier check",
+            ));
+        }
+    }
+    Ok(identity)
+}
+
+async fn write_identity_raw_in_fs<F: Filesystem + ?Sized>(
+    fs: &F,
+    bytes: &[u8],
 ) -> Result<(), Error> {
     let mut cred = Cred::root();
     cred.umask = 0;
     let root = fs.root();
-    let bytes = serde_json::to_vec_pretty(signed)
-        .map_err(|e| Error::because(Errno::EIO, e.to_string()))?;
     let tmp = format!(".identity.{}.tmp", crate::random_hex(8).map_err(Error::from)?);
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).create_new(true);
@@ -899,6 +1057,17 @@ async fn write_identity_in_fs<F: Filesystem + ?Sized>(
         return Err(Error::from(e));
     }
     Ok(())
+}
+
+async fn write_identity_in_fs<F: Filesystem + ?Sized>(
+    fs: &F,
+    signed: &SignedHomedRecord,
+) -> Result<(), Error> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(signed)
+            .map_err(|e| Error::because(Errno::EIO, e.to_string()))?,
+    );
+    write_identity_raw_in_fs(fs, &bytes).await
 }
 
 async fn open_file_ref_root(vfs: &Vfs, path: &str, flags: u32) -> vfs::Result<FileRef> {
@@ -1139,7 +1308,7 @@ pub async fn create_homed_user_local(
         .as_ref()
         .map(|p| p.hashed_password.as_slice())
         .unwrap_or(&[]);
-    if !hashes.iter().any(|h| verify_argon2id_phc(passphrase, h)) {
+    if !verify_passphrase_any(passphrase, hashes) {
         return Err(Error::because(
             Errno::EINVAL,
             "passphrase does not match signed record privileged Argon2id verifier",
@@ -1153,6 +1322,7 @@ pub async fn create_homed_user_local(
             dm_reg,
             state,
             None,
+            &[],
             &signed_record.record.user_name,
             Some(passphrase),
         )
@@ -1175,7 +1345,19 @@ pub async fn activate_homed_user_local(
     user_name: &str,
     passphrase_opt: Option<&[u8]>,
 ) -> Result<HomedActivateResp, Error> {
-    activate_homed_user_core(vfs, dm_reg, state, None, user_name, passphrase_opt).await
+    activate_homed_user_core(vfs, dm_reg, state, None, &[], user_name, passphrase_opt).await
+}
+
+/// Public wrapper for local LUKS2 `homed` activation propagated into extra cloned namespaces.
+pub async fn activate_homed_user_in_namespaces(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    extra_nss: &[Rc<RefCell<MountNamespace>>],
+    user_name: &str,
+    passphrase_opt: Option<&[u8]>,
+) -> Result<HomedActivateResp, Error> {
+    activate_homed_user_core(vfs, dm_reg, state, None, extra_nss, user_name, passphrase_opt).await
 }
 
 /// Core atomic activation helper shared by `HOMED_IOC_ACTIVATE`, `CREATE { activate: true }`, and
@@ -1186,6 +1368,7 @@ pub(crate) async fn activate_homed_user_core(
     dm_reg: &Arc<DmCryptRegistry>,
     state: &Rc<RefCell<HomedManagerState>>,
     cloud_store: Option<Rc<crate::cowfs_bridge::JsCowfsStore>>,
+    extra_nss: &[Rc<RefCell<MountNamespace>>],
     user_name: &str,
     passphrase_opt: Option<&[u8]>,
 ) -> Result<HomedActivateResp, Error> {
@@ -1330,8 +1513,8 @@ pub(crate) async fn activate_homed_user_core(
             return Err(Error::from(e));
         }
 
-        let mut mounted_id: Option<MountId> = None;
-        let mut mounted_point: Option<String> = None;
+        let mut mounted_in: Vec<(Rc<RefCell<MountNamespace>>, MountId)> = Vec::new();
+        let mut backing_opt: Option<Rc<MountBacking>> = None;
         let mut opened_fs: Option<Rc<DmCowFs>> = None;
         let mut dm_guard_opt: Option<DmMountGuard> = None;
         let mut registered = false;
@@ -1363,79 +1546,74 @@ pub(crate) async fn activate_homed_user_core(
             );
             opened_fs = Some(Rc::clone(&cowfs));
 
-            // Step 5: Verify `/home` and `/home/<user>` via lstat / O_NOFOLLOW (no symlinks!).
+            // Step 5 (H2): Read & fully verify `~/.identity` (`0600 root:root`, no symlink,
+            // ML-DSA-87 signature, anti-rollback/transplant, Argon2id passphrase) directly via the
+            // open `CowFs` handle STRICTLY BEFORE mounting `/home/<user>` into ANY VFS namespace!
+            let identity =
+                verify_identity_in_fs(&*cowfs, &signers, &token, Some(&passphrase)).await?;
+
+            // Step 6: Verify `/home` and `/home/<user>` via lstat / O_NOFOLLOW (no symlinks!).
             let mp = prepare_home_mountpoint(vfs, user_name).await?;
 
-            // Step 6: Mount RW `cowfs` with `nosuid,nodev` at `/home/<user>`.
+            // Step 7: Mount verified RW `cowfs` (`nosuid,nodev`) onto `sys_ns` and propagate to
+            // all live cloned session namespaces (`H1`), binding `DmMountGuard` to `with_on_release`.
             let sys_ns = vfs.system_namespace();
             let mut root_cred = Cred::root();
             root_cred.umask = 0;
+            let dm_guard_moved = dm_guard_opt.take().expect("guard");
             let backing = Rc::new(
                 MountBacking::new(Rc::clone(&cowfs) as Rc<dyn Filesystem>, FsType::Cowfs)
                     .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
                         &cowfs,
-                    )))),
+                    ))))
+                    .with_on_release(move || drop(dm_guard_moved)),
             );
+            backing_opt = Some(Rc::clone(&backing));
+            let src_label = format!("/dev/mapper/{mapper_name}");
+            let mflags = MountFlags {
+                nosuid: true,
+                nodev: true,
+                ..MountFlags::default()
+            };
+            let locked_flags = abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV;
             let mnt_id = vfs
                 .mount_on_namespace(
                     &sys_ns,
                     &root_cred,
-                    backing,
+                    Rc::clone(&backing),
                     None,
-                    &format!("/dev/mapper/{mapper_name}"),
+                    &src_label,
                     &mp,
-                    MountFlags {
-                        nosuid: true,
-                        nodev: true,
-                        ..MountFlags::default()
-                    },
-                    abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV,
+                    mflags,
+                    locked_flags,
                     None,
                 )
                 .await
                 .map_err(Error::from)?;
-            mounted_id = Some(mnt_id);
-            mounted_point = Some(mp.clone());
-
-            // Step 7 & 8: Verify `~/.identity` (`0600 root:root`, no symlink), signature, anti-rollback!
-            let id_path = format!("{mp}/.identity");
-            let (id_bytes, id_st) =
-                read_file_capped_nofollow(vfs, &id_path, MAX_HOMED_RECORD_JSON_BYTES)
+            mounted_in.push((Rc::clone(&sys_ns), mnt_id));
+            for sns in extra_nss {
+                if let Ok(sid) = vfs
+                    .mount_on_namespace(
+                        sns,
+                        &root_cred,
+                        Rc::clone(&backing),
+                        None,
+                        &src_label,
+                        &mp,
+                        mflags,
+                        locked_flags,
+                        None,
+                    )
                     .await
-                    .map_err(|e| Error::because(e, "failed to read ~/.identity"))?;
-            if id_st.uid != 0 || id_st.gid != 0 || (id_st.mode & 0o7777) != 0o600 {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    "~/.identity must be owned by root:root with mode 0600",
-                ));
-            }
-            let identity = parse_signed_homed_record_strict(&id_bytes)?;
-            verify_signed_homed_record(&identity, &signers, true)?;
-            verify_identity_matches_token(&token, &identity)?;
-
-            // Step 9: Verify passphrase matches `~/.identity` Argon2id verifier.
-            let priv_hashes = identity
-                .privileged
-                .as_ref()
-                .map(|p| p.hashed_password.as_slice())
-                .unwrap_or(&[]);
-            let mut matched = 0u8;
-            for h in priv_hashes {
-                if verify_argon2id_phc(&passphrase, h) {
-                    matched |= 1;
+                {
+                    mounted_in.push((Rc::clone(sns), sid));
                 }
-            }
-            if matched != 1 {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    "passphrase failed ~/.identity verifier check",
-                ));
             }
 
             let summary =
                 summary_from_signed(&identity.record, &identity.signature, HomedUserState::Active);
 
-            // Step 10: Register in `HomedRegistry`.
+            // Step 8: Register in `HomedRegistry`.
             {
                 let mut st = state.borrow_mut();
                 st.registry
@@ -1443,18 +1621,18 @@ pub(crate) async fn activate_homed_user_core(
                 registered = true;
             }
 
-            // Step 11: Atomically project `/run/systemd/userdb/{passwd,group}` (`0755`/`0644`).
+            // Step 9: Atomically project `/run/systemd/userdb/{passwd,group}` (`0755`/`0644`).
             let reg_clone = state.borrow().registry.clone();
             sync_userdb_projection(vfs, &reg_clone).await?;
 
             let active_mnt = ActiveHomedMount {
                 mount_point: mp.clone(),
                 mount_id: mnt_id,
+                backing: backing_opt.take().expect("backing"),
                 mapper_name: Some(mapper_name.clone()),
                 fs: ActiveHomedFs::Luks2 {
                     fs: opened_fs.take().expect("opened"),
                     backing: block_backing,
-                    _dm_guard: dm_guard_opt.take().expect("guard"),
                 },
             };
             Ok((
@@ -1484,14 +1662,13 @@ pub(crate) async fn activate_homed_user_core(
                     let reg_clone = state.borrow().registry.clone();
                     let _ = sync_userdb_projection(vfs, &reg_clone).await;
                 }
-                if let (Some(mp), Some(mid)) = (mounted_point, mounted_id) {
-                    let _ = vfs
-                        .umount2_expected(INIT, &mp, abi::umount_flags::MNT_DETACH, Some(mid))
-                        .await;
+                for (ns, mid) in mounted_in.into_iter().rev() {
+                    let _ = ns.borrow_mut().detach_subtree(mid);
                 }
                 if let Some(fs) = opened_fs {
                     let _ = fs.close_clean().await;
                 }
+                drop(backing_opt);
                 drop(dm_guard_opt);
                 let _ = dm_reg.remove_mapping(&Cred::root(), &mapper_name).await;
                 Err(err)
@@ -1532,11 +1709,20 @@ pub(crate) async fn activate_homed_user_core(
             .await
             .map_err(Error::from)?,
         );
-        let mut mounted_id: Option<MountId> = None;
-        let mut mounted_point: Option<String> = None;
+        let mut mounted_in: Vec<(Rc<RefCell<MountNamespace>>, MountId)> = Vec::new();
         let mut registered = false;
 
         let res: Result<HomedActivateResp, Error> = async {
+            // H2: Verify `~/.identity` directly on `CowFs` BEFORE mounting into any namespace!
+            let pw_zero = passphrase_opt.map(|p| Zeroizing::new(p.to_vec()));
+            let identity = verify_identity_in_fs(
+                &*fs,
+                &signers,
+                &token,
+                pw_zero.as_deref().map(Vec::as_slice),
+            )
+            .await?;
+
             let mp = prepare_home_mountpoint(vfs, user_name).await?;
             let sys_ns = vfs.system_namespace();
             let mut root_cred = Cred::root();
@@ -1545,61 +1731,47 @@ pub(crate) async fn activate_homed_user_core(
                 MountBacking::new(Rc::clone(&fs) as Rc<dyn Filesystem>, FsType::Cowfs)
                     .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&fs)))),
             );
+            let src_label = format!("cowfs:{vol_name}");
+            let mflags = MountFlags {
+                nosuid: true,
+                nodev: true,
+                ..MountFlags::default()
+            };
+            let locked_flags = abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV;
             let mnt_id = vfs
                 .mount_on_namespace(
                     &sys_ns,
                     &root_cred,
-                    backing,
+                    Rc::clone(&backing),
                     None,
-                    &format!("cowfs:{vol_name}"),
+                    &src_label,
                     &mp,
-                    MountFlags {
-                        nosuid: true,
-                        nodev: true,
-                        ..MountFlags::default()
-                    },
-                    abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV,
+                    mflags,
+                    locked_flags,
                     None,
                 )
                 .await
                 .map_err(Error::from)?;
-            mounted_id = Some(mnt_id);
-            mounted_point = Some(mp.clone());
-
-            let id_path = format!("{mp}/.identity");
-            let (id_bytes, id_st) =
-                read_file_capped_nofollow(vfs, &id_path, MAX_HOMED_RECORD_JSON_BYTES)
+            mounted_in.push((Rc::clone(&sys_ns), mnt_id));
+            for sns in extra_nss {
+                if let Ok(sid) = vfs
+                    .mount_on_namespace(
+                        sns,
+                        &root_cred,
+                        Rc::clone(&backing),
+                        None,
+                        &src_label,
+                        &mp,
+                        mflags,
+                        locked_flags,
+                        None,
+                    )
                     .await
-                    .map_err(|e| Error::because(e, "failed to read cloud ~/.identity"))?;
-            if id_st.uid != 0 || id_st.gid != 0 || (id_st.mode & 0o7777) != 0o600 {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    "~/.identity must be owned by root:root with mode 0600",
-                ));
-            }
-            let identity = parse_signed_homed_record_strict(&id_bytes)?;
-            verify_signed_homed_record(&identity, &signers, true)?;
-            verify_identity_matches_token(&token, &identity)?;
-            if let Some(raw_pw) = passphrase_opt {
-                let pw = Zeroizing::new(raw_pw.to_vec());
-                let hashes = identity
-                    .privileged
-                    .as_ref()
-                    .map(|p| p.hashed_password.as_slice())
-                    .unwrap_or(&[]);
-                let mut matched = 0u8;
-                for h in hashes {
-                    if verify_argon2id_phc(&pw, h) {
-                        matched |= 1;
-                    }
-                }
-                if matched != 1 {
-                    return Err(Error::because(
-                        Errno::EACCES,
-                        "passphrase failed ~/.identity verifier check",
-                    ));
+                {
+                    mounted_in.push((Rc::clone(sns), sid));
                 }
             }
+
             let summary =
                 summary_from_signed(&identity.record, &identity.signature, HomedUserState::Active);
             state.borrow_mut().registry.register_active(
@@ -1616,6 +1788,7 @@ pub(crate) async fn activate_homed_user_core(
                 ActiveHomedMount {
                     mount_point: mp.clone(),
                     mount_id: mnt_id,
+                    backing,
                     mapper_name: None,
                     fs: ActiveHomedFs::Cloud { fs: Rc::clone(&fs) },
                 },
@@ -1633,10 +1806,8 @@ pub(crate) async fn activate_homed_user_core(
                 let reg_clone = state.borrow().registry.clone();
                 let _ = sync_userdb_projection(vfs, &reg_clone).await;
             }
-            if let (Some(mp), Some(mid)) = (mounted_point, mounted_id) {
-                let _ = vfs
-                    .umount2_expected(INIT, &mp, abi::umount_flags::MNT_DETACH, Some(mid))
-                    .await;
+            for (ns, mid) in mounted_in.into_iter().rev() {
+                let _ = ns.borrow_mut().detach_subtree(mid);
             }
             let _ = fs.close_clean().await;
             return Err(err);
@@ -1650,12 +1821,33 @@ pub(crate) async fn activate_homed_user_core(
     }
 }
 
-/// Core deactivation helper verifying no live processes or open file descriptors remain (`EBUSY`),
-/// committing the `CowFs` transaction group before unmount, and removing the dm-crypt mapper.
+/// Core deactivation helper verifying no live processes or open file descriptors remain (`EBUSY`)
+/// across `system_namespace` and ALL active cloned session namespaces (`H1`), committing the
+/// `CowFs` transaction group before unmount, and removing the dm-crypt mapper.
 pub async fn deactivate_homed_user_core(
     vfs: &Vfs,
     dm_reg: &Arc<DmCryptRegistry>,
     state: &Rc<RefCell<HomedManagerState>>,
+    user_name: &str,
+    has_live_procs_for_uid: bool,
+) -> Result<(u32, HomedDeactivateResp), Error> {
+    deactivate_homed_user_with_namespaces(
+        vfs,
+        dm_reg,
+        state,
+        &[],
+        user_name,
+        has_live_procs_for_uid,
+    )
+    .await
+}
+
+/// Core deactivation helper with explicit propagation & `EBUSY` checks across extra cloned namespaces.
+pub async fn deactivate_homed_user_with_namespaces(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    extra_nss: &[Rc<RefCell<MountNamespace>>],
     user_name: &str,
     has_live_procs_for_uid: bool,
 ) -> Result<(u32, HomedDeactivateResp), Error> {
@@ -1667,7 +1859,9 @@ pub async fn deactivate_homed_user_core(
         .registry
         .get_by_name(user_name)
         .map(|u| u.record().uid)
-        .ok_or_else(|| Error::because(Errno::ENOENT, format!("homed user '{user_name}' is not active")))?;
+        .ok_or_else(|| {
+            Error::because(Errno::ENOENT, format!("homed user '{user_name}' is not active"))
+        })?;
     if has_live_procs_for_uid {
         return Err(Error::because(
             Errno::EBUSY,
@@ -1690,15 +1884,101 @@ pub async fn deactivate_homed_user_core(
         return Err(Error::from(e));
     }
 
-    // Non-detached unmount returns `EBUSY` if any open file descriptor / cwd remains!
-    if let Err(e) = vfs
-        .umount2_expected(INIT, &active_mnt.mount_point, 0, Some(active_mnt.mount_id))
-        .await
-    {
+    // Collect every mount entry across `sys_ns` + all cloned session namespaces referencing this
+    // home's `MountBacking` and pre-check `EBUSY` BEFORE unmounting ANY namespace (`H1`).
+    let sys_ns = vfs.system_namespace();
+    let mut all_nss: Vec<Rc<RefCell<MountNamespace>>> = Vec::with_capacity(1 + extra_nss.len());
+    all_nss.push(Rc::clone(&sys_ns));
+    for ns in extra_nss {
+        if !Rc::ptr_eq(ns, &sys_ns) {
+            all_nss.push(Rc::clone(ns));
+        }
+    }
+
+    type UnmountTarget = (Rc<RefCell<MountNamespace>>, MountId, String, MountFlags, u64);
+    let mut targets: Vec<UnmountTarget> = Vec::new();
+    for ns in &all_nss {
+        let ns_b = ns.borrow();
+        let mut ids: Vec<(MountId, String, MountFlags, u64, bool)> = ns_b
+            .mounts()
+            .iter()
+            .filter_map(|(&id, entry)| {
+                if Rc::ptr_eq(&entry.slot.backing, &active_mnt.backing)
+                    || (Rc::ptr_eq(ns, &sys_ns) && id == active_mnt.mount_id)
+                {
+                    let busy = id == ns_b.root_mount_id() || entry.slot.is_busy();
+                    Some((
+                        id,
+                        entry.source.clone(),
+                        entry.slot.effective_flags(),
+                        entry.slot.locked_flags(),
+                        busy,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Unmount newest stacked mount first within each namespace.
+        ids.reverse();
+        for (id, src, fl, lfl, busy) in ids {
+            if busy {
+                drop(ns_b);
+                state
+                    .borrow_mut()
+                    .active_mounts
+                    .insert(user_name.to_string(), active_mnt);
+                return Err(Error::because(
+                    Errno::EBUSY,
+                    format!("cannot deactivate '{user_name}': home mount is busy"),
+                ));
+            }
+            targets.push((Rc::clone(ns), id, src, fl, lfl));
+        }
+    }
+
+    // Non-detached unmount across EVERY namespace, rolling back if any later namespace is busy.
+    let mut unmounted: Vec<(Rc<RefCell<MountNamespace>>, String, MountFlags, u64)> = Vec::new();
+    let mut unmount_err: Option<Errno> = None;
+    for (ns, mid, src, fl, lfl) in targets {
+        let res = ns.borrow_mut().unmount_ordinary(mid);
+        match res {
+            Ok(_entry) => unmounted.push((ns, src, fl, lfl)),
+            Err(e) => {
+                unmount_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = unmount_err {
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let mut restored_sys_id = active_mnt.mount_id;
+        for (ns, src, fl, lfl) in unmounted.into_iter().rev() {
+            if let Ok(new_id) = vfs
+                .mount_on_namespace(
+                    &ns,
+                    &root_cred,
+                    Rc::clone(&active_mnt.backing),
+                    None,
+                    &src,
+                    &active_mnt.mount_point,
+                    fl,
+                    lfl,
+                    None,
+                )
+                .await
+                && Rc::ptr_eq(&ns, &sys_ns)
+            {
+                restored_sys_id = new_id;
+            }
+        }
+        let mut restored = active_mnt;
+        restored.mount_id = restored_sys_id;
         state
             .borrow_mut()
             .active_mounts
-            .insert(user_name.to_string(), active_mnt);
+            .insert(user_name.to_string(), restored);
         return Err(Error::because(
             e,
             format!("cannot deactivate '{user_name}': home mount is busy"),
@@ -1707,6 +1987,7 @@ pub async fn deactivate_homed_user_core(
 
     let mapper_name = active_mnt.mapper_name.clone();
     let _ = active_mnt.fs.close_clean().await;
+    // Dropping `active_mnt` drops the final `Rc<MountBacking>`, releasing `DmMountGuard` cleanly.
     drop(active_mnt);
     if let Some(mname) = mapper_name {
         let _ = dm_reg.remove_mapping(&Cred::root(), &mname).await;
@@ -1725,13 +2006,46 @@ pub async fn deactivate_homed_user_core(
     ))
 }
 
-/// Core signer enrollment helper: validates `HomedSignerKey`, writes `0600 root:root` to ESP
-/// `/boot/homed-keys/<key_id>.json`, and adds to the live in-memory `TrustedHomedSignerStore`.
+/// Core signer enrollment helper: validates `HomedSignerKey`, enforces `volatile_mode` (`EROFS`)
+/// and `MAX_HOMED_SIGNER_PINS` (`EFBIG`), writes `0600 root:root` to ESP
+/// `/boot/homed-keys/<key_id>.json`, durably commits ESP when provided, and adds to the live
+/// in-memory `TrustedHomedSignerStore` ONLY AFTER durable commit succeeds (`H4` + `M6`).
 pub async fn enroll_homed_signer_core(
     vfs: &Vfs,
     state: &Rc<RefCell<HomedManagerState>>,
     signer: &HomedSignerKey,
 ) -> Result<HomedEnrollSignerResp, Error> {
+    enroll_homed_signer_checked(vfs, state, signer, false, None).await
+}
+
+pub async fn enroll_homed_signer_volatile_checked(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    signer: &HomedSignerKey,
+    volatile_mode: bool,
+) -> Result<HomedEnrollSignerResp, Error> {
+    enroll_homed_signer_checked(vfs, state, signer, volatile_mode, None).await
+}
+
+pub(crate) async fn enroll_homed_signer_checked(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    signer: &HomedSignerKey,
+    volatile_mode: bool,
+    esp_cowfs: Option<&Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>>,
+) -> Result<HomedEnrollSignerResp, Error> {
+    if volatile_mode {
+        return Err(Error::because(
+            Errno::EROFS,
+            "refusing persistent homed signer enrollment under systemd.volatile=yes",
+        ));
+    }
+    if esp_cowfs.is_some_and(|esp| esp.is_read_only()) {
+        return Err(Error::because(
+            Errno::EROFS,
+            "/boot ESP is mounted read-only",
+        ));
+    }
     signer
         .validate()
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
@@ -1753,29 +2067,776 @@ pub async fn enroll_homed_signer_core(
             ),
         ));
     }
-    if state.borrow().signers.is_revoked(&key_id) {
-        return Err(HomedError::RevokedSigner(key_id).into());
-    }
+    // Pre-validate on a cloned store BEFORE touching ESP disk.
+    let mut preview_signers = state.borrow().signers.clone();
+    preview_signers.add_signer_key(signer)?;
 
     let bytes = serde_json::to_vec_pretty(signer)
         .map_err(|e| Error::because(Errno::EIO, e.to_string()))?;
+    if bytes.len() > MAX_SIGNER_JSON_BYTES {
+        return Err(Error::because(
+            Errno::EFBIG,
+            "encoded homed signer JSON exceeds maximum size",
+        ));
+    }
     let sha384 = image::digest(&bytes);
 
     ensure_dir_no_symlink(vfs, ESP_HOMED_KEYS_DIR, 0o755)
         .await
         .map_err(Error::from)?;
-    let path = format!("{ESP_HOMED_KEYS_DIR}/{key_id}.json");
+    let target_name = format!("{key_id}.json");
+    let path = format!("{ESP_HOMED_KEYS_DIR}/{target_name}");
+
+    // Enforce `MAX_HOMED_SIGNER_PINS` before writing a new signer file so next boot never hits `EFBIG`.
+    let dir_fd = vfs
+        .openat(
+            INIT,
+            StartAnchor::Root,
+            ESP_HOMED_KEYS_DIR,
+            abi::O_RDONLY | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+            0,
+        )
+        .await
+        .map_err(Error::from)?;
+    let dir_entries = vfs
+        .readdir(INIT, StartAnchor::DirFd(dir_fd), ".")
+        .await
+        .map_err(Error::from);
+    let _ = vfs.close(INIT, dir_fd).await;
+    let dir_entries = dir_entries?;
+    let mut existing_json_count = 0usize;
+    let mut already_exists = false;
+    for de in dir_entries {
+        if de.name.starts_with('.') || !de.name.ends_with(".json") {
+            continue;
+        }
+        existing_json_count += 1;
+        if de.name == target_name {
+            already_exists = true;
+        }
+    }
+    if !already_exists && existing_json_count >= abi::boot::MAX_HOMED_SIGNER_PINS {
+        return Err(Error::because(
+            Errno::EFBIG,
+            format!(
+                "enrolled homed signers exceed limit ({})",
+                abi::boot::MAX_HOMED_SIGNER_PINS
+            ),
+        ));
+    }
+
+    let prev_bytes = if already_exists {
+        read_file_capped_nofollow(vfs, &path, MAX_SIGNER_JSON_BYTES)
+            .await
+            .ok()
+            .map(|(b, _)| b)
+    } else {
+        None
+    };
+
     write_file_atomic_root(vfs, &path, &bytes, 0o600, false)
         .await
         .map_err(Error::from)?;
 
-    state.borrow_mut().signers.add_signer_key(signer)?;
+    if let Some(esp) = esp_cowfs
+        && let Err(e) = esp.commit_tx_group().await
+    {
+        if let Some(old) = prev_bytes {
+            let _ = write_file_atomic_root(vfs, &path, &old, 0o600, false).await;
+        } else {
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, &path, false).await;
+        }
+        return Err(Error::from(e));
+    }
+
+    // Mutate in-memory trusted signers ONLY AFTER durable ESP commit succeeded!
+    state.borrow_mut().signers = preview_signers;
 
     Ok(HomedEnrollSignerResp {
         key_id,
         path,
         sha384,
     })
+}
+
+/// Core atomic passphrase rotation (`B2` + `B4`): pre-validates everything upfront (including
+/// caller UID before Argon2id, unchanged non-password metadata for self-service non-root callers,
+/// old passphrase verification, ML-DSA-87 signature, strictly monotonic revision, immutability,
+/// and new Argon2id verifier), writes + durably commits `~/.identity` FIRST on `ActiveHomedMount.fs`,
+/// updates LUKS2 keyslot + token SECOND, and rolls back `~/.identity` + commits on ANY LUKS2 error.
+pub async fn passwd_homed_user_core(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    caller_uid: u32,
+    req: HomedPasswdReq,
+) -> Result<(u32, HomedPasswdResp), Error> {
+    let old_pw = Zeroizing::new(req.old_passphrase.into_bytes());
+    let new_pw = Zeroizing::new(req.new_passphrase.into_bytes());
+    if !valid_homed_username(&req.user_name) || new_pw.is_empty() {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "invalid username or empty passphrase",
+        ));
+    }
+    if req.signed_record.record.user_name != req.user_name {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "signed_record user_name disagrees with request user_name",
+        ));
+    }
+
+    // 1. Check active user and authorization (`caller_uid`) STRICTLY BEFORE running Argon2id!
+    let (active_uid, existing_rev, existing_record, storage, signers, active_fs) = {
+        let st = state.borrow();
+        let Some(u) = st.registry.get_by_name(&req.user_name) else {
+            return Err(Error::because(
+                Errno::ENOENT,
+                format!(
+                    "homed user '{}' must be active to rotate passphrase",
+                    req.user_name
+                ),
+            ));
+        };
+        let active_uid = u.record().uid;
+        if caller_uid != 0 && caller_uid != active_uid {
+            return Err(Error::from(Errno::EPERM));
+        }
+        let Some(mnt) = st.active_mounts.get(&req.user_name) else {
+            return Err(Error::because(
+                Errno::ENOENT,
+                format!("missing active mount for homed user '{}'", req.user_name),
+            ));
+        };
+        (
+            active_uid,
+            u.record().revision,
+            u.record().clone(),
+            u.record().storage.clone(),
+            st.signers.clone(),
+            mnt.fs.clone(),
+        )
+    };
+
+    // Non-root self-service `PASSWD` may only rotate credentials & revision, never metadata!
+    if caller_uid != 0 && !non_password_metadata_unchanged(&existing_record, &req.signed_record.record)
+    {
+        return Err(Error::because(
+            Errno::EPERM,
+            "non-root self-service passwd cannot modify non-password identity metadata",
+        ));
+    }
+
+    // 2. Verify old passphrase against active record via Argon2id PHC.
+    let old_ok = state
+        .borrow()
+        .registry
+        .authenticate_password(&req.user_name, &old_pw)
+        .unwrap_or(false);
+    if !old_ok {
+        return Err(Error::because(Errno::EACCES, "incorrect old passphrase"));
+    }
+
+    // 3. Pre-validate signature, privileged hash, Argon2id bounds, monotonic revision, new password,
+    //    and registry immutability on a clone BEFORE mutating ANY disk state!
+    verify_signed_homed_record(&req.signed_record, &signers, true)?;
+    if req.signed_record.record.revision <= existing_rev {
+        return Err(HomedError::RollbackRejected {
+            expected_min: existing_rev.saturating_add(1),
+            actual: req.signed_record.record.revision,
+        }
+        .into());
+    }
+    let new_hashes = req
+        .signed_record
+        .privileged
+        .as_ref()
+        .map(|p| p.hashed_password.as_slice())
+        .unwrap_or(&[]);
+    if !verify_passphrase_any(&new_pw, new_hashes) {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "new passphrase does not match signed_record privileged verifier",
+        ));
+    }
+    let mut preview = state.borrow().registry.clone();
+    preview.update_active(req.signed_record.clone())?;
+    let tok_val = encode_homed_luks_token(&req.signed_record)?;
+
+    // 4. Snapshot existing `~/.identity` bytes directly on `ActiveHomedMount.fs`, write new
+    //    `~/.identity`, and durably `commit()` FIRST (`identity.revision >= token.revision` is
+    //    crash-safe against anti-rollback!).
+    let old_id_bytes = active_fs.read_identity_raw().await?;
+    active_fs.write_identity(&req.signed_record).await?;
+    if let Err(e) = active_fs.commit().await {
+        let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+        let _ = active_fs.commit().await;
+        return Err(Error::from(e));
+    }
+
+    // 5. Atomically update LUKS2 keyslot + token SECOND; roll back `~/.identity` + commit on error!
+    match storage {
+        HomedStorage::Luks2 { .. } => {
+            let img = canonical_home_image_path(&req.user_name);
+            let luks_res: Result<(), Error> = async {
+                reject_symlink_chain(vfs, &img, true)
+                    .await
+                    .map_err(Error::from)?;
+                let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
+                    .await
+                    .map_err(Error::from)?;
+                let res = change_luks2_passphrase_and_token_on_file(
+                    &file,
+                    &old_pw,
+                    &new_pw,
+                    &KdfParams::default(),
+                    HOMED_LUKS_TOKEN_ID,
+                    tok_val,
+                )
+                .await;
+                let _ = file.close().await;
+                res
+            }
+            .await;
+            if let Err(err) = luks_res {
+                let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+                let _ = active_fs.commit().await;
+                return Err(err);
+            }
+        }
+        HomedStorage::CowfsCloud { .. } => {
+            state.borrow_mut().cloud_public_records.insert(
+                req.user_name.clone(),
+                req.signed_record.without_privileged(),
+            );
+        }
+    }
+
+    let rev = req.signed_record.record.revision;
+    state.borrow_mut().registry = preview;
+    let reg_clone = state.borrow().registry.clone();
+    sync_userdb_projection(vfs, &reg_clone).await?;
+
+    Ok((
+        active_uid,
+        HomedPasswdResp {
+            user_name: req.user_name,
+            revision: rev,
+        },
+    ))
+}
+
+/// Core atomic metadata update (`B2`): rejects inactive LUKS2 users with `EBUSY`, pre-validates
+/// everything upfront, writes + durably commits `~/.identity` FIRST on `ActiveHomedMount.fs`,
+/// updates LUKS2 header token SECOND, and rolls back `~/.identity` + commits on ANY LUKS2 error.
+pub async fn update_homed_user_core(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    req: HomedUpdateReq,
+) -> Result<HomedUpdateResp, Error> {
+    let signers = state.borrow().signers.clone();
+    verify_signed_homed_record(&req.signed_record, &signers, false)?;
+    let user_name = req.signed_record.record.user_name.clone();
+
+    let active_info = {
+        let st = state.borrow();
+        st.registry.get_by_name(&user_name).and_then(|u| {
+            st.active_mounts
+                .get(&user_name)
+                .map(|m| (u.record().storage.clone(), m.fs.clone()))
+        })
+    };
+    let (storage, active_fs) = match active_info {
+        Some(pair) => pair,
+        None => {
+            // Reject updates to inactive LUKS2/cloud homes with `EBUSY` so `~/.identity` and the
+            // LUKS2 header token can NEVER diverge into permanent `RollbackRejected` lockout!
+            let img = canonical_home_image_path(&user_name);
+            let has_local = reject_symlink_chain(vfs, &img, true).await.is_ok()
+                && vfs
+                    .statat(INIT, StartAnchor::Root, &img, false)
+                    .await
+                    .is_ok();
+            let has_cloud = state
+                .borrow()
+                .cloud_public_records
+                .contains_key(&user_name);
+            if has_local || has_cloud {
+                return Err(Error::because(
+                    Errno::EBUSY,
+                    format!(
+                        "homed user '{user_name}' is inactive; activate before updating so ~/.identity and LUKS2 token stay atomic"
+                    ),
+                ));
+            }
+            return Err(Error::because(
+                Errno::ENOENT,
+                format!("homed user '{user_name}' not found"),
+            ));
+        }
+    };
+
+    // Snapshot existing `~/.identity` directly on `ActiveHomedMount.fs`.
+    let old_id_bytes = active_fs.read_identity_raw().await?;
+    let mut full_identity = req.signed_record.clone();
+    if full_identity.privileged.is_none() {
+        let old_id = parse_signed_homed_record_strict(&old_id_bytes)?;
+        full_identity.privileged = old_id.privileged;
+    }
+    verify_signed_homed_record(&full_identity, &signers, true)?;
+
+    // Validate monotonic revision & immutability BEFORE writing anything to disk.
+    let mut preview = state.borrow().registry.clone();
+    preview.update_active(full_identity.clone())?;
+    let tok_val = encode_homed_luks_token(&full_identity)?;
+
+    // Write `~/.identity` directly on `ActiveHomedMount.fs` and durably commit FIRST!
+    active_fs.write_identity(&full_identity).await?;
+    if let Err(e) = active_fs.commit().await {
+        let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+        let _ = active_fs.commit().await;
+        return Err(Error::from(e));
+    }
+
+    // Update LUKS2 token SECOND; roll back `~/.identity` + commit on ANY failure!
+    if matches!(storage, HomedStorage::Luks2 { .. }) {
+        let img = canonical_home_image_path(&user_name);
+        let luks_res: Result<(), Error> = async {
+            reject_symlink_chain(vfs, &img, true)
+                .await
+                .map_err(Error::from)?;
+            let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
+                .await
+                .map_err(Error::from)?;
+            let res = write_luks2_token_to_file(&file, HOMED_LUKS_TOKEN_ID, tok_val).await;
+            let _ = file.close().await;
+            res
+        }
+        .await;
+        if let Err(err) = luks_res {
+            let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+            let _ = active_fs.commit().await;
+            return Err(err);
+        }
+    } else {
+        state
+            .borrow_mut()
+            .cloud_public_records
+            .insert(user_name.clone(), full_identity.without_privileged());
+    }
+
+    let summary = summary_from_signed(
+        &full_identity.record,
+        &full_identity.signature,
+        HomedUserState::Active,
+    );
+    state.borrow_mut().registry = preview;
+    let reg_clone = state.borrow().registry.clone();
+    sync_userdb_projection(vfs, &reg_clone).await?;
+
+    Ok(HomedUpdateResp { user: summary })
+}
+
+/// Core atomic portable `.home` export (`H6`): commits active CowFS, streams into a private sibling
+/// `0600 root:root` temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`), calls `fsync`, and atomically
+/// renames into `dest_path`.
+pub async fn export_homed_user_core(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    req: HomedExportReq,
+) -> Result<HomedExportResp, Error> {
+    if !valid_homed_username(&req.user_name) {
+        return Err(Error::because(Errno::EINVAL, "invalid username"));
+    }
+    let dest = validate_clean_abs_path(&req.dest_path)?;
+    reject_symlink_chain(vfs, &dest, true)
+        .await
+        .map_err(Error::from)?;
+    if state.borrow().active_mounts.contains_key(&req.user_name) {
+        commit_all_active_homed(state).await.map_err(Error::from)?;
+    }
+    let src = canonical_home_image_path(&req.user_name);
+    reject_symlink_chain(vfs, &src, true)
+        .await
+        .map_err(Error::from)?;
+    let src_fd = vfs
+        .openat(INIT, StartAnchor::Root, &src, abi::O_RDONLY | abi::O_NOFOLLOW, 0)
+        .await
+        .map_err(Error::from)?;
+    let (parent, name) = match dest.rsplit_once('/') {
+        Some(("", n)) => ("/", n),
+        Some((p, n)) => (p, n),
+        None => {
+            let _ = vfs.close(INIT, src_fd).await;
+            return Err(Error::from(Errno::EINVAL));
+        }
+    };
+    let tmp = if parent == "/" {
+        format!("/.{name}.{}.tmp", crate::random_hex(8).map_err(Error::from)?)
+    } else {
+        format!(
+            "{parent}/.{name}.{}.tmp",
+            crate::random_hex(8).map_err(Error::from)?
+        )
+    };
+    let dst_fd = match vfs
+        .openat(
+            INIT,
+            StartAnchor::Root,
+            &tmp,
+            abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
+            0o600,
+        )
+        .await
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = vfs.close(INIT, src_fd).await;
+            return Err(Error::from(e));
+        }
+    };
+    let copy_res: Result<(u64, String), Error> = async {
+        let st = vfs.fstat(INIT, src_fd).await.map_err(Error::from)?;
+        if st.kind() != S_IFREG {
+            return Err(Error::because(Errno::EINVAL, "source is not a regular file"));
+        }
+        let mut hasher = Sha384::new();
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut off = 0u64;
+        loop {
+            let n = vfs.pread(INIT, src_fd, &mut buf, off).await.map_err(Error::from)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            let mut written = 0usize;
+            while written < n {
+                let w = vfs
+                    .pwrite(INIT, dst_fd, &buf[written..n], off + written as u64)
+                    .await
+                    .map_err(Error::from)?;
+                if w == 0 {
+                    return Err(Error::from(Errno::EIO));
+                }
+                written += w;
+            }
+            off += n as u64;
+        }
+        vfs.fsetattr(
+            INIT,
+            dst_fd,
+            &SetAttr {
+                mode: Some(0o600),
+                uid: Some(0),
+                gid: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .await
+        .map_err(Error::from)?;
+        vfs.fsync(INIT, dst_fd).await.map_err(Error::from)?;
+        Ok((off, encode_lower_hex(&hasher.finalize())))
+    }
+    .await;
+    let _ = vfs.close(INIT, src_fd).await;
+    let close_dst = vfs.close(INIT, dst_fd).await;
+    let (bytes_written, sha384) = match copy_res.and_then(|pair| {
+        close_dst.map_err(Error::from)?;
+        Ok(pair)
+    }) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
+            return Err(e);
+        }
+    };
+    if let Err(e) = vfs
+        .renameat(
+            INIT,
+            StartAnchor::Root,
+            &tmp,
+            StartAnchor::Root,
+            &dest,
+            RenameFlags::empty(),
+        )
+        .await
+    {
+        let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
+        return Err(Error::from(e));
+    }
+    Ok(HomedExportResp {
+        user_name: req.user_name,
+        dest_path: dest,
+        bytes_written,
+        sha384,
+    })
+}
+
+/// Core TOCTOU-free portable `.home` import (`H6`): copies source stream into an exclusive private
+/// `0600 root:root` temp file in `/home` FIRST (`O_NOFOLLOW`), then validates 4096-byte alignment,
+/// size bounds, `HomedStorage::Luks2`, LUKS2 header `luks_uuid` equality against signed token,
+/// ML-DSA-87 signature, and static/active collision checks strictly on the copied temp FD before
+/// atomic `NOREPLACE` (or replace when `overwrite`) rename into `/home/<user>.home`.
+pub async fn import_homed_user_local(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    extra_nss: &[Rc<RefCell<MountNamespace>>],
+    req: HomedImportReq,
+) -> Result<HomedImportResp, Error> {
+    import_homed_user_core(vfs, dm_reg, state, None, extra_nss, req).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn import_homed_user_core(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    cloud_store: Option<Rc<crate::cowfs_bridge::JsCowfsStore>>,
+    extra_nss: &[Rc<RefCell<MountNamespace>>],
+    mut req: HomedImportReq,
+) -> Result<HomedImportResp, Error> {
+    let pw = req
+        .passphrase
+        .take()
+        .map(|p| Zeroizing::new(p.into_bytes()));
+    let src = validate_clean_abs_path(&req.src_path)?;
+    reject_symlink_chain(vfs, &src, true)
+        .await
+        .map_err(Error::from)?;
+    reject_symlink_chain(vfs, "/home", true)
+        .await
+        .map_err(Error::from)?;
+    let src_file = open_file_ref_root(vfs, &src, abi::O_RDONLY)
+        .await
+        .map_err(Error::from)?;
+    let src_size = match src_file.metadata().await {
+        Ok(meta) => {
+            if meta.file_type != abi::fs::FileType::File {
+                let _ = src_file.close().await;
+                return Err(Error::because(
+                    Errno::EINVAL,
+                    "import source must be a regular file",
+                ));
+            }
+            if !(MIN_HOMED_IMAGE_BYTES..=MAX_HOMED_IMAGE_BYTES).contains(&meta.size) {
+                let _ = src_file.close().await;
+                return Err(Error::because(
+                    Errno::EFBIG,
+                    "import image size out of bounds",
+                ));
+            }
+            if !meta.size.is_multiple_of(4096) {
+                let _ = src_file.close().await;
+                return Err(Error::because(
+                    Errno::EINVAL,
+                    "import image size must be 4096-byte aligned",
+                ));
+            }
+            meta.size
+        }
+        Err(e) => {
+            let _ = src_file.close().await;
+            return Err(Error::from(e));
+        }
+    };
+
+    // Step 1: Copy into exclusive `0600 root:root` private temp file FIRST (zero TOCTOU!).
+    let tmp = format!(
+        "/home/.import.{}.home.tmp",
+        crate::random_hex(8).map_err(Error::from)?
+    );
+    let tmp_fd = match vfs
+        .openat(
+            INIT,
+            StartAnchor::Root,
+            &tmp,
+            abi::O_RDWR | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
+            0o600,
+        )
+        .await
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = src_file.close().await;
+            return Err(Error::from(e));
+        }
+    };
+
+    let stage_res: Result<FileRef, Error> = async {
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut copied = 0u64;
+        loop {
+            let n = src_file.read_at(&mut buf, copied).await.map_err(Error::from)?;
+            if n == 0 {
+                break;
+            }
+            if copied.saturating_add(n as u64) > MAX_HOMED_IMAGE_BYTES {
+                return Err(Error::because(
+                    Errno::EFBIG,
+                    "import image grew past maximum allowed size during copy",
+                ));
+            }
+            let mut written = 0usize;
+            while written < n {
+                let w = vfs
+                    .pwrite(INIT, tmp_fd, &buf[written..n], copied + written as u64)
+                    .await
+                    .map_err(Error::from)?;
+                if w == 0 {
+                    return Err(Error::from(Errno::EIO));
+                }
+                written += w;
+            }
+            copied += n as u64;
+        }
+        if copied != src_size
+            || !(MIN_HOMED_IMAGE_BYTES..=MAX_HOMED_IMAGE_BYTES).contains(&copied)
+            || !copied.is_multiple_of(4096)
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "copied import image size changed or is not 4096-byte aligned",
+            ));
+        }
+        vfs.fsetattr(
+            INIT,
+            tmp_fd,
+            &SetAttr {
+                mode: Some(0o600),
+                uid: Some(0),
+                gid: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .await
+        .map_err(Error::from)?;
+        vfs.fsync(INIT, tmp_fd).await.map_err(Error::from)?;
+        vfs.process_fds(INIT)
+            .and_then(|t| t.borrow().get(tmp_fd))
+            .map_err(Error::from)
+    }
+    .await;
+    let _ = src_file.close().await;
+    let _ = vfs.close(INIT, tmp_fd).await;
+    let tmp_file = match stage_res {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
+            return Err(e);
+        }
+    };
+
+    // Step 2: Validate EVERYTHING against the copied private `tmp_file` FD!
+    let signers = state.borrow().signers.clone();
+    let verify_res: Result<(SignedHomedRecord, String), Error> = async {
+        let (luks_info, tokens, tmp_size) = read_luks2_info_and_tokens_from_file(&tmp_file).await?;
+        if !(MIN_HOMED_IMAGE_BYTES..=MAX_HOMED_IMAGE_BYTES).contains(&tmp_size)
+            || !tmp_size.is_multiple_of(4096)
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "staged import image size out of bounds or unaligned",
+            ));
+        }
+        if luks_info.data_offset >= tmp_size
+            || tmp_size - luks_info.data_offset < cowfs::block_store::BLOCK_STORE_MIN_BYTES
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "staged import image too small for LUKS2 metadata + cowfs block store",
+            ));
+        }
+        let tok = decode_homed_luks_token(&tokens)?;
+        verify_signed_homed_record(&tok, &signers, false)?;
+        let expected_luks_uuid = match &tok.record.storage {
+            HomedStorage::Luks2 { luks_uuid, .. } => luks_uuid.as_str(),
+            HomedStorage::CowfsCloud { .. } => {
+                return Err(Error::because(
+                    Errno::EINVAL,
+                    "import image token must declare luks2 storage",
+                ));
+            }
+        };
+        if luks_info.uuid != expected_luks_uuid {
+            return Err(HomedError::IdentityMismatch(format!(
+                "LUKS2 header UUID '{}' does not match signed token '{}'",
+                luks_info.uuid, expected_luks_uuid
+            ))
+            .into());
+        }
+        let (static_passwd, static_group) = read_static_etc_tables(vfs).await?;
+        let user_name = tok.record.user_name.clone();
+        if state.borrow().registry.get_by_name(&user_name).is_some() {
+            return Err(Error::because(
+                Errno::EBUSY,
+                format!("homed user '{user_name}' is currently active"),
+            ));
+        }
+        state.borrow().registry.check_no_collisions(
+            &tok.record,
+            &static_passwd,
+            &static_group,
+        )?;
+        let dest = canonical_home_image_path(&user_name);
+        reject_symlink_chain(vfs, &dest, true)
+            .await
+            .map_err(Error::from)?;
+        if !req.overwrite && vfs.statat(INIT, StartAnchor::Root, &dest, false).await.is_ok() {
+            return Err(Error::because(
+                Errno::EEXIST,
+                format!("{dest} already exists (pass overwrite=true to replace)"),
+            ));
+        }
+        Ok((tok, dest))
+    }
+    .await;
+    let _ = tmp_file.close().await;
+    let (token, dest) = match verify_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
+            return Err(e);
+        }
+    };
+
+    // Step 3: Atomically rename verified private temp file into `/home/<user>.home`.
+    let flags = if req.overwrite {
+        RenameFlags::empty()
+    } else {
+        RenameFlags::NOREPLACE
+    };
+    if let Err(e) = vfs
+        .renameat(
+            INIT,
+            StartAnchor::Root,
+            &tmp,
+            StartAnchor::Root,
+            &dest,
+            flags,
+        )
+        .await
+    {
+        let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
+        return Err(Error::from(e));
+    }
+
+    let user_name = token.record.user_name.clone();
+    let summary = if req.activate {
+        let resp = activate_homed_user_core(
+            vfs,
+            dm_reg,
+            state,
+            cloud_store,
+            extra_nss,
+            &user_name,
+            pw.as_deref().map(Vec::as_slice),
+        )
+        .await?;
+        resp.user
+    } else {
+        summary_from_signed(&token.record, &token.signature, HomedUserState::Inactive)
+    };
+    Ok(HomedImportResp { user: summary })
 }
 
 async fn scan_inactive_local_homes(
@@ -1911,22 +2972,26 @@ impl Kernel {
         arg: Value,
     ) -> Result<Value, Error> {
         let is_mutating = !matches!(request, HOMED_IOC_LIST | HOMED_IOC_INSPECT);
-        let caller_uid = verify_homed_ctl_fd(vfs, pid, raw_fd, is_mutating).await?;
+        let mut caller_uid = verify_homed_ctl_fd(vfs, pid, raw_fd, is_mutating).await?;
 
-        let (homed_state, dm_reg, cloud_store, esp_cowfs) = {
+        let (homed_state, dm_reg, cloud_store, esp_cowfs, volatile_mode) = {
             let rt = self.vfs_rt.borrow();
             (
                 Rc::clone(&rt.homed_state),
                 Arc::clone(&rt.dm_reg),
                 rt.cowfs_ctx.borrow().store.clone(),
                 rt.esp_cowfs.clone(),
+                rt.boot_policy.get().is_some_and(|p| p.volatile_mode),
             )
         };
 
-        // Serialize mutating operations across concurrent callers.
+        // Serialize mutating operations across concurrent callers and re-verify live creds/FD
+        // after acquiring `op_lock` (eliminating queued privilege-drop / FD-reuse TOCTOU, L3).
         let op_lock = Rc::clone(&homed_state.borrow().op_lock);
         let _guard = if is_mutating {
-            Some(op_lock.lock().await)
+            let g = op_lock.lock().await;
+            caller_uid = verify_homed_ctl_fd(vfs, pid, raw_fd, is_mutating).await?;
+            Some(g)
         } else {
             None
         };
@@ -2000,11 +3065,21 @@ impl Kernel {
                     return Err(Error::from(Errno::EPERM));
                 }
                 let img = canonical_home_image_path(&req.user_name);
+                reject_symlink_chain(vfs, &img, true)
+                    .await
+                    .map_err(Error::from)?;
                 if let Ok(file) = open_file_ref_root(vfs, &img, abi::O_RDONLY).await {
                     let signers = homed_state.borrow().signers.clone();
                     let tok_res = async {
                         let tokens = read_luks2_tokens_from_file(&file).await?;
                         let tok = decode_homed_luks_token(&tokens)?;
+                        if tok.record.user_name != req.user_name {
+                            return Err(HomedError::IdentityMismatch(format!(
+                                "token user_name '{}' does not match '{}'",
+                                tok.record.user_name, req.user_name
+                            ))
+                            .into());
+                        }
                         verify_signed_homed_record(&tok, &signers, false)?;
                         Ok::<_, Error>(tok)
                     }
@@ -2078,7 +3153,7 @@ impl Kernel {
                             .as_ref()
                             .map(|p| p.hashed_password.as_slice())
                             .unwrap_or(&[]);
-                        if !hashes.iter().any(|h| verify_argon2id_phc(pw, h)) {
+                        if !verify_passphrase_any(pw, hashes) {
                             return Err(Error::because(
                                 Errno::EINVAL,
                                 "passphrase does not match signed record privileged Argon2id verifier",
@@ -2103,6 +3178,16 @@ impl Kernel {
                             ));
                         };
                         let vol_id = VolumeId(volume_id.clone());
+                        match store.read_head(&vol_id).await {
+                            Ok(_) => {
+                                return Err(Error::because(
+                                    Errno::EEXIST,
+                                    format!("cloud homed volume '{volume_id}' already exists"),
+                                ));
+                            }
+                            Err(Errno::ENOENT) => {}
+                            Err(e) => return Err(Error::from(e)),
+                        }
                         let now = crate::cowfs_bridge::now_timespec();
                         CowFs::format_volume_with_role(
                             &**store,
@@ -2140,15 +3225,18 @@ impl Kernel {
                 }
 
                 let summary = if req.activate {
+                    let extra_nss = self.collect_extra_namespaces(vfs);
                     let resp = activate_homed_user_core(
                         vfs,
                         &dm_reg,
                         &homed_state,
                         cloud_store,
+                        &extra_nss,
                         &req.signed_record.record.user_name,
                         passphrase_opt.as_deref().map(Vec::as_slice),
                     )
                     .await?;
+                    self.notify_namespaces_changed(vfs, &extra_nss);
                     self.refresh_local_account_caches(vfs).await;
                     resp.user
                 } else {
@@ -2170,15 +3258,18 @@ impl Kernel {
                     .passphrase
                     .take()
                     .map(|p| Zeroizing::new(p.into_bytes()));
+                let extra_nss = self.collect_extra_namespaces(vfs);
                 let resp = activate_homed_user_core(
                     vfs,
                     &dm_reg,
                     &homed_state,
                     cloud_store,
+                    &extra_nss,
                     &req.user_name,
                     pw.as_deref().map(Vec::as_slice),
                 )
                 .await?;
+                self.notify_namespaces_changed(vfs, &extra_nss);
                 self.refresh_local_account_caches(vfs).await;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
@@ -2194,20 +3285,24 @@ impl Kernel {
                     .map(|u| u.record().uid);
                 let has_live = target_uid.is_some_and(|u| {
                     let st = self.state.borrow();
-                    st.table.all_pids().into_iter().any(|p| {
-                        st.table
-                            .proc(p)
-                            .is_some_and(|pr| pr.cred.identity.id == u && pr.state != abi::ProcState::Zombie)
-                    })
+                    st.account.uid == u
+                        || st.table.all_pids().into_iter().any(|p| {
+                            st.table.proc(p).is_some_and(|pr| {
+                                pr.cred.identity.id == u && pr.state != abi::ProcState::Zombie
+                            })
+                        })
                 });
-                let (uid, resp) = deactivate_homed_user_core(
+                let extra_nss = self.collect_extra_namespaces(vfs);
+                let (uid, resp) = deactivate_homed_user_with_namespaces(
                     vfs,
                     &dm_reg,
                     &homed_state,
+                    &extra_nss,
                     &req.user_name,
                     has_live,
                 )
                 .await?;
+                self.notify_namespaces_changed(vfs, &extra_nss);
                 self.state
                     .borrow_mut()
                     .sudo_timestamps
@@ -2217,179 +3312,23 @@ impl Kernel {
             }
             HOMED_IOC_PASSWD => {
                 let req: HomedPasswdReq = parse_strict_ioctl_req(&arg)?;
-                let old_pw = Zeroizing::new(req.old_passphrase.into_bytes());
-                let new_pw = Zeroizing::new(req.new_passphrase.into_bytes());
-                if !valid_homed_username(&req.user_name) || new_pw.is_empty() {
-                    return Err(Error::because(Errno::EINVAL, "invalid username or empty passphrase"));
-                }
-                if req.signed_record.record.user_name != req.user_name {
-                    return Err(Error::because(
-                        Errno::EINVAL,
-                        "signed_record user_name disagrees with request user_name",
-                    ));
-                }
-                let (active_uid, existing_rev, storage, signers, old_ok) = {
-                    let st = homed_state.borrow();
-                    let Some(u) = st.registry.get_by_name(&req.user_name) else {
-                        return Err(Error::because(
-                            Errno::ENOENT,
-                            format!("homed user '{}' must be active to rotate passphrase", req.user_name),
-                        ));
-                    };
-                    let ok = st
-                        .registry
-                        .authenticate_password(&req.user_name, &old_pw)
-                        .unwrap_or(false);
-                    (
-                        u.record().uid,
-                        u.record().revision,
-                        u.record().storage.clone(),
-                        st.signers.clone(),
-                        ok,
-                    )
-                };
-                if caller_uid != 0 && caller_uid != active_uid {
-                    return Err(Error::from(Errno::EPERM));
-                }
-                if !old_ok {
-                    return Err(Error::because(Errno::EACCES, "incorrect old passphrase"));
-                }
-                verify_signed_homed_record(&req.signed_record, &signers, true)?;
-                if req.signed_record.record.revision <= existing_rev {
-                    return Err(HomedError::RollbackRejected {
-                        expected_min: existing_rev.saturating_add(1),
-                        actual: req.signed_record.record.revision,
-                    }
-                    .into());
-                }
-                let new_hashes = req
-                    .signed_record
-                    .privileged
-                    .as_ref()
-                    .map(|p| p.hashed_password.as_slice())
-                    .unwrap_or(&[]);
-                if !new_hashes.iter().any(|h| verify_argon2id_phc(&new_pw, h)) {
-                    return Err(Error::because(
-                        Errno::EINVAL,
-                        "new passphrase does not match signed_record privileged verifier",
-                    ));
-                }
-                match storage {
-                    HomedStorage::Luks2 { .. } => {
-                        let img = canonical_home_image_path(&req.user_name);
-                        let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
-                            .await
-                            .map_err(Error::from)?;
-                        let res = async {
-                            change_luks2_passphrase_on_file(
-                                &file,
-                                &old_pw,
-                                &new_pw,
-                                &KdfParams::default(),
-                            )
-                            .await?;
-                            let tok_val = encode_homed_luks_token(&req.signed_record)?;
-                            write_luks2_token_to_file(&file, HOMED_LUKS_TOKEN_ID, tok_val).await
-                        }
-                        .await;
-                        let _ = file.close().await;
-                        res?;
-                    }
-                    HomedStorage::CowfsCloud { .. } => {
-                        homed_state.borrow_mut().cloud_public_records.insert(
-                            req.user_name.clone(),
-                            req.signed_record.without_privileged(),
-                        );
-                    }
-                }
-                let id_path = format!("/home/{}/.identity", req.user_name);
-                let id_bytes = serde_json::to_vec_pretty(&req.signed_record)
-                    .map_err(|_| Error::from(Errno::EIO))?;
-                write_file_atomic_root(vfs, &id_path, &id_bytes, 0o600, false)
-                    .await
-                    .map_err(Error::from)?;
-                let rev = req.signed_record.record.revision;
-                homed_state.borrow_mut().registry.update_active(req.signed_record)?;
-                let _ = commit_all_active_homed(&homed_state).await;
+                let (active_uid, resp) =
+                    passwd_homed_user_core(vfs, &homed_state, caller_uid, req).await?;
                 self.state
                     .borrow_mut()
                     .sudo_timestamps
                     .retain(|&(u, _), _| u != active_uid);
-                let reg_clone = homed_state.borrow().registry.clone();
-                sync_userdb_projection(vfs, &reg_clone).await?;
-                Ok(serde_json::to_value(HomedPasswdResp {
-                    user_name: req.user_name,
-                    revision: rev,
-                })
-                .map_err(|_| Error::from(Errno::EIO))?)
+                self.refresh_local_account_caches(vfs).await;
+                Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_UPDATE => {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
                 let req: HomedUpdateReq = parse_strict_ioctl_req(&arg)?;
-                let signers = homed_state.borrow().signers.clone();
-                verify_signed_homed_record(&req.signed_record, &signers, false)?;
-                let user_name = req.signed_record.record.user_name.clone();
-                let storage = homed_state
-                    .borrow()
-                    .registry
-                    .get_by_name(&user_name)
-                    .map(|u| u.record().storage.clone())
-                    .ok_or_else(|| {
-                        Error::because(
-                            Errno::ENOENT,
-                            format!("homed user '{user_name}' must be active to update"),
-                        )
-                    })?;
-                // Preserve existing `~/.identity` privileged section when `req.signed_record.privileged` is None.
-                let id_path = format!("/home/{user_name}/.identity");
-                let mut full_identity = req.signed_record.clone();
-                if full_identity.privileged.is_none() {
-                    let (old_bytes, _) =
-                        read_file_capped_nofollow(vfs, &id_path, MAX_HOMED_RECORD_JSON_BYTES)
-                            .await
-                            .map_err(Error::from)?;
-                    let old_id = parse_signed_homed_record_strict(&old_bytes)?;
-                    full_identity.privileged = old_id.privileged;
-                }
-                verify_signed_homed_record(&full_identity, &signers, true)?;
-
-                // Validate monotonic revision & immutability BEFORE writing to disk.
-                let mut preview = homed_state.borrow().registry.clone();
-                preview.update_active(full_identity.clone())?;
-
-                let id_bytes = serde_json::to_vec_pretty(&full_identity)
-                    .map_err(|_| Error::from(Errno::EIO))?;
-                write_file_atomic_root(vfs, &id_path, &id_bytes, 0o600, false)
-                    .await
-                    .map_err(Error::from)?;
-                if matches!(storage, HomedStorage::Luks2 { .. }) {
-                    let img = canonical_home_image_path(&user_name);
-                    let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
-                        .await
-                        .map_err(Error::from)?;
-                    let tok_val = encode_homed_luks_token(&full_identity)?;
-                    let res = write_luks2_token_to_file(&file, HOMED_LUKS_TOKEN_ID, tok_val).await;
-                    let _ = file.close().await;
-                    res?;
-                } else {
-                    homed_state
-                        .borrow_mut()
-                        .cloud_public_records
-                        .insert(user_name.clone(), full_identity.without_privileged());
-                }
-                let summary = summary_from_signed(
-                    &full_identity.record,
-                    &full_identity.signature,
-                    HomedUserState::Active,
-                );
-                homed_state.borrow_mut().registry = preview;
-                let reg_clone = homed_state.borrow().registry.clone();
-                sync_userdb_projection(vfs, &reg_clone).await?;
+                let resp = update_homed_user_core(vfs, &homed_state, req).await?;
                 self.refresh_local_account_caches(vfs).await;
-                Ok(serde_json::to_value(HomedUpdateResp { user: summary })
-                    .map_err(|_| Error::from(Errno::EIO))?)
+                Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_REMOVE => {
                 if caller_uid != 0 {
@@ -2444,311 +3383,44 @@ impl Kernel {
                     return Err(Error::from(Errno::EPERM));
                 }
                 let req: HomedExportReq = parse_strict_ioctl_req(&arg)?;
-                if !valid_homed_username(&req.user_name) {
-                    return Err(Error::because(Errno::EINVAL, "invalid username"));
-                }
-                let dest = validate_clean_abs_path(&req.dest_path)?;
-                reject_symlink_chain(vfs, &dest, true)
-                    .await
-                    .map_err(Error::from)?;
-                // If user is currently active, flush & commit CowFS so export is crash-consistent.
-                if homed_state.borrow().active_mounts.contains_key(&req.user_name) {
-                    commit_all_active_homed(&homed_state)
-                        .await
-                        .map_err(Error::from)?;
-                }
-                let src = canonical_home_image_path(&req.user_name);
-                reject_symlink_chain(vfs, &src, true)
-                    .await
-                    .map_err(Error::from)?;
-                let src_fd = vfs
-                    .openat(INIT, StartAnchor::Root, &src, abi::O_RDONLY | abi::O_NOFOLLOW, 0)
-                    .await
-                    .map_err(Error::from)?;
-                let (parent, name) = match dest.rsplit_once('/') {
-                    Some(("", n)) => ("/", n),
-                    Some((p, n)) => (p, n),
-                    None => {
-                        let _ = vfs.close(INIT, src_fd).await;
-                        return Err(Error::from(Errno::EINVAL));
-                    }
-                };
-                let tmp = if parent == "/" {
-                    format!("/.{name}.{}.tmp", crate::random_hex(8).map_err(Error::from)?)
-                } else {
-                    format!(
-                        "{parent}/.{name}.{}.tmp",
-                        crate::random_hex(8).map_err(Error::from)?
-                    )
-                };
-                let dst_fd = match vfs
-                    .openat(
-                        INIT,
-                        StartAnchor::Root,
-                        &tmp,
-                        abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
-                        0o600,
-                    )
-                    .await
-                {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        let _ = vfs.close(INIT, src_fd).await;
-                        return Err(Error::from(e));
-                    }
-                };
-                let copy_res: Result<(u64, String), Error> = async {
-                    let st = vfs.fstat(INIT, src_fd).await.map_err(Error::from)?;
-                    if st.kind() != S_IFREG {
-                        return Err(Error::because(Errno::EINVAL, "source is not a regular file"));
-                    }
-                    let mut hasher = Sha384::new();
-                    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-                    let mut off = 0u64;
-                    loop {
-                        let n = vfs.pread(INIT, src_fd, &mut buf, off).await.map_err(Error::from)?;
-                        if n == 0 {
-                            break;
-                        }
-                        hasher.update(&buf[..n]);
-                        let mut written = 0usize;
-                        while written < n {
-                            let w = vfs
-                                .pwrite(INIT, dst_fd, &buf[written..n], off + written as u64)
-                                .await
-                                .map_err(Error::from)?;
-                            if w == 0 {
-                                return Err(Error::from(Errno::EIO));
-                            }
-                            written += w;
-                        }
-                        off += n as u64;
-                    }
-                    let _ = vfs
-                        .fsetattr(
-                            INIT,
-                            dst_fd,
-                            &SetAttr {
-                                mode: Some(0o600),
-                                uid: Some(0),
-                                gid: Some(0),
-                                ..SetAttr::default()
-                            },
-                        )
-                        .await;
-                    Ok((off, encode_lower_hex(&hasher.finalize())))
-                }
-                .await;
-                let _ = vfs.close(INIT, src_fd).await;
-                let _ = vfs.close(INIT, dst_fd).await;
-                let (bytes_written, sha384) = match copy_res {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
-                        return Err(e);
-                    }
-                };
-                if let Err(e) = vfs
-                    .renameat(
-                        INIT,
-                        StartAnchor::Root,
-                        &tmp,
-                        StartAnchor::Root,
-                        &dest,
-                        RenameFlags::empty(),
-                    )
-                    .await
-                {
-                    let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
-                    return Err(Error::from(e));
-                }
-                Ok(serde_json::to_value(HomedExportResp {
-                    user_name: req.user_name,
-                    dest_path: dest,
-                    bytes_written,
-                    sha384,
-                })
-                .map_err(|_| Error::from(Errno::EIO))?)
+                let resp = export_homed_user_core(vfs, &homed_state, req).await?;
+                Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_IMPORT => {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let mut req: HomedImportReq = parse_strict_ioctl_req(&arg)?;
-                let pw = req
-                    .passphrase
-                    .take()
-                    .map(|p| Zeroizing::new(p.into_bytes()));
-                let src = validate_clean_abs_path(&req.src_path)?;
-                reject_symlink_chain(vfs, &src, true)
-                    .await
-                    .map_err(Error::from)?;
-                let src_file = open_file_ref_root(vfs, &src, abi::O_RDONLY)
-                    .await
-                    .map_err(Error::from)?;
-                let signers = homed_state.borrow().signers.clone();
-                let (token, src_size) = {
-                    let check: Result<(SignedHomedRecord, u64), Error> = async {
-                        let meta = src_file.metadata().await.map_err(Error::from)?;
-                        if meta.file_type != abi::fs::FileType::File {
-                            return Err(Error::because(Errno::EINVAL, "import source must be a regular file"));
-                        }
-                        if !(MIN_HOMED_IMAGE_BYTES..=MAX_HOMED_IMAGE_BYTES).contains(&meta.size) {
-                            return Err(Error::because(Errno::EFBIG, "import image size out of bounds"));
-                        }
-                        let tokens = read_luks2_tokens_from_file(&src_file).await?;
-                        let tok = decode_homed_luks_token(&tokens)?;
-                        verify_signed_homed_record(&tok, &signers, false)?;
-                        Ok((tok, meta.size))
-                    }
-                    .await;
-                    match check {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            let _ = src_file.close().await;
-                            return Err(e);
-                        }
-                    }
-                };
-                let (static_passwd, static_group) = match read_static_etc_tables(vfs).await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = src_file.close().await;
-                        return Err(e);
-                    }
-                };
-                let collision_res = homed_state.borrow().registry.check_no_collisions(
-                    &token.record,
-                    &static_passwd,
-                    &static_group,
-                );
-                if let Err(e) = collision_res {
-                    let _ = src_file.close().await;
-                    return Err(e.into());
-                }
-                let user_name = token.record.user_name.clone();
-                let dest = canonical_home_image_path(&user_name);
-                if let Err(e) = reject_symlink_chain(vfs, &dest, true).await {
-                    let _ = src_file.close().await;
-                    return Err(Error::from(e));
-                }
-                if !req.overwrite
-                    && vfs.statat(INIT, StartAnchor::Root, &dest, false).await.is_ok()
-                {
-                    let _ = src_file.close().await;
-                    return Err(Error::because(
-                        Errno::EEXIST,
-                        format!("{dest} already exists (pass overwrite=true to replace)"),
-                    ));
-                }
-                let tmp = format!(
-                    "/home/.{user_name}.{}.import.tmp",
-                    crate::random_hex(8).map_err(Error::from)?
-                );
-                let dst_fd = match vfs
-                    .openat(
-                        INIT,
-                        StartAnchor::Root,
-                        &tmp,
-                        abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
-                        0o600,
-                    )
-                    .await
-                {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        let _ = src_file.close().await;
-                        return Err(Error::from(e));
-                    }
-                };
-                let copy_res: Result<(), Error> = async {
-                    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-                    let mut off = 0u64;
-                    while off < src_size {
-                        let n = src_file.read_at(&mut buf, off).await.map_err(Error::from)?;
-                        if n == 0 {
-                            break;
-                        }
-                        let mut written = 0usize;
-                        while written < n {
-                            let w = vfs
-                                .pwrite(INIT, dst_fd, &buf[written..n], off + written as u64)
-                                .await
-                                .map_err(Error::from)?;
-                            if w == 0 {
-                                return Err(Error::from(Errno::EIO));
-                            }
-                            written += w;
-                        }
-                        off += n as u64;
-                    }
-                    let _ = vfs
-                        .fsetattr(
-                            INIT,
-                            dst_fd,
-                            &SetAttr {
-                                mode: Some(0o600),
-                                uid: Some(0),
-                                gid: Some(0),
-                                ..SetAttr::default()
-                            },
-                        )
-                        .await;
-                    Ok(())
-                }
-                .await;
-                let _ = src_file.close().await;
-                let _ = vfs.close(INIT, dst_fd).await;
-                if let Err(e) = copy_res {
-                    let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
-                    return Err(e);
-                }
-                let flags = if req.overwrite {
-                    RenameFlags::empty()
-                } else {
-                    RenameFlags::NOREPLACE
-                };
-                if let Err(e) = vfs
-                    .renameat(
-                        INIT,
-                        StartAnchor::Root,
-                        &tmp,
-                        StartAnchor::Root,
-                        &dest,
-                        flags,
-                    )
-                    .await
-                {
-                    let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp, false).await;
-                    return Err(Error::from(e));
-                }
-                let summary = if req.activate {
-                    let resp = activate_homed_user_core(
-                        vfs,
-                        &dm_reg,
-                        &homed_state,
-                        cloud_store,
-                        &user_name,
-                        pw.as_deref().map(Vec::as_slice),
-                    )
-                    .await?;
+                let req: HomedImportReq = parse_strict_ioctl_req(&arg)?;
+                let activate = req.activate;
+                let extra_nss = self.collect_extra_namespaces(vfs);
+                let resp = import_homed_user_core(
+                    vfs,
+                    &dm_reg,
+                    &homed_state,
+                    cloud_store,
+                    &extra_nss,
+                    req,
+                )
+                .await?;
+                if activate {
+                    self.notify_namespaces_changed(vfs, &extra_nss);
                     self.refresh_local_account_caches(vfs).await;
-                    resp.user
-                } else {
-                    summary_from_signed(&token.record, &token.signature, HomedUserState::Inactive)
-                };
-                Ok(serde_json::to_value(HomedImportResp { user: summary })
-                    .map_err(|_| Error::from(Errno::EIO))?)
+                }
+                Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_ENROLL_SIGNER => {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
                 let req: HomedEnrollSignerReq = parse_strict_ioctl_req(&arg)?;
-                let resp = enroll_homed_signer_core(vfs, &homed_state, &req.signer).await?;
-                if let Some(esp) = esp_cowfs {
-                    let _ = esp.commit_tx_group().await;
-                }
+                let resp = enroll_homed_signer_checked(
+                    vfs,
+                    &homed_state,
+                    &req.signer,
+                    volatile_mode,
+                    esp_cowfs.as_ref(),
+                )
+                .await?;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             _ => Err(Error::from(Errno::ENOTTY)),

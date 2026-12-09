@@ -3434,8 +3434,16 @@ async fn construct_vfs(
         .await?;
     }
 
-    // 4. Instance-local `/run`, `/tmp` (`01777` sticky tmpfs, Contract §2.1), `/mnt/local`,
-    // `/mnt/shared`, `/opt/private` (`MemFs` tmpfs carriers).
+    // 4. Instance-local `/run`, `/tmp` (`01777` sticky tmpfs, Contract §2.1), writable `/mnt`
+    // (`0755 root:root`, `nosuid,nodev` carrier for `/mnt/{local,shared,public,sysroots}` on RO `/`,
+    // `#1338` #2), `/mnt/local`, `/mnt/shared`, `/opt/private` (`MemFs` tmpfs carriers).
+    crate::linux_boot::mount_writable_mnt_tmpfs(
+        &vfs,
+        "/mnt",
+        "boot:mnt",
+        Box::new(js_now_timespec),
+    )
+    .await?;
     for (idx, target, mode) in [
         (1u64, "/run", 0o755u16),
         (2u64, "/tmp", 0o1777u16),
@@ -4391,6 +4399,52 @@ impl Kernel {
         }
         for (sid, generation) in notifications {
             emit_mounts_changed(&sid, generation);
+        }
+    }
+
+    /// Collect every live cloned `MountNamespace` distinct from `vfs.system_namespace()` (active
+    /// desktop/shell sessions, guest session, and any per-process cloned namespaces).
+    pub(crate) fn collect_extra_namespaces(&self, vfs: &Vfs) -> Vec<Rc<RefCell<MountNamespace>>> {
+        let sys_id = vfs.system_namespace().borrow().id();
+        let mut seen = BTreeSet::new();
+        seen.insert(sys_id);
+        let mut out = Vec::new();
+        {
+            let rt = self.vfs_rt.borrow();
+            for sess in rt.sessions.values() {
+                let id = sess.mnt_ns.borrow().id();
+                if seen.insert(id) {
+                    out.push(Rc::clone(&sess.mnt_ns));
+                }
+            }
+            if let Some(guest) = &rt.guest_page {
+                let id = guest.mnt_ns.borrow().id();
+                if seen.insert(id) {
+                    out.push(Rc::clone(&guest.mnt_ns));
+                }
+            }
+        }
+        let pids = self.state.borrow().table.all_pids();
+        for p in pids {
+            if let Ok(ns) = vfs.process_namespace(p) {
+                let id = ns.borrow().id();
+                if seen.insert(id) {
+                    out.push(ns);
+                }
+            }
+        }
+        out
+    }
+
+    /// Notify `vfs.system_namespace()` and all supplied extra namespaces that mounts changed.
+    pub(crate) fn notify_namespaces_changed(
+        &self,
+        vfs: &Vfs,
+        extra_nss: &[Rc<RefCell<MountNamespace>>],
+    ) {
+        self.notify_ns_changed(vfs.system_namespace().borrow().id());
+        for ns in extra_nss {
+            self.notify_ns_changed(ns.borrow().id());
         }
     }
 
@@ -7550,15 +7604,16 @@ impl Kernel {
                 .boot_trust
                 .clone()
                 .or_else(crate::current_boot_trust);
-            if let Ok(ext_warnings) = crate::ext_bridge::auto_merge_stage2_extensions(
+            // Phase 4 R2 (`H3`): Propagate mandatory `os.sysext=` / `os.confext=` selector errors fail-closed!
+            let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions(
                 &vfs_ref,
                 &ext_state,
                 boot_trust,
                 crate::now_secs(),
             )
             .await
-                && !ext_warnings.is_empty()
-            {
+            .map_err(|e| map_errno(e.errno))?;
+            if !ext_warnings.is_empty() {
                 self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
             }
         }
