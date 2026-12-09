@@ -3,6 +3,58 @@
 
 use crate::contract::{Durability, WriterModel};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Extended attribute storing the Discoverable Partitions Specification (DPS) role on a
+/// `cowfs` volume's `ROOT_INO` (`"esp"`, `"root"`, `"usr"`, `"var"`, or `"home"`).
+pub const XATTR_COWFS_ROLE: &str = "trusted.cowfs.role";
+/// Extended attribute stamping the immutable OS root layout version on `ROOT_INO`.
+pub const XATTR_COWFS_LAYOUT_VERSION: &str = "trusted.cowfs.layout_version";
+/// Canonical Phase 4 Amutable strict read-only layout version stamp.
+pub const AMUTABLE_LAYOUT_V1: &str = "amutable-v1";
+/// Extended attribute storing the lowercase 96-hex SHA-384 digest of the base `/etc` tree on
+/// `ROOT_INO`.
+pub const XATTR_COWFS_ETC_SHA384: &str = "trusted.cowfs.etc_sha384";
+
+/// Discoverable volume role stored in [`XATTR_COWFS_ROLE`] for Stage 1/2 DPS auto-discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeRole {
+    Esp,
+    Root,
+    Usr,
+    Var,
+    Home,
+}
+
+impl VolumeRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Esp => "esp",
+            Self::Root => "root",
+            Self::Usr => "usr",
+            Self::Var => "var",
+            Self::Home => "home",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "esp" => Some(Self::Esp),
+            "root" => Some(Self::Root),
+            "usr" => Some(Self::Usr),
+            "var" => Some(Self::Var),
+            "home" => Some(Self::Home),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for VolumeRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Payload for `COWFS_IOC_SNAPSHOT`: create an O(1) named snapshot of a mounted `cowfs` volume.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +162,9 @@ pub struct CowfsMkfsReq {
     /// Optional explicit volume UUID in the same store (for `mkfs.cowfs volume:<id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
+    /// Optional DPS volume role stamped onto `ROOT_INO` as [`XATTR_COWFS_ROLE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<VolumeRole>,
 }
 
 /// Payload for `COWFS_IOC_SUBVOL`: list, create, or delete a subvolume.
@@ -339,7 +394,42 @@ mod tests {
         let mk: CowfsMkfsReq = serde_json::from_str(r#"{"force":true,"label":"data"}"#).unwrap();
         assert!(mk.force);
         assert_eq!(mk.label.as_deref(), Some("data"));
+        assert_eq!(mk.role, None);
+        assert_eq!(
+            serde_json::to_value(&mk).unwrap(),
+            serde_json::json!({"force": true, "label": "data"})
+        );
+        let mk_role: CowfsMkfsReq =
+            serde_json::from_str(r#"{"force":false,"role":"var"}"#).unwrap();
+        assert_eq!(mk_role.role, Some(VolumeRole::Var));
+        assert_eq!(
+            serde_json::to_value(&mk_role).unwrap(),
+            serde_json::json!({"force": false, "role": "var"})
+        );
+        assert!(serde_json::from_str::<CowfsMkfsReq>(r#"{"role":"swap"}"#).is_err());
         assert!(serde_json::from_str::<CowfsMkfsReq>(r#"{"force":true,"unknown":1}"#).is_err());
+
+        for (raw, role) in [
+            ("esp", VolumeRole::Esp),
+            ("root", VolumeRole::Root),
+            ("usr", VolumeRole::Usr),
+            ("var", VolumeRole::Var),
+            ("home", VolumeRole::Home),
+        ] {
+            assert_eq!(VolumeRole::parse(raw), Some(role));
+            assert_eq!(role.as_str(), raw);
+            assert_eq!(role.to_string(), raw);
+            let wire = format!("\"{raw}\"");
+            assert_eq!(serde_json::to_string(&role).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<VolumeRole>(&wire).unwrap(), role);
+        }
+        for bad in ["", "ROOT", "swap", "tmp", "boot", "etc"] {
+            assert_eq!(VolumeRole::parse(bad), None, "for {bad:?}");
+        }
+        assert_eq!(XATTR_COWFS_ROLE, "trusted.cowfs.role");
+        assert_eq!(XATTR_COWFS_LAYOUT_VERSION, "trusted.cowfs.layout_version");
+        assert_eq!(AMUTABLE_LAYOUT_V1, "amutable-v1");
+        assert_eq!(XATTR_COWFS_ETC_SHA384, "trusted.cowfs.etc_sha384");
 
         let sv: CowfsSubvolReq = serde_json::from_str(r#"{"op":"create","name":"@data"}"#).unwrap();
         assert_eq!(

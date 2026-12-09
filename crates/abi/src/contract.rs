@@ -134,6 +134,8 @@ pub enum FsType {
     ShareFs,
     /// Read-only signed release or private extension image.
     Image,
+    /// POSIX union overlay filesystem (`overlay`).
+    Overlay,
     /// Instance-local in-memory filesystem.
     TmpFs,
     /// Instance-local unbounded RAM filesystem (`ramfs`).
@@ -183,6 +185,7 @@ impl FsType {
         Self::AnonInodeFs,
         Self::Cowfs,
         Self::Image,
+        Self::Overlay,
         Self::Cloud,
         Self::Opfs,
         Self::HostFs,
@@ -202,6 +205,7 @@ impl FsType {
             "helperfs" => Ok(Self::HelperFs),
             "sharefs" => Ok(Self::ShareFs),
             "image" => Ok(Self::Image),
+            "overlay" => Ok(Self::Overlay),
             "tmpfs" => Ok(Self::TmpFs),
             "ramfs" => Ok(Self::RamFs),
             "proc" => Ok(Self::Proc),
@@ -225,6 +229,7 @@ impl FsType {
             Self::HelperFs => "helperfs",
             Self::ShareFs => "sharefs",
             Self::Image => "image",
+            Self::Overlay => "overlay",
             Self::TmpFs => "tmpfs",
             Self::RamFs => "ramfs",
             Self::Proc => "proc",
@@ -250,6 +255,7 @@ impl FsType {
                 fs_magic::FUSE_SUPER_MAGIC
             }
             Self::Image => fs_magic::SQUASHFS_MAGIC,
+            Self::Overlay => fs_magic::OVERLAYFS_SUPER_MAGIC,
             Self::TmpFs => fs_magic::TMPFS_MAGIC,
             Self::RamFs => fs_magic::RAMFS_MAGIC,
             Self::Proc => fs_magic::PROC_SUPER_MAGIC,
@@ -593,6 +599,7 @@ pub mod fs_magic {
     pub const NSFS_MAGIC: u64 = 0x6e73_6673;
     pub const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
     pub const SQUASHFS_MAGIC: u64 = 0x7371_7368;
+    pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
     pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
     /// `"OSCL"`: optional `FsType::Cloud` shared tree.
     pub const OS_CLOUD_MAGIC: u64 = 0x4f53_434c;
@@ -814,6 +821,12 @@ mod tests {
             ),
             ("sharefs", FsType::ShareFs, fs_magic::FUSE_SUPER_MAGIC, true),
             ("image", FsType::Image, fs_magic::SQUASHFS_MAGIC, true),
+            (
+                "overlay",
+                FsType::Overlay,
+                fs_magic::OVERLAYFS_SUPER_MAGIC,
+                false,
+            ),
             ("tmpfs", FsType::TmpFs, fs_magic::TMPFS_MAGIC, false),
             ("ramfs", FsType::RamFs, fs_magic::RAMFS_MAGIC, false),
             ("proc", FsType::Proc, fs_magic::PROC_SUPER_MAGIC, false),
@@ -867,7 +880,30 @@ mod tests {
             assert!(!fstype.is_user_mountable());
             assert!(fstype.is_internal());
         }
-        for bad in ["", "ext4", "btrfs", "overlay", "COWFS", "pipefs", "sockfs", "nsfs", "anon_inodefs"] {
+        assert!(FsType::Overlay.is_nodev());
+        assert!(!FsType::Overlay.is_user_mountable());
+        assert!(!FsType::Overlay.is_internal());
+        assert!(FsType::ALL.contains(&FsType::Overlay));
+        assert_eq!(
+            serde_json::to_string(&FsType::Overlay).unwrap(),
+            "\"overlay\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FsType>("\"overlay\"").unwrap(),
+            FsType::Overlay
+        );
+        for bad in [
+            "",
+            "ext4",
+            "btrfs",
+            "xfs",
+            "OVERLAY",
+            "COWFS",
+            "pipefs",
+            "sockfs",
+            "nsfs",
+            "anon_inodefs",
+        ] {
             assert_eq!(FsType::parse(bad), Err(Errno::ENODEV), "for {bad}");
         }
 

@@ -456,6 +456,8 @@ pub fn is_uki_locked_cmdline_key(key: &str) -> bool {
             | "os.policy"
             | "os.trust"
             | "os.verify"
+            | "os.sysext"
+            | "os.confext"
             | "systemd.volatile"
             | "systemd.unit"
             | "systemd.debug-shell"
@@ -485,6 +487,8 @@ pub fn is_uki_locked_cmdline_key(key: &str) -> bool {
         || key.starts_with("os.usr.")
         || key.starts_with("os.trust.")
         || key.starts_with("os.policy.")
+        || key.starts_with("os.sysext.")
+        || key.starts_with("os.confext.")
         || key.starts_with("ima_")
 }
 
@@ -1333,6 +1337,215 @@ pub fn compare_version_str(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
+/// Compare two `vpick` / extension version strings using systemd `strverscmp` rules:
+/// `~` (pre-release) < end-of-string < `-` < `^` < `.` < `_` < `+` < ASCII letters < ASCII digits.
+///
+/// Numeric runs are compared by mathematical value after stripping leading `'0'` digits, without
+/// heap allocation or integer overflow on arbitrarily long runs.
+pub fn compare_vpick_version(a: &str, b: &str) -> Ordering {
+    enum Token<'a> {
+        Tilde,
+        End,
+        Dash,
+        Caret,
+        Dot,
+        Underscore,
+        Plus,
+        Alpha(u8),
+        Num(&'a [u8]),
+        Other(u8),
+    }
+
+    impl Token<'_> {
+        const fn rank(&self) -> u8 {
+            match self {
+                Self::Tilde => 0,
+                Self::End => 1,
+                Self::Dash => 2,
+                Self::Caret => 3,
+                Self::Dot => 4,
+                Self::Underscore => 5,
+                Self::Plus => 6,
+                Self::Alpha(_) => 7,
+                Self::Num(_) => 8,
+                Self::Other(_) => 9,
+            }
+        }
+    }
+
+    fn next_token<'a>(input: &mut &'a [u8]) -> Token<'a> {
+        let Some(&first) = input.first() else {
+            return Token::End;
+        };
+        if first.is_ascii_digit() {
+            let len = input
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            let (run, rest) = input.split_at(len);
+            *input = rest;
+            let trimmed_start = run.iter().take_while(|&&c| c == b'0').count();
+            return Token::Num(&run[trimmed_start..]);
+        }
+        *input = &input[1..];
+        match first {
+            b'~' => Token::Tilde,
+            b'-' => Token::Dash,
+            b'^' => Token::Caret,
+            b'.' => Token::Dot,
+            b'_' => Token::Underscore,
+            b'+' => Token::Plus,
+            c if c.is_ascii_alphabetic() => Token::Alpha(c),
+            c => Token::Other(c),
+        }
+    }
+
+    let mut ab = a.as_bytes();
+    let mut bb = b.as_bytes();
+    while !ab.is_empty() || !bb.is_empty() {
+        let ta = next_token(&mut ab);
+        let tb = next_token(&mut bb);
+        let ord = match (ta, tb) {
+            (Token::Num(an), Token::Num(bn)) => an.len().cmp(&bn.len()).then_with(|| an.cmp(bn)),
+            (Token::Alpha(ac), Token::Alpha(bc)) => ac.cmp(&bc),
+            (Token::Other(ac), Token::Other(bc)) => ac.cmp(&bc),
+            (x, y) => x.rank().cmp(&y.rank()),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Maximum number of extension selectors accepted in one kernel command line or [`LockedBootPolicy`].
+pub const MAX_EXT_SELECTORS: usize = 256;
+/// Maximum number of ESP `homed` signer key pins accepted in [`LockedBootPolicy`].
+pub const MAX_HOMED_SIGNER_PINS: usize = 256;
+
+/// Validate an extension slug (`[a-z0-9]([a-z0-9-]*[a-z0-9])?`, 1..=64 ASCII bytes).
+pub fn valid_ext_selector_slug(slug: &str) -> bool {
+    let b = slug.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && (b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Validate a `vpick` version string (`1..=128` ASCII bytes, leading alphanumeric, no `".."`,
+/// containing only `[A-Za-z0-9._+-~^]`).
+pub fn valid_vpick_version(version: &str) -> bool {
+    let b = version.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && !version.contains("..")
+        && b.iter().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-' | b'~' | b'^')
+        })
+}
+
+/// Parsed `os.sysext=` / `os.confext=` kernel command-line selector token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtSelector {
+    /// Disable all extensions of this class (`none`).
+    None,
+    /// Enable the highest valid version of `<name>`.
+    Include(String),
+    /// Pin `<name>` strictly to exact version `<version>` (`<name>@<version>`).
+    PinVersion { name: String, version: String },
+    /// Exclude `<name>` (`-<name>`).
+    Exclude(String),
+}
+
+impl ExtSelector {
+    /// Strictly parse a single selector token (`none`, `<name>`, `<name>@<version>`, or `-<name>`).
+    pub fn parse(token: &str) -> Result<Self, String> {
+        if token.is_empty()
+            || token.contains('\0')
+            || token.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!("invalid extension selector token '{token}'"));
+        }
+        if token == "none" {
+            return Ok(Self::None);
+        }
+        if let Some(excluded) = token.strip_prefix('-') {
+            if excluded == "none" || !valid_ext_selector_slug(excluded) {
+                return Err(format!(
+                    "invalid excluded extension selector '{token}'"
+                ));
+            }
+            return Ok(Self::Exclude(excluded.to_string()));
+        }
+        if let Some((name, version)) = token.split_once('@') {
+            if name == "none"
+                || !valid_ext_selector_slug(name)
+                || !valid_vpick_version(version)
+            {
+                return Err(format!(
+                    "invalid pinned extension selector '{token}'"
+                ));
+            }
+            return Ok(Self::PinVersion {
+                name: name.to_string(),
+                version: version.to_string(),
+            });
+        }
+        if !valid_ext_selector_slug(token) {
+            return Err(format!("invalid extension selector '{token}'"));
+        }
+        Ok(Self::Include(token.to_string()))
+    }
+
+    /// Format this selector back to its canonical command-line token.
+    pub fn to_token(&self) -> String {
+        match self {
+            Self::None => "none".to_string(),
+            Self::Include(name) => name.clone(),
+            Self::PinVersion { name, version } => format!("{name}@{version}"),
+            Self::Exclude(name) => format!("-{name}"),
+        }
+    }
+}
+
+/// Strictly parse repeated and/or comma-separated extension selectors (e.g. `os.sysext=` or
+/// `os.confext=`) from a kernel command line.
+///
+/// Fails closed on bare `key` (missing `=`), empty values, empty comma segments, control
+/// characters, invalid slugs/versions, or exceeding [`MAX_EXT_SELECTORS`].
+pub fn parse_ext_selectors(cmdline: &str, key: &str) -> Result<Vec<ExtSelector>, String> {
+    if key.is_empty()
+        || key.contains('=')
+        || key.contains('\0')
+        || key.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("invalid extension selector key '{key}'"));
+    }
+    let mut out = Vec::new();
+    for (param_key, val) in parse_cmdline_params(cmdline) {
+        if param_key != key {
+            continue;
+        }
+        let raw = val.ok_or_else(|| format!("{key} requires an explicit selector value"))?;
+        if raw.is_empty() {
+            return Err(format!("{key} selector value must not be empty"));
+        }
+        for part in raw.split(',') {
+            if out.len() >= MAX_EXT_SELECTORS {
+                return Err(format!(
+                    "{key} exceeds maximum of {MAX_EXT_SELECTORS} selectors"
+                ));
+            }
+            out.push(ExtSelector::parse(part)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Sort BLS entries in standard `systemd-boot` order:
 /// `sort-key` ascending (entries with `sort-key` first), then `version` descending, then `id`
 /// ascending, breaking identical-filename ties deterministically by `source` (`Local` before `Cloud`).
@@ -1534,6 +1747,12 @@ pub struct LockedBootPolicy {
     pub expected_root_sha384: Option<String>,
     #[serde(default)]
     pub extra_sidecars: Vec<ExtraSidecarEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sysext_selectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confext_selectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub homed_signer_pins: Vec<ExtraSidecarEntry>,
     pub effective_cmdline: String,
     pub root_target: RootTarget,
     pub volatile_mode: bool,
@@ -1580,15 +1799,39 @@ impl LockedBootPolicy {
         for sidecar in &self.extra_sidecars {
             sidecar.validate()?;
         }
+        if self.sysext_selectors.len() > MAX_EXT_SELECTORS {
+            return Err(format!(
+                "locked boot policy sysext_selectors exceeds maximum of {MAX_EXT_SELECTORS}"
+            ));
+        }
+        for sel in &self.sysext_selectors {
+            ExtSelector::parse(sel)
+                .map_err(|e| format!("locked boot policy sysext_selectors: {e}"))?;
+        }
+        if self.confext_selectors.len() > MAX_EXT_SELECTORS {
+            return Err(format!(
+                "locked boot policy confext_selectors exceeds maximum of {MAX_EXT_SELECTORS}"
+            ));
+        }
+        for sel in &self.confext_selectors {
+            ExtSelector::parse(sel)
+                .map_err(|e| format!("locked boot policy confext_selectors: {e}"))?;
+        }
+        if self.homed_signer_pins.len() > MAX_HOMED_SIGNER_PINS {
+            return Err(format!(
+                "locked boot policy homed_signer_pins exceeds maximum of {MAX_HOMED_SIGNER_PINS}"
+            ));
+        }
+        for pin in &self.homed_signer_pins {
+            pin.validate()
+                .map_err(|e| format!("locked boot policy homed_signer_pins: {e}"))?;
+        }
         if !valid_boot_cmdline(&self.effective_cmdline) {
             return Err("locked boot policy effective_cmdline is invalid".into());
         }
-        let parsed_volatile = parse_systemd_volatile(&self.effective_cmdline)
-            .map_err(str::to_string)?;
-        let has_volatile_param = parse_cmdline_params(&self.effective_cmdline)
-            .iter()
-            .any(|(k, _)| k == "systemd.volatile");
-        if has_volatile_param && parsed_volatile != self.volatile_mode {
+        let parsed_volatile =
+            parse_systemd_volatile(&self.effective_cmdline).map_err(str::to_string)?;
+        if parsed_volatile != self.volatile_mode {
             return Err(
                 "locked boot policy volatile_mode disagrees with effective_cmdline systemd.volatile"
                     .into(),
@@ -1659,7 +1902,7 @@ pub fn default_local_bls_entry(volume_uuid: Option<&str>, version: &str) -> BlsE
         linux: "/vmlinuz-os-wasm".into(),
         initrd: vec!["/initramfs-os.img".into()],
         options: vec![format!(
-            "{root_arg} rw rootflags=subvol=@ os.usr={OS_USR_IMAGE_CURRENT} init=/usr/bin/init"
+            "{root_arg} ro rootflags=subvol=@ os.usr={OS_USR_IMAGE_CURRENT} init=/usr/bin/init"
         )],
         architecture: Some("wasm32".into()),
     }
@@ -2242,7 +2485,7 @@ pub fn default_fstab(root_uuid: Option<&str>) -> String {
             spec: root_spec,
             file: "/".into(),
             vfstype: "cowfs".into(),
-            options: "rw,relatime,subvol=@".into(),
+            options: "ro,relatime,subvol=@".into(),
             freq: 0,
             passno: 1,
         },
@@ -3518,8 +3761,16 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
             extra_sidecars: vec![ExtraSidecarEntry {
                 name: "10-debug.addon".into(),
                 kind: "addon".into(),
-                sha384: sidecar_sha,
+                sha384: sidecar_sha.clone(),
                 path: "/boot/loader/entries/os-local.conf.extra.d/10-debug.addon".into(),
+            }],
+            sysext_selectors: vec!["devtools@1.2.0".into(), "-legacy".into()],
+            confext_selectors: vec!["netcfg".into()],
+            homed_signer_pins: vec![ExtraSidecarEntry {
+                name: "local-host.json".into(),
+                kind: "homed-key".into(),
+                sha384: sidecar_sha,
+                path: "/boot/homed-keys/local-host.json".into(),
             }],
             effective_cmdline: "root=cowfs:UUID=auto ro systemd.volatile=yes".into(),
             root_target: RootTarget::CowfsLocal {
@@ -3554,6 +3805,40 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         bad_vol.volatile_mode = false;
         assert!(bad_vol.validate().is_err());
 
+        // Silent volatile_mode: true without explicit systemd.volatile=yes MUST fail.
+        let mut silent_vol = policy.clone();
+        silent_vol.effective_cmdline = "root=cowfs:UUID=auto ro".into();
+        silent_vol.volatile_mode = true;
+        assert!(silent_vol.validate().is_err());
+        silent_vol.volatile_mode = false;
+        assert!(silent_vol.validate().is_ok());
+
+        // Omitting optional Phase 4 fields deserializes via #[serde(default)] and skips when empty.
+        let mut min_val = serde_json::to_value(&silent_vol).unwrap();
+        min_val.as_object_mut().unwrap().remove("sysext_selectors");
+        min_val.as_object_mut().unwrap().remove("confext_selectors");
+        min_val.as_object_mut().unwrap().remove("homed_signer_pins");
+        let min_policy: LockedBootPolicy = serde_json::from_value(min_val).unwrap();
+        assert!(min_policy.sysext_selectors.is_empty());
+        assert!(min_policy.confext_selectors.is_empty());
+        assert!(min_policy.homed_signer_pins.is_empty());
+        min_policy.validate().unwrap();
+        let min_ser = serde_json::to_value(&min_policy).unwrap();
+        assert!(min_ser.get("sysext_selectors").is_none());
+        assert!(min_ser.get("confext_selectors").is_none());
+        assert!(min_ser.get("homed_signer_pins").is_none());
+
+        // Invalid selector or homed signer pin in LockedBootPolicy MUST fail.
+        let mut bad_sel = policy.clone();
+        bad_sel.sysext_selectors = vec!["../escape".into()];
+        assert!(bad_sel.validate().is_err());
+        let mut bad_csel = policy.clone();
+        bad_csel.confext_selectors = vec!["foo@".into()];
+        assert!(bad_csel.validate().is_err());
+        let mut bad_pin = policy.clone();
+        bad_pin.homed_signer_pins[0].sha384 = "ABCD".into();
+        assert!(bad_pin.validate().is_err());
+
         let mut bad_ver = policy.clone();
         bad_ver.version = 2;
         assert!(bad_ver.validate().is_err());
@@ -3569,5 +3854,147 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         let mut bad_stage = policy;
         bad_stage.locked_at_stage = "Stage 1!".into();
         assert!(bad_stage.validate().is_err());
+    }
+
+    #[test]
+    fn phase4_ro_defaults_uki_ext_locks_selectors_and_vpick_cmp() {
+        // Default BLS entry and default fstab mount `/` strictly read-only.
+        let bls = default_local_bls_entry(Some("1111-2222"), "4.0.0");
+        assert!(bls.has_flag("ro"));
+        assert!(!bls.has_flag("rw"));
+        let fstab = parse_fstab(&default_fstab(Some("1111-2222")));
+        assert_eq!(fstab[0].file, "/");
+        assert_eq!(fstab[0].options, "ro,relatime,subvol=@");
+        assert_ne!(
+            fstab[0].parsed_options().mount_flags & mount_flags::MS_RDONLY,
+            0
+        );
+
+        // UKI cmdline locks os.sysext / os.confext and sub-key prefixes.
+        for key in [
+            "os.sysext",
+            "os.confext",
+            "os.sysext.extra",
+            "os.confext.policy",
+        ] {
+            assert!(is_uki_locked_cmdline_key(key), "expected locked key {key}");
+        }
+        assert!(!is_uki_locked_cmdline_key("os.sysext2"));
+        assert!(!is_uki_locked_cmdline_key("quiet"));
+
+        // ExtSelector parsing (repeated + comma-separated) and serde round-trip.
+        let parsed = parse_ext_selectors(
+            "root=cowfs:UUID=auto ro os.sysext=base,dev@1.2.3~rc1 os.confext=net os.sysext=-old,none",
+            "os.sysext",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ExtSelector::Include("base".into()),
+                ExtSelector::PinVersion {
+                    name: "dev".into(),
+                    version: "1.2.3~rc1".into(),
+                },
+                ExtSelector::Exclude("old".into()),
+                ExtSelector::None,
+            ]
+        );
+        for sel in &parsed {
+            let tok = sel.to_token();
+            assert_eq!(ExtSelector::parse(&tok).unwrap(), *sel);
+            let json = serde_json::to_string(sel).unwrap();
+            assert_eq!(serde_json::from_str::<ExtSelector>(&json).unwrap(), *sel);
+        }
+        assert_eq!(
+            parse_ext_selectors("os.confext=netcfg@2.0^git1", "os.confext").unwrap(),
+            vec![ExtSelector::PinVersion {
+                name: "netcfg".into(),
+                version: "2.0^git1".into(),
+            }]
+        );
+        assert_eq!(parse_ext_selectors("quiet ro", "os.sysext").unwrap(), vec![]);
+        for bad in [
+            "os.sysext",
+            "os.sysext=",
+            "os.sysext=,",
+            "os.sysext=a,,b",
+            "os.sysext=a,",
+            "os.sysext=,a",
+            "os.sysext=-none",
+            "os.sysext=none@1.0",
+            "os.sysext=foo@",
+            "os.sysext=@1.0",
+            "os.sysext=foo@1.0@2.0",
+            "os.sysext=-foo@1.0",
+            "os.sysext=BadUpper",
+            "os.sysext=../etc",
+            "os.sysext=foo@..1",
+            "os.sysext=foo@~rc1",
+        ] {
+            assert!(
+                parse_ext_selectors(bad, "os.sysext").is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert!(parse_ext_selectors("os.sysext=a", "").is_err());
+        assert!(parse_ext_selectors("os.sysext=a", "os.sysext=1").is_err());
+
+        // systemd strverscmp_improved ordering for compare_vpick_version.
+        let ordered = [
+            "1.0~~a",
+            "1.0~",
+            "1.0~alpha1",
+            "1.0~beta1",
+            "1.0~rc1",
+            "1.0~rc2",
+            "1.0~rc10",
+            "1.0",
+            "1.0-1",
+            "1.0-2",
+            "1.0^",
+            "1.0^git1",
+            "1.0^git2",
+            "1.0.0",
+            "1.0.1",
+            "1.0.2",
+            "1.0.10",
+            "1.0a",
+            "1.0b",
+            "1.1",
+            "1.2",
+            "1.10",
+            "2.0",
+            "99999999999999999999999999999999999",
+            "100000000000000000000000000000000000",
+        ];
+        for i in 0..ordered.len() {
+            assert_eq!(compare_vpick_version(ordered[i], ordered[i]), Ordering::Equal);
+            for j in (i + 1)..ordered.len() {
+                assert_eq!(
+                    compare_vpick_version(ordered[i], ordered[j]),
+                    Ordering::Less,
+                    "expected {:?} < {:?}",
+                    ordered[i],
+                    ordered[j]
+                );
+                assert_eq!(
+                    compare_vpick_version(ordered[j], ordered[i]),
+                    Ordering::Greater,
+                    "expected {:?} > {:?}",
+                    ordered[j],
+                    ordered[i]
+                );
+            }
+        }
+        // Leading-zero numeric equivalence without overflow/allocation bloat.
+        assert_eq!(compare_vpick_version("1.01", "1.1"), Ordering::Equal);
+        assert_eq!(compare_vpick_version("1.000", "1.0"), Ordering::Equal);
+        assert_eq!(
+            compare_vpick_version("00000000000000000000000002", "2"),
+            Ordering::Equal
+        );
+        assert_eq!(compare_vpick_version("1.09", "1.10"), Ordering::Less);
+        assert_eq!(compare_vpick_version("1.a", "1.0"), Ordering::Less);
     }
 }
