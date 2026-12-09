@@ -646,9 +646,15 @@ fn owner_desktop_actions(page: &Page<'_>, note: &str) -> Result<()> {
         return Err(CdpError::Message(format!("man open returned {manual:?}")));
     }
     // The interactive form of man opens Preview through the caller's desktop-actions socket.
-    let terminal = ready_terminal(page)?;
-    terminal.fill_input("#term-input", "man open")?;
-    terminal.press_key("Enter", "Enter", 13)?;
+    // Focus Terminal explicitly so Files (re-mapped last by `gui-session-rebind`) cannot obscure
+    // `#viewport` or hold keyboard focus while typing `man open`.
+    page.evaluate("window.osDesktop?.focusApp?.('terminal')")?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.obscured !== 'true'"#,
+    )?;
+    crate::e2e::common::run_terminal(page, "man open", true)?;
     close_preview(page, "open")?;
 
     // vim waits for the editor to close before it reports success to the caller.
@@ -750,11 +756,42 @@ fn local_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
         Some(60002),
         &[],
     )?;
+    let prev_term_sid = page
+        .evaluate(r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.surfaceId || ''"#)?
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let prev_files_sid = page
+        .evaluate(r#"document.querySelector('.surface[data-app-id="files"]')?.dataset.surfaceId || ''"#)?
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     page.evaluate_async(&format!(
         "window.osDesktop.switchLocalUser('alice', {})",
         json!(alice_pass)
     ))?;
     wait_for_sockets(page, 60001)?;
+    // Wait for `gui-session-rebind` to finish relaunching alice's Terminal and Files surfaces so
+    // neither dying root surfaces nor late Files mapping steal focus during `owner_desktop_actions`.
+    page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            r#"(() => {{
+                const t = document.querySelector('.surface[data-app-id="terminal"]')?.dataset.surfaceId || '';
+                const f = document.querySelector('.surface[data-app-id="files"]')?.dataset.surfaceId || '';
+                return Boolean(t && f && t !== {} && f !== {});
+            }})()"#,
+            json!(prev_term_sid),
+            json!(prev_files_sid),
+        ),
+    )?;
+    page.opaque_frame(FILES, READY)?.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('input.location')?.value.startsWith('/home/alice') === true",
+    )?;
+    ready_terminal(page)?;
     let owner = local_call(page, json!("getcreds"), false)?;
     if owner["uid"] != 60001 || owner["user"] != "alice" {
         return Err(CdpError::Message(format!(

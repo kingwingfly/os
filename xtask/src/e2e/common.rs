@@ -2075,7 +2075,15 @@ pub fn enroll_local_publisher_pin(
 /// Cleanly close the mounted root and reload the desktop tab so Stage 0 re-reads and pins
 /// updated `/boot/publisher-pins.json` (`R2-H3` strict Stage 0 boot-time pinning).
 pub fn reboot_desktop_clean(page: &Page<'_>, url: &str) -> Result<()> {
-    page.evaluate_async("window.os.closeCleanRoot()")?;
+    let closed = page.evaluate_async("window.os.closeCleanRoot()")?;
+    if closed["closed"] != json!(true)
+        || closed["clean"] == json!(false)
+        || closed["shutdown"]["clean"] == json!(false)
+    {
+        return Err(CdpError::Message(format!(
+            "reboot_desktop_clean: window.os.closeCleanRoot() did not close cleanly: {closed}"
+        )));
+    }
     page.navigate(&format!("{url}/"))?;
     wait_for_desktop_ready(page)
 }

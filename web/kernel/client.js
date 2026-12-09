@@ -96,6 +96,9 @@ let localInitAbort = false;
 let localInitRunId = 0;
 let localInitPromise = null;
 let machineRebootInFlight = false;
+let rootLifecycleInFlight = 0;
+let loginRefreshTail = Promise.resolve();
+let loginRefreshActive = false;
 let offlineInstaller;
 let bootedOfflineReleaseId = null;
 let bootedOfflinePinned = false;
@@ -2917,12 +2920,32 @@ async function stopDesktopShellForOwner(owner, mountSocketOp) {
   throw sidErr ?? { errno: 'ESRCH', detail: 'no session or helper available to stop desktop-shell.service' };
 }
 
+const TRANSIENT_SERVICE_CONTROL_ERRNOS = new Set([
+  'ECONNRESET', 'ENOENT', 'ECONNREFUSED', 'EAGAIN', 'EPIPE',
+]);
+
+function isTransientServiceControlError(err) {
+  const errno = err?.errno;
+  if (typeof errno === 'string' && TRANSIENT_SERVICE_CONTROL_ERRNOS.has(errno)) return true;
+  const msg = String(err?.detail ?? err?.message ?? '');
+  return /Connection reset by peer|No such file or directory|Connection refused|Resource temporarily unavailable|Broken pipe/i.test(msg);
+}
+
 async function waitUnitActive(isSystem, sid, unit, timeoutMs = 12000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const resp = await kernel.gui_service_control_rpc(
-      isSystem, sid, JSON.stringify({ op: 'status', unit }), guiExecutor.mountSocketOp,
-    );
+    let resp;
+    try {
+      resp = await kernel.gui_service_control_rpc(
+        isSystem, sid, JSON.stringify({ op: 'status', unit }), guiExecutor.mountSocketOp,
+      );
+    } catch (err) {
+      if (isTransientServiceControlError(err) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 25));
+        continue;
+      }
+      throw err;
+    }
     if (resp?.status === 'unit' && resp.unit?.state === 'active') return resp.unit;
     if (resp?.status === 'unit' && resp.unit?.state === 'failed') {
       throw { errno: 'EIO', detail: resp.unit.last_error || `${unit} failed` };
@@ -2930,6 +2953,57 @@ async function waitUnitActive(isSystem, sid, unit, timeoutMs = 12000) {
     if (Date.now() >= deadline) throw { errno: 'ETIMEDOUT', detail: `timed out waiting for ${unit}` };
     await new Promise(r => setTimeout(r, 12));
   }
+}
+
+async function startAndWaitDesktopShell({
+  uid,
+  gid = null,
+  sid,
+  helperPid = null,
+  op = 'start',
+  startUnit,
+  context,
+  mountSocketOp,
+  waitTimeoutMs = 12000,
+}) {
+  const isSystem = uid === 0;
+  const waitUnit = isSystem ? 'desktop-shell-root.service' : 'desktop-shell.service';
+  const startResp = await kernel.gui_service_control_rpc(
+    isSystem,
+    sid,
+    JSON.stringify({ op, unit: startUnit }),
+    mountSocketOp,
+  );
+  assertServiceControlOk(startResp, context);
+  const resolvedHelperPid = isSystem ? null : (() => {
+    try { return kernel.gui_session_helper(sid); } catch { return helperPid ?? null; }
+  })();
+  const owner = {
+    uid,
+    gid: isSystem ? 0 : gid,
+    sid,
+    helperPid: resolvedHelperPid,
+  };
+  let unit;
+  try {
+    unit = await waitUnitActive(isSystem, sid, waitUnit, waitTimeoutMs);
+  } catch (waitErr) {
+    // Phase 4 R5 (R4-H10): Once `start`/`restart` succeeded via `assertServiceControlOk`,
+    // validate compensating teardown via `stopDesktopShellForOwner` instead of swallowing
+    // errors. Clear `activeDesktopShell` ONLY when stop succeeds; if stop fails (the shell
+    // may still be running!), preserve `activeDesktopShell = owner` so subsequent switches
+    // never skip teardown.
+    try {
+      await stopDesktopShellForOwner(owner, mountSocketOp);
+      activeDesktopShell = null;
+    } catch (stopErr) {
+      activeDesktopShell = owner;
+      console.warn(`failed to stop ${waitUnit} after wait failure; keeping owner tracked:`, stopErr);
+    }
+    throw waitErr;
+  }
+  activeDesktopShell = owner;
+  return { owner, unit };
 }
 async function ensureSessionDesktopActions(expectedSession = null) {
   if (!desktopActive) return;
@@ -3027,31 +3101,43 @@ async function startOrRestartDesktop(restart) {
           }
         }
       }
-      await kernel.gui_service_control_rpc(
+      const compResp = await kernel.gui_service_control_rpc(
         true, sid, JSON.stringify({ op: 'restart', unit: 'compositor.service' }), guiExecutor.mountSocketOp,
       );
+      assertServiceControlOk(compResp, 'restart compositor.service');
       compositor = await waitUnitActive(true, sid, 'compositor.service');
-      await kernel.gui_service_control_rpc(
-        shellIsSystem, sid, JSON.stringify({ op: 'restart', unit: shellUnit }), guiExecutor.mountSocketOp,
-      );
-      shell = await waitUnitActive(shellIsSystem, sid, shellUnit);
+      ({ unit: shell } = await startAndWaitDesktopShell({
+        uid: activeUid,
+        gid: activeGid,
+        sid,
+        op: 'restart',
+        startUnit: shellUnit,
+        context: `restart ${shellUnit}`,
+        mountSocketOp: guiExecutor.mountSocketOp,
+      }));
     } else {
       // Start system `graphical.target` (compositor) and desktop-shell concurrently
       // (per-user `graphical.target` for non-zero UIDs; `desktop-shell-root.service` for uid 0).
-      [compositor, shell] = await Promise.all([
+      let shellRes;
+      [compositor, shellRes] = await Promise.all([
         kernel.gui_service_control_rpc(
           true, sid, JSON.stringify({ op: 'start', unit: 'graphical.target' }), guiExecutor.mountSocketOp,
-        ).then(() => waitUnitActive(true, sid, 'compositor.service')),
-        kernel.gui_service_control_rpc(
-          shellIsSystem, sid, JSON.stringify({ op: 'start', unit: shellStartUnit }), guiExecutor.mountSocketOp,
-        ).then(() => waitUnitActive(shellIsSystem, sid, shellUnit)),
+        ).then(resp => {
+          assertServiceControlOk(resp, 'start graphical.target');
+          return waitUnitActive(true, sid, 'compositor.service');
+        }),
+        startAndWaitDesktopShell({
+          uid: activeUid,
+          gid: activeGid,
+          sid,
+          startUnit: shellStartUnit,
+          context: `start ${shellStartUnit}`,
+          mountSocketOp: guiExecutor.mountSocketOp,
+        }),
       ]);
+      shell = shellRes.unit;
     }
     desktopActive = true;
-    const shellHelperPid = isRootSeat ? null : (() => {
-      try { return kernel.gui_session_helper(sid); } catch { return null; }
-    })();
-    activeDesktopShell = { uid: activeUid, gid: activeGid, sid, helperPid: shellHelperPid };
     await ensureSessionDesktopActions().catch(err => {
       console.warn('desktop-actions.sock setup failed:', err);
     });
@@ -4453,6 +4539,7 @@ async function guiRequest(type, args) {
     }
   }
   if (type === 'gui_user_settings_read') {
+    if (loginRefreshActive) await loginRefreshTail;
     const workspace = await guiExecutor.currentWorkspace();
     const sid = workspace?.id || login?.current()?.session?.id;
     if (!sid) return null;
@@ -4761,15 +4848,15 @@ async function guiRequest(type, args) {
         const restoreIsSystem = stoppedShellOwner.uid === 0;
         const restoreUnit = restoreIsSystem ? 'desktop-shell-root.service' : 'desktop-shell.service';
         try {
-          const restoreResp = await kernel.gui_service_control_rpc(
-            restoreIsSystem,
-            stoppedShellOwner.sid || sid,
-            JSON.stringify({ op: 'start', unit: restoreUnit }),
-            guiExecutor.mountSocketOp,
-          );
-          assertServiceControlOk(restoreResp, `restore ${restoreUnit} after switch error`);
-          await waitUnitActive(restoreIsSystem, stoppedShellOwner.sid || sid, restoreUnit);
-          activeDesktopShell = stoppedShellOwner;
+          await startAndWaitDesktopShell({
+            uid: stoppedShellOwner.uid,
+            gid: stoppedShellOwner.gid,
+            sid: stoppedShellOwner.sid || sid,
+            helperPid: stoppedShellOwner.helperPid,
+            startUnit: restoreUnit,
+            context: `restore ${restoreUnit} after switch error`,
+            mountSocketOp: guiExecutor.mountSocketOp,
+          });
         } catch (restoreErr) {
           console.warn(`failed to restore ${restoreUnit} after switch error:`, restoreErr);
         }
@@ -4808,48 +4895,23 @@ async function guiRequest(type, args) {
         if (nextUid !== 0) {
           await kernel.ensure_user_session_rpc(nextSid, guiExecutor.mountSocketOp);
           const startUnit = prevUid === nextUid ? 'desktop-shell.service' : 'graphical.target';
-          const startResp = await kernel.gui_service_control_rpc(
-            false,
-            nextSid,
-            JSON.stringify({ op: 'start', unit: startUnit }),
-            guiExecutor.mountSocketOp,
-          );
-          assertServiceControlOk(startResp, `start user ${startUnit}`);
-          try {
-            await waitUnitActive(false, nextSid, 'desktop-shell.service');
-          } catch (waitErr) {
-            await kernel.gui_service_control_rpc(
-              false,
-              nextSid,
-              JSON.stringify({ op: 'stop', unit: 'desktop-shell.service' }),
-              guiExecutor.mountSocketOp,
-            ).catch(() => {});
-            throw waitErr;
-          }
-          const nextHelperPid = (() => {
-            try { return kernel.gui_session_helper(nextSid); } catch { return null; }
-          })();
-          activeDesktopShell = { uid: nextUid, gid: nextGid, sid: nextSid, helperPid: nextHelperPid };
+          await startAndWaitDesktopShell({
+            uid: nextUid,
+            gid: nextGid,
+            sid: nextSid,
+            startUnit,
+            context: `start user ${startUnit}`,
+            mountSocketOp: guiExecutor.mountSocketOp,
+          });
         } else {
-          const startResp = await kernel.gui_service_control_rpc(
-            true,
-            nextSid,
-            JSON.stringify({ op: 'start', unit: 'desktop-shell-root.service' }),
-            guiExecutor.mountSocketOp,
-          );
-          assertServiceControlOk(startResp, 'start desktop-shell-root.service');
-          try {
-            await waitUnitActive(true, nextSid, 'desktop-shell-root.service');
-          } catch (waitErr) {
-            await kernel.gui_service_control_rpc(
-              true,
-              nextSid,
-              JSON.stringify({ op: 'stop', unit: 'desktop-shell-root.service' }),
-              guiExecutor.mountSocketOp,
-            ).catch(() => {});
-            throw waitErr;
-          }
-          activeDesktopShell = { uid: 0, gid: 0, sid: nextSid, helperPid: null };
+          await startAndWaitDesktopShell({
+            uid: 0,
+            gid: 0,
+            sid: nextSid,
+            startUnit: 'desktop-shell-root.service',
+            context: 'start desktop-shell-root.service',
+            mountSocketOp: guiExecutor.mountSocketOp,
+          });
         }
       }
     }
@@ -5346,27 +5408,48 @@ async function dispatch(message, host, tab, internal = false) {
       return { ok: true };
     }
     case 'boot_cowfs_root': {
-      await refreshAuthenticatedBootTrustForReboot();
-      const store = args.store ?? cowfsStore ?? createCowfsStore();
-      const callerOpts = args.opts != null
-        ? (typeof args.opts === 'string' ? JSON.parse(args.opts) : args.opts)
-        : {};
-      const mergedOpts = mergeAuthenticatedBootOpts(callerOpts, bootOptsCached);
-      const optsJson = Object.keys(mergedOpts).length > 0 ? JSON.stringify(mergedOpts) : undefined;
-      const raw = await kernel.boot_cowfs_root(
-        store,
-        args.profile != null ? (typeof args.profile === 'string' ? args.profile : JSON.stringify(args.profile)) : undefined,
-        optsJson,
-      );
-      lastBootRes = JSON.parse(raw);
-      currentBootStage = lastBootRes.stage;
-      if (currentBootStage === 'stage1_recovery') await abortUnhealthyOfflineBoot();
-      return lastBootRes;
+      if (machineRebootInFlight) {
+        throw { errno: 'EBUSY', detail: 'Machine reboot is in progress.' };
+      }
+      rootLifecycleInFlight++;
+      try {
+        await refreshAuthenticatedBootTrustForReboot();
+        const store = args.store ?? cowfsStore ?? createCowfsStore();
+        const callerOpts = args.opts != null
+          ? (typeof args.opts === 'string' ? JSON.parse(args.opts) : args.opts)
+          : {};
+        const mergedOpts = mergeAuthenticatedBootOpts(callerOpts, bootOptsCached);
+        const optsJson = Object.keys(mergedOpts).length > 0 ? JSON.stringify(mergedOpts) : undefined;
+        const raw = await kernel.boot_cowfs_root(
+          store,
+          args.profile != null ? (typeof args.profile === 'string' ? args.profile : JSON.stringify(args.profile)) : undefined,
+          optsJson,
+        );
+        lastBootRes = JSON.parse(raw);
+        currentBootStage = lastBootRes.stage;
+        if (currentBootStage === 'stage1_recovery') await abortUnhealthyOfflineBoot();
+        return lastBootRes;
+      } finally {
+        rootLifecycleInFlight--;
+      }
     }
-    case 'close_clean_root': return JSON.parse(await kernel.close_clean_root());
+    case 'close_clean_root': {
+      if (machineRebootInFlight) {
+        throw { errno: 'EBUSY', detail: 'Machine reboot is in progress.' };
+      }
+      rootLifecycleInFlight++;
+      try {
+        return JSON.parse(await kernel.close_clean_root());
+      } finally {
+        rootLifecycleInFlight--;
+      }
+    }
     case 'system_power_action': {
       const action = args.action === 'poweroff' ? 'poweroff' : args.action === 'reboot' ? 'reboot' : null;
       if (!action) throw { errno: 'EINVAL', detail: 'expected action reboot or poweroff' };
+      if (machineRebootInFlight) {
+        throw { errno: 'EBUSY', detail: 'Machine reboot is in progress.' };
+      }
       const bootMenu = action === 'reboot' && Boolean(args.bootMenu);
       if (pendingPowerAction) {
         if (pendingPowerAction.action !== action) {
@@ -6681,8 +6764,8 @@ async function dispatch(message, host, tab, internal = false) {
       // Codex Finding #21: authorize UID 0 + active boot identity BEFORE mutating abort flags,
       // advancing run ID, or signalling PID 1 so rejected requests have ZERO side effects!
       kernel.authorize_machine_reboot(String(args.boot ?? ''));
-      if (machineRebootInFlight) {
-        throw { errno: 'EBUSY', detail: 'Machine reboot is already in progress.' };
+      if (machineRebootInFlight || pendingPowerAction || rootLifecycleInFlight > 0) {
+        throw { errno: 'EBUSY', detail: 'Machine reboot or root lifecycle transition is already in progress.' };
       }
       machineRebootInFlight = true;
       try {
@@ -6705,18 +6788,10 @@ async function dispatch(message, host, tab, internal = false) {
         const prev = localInitPromise;
         if (prev) await Promise.race([prev.catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
         localInitPromise = null;
-        // Rotate boot/session identity and deliver SIGHUP+SIGTERM to live user processes BEFORE
-        // tearing down VFS/proc_meta so interactive shell traps flush cleanly.
-        const value = JSON.parse(await kernel.machine_init_action(
-          JSON.stringify({ op: 'reboot', boot: args.boot }),
-          kernelId,
-        ));
-        localInitView = value;
-        const preExecutor = await import(asset('/executor-host.js'));
-        await preExecutor.reconcile().catch(() => {});
-        // Phase 4 R3 (E2E #15) + R4 (R3-H14): PID 1 SIGTERM shutdown unmounts `/usr`; flush/close
-        // the prior root durably and fail closed on any close rejection or unclean shutdown marker
-        // before clearing keys and remounting (matching ordered shutdown at lines 876-892).
+        // Phase 4 R3 (E2E #15) + R4 (R3-H14) + R5 (R4-M19): Flush/close the prior root durably
+        // and fail closed on any close rejection or unclean shutdown marker BEFORE rotating
+        // boot/login identity via `machine_init_action({ op: 'reboot' })`, clearing keys, or
+        // remounting so transient close failures preserve retry authorization with `args.boot`.
         let closed = null;
         try {
           closed = JSON.parse(await kernel.close_clean_root());
@@ -6732,6 +6807,15 @@ async function dispatch(message, host, tab, internal = false) {
           broadcastInitStatus();
           throw { errno: 'EIO', detail: localInitError };
         }
+        // Rotate boot/session identity and deliver SIGHUP+SIGTERM to live user processes BEFORE
+        // tearing down VFS/proc_meta in `remountRootForReboot` so interactive shell traps flush cleanly.
+        const value = JSON.parse(await kernel.machine_init_action(
+          JSON.stringify({ op: 'reboot', boot: args.boot }),
+          kernelId,
+        ));
+        localInitView = value;
+        const preExecutor = await import(asset('/executor-host.js'));
+        await preExecutor.reconcile().catch(() => {});
         clearKernelVolumeKeyMaterial();
         clearStage0CloudEsps();
         desktopActive = false;
@@ -6808,110 +6892,33 @@ async function dispatch(message, host, tab, internal = false) {
       return value;
     }
     case 'login_refresh': {
-      const hadDesktop = Boolean(desktopActive || (desktopActionsSrv && !desktopActionsSrv.closed) || desktopActionsStarting);
-      const prevState = login?.current()?.session ?? null;
-      const prevUid = prevState?.uid ?? activeDesktopShell?.uid ?? null;
-      const prevGid = prevState?.gid
-        ?? (desktopActionsSrv?.uid === prevUid ? desktopActionsSrv.gid : null)
-        ?? (activeDesktopShell?.uid === prevUid ? activeDesktopShell.gid : null)
-        ?? null;
-      const prevSid = prevState?.id ?? activeDesktopShell?.sid ?? null;
-      const prevHelperPid = desktopActionsSrv?.uid === prevUid
-        ? desktopActionsSrv.pid
-        : (activeDesktopShell?.uid === prevUid ? activeDesktopShell.helperPid : null);
-      const prevSession = guiSession();
-      guiActivation = null;
-      // Phase 4 R2 H11 + R3 R2-H15 + R4 R3-H11: On non-greeter `login_refresh` (e.g. terminal
-      // `login` or `os:login-changed`), stop any active outgoing desktop shell BEFORE
-      // `login.reset()` tears down `prevHelperPid` so no prior desktop-shell daemon is ever
-      // orphaned. Propagate teardown failures instead of switching accounts over a running shell.
-      let stoppedOutgoingShell = false;
-      if (hadDesktop && !args?.skipDesktopShellSync && activeDesktopShell && typeof kernel?.gui_local_lock_status === 'function') {
-        const curLock = await kernel.gui_local_lock_status().catch(() => null);
-        if (typeof curLock?.uid === 'number' && curLock.uid !== activeDesktopShell.uid) {
-          const executor = guiExecutor ?? await import(asset('/executor-host.js'));
-          guiExecutor = executor;
-          const stopTarget = activeDesktopShell.uid === prevUid
-            ? {
-                uid: prevUid,
-                gid: prevGid ?? activeDesktopShell.gid ?? null,
-                sid: prevSid || activeDesktopShell.sid || null,
-                helperPid: prevHelperPid ?? activeDesktopShell.helperPid ?? null,
-              }
-            : activeDesktopShell;
-          await stopDesktopShellForOwner(stopTarget, executor.mountSocketOp);
-          activeDesktopShell = null;
-          stoppedOutgoingShell = true;
-        }
-      }
-      // Tear down the prior UID's `/run/user/<old_uid>/desktop-actions.sock` immediately before
-      // switching sessions so surviving processes from the prior UID can never invoke desktop
-      // actions under the new account.
-      closeDesktopActionsServer();
-      await restoreSeatPolicyForAccount();
-      const res = await login.reset();
-      const postResetSession = guiSession();
-      for (const portal of [...guiPortals.values()]) {
-        if (portal.session !== postResetSession) {
-          retirePortal(portal, true, true);
-        }
-      }
-      const nextState = res?.session ?? login?.current()?.session ?? null;
-      const nextUid = nextState?.uid ?? null;
-      const uidChanged = prevUid !== null && nextUid !== null && prevUid !== nextUid;
-      const sameLiveLogin = !uidChanged
-        && postResetSession
-        && prevState?.id && nextState?.id === prevState.id
-        && prevState?.generation === nextState?.generation;
-      if (sameLiveLogin) {
-        for (const entry of guiJobs.values()) {
-          if (entry.session === prevSession) entry.session = postResetSession;
-        }
-      } else {
-        resetPortalCloudSessionState({ retireAccountPortals: false });
-      }
-      let hadFiles = false;
-      let hadTerminal = false;
-      if (uidChanged) {
-        const killPrograms = args?.relaunchTerminal
-          ? ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'terminal']
-          : ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
-        const priorEntries = [];
-        const stopping = [];
-        for (const entry of guiJobs.values()) {
-          if (entry.session === prevSession && killPrograms.includes(entry.program)) {
-            if (entry.program === 'files') hadFiles = true;
-            if (entry.program === 'terminal') hadTerminal = true;
-            priorEntries.push(entry);
-            try { entry.job.signal(15); } catch {}
-            if (entry.done) stopping.push(entry.done);
+      const runRefresh = async () => {
+        const hadDesktop = Boolean(desktopActive || (desktopActionsSrv && !desktopActionsSrv.closed) || desktopActionsStarting);
+        const prevState = login?.current()?.session ?? null;
+        const prevUid = prevState?.uid ?? activeDesktopShell?.uid ?? null;
+        const prevGid = prevState?.gid
+          ?? (desktopActionsSrv?.uid === prevUid ? desktopActionsSrv.gid : null)
+          ?? (activeDesktopShell?.uid === prevUid ? activeDesktopShell.gid : null)
+          ?? null;
+        const prevSid = prevState?.id ?? activeDesktopShell?.sid ?? null;
+        const prevHelperPid = desktopActionsSrv?.uid === prevUid
+          ? desktopActionsSrv.pid
+          : (activeDesktopShell?.uid === prevUid ? activeDesktopShell.helperPid : null);
+        const prevSession = guiSession();
+        guiActivation = null;
+        // Phase 4 R2 H11 + R3 R2-H15 + R4 R3-H11 + R5 R4-H10: On non-greeter `login_refresh`
+        // (e.g. terminal `login` or `os:login-changed`), fail closed if `gui_local_lock_status`
+        // errors before `login.reset()` tears down `prevHelperPid`, and stop any active outgoing
+        // desktop shell BEFORE rotating sessions.
+        let stoppedOutgoingShell = false;
+        if (hadDesktop && !args?.skipDesktopShellSync && activeDesktopShell && typeof kernel?.gui_local_lock_status === 'function') {
+          const curLock = await kernel.gui_local_lock_status();
+          if (typeof curLock?.uid !== 'number') {
+            throw { errno: 'EIO', detail: 'failed to determine current local account before login_refresh' };
           }
-        }
-        if (stopping.length) {
-          await Promise.race([
-            Promise.allSettled(stopping),
-            new Promise(r => setTimeout(r, 1500)),
-          ]);
-          const survivors = [];
-          for (const entry of priorEntries) {
-            if ([...guiJobs.values()].includes(entry)) {
-              try { entry.job.signal(9); } catch {}
-              if (entry.done) survivors.push(entry.done);
-            }
-          }
-          if (survivors.length) {
-            await Promise.race([
-              Promise.allSettled(survivors),
-              new Promise(r => setTimeout(r, 300)),
-            ]);
-          }
-        }
-      }
-      if (uidChanged && nextState?.id) {
-        const executor = guiExecutor ?? await import(asset('/executor-host.js'));
-        guiExecutor = executor;
-        if (hadDesktop && !args?.skipDesktopShellSync) {
-          if (!stoppedOutgoingShell && activeDesktopShell && activeDesktopShell.uid !== nextUid) {
+          if (curLock.uid !== activeDesktopShell.uid) {
+            const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+            guiExecutor = executor;
             const stopTarget = activeDesktopShell.uid === prevUid
               ? {
                   uid: prevUid,
@@ -6924,83 +6931,156 @@ async function dispatch(message, host, tab, internal = false) {
             activeDesktopShell = null;
             stoppedOutgoingShell = true;
           }
-          if (nextUid !== 0) {
-            let nextSid = nextState.id;
-            let nextGid = nextState?.gid ?? null;
-            if (!args?.skipSessionRebind) {
-              const nextWs = await executor.currentWorkspace().catch(() => null);
-              if (nextWs?.id) nextSid = nextWs.id;
-              if (typeof nextWs?.identity?.gid === 'number') nextGid = nextWs.identity.gid;
-            }
-            await kernel.ensure_user_session_rpc(nextSid, executor.mountSocketOp);
-            const startResp = await kernel.gui_service_control_rpc(
-              false,
-              nextSid,
-              JSON.stringify({ op: 'start', unit: 'graphical.target' }),
-              executor.mountSocketOp,
-            );
-            assertServiceControlOk(startResp, 'start user graphical.target on login_refresh');
-            try {
-              await waitUnitActive(false, nextSid, 'desktop-shell.service');
-            } catch (waitErr) {
-              await kernel.gui_service_control_rpc(
-                false,
-                nextSid,
-                JSON.stringify({ op: 'stop', unit: 'desktop-shell.service' }),
-                executor.mountSocketOp,
-              ).catch(() => {});
-              throw waitErr;
-            }
-            const nextHelperPid = (() => {
-              try { return kernel.gui_session_helper(nextSid); } catch { return null; }
-            })();
-            activeDesktopShell = { uid: nextUid, gid: nextGid, sid: nextSid, helperPid: nextHelperPid };
-          } else {
-            const startResp = await kernel.gui_service_control_rpc(
-              true,
-              nextState.id,
-              JSON.stringify({ op: 'start', unit: 'desktop-shell-root.service' }),
-              executor.mountSocketOp,
-            );
-            assertServiceControlOk(startResp, 'start desktop-shell-root.service on login_refresh');
-            try {
-              await waitUnitActive(true, nextState.id, 'desktop-shell-root.service');
-            } catch (waitErr) {
-              await kernel.gui_service_control_rpc(
-                true,
-                nextState.id,
-                JSON.stringify({ op: 'stop', unit: 'desktop-shell-root.service' }),
-                executor.mountSocketOp,
-              ).catch(() => {});
-              throw waitErr;
-            }
-            activeDesktopShell = { uid: 0, gid: 0, sid: nextState.id, helperPid: null };
-          }
-        } else if (nextUid !== 0 && !args?.skipDesktopShellSync) {
-          await kernel.ensure_user_session_rpc(nextState.id, executor.mountSocketOp).catch(err => {
-            console.warn('ensure_user_session_rpc failed on non-desktop login_refresh:', err);
-          });
         }
-      }
-      if (hadDesktop && desktopActive && desktopStarting == null) {
-        const rebindSession = guiSession();
-        const rebindEpoch = seatEpoch;
-        const doRebind = async () => {
-          if (!desktopActive || seatEpoch !== rebindEpoch || !rebindSession || guiSession() !== rebindSession) return;
-          await ensureSessionDesktopActions(rebindSession);
-          if (desktopActive && seatEpoch === rebindEpoch && guiSession() === rebindSession) {
-            broadcast({ v: VERSION, type: 'event', event: 'gui-session-rebind', value: { uidChanged, hadFiles, hadTerminal } });
+        // Tear down the prior UID's `/run/user/<old_uid>/desktop-actions.sock` immediately before
+        // switching sessions so surviving processes from the prior UID can never invoke desktop
+        // actions under the new account.
+        closeDesktopActionsServer();
+        await restoreSeatPolicyForAccount();
+        const res = await login.reset();
+        const postResetSession = guiSession();
+        for (const portal of [...guiPortals.values()]) {
+          if (portal.session !== postResetSession) {
+            retirePortal(portal, true, true);
           }
-        };
-        if (args?.deferSessionRebind) {
-          pendingDeferredSessionRebind = doRebind;
-        } else if (args?.skipSessionRebind) {
-          void doRebind().catch(() => {});
+        }
+        const nextState = res?.session ?? login?.current()?.session ?? null;
+        const nextUid = nextState?.uid ?? null;
+        const uidChanged = prevUid !== null && nextUid !== null && prevUid !== nextUid;
+        const sameLiveLogin = !uidChanged
+          && postResetSession
+          && prevState?.id && nextState?.id === prevState.id
+          && prevState?.generation === nextState?.generation;
+        if (sameLiveLogin) {
+          for (const entry of guiJobs.values()) {
+            if (entry.session === prevSession) entry.session = postResetSession;
+          }
         } else {
-          await doRebind().catch(() => {});
+          resetPortalCloudSessionState({ retireAccountPortals: false });
         }
+        let hadFiles = false;
+        let hadTerminal = false;
+        if (uidChanged) {
+          const killPrograms = args?.relaunchTerminal
+            ? ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'terminal']
+            : ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
+          const priorEntries = [];
+          const stopping = [];
+          for (const entry of guiJobs.values()) {
+            if (entry.session === prevSession && killPrograms.includes(entry.program)) {
+              if (entry.program === 'files') hadFiles = true;
+              if (entry.program === 'terminal') hadTerminal = true;
+              priorEntries.push(entry);
+              try { entry.job.signal(15); } catch {}
+              if (entry.done) stopping.push(entry.done);
+            }
+          }
+          if (stopping.length) {
+            await Promise.race([
+              Promise.allSettled(stopping),
+              new Promise(r => setTimeout(r, 1500)),
+            ]);
+            const survivors = [];
+            for (const entry of priorEntries) {
+              if ([...guiJobs.values()].includes(entry)) {
+                try { entry.job.signal(9); } catch {}
+                if (entry.done) survivors.push(entry.done);
+              }
+            }
+            if (survivors.length) {
+              await Promise.race([
+                Promise.allSettled(survivors),
+                new Promise(r => setTimeout(r, 300)),
+              ]);
+            }
+          }
+        }
+        const needsDesktopShellSync = hadDesktop
+          && !args?.skipDesktopShellSync
+          && (stoppedOutgoingShell || (activeDesktopShell && activeDesktopShell.uid !== nextUid));
+        if ((uidChanged || needsDesktopShellSync) && nextState?.id) {
+          const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+          guiExecutor = executor;
+          if (hadDesktop && !args?.skipDesktopShellSync) {
+            if (!stoppedOutgoingShell && activeDesktopShell && activeDesktopShell.uid !== nextUid) {
+              const stopTarget = activeDesktopShell.uid === prevUid
+                ? {
+                    uid: prevUid,
+                    gid: prevGid ?? activeDesktopShell.gid ?? null,
+                    sid: prevSid || activeDesktopShell.sid || null,
+                    helperPid: prevHelperPid ?? activeDesktopShell.helperPid ?? null,
+                  }
+                : activeDesktopShell;
+              await stopDesktopShellForOwner(stopTarget, executor.mountSocketOp);
+              activeDesktopShell = null;
+              stoppedOutgoingShell = true;
+            }
+            if (nextUid !== 0) {
+              let nextSid = nextState.id;
+              let nextGid = nextState?.gid ?? null;
+              if (!args?.skipSessionRebind) {
+                const nextWs = await executor.currentWorkspace().catch(() => null);
+                if (nextWs?.id) nextSid = nextWs.id;
+                if (typeof nextWs?.identity?.gid === 'number') nextGid = nextWs.identity.gid;
+              }
+              await kernel.ensure_user_session_rpc(nextSid, executor.mountSocketOp);
+              await startAndWaitDesktopShell({
+                uid: nextUid,
+                gid: nextGid,
+                sid: nextSid,
+                startUnit: 'graphical.target',
+                context: 'start user graphical.target on login_refresh',
+                mountSocketOp: executor.mountSocketOp,
+              });
+            } else {
+              await startAndWaitDesktopShell({
+                uid: 0,
+                gid: 0,
+                sid: nextState.id,
+                startUnit: 'desktop-shell-root.service',
+                context: 'start desktop-shell-root.service on login_refresh',
+                mountSocketOp: executor.mountSocketOp,
+              });
+            }
+          } else if (nextUid !== 0 && !args?.skipDesktopShellSync) {
+            await kernel.ensure_user_session_rpc(nextState.id, executor.mountSocketOp).catch(err => {
+              console.warn('ensure_user_session_rpc failed on non-desktop login_refresh:', err);
+            });
+          }
+        }
+        if (hadDesktop && desktopActive && desktopStarting == null) {
+          const rebindSession = guiSession();
+          const rebindEpoch = seatEpoch;
+          const doRebind = async () => {
+            if (!desktopActive || seatEpoch !== rebindEpoch || !rebindSession || guiSession() !== rebindSession) return;
+            await ensureSessionDesktopActions(rebindSession);
+            if (desktopActive && seatEpoch === rebindEpoch && guiSession() === rebindSession) {
+              broadcast({ v: VERSION, type: 'event', event: 'gui-session-rebind', value: { uidChanged, hadFiles, hadTerminal } });
+            }
+          };
+          if (args?.deferSessionRebind) {
+            pendingDeferredSessionRebind = doRebind;
+          } else if (args?.skipSessionRebind) {
+            void doRebind().catch(() => {});
+          } else {
+            await doRebind().catch(() => {});
+          }
+        }
+        return res;
+      };
+      if (args?.skipSessionRebind && loginRefreshActive) {
+        return await runRefresh();
       }
-      return res;
+      const queued = loginRefreshTail.then(async () => {
+        loginRefreshActive = true;
+        try {
+          return await runRefresh();
+        } finally {
+          loginRefreshActive = false;
+        }
+      });
+      loginRefreshTail = queued.catch(() => {});
+      return await queued;
     }
     case 'login_leave': await login.stop(); return null;
     case 'login_service_check': login.capture(args.expected); return null;

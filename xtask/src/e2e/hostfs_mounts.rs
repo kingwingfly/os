@@ -1845,7 +1845,25 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         "(document.querySelector('[data-user-mounts]')?.textContent || '').includes('/mnt/local/cli')",
     )?;
-    exec_cmd_ok(page, &["/usr/bin/umount", "/mnt/local/cli"], ExecOpts::default())?;
+    // Concurrent `os:mounts-changed` UI refresh probes (`mounts`/`files` stat lookups) can briefly
+    // overlap right after clicking Refresh; retry ordinary `umount` (never `-l`) for up to 5s on
+    // transient `target is busy` while failing hard with `mountctl busy` diagnostics if persistent.
+    let umount_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let res = exec_cmd(page, &["/usr/bin/umount", "/mnt/local/cli"], ExecOpts::default())?;
+        if res.status == 0 {
+            break;
+        }
+        if res.stderr.contains("target is busy") && Instant::now() < umount_deadline {
+            thread::sleep(POLL);
+            continue;
+        }
+        let busy_diag = mountctl_json(page, &["busy", "/mnt/local/cli"], false).ok();
+        return Err(CdpError::Message(format!(
+            "[\"/usr/bin/umount\", \"/mnt/local/cli\"] exited {}: stdout={:?} stderr={:?} busy={busy_diag:?}",
+            res.status, res.stdout, res.stderr
+        )));
+    }
 
     // M-04 ceiling: remount suid/dev and umount -f fail; remount,ro retains nosuid+nodev.
     for opt in ["suid", "dev"] {

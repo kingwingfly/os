@@ -3280,7 +3280,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
                 "--uid",
                 "60001",
                 "--image-size-mib",
-                "2",
+                "8",
                 "--signer-key",
                 "/var/tmp/svc-homed.key",
                 "--password-stdin",

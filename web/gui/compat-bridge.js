@@ -2190,7 +2190,52 @@ export function installDesktopCompatBridge({
           console.warn('gui-session-rebind failed:', err);
         });
       });
-      bootPromise = bootDesktopSession(false).catch(err => {
+      const isTransientBootControlError = err => {
+        const errno = err?.errno;
+        if (
+          errno === 'ECONNRESET'
+          || errno === 'ENOENT'
+          || errno === 'ECONNREFUSED'
+          || errno === 'EAGAIN'
+          || errno === 'EPIPE'
+        ) {
+          return true;
+        }
+        const msg = String(err?.detail ?? err?.message ?? '');
+        return /Connection reset by peer|No such file or directory|Connection refused|Resource temporarily unavailable|Broken pipe/i.test(msg);
+      };
+      const bootInitialWithRetry = async () => {
+        const deadline = Date.now() + 12_000;
+        let delayMs = 50;
+        for (let attempt = 0; ; attempt++) {
+          const seqBefore = bootSeq;
+          try {
+            return await bootDesktopSession(false);
+          } catch (err) {
+            const superseded = bootSeq !== seqBefore + 1;
+            if (
+              superseded
+              || systemPoweredOff
+              || powerActionInFlight
+              || !isTransientBootControlError(err)
+              || Date.now() >= deadline
+            ) {
+              throw err;
+            }
+            console.warn(
+              `desktop-shell startup transient ${err?.errno || 'error'} (attempt ${attempt + 1}), retrying:`,
+              err,
+            );
+            const waitMs = Math.min(delayMs, Math.max(0, deadline - Date.now()));
+            await new Promise(r => setTimeout(r, waitMs));
+            if (bootSeq !== seqBefore + 1 || systemPoweredOff || powerActionInFlight) {
+              return { supported: false };
+            }
+            delayMs = Math.min(delayMs * 2, 500);
+          }
+        }
+      };
+      bootPromise = bootInitialWithRetry().catch(err => {
         console.warn('desktop-shell startup failed:', err);
       }).finally(() => {
         bootPromise = null;

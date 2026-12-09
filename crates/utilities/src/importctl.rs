@@ -6073,16 +6073,33 @@ fn normalize_path_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Phase 4 R4 (`R3-M12`): Canonicalize/normalize `--class=home` store directories before deciding
-/// whether removal targets managed `/home` (catching `/home/`, `/./home`, `/var/../home`, and
-/// symlinks pointing to `/home`).
+/// Phase 4 R4 (`R3-M12`) + R5 (`R4-H6`): Canonicalize/normalize `--class=home` store directories
+/// before deciding whether removal targets managed `/home` (catching `/home/`, `/./home`,
+/// `/var/../home`, and symlinks pointing to `/home`) without ever falling through to lexical
+/// comparison when both paths canonicalize to different targets or when `..` traverses a symlink
+/// or missing component (`--dir /home/symlink_to_staging/..` or `--dir /home/missing/..`).
 fn is_managed_home_dir(store_dir: &Path, default_home_dir: &Path) -> bool {
-    if let (Ok(c_store), Ok(c_def)) = (fs::canonicalize(store_dir), fs::canonicalize(default_home_dir))
-        && c_store == c_def
-    {
-        return true;
+    match (
+        fs::canonicalize(store_dir),
+        fs::canonicalize(default_home_dir),
+    ) {
+        (Ok(c_store), Ok(c_def)) => c_store == c_def,
+        // If one side exists and canonicalizes while the other fails (missing component, dangling
+        // symlink, `..` over a missing/symlink component, etc.), never match managed `/home`.
+        (Err(_), Ok(_)) | (Ok(_), Err(_)) => false,
+        // Neither path exists on disk yet: only compare simple `.` / trailing-slash spellings;
+        // never lexically collapse `..` over unverified or missing components.
+        (Err(_), Err(_)) => {
+            let has_parent_dir = |p: &Path| {
+                p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            };
+            if has_parent_dir(store_dir) || has_parent_dir(default_home_dir) {
+                return false;
+            }
+            normalize_path_lexical(store_dir) == normalize_path_lexical(default_home_dir)
+        }
     }
-    normalize_path_lexical(store_dir) == normalize_path_lexical(default_home_dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10844,6 +10861,95 @@ mod tests {
             "R3-M12: symlink to managed home dir must match via canonicalize"
         );
         assert!(!is_managed_home_dir(&root.join("other-home"), &target_home));
+
+        // 5. R4-H6: `is_managed_home_dir` MUST NOT fall through to lexical matching when
+        //    canonicalize yields a different directory (`--dir /home/symlink_to_staging/..`)
+        //    or when `store_dir` does not exist (`--dir /home/missing/..`, dangling symlink).
+        let staging_dir = root.join("staging");
+        let staging_sub = staging_dir.join("sub");
+        fs::create_dir_all(&staging_sub).unwrap();
+        let symlink_to_staging = target_home.join("symlink_to_staging");
+        std::os::unix::fs::symlink(&staging_sub, &symlink_to_staging).unwrap();
+        let symlink_dotdot = symlink_to_staging.join("..");
+        assert!(
+            !is_managed_home_dir(&symlink_dotdot, &target_home),
+            "R4-H6: symlink_to_staging/.. resolves to staging dir and MUST NOT match managed home"
+        );
+
+        let real_sub = target_home.join("real-sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        assert!(
+            is_managed_home_dir(&real_sub.join(".."), &target_home),
+            "real_sub/.. legitimately canonicalizes to managed home"
+        );
+
+        let missing_dotdot = target_home.join("missing").join("..");
+        assert!(
+            !is_managed_home_dir(&missing_dotdot, &target_home),
+            "R4-H6: missing/.. MUST NOT lexically match managed home"
+        );
+
+        let dangling_link = target_home.join("dangling_symlink");
+        std::os::unix::fs::symlink(root.join("does-not-exist/sub"), &dangling_link).unwrap();
+        assert!(
+            !is_managed_home_dir(&dangling_link.join(".."), &target_home),
+            "R4-H6: dangling_symlink/.. MUST NOT lexically match managed home"
+        );
+
+        let nonexistent_home = root.join("nonexistent-home");
+        assert!(
+            !is_managed_home_dir(&nonexistent_home.join("missing").join(".."), &nonexistent_home),
+            "R4-H6: nonexistent-home/missing/.. MUST NOT lexically collapse .."
+        );
+        assert!(
+            is_managed_home_dir(&nonexistent_home.join("."), &nonexistent_home),
+            "nonexistent-home/. still matches nonexistent-home without .. traversal"
+        );
+
+        // End-to-end `remove_local_image_with`: `/home/missing-r4-h6/..` MUST NOT route to
+        // `HOMED_IOC_REMOVE { purge_storage: true }`!
+        let mut queried_list = false;
+        let err = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            Path::new("/home/nonexistent-r4-h6-staging/.."),
+            false,
+            |_| unreachable!(),
+            || {
+                queried_list = true;
+                Ok(HomedListResp { users: vec![] })
+            },
+            |_| unreachable!("R4-H6: /home/nonexistent/.. must NEVER invoke HOMED_IOC_REMOVE"),
+        )
+        .unwrap_err();
+        assert!(
+            queried_list && err.contains("cannot access store"),
+            "R4-H6: expected store access failure after HOMED_IOC_LIST check, got: {err}"
+        );
+
+        // End-to-end `remove_local_image_with`: custom staging dir via symlink/.. only removes
+        // the staging copy and never invokes `HOMED_IOC_REMOVE` or touches `target_home/alice.home`.
+        let staged_alice = staging_dir.join("alice.home");
+        let managed_alice = target_home.join("alice.home");
+        fs::write(&staged_alice, b"staged").unwrap();
+        fs::write(&managed_alice, b"managed").unwrap();
+        let (removed_staged, _) = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            &symlink_dotdot,
+            false,
+            |_| unreachable!(),
+            || Ok(HomedListResp { users: vec![] }),
+            |_| unreachable!("R4-H6: staging symlink/.. must NEVER invoke HOMED_IOC_REMOVE"),
+        )
+        .unwrap();
+        assert_eq!(removed_staged.len(), 1);
+        assert!(!staged_alice.exists(), "staged copy should be removed");
+        assert!(managed_alice.exists(), "managed home image must remain intact");
 
         let _ = fs::remove_dir_all(&root);
     }

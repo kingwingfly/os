@@ -2377,11 +2377,12 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
                 .unwrap_or(Value::Null);
             return Err(fail(format!("{err}; pdf_diag={diag} page={pdiag}")));
         }
+        // `preview.js` persists 0-based PDF page index `current` (`0` = page 1, `1` = page 2).
         wait_preview_place(
             page,
             &format!("{base}/two.pdf"),
-            "pdf page 2",
-            &|_places, entry| entry["page"] == 2,
+            "pdf page 2 (0-based index 1)",
+            &|_places, entry| entry["page"] == 1,
         )?;
         close_preview(page)?;
         run_terminal(page, &format!("open {base}/two.pdf"), true)?;
