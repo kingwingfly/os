@@ -104,9 +104,28 @@ if (IS_WORKER) {
   let kernel = null;
   let closingRuntime = false;
   let inFlightClosePromise = null;
+  let rebootInFlight = false;
   const ONESHOT_DIRTY = Symbol('oneshot-dirty');
   let pendingLocalOneshotEntry = null;
   let oneshotWriteSeq = 0;
+
+  // Phase 3 R9 (`R9-W2`): Serialize standalone `boot` / `reboot_with_profile` /
+  // `reboot_with_boot_entry` RPCs synchronously before any `await` so concurrent reboots cannot
+  // interleave `/boot/loader/oneshot` writes or double-boot after one consumes the oneshot file.
+  async function withExclusiveReboot(fn) {
+    if (rebootInFlight) {
+      throw Object.assign(
+        new Error('Standalone boot or reboot is already in progress.'),
+        { errno: 'EBUSY' },
+      );
+    }
+    rebootInFlight = true;
+    try {
+      return await fn();
+    } finally {
+      rebootInFlight = false;
+    }
+  }
   const CLAIM_PENDING_BOOT = Symbol('pending-volume-claim');
   let pendingVolumeClaimUuid = null;
   let wasmBindgenCached = null;
@@ -471,7 +490,6 @@ if (IS_WORKER) {
   // retrying `reboot_with_boot_entry` with entry B (or clearing to default) never boots stale A.
   async function syncLocalOneshotBeforeClose(targetOneshot) {
     if (!targetOneshot && !pendingLocalOneshotEntry) return;
-    const waitedOnClose = Boolean(inFlightClosePromise);
     while (inFlightClosePromise) {
       try {
         await inFlightClosePromise;
@@ -482,10 +500,9 @@ if (IS_WORKER) {
     if (targetOneshot) {
       const activeRuntime = runtime;
       if (!activeRuntime) {
-        if (
-          (pendingLocalOneshotEntry !== null && pendingLocalOneshotEntry !== targetOneshot)
-          || (waitedOnClose && pendingLocalOneshotEntry !== targetOneshot)
-        ) {
+        // Phase 3 R9 (`R9-W1`): Never drop a requested named entry and silently boot default when
+        // the runtime is already closed (including closes finishing during trust refresh).
+        if (pendingLocalOneshotEntry !== targetOneshot) {
           throw Object.assign(
             new Error('Runtime already closed before writing /boot/loader/oneshot for requested boot entry.'),
             { errno: 'EBUSY' },
@@ -519,7 +536,9 @@ if (IS_WORKER) {
       const seq = ++oneshotWriteSeq;
       pendingLocalOneshotEntry = ONESHOT_DIRTY;
       try {
-        await activeRuntime.unlink('/boot/loader/oneshot');
+        // Phase 3 R9 (`R9-W3`): Match `write_file(..., true)` so protected `/boot/loader` under
+        // non-root profiles can clear stale oneshot entries as PID 1 (`unlink_sudo`).
+        await activeRuntime.unlink('/boot/loader/oneshot', true);
       } catch (err) {
         if (err?.errno !== 'ENOENT' && !/\bENOENT\b/.test(String(err?.message ?? err))) {
           throw err;
@@ -801,74 +820,78 @@ if (IS_WORKER) {
           break;
         }
         case 'boot': {
-          pager = createImagePager({
-            fetch: async () => {
-              throw Object.assign(new Error('Offline standalone boot forbids network fetches.'), { errno: 'ENOTCONN' });
-            },
-          });
-          self.imageBlobRead = pager.imageBlobRead;
-          store = createCowfsStore({ dbName: args.cowfsDbName ?? 'os-cowfs-v1' });
-          wasmBindgenCached ??= await loadVerifiedWasmBindgen(
-            args.clientKernelJsBytes,
-            args.clientKernelWasmBytes,
-            args.expectedWasmSha384,
-          );
-          lastBootArgs = {
-            releaseId: args.releaseId ?? null,
-            bootProfile: structuredClone(args.bootProfile),
-            initramfsJson: args.initramfsJson,
-            rootTemplateJson: args.rootTemplateJson,
-            baseJson: args.baseJson,
-            extensionsJson: args.extensionsJson ?? [],
-            trustText: args.trustText ?? null,
-            kernelText: args.kernelText ?? null,
-            kernelSigText: args.kernelSigText ?? null,
-            releaseText: args.releaseText ?? null,
-            releaseSigText: args.releaseSigText ?? null,
-            initramfsDescText: args.initramfsDescText ?? null,
-            initramfsSigText: args.initramfsSigText ?? null,
-            bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
-            bootOptsJson: args.bootOptsJson ?? null,
-          };
-          if (!lastBootArgs.bootOptsJson) {
-            lastBootArgs.bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs);
-          }
-          const priorProfile = structuredClone(args.bootProfile);
-          const expectVolumeClaim = !priorProfile?.root?.cow_fs?.volume_uuid;
-          if (globalThis.crossOriginIsolated) {
-            result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs, { expectVolumeClaim });
-          } else {
-            await syncLocalOneshotBeforeClose('');
-            await ensureClosedForReboot();
-            pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
-            runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
-              store,
-              JSON.stringify(args.bootProfile),
-              args.initramfsJson,
-              args.rootTemplateJson,
-              args.baseJson,
-              args.extensionsJson ?? [],
-              lastBootArgs.trustText ?? undefined,
-              lastBootArgs.kernelText ?? undefined,
-              lastBootArgs.kernelSigText ?? undefined,
-              lastBootArgs.releaseText ?? undefined,
-              false,
-              lastBootArgs.releaseSigText ?? undefined,
-              lastBootArgs.initramfsDescText ?? undefined,
-              lastBootArgs.initramfsSigText ?? undefined,
+          result = await withExclusiveReboot(async () => {
+            pager = createImagePager({
+              fetch: async () => {
+                throw Object.assign(new Error('Offline standalone boot forbids network fetches.'), { errno: 'ENOTCONN' });
+              },
+            });
+            self.imageBlobRead = pager.imageBlobRead;
+            store = createCowfsStore({ dbName: args.cowfsDbName ?? 'os-cowfs-v1' });
+            wasmBindgenCached ??= await loadVerifiedWasmBindgen(
+              args.clientKernelJsBytes,
+              args.clientKernelWasmBytes,
+              args.expectedWasmSha384,
             );
-            pendingLocalOneshotEntry = null;
-            result = {
-              status: runtime.status(),
-              // Never mark a release healthy without real PID 1 readiness (Codex Finding #10).
-              bootHealthy: false,
-              pagerStats: pager.stats(),
+            lastBootArgs = {
+              releaseId: args.releaseId ?? null,
+              bootProfile: structuredClone(args.bootProfile),
+              initramfsJson: args.initramfsJson,
+              rootTemplateJson: args.rootTemplateJson,
+              baseJson: args.baseJson,
+              extensionsJson: args.extensionsJson ?? [],
+              trustText: args.trustText ?? null,
+              kernelText: args.kernelText ?? null,
+              kernelSigText: args.kernelSigText ?? null,
+              releaseText: args.releaseText ?? null,
+              releaseSigText: args.releaseSigText ?? null,
+              initramfsDescText: args.initramfsDescText ?? null,
+              initramfsSigText: args.initramfsSigText ?? null,
+              bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
+              bootOptsJson: args.bootOptsJson ?? null,
             };
-          }
-          updatePendingVolumeClaim(priorProfile, result?.status);
-          // Phase 3 R5-H20: Keep cached worker bootProfile aligned with first-boot CowFS conversion
-          // in both isolated and non-isolated modes until authoritative claim sync arrives.
-          lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
+            if (!lastBootArgs.bootOptsJson) {
+              lastBootArgs.bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs);
+            }
+            const priorProfile = structuredClone(args.bootProfile);
+            const expectVolumeClaim = !priorProfile?.root?.cow_fs?.volume_uuid;
+            let bootResult;
+            if (globalThis.crossOriginIsolated) {
+              bootResult = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs, { expectVolumeClaim });
+            } else {
+              await syncLocalOneshotBeforeClose('');
+              await ensureClosedForReboot();
+              pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
+              runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
+                store,
+                JSON.stringify(args.bootProfile),
+                args.initramfsJson,
+                args.rootTemplateJson,
+                args.baseJson,
+                args.extensionsJson ?? [],
+                lastBootArgs.trustText ?? undefined,
+                lastBootArgs.kernelText ?? undefined,
+                lastBootArgs.kernelSigText ?? undefined,
+                lastBootArgs.releaseText ?? undefined,
+                false,
+                lastBootArgs.releaseSigText ?? undefined,
+                lastBootArgs.initramfsDescText ?? undefined,
+                lastBootArgs.initramfsSigText ?? undefined,
+              );
+              pendingLocalOneshotEntry = null;
+              bootResult = {
+                status: runtime.status(),
+                // Never mark a release healthy without real PID 1 readiness (Codex Finding #10).
+                bootHealthy: false,
+                pagerStats: pager.stats(),
+              };
+            }
+            updatePendingVolumeClaim(priorProfile, bootResult?.status);
+            // Phase 3 R5-H20: Keep cached worker bootProfile aligned with first-boot CowFS conversion
+            // in both isolated and non-isolated modes until authoritative claim sync arrives.
+            lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, bootResult?.status);
+            return bootResult;
+          });
           break;
         }
         case 'sync_boot_profile': {
@@ -886,41 +909,45 @@ if (IS_WORKER) {
           break;
         }
         case 'reboot_with_profile': {
-          await refreshStandaloneTrustForReboot();
-          const priorProfile = structuredClone(args.bootProfile);
-          const expectVolumeClaim = !priorProfile?.root?.cow_fs?.volume_uuid;
-          lastBootArgs.bootProfile = structuredClone(priorProfile);
-          if (globalThis.crossOriginIsolated) {
-            result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, lastBootArgs, { expectVolumeClaim });
-          } else {
-            await syncLocalOneshotBeforeClose('');
-            await ensureClosedForReboot();
-            pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
-            runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
-              store,
-              JSON.stringify(lastBootArgs.bootProfile),
-              lastBootArgs.initramfsJson,
-              lastBootArgs.rootTemplateJson,
-              lastBootArgs.baseJson,
-              lastBootArgs.extensionsJson ?? [],
-              lastBootArgs.trustText ?? undefined,
-              lastBootArgs.kernelText ?? undefined,
-              lastBootArgs.kernelSigText ?? undefined,
-              lastBootArgs.releaseText ?? undefined,
-              false,
-              lastBootArgs.releaseSigText ?? undefined,
-              lastBootArgs.initramfsDescText ?? undefined,
-              lastBootArgs.initramfsSigText ?? undefined,
-            );
-            pendingLocalOneshotEntry = null;
-            result = {
-              status: runtime.status(),
-              bootHealthy: false,
-              pagerStats: pager.stats(),
-            };
-          }
-          updatePendingVolumeClaim(priorProfile, result?.status);
-          lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
+          result = await withExclusiveReboot(async () => {
+            await refreshStandaloneTrustForReboot();
+            const priorProfile = structuredClone(args.bootProfile);
+            const expectVolumeClaim = !priorProfile?.root?.cow_fs?.volume_uuid;
+            lastBootArgs.bootProfile = structuredClone(priorProfile);
+            let bootResult;
+            if (globalThis.crossOriginIsolated) {
+              bootResult = await bootStandaloneOnKernel(lastBootArgs.bootProfile, lastBootArgs, { expectVolumeClaim });
+            } else {
+              await syncLocalOneshotBeforeClose('');
+              await ensureClosedForReboot();
+              pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
+              runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
+                store,
+                JSON.stringify(lastBootArgs.bootProfile),
+                lastBootArgs.initramfsJson,
+                lastBootArgs.rootTemplateJson,
+                lastBootArgs.baseJson,
+                lastBootArgs.extensionsJson ?? [],
+                lastBootArgs.trustText ?? undefined,
+                lastBootArgs.kernelText ?? undefined,
+                lastBootArgs.kernelSigText ?? undefined,
+                lastBootArgs.releaseText ?? undefined,
+                false,
+                lastBootArgs.releaseSigText ?? undefined,
+                lastBootArgs.initramfsDescText ?? undefined,
+                lastBootArgs.initramfsSigText ?? undefined,
+              );
+              pendingLocalOneshotEntry = null;
+              bootResult = {
+                status: runtime.status(),
+                bootHealthy: false,
+                pagerStats: pager.stats(),
+              };
+            }
+            updatePendingVolumeClaim(priorProfile, bootResult?.status);
+            lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, bootResult?.status);
+            return bootResult;
+          });
           break;
         }
         case 'status':
@@ -932,69 +959,73 @@ if (IS_WORKER) {
           result = kernel ? JSON.parse(await kernel.boot_menu_inspect()) : await runtime.boot_menu_inspect();
           break;
         case 'reboot_with_boot_entry': {
-          await refreshStandaloneTrustForReboot();
-          // Phase 3 R5-H20: Always adopt freshly loaded IndexedDB bootProfile passed by the window
-          // so standalone menu reboots reopen converted durable CowFS roots instead of provisioning
-          // a second volume in either isolated or non-isolated mode.
-          if (args.bootProfile && typeof args.bootProfile === 'object') {
-            lastBootArgs.bootProfile = structuredClone(args.bootProfile);
-          }
-          const activeProfile = structuredClone(lastBootArgs.bootProfile);
-          const bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs, {
-            bootEntry: args.bootEntry,
-            cmdlineOverride: args.cmdlineOverride,
+          result = await withExclusiveReboot(async () => {
+            await refreshStandaloneTrustForReboot();
+            // Phase 3 R5-H20: Always adopt freshly loaded IndexedDB bootProfile passed by the window
+            // so standalone menu reboots reopen converted durable CowFS roots instead of provisioning
+            // a second volume in either isolated or non-isolated mode.
+            if (args.bootProfile && typeof args.bootProfile === 'object') {
+              lastBootArgs.bootProfile = structuredClone(args.bootProfile);
+            }
+            const activeProfile = structuredClone(lastBootArgs.bootProfile);
+            const bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs, {
+              bootEntry: args.bootEntry,
+              cmdlineOverride: args.cmdlineOverride,
+            });
+            const expectVolumeClaim = !activeProfile?.root?.cow_fs?.volume_uuid;
+            let bootResult;
+            if (globalThis.crossOriginIsolated) {
+              const nextArgs = {
+                ...lastBootArgs,
+                bootProfile: activeProfile,
+                bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
+                bootOptsJson,
+              };
+              bootResult = await bootStandaloneOnKernel(activeProfile, nextArgs, { expectVolumeClaim });
+            } else {
+              if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) {
+                throw Object.assign(
+                  new Error('Kernel cmdline override requires cross-origin isolation.'),
+                  { errno: 'EOPNOTSUPP' },
+                );
+              }
+              const rawEntry = typeof args.bootEntry === 'string' ? args.bootEntry.trim() : '';
+              if (rawEntry.startsWith('cloud:')) {
+                throw Object.assign(
+                  new Error('Cloud ESP boot entries cannot be written to local /boot/loader/oneshot.'),
+                  { errno: 'EOPNOTSUPP' },
+                );
+              }
+              await syncLocalOneshotBeforeClose(rawEntry ? stripLocalPrefix(rawEntry) : '');
+              await ensureClosedForReboot();
+              pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
+              runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
+                store,
+                JSON.stringify(activeProfile),
+                lastBootArgs.initramfsJson,
+                lastBootArgs.rootTemplateJson,
+                lastBootArgs.baseJson,
+                lastBootArgs.extensionsJson ?? [],
+                lastBootArgs.trustText ?? undefined,
+                lastBootArgs.kernelText ?? undefined,
+                lastBootArgs.kernelSigText ?? undefined,
+                lastBootArgs.releaseText ?? undefined,
+                false,
+                lastBootArgs.releaseSigText ?? undefined,
+                lastBootArgs.initramfsDescText ?? undefined,
+                lastBootArgs.initramfsSigText ?? undefined,
+              );
+              pendingLocalOneshotEntry = null;
+              bootResult = {
+                status: runtime.status(),
+                bootHealthy: false,
+                pagerStats: pager.stats(),
+              };
+            }
+            updatePendingVolumeClaim(activeProfile, bootResult?.status);
+            lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, bootResult?.status);
+            return bootResult;
           });
-          const expectVolumeClaim = !activeProfile?.root?.cow_fs?.volume_uuid;
-          if (globalThis.crossOriginIsolated) {
-            const nextArgs = {
-              ...lastBootArgs,
-              bootProfile: activeProfile,
-              bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
-              bootOptsJson,
-            };
-            result = await bootStandaloneOnKernel(activeProfile, nextArgs, { expectVolumeClaim });
-          } else {
-            if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) {
-              throw Object.assign(
-                new Error('Kernel cmdline override requires cross-origin isolation.'),
-                { errno: 'EOPNOTSUPP' },
-              );
-            }
-            const rawEntry = typeof args.bootEntry === 'string' ? args.bootEntry.trim() : '';
-            if (rawEntry.startsWith('cloud:')) {
-              throw Object.assign(
-                new Error('Cloud ESP boot entries cannot be written to local /boot/loader/oneshot.'),
-                { errno: 'EOPNOTSUPP' },
-              );
-            }
-            await syncLocalOneshotBeforeClose(rawEntry ? stripLocalPrefix(rawEntry) : '');
-            await ensureClosedForReboot();
-            pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
-            runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
-              store,
-              JSON.stringify(activeProfile),
-              lastBootArgs.initramfsJson,
-              lastBootArgs.rootTemplateJson,
-              lastBootArgs.baseJson,
-              lastBootArgs.extensionsJson ?? [],
-              lastBootArgs.trustText ?? undefined,
-              lastBootArgs.kernelText ?? undefined,
-              lastBootArgs.kernelSigText ?? undefined,
-              lastBootArgs.releaseText ?? undefined,
-              false,
-              lastBootArgs.releaseSigText ?? undefined,
-              lastBootArgs.initramfsDescText ?? undefined,
-              lastBootArgs.initramfsSigText ?? undefined,
-            );
-            pendingLocalOneshotEntry = null;
-            result = {
-              status: runtime.status(),
-              bootHealthy: false,
-              pagerStats: pager.stats(),
-            };
-          }
-          updatePendingVolumeClaim(activeProfile, result?.status);
-          lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
           break;
         }
         case 'exec': {

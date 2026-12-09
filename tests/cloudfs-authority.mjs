@@ -997,3 +997,98 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
     /older version|not migrated/i,
   );
 });
+
+test('R9-R1 / R8-H1: POST /api/cloud/catalog/verify-backing pre-body HTTP gate admits explicit volume_ids and rejects narrow pins before JSON parsing', async t => {
+  const mf = new Miniflare(makeWorkerConfig('catalog-verify-backing-gate', {
+    extraExports: { Machine: { type: 'durable-object', storage: 'sqlite' } },
+    extraEnv: { MACHINE: { type: 'durable-object', worker: 'catalog-verify-backing-gate', exportName: 'Machine' } },
+  }));
+  t.after(() => mf.dispose());
+  const namespace = await mf.getDurableObjectNamespace('AUTHORITY');
+  const authority = namespace.get(namespace.idFromName('filesystem'));
+  await authority.fetch('https://authority/api/sys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '22' },
+    body: '{"calls":["getcreds"]}',
+  });
+  const sql = await mf.unsafeGetDurableObjectStorage('catalog-verify-backing-gate', 'OsAuthority', { name: 'filesystem' });
+  const now = Math.floor(Date.now() / 1000);
+  const expires = now + 300;
+  const sessionToken = randomBytes(32).toString('hex');
+  const sessionKey = createHash('sha384').update(sessionToken).digest('base64url');
+  await sql.exec(
+    'INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, 0)',
+    sessionKey, 0, expires,
+  );
+  const cookie = `os_session=${sessionToken}`;
+  const instId = `inst-vb-${randomUUID()}`;
+  const hostProof = randomBytes(32).toString('hex');
+  const attachRes = await mf.dispatchFetch(`${ORIGIN}/api/service-auth`, {
+    method: 'POST',
+    headers: { Origin: ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      attach_instance: { instance: { instance: instId, host: 'vb-gate' }, host_proof: hostProof },
+    }),
+  });
+  assert.equal(attachRes.status, 200, await attachRes.text());
+
+  const insertBrowserCred = async (scope, { volumePinRestricted = false } = {}) => {
+    const token = randomBytes(32).toString('hex');
+    const hash = createHash('sha384').update(token).digest('base64url');
+    const placement = JSON.stringify({
+      kind: 'browser',
+      instance_id: instId,
+      cgroup: '/user.slice',
+      scope,
+      volume_pin_restricted: volumePinRestricted,
+      pin_provenance_v2: true,
+    });
+    await sql.exec(
+      'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
+      hash, `session.${sessionKey}`, 0, 0, 0, '[0]', 18, now, `session.${sessionKey}`, expires, placement,
+    );
+    return token;
+  };
+
+  // Unauthenticated request fails pre-body with 401 before JSON parsing.
+  const unauth = await edgePostRaw(mf, '/api/cloud/catalog/verify-backing', '{not-json');
+  assert.equal(unauth.status, 401, unauth.text);
+
+  // Eligible explicit positive `volume_ids` desktop token (`volumes: true`, no ns/sr pin, not
+  // `volume_pin_restricted`) passes the pre-body HTTP gate and hits JSON parsing (`400`).
+  const explicitVolTok = await insertBrowserCred({
+    cloud_fs: true,
+    registry_push: true,
+    volumes: true,
+    volume_ids: ['vol-allowed'],
+  });
+  const okVol = await edgePostRaw(mf, '/api/cloud/catalog/verify-backing', '{not-json', {
+    'X-Process-Token': explicitVolTok,
+    'X-OS-Instance': instId,
+  });
+  assert.equal(okVol.status, 400, `explicit volume_ids token must pass pre-body gate to 400 parse error: ${okVol.text}`);
+
+  // Unpinned stripped `CloudControl` token (`volumes: false, volume_ids: []`) also passes to `400`.
+  const ctrlTok = await insertBrowserCred({ cloud_fs: true, volumes: false, volume_ids: [] });
+  const okCtrl = await edgePostRaw(mf, '/api/cloud/catalog/verify-backing', '{not-json', {
+    'X-Process-Token': ctrlTok,
+    'X-OS-Instance': instId,
+  });
+  assert.equal(okCtrl.status, 400, `unpinned CloudControl token must pass pre-body gate: ${okCtrl.text}`);
+
+  // Narrow / restricted / malformed / read-only pins MUST fail pre-body with `403` before parsing.
+  for (const [label, scope, opts] of [
+    ['namespace_id pin', { cloud_fs: true, registry_push: true, volumes: true, volume_ids: ['vol-allowed'], namespace_id: 'ns:acme:default' }, {}],
+    ['sysroot_id pin', { cloud_fs: true, registry_push: true, volumes: true, volume_ids: ['vol-allowed'], sysroot_id: 'sr:acme:default:src' }, {}],
+    ['volume_pin_restricted', { cloud_fs: true, registry_push: true, volumes: true, volume_ids: ['vol-allowed'] }, { volumePinRestricted: true }],
+    ['volumes=false with volume_ids', { cloud_fs: true, registry_push: true, volumes: false, volume_ids: ['vol-allowed'] }, {}],
+    ['sysroot_ro', { cloud_fs: true, registry_push: true, volumes: true, volume_ids: ['vol-allowed'], sysroot_ro: true }, {}],
+  ]) {
+    const tok = await insertBrowserCred(scope, opts);
+    const res = await edgePostRaw(mf, '/api/cloud/catalog/verify-backing', '{not-json', {
+      'X-Process-Token': tok,
+      'X-OS-Instance': instId,
+    });
+    assert.equal(res.status, 403, `R9-R1 (${label}) must fail pre-body with 403 before JSON parse: ${res.text}`);
+  }
+});

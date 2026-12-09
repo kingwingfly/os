@@ -13366,5 +13366,66 @@ pub(super) mod tests {
         assert!(!caller_allows_verify_backing_pre_body(&probe));
         probe.scope.as_mut().unwrap().sysroot_ro = false;
         assert!(caller_allows_verify_backing_pre_body(&probe));
+
+        // R9-R1: Exercise real `resolve_api_caller_checked` SQLite resolution feeding
+        // `caller_allows_verify_backing_pre_body` (full Worker HTTP dispatch of `handle_top_route`
+        // requires WASM-only `worker::{Request,Env,State}` and is tested end-to-end against the
+        // compiled Worker bundle in `tests/cloudfs-authority.mjs` + live `phase3-catalog-and-boot`).
+        let sess_key = auth::token_hash("r9-r1-verify-backing-sess");
+        let sess_ns = format!("session.{sess_key}");
+        let now_ts = auth::now();
+        let exp_ts = now_ts + 3600;
+        db.run(
+            "INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, 0)",
+            vec![text(&sess_key), int(alice.uid as i64), int(exp_ts)],
+        );
+        let mut insert_and_check = |raw_tok: &str, scope: &RemoteScope, volume_pin_restricted: bool| {
+            let placement = serde_json::json!({
+                "kind": "browser",
+                "instance_id": "inst-r9r1",
+                "cgroup": "/user.slice",
+                "scope": scope,
+                "volume_pin_restricted": volume_pin_restricted,
+                "pin_provenance_v2": true,
+            })
+            .to_string();
+            db.run(
+                "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, cloud_access) \
+                 VALUES(?, ?, 0, ?, ?, '[]', 18, ?, ?, ?, ?, 1)",
+                vec![
+                    text(&auth::token_hash(raw_tok)),
+                    text(&sess_ns),
+                    int(alice.uid as i64),
+                    int(alice.uid as i64),
+                    int(now_ts),
+                    text(&sess_ns),
+                    int(exp_ts),
+                    text(&placement),
+                ],
+            );
+            let resolved = resolve_api_caller_checked(
+                &db,
+                Some(raw_tok),
+                Some("inst-r9r1"),
+                None,
+                None,
+                None,
+            )
+            .expect("credential resolves cleanly")
+            .expect("resolved ApiCaller");
+            caller_allows_verify_backing_pre_body(&resolved)
+        };
+        let explicit_scope = probe.scope.clone().unwrap();
+        assert!(insert_and_check("r9r1-explicit-vol", &explicit_scope, false));
+        assert!(!insert_and_check("r9r1-restricted-vol", &explicit_scope, true));
+        let mut ns_scope = explicit_scope.clone();
+        ns_scope.namespace_id = Some("ns:acme:default".into());
+        assert!(!insert_and_check("r9r1-ns-pin", &ns_scope, false));
+        let mut sr_scope = explicit_scope.clone();
+        sr_scope.sysroot_id = Some("sr:acme:default:src".into());
+        assert!(!insert_and_check("r9r1-sr-pin", &sr_scope, false));
+        let mut inactive_scope = explicit_scope;
+        inactive_scope.volumes = false;
+        assert!(!insert_and_check("r9r1-inactive-vol", &inactive_scope, false));
     }
 }

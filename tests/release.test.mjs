@@ -6616,6 +6616,9 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     initialProfile,
     onClaimHook = null,
     onCloseHook = null,
+    onOneshotWriteHook = null,
+    onOneshotUnlinkHook = null,
+    onTrustVerifyHook = null,
     search = '?standalone=1',
     consoleObj = console,
   }) => {
@@ -6644,6 +6647,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     const bootLog = [];
     const rpcLog = [];
     const closeLog = [];
+    const oneshotOps = [];
     const windowListeners = new Map();
     const directWaiters = new Map();
     let directSeq = 1;
@@ -6750,10 +6754,16 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
             return { entries: [{ id: 'os-local.conf', qualified_id: 'local:os-local.conf', title: 'Local', options: ['root=cowfs:UUID=auto', 'rw'] }], loader: { timeout: { seconds: 0 } } };
           },
           async exec_command() { dataCallCount += 1; return { code: 0, output: '' }; },
-          async write_file(path, bytes) {
+          async write_file(path, bytes, _mode, sudo) {
             if (closed) throw new Error('EBADF: runtime already closed');
             if (path === '/boot/loader/oneshot') {
-              espOneshot = new TextDecoder().decode(bytes).trim();
+              if (sudo !== true) {
+                throw Object.assign(new Error('EACCES: /boot/loader/oneshot requires sudo'), { errno: 'EACCES' });
+              }
+              const entry = new TextDecoder().decode(bytes).trim();
+              if (onOneshotWriteHook) await onOneshotWriteHook(entry, sudo);
+              oneshotOps.push({ op: 'write', entry, sudo });
+              espOneshot = entry;
               return bytes.length;
             }
             dataCallCount += 1;
@@ -6768,8 +6778,13 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
             return v;
           },
           async mkdir() { dataCallCount += 1; },
-          async unlink(path) {
+          async unlink(path, sudo) {
             if (path === '/boot/loader/oneshot') {
+              if (sudo !== true) {
+                throw Object.assign(new Error('EACCES: /boot/loader/oneshot unlink requires sudo'), { errno: 'EACCES' });
+              }
+              if (onOneshotUnlinkHook) await onOneshotUnlinkHook(sudo);
+              oneshotOps.push({ op: 'unlink', sudo });
               espOneshot = null;
               return;
             }
@@ -6816,6 +6831,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         };
       },
       async verifyInstalledOffline() {
+        if (onTrustVerifyHook) await onTrustVerifyHook();
         return {
           trustText: '{}',
           manifestText: '{}',
@@ -6943,6 +6959,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       bootLog,
       rpcLog,
       closeLog,
+      oneshotOps,
       volumes,
       activeLeases,
       events,
@@ -7143,10 +7160,26 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       assert.equal(menuEnv.volumes.get(unclaimedUuid).size, 0, 'R6-H18 menu: 0 writes may land on unclaimed candidate');
 
       // Recovery: once IndexedDB recovers, a subsequent menu reboot succeeds cleanly.
+      // Phase 3 R9 (`R9-W1`): When non-isolated runtime was already cleanly closed after consuming
+      // `/boot/loader/oneshot`, requesting a named entry MUST fail closed with `EBUSY` instead of
+      // silently booting default; recover with default (`''`), then named reboot honors `os-alt.conf`.
       failMenuClaim = false;
       failMenuClose = false;
+      if (!isolated && !throwOnClose) {
+        await assert.rejects(
+          () => menuEnv.api.rebootWithBootEntry('local:os-alt.conf'),
+          err => err?.errno === 'EBUSY',
+          'R9-W1: non-isolated named reboot while cleanly closed must reject EBUSY',
+        );
+        const defaultRecovered = await menuEnv.api.rebootWithBootEntry('');
+        assert.equal(defaultRecovered.status.stage, 'stage2');
+        assert.equal(menuEnv.bootLog.at(-1).oneshot, null);
+      }
       const recovered = await menuEnv.api.rebootWithBootEntry('local:os-alt.conf');
       assert.equal(recovered.status.stage, 'stage2');
+      if (!isolated) {
+        assert.equal(menuEnv.bootLog.at(-1).oneshot, 'os-alt.conf');
+      }
       await menuEnv.api.writeFile('/etc/recovered', 'ok');
       assert.equal(await menuEnv.api.readText('/etc/recovered'), 'ok');
     }
@@ -7514,5 +7547,161 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     await closeP;
     await assert.rejects(() => staleBootP, err => err?.errno === 'EBUSY');
     assert.equal(raceEnv.bootLog.length, 1, 'R8-H6 race: must NOT boot default after runtime closed pre-oneshot');
+
+    // (f3) R9-W1: If `close_clean_with_prune` completes *during* `refreshStandaloneTrustForReboot`
+    //      (or beforehand), leaving `runtime`, `inFlightClosePromise`, and `pendingLocalOneshotEntry`
+    //      all `null`, named `reboot_with_boot_entry` MUST fail closed with `EBUSY` instead of
+    //      silently booting default, while empty-entry default boot still succeeds.
+    const trustEntered = deferred();
+    const trustGate = deferred();
+    let pauseTrust = true;
+    const trustRaceEnv = launchStandalonePair({
+      isolated: false,
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w1', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      onTrustVerifyHook: async () => {
+        if (!pauseTrust) return;
+        pauseTrust = false;
+        trustEntered.resolve();
+        await trustGate.promise;
+      },
+    });
+    await trustRaceEnv.api.ready;
+    const duringTrustP = trustRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' });
+    await trustEntered.promise;
+    const closedDuringTrust = await trustRaceEnv.callWorkerDirect('close_clean_with_prune', {});
+    assert.equal(closedDuringTrust.closed, true);
+    trustGate.resolve();
+    await assert.rejects(() => duringTrustP, err => err?.errno === 'EBUSY');
+    assert.equal(trustRaceEnv.bootLog.length, 1, 'R9-W1: close during trust refresh must NOT silently boot default');
+    await assert.rejects(
+      () => trustRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' }),
+      err => err?.errno === 'EBUSY',
+      'R9-W1: named reboot after completed clean close must fail closed with EBUSY',
+    );
+    assert.equal(trustRaceEnv.bootLog.length, 1);
+    await trustRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: '' });
+    assert.equal(trustRaceEnv.bootLog.length, 2);
+    assert.equal(trustRaceEnv.bootLog[1].oneshot, null);
+
+    // (f4) R9-W2: Worker serializes `boot` / `reboot_with_profile` / `reboot_with_boot_entry`
+    //      synchronously before any `await`, rejecting duplicate named reboots and overlapping
+    //      conflicting oneshot writes with `EBUSY`, and releasing the guard in `finally`.
+    const dupCloseEntered = deferred();
+    const dupCloseGate = deferred();
+    let holdDupClose = true;
+    const dupEnv = launchStandalonePair({
+      isolated: false,
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-dup', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      onCloseHook: async () => {
+        if (holdDupClose) {
+          holdDupClose = false;
+          dupCloseEntered.resolve();
+          await dupCloseGate.promise;
+        }
+        return { closed: true, pruned: false };
+      },
+    });
+    await dupEnv.api.ready;
+    const dupFirstP = dupEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' });
+    await dupCloseEntered.promise;
+    await assert.rejects(
+      () => dupEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' }),
+      err => err?.errno === 'EBUSY',
+      'R9-W2: duplicate concurrent named reboot must fail with EBUSY',
+    );
+    dupCloseGate.resolve();
+    await dupFirstP;
+    assert.equal(dupEnv.bootLog.length, 2, 'R9-W2: must boot exactly once for overlapping duplicate requests');
+    assert.equal(dupEnv.bootLog[1].oneshot, 'second.conf');
+
+    const writeEntered = deferred();
+    const writeGate = deferred();
+    let delayFirstWrite = true;
+    let failNextTrust = false;
+    const writeRaceEnv = launchStandalonePair({
+      isolated: false,
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      onOneshotWriteHook: async entry => {
+        if (delayFirstWrite && entry === 'first.conf') {
+          delayFirstWrite = false;
+          writeEntered.resolve();
+          await writeGate.promise;
+        }
+      },
+      onTrustVerifyHook: async () => {
+        if (failNextTrust) {
+          failNextTrust = false;
+          throw Object.assign(new Error('trust retired'), { errno: 'EACCES' });
+        }
+      },
+    });
+    await writeRaceEnv.api.ready;
+    const slowFirstP = writeRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:first.conf' });
+    await writeEntered.promise;
+    await assert.rejects(
+      () => writeRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' }),
+      err => err?.errno === 'EBUSY',
+      'R9-W2: conflicting reboot during delayed oneshot write must fail with EBUSY before writing',
+    );
+    await assert.rejects(
+      () => writeRaceEnv.callWorkerDirect('reboot_with_profile', {
+        bootProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      }),
+      err => err?.errno === 'EBUSY',
+      'R9-W2: concurrent reboot_with_profile must also fail with EBUSY',
+    );
+    writeGate.resolve();
+    await slowFirstP;
+    assert.deepEqual(
+      writeRaceEnv.oneshotOps,
+      [{ op: 'write', entry: 'first.conf', sudo: true }],
+      'R9-W2: rejected concurrent reboot must never issue a conflicting oneshot write',
+    );
+    assert.equal(writeRaceEnv.bootLog[1].oneshot, 'first.conf');
+    // Throwing trust refresh must release `rebootInFlight` so follow-up reboot succeeds.
+    failNextTrust = true;
+    await assert.rejects(
+      () => writeRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' }),
+      err => err?.errno === 'EACCES',
+    );
+    await writeRaceEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' });
+    assert.equal(writeRaceEnv.bootLog[2].oneshot, 'second.conf');
+
+    // (f5) R9-W3: Empty-entry cleanup across `reboot_with_boot_entry('')`, `reboot_with_profile`,
+    //      and `boot` passes `sudo === true` to `unlink('/boot/loader/oneshot', true)`.
+    const sudoProfile = { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w3', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false };
+    let failCloseSudo = false;
+    const sudoEnv = launchStandalonePair({
+      isolated: false,
+      initialProfile: sudoProfile,
+      onCloseHook: async () => {
+        if (failCloseSudo) {
+          failCloseSudo = false;
+          return { closed: false, reason: 'busy' };
+        }
+        return { closed: true, pruned: false };
+      },
+    });
+    await sudoEnv.api.ready;
+    const origBootArgs = sudoEnv.rpcLog.find(r => r.cmd === 'boot').args;
+    for (const [label, retryFn] of [
+      ['reboot_with_boot_entry("")', () => sudoEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: '' })],
+      ['reboot_with_profile', () => sudoEnv.callWorkerDirect('reboot_with_profile', { bootProfile: sudoProfile })],
+      ['boot', () => sudoEnv.callWorkerDirect('boot', origBootArgs)],
+    ]) {
+      failCloseSudo = true;
+      await assert.rejects(
+        () => sudoEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:stale-sudo.conf' }),
+        err => err?.errno === 'EBUSY',
+      );
+      const beforeOps = sudoEnv.oneshotOps.length;
+      await retryFn();
+      assert.deepEqual(
+        sudoEnv.oneshotOps.slice(beforeOps),
+        [{ op: 'unlink', sudo: true }],
+        `R9-W3 (${label}): must call unlink('/boot/loader/oneshot', true) with sudo=true`,
+      );
+      assert.equal(sudoEnv.bootLog.at(-1).oneshot, null, `R9-W3 (${label}): must boot default after unlink`);
+    }
   });
 });
