@@ -1184,12 +1184,12 @@ impl Kernel {
         };
         if needs_begin {
             let groups: Vec<u32> = identity.groups.iter().copied().collect();
-            self.session_begin_core(
+            Box::pin(self.session_begin_core(
                 session_id.to_owned(),
                 identity.id,
                 identity.group,
                 groups,
-            )
+            ))
             .await?;
             // Re-verify login session did not rotate or shut down across the await.
             let still_active = {
@@ -1566,6 +1566,232 @@ mod tests {
                 Some(alice_sid.as_str())
             );
             assert_eq!(kernel.gui_session_helper_core(&alice_sid), Ok(helper_pid));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r5_e2e4_concurrent_homed_switch_session_begin_and_login_inspect_no_borrow_panic() {
+        let kernel = Kernel::new("boot-r5-e2e4", "inst-r5-e2e4").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        vfs::now_or_never(async {
+            for dir in [
+                "/etc",
+                "/home",
+                "/home/svcuser",
+                "/run",
+                "/run/user",
+                "/mnt",
+                "/mnt/local",
+                "/mnt/shared",
+                "/opt",
+                "/opt/private",
+            ] {
+                let _ = vfs
+                    .mkdirat(crate::INIT, vfs::StartAnchor::Root, dir, 0o755)
+                    .await;
+            }
+            // Seed minimal `/etc/{passwd,group,shadow}` so `local_switch_desktop_user` &
+            // `local_lock_status_with_homed` run the full VFS snapshot path.
+            for (path, content, mode) in [
+                ("/etc/passwd", kernel::accounts::DEFAULT_PASSWD, 0o644u16),
+                ("/etc/group", kernel::accounts::DEFAULT_GROUP, 0o644u16),
+                ("/etc/shadow", kernel::accounts::DEFAULT_SHADOW, 0o600u16),
+            ] {
+                let fd = vfs
+                    .openat(
+                        crate::INIT,
+                        vfs::StartAnchor::Root,
+                        path,
+                        abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                        mode,
+                    )
+                    .await
+                    .unwrap();
+                let _ = vfs.write(crate::INIT, fd, content.as_bytes()).await.unwrap();
+                let _ = vfs.close(crate::INIT, fd).await;
+            }
+
+            // Register an active `homed` user (`svcuser`, uid 60001) + mounted `/home/svcuser`.
+            let pw = "svc-homed-pass-r5";
+            let pw_hash = kernel::accounts::hash_password(pw, [0xCCu8; 16]);
+            let priv_rec = abi::homed::HomedPrivileged {
+                hashed_password: vec![pw_hash],
+            };
+            let priv_sha = image::digest(&abi::homed::encode_homed_privileged(&priv_rec).unwrap());
+            let rec = abi::homed::HomedRecord {
+                format: abi::homed::HOMED_RECORD_FORMAT.to_string(),
+                version: abi::homed::HOMED_RECORD_VERSION,
+                user_name: "svcuser".to_string(),
+                uid: 60_001,
+                gid: 60_001,
+                real_name: "Service User".to_string(),
+                home_directory: "/home/svcuser".to_string(),
+                shell: "/bin/sh".to_string(),
+                member_of: vec![],
+                environment: vec![],
+                quota_bytes: None,
+                storage: abi::homed::HomedStorage::Luks2 {
+                    image_path: "/home/svcuser.home".to_string(),
+                    luks_uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                    luks_cipher: abi::homed::HOMED_LUKS_CIPHER.to_string(),
+                    luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                },
+                pqc_pubkey_b64: None,
+                privileged_hash_sha384: priv_sha,
+                revision: 1,
+                last_change_usec: 1_735_000_000_000_000,
+            };
+            let signed = abi::homed::SignedHomedRecord {
+                record: rec,
+                signature: abi::homed::HomedSignature {
+                    alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.to_string(),
+                    signer_key_id: "a".repeat(96),
+                    sig_b64: image::b64url_encode(&[0u8; 4627]),
+                },
+                privileged: Some(priv_rec),
+            };
+            let home_mem = Rc::new(MemFs::new(
+                FsId("homed:svcuser".into()),
+                77,
+                60_001,
+                60_001,
+                0o700,
+                Box::new(|| (0, 0)),
+            ));
+            let home_backing = Rc::new(vfs::MountBacking::new(
+                home_mem.clone() as Rc<dyn Filesystem>,
+                vfs::FsType::TmpFs,
+            ));
+            let sys_ns = vfs.system_namespace();
+            let mnt_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &Cred::root(),
+                    Rc::clone(&home_backing),
+                    None,
+                    "/dev/mapper/home-svcuser",
+                    "/home/svcuser",
+                    vfs::MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        ..vfs::MountFlags::default()
+                    },
+                    abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let static_pw = kernel::accounts::parse_passwd(kernel::accounts::DEFAULT_PASSWD).unwrap();
+                let static_gr = kernel::accounts::parse_group(kernel::accounts::DEFAULT_GROUP).unwrap();
+                let rt = kernel.vfs_rt.borrow();
+                let mut hst = rt.homed_state.borrow_mut();
+                hst.registry
+                    .register_active(signed, &static_pw, &static_gr, "/home/svcuser")
+                    .unwrap();
+                hst.active_mounts.insert(
+                    "svcuser".to_string(),
+                    crate::homed_bridge::ActiveHomedMount {
+                        mount_point: "/home/svcuser".to_string(),
+                        mount_id: mnt_id,
+                        source_label: "/dev/mapper/home-svcuser".to_string(),
+                        mflags: vfs::MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..vfs::MountFlags::default()
+                        },
+                        locked_flags: abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV,
+                        backing: home_backing,
+                        mapper_name: Some("home-svcuser".to_string()),
+                        fs: crate::homed_bridge::ActiveHomedFs::Mem {
+                            fs: home_mem as Rc<dyn Filesystem>,
+                        },
+                    },
+                );
+                hst.mount_gen = hst.mount_gen.wrapping_add(1);
+            }
+
+            // Start in root session.
+            kernel.apply_account_update(crate::LocalAccount {
+                uid: 0,
+                gid: 0,
+                groups: vec![0],
+                user: "root".into(),
+                group: "root".into(),
+                home: "/root".into(),
+                shell: "/bin/sh".into(),
+                signed_in: true,
+            });
+            let root_sid = kernel.state.borrow().login_session.id.clone();
+            kernel
+                .session_begin_core(root_sid.clone(), 0, 0, vec![0])
+                .await
+                .unwrap();
+
+            // Concurrently run `local_switch_desktop_user("svcuser")` while polling
+            // `login_session` inspect and `local_lock_status_with_homed`, mirroring
+            // `svc-lifecycle-policies` (`switch_local_user` + `os:login-changed` + `loginSession()`).
+            let inspect_req = r#"{"op":"inspect"}"#;
+            let (switch_res, lock_res, inspect_res1) = futures_util::future::join3(
+                kernel.local_switch_desktop_user(&vfs, "svcuser", pw),
+                async {
+                    let (uid, user, homed) = {
+                        let st = kernel.state.borrow();
+                        let rt = kernel.vfs_rt.borrow();
+                        (
+                            st.account.uid,
+                            st.account.user.clone(),
+                            rt.homed_state.borrow().registry.clone(),
+                        )
+                    };
+                    crate::local_accounts::local_lock_status_with_homed(
+                        &vfs,
+                        uid,
+                        &user,
+                        Some(&homed),
+                    )
+                    .await
+                },
+                kernel.login_session_action(inspect_req, "tab-1"),
+            )
+            .await;
+            let switched = switch_res.expect("switch to active homed svcuser must succeed");
+            assert_eq!(switched.uid, 60_001);
+            assert!(lock_res.is_ok());
+            assert!(inspect_res1.is_ok());
+
+            let svc_sid = kernel.state.borrow().login_session.id.clone();
+            assert_ne!(svc_sid, root_sid);
+
+            // Race concurrent `session_begin_core` + `ensure_active_login_session_core` +
+            // `login_session_action(inspect)` for the newly rotated `svcuser` session.
+            let (b1, b2, e1, e2, i2) = futures_util::future::join5(
+                kernel.session_begin_core(svc_sid.clone(), 60_001, 60_001, vec![60_001]),
+                kernel.session_begin_core(svc_sid.clone(), 60_001, 60_001, vec![60_001]),
+                kernel.ensure_active_login_session_core(&svc_sid),
+                kernel.ensure_active_login_session_core(&svc_sid),
+                kernel.login_session_action(inspect_req, "tab-1"),
+            )
+            .await;
+            assert!(b1.is_ok(), "session_begin_core #1: {b1:?}");
+            assert!(b2.is_ok(), "session_begin_core #2: {b2:?}");
+            assert!(e1.is_ok(), "ensure_active_login_session_core #1: {e1:?}");
+            assert!(e2.is_ok(), "ensure_active_login_session_core #2: {e2:?}");
+            let view_str = i2.expect("login_session inspect must succeed");
+            let view: serde_json::Value = serde_json::from_str(&view_str).unwrap();
+            assert_eq!(view["uid"], 60_001);
+            assert_eq!(view["id"], svc_sid);
+
+            // Verify `/home/svcuser` was reconciled into the session mount namespace.
+            let helper_pid = kernel.gui_session_helper_core(&svc_sid).unwrap();
+            let sess_ns = vfs.process_namespace(helper_pid).unwrap();
+            let has_home = sess_ns
+                .borrow()
+                .mounts()
+                .values()
+                .any(|m| m.source == "/dev/mapper/home-svcuser");
+            assert!(has_home, "svcuser session namespace must mount /home/svcuser");
         })
         .unwrap();
     }

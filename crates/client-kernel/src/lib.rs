@@ -129,9 +129,50 @@ pub(crate) fn set_instance_oci_trust(
     });
 }
 
+/// Install a one-time `wasm32` panic hook that logs the full panic location and message to
+/// `console.error` via `js_sys` before WebAssembly traps with `unreachable`.
+#[cfg(target_arch = "wasm32")]
+fn install_wasm_panic_hook() {
+    use std::sync::Once;
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("[client-kernel panic] {info}");
+            if let Ok(console) = js_sys::Reflect::get(&js_sys::global(), &"console".into())
+                && let Ok(err_fn) = js_sys::Reflect::get(&console, &"error".into())
+                && let Some(func) = err_fn.dyn_ref::<js_sys::Function>()
+            {
+                let _ = func.call1(&console, &JsValue::from_str(&msg));
+            }
+        }));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_wasm_panic_hook() {}
+
+/// Log a non-fatal kernel warning (e.g. deferred VFS release flush error, `R4-L6`) cleanly to
+/// `console.warn` on `wasm32` (never silently discarding errors with `let _ = ...`).
+pub(crate) fn log_kernel_warn(msg: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Ok(console) = js_sys::Reflect::get(&js_sys::global(), &"console".into())
+            && let Ok(warn_fn) = js_sys::Reflect::get(&console, &"warn".into())
+            && let Some(func) = warn_fn.dyn_ref::<js_sys::Function>()
+        {
+            let _ = func.call1(&console, &JsValue::from_str(&format!("[client-kernel warn] {msg}")));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = msg;
+    }
+}
+
 /// Set the worker-wide production Trust v3 anchor used by OCI snapshot pulls and lazy OCI mounts.
 #[wasm_bindgen]
 pub fn set_boot_trust(trust_json: &str) -> Result<(), JsValue> {
+    install_wasm_panic_hook();
     let trust = image::Trust::parse(trust_json.as_bytes()).map_err(|e| {
         fail(Error::because(
             Errno::EINVAL,
@@ -2089,6 +2130,7 @@ impl Kernel {
     /// Create a fresh isolated client kernel instance (ZERO network RPCs).
     #[wasm_bindgen(constructor)]
     pub fn new(boot: &str, id: &str) -> Result<Kernel, JsValue> {
+        install_wasm_panic_hook();
         let now = now_secs();
         let instance_id = if !id.is_empty() && auth_v2::valid_id(id) {
             id.to_string()

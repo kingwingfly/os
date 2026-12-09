@@ -4832,19 +4832,96 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         };
 
-        if let Err(e) = pivot_stage1_mounts(
+        let now_sec = (self.clock_fn)().sec;
+        let locked_policy = self.boot_policy.get().cloned();
+        let active_crypt_set: std::collections::BTreeSet<String> = self
+            .dm_reg
+            .list_devices()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let allow_mkdir = self
+            .mounted_root
+            .as_ref()
+            .is_some_and(|info| !info.ephemeral_if_unmodified)
+            && !matches!(self.boot_profile.root, RootSpec::Snapshot { .. });
+        let tracked_mounts = RefCell::new(TrackedBootMounts::default());
+        let pre_overlay_ids = self.ext_state.borrow().overlay_mount_ids.clone();
+        let pre_overlay_backings = self.ext_state.borrow().overlay_backings.clone();
+        let pre_confext_merged = self.ext_state.borrow().stage2_confext_merged;
+        let pre_sysext_merged = self.ext_state.borrow().stage2_sysext_merged;
+        let pre_banners = RefCell::new(Vec::new());
+        let trust_opt = self
+            .release
+            .trust
+            .clone()
+            .or_else(crate::current_boot_trust);
+
+        // `R4-H1`: Mount policy-validated `/etc/fstab` entries (without swallowing mandatory
+        // fstab errors!) AND auto-merge mandatory Stage 2 extensions strictly INSIDE
+        // `before_promotion` (matching `cloud_session.rs`) so any failure aborts BEFORE `/`
+        // pivots and BEFORE Stage 1 tmpfs is reclaimed!
+        let pivot_res = pivot_stage1_mounts(
             &self.vfs,
             clean_newroot,
             expected_newroot_id,
             moves,
-            None,
-            async { Ok(()) },
+            Some(&tracked_mounts),
+            async {
+                let fstab_warnings =
+                    crate::linux_boot::mount_local_fstab_entries_with_policy_tracked(
+                        &self.vfs,
+                        allow_mkdir,
+                        locked_policy.as_ref(),
+                        &active_crypt_set,
+                        Some(&tracked_mounts),
+                    )
+                    .await?;
+                pre_banners.borrow_mut().extend(fstab_warnings);
+                let ext_res = Box::pin(crate::ext_bridge::auto_merge_stage2_extensions(
+                    &self.vfs,
+                    &self.ext_state,
+                    trust_opt,
+                    now_sec,
+                ))
+                .await;
+                {
+                    let st = self.ext_state.borrow();
+                    let mut tm = tracked_mounts.borrow_mut();
+                    for (hier, &id) in &st.overlay_mount_ids {
+                        if pre_overlay_ids.get(hier) != Some(&id) {
+                            tm.record(hier.clone(), vec![id]);
+                        }
+                    }
+                }
+                let ext_warnings = ext_res?;
+                pre_banners.borrow_mut().extend(ext_warnings);
+                Ok(())
+            },
         )
-        .await
-        {
+        .await;
+        if let Err(e) = pivot_res {
+            {
+                let sys_ns = self.vfs.system_namespace();
+                let ns_ref = sys_ns.borrow();
+                let mut st = self.ext_state.borrow_mut();
+                st.overlay_mount_ids.clear();
+                st.overlay_backings.clear();
+                for (hier, id) in pre_overlay_ids {
+                    if ns_ref.contains_mount(id) {
+                        st.overlay_mount_ids.insert(hier.clone(), id);
+                        if let Some(b) = pre_overlay_backings.get(&hier) {
+                            st.overlay_backings.insert(hier, Rc::clone(b));
+                        }
+                    }
+                }
+                st.stage2_confext_merged = pre_confext_merged;
+                st.stage2_sysext_merged = pre_sysext_merged;
+            }
             let _ = self.vfs.close(1, oldroot_fd).await;
             return Err(e.errno);
         }
+        self.banners.extend(pre_banners.into_inner());
 
         // Step 9: Recursively unlink every entry in Stage 1 `tmpfs` strictly bounded by `oldroot_dev`,
         // then close `oldroot_fd` so the Stage 1 `tmpfs` is freed completely.
@@ -4852,25 +4929,6 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         let _ = unlink_oldroot_recursive(&self.vfs, oldroot_fd, oldroot_dev, &mut reclaimed).await;
         let _ = self.vfs.close(1, oldroot_fd).await;
         self.stage1_reclaimed_entries = reclaimed;
-
-        // Mount policy-validated `/etc/fstab` entries (including any `/dev/mapper/var -> /var`
-        // supplied by an early Stage 1 `confext`!) and auto-merge Stage 2 extensions once `/var`
-        // is mounted (Phase 4 #135).
-        match crate::linux_boot::mount_local_fstab_entries(&self.vfs, false).await {
-            Ok(warnings) => self.banners.extend(warnings),
-            Err(e) => self.banners.push(format!("fstab mount error: {e}")),
-        }
-        let now_sec = (self.clock_fn)().sec;
-        // Phase 4 R2 (`H3`): Propagate mandatory `os.sysext=` / `os.confext=` selector errors fail-closed!
-        let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions(
-            &self.vfs,
-            &self.ext_state,
-            self.release.trust.clone().or_else(crate::current_boot_trust),
-            now_sec,
-        )
-        .await
-        .map_err(|e| e.errno)?;
-        self.banners.extend(ext_warnings);
 
         // Step 10: `execve` Stage 2 init, preserving PID 1, `started`, and `started_ticks` verbatim!
         self.vfs.exec_preserve(1).await?;

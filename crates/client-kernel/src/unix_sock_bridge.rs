@@ -1005,7 +1005,8 @@ impl Kernel {
                     }
                 }
                 InFlightFd::UnixSocket(recv_sock_id) => {
-                    match unix_sock.borrow().describe(pid, recv_sock_id) {
+                    let desc = unix_sock.borrow().describe(pid, recv_sock_id);
+                    match desc {
                         Ok(info) => {
                             installed_unix_socks.push(recv_sock_id);
                             installed_fds.push(json!({

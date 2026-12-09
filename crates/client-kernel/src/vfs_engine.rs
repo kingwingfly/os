@@ -3842,22 +3842,27 @@ impl Kernel {
         // fetches the asset URL, which would double-fetch and hide HTTP error JSON bodies.
         // Verified Release v2 compositions leave `usr_blob_paths` empty and always take the
         // chunk-verified `resolve_exec` + OPFS path below.
-        if !usr_blob_paths.is_empty() {
-            let st_res = self
-                .with_proc_scope(INIT, vfs.statat(INIT, StartAnchor::Root, init_path, true))
-                .await;
-            let usr_st_res = self
-                .with_proc_scope(INIT, vfs.statat(INIT, StartAnchor::Root, "/usr", true))
-                .await;
-            let fs_res = self
-                .with_proc_scope(INIT, vfs.statfs(INIT, StartAnchor::Root, init_path))
-                .await;
-            if let (Ok(st), Ok(usr_st), Ok(sfs)) = (st_res, usr_st_res, fs_res)
-                && st.dev == usr_st.dev
-                && st.kind() == abi::S_IFREG
-                && (st.mode & 0o111) != 0
-                && (sfs.flags & abi::contract::statfs_flags::ST_NOEXEC) == 0
-                && let Some(asset_url) = usr_blob_paths.get(&st.ino).cloned()
+        // LIVE E2E #1: unwrap unmodified lower-layer origin via `underlying_lower_origin` so
+        // unmodified `/usr/bin/*` binaries under `systemd.volatile=yes` or `sysext` `OverlayFs`
+        // keep their verified dev asset URL while volatile-modified or sysext-overridden binaries
+        // NEVER do!
+        if !usr_blob_paths.is_empty()
+            && let Ok(vfs::walk::WalkResult::Found { pin, entry, .. }) = self
+                .with_proc_scope(
+                    INIT,
+                    vfs.resolve_open(INIT, StartAnchor::Root, init_path, abi::O_PATH),
+                )
+                .await
+            && entry.metadata.file_type == abi::fs::FileType::File
+            && (entry.metadata.mode & 0o111) != 0
+            && !pin.effective_flags().noexec
+        {
+            let (origin_fs, origin_ino) = pin
+                .fs()
+                .underlying_lower_origin(entry.handle.node)
+                .unwrap_or((entry.handle.fs.clone(), entry.handle.node));
+            if origin_fs == usr_fs_id
+                && let Some(asset_url) = usr_blob_paths.get(&origin_ino.ino).cloned()
             {
                 return Ok(json!({
                     "asset": asset_url,
@@ -3871,8 +3876,13 @@ impl Kernel {
                 vfs.resolve_exec(INIT, init_path, vec![init_path.to_string()], None, false),
             )
             .await?;
-        if resolved.entry.handle.fs == usr_fs_id
-            && let Some(asset_url) = usr_blob_paths.get(&resolved.entry.handle.node.ino).cloned()
+        let (origin_fs, origin_ino) = resolved
+            .pin
+            .fs()
+            .underlying_lower_origin(resolved.entry.handle.node)
+            .unwrap_or((resolved.entry.handle.fs.clone(), resolved.entry.handle.node));
+        if origin_fs == usr_fs_id
+            && let Some(asset_url) = usr_blob_paths.get(&origin_ino.ino).cloned()
         {
             let _ = resolved.file.close().await;
             drain_releases(&vfs);
@@ -4717,14 +4727,13 @@ impl Kernel {
     }
 
     /// Reconcile a session's mount namespace against ALL currently active `homed` mounts and
-    /// `ext_state` hierarchy overlays (`R3-H7`), looping if either `mount_gen` counter advances
-    /// across awaits, and refreshing `baseline_mounts` so reconciled system mounts are never
-    /// misclassified as user mounts.
+    /// `ext_state` hierarchy overlays (`R3-H7` + `R4-M13`), propagating any mount/reconcile error
+    /// and returning `Errno::EAGAIN` if `mount_gen` fails to converge after 4 passes.
     async fn sync_active_homed_and_ext_mounts_on(
         &self,
         sess_ns: &Rc<RefCell<MountNamespace>>,
         session_id: Option<&str>,
-    ) {
+    ) -> Result<(), Errno> {
         let (vfs, homed_state, ext_state) = {
             let rt = self.vfs_rt.borrow();
             (
@@ -4736,6 +4745,7 @@ impl Kernel {
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
 
+        let mut converged = false;
         for _ in 0..4 {
             let gen_before = (homed_state.borrow().mount_gen, ext_state.borrow().mount_gen);
 
@@ -4761,31 +4771,31 @@ impl Kernel {
                     .values()
                     .any(|m| Rc::ptr_eq(&m.slot.backing, &backing));
                 if !already {
-                    let _ = vfs
-                        .mount_on_namespace(
-                            sess_ns,
-                            &root_cred,
-                            backing,
-                            None,
-                            &src_label,
-                            &mp,
-                            mflags,
-                            locked_flags,
-                            None,
-                        )
-                        .await;
+                    vfs.mount_on_namespace(
+                        sess_ns,
+                        &root_cred,
+                        backing,
+                        None,
+                        &src_label,
+                        &mp,
+                        mflags,
+                        locked_flags,
+                        None,
+                    )
+                    .await?;
                 }
             }
 
             // 2. Reconcile active/unmerged ext overlays (`/etc`, `/usr`, `/opt`) onto `sess_ns`.
             for hierarchy in ["/etc", "/usr", "/opt"] {
-                let _ = crate::ext_bridge::sync_hierarchy_overlay_to_namespace(
+                crate::ext_bridge::sync_hierarchy_overlay_to_namespace(
                     &vfs,
                     &ext_state,
                     sess_ns,
                     hierarchy,
                 )
-                .await;
+                .await
+                .map_err(|e| e.errno)?;
             }
 
             if let Some(sid) = session_id {
@@ -4803,9 +4813,14 @@ impl Kernel {
 
             let gen_after = (homed_state.borrow().mount_gen, ext_state.borrow().mount_gen);
             if gen_after == gen_before {
+                converged = true;
                 break;
             }
         }
+        if !converged {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(())
     }
 
     pub(crate) async fn session_begin_core(
@@ -4878,8 +4893,8 @@ impl Kernel {
             let vfs = self.vfs_rt.borrow().vfs.clone();
             Self::ensure_user_runtime_dir(&vfs, uid, gid).await;
             let _ = self.ensure_cloud_fs_mounted_on(&existing_mnt_ns).await;
-            self.sync_active_homed_and_ext_mounts_on(&existing_mnt_ns, Some(&session_id))
-                .await;
+            Box::pin(self.sync_active_homed_and_ext_mounts_on(&existing_mnt_ns, Some(&session_id)))
+                .await?;
             return Ok((ns_id, generation));
         }
 
@@ -4994,15 +5009,20 @@ impl Kernel {
             }
         };
         if let Some((ex_ns_id, ex_gen, ex_mnt_ns)) = raced_existing {
-            self.sync_active_homed_and_ext_mounts_on(&ex_mnt_ns, Some(&session_id))
-                .await;
+            Box::pin(self.sync_active_homed_and_ext_mounts_on(&ex_mnt_ns, Some(&session_id)))
+                .await?;
             return Ok((ex_ns_id, ex_gen));
         }
         // Re-check in case `cloud_sign_in`, `HOMED_IOC_ACTIVATE`, or `EXT_IOC_*` completed
-        // while awaiting setup above (`R3-H7`).
+        // while awaiting setup above (`R3-H7` + `R4-M13`). Roll back the new session entry if
+        // mount reconciliation fails or does not converge!
         let _ = self.ensure_cloud_fs_mounted_on(&sess_ns).await;
-        self.sync_active_homed_and_ext_mounts_on(&sess_ns, Some(&session_id))
-            .await;
+        if let Err(err) =
+            Box::pin(self.sync_active_homed_and_ext_mounts_on(&sess_ns, Some(&session_id))).await
+        {
+            self.session_end_core(session_id).await;
+            return Err(err);
+        }
         emit_mounts_changed(&session_id, 1);
         Ok((ns_id, 1u64))
     }
@@ -8580,7 +8600,7 @@ impl Kernel {
         let res = self
             .with_proc_scope(scope_pid, async move { vfs.close(pid, kfd).await })
             .await;
-        if res.is_ok()
+        let should_flush_stage1_releases = res.is_ok()
             && pid == INIT
             && self.vfs_rt.borrow().stage1_fs_weak.strong_count() > 0
             && self
@@ -8589,10 +8609,14 @@ impl Kernel {
                 .vfs
                 .system_namespace()
                 .borrow()
-                .is_root_switched()
-        {
+                .is_root_switched();
+        if should_flush_stage1_releases {
             let vfs = self.vfs_rt.borrow().vfs.clone();
-            let _ = vfs.releases().flush().await;
+            if let Err(err) = vfs.releases().flush().await {
+                let msg = format!("deferred VFS release flush failed on PID 1 close: {err:?}");
+                crate::log_kernel_warn(&msg);
+                self.vfs_rt.borrow_mut().banners.push(msg);
+            }
         }
         res.map_err(map_errno)
     }
@@ -8636,11 +8660,42 @@ impl Kernel {
         page_sudo: Option<bool>,
         page_session: Option<&str>,
     ) -> Result<JsValue, JsValue> {
+        let val = self
+            .proc_resolve_exec_scoped_value(
+                pid,
+                file,
+                argv_json,
+                path_env,
+                search_path,
+                page_sudo,
+                page_session,
+            )
+            .await
+            .map_err(|(errno, detail)| {
+                if detail.is_empty() {
+                    map_errno(errno)
+                } else {
+                    vfs_js_err(errno, detail)
+                }
+            })?;
+        json_to_js(&val)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proc_resolve_exec_scoped_value(
+        &self,
+        pid: u32,
+        file: String,
+        argv_json: String,
+        path_env: Option<String>,
+        search_path: bool,
+        page_sudo: Option<bool>,
+        page_session: Option<&str>,
+    ) -> Result<Value, (Errno, String)> {
         let argv: Vec<String> = if argv_json.is_empty() {
             Vec::new()
         } else {
-            serde_json::from_str(&argv_json)
-                .map_err(|e| vfs_js_err(Errno::EINVAL, e.to_string()))?
+            serde_json::from_str(&argv_json).map_err(|e| (Errno::EINVAL, e.to_string()))?
         };
         let (vfs, cloud_mount, usr_fs_id, usr_blob_paths) = {
             let rt = self.vfs_rt.borrow();
@@ -8659,7 +8714,7 @@ impl Kernel {
                     rt.sessions
                         .get(sid)
                         .map(|v| (sid.to_owned(), v.mnt_ns.clone()))
-                        .ok_or_else(|| map_errno(Errno::ESTALE))?,
+                        .ok_or_else(|| (Errno::ESTALE, String::new()))?,
                 )
             } else {
                 // Already-running processes keep their own MountNamespace and ProviderState liveness
@@ -8672,7 +8727,9 @@ impl Kernel {
             }
         };
         let chrooted = {
-            let fs_ctx = vfs.process_fs_context(pid).map_err(map_errno)?;
+            let fs_ctx = vfs
+                .process_fs_context(pid)
+                .map_err(|e| (e, String::new()))?;
             let ns_root = vfs
                 .process_namespace(pid)
                 .unwrap_or_else(|_| vfs.system_namespace())
@@ -8710,13 +8767,18 @@ impl Kernel {
                     .resolve_exec(pid, &file, argv, path_env.as_deref(), search_path)
                     .await?;
 
-                // Case 1: System `/usr` `ImageFs` (either at `/usr` or bind-mounted inside a `chroot`).
-                // Under Wave 4B, `/usr` is 100% local read-only `ImageFs` (never cloud), so local
-                // privilege-dropped or offline processes (`su`, guests) may always execute `/usr/bin/*`
-                // while `is_pid_cloud_denied` continues blocking `/mnt/cloud` and remote devices.
-                if resolved.entry.handle.fs == usr_fs_id
-                    && let Some(asset_url) =
-                        usr_blob_paths.get(&resolved.entry.handle.node.ino).cloned()
+                // Case 1: System `/usr` `ImageFs` (either directly mounted, bind-mounted inside a
+                // `chroot`, OR unmodified in the base lower layer of a `systemd.volatile=yes` or
+                // `sysext` `OverlayFs` — LIVE E2E #1!). Any binary copied up/created in a volatile
+                // upper (`underlying_lower_origin == None`) or overridden by a higher `sysext`
+                // layer (`origin_fs != usr_fs_id`) falls through to Case 2 (`local`, unverified).
+                let (origin_fs, origin_ino) = resolved
+                    .pin
+                    .fs()
+                    .underlying_lower_origin(resolved.entry.handle.node)
+                    .unwrap_or((resolved.entry.handle.fs.clone(), resolved.entry.handle.node));
+                if origin_fs == usr_fs_id
+                    && let Some(asset_url) = usr_blob_paths.get(&origin_ino.ino).cloned()
                 {
                     let canonical_usr_path = asset_url
                         .strip_suffix(".wasm")
@@ -8816,7 +8878,7 @@ impl Kernel {
                 })
             })
             .await
-            .map_err(map_errno)?;
+            .map_err(|e| (e, String::new()))?;
 
         let (
             resolved_path,
@@ -8828,7 +8890,7 @@ impl Kernel {
             provider_state,
             bytes,
         ) = match out {
-            ResolveOut::Immediate(val) => return json_to_js(&val),
+            ResolveOut::Immediate(val) => return Ok(val),
             ResolveOut::LocalWasm {
                 resolved_path,
                 argv,
@@ -8851,7 +8913,7 @@ impl Kernel {
         };
 
         if bytes.len() < 8 || !bytes.starts_with(b"\0asm") {
-            return Err(map_errno(Errno::ENOEXEC));
+            return Err((Errno::ENOEXEC, String::new()));
         }
         let off = bytes.len();
         let digest = image::digest(&bytes);
@@ -8873,7 +8935,7 @@ impl Kernel {
                     .get(sid)
                     .is_some_and(|s| Rc::ptr_eq(&s.mnt_ns, ns))
             {
-                return Err(map_errno(Errno::ESTALE));
+                return Err((Errno::ESTALE, String::new()));
             }
             let ticket = rt
                 .alloc_exec_ticket(CachedExecTicket {
@@ -8882,7 +8944,7 @@ impl Kernel {
                     mount_id,
                     provider: provider_state,
                 })
-                .map_err(map_errno)?;
+                .map_err(|e| (e, String::new()))?;
             (fs_cloud && proc_cloud, ticket)
         };
         let exec_path = if resolved_path.starts_with('/') {
@@ -8895,7 +8957,7 @@ impl Kernel {
             size: off as u64,
             cloud: cloud_allowed,
         };
-        json_to_js(&json!({
+        Ok(json!({
             "path": resolved_path,
             "argv": resolved_argv,
             "resolvedPath": resolved_path,
@@ -9406,11 +9468,15 @@ impl Kernel {
             async move { vfs.chroot(pid, &path).await }
         })
         .await?;
-        if pid == INIT
+        let should_flush_stage1_releases = pid == INIT
             && vfs.system_namespace().borrow().is_root_switched()
-            && self.vfs_rt.borrow().stage1_fs_weak.strong_count() > 0
+            && self.vfs_rt.borrow().stage1_fs_weak.strong_count() > 0;
+        if should_flush_stage1_releases
+            && let Err(err) = vfs.releases().flush().await
         {
-            let _ = vfs.releases().flush().await;
+            let msg = format!("deferred VFS release flush failed on PID 1 chroot: {err:?}");
+            crate::log_kernel_warn(&msg);
+            self.vfs_rt.borrow_mut().banners.push(msg);
         }
         Ok(())
     }
@@ -9614,15 +9680,32 @@ impl Kernel {
             // Require explicit non-default `sysroot=<id>` and positive `generation=<N>`.
             let sr_id = requested_sysroot.ok_or(Errno::EINVAL)?;
             let claim_gen = requested_generation.ok_or(Errno::EINVAL)?;
-            // `R3-H3` (`R2-B5` Client Cloud Mount Bypass): resolve `target` without following any
-            // symlinks relative to the caller's namespace root and enforce the non-overlay
-            // locked-base mount target policy BEFORE creating a driver or calling
-            // `vfs.mount_on_namespace`, preventing overmounts of `/etc/os-release` or shadowing of
-            // `/etc` and `/usr`!
+            // `R3-H3` + `R4-M12`: resolve `target` without following symlinks relative to the
+            // caller's namespace root AND enforce BOTH canonical path policy and handle-level
+            // `is_locked_base_handle` / `locked_base_paths_under` BEFORE creating a driver or
+            // calling `vfs.mount_on_namespace`, preventing overmounts of `/etc/os-release` or
+            // non-canonical mounts carrying inherited overlay locks!
             let effective_target = self
                 .with_proc_scope(pid, vfs.resolve_canonical_mount_target(pid, &target))
                 .await?;
-            if vfs::overlayfs::is_locked_base_mount_target(&effective_target) {
+            let (dst_pin, dst_entry) = match self
+                .with_proc_scope(
+                    pid,
+                    vfs.resolve_open(
+                        pid,
+                        StartAnchor::AtFdCwd,
+                        &target,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    ),
+                )
+                .await?
+            {
+                vfs::walk::WalkResult::Found { pin, entry, .. } => (pin, entry),
+                _ => return Err(Errno::ENOENT),
+            };
+            if vfs::overlayfs::is_locked_base_mount_target(&effective_target)
+                || dst_pin.fs().is_locked_base_handle(&dst_entry.handle)
+            {
                 return Err(Errno::EPERM);
             }
             let ns_switched = ns.borrow().is_root_switched();
@@ -9631,7 +9714,11 @@ impl Kernel {
                     effective_target.as_str(),
                     "/sysroot" | "/sysroot/usr" | "/usr"
                 ))
-                && vfs::overlayfs::target_shadows_locked_base_path(&effective_target)
+                && (vfs::overlayfs::target_shadows_locked_base_path(&effective_target)
+                    || !dst_pin
+                        .fs()
+                        .locked_base_paths_under(&dst_entry.handle)
+                        .is_empty())
             {
                 return Err(Errno::EPERM);
             }
@@ -9683,12 +9770,12 @@ impl Kernel {
             pid == INIT && (raw_flags & mount_flags::MS_MOVE) != 0 && target == "/";
         let target_is_var = target == "/var";
 
-        // `R3-H6` (`R2-H4` Client Residual): When PID 1 invokes `switch_root`'s `MS_MOVE` onto
-        // `"/"` while `/var` is already mounted on the candidate root, execute Stage 2 extension
-        // auto-merge BEFORE `vfs.mount(..., MS_MOVE)` pivots `sys_ns`! If a mandatory `os.sysext=`
-        // or `os.confext=` selector fails, return the error without setting `is_root_switched()`,
-        // keeping Stage 1 intact and `switch_root` cleanly retryable.
-        if move_onto_root
+        // `R3-H6` + `R4-H1`: When PID 1 invokes `switch_root`'s `MS_MOVE` onto `"/"` while `/var`
+        // is already mounted on the candidate root, execute Stage 2 extension auto-merge BEFORE
+        // pivoting `sys_ns`, and pin `cand_id` across the awaits via `move_mount_root_expected`
+        // so a mount change on `src` cannot pivot a different root than the one verified/merged!
+        let mut expected_root_move_id: Option<MountId> = None;
+        let should_pre_pivot_merge = move_onto_root
             && self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage1
             && !vfs.system_namespace().borrow().is_root_switched()
             && !self
@@ -9696,7 +9783,8 @@ impl Kernel {
                 .borrow()
                 .ext_state
                 .borrow()
-                .stage2_auto_merge_complete()
+                .stage2_auto_merge_complete();
+        if should_pre_pivot_merge
             && let Ok(vfs::walk::WalkResult::Found { pin, entry, .. }) = self
                 .with_proc_scope(
                     INIT,
@@ -9721,20 +9809,27 @@ impl Kernel {
                 });
                 (root_id, var_mounted)
             };
-            if cand_id != root_id && entry.handle.node == pin.root_node() && var_mounted_on_cand {
-                let (open_ref, open_entry) = self
-                    .with_proc_scope(
-                        INIT,
-                        vfs.open_file(
+            if cand_id != root_id && entry.handle.node == pin.root_node() {
+                expected_root_move_id = Some(cand_id);
+                if var_mounted_on_cand {
+                    let (open_ref, open_entry) = self
+                        .with_proc_scope(
                             INIT,
-                            StartAnchor::AtFdCwd,
-                            &src,
-                            abi::O_PATH | abi::O_DIRECTORY,
-                            0,
-                        ),
-                    )
-                    .await?;
-                if open_entry.handle.node == pin.root_node() {
+                            vfs.open_file(
+                                INIT,
+                                StartAnchor::AtFdCwd,
+                                &src,
+                                abi::O_PATH | abi::O_DIRECTORY,
+                                0,
+                            ),
+                        )
+                        .await?;
+                    if open_entry.handle.fs != *pin.fs().id()
+                        || open_entry.handle.node != pin.root_node()
+                    {
+                        let _ = open_ref.close().await;
+                        return Err(Errno::EACCES);
+                    }
                     struct RestoreInitRootGuard {
                         ctx: vfs::context::SharedFsContext,
                         prev_root: Option<vfs::context::PathAnchor>,
@@ -9770,17 +9865,19 @@ impl Kernel {
                         .boot_trust
                         .clone()
                         .or_else(crate::current_boot_trust);
-                    let merge_res = crate::ext_bridge::auto_merge_stage2_extensions_dynamic(
-                        &vfs_ref,
-                        &ext_state,
-                        &|| self.collect_extra_namespaces(&vfs_ref),
-                        boot_trust,
-                        crate::now_secs(),
+                    let merge_res = Box::pin(
+                        crate::ext_bridge::auto_merge_stage2_extensions_dynamic(
+                            &vfs_ref,
+                            &ext_state,
+                            &|| self.collect_extra_namespaces(&vfs_ref),
+                            boot_trust,
+                            crate::now_secs(),
+                        ),
                     )
                     .await;
 
                     // Restore PID 1's root anchor and close the temporary candidate `PathAnchor`
-                    // explicitly before `vfs.mount(..., MS_MOVE)` runs (or before propagating err).
+                    // explicitly before `move_mount_root_expected` runs (or before propagating err).
                     let tmp_anchor = {
                         let prev = root_guard
                             .prev_root
@@ -9797,32 +9894,51 @@ impl Kernel {
                     }
                     let live_nss = self.collect_extra_namespaces(&vfs_ref);
                     self.notify_namespaces_changed(&vfs_ref, &live_nss);
-                } else {
-                    let _ = open_ref.close().await;
                 }
             }
         }
 
         let vfs_for_mount = vfs.clone();
-        self.with_proc_scope(pid, async move {
-            vfs_for_mount
-                .mount(
-                    pid,
-                    &src,
-                    &target,
-                    fstype.as_deref(),
-                    raw_flags,
-                    data.as_deref(),
-                )
-                .await
-        })
-        .await?;
-        // `WEB-R3-P1-02` + `R2-H4` + `R3-H6`: transition `boot_stage` from `Stage1` -> `Stage2`
-        // strictly AFTER PID 1 completes the real `switch_root` root pivot (`MS_MOVE` onto `"/"`)
-        // AND NEVER while mandatory Stage 2 extension merges remain unexecuted (e.g. when `/var`
-        // is not yet mounted). When `/var` mounts after `switch_root` (`is_root_switched()`),
-        // run Stage 2 auto-merge regardless of whether `boot_stage` is still `Stage1` or `Stage2`
-        // and publish `Stage2` once mandatory merges succeed!
+        let track_var_ids = pid == INIT && remount_target.is_none() && target_is_var;
+        let mounted_var_ids: Vec<MountId> = self
+            .with_proc_scope(pid, async move {
+                if let Some(expected_id) = expected_root_move_id {
+                    vfs_for_mount
+                        .move_mount_root_expected(pid, &src, &target, raw_flags, Some(expected_id))
+                        .await
+                        .map(|_| Vec::new())
+                } else if track_var_ids {
+                    vfs_for_mount
+                        .mount_returning_ids(
+                            pid,
+                            &src,
+                            &target,
+                            fstype.as_deref(),
+                            raw_flags,
+                            data.as_deref(),
+                        )
+                        .await
+                } else {
+                    vfs_for_mount
+                        .mount(
+                            pid,
+                            &src,
+                            &target,
+                            fstype.as_deref(),
+                            raw_flags,
+                            data.as_deref(),
+                        )
+                        .await
+                        .map(|_| Vec::new())
+                }
+            })
+            .await?;
+        // `WEB-R3-P1-02` + `R2-H4` + `R3-H6` + `R4-M15`: transition `boot_stage` from `Stage1` ->
+        // `Stage2` strictly AFTER PID 1 completes the real `switch_root` root pivot (`MS_MOVE` onto
+        // `"/"`) AND NEVER while mandatory Stage 2 extension merges remain unexecuted (e.g. when
+        // `/var` is not yet mounted). When `/var` mounts after `switch_root` (`is_root_switched()`),
+        // run Stage 2 auto-merge and undo the newly mounted `/var` on failure so retrying
+        // `mount ... /var` never stacks duplicate mounts (`R4-M15`).
         if move_onto_root {
             let mut rt = self.vfs_rt.borrow_mut();
             if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
@@ -9834,9 +9950,7 @@ impl Kernel {
                     rt.boot_stage = crate::boot_stage::BootStage::Stage2;
                 }
             }
-        } else if pid == INIT
-            && remount_target.is_none()
-            && target_is_var
+        } else if track_var_ids
             && vfs.system_namespace().borrow().is_root_switched()
             && !self
                 .vfs_rt
@@ -9856,15 +9970,42 @@ impl Kernel {
                 .boot_trust
                 .clone()
                 .or_else(crate::current_boot_trust);
-            let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions_dynamic(
-                &vfs_ref,
-                &ext_state,
-                &|| self.collect_extra_namespaces(&vfs_ref),
-                boot_trust,
-                crate::now_secs(),
+            let merge_res = Box::pin(
+                crate::ext_bridge::auto_merge_stage2_extensions_dynamic(
+                    &vfs_ref,
+                    &ext_state,
+                    &|| self.collect_extra_namespaces(&vfs_ref),
+                    boot_trust,
+                    crate::now_secs(),
+                ),
             )
-            .await
-            .map_err(|e| e.errno)?;
+            .await;
+            let ext_warnings = match merge_res {
+                Ok(warnings) => warnings,
+                Err(e) => {
+                    // `R4-M15`: Undo the newly mounted `/var` so retrying `mount ... /var` does
+                    // not stack duplicate mounts.
+                    for mid in mounted_var_ids.into_iter().rev() {
+                        if let Err(um_e) = vfs_ref
+                            .umount2_expected(INIT, "/var", 0, Some(mid))
+                            .await
+                            && um_e != Errno::ENOENT
+                            && um_e != Errno::EINVAL
+                        {
+                            let _ = vfs_ref
+                                .umount2_expected(
+                                    INIT,
+                                    "/var",
+                                    abi::umount_flags::MNT_DETACH,
+                                    Some(mid),
+                                )
+                                .await;
+                        }
+                    }
+                    self.notify_ns_changed(ns_id);
+                    return Err(e.errno);
+                }
+            };
             if !ext_warnings.is_empty() {
                 self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
             }
@@ -10218,8 +10359,9 @@ impl Kernel {
                         };
                         let mut forward_cloud_dev = false;
                         let mut cloud_dev_denied: Option<Errno> = None;
+                        let cloud_signed_in = self.vfs_rt.borrow().cloud_mount.is_cloud_signed_in();
                         if let Some((dev_driver, parent_dir)) = server_dev_rdev
-                            && self.vfs_rt.borrow().cloud_mount.is_cloud_signed_in()
+                            && cloud_signed_in
                             && matches!(
                                 vfs.resolve_open(
                                     pid,
@@ -11052,7 +11194,7 @@ impl Kernel {
                     | Call::Groupadd { .. }
                     | Call::Groupmod { .. }
                     | Call::Groupdel { .. }) => {
-                        self.eval_local_account_call(vfs, pid, page_sid, page_sudo, acct)
+                        Box::pin(self.eval_local_account_call(vfs, pid, page_sid, page_sudo, acct))
                             .await
                     }
                     other => self.forward_server_call(pid, page_sudo, other).await,
@@ -11471,8 +11613,9 @@ impl Kernel {
             )
         {
             let mut combined: BTreeMap<String, Dirent> = BTreeMap::new();
-            if self.state.borrow().remote_attached
-                && self.vfs_rt.borrow().cloud_mount.is_cloud_signed_in()
+            let can_forward_fd = self.state.borrow().remote_attached
+                && self.vfs_rt.borrow().cloud_mount.is_cloud_signed_in();
+            if can_forward_fd
                 && let Ok(val) = self
                     .forward_server_call(
                         pid,
@@ -14113,9 +14256,11 @@ impl Kernel {
                 }
             };
         }
-        if let Ok(fds) = vfs.process_fds(pid)
-            && fds.borrow().get(raw_fd).is_ok()
-        {
+        let has_raw_fd = vfs
+            .process_fds(pid)
+            .ok()
+            .is_some_and(|fds| fds.borrow().get(raw_fd).is_ok());
+        if has_raw_fd {
             let scope_pid = self.scope_pid_for_kfd(pid, raw_fd)?;
             let offset = index.checked_mul(abi::INLINE_MAX).ok_or(Errno::EFBIG)?;
             let written = self
@@ -14209,10 +14354,10 @@ impl Kernel {
             return self.tun_ioctl(vfs, pid, raw_fd, request, arg).await;
         }
         if crate::ext_bridge::is_ext_ioctl(request) {
-            return self.ext_ioctl(vfs, pid, raw_fd, request, arg).await;
+            return Box::pin(self.ext_ioctl(vfs, pid, raw_fd, request, arg)).await;
         }
         if crate::homed_bridge::is_homed_ioctl(request) {
-            return self.homed_ioctl(vfs, pid, raw_fd, request, arg).await;
+            return Box::pin(self.homed_ioctl(vfs, pid, raw_fd, request, arg)).await;
         }
         if matches!(
             request,
@@ -16953,6 +17098,626 @@ mod l25c_ioctl_validation_tests {
                     .values()
                     .any(|m| Rc::ptr_eq(&m.slot.backing, &etc_ov_backing)),
                 "R3-H7: session_begin_core must reconcile active ext overlays into sess_ns"
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r5_e2e1_overlay_usr_exec_verifies_unmodified_lower_and_rejects_volatile_copyup() {
+        let kernel = Kernel::new("boot-r5-e2e1", "inst-r5-e2e1").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/usr", 0o755).await;
+
+            // Build a base `/usr` filesystem (representing immutable dev `ImageFs`) with two
+            // executable wasm stubs: `/usr/bin/compositor` and `/usr/bin/init`.
+            let base_usr_fs_id = FsId("image:usr-r5-e2e1".into());
+            let base_usr = Rc::new(MemFs::new(
+                base_usr_fs_id.clone(),
+                60,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let bin_dir = base_usr
+                .mkdir(&root_cred, &base_usr.root(), "bin", 0o755)
+                .await
+                .unwrap();
+            let wasm_stub = b"\0asm\x01\x00\x00\x00";
+            let mut wo = vfs::OpenOptions::new();
+            wo.write(true);
+            let (comp_entry, comp_open) = base_usr
+                .create(&root_cred, &bin_dir.handle, "compositor", 0o755, &wo)
+                .await
+                .unwrap();
+            base_usr
+                .write_at(&comp_open, wasm_stub, vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            base_usr.release(&comp_open).await.unwrap();
+            let (init_entry, init_open) = base_usr
+                .create(&root_cred, &bin_dir.handle, "init", 0o755, &wo)
+                .await
+                .unwrap();
+            base_usr
+                .write_at(&init_open, wasm_stub, vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            base_usr.release(&init_open).await.unwrap();
+
+            // Register `usr_fs_id` + `usr_blob_paths` matching unsigned dev mode!
+            {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                rt.usr_fs_id = base_usr_fs_id;
+                rt.usr_blob_paths.clear();
+                rt.usr_blob_paths.insert(
+                    comp_entry.handle.node.ino,
+                    "/usr/bin/compositor.wasm".to_string(),
+                );
+                rt.usr_blob_paths
+                    .insert(init_entry.handle.node.ino, "/usr/bin/init.wasm".to_string());
+            }
+
+            // Build a higher-priority `sysext` layer overriding ONLY `/usr/bin/exportd`, plus a
+            // volatile upper layer (`systemd.volatile=yes`) mounted as `OverlayFs` at `/usr`!
+            let sysext_usr = Rc::new(MemFs::new(
+                FsId("sysext:usr-r5-e2e1".into()),
+                61,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let ext_bin = sysext_usr
+                .mkdir(&root_cred, &sysext_usr.root(), "bin", 0o755)
+                .await
+                .unwrap();
+            let (_, ext_open) = sysext_usr
+                .create(&root_cred, &ext_bin.handle, "exportd", 0o755, &wo)
+                .await
+                .unwrap();
+            sysext_usr
+                .write_at(&ext_open, wasm_stub, vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            sysext_usr.release(&ext_open).await.unwrap();
+            // Even if `sysext` creates a file with the SAME inode number as `comp_entry`, its
+            // `origin_fs != usr_fs_id`, so it must NEVER inherit `usr_blob_paths`!
+            let vol_upper =
+                crate::ext_bridge::make_ephemeral_volatile_upper("usr-e2e1", Box::new(|| (1, 0)))
+                    .await
+                    .unwrap();
+            let (ov_backing, ov_flags, ov_locked) = crate::ext_bridge::build_hierarchy_overlay(
+                "/usr",
+                vec![
+                    vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&sysext_usr) as Rc<dyn Filesystem>,
+                        root: sysext_usr.root(),
+                        label: "sysext:/usr".to_string(),
+                    },
+                    vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                        root: base_usr.root(),
+                        label: "base:/usr".to_string(),
+                    },
+                ],
+                Some(vol_upper),
+            )
+            .unwrap();
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                ov_backing,
+                None,
+                "overlay",
+                "/usr",
+                ov_flags,
+                ov_locked,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 1. Unmodified `/usr/bin/init` and `/usr/bin/compositor` through `OverlayFs` MUST
+            //    resolve `asset = Some(...)` (and `local = null` -> `verified_service == Some(...)`)!
+            let init_res = kernel.resolve_init_exec("/usr/bin/init").await.unwrap();
+            assert_eq!(init_res["asset"], "/usr/bin/init.wasm");
+            let comp_res = kernel
+                .proc_resolve_exec_scoped_value(
+                    INIT,
+                    "/usr/bin/compositor".to_string(),
+                    "[]".to_string(),
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(comp_res["asset"], "/usr/bin/compositor.wasm");
+            assert!(comp_res["local"].is_null());
+
+            // 2. Higher-layer `sysext` binary `/usr/bin/exportd` MUST NOT get `asset`!
+            let ext_res = kernel
+                .proc_resolve_exec_scoped_value(
+                    INIT,
+                    "/usr/bin/exportd".to_string(),
+                    "[]".to_string(),
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(ext_res["asset"].is_null());
+            assert!(ext_res["local"].is_object());
+
+            // 3. Copy-up `/usr/bin/compositor` into the volatile upper by modifying it:
+            //    `underlying_lower_origin` returns `None`, so it MUST NEVER get `asset = Some(...)`!
+            let fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/usr/bin/compositor",
+                    abi::O_WRONLY | abi::O_TRUNC,
+                    0o755,
+                )
+                .await
+                .unwrap();
+            vfs.write(INIT, fd, b"\0asm\x01\x00\x00\x00\x00\x00")
+                .await
+                .unwrap();
+            vfs.close(INIT, fd).await.unwrap();
+
+            let mod_comp = kernel
+                .proc_resolve_exec_scoped_value(
+                    INIT,
+                    "/usr/bin/compositor".to_string(),
+                    "[]".to_string(),
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                mod_comp["asset"].is_null(),
+                "LIVE E2E #1: volatile-modified /usr/bin/compositor must NOT get verified asset URL"
+            );
+            assert!(mod_comp["local"].is_object());
+            let mod_init_via_comp = kernel
+                .resolve_init_exec("/usr/bin/compositor")
+                .await
+                .unwrap();
+            assert!(
+                mod_init_via_comp.get("asset").is_none(),
+                "LIVE E2E #1: resolve_init_exec must NOT return asset URL for volatile-modified binary"
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r5_m12_cloud_mount_rejects_handle_level_locked_base_paths_on_non_canonical_target() {
+        let kernel = Kernel::new("boot-r5-m12", "inst-r5-m12").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            kernel.state.borrow_mut().cloud_session = Some(crate::CloudSession {
+                cloud_user: "alice".to_string(),
+                cloud_uid: 1000,
+                cloud_gid: 1000,
+                cloud_groups: vec![1000],
+                local_uid: 1000,
+                login_generation: 1,
+                scope: abi::auth_v2::RemoteScope {
+                    cloud_fs: true,
+                    ..Default::default()
+                },
+                page_token: "tok-m12".to_string(),
+                signed_in_at: 1,
+                revoked: false,
+            });
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/mnt", 0o755).await;
+            let _ = vfs
+                .mkdirat(INIT, StartAnchor::Root, "/mnt/custom_etc", 0o755)
+                .await;
+
+            // Mount an `OverlayFs` carrying `/os-release` as a locked base path at a NON-canonical
+            // target `/mnt/custom_etc` (not matched by canonical path-string checks!).
+            let base_etc = Rc::new(MemFs::new(
+                FsId("mem:m12-etc".into()),
+                62,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut wo = vfs::OpenOptions::new();
+            wo.write(true);
+            let (_, f_open) = base_etc
+                .create(&root_cred, &base_etc.root(), "os-release", 0o644, &wo)
+                .await
+                .unwrap();
+            base_etc.release(&f_open).await.unwrap();
+            let (ov_backing, ov_flags, ov_locked) = crate::ext_bridge::build_hierarchy_overlay(
+                "/etc",
+                vec![vfs::overlayfs::OverlayLayer {
+                    fs: Rc::clone(&base_etc) as Rc<dyn Filesystem>,
+                    root: base_etc.root(),
+                    label: "base:/etc".to_string(),
+                }],
+                None,
+            )
+            .unwrap();
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                ov_backing,
+                None,
+                "overlay",
+                "/mnt/custom_etc",
+                ov_flags,
+                ov_locked,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let opts = Some("sysroot=sr_test_m12,generation=1".to_string());
+            for forbidden in ["/mnt/custom_etc", "/mnt/custom_etc/os-release"] {
+                let err = kernel
+                    .sys_mount_core(
+                        INIT,
+                        Some("cloud".to_string()),
+                        forbidden.to_string(),
+                        Some("cloud".to_string()),
+                        0,
+                        opts.clone(),
+                    )
+                    .await
+                    .expect_err(&format!(
+                        "R4-M12: mount -t cloud onto non-canonical locked handle {forbidden} must fail EPERM"
+                    ));
+                assert_eq!(err, Errno::EPERM);
+            }
+            assert!(kernel.vfs_rt.borrow().extra_cloud_mounts.is_empty());
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r5_m13_session_begin_propagates_reconcile_error_and_cleans_up_session() {
+        let kernel = Kernel::new("boot-r5-m13", "inst-r5-m13").unwrap();
+        now_or_never(async {
+            // Register an active homed mount targeting a nonexistent path `/home/missing_m13` so
+            // `sync_active_homed_and_ext_mounts_on` fails with `ENOENT`!
+            let homed_mem = Rc::new(MemFs::new(
+                FsId("mem:r5-m13-home".into()),
+                63,
+                60_001,
+                60_001,
+                0o700,
+                Box::new(|| (1, 0)),
+            ));
+            let homed_backing = Rc::new(MountBacking::new(
+                Rc::clone(&homed_mem) as Rc<dyn Filesystem>,
+                vfs::FsType::TmpFs,
+            ));
+            {
+                let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+                let mut st = homed_state.borrow_mut();
+                st.active_mounts.insert(
+                    "missing_m13".to_string(),
+                    crate::homed_bridge::ActiveHomedMount {
+                        mount_point: "/home/missing_m13".to_string(),
+                        mount_id: MountId(600),
+                        source_label: "mem".to_string(),
+                        mflags: MountFlags::default(),
+                        locked_flags: 0,
+                        backing: homed_backing,
+                        mapper_name: None,
+                        fs: crate::homed_bridge::ActiveHomedFs::Mem {
+                            fs: homed_mem as Rc<dyn Filesystem>,
+                        },
+                    },
+                );
+                st.mount_gen += 1;
+            }
+
+            let err = kernel
+                .session_begin_core("sid-m13-fail".to_string(), 1000, 1000, vec![1000])
+                .await
+                .expect_err("R4-M13: session_begin_core must propagate homed reconcile mount error");
+            assert_eq!(err, Errno::ENOENT);
+            assert!(
+                !kernel.vfs_rt.borrow().sessions.contains_key("sid-m13-fail"),
+                "R4-M13: failed new session must be torn down and not left partially reconciled"
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r5_m15_failed_deferred_var_merge_undoes_var_mount_so_retry_does_not_stack() {
+        let kernel = Kernel::new("boot-r5-m15", "inst-r5-m15").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+
+            // Pivot onto a Stage 2 root with `/var` directory NOT yet mounted, and configure a
+            // mandatory `os.sysext=missing-ext` selector so deferred `/var` merge fails!
+            let sr_fs = Rc::new(MemFs::new(
+                FsId("mem:r5-m15-root".into()),
+                64,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            sr_fs
+                .mkdir(&root_cred, &sr_fs.root(), "var", 0o755)
+                .await
+                .unwrap();
+            let sr_backing = Rc::new(MountBacking::new(sr_fs, vfs::FsType::TmpFs));
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                sr_backing,
+                None,
+                "sysroot",
+                "/sysroot",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            {
+                let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+                ext_state.borrow_mut().configure_boot(
+                    None,
+                    false,
+                    vec!["missing-mandatory-ext".to_string()],
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                );
+            }
+            kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+
+            // Pivot `/` via `switch_root` sequence (`MS_MOVE` onto `/`, then `chroot("/sysroot")`,
+            // pinned via `R4-H1`!). Because `/var` is not mounted yet, pivot succeeds while
+            // `boot_stage` stays `Stage1`.
+            vfs.chdir(INIT, "/sysroot").await.unwrap();
+            kernel
+                .sys_mount_core(
+                    INIT,
+                    Some(".".to_string()),
+                    "/".to_string(),
+                    None,
+                    mount_flags::MS_MOVE,
+                    None,
+                )
+                .await
+                .unwrap();
+            vfs.chroot(INIT, ".").await.unwrap();
+            vfs.chdir(INIT, "/").await.unwrap();
+            assert!(vfs.system_namespace().borrow().is_root_switched());
+            assert_eq!(
+                kernel.vfs_rt.borrow().boot_stage,
+                crate::boot_stage::BootStage::Stage1
+            );
+
+            // Attempt deferred `mount -t tmpfs tmpfs /var`: mandatory `missing-mandatory-ext` fails!
+            let err = kernel
+                .sys_mount_core(
+                    INIT,
+                    Some("var-tmpfs".to_string()),
+                    "/var".to_string(),
+                    Some("tmpfs".to_string()),
+                    0,
+                    None,
+                )
+                .await
+                .expect_err("R4-M15: mandatory Stage 2 extension failure must fail /var mount");
+            assert_ne!(err, Errno::ENOSYS);
+
+            // Verify `/var` was UNDONE (0 mounts attached at `/var`), so retrying NEVER stacks!
+            let var_mounts_after_fail = vfs
+                .system_namespace()
+                .borrow()
+                .mounts()
+                .values()
+                .filter(|m| {
+                    m.parent
+                        .as_ref()
+                        .is_some_and(|p| p.mp_name.as_deref() == Some("var"))
+                })
+                .count();
+            assert_eq!(
+                var_mounts_after_fail, 0,
+                "R4-M15: failed deferred /var merge must undo the newly mounted /var"
+            );
+
+            // Clear mandatory selector and retry `mount -t tmpfs tmpfs /var` -> mounts ONCE cleanly!
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .boot_sysext_selectors
+                .clear();
+            kernel
+                .sys_mount_core(
+                    INIT,
+                    Some("var-tmpfs".to_string()),
+                    "/var".to_string(),
+                    Some("tmpfs".to_string()),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let var_mounts_after_retry = vfs
+                .system_namespace()
+                .borrow()
+                .mounts()
+                .values()
+                .filter(|m| {
+                    m.parent
+                        .as_ref()
+                        .is_some_and(|p| p.mp_name.as_deref() == Some("var"))
+                })
+                .count();
+            assert_eq!(
+                var_mounts_after_retry, 1,
+                "R4-M15: retrying /var mount after rollback must leave exactly 1 /var mount"
+            );
+            assert_eq!(
+                kernel.vfs_rt.borrow().boot_stage,
+                crate::boot_stage::BootStage::Stage2
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r5_h1_move_onto_root_toctou_swapped_mount_rejected_eacces() {
+        use std::future::Future;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let kernel = Kernel::new("boot-r5-h1-toctou", "inst-r5-h1-toctou").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+        let op_lock = Rc::clone(&ext_state.borrow().op_lock);
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+
+            // Mount candidate root A at `/sysroot` with `/sysroot/var` mounted so pre-pivot
+            // Stage 2 merge acquires `op_lock`!
+            let cand_a = Rc::new(MemFs::new(
+                FsId("mem:r5-h1-cand-a".into()),
+                65,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            cand_a
+                .mkdir(&root_cred, &cand_a.root(), "var", 0o755)
+                .await
+                .unwrap();
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(cand_a, vfs::FsType::TmpFs)),
+                None,
+                "cand-a",
+                "/sysroot",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let var_a = Rc::new(MemFs::new(
+                FsId("mem:r5-h1-var-a".into()),
+                66,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(var_a, vfs::FsType::TmpFs)),
+                None,
+                "var-a",
+                "/sysroot/var",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+
+            // Hold `op_lock` so `sys_mount_core` suspends right after verifying `cand_a`!
+            let hold_guard = op_lock.lock().await;
+            let mut move_fut = Box::pin(kernel.sys_mount_core(
+                INIT,
+                Some("/sysroot".to_string()),
+                "/".to_string(),
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            ));
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(
+                matches!(move_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "sys_mount_core must suspend on op_lock after resolving cand_a"
+            );
+
+            // While suspended, swap `/sysroot` by overmounting a DIFFERENT root `cand_b`!
+            let cand_b = Rc::new(MemFs::new(
+                FsId("mem:r5-h1-cand-b".into()),
+                67,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(cand_b, vfs::FsType::TmpFs)),
+                None,
+                "cand-b",
+                "/sysroot",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            drop(hold_guard);
+
+            // Resume `sys_mount_core`: `move_mount_root_expected(..., Some(cand_a_id))` MUST
+            // reject the swapped root `cand_b` with `EACCES` without pivoting `/`!
+            let err = move_fut
+                .await
+                .expect_err("R4-H1: swapped /sysroot mount during pre-pivot await must fail EACCES");
+            assert_eq!(err, Errno::EACCES);
+            assert!(
+                !vfs.system_namespace().borrow().is_root_switched(),
+                "R4-H1: / must NOT be pivoted after candidate mount swap"
+            );
+            assert_eq!(
+                kernel.vfs_rt.borrow().boot_stage,
+                crate::boot_stage::BootStage::Stage1
             );
         })
         .expect("future ready");

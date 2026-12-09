@@ -186,6 +186,10 @@ pub struct ExtManagerState {
     pub(crate) overlay_mount_ids: BTreeMap<String, MountId>,
     /// Currently mounted overlay `MountBacking` keyed by hierarchy for rollback on swap failure.
     pub(crate) overlay_backings: BTreeMap<String, Rc<MountBacking>>,
+    /// Exact `FsId`s of every managed extension/volatile overlay created per hierarchy (`R4-H3`)
+    /// so `sync_hierarchy_overlay_to_namespace` NEVER detaches unrelated user/test `OverlayFs`
+    /// mounts!
+    pub(crate) managed_ext_fs_ids: BTreeMap<String, BTreeSet<FsId>>,
     /// Ephemeral `tmpfs` upperdirs created STRICTLY when `volatile_mode == true`.
     pub(crate) volatile_uppers: BTreeMap<String, OverlayUpper>,
     /// Active verified `sysext` layers (ordered lex-desc: highest precedence first).
@@ -231,6 +235,7 @@ impl ExtManagerState {
             base_layers: BTreeMap::new(),
             overlay_mount_ids: BTreeMap::new(),
             overlay_backings: BTreeMap::new(),
+            managed_ext_fs_ids: BTreeMap::new(),
             volatile_uppers: BTreeMap::new(),
             active_sysext: Vec::new(),
             active_confext: Vec::new(),
@@ -324,6 +329,10 @@ impl ExtManagerState {
         mount_id: MountId,
         backing: Rc<MountBacking>,
     ) {
+        self.managed_ext_fs_ids
+            .entry(hierarchy.to_string())
+            .or_default()
+            .insert(backing.fs.id().clone());
         self.overlay_mount_ids
             .insert(hierarchy.to_string(), mount_id);
         self.overlay_backings.insert(hierarchy.to_string(), backing);
@@ -2263,7 +2272,16 @@ pub(crate) async fn sync_hierarchy_overlay_to_namespace(
     sns: &Rc<RefCell<MountNamespace>>,
     hierarchy: &str,
 ) -> Result<(), Error> {
-    let desired = state.borrow().overlay_backings.get(hierarchy).cloned();
+    let (desired, managed_ids) = {
+        let st = state.borrow();
+        (
+            st.overlay_backings.get(hierarchy).cloned(),
+            st.managed_ext_fs_ids
+                .get(hierarchy)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
     let mut root_cred = Cred::root();
     root_cred.umask = 0;
 
@@ -2278,9 +2296,13 @@ pub(crate) async fn sync_hierarchy_overlay_to_namespace(
         }
     }
 
+    // `R4-H3`: Match ONLY overlays whose `FsId` was created and recorded by `ExtManagerState`
+    // for this hierarchy — NEVER arbitrary user/test `FsType::Overlay` mounts!
     let cur_overlay_backing = match find_mount_id_at_path(sns, &root_cred, hierarchy).await {
         Some(mid) => sns.borrow().entry(mid).and_then(|e| {
-            (e.slot.backing.fstype == FsType::Overlay).then(|| Rc::clone(&e.slot.backing))
+            (e.slot.backing.fstype == FsType::Overlay
+                && managed_ids.contains(e.slot.backing.fs.id()))
+            .then(|| Rc::clone(&e.slot.backing))
         }),
         None => None,
     };
@@ -2494,11 +2516,9 @@ async fn atomic_swap_hierarchy_overlay(
             {
                 Ok(new_id) => {
                     installed_new_id = Some(new_id);
-                    let mut st = state.borrow_mut();
-                    st.overlay_mount_ids.insert(hierarchy.to_string(), new_id);
-                    st.overlay_backings
-                        .insert(hierarchy.to_string(), Rc::clone(backing));
-                    st.mount_gen = st.mount_gen.wrapping_add(1);
+                    state
+                        .borrow_mut()
+                        .record_overlay_mount(hierarchy, new_id, Rc::clone(backing));
                     Ok(())
                 }
                 Err(e) => {
@@ -2522,11 +2542,11 @@ async fn atomic_swap_hierarchy_overlay(
                             .await
                         {
                             Ok(rb_id) => {
-                                let mut st = state.borrow_mut();
-                                st.overlay_mount_ids.insert(hierarchy.to_string(), rb_id);
-                                st.overlay_backings
-                                    .insert(hierarchy.to_string(), Rc::clone(prev_backing));
-                                st.mount_gen = st.mount_gen.wrapping_add(1);
+                                state.borrow_mut().record_overlay_mount(
+                                    hierarchy,
+                                    rb_id,
+                                    Rc::clone(prev_backing),
+                                );
                             }
                             Err(rb_e) => rollback_errs
                                 .push(format!("restore prior {hierarchy} overlay: {rb_e:?}")),
@@ -2595,11 +2615,11 @@ async fn atomic_swap_hierarchy_overlay(
                     .await
                 {
                     Ok(rb_id) => {
-                        let mut st = state.borrow_mut();
-                        st.overlay_mount_ids.insert(hierarchy.to_string(), rb_id);
-                        st.overlay_backings
-                            .insert(hierarchy.to_string(), Rc::clone(prev_backing));
-                        st.mount_gen = st.mount_gen.wrapping_add(1);
+                        state.borrow_mut().record_overlay_mount(
+                            hierarchy,
+                            rb_id,
+                            Rc::clone(prev_backing),
+                        );
                     }
                     Err(rb_e) => {
                         rollback_errs.push(format!("restore prior {hierarchy} overlay: {rb_e:?}"));
@@ -2730,11 +2750,9 @@ async fn atomic_swap_hierarchy_overlay(
                             .await
                         {
                             Ok(rb_id) => {
-                                let mut st = state.borrow_mut();
-                                st.overlay_mount_ids.insert(hierarchy.to_string(), rb_id);
-                                st.overlay_backings
-                                    .insert(hierarchy.to_string(), rb_b);
-                                st.mount_gen = st.mount_gen.wrapping_add(1);
+                                state
+                                    .borrow_mut()
+                                    .record_overlay_mount(hierarchy, rb_id, rb_b);
                             }
                             Err(rb_e) => rollback_errs
                                 .push(format!("restore sys_ns {hierarchy} overlay: {rb_e:?}")),
@@ -2825,43 +2843,75 @@ fn is_ext_root_component(first: &str, class: ExtensionClass) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditLayerKind {
+    VolatileUpper,
+    Ext,
+    Base,
+}
+
+/// Borrowed per-hierarchy layers passed into [`audit_composed_extension_symlinks_with_uppers`]:
+/// `(hierarchy, optional_existing_volatile_upper, ext_layers, optional_base_layer)`.
+pub type HierarchyAuditInput<'a> = (
+    &'a str,
+    Option<&'a OverlayLayer>,
+    &'a [OverlayLayer],
+    Option<&'a OverlayLayer>,
+);
+
 /// Composed symlink audit across ALL selected extension layers (respecting precedence,
-/// `CharDevice("0:0")` & `.wh.<name>` whiteouts, and `trusted.overlay.opaque == "y"` /
-/// `.wh..wh..opq` opaque dirs) PLUS underlying base layer(s) (`R3-H10`).
-///
-/// Validates:
-/// 1. Every visible extension symlink & cross-extension-layer chain via
-///    `image::audit_extension_tree_symlinks` (together with all extension-safe base symlinks).
-/// 2. Every visible extension symlink against the FULL composed graph INCLUDING base-only OS
-///    symlinks (e.g. `/usr/lib64 -> lib` or `/etc/mtab -> /proc/self/mounts`) so an extension can
-///    NEVER chain through a legitimate base-OS symlink to escape extension roots or reach a
-///    protected path, without falsely rejecting benign base-OS symlinks!
+/// `CharDevice("0:0")` & `.wh.<name>` whiteouts, `trusted.overlay.opaque == "y"` /
+/// `.wh..wh..opq` opaque dirs, and higher-priority directories shadowing lower non-directories,
+/// `R4-M16`) PLUS optional existing volatile upper layers (`R4-H9`) and underlying base layer(s)
+/// (`R3-H10`).
 pub async fn audit_composed_extension_symlinks(
     class: ExtensionClass,
     hierarchies: &[(&str, &[OverlayLayer], Option<&OverlayLayer>)],
 ) -> Result<(), Error> {
-    let has_any_ext = hierarchies.iter().any(|(_, exts, _)| !exts.is_empty());
+    let with_uppers: Vec<HierarchyAuditInput<'_>> = hierarchies
+        .iter()
+        .map(|&(h, exts, base)| (h, None, exts, base))
+        .collect();
+    audit_composed_extension_symlinks_with_uppers(class, &with_uppers).await
+}
+
+/// Like [`audit_composed_extension_symlinks`], also auditing any pre-existing volatile upper layer
+/// (highest precedence, walked BEFORE extension and base layers, `R4-H9`) so extension symlinks
+/// can never chain through unaudited symlinks in a volatile upper!
+pub async fn audit_composed_extension_symlinks_with_uppers(
+    class: ExtensionClass,
+    hierarchies: &[HierarchyAuditInput<'_>],
+) -> Result<(), Error> {
+    let has_any_ext = hierarchies.iter().any(|(_, _, exts, _)| !exts.is_empty());
     if !has_any_ext {
         return Ok(());
     }
     let cred = Cred::root();
     let ddi_kind = ddi_kind_for(class);
+    let mut volatile_symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut ext_symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut base_symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut visited_entries: usize = 0;
 
-    for &(hierarchy, ext_layers, base_layer) in hierarchies {
+    for &(hierarchy, volatile_upper, ext_layers, base_layer) in hierarchies {
         let mut terminal_blocked: BTreeSet<String> = BTreeSet::new();
         let mut opaque_dirs: BTreeSet<String> = BTreeSet::new();
-        let all_layers: Vec<(&OverlayLayer, bool)> = ext_layers
-            .iter()
-            .map(|l| (l, true))
-            .chain(base_layer.into_iter().map(|b| (b, false)))
+        // `R4-M16`: Track directories seen in strictly higher layers so a lower non-directory
+        // (including a lower symlink or whiteout) at the same path is shadowed by the winning
+        // directory AND stops layers below it from merging into that directory (matching
+        // `OverlayFs` dir-vs-non-dir semantics!).
+        let mut higher_dirs: BTreeSet<String> = BTreeSet::new();
+        let all_layers: Vec<(&OverlayLayer, AuditLayerKind)> = volatile_upper
+            .into_iter()
+            .map(|u| (u, AuditLayerKind::VolatileUpper))
+            .chain(ext_layers.iter().map(|l| (l, AuditLayerKind::Ext)))
+            .chain(base_layer.into_iter().map(|b| (b, AuditLayerKind::Base)))
             .collect();
 
-        for (layer, is_ext) in all_layers {
+        for (layer, layer_kind) in all_layers {
             let mut new_terminal: Vec<String> = Vec::new();
             let mut new_opaque: Vec<String> = Vec::new();
+            let mut new_dirs: Vec<String> = Vec::new();
             let mut stack: Vec<(Handle, String, usize)> =
                 vec![(layer.root.clone(), hierarchy.to_string(), 0)];
 
@@ -2906,7 +2956,11 @@ pub async fn audit_composed_extension_symlinks(
                         if !is_path_blocked(&wh_path, &terminal_blocked)
                             && !has_opaque_ancestor(&wh_path, &opaque_dirs)
                         {
-                            new_terminal.push(wh_path);
+                            if higher_dirs.contains(&wh_path) {
+                                new_opaque.push(wh_path);
+                            } else {
+                                new_terminal.push(wh_path);
+                            }
                         }
                         continue;
                     }
@@ -2923,7 +2977,11 @@ pub async fn audit_composed_extension_symlinks(
                         .map_err(Error::from)?;
                     match entry.metadata.file_type {
                         FileType::CharDevice if entry.metadata.rdev.as_deref() == Some("0:0") => {
-                            new_terminal.push(child_path);
+                            if higher_dirs.contains(&child_path) {
+                                new_opaque.push(child_path);
+                            } else {
+                                new_terminal.push(child_path);
+                            }
                         }
                         FileType::Dir => {
                             if depth + 1 > MAX_COMPOSED_SYMLINK_AUDIT_DEPTH {
@@ -2934,29 +2992,47 @@ pub async fn audit_composed_extension_symlinks(
                                     ),
                                 ));
                             }
+                            new_dirs.push(child_path.clone());
                             stack.push((entry.handle, child_path, depth + 1));
                         }
                         FileType::Symlink => {
-                            let target = layer
-                                .fs
-                                .read_link(&cred, &entry.handle)
-                                .await
-                                .map_err(Error::from)?;
-                            new_terminal.push(child_path.clone());
-                            if is_ext {
-                                ext_symlinks.insert(child_path, target);
+                            if higher_dirs.contains(&child_path) {
+                                // `R4-M16`: Winning higher-priority directory shadows this lower
+                                // symlink and terminates merging of deeper layers beneath it.
+                                new_opaque.push(child_path);
                             } else {
-                                base_symlinks.insert(child_path, target);
+                                let target = layer
+                                    .fs
+                                    .read_link(&cred, &entry.handle)
+                                    .await
+                                    .map_err(Error::from)?;
+                                new_terminal.push(child_path.clone());
+                                match layer_kind {
+                                    AuditLayerKind::VolatileUpper => {
+                                        volatile_symlinks.insert(child_path, target);
+                                    }
+                                    AuditLayerKind::Ext => {
+                                        ext_symlinks.insert(child_path, target);
+                                    }
+                                    AuditLayerKind::Base => {
+                                        base_symlinks.insert(child_path, target);
+                                    }
+                                }
                             }
                         }
                         _ => {
-                            new_terminal.push(child_path);
+                            if higher_dirs.contains(&child_path) {
+                                new_opaque.push(child_path);
+                            } else {
+                                new_terminal.push(child_path);
+                            }
                         }
                     }
                 }
             }
             opaque_dirs.extend(new_opaque);
             terminal_blocked.extend(new_terminal);
+            higher_dirs.extend(new_dirs);
         }
     }
 
@@ -2964,13 +3040,13 @@ pub async fn audit_composed_extension_symlinks(
         return Ok(());
     }
 
-    // 1. Validate ALL visible extension symlinks + extension-safe base symlinks directly via
-    //    `os_image::audit_extension_tree_symlinks`.
+    // 1. Validate ALL visible extension symlinks + extension-safe base & volatile upper symlinks
+    //    directly via `os_image::audit_extension_tree_symlinks`.
     let mut safe_composed: BTreeMap<&str, &str> = BTreeMap::new();
     for (k, v) in &ext_symlinks {
         safe_composed.insert(k.as_str(), v.as_str());
     }
-    for (k, v) in &base_symlinks {
+    for (k, v) in base_symlinks.iter().chain(volatile_symlinks.iter()) {
         if !safe_composed.contains_key(k.as_str())
             && !image::is_forbidden_extension_symlink(k, v, ddi_kind)
         {
@@ -2986,13 +3062,17 @@ pub async fn audit_composed_extension_symlinks(
         })?;
 
     // 2. Also expand EVERY visible extension symlink through the FULL composed symlink graph
-    //    (including base-only OS symlinks like `/usr/lib64 -> lib` or `/etc/mtab -> /proc/self/mounts`)
-    //    so extension symlinks can NEVER chain through base symlinks to escape or hit protected paths!
+    //    (including base-only OS symlinks AND existing volatile upper symlinks, `R4-H9`) so
+    //    extension symlinks can NEVER chain through base or volatile upper symlinks to escape or
+    //    hit protected paths!
     let mut full_composed: BTreeMap<&str, &str> = BTreeMap::new();
     for (k, v) in &base_symlinks {
         full_composed.insert(k.as_str(), v.as_str());
     }
     for (k, v) in &ext_symlinks {
+        full_composed.insert(k.as_str(), v.as_str());
+    }
+    for (k, v) in &volatile_symlinks {
         full_composed.insert(k.as_str(), v.as_str());
     }
     for link_path in ext_symlinks.keys() {
@@ -3112,11 +3192,16 @@ async fn apply_extension_layers(
     let volatile_mode = state.borrow().volatile_mode;
     let cred = Cred::root();
 
-    // `R3-H10`: Collect per-hierarchy extension layers + underlying base layers first, then audit
-    // the FULL composed symlink graph (all selected extension layers + base layers across EVERY
-    // hierarchy of `class`) BEFORE constructing or swapping ANY overlay mount!
-    let mut hierarchy_inputs: Vec<(&'static str, Vec<OverlayLayer>, Option<OverlayLayer>)> =
-        Vec::new();
+    // `R3-H10` + `R4-H9`: Collect per-hierarchy existing volatile uppers (if `volatile_mode == true`),
+    // extension layers, and underlying base layers first, then audit the FULL composed symlink
+    // graph BEFORE constructing or swapping ANY overlay mount!
+    struct HierarchyLayerInput {
+        hierarchy: &'static str,
+        existing_upper: Option<OverlayLayer>,
+        ext_lowers: Vec<OverlayLayer>,
+        base_opt: Option<OverlayLayer>,
+    }
+    let mut hierarchy_inputs: Vec<HierarchyLayerInput> = Vec::new();
     for &hierarchy in class.hierarchies() {
         let sub_name = hierarchy.trim_start_matches('/');
         let mut ext_lowers: Vec<OverlayLayer> = Vec::new();
@@ -3131,22 +3216,53 @@ async fn apply_extension_layers(
                 });
             }
         }
-        let base_opt = state.borrow().base_layers.get(hierarchy).cloned();
-        hierarchy_inputs.push((hierarchy, ext_lowers, base_opt));
+        let (base_opt, existing_upper) = {
+            let st = state.borrow();
+            let base = st.base_layers.get(hierarchy).cloned();
+            let upper = if volatile_mode {
+                st.volatile_uppers.get(hierarchy).map(|u| OverlayLayer {
+                    fs: Rc::clone(&u.fs),
+                    root: u.upper_root.clone(),
+                    label: format!("volatile-upper:{hierarchy}"),
+                })
+            } else {
+                None
+            };
+            (base, upper)
+        };
+        hierarchy_inputs.push(HierarchyLayerInput {
+            hierarchy,
+            existing_upper,
+            ext_lowers,
+            base_opt,
+        });
     }
 
     if !layers.is_empty() {
-        let audit_slices: Vec<(&str, &[OverlayLayer], Option<&OverlayLayer>)> = hierarchy_inputs
+        let audit_slices: Vec<HierarchyAuditInput<'_>> = hierarchy_inputs
             .iter()
-            .map(|(h, exts, base)| (*h, exts.as_slice(), base.as_ref()))
+            .map(|h| {
+                (
+                    h.hierarchy,
+                    h.existing_upper.as_ref(),
+                    h.ext_lowers.as_slice(),
+                    h.base_opt.as_ref(),
+                )
+            })
             .collect();
-        audit_composed_extension_symlinks(class, &audit_slices).await?;
+        audit_composed_extension_symlinks_with_uppers(class, &audit_slices).await?;
     }
 
     // Pre-build EVERY hierarchy overlay BEFORE detaching/swapping ANY live mount!
     type BuiltOverlaySpec = (Rc<MountBacking>, MountFlags, u64);
     let mut planned: Vec<(&'static str, Option<BuiltOverlaySpec>)> = Vec::new();
-    for (hierarchy, mut ext_lowers, base_opt) in hierarchy_inputs {
+    for HierarchyLayerInput {
+        hierarchy,
+        existing_upper: _,
+        mut ext_lowers,
+        base_opt,
+    } in hierarchy_inputs
+    {
         let sub_name = hierarchy.trim_start_matches('/');
         if ext_lowers.is_empty() && hierarchy != "/etc" && !volatile_mode {
             // Unmerge `/usr` or `/opt` back to its underlying immutable base mount.
@@ -4674,6 +4790,380 @@ mod r3_unit_tests {
             assert!(
                 err.to_string().contains("rollback errors:"),
                 "R3-H7: rollback restoration failure must be surfaced in error, got: {err}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r5_h3_sync_hierarchy_overlay_preserves_unrelated_user_overlay() {
+        let kernel = Kernel::new("boot-r5-h3", "inst-r5-h3").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+        vfs::now_or_never(async {
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/opt", 0o755).await;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/etc", 0o755).await;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/run", 0o755).await;
+
+            let sys_ns = vfs.system_namespace();
+            let (sess_ns, _) = vfs.clone_namespace(&sys_ns);
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+
+            // Mount an UNRELATED user `OverlayFs` at `/opt` (NEVER registered in `ext_state`).
+            let user_lower = Rc::new(MemFs::new(
+                FsId("r5-h3-user-lower".into()),
+                201,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut wo = vfs::OpenOptions::new();
+            wo.write(true);
+            let f = user_lower
+                .create(
+                    &root_cred,
+                    &user_lower.root(),
+                    "user-marker",
+                    0o644,
+                    &wo,
+                )
+                .await
+                .unwrap();
+            let _ = user_lower.release(&f.1).await;
+            let user_ov = Rc::new(
+                OverlayFs::new_ro(
+                    vec![OverlayLayer {
+                        fs: Rc::clone(&user_lower) as Rc<dyn Filesystem>,
+                        root: user_lower.root(),
+                        label: "user-opt".to_string(),
+                    }],
+                    OverlayConfig::default(),
+                )
+                .unwrap(),
+            );
+            let user_backing = Rc::new(MountBacking::new(user_ov, FsType::Overlay));
+            let user_mid = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&user_backing),
+                    None,
+                    "overlay",
+                    "/opt",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // `ext_state.overlay_backings` has NO entry for `/opt`: reconciling `sess_ns` MUST NOT
+            // detach the unrelated user overlay!
+            sync_hierarchy_overlay_to_namespace(&vfs, &ext_state, &sess_ns, "/opt")
+                .await
+                .unwrap();
+            assert!(
+                sess_ns.borrow().entry(user_mid).is_some(),
+                "R4-H3: unrelated user OverlayFs at /opt MUST NOT be detached on session reconcile"
+            );
+
+            // Conversely, a previously MANAGED extension overlay at `/etc` whose `FsId` IS tracked
+            // in `managed_ext_fs_ids` MUST still be detached once unmerged (`overlay_backings` = None).
+            let ext_lower = Rc::new(MemFs::new(
+                FsId("r5-h3-ext-lower".into()),
+                202,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (managed_backing, mflags, lflags) = build_hierarchy_overlay(
+                "/etc",
+                vec![OverlayLayer {
+                    fs: ext_lower.clone() as Rc<dyn Filesystem>,
+                    root: ext_lower.root(),
+                    label: "managed-etc".to_string(),
+                }],
+                None,
+            )
+            .unwrap();
+            let managed_mid = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&managed_backing),
+                    None,
+                    "overlay",
+                    "/etc",
+                    mflags,
+                    lflags,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let mut st = ext_state.borrow_mut();
+                st.record_overlay_mount("/etc", MountId(900), managed_backing);
+                // Simulate unmerge clearing active `overlay_backings` while keeping `managed_ext_fs_ids`.
+                st.overlay_mount_ids.remove("/etc");
+                st.overlay_backings.remove("/etc");
+            }
+            sync_hierarchy_overlay_to_namespace(&vfs, &ext_state, &sess_ns, "/etc")
+                .await
+                .unwrap();
+            assert!(
+                sess_ns.borrow().entry(managed_mid).is_none(),
+                "R4-H3: previously managed extension overlay MUST still be detached after unmerge"
+            );
+            assert!(
+                sess_ns.borrow().entry(user_mid).is_some(),
+                "R4-H3: unrelated /opt overlay remains untouched"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r5_h9_composed_audit_includes_existing_volatile_upper_and_rejects_escape_chain() {
+        vfs::now_or_never(async {
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            let vol_upper = make_ephemeral_volatile_upper("etc-r5-h9", Box::new(|| (1, 0)))
+                .await
+                .unwrap();
+            // Pre-existing volatile upper symlink pointing outside `/etc` to `/var/secret`.
+            vol_upper
+                .fs
+                .symlink(&cred, &vol_upper.upper_root, "vol_escape", "/var/secret")
+                .await
+                .unwrap();
+
+            let ext_mem = Rc::new(MemFs::new(
+                FsId("r5-h9-ext".into()),
+                203,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            // Individually valid symlink `/etc/ext_link -> vol_escape` (stays inside `/etc` alone,
+            // but chains through volatile upper's `/etc/vol_escape -> /var/secret`!).
+            ext_mem
+                .symlink(&cred, &ext_mem.root(), "ext_link", "vol_escape")
+                .await
+                .unwrap();
+
+            let base_mem = Rc::new(MemFs::new(
+                FsId("r5-h9-base".into()),
+                204,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+
+            let vol_layer = OverlayLayer {
+                fs: Rc::clone(&vol_upper.fs),
+                root: vol_upper.upper_root.clone(),
+                label: "volatile-upper:/etc".to_string(),
+            };
+            let ext_layer = OverlayLayer {
+                fs: Rc::clone(&ext_mem) as Rc<dyn Filesystem>,
+                root: ext_mem.root(),
+                label: "confext:ext".to_string(),
+            };
+            let base_layer = OverlayLayer {
+                fs: Rc::clone(&base_mem) as Rc<dyn Filesystem>,
+                root: base_mem.root(),
+                label: "base:/etc".to_string(),
+            };
+
+            // Without volatile upper, the extension link alone looks harmless (`/etc/vol_escape`).
+            audit_composed_extension_symlinks(
+                ExtensionClass::Confext,
+                &[("/etc", &[ext_layer.clone()], Some(&base_layer))],
+            )
+            .await
+            .expect("without volatile upper, relative /etc/ext_link -> vol_escape is within /etc");
+
+            // With existing volatile upper included (`R4-H9`), chaining through `/etc/vol_escape`
+            // -> `/var/secret` MUST be rejected (`EACCES`) BEFORE attaching the overlay!
+            let err = audit_composed_extension_symlinks_with_uppers(
+                ExtensionClass::Confext,
+                &[("/etc", Some(&vol_layer), &[ext_layer], Some(&base_layer))],
+            )
+            .await
+            .expect_err("R4-H9: extension symlink chaining through volatile upper must fail EACCES");
+            assert_eq!(err.errno, Errno::EACCES);
+
+            // Also verify `apply_extension_layers` in volatile mode enforces the same audit!
+            let kernel = Kernel::new("boot-r5-h9", "inst-r5-h9").unwrap();
+            let vfs = kernel.vfs_rt.borrow().vfs.clone();
+            let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+            let ext_root_mem = Rc::new(MemFs::new(
+                FsId("r5-h9-ext-full".into()),
+                205,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let etc_dir = ext_root_mem
+                .mkdir(&cred, &ext_root_mem.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            ext_root_mem
+                .symlink(&cred, &etc_dir.handle, "ext_link", "vol_escape")
+                .await
+                .unwrap();
+            {
+                let mut st = ext_state.borrow_mut();
+                st.volatile_mode = true;
+                st.set_base_layer("/etc", base_layer);
+                st.volatile_uppers.insert("/etc".to_string(), vol_upper);
+            }
+            let layer = VerifiedExtLayer {
+                info: ActiveExtInfo {
+                    name: "ext-r5-h9".to_string(),
+                    version: "1".to_string(),
+                    path: "/var/lib/confexts/ext-r5-h9.raw".to_string(),
+                    source_dir: "/var/lib/confexts".to_string(),
+                    hierarchies: vec!["/etc".to_string()],
+                    scope: vec![ExtensionScope::System],
+                    reload_manager: false,
+                    root_digest_sha384: "0".repeat(96),
+                    publisher: "test".to_string(),
+                },
+                fs: ext_root_mem as Rc<dyn Filesystem>,
+                _raw_pin: None,
+            };
+            let apply_err = apply_extension_layers(
+                &vfs,
+                &ext_state,
+                &Vec::new,
+                ExtensionClass::Confext,
+                vec![layer],
+                true,
+            )
+            .await
+            .expect_err("R4-H9: apply_extension_layers must reject volatile-upper symlink chain");
+            assert_eq!(apply_err.errno, Errno::EACCES);
+            assert!(
+                !ext_state.borrow().overlay_backings.contains_key("/etc"),
+                "R4-H9: overlay must NOT be attached when volatile-upper audit fails"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r5_m16_higher_priority_dir_shadows_lower_symlink_without_leaking() {
+        vfs::now_or_never(async {
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            // Higher-priority extension layer has DIRECTORY `/etc/confdir` containing a valid
+            // symlink `/etc/confdir/good -> /etc/safe`.
+            let top_ext = Rc::new(MemFs::new(
+                FsId("r5-m16-top".into()),
+                206,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let confdir = top_ext
+                .mkdir(&cred, &top_ext.root(), "confdir", 0o755)
+                .await
+                .unwrap();
+            top_ext
+                .symlink(&cred, &confdir.handle, "good", "/etc/safe")
+                .await
+                .unwrap();
+
+            // Lower layer has a SYMLINK at the exact same path `/etc/confdir -> /root/secret`.
+            // Per `OverlayFs`, the higher directory shadows the lower symlink completely AND
+            // terminates deeper layers beneath `/etc/confdir`!
+            let mid_lower = Rc::new(MemFs::new(
+                FsId("r5-m16-mid".into()),
+                207,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            mid_lower
+                .symlink(&cred, &mid_lower.root(), "confdir", "/root/secret")
+                .await
+                .unwrap();
+
+            // Even deeper base layer has `/etc/confdir/escape -> /var/secret` which MUST ALSO be
+            // hidden because `mid_lower`'s non-dir at `/etc/confdir` stopped merging deeper layers!
+            let deep_base = Rc::new(MemFs::new(
+                FsId("r5-m16-deep".into()),
+                208,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let deep_confdir = deep_base
+                .mkdir(&cred, &deep_base.root(), "confdir", 0o755)
+                .await
+                .unwrap();
+            deep_base
+                .symlink(&cred, &deep_confdir.handle, "safe_trap", "/var/secret")
+                .await
+                .unwrap();
+            // Add a symlink in `top_ext` pointing at `/etc/confdir/safe_trap`: since `deep_base`
+            // is occluded beneath `mid_lower`'s shadowed symlink, `/etc/confdir/safe_trap` does NOT
+            // exist in the composed overlay and MUST NOT leak `/var/secret` into `full_composed`!
+            top_ext
+                .symlink(&cred, &confdir.handle, "check_opaque", "safe_trap")
+                .await
+                .unwrap();
+
+            let top_layer = OverlayLayer {
+                fs: Rc::clone(&top_ext) as Rc<dyn Filesystem>,
+                root: top_ext.root(),
+                label: "confext:top".to_string(),
+            };
+            let mid_layer = OverlayLayer {
+                fs: Rc::clone(&mid_lower) as Rc<dyn Filesystem>,
+                root: mid_lower.root(),
+                label: "confext:mid".to_string(),
+            };
+            let deep_layer = OverlayLayer {
+                fs: Rc::clone(&deep_base) as Rc<dyn Filesystem>,
+                root: deep_base.root(),
+                label: "base:/etc".to_string(),
+            };
+
+            // Must SUCCEED: higher directory `/etc/confdir` shadows `mid_lower`'s symlink
+            // `/etc/confdir -> /root/secret` (so `/etc/confdir/good` is NOT falsely rejected as
+            // lying beneath a symlink ancestor) AND stops `deep_base`'s `/etc/confdir/safe_trap`
+            // from leaking into the composed overlay!
+            audit_composed_extension_symlinks(
+                ExtensionClass::Confext,
+                &[("/etc", &[top_layer.clone(), mid_layer.clone()], Some(&deep_layer))],
+            )
+            .await
+            .expect("R4-M16: winning higher dir must shadow lower symlink and deeper layers beneath it");
+
+            // Confirm `OverlayFs` itself agrees: `/confdir` is a directory, `safe_trap` is ENOENT!
+            let ov = OverlayFs::new_ro(
+                vec![top_layer, mid_layer, deep_layer],
+                OverlayConfig::default(),
+            )
+            .unwrap();
+            let dir_entry = ov.lookup(&cred, &ov.root(), "confdir").await.unwrap();
+            assert_eq!(dir_entry.metadata.file_type, FileType::Dir);
+            assert_eq!(
+                ov.lookup(&cred, &dir_entry.handle, "safe_trap").await.unwrap_err(),
+                Errno::ENOENT
             );
         })
         .unwrap();

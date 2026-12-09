@@ -6739,3 +6739,106 @@ fn phase4_r3_b4_legacy_snapshot_cannot_delete_healthy_live_parent_root() {
     .unwrap();
     assert_eq!(live_boot.stage(), BootStage::Stage2);
 }
+
+#[test]
+fn r5_h1_two_stage_boot_switch_root_aborts_before_pivot_on_mandatory_ext_and_fstab_failure() {
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_020_000);
+
+    let mut boot = vfs::now_or_never(TwoStageBoot::boot_stage1(
+        "inst-r5-h1-boot-stage",
+        BootProfile::default(),
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+    ))
+    .unwrap()
+    .unwrap();
+    let stage = vfs::now_or_never(boot.prepare_cowfs_root(|| "vol-r5-h1".to_string()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stage, BootStage::Stage1);
+
+    // 1. Configure a mandatory Stage 2 extension selector that is missing on `/var`:
+    //    `TwoStageBoot::switch_root` MUST run Stage 2 merge INSIDE `before_promotion`, aborting
+    //    BEFORE `/` pivots and BEFORE Stage 1 tmpfs is reclaimed!
+    boot.ext_state().borrow_mut().configure_boot(
+        None,
+        false,
+        vec!["missing-mandatory-r5-h1".to_string()],
+        Vec::new(),
+        None,
+        Vec::new(),
+    );
+    let init_path = boot.selected_init_path().to_string();
+    let init_args = vec![init_path.clone()];
+    let ext_err = vfs::now_or_never(boot.switch_root(1, "/sysroot", &init_path, &init_args))
+        .unwrap()
+        .expect_err("R4-H1: failed mandatory Stage 2 extension must abort switch_root before pivot");
+    assert_ne!(ext_err, Errno::ENOSYS);
+    assert!(
+        !boot.vfs().system_namespace().borrow().is_root_switched(),
+        "R4-H1: / must NOT be pivoted when mandatory Stage 2 extension merge fails"
+    );
+    assert_eq!(
+        boot.stage1_reclaimed_entries(),
+        0,
+        "R4-H1: Stage 1 tmpfs must NOT be reclaimed when before_promotion fails"
+    );
+    // Stage 1 root must still be tmpfs and `/proc` still restored!
+    assert_eq!(
+        vfs::now_or_never(boot.vfs().statfs(1, vfs::StartAnchor::Root, "/"))
+            .unwrap()
+            .unwrap()
+            .f_type,
+        abi::contract::fs_magic::TMPFS_MAGIC
+    );
+
+    // 2. Clear the mandatory extension selector and inject an invalid mandatory `/etc/fstab`
+    //    entry (no `nofail`) directly on the backing `cowfs` lower layer: `switch_root` MUST
+    //    propagate the mandatory fstab error instead of swallowing it into a banner, and still
+    //    abort BEFORE `/` pivots!
+    boot.ext_state().borrow_mut().configure_boot(
+        None,
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+        Vec::new(),
+    );
+    let root_cowfs = Rc::clone(boot.cowfs().expect("mounted root cowfs"));
+    let orig_fstab = vfs::now_or_never(boot.read_file("/sysroot/etc/fstab"))
+        .unwrap()
+        .unwrap_or_default();
+    vfs::now_or_never(cowfs_put_file(
+        &root_cowfs,
+        "/etc/fstab",
+        b"none /mnt/bad bogusfs defaults 0 0\n",
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    let fstab_err = vfs::now_or_never(boot.switch_root(1, "/sysroot", &init_path, &init_args))
+        .unwrap()
+        .expect_err("R4-H1: mandatory fstab mount error must NOT be swallowed into a banner");
+    assert_ne!(fstab_err, Errno::ENOSYS);
+    assert!(
+        !boot.vfs().system_namespace().borrow().is_root_switched(),
+        "R4-H1: / must NOT be pivoted when mandatory fstab mount fails"
+    );
+    assert_eq!(boot.stage1_reclaimed_entries(), 0);
+
+    // 3. Restore original `/etc/fstab` -> retrying `switch_root` now pivots cleanly to Stage 2!
+    vfs::now_or_never(cowfs_put_file(&root_cowfs, "/etc/fstab", &orig_fstab, 0o644))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(boot.switch_root(1, "/sysroot", &init_path, &init_args))
+        .unwrap()
+        .expect("R4-H1: retry switch_root after fixing pre-pivot failure must succeed");
+    assert!(boot.vfs().system_namespace().borrow().is_root_switched());
+    assert!(boot.stage1_reclaimed_entries() > 0);
+}

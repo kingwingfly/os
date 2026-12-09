@@ -10979,7 +10979,11 @@ impl Kernel {
             rt.boot_stage = BootStage::Stage2;
             rt.recovery = None;
         }
-        let _ = vfs.releases().flush().await;
+        if let Err(err) = vfs.releases().flush().await {
+            let msg = format!("deferred VFS release flush failed on standalone finalize: {err:?}");
+            crate::log_kernel_warn(&msg);
+            self.vfs_rt.borrow_mut().banners.push(msg);
+        }
         Ok(self.standalone_status_json().to_string())
     }
 

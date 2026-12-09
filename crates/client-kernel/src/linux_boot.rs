@@ -3561,6 +3561,13 @@ fn is_canonical_default_system_fstab_entry(
     }
 }
 
+fn policy_disables_usr_ddi(policy: Option<&LockedBootPolicy>) -> bool {
+    policy.is_some_and(|p| {
+        abi::boot::cmdline_param(&p.effective_cmdline, "os.usr")
+            .is_some_and(|v| v.trim() == "none")
+    })
+}
+
 fn policy_root_is_read_only(policy: &LockedBootPolicy) -> bool {
     match &policy.root_target {
         abi::boot::RootTarget::CowfsLocal { read_only, .. }
@@ -3629,7 +3636,8 @@ pub fn validate_fstab_entry_against_policy(
         if is_remount {
             return Err(Errno::EPERM);
         }
-        let allowed_existing = already_mounted.contains(&norm_target)
+        let usr_skipped_by_policy = norm_target == "/usr" && policy_disables_usr_ddi(policy);
+        let allowed_existing = (already_mounted.contains(&norm_target) || usr_skipped_by_policy)
             && is_canonical_default_system_fstab_entry(&norm_target, entry, opts);
         if !allowed_existing {
             return Err(Errno::EPERM);
@@ -3888,7 +3896,11 @@ pub async fn mount_local_fstab_entries_with_policy_tracked(
         if opts.netdev {
             continue;
         }
-        if mounted.contains(&norm_target) {
+        if mounted.contains(&norm_target)
+            || (norm_target == "/usr"
+                && policy_disables_usr_ddi(policy)
+                && is_canonical_default_system_fstab_entry(&norm_target, &entry, &opts))
+        {
             continue;
         }
         let src = resolve_fstab_source(&entry.spec, &entry.vfstype);
