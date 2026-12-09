@@ -413,6 +413,13 @@ struct Superblock {
     head: Option<VolumeHead>,
 }
 
+enum DecodedSuperblock {
+    Supported(Box<Superblock>),
+    /// Checksum-valid superblock carrying an unsupported `BLOCK_STORE_VERSION`,
+    /// along with its `version` and `seqno` bytes (`8..12`, `16..24`).
+    UnsupportedVersion { version: u32, seqno: u64 },
+}
+
 impl Superblock {
     fn encode(&self) -> Result<[u8; SUPERBLOCK_SIZE]> {
         validate_geometry(self.total_bytes, self.sector_size)?;
@@ -458,7 +465,11 @@ impl Superblock {
         Ok(buf)
     }
 
-    fn decode(buf: &[u8; SUPERBLOCK_SIZE], backing_len: u64, backing_sector_size: u32) -> Result<Self> {
+    fn decode_slot(
+        buf: &[u8; SUPERBLOCK_SIZE],
+        backing_len: u64,
+        backing_sector_size: u32,
+    ) -> Result<DecodedSuperblock> {
         if buf[0..8] != BLOCK_STORE_MAGIC {
             return Err(Errno::EIO);
         }
@@ -468,14 +479,14 @@ impl Superblock {
             return Err(Errno::EIO);
         }
         let version = u32::from_be_bytes(buf[8..12].try_into().map_err(|_| Errno::EIO)?);
+        let seqno = u64::from_be_bytes(buf[16..24].try_into().map_err(|_| Errno::EIO)?);
         if version != BLOCK_STORE_VERSION {
-            return Err(Errno::EPROTONOSUPPORT);
+            return Ok(DecodedSuperblock::UnsupportedVersion { version, seqno });
         }
         let sector_size = u32::from_be_bytes(buf[12..16].try_into().map_err(|_| Errno::EIO)?);
         if !matches!(sector_size, 512 | 4096) || sector_size != backing_sector_size {
             return Err(Errno::EIO);
         }
-        let seqno = u64::from_be_bytes(buf[16..24].try_into().map_err(|_| Errno::EIO)?);
         if seqno == 0 {
             return Err(Errno::EIO);
         }
@@ -549,7 +560,7 @@ impl Superblock {
             Some(h)
         };
 
-        Ok(Self {
+        Ok(DecodedSuperblock::Supported(Box::new(Self {
             sector_size,
             seqno,
             total_bytes,
@@ -560,7 +571,7 @@ impl Superblock {
             format_version,
             volume_id,
             head,
-        })
+        })))
     }
 }
 
@@ -815,6 +826,44 @@ impl BlockStoreIndex {
         }
         self.receipts.push(entry);
     }
+}
+
+fn estimate_reformat_batch_padded_len(
+    new_nodes: &[(Digest, Vec<u8>)],
+    sector_size: u32,
+) -> Result<u64> {
+    let mut raw_len: u64 = 0;
+    let mut idx = BlockStoreIndex::default();
+    for (dig, bytes) in new_nodes {
+        if bytes.len() > NODE_MAX_BYTES {
+            return Err(Errno::E2BIG);
+        }
+        if sha384(bytes) != *dig {
+            return Err(Errno::EIO);
+        }
+        if idx.nodes.contains_key(dig) {
+            continue;
+        }
+        let rec_len = (RECORD_OVERHEAD_BYTES as u64)
+            .checked_add(bytes.len() as u64)
+            .ok_or(Errno::ENOSPC)?;
+        raw_len = raw_len.checked_add(rec_len).ok_or(Errno::ENOSPC)?;
+        idx.nodes.insert(
+            *dig,
+            NodeLoc {
+                offset: 0,
+                len: bytes.len() as u32,
+            },
+        );
+    }
+    if !idx.nodes.is_empty() {
+        let idx_bytes = idx.encode()?;
+        let rec_len = (RECORD_OVERHEAD_BYTES as u64)
+            .checked_add(idx_bytes.len() as u64)
+            .ok_or(Errno::ENOSPC)?;
+        raw_len = raw_len.checked_add(rec_len).ok_or(Errno::ENOSPC)?;
+    }
+    round_up_u64(raw_len, u64::from(sector_size))
 }
 
 fn check_record_bounds(offset: u64, payload_len: u64, tail: u64) -> Result<()> {
@@ -1198,18 +1247,30 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
         let arr1: [u8; SUPERBLOCK_SIZE] = raw1.try_into().map_err(|_| Errno::EIO)?;
 
         let mut candidates: Vec<(u8, Superblock)> = Vec::with_capacity(2);
-        let mut unsupported = false;
+        let mut unsupported_slots: Vec<(u32, u64)> = Vec::with_capacity(2);
         for (slot, arr) in [(0u8, &arr0), (1u8, &arr1)] {
-            match Superblock::decode(arr, backing_len, sector_size) {
-                Ok(sb) => candidates.push((slot, sb)),
-                Err(Errno::EPROTONOSUPPORT) => unsupported = true,
+            match Superblock::decode_slot(arr, backing_len, sector_size) {
+                Ok(DecodedSuperblock::Supported(sb)) => candidates.push((slot, *sb)),
+                Ok(DecodedSuperblock::UnsupportedVersion { version, seqno }) => {
+                    unsupported_slots.push((version, seqno));
+                }
                 Err(_) => {}
             }
         }
         // Prefer highest seqno (tie-break: slot 0).
         candidates.sort_by(|(sa, a), (sb, b)| b.seqno.cmp(&a.seqno).then_with(|| sa.cmp(sb)));
 
-        let mut last_err = if unsupported {
+        // Anti-downgrade (H16): never silently downgrade past a checksum-valid superblock
+        // carrying an unsupported newer `BLOCK_STORE_VERSION` (or an unsupported version slot
+        // whose `seqno` is >= the highest supported candidate).
+        let max_supported_seqno = candidates.first().map(|(_, sb)| sb.seqno).unwrap_or(0);
+        for &(ver, seqno) in &unsupported_slots {
+            if ver > BLOCK_STORE_VERSION || candidates.is_empty() || seqno >= max_supported_seqno {
+                return Err(Errno::EPROTONOSUPPORT);
+            }
+        }
+
+        let mut last_err = if !unsupported_slots.is_empty() {
             Errno::EPROTONOSUPPORT
         } else {
             Errno::EIO
@@ -2559,7 +2620,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     return Err(Errno::EPROTONOSUPPORT);
                 }
                 let _guard = self.inner.io_lock.acquire().await;
-                let (vol_id, total_bytes, sector_size, cur_slot, cur_seqno, replaced) = {
+                let (vol_id, total_bytes, sector_size, cur_slot, cur_seqno, cur_log_tail, replaced) = {
                     let st = self.inner.state.borrow();
                     if lease.volume != st.volume_id || new_head.volume != st.volume_id {
                         return Err(Errno::EINVAL);
@@ -2577,6 +2638,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     if !initial_nodes.iter().any(|(d, _)| *d == new_head.root) {
                         return Err(Errno::EINVAL);
                     }
+                    st.seqno.checked_add(2).ok_or(Errno::ENOSPC)?;
                     let mut replaced = new_head.clone();
                     replaced.incarnation = cur.incarnation.checked_add(1).ok_or(Errno::ENOSPC)?;
                     replaced.fence = 1;
@@ -2587,9 +2649,153 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                         st.sector_size,
                         st.active_slot,
                         st.seqno,
+                        st.log_tail,
                         replaced,
                     )
                 };
+
+                // Pre-validate `initial_nodes` and compute exact sector-aligned batch size before
+                // touching any on-disk bytes.
+                let batch_padded_len =
+                    estimate_reformat_batch_padded_len(initial_nodes, sector_size)?;
+                let compacted_end = ARENA_START_OFFSET
+                    .checked_add(batch_padded_len)
+                    .ok_or(Errno::ENOSPC)?;
+                if compacted_end > total_bytes {
+                    return Err(Errno::ENOSPC);
+                }
+
+                // Crash-safe out-of-place reformat (B10):
+                // Never overwrite old live arena records at `[ARENA_START_OFFSET, cur_log_tail)`
+                // while the currently active superblock still references them!
+                //
+                // 1. Preferred path: stage the new root + index past `max(cur_log_tail, compacted_end)`
+                //    so Phase 1 is disjoint from BOTH the old live arena AND the compacted prefix,
+                //    commit+flush the alternating superblock (`seqno + 1`), then compact into
+                //    `ARENA_START_OFFSET` and commit+flush (`seqno + 2`).
+                //    - Crash before Phase 1 superblock flush -> previous volume is 100% intact!
+                //    - Crash during Phase 2 compaction -> newly reformatted volume is 100% intact!
+                // 2. Fallback when free tail space fits `batch_padded_len` past `cur_log_tail`:
+                //    commit once at `cur_log_tail` (previous volume stays 100% intact on crash
+                //    before superblock flush).
+                // 3. Full-arena fallback when `cur_log_tail + batch_padded_len > total_bytes`:
+                //    commit+flush an empty-arena barrier superblock (`seqno + 1`, `head = None`,
+                //    `index_len = 0`, `log_tail = ARENA_START_OFFSET`) BEFORE writing at offset
+                //    `ARENA_START_OFFSET` and committing (`seqno + 2`), so no crash can ever brick
+                //    the store with `EIO`.
+                let preferred_stage = cur_log_tail.max(compacted_end);
+                if preferred_stage
+                    .checked_add(batch_padded_len)
+                    .is_some_and(|end| end <= total_bytes)
+                {
+                    let (slot1, seqno1, tail1, idx1) = self
+                        .persist_batch_and_superblock(
+                            preferred_stage,
+                            initial_nodes,
+                            BlockStoreIndex::default(),
+                            Some(replaced.clone()),
+                            vol_id.clone(),
+                            total_bytes,
+                            sector_size,
+                            cur_slot,
+                            cur_seqno,
+                        )
+                        .await?;
+                    {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.active_slot = slot1;
+                        st.seqno = seqno1;
+                        st.log_tail = tail1;
+                        st.staging_tail = tail1;
+                        st.head = Some(replaced.clone());
+                        st.index = idx1;
+                        st.staged_nodes.clear();
+                        st.staged_packs.clear();
+                        st.staged_blocks.clear();
+                    }
+                    if preferred_stage > ARENA_START_OFFSET
+                        && let Ok((slot2, seqno2, tail2, idx2)) = self
+                            .persist_batch_and_superblock(
+                                ARENA_START_OFFSET,
+                                initial_nodes,
+                                BlockStoreIndex::default(),
+                                Some(replaced.clone()),
+                                vol_id,
+                                total_bytes,
+                                sector_size,
+                                slot1,
+                                seqno1,
+                            )
+                            .await
+                    {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.active_slot = slot2;
+                        st.seqno = seqno2;
+                        st.log_tail = tail2;
+                        st.staging_tail = tail2;
+                        st.index = idx2;
+                    }
+                    return Ok(replaced);
+                }
+
+                if cur_log_tail
+                    .checked_add(batch_padded_len)
+                    .is_some_and(|end| end <= total_bytes)
+                {
+                    let (next_slot, next_seqno, new_tail, committed_index) = self
+                        .persist_batch_and_superblock(
+                            cur_log_tail,
+                            initial_nodes,
+                            BlockStoreIndex::default(),
+                            Some(replaced.clone()),
+                            vol_id,
+                            total_bytes,
+                            sector_size,
+                            cur_slot,
+                            cur_seqno,
+                        )
+                        .await?;
+                    let mut st = self.inner.state.borrow_mut();
+                    st.active_slot = next_slot;
+                    st.seqno = next_seqno;
+                    st.log_tail = new_tail;
+                    st.staging_tail = new_tail;
+                    st.head = Some(replaced.clone());
+                    st.index = committed_index;
+                    st.staged_nodes.clear();
+                    st.staged_packs.clear();
+                    st.staged_blocks.clear();
+                    return Ok(replaced);
+                }
+
+                // Arena is too full to stage out-of-place: commit an empty-arena barrier
+                // superblock first so offset `8192` is unreferenced before overwriting it.
+                let (barrier_slot, barrier_seqno, barrier_tail, barrier_idx) = self
+                    .persist_batch_and_superblock(
+                        ARENA_START_OFFSET,
+                        &[],
+                        BlockStoreIndex::default(),
+                        None,
+                        vol_id.clone(),
+                        total_bytes,
+                        sector_size,
+                        cur_slot,
+                        cur_seqno,
+                    )
+                    .await?;
+                {
+                    let mut st = self.inner.state.borrow_mut();
+                    st.active_slot = barrier_slot;
+                    st.seqno = barrier_seqno;
+                    st.log_tail = barrier_tail;
+                    st.staging_tail = barrier_tail;
+                    st.head = None;
+                    st.index = barrier_idx;
+                    st.staged_nodes.clear();
+                    st.staged_packs.clear();
+                    st.staged_blocks.clear();
+                }
+
                 let (next_slot, next_seqno, new_tail, committed_index) = self
                     .persist_batch_and_superblock(
                         ARENA_START_OFFSET,
@@ -2599,8 +2805,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                         vol_id,
                         total_bytes,
                         sector_size,
-                        cur_slot,
-                        cur_seqno,
+                        barrier_slot,
+                        barrier_seqno,
                     )
                     .await?;
                 let mut st = self.inner.state.borrow_mut();
@@ -3197,6 +3403,254 @@ mod tests {
             .await
             .unwrap();
             assert!(sfs2.lookup(&admin, &sfs2.root(), "ok").await.is_ok());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn reformat_volume_crash_safety_never_bricks_previous_volume() {
+        use std::cell::Cell;
+
+        struct FaultBacking {
+            inner: Rc<MemBlockBacking>,
+            fail_write_at_call: Cell<Option<usize>>,
+            write_calls: Cell<usize>,
+            fail_flush_at_call: Cell<Option<usize>>,
+            flush_calls: Cell<usize>,
+        }
+
+        impl FaultBacking {
+            fn new(inner: Rc<MemBlockBacking>) -> Self {
+                Self {
+                    inner,
+                    fail_write_at_call: Cell::new(None),
+                    write_calls: Cell::new(0),
+                    fail_flush_at_call: Cell::new(None),
+                    flush_calls: Cell::new(0),
+                }
+            }
+        }
+
+        impl BlockBacking for FaultBacking {
+            fn byte_len(&self) -> u64 {
+                self.inner.byte_len()
+            }
+            fn sector_size(&self) -> u32 {
+                self.inner.sector_size()
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn read_at<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, usize> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at<'a>(&'a self, offset: u64, buf: &'a [u8]) -> BoxFuture<'a, usize> {
+                let idx = self.write_calls.get() + 1;
+                self.write_calls.set(idx);
+                if self.fail_write_at_call.get() == Some(idx) {
+                    return Box::pin(async { Err(Errno::EIO) });
+                }
+                self.inner.write_at(offset, buf)
+            }
+            fn flush(&self) -> BoxFuture<'_, ()> {
+                let idx = self.flush_calls.get() + 1;
+                self.flush_calls.set(idx);
+                if self.fail_flush_at_call.get() == Some(idx) {
+                    return Box::pin(async { Err(Errno::EIO) });
+                }
+                self.inner.flush()
+            }
+        }
+
+        now_or_never(async {
+            let vol = VolumeId("reformat-crash-vol".into());
+            let now = test_now();
+            let admin = Cred::root();
+            let base_mem = Rc::new(MemBlockBacking::new(256 * 1024, 4096).unwrap());
+            let store = Rc::new(format_block_store(base_mem.clone(), vol.clone()).await.unwrap());
+            CowFs::format_volume(&*store, &*store, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+
+            // Write & commit an existing valid file so the old volume has live arena data at offset 8192+.
+            let fs = CowFs::open(
+                store.clone(),
+                store.clone(),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                cfg(now),
+            )
+            .await
+            .unwrap();
+            let mut rw = OpenOptions::new();
+            rw.read(true).write(true);
+            let (_, fd) = fs
+                .create(&admin, &fs.root(), "keep.txt", 0o644, &rw)
+                .await
+                .unwrap();
+            fs.write_at(&fd, b"precious-old-data", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            fs.release(&fd).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+            fs.close_clean().await.unwrap();
+            drop(fs);
+            drop(store);
+
+            let before_bytes = base_mem.borrow_bytes().to_vec();
+
+            // Build valid empty replacement initial nodes (RootObject + `@` subvol root leaf)
+            // to pass to `reformat_volume_with_lease`.
+            let fresh_mem = Rc::new(MemBlockBacking::new(64 * 1024, 4096).unwrap());
+            let fresh_store =
+                Rc::new(format_block_store(fresh_mem.clone(), vol.clone()).await.unwrap());
+            let new_head = CowFs::format_volume(&*fresh_store, &*fresh_store, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let root_bytes = fresh_store.get_node(&new_head.root).await.unwrap();
+            let root_obj =
+                cowtree::RootObject::decode_verified(&new_head.root, &root_bytes).unwrap();
+            let mut initial_nodes = vec![(new_head.root, root_bytes)];
+            for &sub_dig in root_obj.subvols.values() {
+                let sub_bytes = fresh_store.get_node(&sub_dig).await.unwrap();
+                initial_nodes.push((sub_dig, sub_bytes));
+            }
+
+            // 1. Inject I/O error on Phase-1 superblock write (write call #2: arena wrote to free tail, SB failed).
+            let mem1 = Rc::new(MemBlockBacking::from_vec(before_bytes.clone(), 4096).unwrap());
+            let fault1 = Rc::new(FaultBacking::new(mem1.clone()));
+            let store1 = Rc::new(BlockStore::open(fault1.clone()).await.unwrap());
+            let lease1 = store1
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            fault1.write_calls.set(0);
+            fault1.fail_write_at_call.set(Some(2));
+            assert_eq!(
+                store1
+                    .reformat_volume_with_lease(lease1, &new_head, &initial_nodes)
+                    .await
+                    .err(),
+                Some(Errno::EIO)
+            );
+            drop(store1);
+
+            // Reopen from raw disk bytes: previous volume MUST remain 100% intact and readable!
+            let rec1 = Rc::new(BlockStore::open(mem1.clone()).await.unwrap());
+            let report1 = verify_volume(&*rec1, &*rec1, &vol).await.unwrap();
+            assert!(report1.ok, "old volume corrupted after failed reformat: {:?}", report1.errors);
+            let rfs1 = CowFs::open(rec1.clone(), rec1.clone(), vol.clone(), CowFsOpenMode::ReadOnly, cfg(now))
+                .await
+                .unwrap();
+            let keep = rfs1.lookup(&admin, &rfs1.root(), "keep.txt").await.unwrap();
+            let mut ro = OpenOptions::new();
+            ro.read(true);
+            let rfd = rfs1.open(&admin, &keep.handle, &ro).await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = rfs1.read_at(&rfd, &mut buf, 0).await.unwrap();
+            assert_eq!(&buf[..n], b"precious-old-data");
+            rfs1.release(&rfd).await.unwrap();
+            drop(rfs1);
+            drop(rec1);
+
+            // 2. Inject I/O error during Phase-2 compaction write (write call #3, AFTER Phase-1 SB committed).
+            let mem2 = Rc::new(MemBlockBacking::from_vec(before_bytes.clone(), 4096).unwrap());
+            let fault2 = Rc::new(FaultBacking::new(mem2.clone()));
+            let store2 = Rc::new(BlockStore::open(fault2.clone()).await.unwrap());
+            let lease2 = store2
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            fault2.write_calls.set(0);
+            fault2.fail_write_at_call.set(Some(3));
+            let replaced2 = store2
+                .reformat_volume_with_lease(lease2, &new_head, &initial_nodes)
+                .await
+                .unwrap();
+            assert_eq!(replaced2.root, new_head.root);
+            drop(store2);
+
+            let rec2 = Rc::new(BlockStore::open(mem2.clone()).await.unwrap());
+            let report2 = verify_volume(&*rec2, &*rec2, &vol).await.unwrap();
+            assert!(report2.ok, "reformatted volume failed fsck after Phase-2 fault: {:?}", report2.errors);
+            let rfs2 = CowFs::open(rec2.clone(), rec2.clone(), vol.clone(), CowFsOpenMode::ReadOnly, cfg(now))
+                .await
+                .unwrap();
+            assert_eq!(
+                rfs2.lookup(&admin, &rfs2.root(), "keep.txt").await.err(),
+                Some(Errno::ENOENT)
+            );
+            drop(rfs2);
+            drop(rec2);
+
+            // 3. Healthy reformat succeeds AND compacts cleanly back to offset 8192.
+            let mem3 = Rc::new(MemBlockBacking::from_vec(before_bytes, 4096).unwrap());
+            let store3 = Rc::new(BlockStore::open(mem3.clone()).await.unwrap());
+            let tail_before = store3.used_bytes();
+            let lease3 = store3
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let replaced3 = store3
+                .reformat_volume_with_lease(lease3, &new_head, &initial_nodes)
+                .await
+                .unwrap();
+            assert_eq!(replaced3.root, new_head.root);
+            assert!(store3.used_bytes() <= tail_before);
+            drop(store3);
+
+            let rec3 = Rc::new(BlockStore::open(mem3).await.unwrap());
+            let report3 = verify_volume(&*rec3, &*rec3, &vol).await.unwrap();
+            assert!(report3.ok, "healthy reformat fsck errors: {:?}", report3.errors);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn open_refuses_silent_downgrade_past_checksum_valid_newer_block_store_version() {
+        now_or_never(async {
+            let vol = VolumeId("ver-downgrade-vol".into());
+            let now = test_now();
+            let backing = Rc::new(MemBlockBacking::new(64 * 1024, 4096).unwrap());
+            let store = Rc::new(format_block_store(backing.clone(), vol.clone()).await.unwrap());
+            CowFs::format_volume(&*store, &*store, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let active_slot = store.active_superblock_slot();
+            let active_seqno = store.seqno();
+            drop(store);
+
+            let clean = backing.borrow_bytes().to_vec();
+            let other_slot = 1 - active_slot;
+            let other_off = (other_slot as usize) * SUPERBLOCK_SIZE;
+            let active_off = (active_slot as usize) * SUPERBLOCK_SIZE;
+
+            // Construct a checksum-valid newer `BLOCK_STORE_VERSION` (v2) superblock with higher seqno
+            // in the alternate slot while the active slot remains valid v1.
+            let mut upgraded = clean.clone();
+            let mut newer_sb = [0u8; SUPERBLOCK_SIZE];
+            newer_sb.copy_from_slice(&clean[active_off..active_off + SUPERBLOCK_SIZE]);
+            newer_sb[8..12].copy_from_slice(&(BLOCK_STORE_VERSION + 1).to_be_bytes());
+            newer_sb[16..24].copy_from_slice(&(active_seqno + 1).to_be_bytes());
+            let csum = sha384(&newer_sb[..SUPERBLOCK_CSUM_OFFSET]);
+            newer_sb[SUPERBLOCK_CSUM_OFFSET..].copy_from_slice(csum.as_slice());
+            upgraded[other_off..other_off + SUPERBLOCK_SIZE].copy_from_slice(&newer_sb);
+
+            let upgraded_backing = Rc::new(MemBlockBacking::from_vec(upgraded, 4096).unwrap());
+            assert_eq!(
+                BlockStore::open(upgraded_backing).await.err(),
+                Some(Errno::EPROTONOSUPPORT)
+            );
+
+            // Contrast: an UNVERIFIED bit-flip in `version` (bad SHA-384 checksum) on the alternate
+            // slot must still fall back cleanly to the valid v1 active slot!
+            let mut corrupted = clean;
+            corrupted[other_off + 8..other_off + 12]
+                .copy_from_slice(&(BLOCK_STORE_VERSION + 1).to_be_bytes());
+            let corrupted_backing = Rc::new(MemBlockBacking::from_vec(corrupted, 4096).unwrap());
+            let reopened = BlockStore::open(corrupted_backing).await.unwrap();
+            assert_eq!(reopened.seqno(), active_seqno);
+            assert_eq!(reopened.active_superblock_slot(), active_slot);
         })
         .unwrap();
     }

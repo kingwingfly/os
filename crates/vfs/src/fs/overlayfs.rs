@@ -148,7 +148,7 @@ pub struct OverlayMountOpts {
 pub fn default_locked_base_paths_for_target(target: &str) -> Vec<String> {
     let normalized = normalize_target_path(target);
     match normalized.as_str() {
-        "/" => vec![
+        "/" | "/sysroot" => vec![
             "/etc/os-release".into(),
             "/usr/lib/os-release".into(),
             "/etc/initrd-release".into(),
@@ -156,14 +156,14 @@ pub fn default_locked_base_paths_for_target(target: &str) -> Vec<String> {
             "/etc/os-trust".into(),
             "/etc/os/homed-keys".into(),
         ],
-        "/etc" => vec![
+        "/etc" | "/sysroot/etc" => vec![
             "/os-release".into(),
             "/initrd-release".into(),
             "/os-trust".into(),
             "/os/homed-keys".into(),
         ],
-        "/usr" => vec!["/lib/os-release".into(), "/lib/initrd-release".into()],
-        "/usr/lib" => vec!["/os-release".into(), "/initrd-release".into()],
+        "/usr" | "/sysroot/usr" => vec!["/lib/os-release".into(), "/lib/initrd-release".into()],
+        "/usr/lib" | "/sysroot/usr/lib" => vec!["/os-release".into(), "/initrd-release".into()],
         _ => Vec::new(),
     }
 }
@@ -1344,12 +1344,12 @@ impl OverlayFs {
         child_path.push(name.to_string());
         let mut state = self.state.borrow_mut();
 
+        // Only coalesce hardlinks via `by_origin` when backed by an `upper` handle (Linux
+        // `index=off` semantics, H13). Lower-only hardlinks receive independent overlay nodes per
+        // path so copying up, unlinking, or renaming one lower alias never mutates or breaks a
+        // sibling lower alias (`ESTALE`/`ENOENT`).
         let origin_key = if !resolved.locked && resolved.file_type != FileType::Dir {
-            if let Some(ref u) = resolved.upper {
-                Some((None, u.node))
-            } else {
-                resolved.lowers.first().map(|(idx, h)| (Some(*idx), h.node))
-            }
+            resolved.upper.as_ref().map(|u| (None, u.node))
         } else {
             None
         };
@@ -1606,6 +1606,15 @@ impl OverlayFs {
     /// `atime`/`mtime` and non-`trusted.overlay.*` xattrs, and eagerly redirecting any active lower
     /// open references on `node_ino` to the new upper handle.
     async fn copy_up_node(&self, node_ino: u64, skip_data: bool) -> Result<Handle> {
+        self.copy_up_node_at(node_ino, None, skip_data).await
+    }
+
+    async fn copy_up_node_at(
+        &self,
+        node_ino: u64,
+        target_loc: Option<(u64, &str)>,
+        skip_data: bool,
+    ) -> Result<Handle> {
         let upper = self.require_rw()?;
         let snapshot = {
             let state = self.state.borrow();
@@ -1625,8 +1634,10 @@ impl OverlayFs {
         }
 
         let (lower_idx, lower_handle) = snapshot.lowers.first().cloned().ok_or(Errno::ESTALE)?;
-        let parent_ino = snapshot.parent_ino.ok_or(Errno::EINVAL)?;
-        let name = snapshot.name.clone();
+        let (parent_ino, name) = match target_loc {
+            Some((p_ino, n)) => (p_ino, n.to_string()),
+            None => (snapshot.parent_ino.ok_or(Errno::EINVAL)?, snapshot.name.clone()),
+        };
         check_component(&name)?;
         if is_whiteout_name(&name) {
             return Err(Errno::EINVAL);
@@ -1772,6 +1783,16 @@ impl OverlayFs {
             Ok(h) => h,
             Err(e) => {
                 let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_name).await;
+                if e == Errno::EEXIST
+                    && let Some(raced_upper) = self
+                        .state
+                        .borrow()
+                        .nodes
+                        .get(&node_ino)
+                        .and_then(|n| n.upper.clone())
+                {
+                    return Ok(raced_upper);
+                }
                 return Err(e);
             }
         };
@@ -2377,10 +2398,13 @@ impl OverlayFs {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stage_special_over_whiteout<F>(
         &self,
         upper_dir: &Handle,
         name: &str,
+        has_chr_wh: bool,
+        has_wh_file: bool,
         dir_perm: &PermNode,
         cred: &Cred,
         mode: u16,
@@ -2394,6 +2418,7 @@ impl OverlayFs {
         let new_meta = make_created_node(&cred.identity, dir_perm, mode, false, cred.umask);
         let tmp_name = self.state.borrow_mut().alloc_work_name();
         let tmp_entry = create_tmp(&upper.fs, &upper.work_root, &tmp_name).await?;
+        let mut renamed = false;
         let stage_res: Result<()> = async {
             let owner_attr = SetAttr {
                 uid: Some(new_meta.owner),
@@ -2408,6 +2433,11 @@ impl OverlayFs {
                 };
                 upper.fs.setattr(&root, &tmp_entry.handle, &mode_attr).await?;
             }
+            let rename_flags = if has_chr_wh {
+                RenameFlags::empty()
+            } else {
+                RenameFlags::NOREPLACE
+            };
             upper
                 .fs
                 .rename(
@@ -2416,14 +2446,22 @@ impl OverlayFs {
                     &tmp_name,
                     upper_dir,
                     name,
-                    RenameFlags::empty(),
+                    rename_flags,
                 )
                 .await?;
-            self.clear_upper_wh_file(upper_dir, name).await
+            renamed = true;
+            if has_wh_file {
+                self.clear_upper_wh_file(upper_dir, name).await?;
+            }
+            Ok(())
         }
         .await;
         if let Err(e) = stage_res {
-            let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_name).await;
+            if renamed {
+                let _ = upper.fs.unlink(&root, upper_dir, name).await;
+            } else {
+                let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_name).await;
+            }
             return Err(e);
         }
         let fresh_meta = upper.fs.metadata(&root, &tmp_entry.handle).await?;
@@ -2792,9 +2830,11 @@ impl Filesystem for OverlayFs {
                     let (has_chr_wh, has_wh_file) =
                         self.upper_has_whiteout(&upper_dir, name).await?;
 
-                    let (u_entry, u_open) = if has_chr_wh {
+                    let (u_entry, u_open) = if has_chr_wh || has_wh_file {
                         // Stage inside work_root, preserve creator open access even for read-only
-                        // `mode`, and atomically replace the `0:0` whiteout via rename.
+                        // `mode`, atomically move into `upper_dir`, and clear `.wh.<name>` ONLY
+                        // AFTER the replacement entry is in place (H14) so creation failures never
+                        // resurrect a deleted lower file.
                         let root = root_cred_raw();
                         let new_meta = make_created_node(
                             &cred.identity,
@@ -2810,6 +2850,7 @@ impl Filesystem for OverlayFs {
                             .fs
                             .create(&root, &upper.work_root, &tmp_name, 0o600, &stage_opts)
                             .await?;
+                        let mut renamed = false;
                         let stage_res: Result<()> = async {
                             upper
                                 .fs
@@ -2834,6 +2875,11 @@ impl Filesystem for OverlayFs {
                                     },
                                 )
                                 .await?;
+                            let rename_flags = if has_chr_wh {
+                                RenameFlags::empty()
+                            } else {
+                                RenameFlags::NOREPLACE
+                            };
                             upper
                                 .fs
                                 .rename(
@@ -2842,9 +2888,10 @@ impl Filesystem for OverlayFs {
                                     &tmp_name,
                                     &upper_dir,
                                     name,
-                                    RenameFlags::empty(),
+                                    rename_flags,
                                 )
                                 .await?;
+                            renamed = true;
                             if has_wh_file {
                                 self.clear_upper_wh_file(&upper_dir, name).await?;
                             }
@@ -2853,7 +2900,11 @@ impl Filesystem for OverlayFs {
                         .await;
                         if let Err(e) = stage_res {
                             let _ = upper.fs.release(&tmp_open).await;
-                            let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_name).await;
+                            if renamed {
+                                let _ = upper.fs.unlink(&root, &upper_dir, name).await;
+                            } else {
+                                let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_name).await;
+                            }
                             return Err(e);
                         }
                         let fresh_meta = upper.fs.metadata(&root, &tmp_entry.handle).await?;
@@ -2865,9 +2916,6 @@ impl Filesystem for OverlayFs {
                             tmp_open,
                         )
                     } else {
-                        if has_wh_file {
-                            self.clear_upper_wh_file(&upper_dir, name).await?;
-                        }
                         upper.fs.create(cred, &upper_dir, name, mode, options).await?
                     };
 
@@ -3101,11 +3149,13 @@ impl Filesystem for OverlayFs {
             let upper_dir = self.ensure_upper_dir(dir_node.ino).await?;
             let (has_chr_wh, has_wh_file) = self.upper_has_whiteout(&upper_dir, name).await?;
 
-            let u_entry = if has_chr_wh {
+            let u_entry = if has_chr_wh || has_wh_file {
                 let rdev_owned = rdev.to_string();
                 self.stage_special_over_whiteout(
                     &upper_dir,
                     name,
+                    has_chr_wh,
+                    has_wh_file,
                     &dir_perm,
                     cred,
                     mode,
@@ -3116,9 +3166,6 @@ impl Filesystem for OverlayFs {
                 )
                 .await?
             } else {
-                if has_wh_file {
-                    self.clear_upper_wh_file(&upper_dir, name).await?;
-                }
                 upper.fs.mknod(cred, &upper_dir, name, mode, rdev).await?
             };
 
@@ -3166,10 +3213,12 @@ impl Filesystem for OverlayFs {
             let upper_dir = self.ensure_upper_dir(dir_node.ino).await?;
             let (has_chr_wh, has_wh_file) = self.upper_has_whiteout(&upper_dir, name).await?;
 
-            let u_entry = if has_chr_wh {
+            let u_entry = if has_chr_wh || has_wh_file {
                 self.stage_special_over_whiteout(
                     &upper_dir,
                     name,
+                    has_chr_wh,
+                    has_wh_file,
                     &dir_perm,
                     cred,
                     mode,
@@ -3179,9 +3228,6 @@ impl Filesystem for OverlayFs {
                 )
                 .await?
             } else {
-                if has_wh_file {
-                    self.clear_upper_wh_file(&upper_dir, name).await?;
-                }
                 upper.fs.mksock(cred, &upper_dir, name, mode).await?
             };
 
@@ -3230,11 +3276,13 @@ impl Filesystem for OverlayFs {
             let upper_dir = self.ensure_upper_dir(dir_node.ino).await?;
             let (has_chr_wh, has_wh_file) = self.upper_has_whiteout(&upper_dir, name).await?;
 
-            let u_entry = if has_chr_wh {
+            let u_entry = if has_chr_wh || has_wh_file {
                 let target_owned = target.to_string();
                 self.stage_special_over_whiteout(
                     &upper_dir,
                     name,
+                    has_chr_wh,
+                    has_wh_file,
                     &dir_perm,
                     cred,
                     0o777,
@@ -3245,9 +3293,6 @@ impl Filesystem for OverlayFs {
                 )
                 .await?
             } else {
-                if has_wh_file {
-                    self.clear_upper_wh_file(&upper_dir, name).await?;
-                }
                 upper.fs.symlink(cred, &upper_dir, name, target).await?
             };
 
@@ -3689,10 +3734,11 @@ impl Filesystem for OverlayFs {
                 return Ok(());
             }
 
-            // Non-directory rename: copy up lower source if needed, rename in upper, whiteout
-            // `from` when `from` exists in lower layers.
+            // Non-directory rename: copy up lower source explicitly at `(from_node.ino, from)`
+            // if needed, rename in upper, and whiteout `from` when `from` exists in lower layers.
             if src_res.upper.is_none() {
-                self.copy_up_node(src_node.ino, false).await?;
+                self.copy_up_node_at(src_node.ino, Some((from_node.ino, from)), false)
+                    .await?;
             }
             let upper_from = self.ensure_upper_dir(from_node.ino).await?;
             let upper_to = self.ensure_upper_dir(to_node.ino).await?;

@@ -1608,6 +1608,117 @@ impl Vfs {
     // Working directory & root syscalls: getcwd, chdir, fchdir, chroot
     // -------------------------------------------------------------------------
 
+    /// Walk upward from `(start_pin, start_handle)` across mount boundaries to `root_anchor`,
+    /// returning the canonical absolute path relative to `root_anchor` (or `Err(Errno::ENOENT)` if
+    /// detached/outside `root_anchor`, `Err(Errno::ELOOP)` if ancestry exceeds 4096 hops).
+    async fn canonical_path_to_root(
+        &self,
+        cred: &Cred,
+        ns: &Rc<RefCell<MountNamespace>>,
+        root_anchor: &PathAnchor,
+        mut cur_pin: MountPin,
+        mut cur_handle: Handle,
+    ) -> Result<String> {
+        let mut cur_ns = if ns.borrow().id() == cur_pin.ns_id() {
+            Rc::clone(ns)
+        } else {
+            self.inner
+                .namespace_by_id(cur_pin.ns_id())
+                .unwrap_or_else(|| Rc::clone(ns))
+        };
+        let mut components: Vec<String> = Vec::new();
+        for _ in 0..4096 {
+            cur_pin.guard_enter(cred)?;
+            if root_anchor.same_location(&cur_pin, cur_handle.node) {
+                let path = if components.is_empty() {
+                    "/".to_string()
+                } else {
+                    components.reverse();
+                    format!("/{}", components.join("/"))
+                };
+                if path.len() > abi::PATH_MAX {
+                    return Err(Errno::ENAMETOOLONG);
+                }
+                return Ok(path);
+            }
+
+            let mut mount_hops = 0usize;
+            while cur_handle.node == cur_pin.root_node() {
+                mount_hops += 1;
+                if mount_hops > 4096 {
+                    return Err(Errno::ELOOP);
+                }
+                if root_anchor.same_location(&cur_pin, cur_handle.node) {
+                    let path = if components.is_empty() {
+                        "/".to_string()
+                    } else {
+                        components.reverse();
+                        format!("/{}", components.join("/"))
+                    };
+                    if path.len() > abi::PATH_MAX {
+                        return Err(Errno::ENAMETOOLONG);
+                    }
+                    return Ok(path);
+                }
+                if cur_pin.is_detached() {
+                    if let Some((p_pin, mp_handle, _, _)) =
+                        cur_pin.detached_mount_parent(cur_pin.id())
+                    {
+                        cur_pin = p_pin;
+                        cur_handle = mp_handle;
+                        continue;
+                    }
+                    // Detached mount root (`umount2(MNT_DETACH)`) -> ENOENT (`unmount-cwd`).
+                    return Err(Errno::ENOENT);
+                }
+                if cur_ns.borrow().id() != cur_pin.ns_id()
+                    && let Some(found) = self.inner.namespace_by_id(cur_pin.ns_id())
+                {
+                    cur_ns = found;
+                }
+                let parent_step = cur_ns
+                    .borrow()
+                    .entry(cur_pin.id())
+                    .and_then(|e| e.parent.as_ref())
+                    .map(|att| (att.parent_pin.clone(), att.mountpoint.clone()));
+                match parent_step {
+                    Some((p_pin, mp_handle)) => {
+                        cur_pin = p_pin;
+                        cur_handle = mp_handle;
+                    }
+                    // Reached namespace `/` without hitting `ctx.root` -> outside `chroot` (`ENOENT`).
+                    None => return Err(Errno::ENOENT),
+                }
+            }
+
+            cur_pin.guard_enter(cred)?;
+            if root_anchor.same_location(&cur_pin, cur_handle.node) {
+                let path = if components.is_empty() {
+                    "/".to_string()
+                } else {
+                    components.reverse();
+                    format!("/{}", components.join("/"))
+                };
+                if path.len() > abi::PATH_MAX {
+                    return Err(Errno::ENAMETOOLONG);
+                }
+                return Ok(path);
+            }
+
+            match cur_pin
+                .guard_op(cred, false, false, cur_pin.fs().parent(cred, &cur_handle))
+                .await?
+            {
+                Some((parent_entry, name)) => {
+                    components.push(name);
+                    cur_handle = parent_entry.handle;
+                }
+                None => return Err(Errno::ENOENT),
+            }
+        }
+        Err(Errno::ELOOP)
+    }
+
     pub async fn getcwd(&self, pid: u32) -> Result<String> {
         self.with_caller(pid, async move {
             let (cred, ns, fs_ctx, _) = self.snapshot_proc(pid)?;
@@ -1616,115 +1727,30 @@ impl Vfs {
                 (ctx.root.clone(), ctx.cwd.clone())
             };
 
-            let mut cur_pin = cwd_anchor.pin;
-            let mut cur_handle = cwd_anchor.handle;
-            let mut cur_ns = if ns.borrow().id() == cur_pin.ns_id() {
-                Rc::clone(&ns)
-            } else {
-                self.inner
-                    .namespace_by_id(cur_pin.ns_id())
-                    .unwrap_or_else(|| Rc::clone(&ns))
-            };
-            cur_pin.guard_enter(&cred)?;
+            cwd_anchor.pin.guard_enter(&cred)?;
 
             // Verify `cwd` has not been unlinked (`cwd-remove` -> ENOENT even if cwd == root).
-            let cwd_meta = cur_pin
+            let cwd_meta = cwd_anchor
+                .pin
                 .guard_op(
                     &cred,
                     false,
                     false,
-                    cur_pin.fs().metadata(&cred, &cur_handle),
+                    cwd_anchor.pin.fs().metadata(&cred, &cwd_anchor.handle),
                 )
                 .await?;
             if cwd_meta.nlink == 0 {
                 return Err(Errno::ENOENT);
             }
 
-            let mut components: Vec<String> = Vec::new();
-            loop {
-                cur_pin.guard_enter(&cred)?;
-                if root_anchor.same_location(&cur_pin, cur_handle.node) {
-                    let path = if components.is_empty() {
-                        "/".to_string()
-                    } else {
-                        components.reverse();
-                        format!("/{}", components.join("/"))
-                    };
-                    if path.len() > abi::PATH_MAX {
-                        return Err(Errno::ENAMETOOLONG);
-                    }
-                    return Ok(path);
-                }
-
-                while cur_handle.node == cur_pin.root_node() {
-                    if root_anchor.same_location(&cur_pin, cur_handle.node) {
-                        let path = if components.is_empty() {
-                            "/".to_string()
-                        } else {
-                            components.reverse();
-                            format!("/{}", components.join("/"))
-                        };
-                        if path.len() > abi::PATH_MAX {
-                            return Err(Errno::ENAMETOOLONG);
-                        }
-                        return Ok(path);
-                    }
-                    if cur_pin.is_detached() {
-                        if let Some((p_pin, mp_handle, _, _)) =
-                            cur_pin.detached_mount_parent(cur_pin.id())
-                        {
-                            cur_pin = p_pin;
-                            cur_handle = mp_handle;
-                            continue;
-                        }
-                        // Detached mount root (`umount2(MNT_DETACH)`) -> ENOENT (`unmount-cwd`).
-                        return Err(Errno::ENOENT);
-                    }
-                    if cur_ns.borrow().id() != cur_pin.ns_id()
-                        && let Some(found) = self.inner.namespace_by_id(cur_pin.ns_id())
-                    {
-                        cur_ns = found;
-                    }
-                    let parent_step = cur_ns
-                        .borrow()
-                        .entry(cur_pin.id())
-                        .and_then(|e| e.parent.as_ref())
-                        .map(|att| (att.parent_pin.clone(), att.mountpoint.clone()));
-                    match parent_step {
-                        Some((p_pin, mp_handle)) => {
-                            cur_pin = p_pin;
-                            cur_handle = mp_handle;
-                        }
-                        // Reached namespace `/` without hitting `ctx.root` -> outside `chroot` (`ENOENT`).
-                        None => return Err(Errno::ENOENT),
-                    }
-                }
-
-                cur_pin.guard_enter(&cred)?;
-                if root_anchor.same_location(&cur_pin, cur_handle.node) {
-                    let path = if components.is_empty() {
-                        "/".to_string()
-                    } else {
-                        components.reverse();
-                        format!("/{}", components.join("/"))
-                    };
-                    if path.len() > abi::PATH_MAX {
-                        return Err(Errno::ENAMETOOLONG);
-                    }
-                    return Ok(path);
-                }
-
-                match cur_pin
-                    .guard_op(&cred, false, false, cur_pin.fs().parent(&cred, &cur_handle))
-                    .await?
-                {
-                    Some((parent_entry, name)) => {
-                        components.push(name);
-                        cur_handle = parent_entry.handle;
-                    }
-                    None => return Err(Errno::ENOENT),
-                }
-            }
+            self.canonical_path_to_root(
+                &cred,
+                &ns,
+                &root_anchor,
+                cwd_anchor.pin,
+                cwd_anchor.handle,
+            )
+            .await
         })
         .await
     }
@@ -3048,15 +3074,18 @@ impl Vfs {
             };
 
             let mut locked_base_paths = opts.locked_base_paths;
-            let effective_target = if target.starts_with('/') {
-                target.to_string()
-            } else if ctx_snap.cwd.pin.id() == ctx_snap.root.pin.id()
-                && ctx_snap.cwd.handle.node == ctx_snap.root.handle.node
-            {
-                format!("/{target}")
-            } else {
-                target.to_string()
-            };
+            // Canonicalize the resolved mountpoint relative to the caller's root before deriving
+            // default locked base paths (B6), so relative targets like `.` or `../etc` from any
+            // `cwd` AND Stage 1 `/sysroot/*` targets cannot bypass immutable base-path locks.
+            let effective_target = self
+                .canonical_path_to_root(
+                    &cred,
+                    &ns,
+                    &ctx_snap.root,
+                    dst_pin.clone(),
+                    dst_entry.handle.clone(),
+                )
+                .await?;
             for p in crate::overlayfs::default_locked_base_paths_for_target(&effective_target) {
                 if !locked_base_paths.contains(&p) {
                     locked_base_paths.push(p);
@@ -4204,7 +4233,24 @@ impl Vfs {
                 }
                 ParentResolution::Child(t) => {
                     if t.parent_pin.effective_rdonly() {
-                        return Err(Errno::EROFS);
+                        // POSIX/Linux: check whether the target entry already exists (`EEXIST`)
+                        // BEFORE failing with `EROFS` on a read-only parent so `mkdir("/run")`
+                        // and `mkdir("/root")` on RO `/` return `EEXIST` while creating new
+                        // entries still returns `EROFS`.
+                        match t
+                            .parent_pin
+                            .guard_op(
+                                &cred,
+                                false,
+                                false,
+                                t.parent_pin.fs().lookup(&cred, &t.parent.handle, &t.name),
+                            )
+                            .await
+                        {
+                            Ok(_) => return Err(Errno::EEXIST),
+                            Err(Errno::ENOENT) => return Err(Errno::EROFS),
+                            Err(e) => return Err(e),
+                        }
                     }
                     let entry = t
                         .parent_pin

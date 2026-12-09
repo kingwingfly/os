@@ -2106,20 +2106,76 @@ fn phase4_protected_paths_whiteouts_opaque_dirs_and_symlinks() {
     assert!(!protected("/etc/os-release.bak"));
     assert!(!protected("/usr/lib/extension-release.d/extension-release.demo"));
 
-    // Enforced across Kind::Base, Kind::Sysext, and Kind::Confext inside allows().
+    // Kind::Base is the signed immutable OS `/usr` image: baked file `/usr/lib/os-release`
+    // is permitted, while `/etc/*`, `/usr/lib/initrd-release`, whiteouts, opaque markers,
+    // non-dir protected ancestors, and symlinks targeting protected paths are strictly rejected.
     let base_img = image(Kind::Base, vec![]);
+    assert!(base_img.allows("/usr/lib/os-release", false));
+    assert!(!base_img.allows("/usr/lib/os-release", true));
     for p in [
-        "/usr/lib/os-release",
         "/usr/lib/initrd-release",
         "/etc/os-release",
+        "/etc/initrd-release",
         "/etc/os-trust",
         "/etc/os/homed-keys",
         "/etc/passwd",
+        "/usr/lib/.wh.os-release",
+        "/usr/lib/.wh.initrd-release",
+        "/usr/lib/.wh..wh..opq",
+        "/usr/.wh.lib",
+        "/usr/.wh..wh..opq",
+        "/usr/share/.wh.old",
+        "/usr/lib",
+        "/usr",
     ] {
         assert!(!base_img.allows(p, false), "Base must reject {p}");
     }
+    assert!(base_img.allows("/usr/lib", true));
     assert!(base_img.allows("/usr/bin/echo", false));
     assert!(base_img.allows("/etc", true));
+    assert!(
+        image(
+            Kind::Base,
+            vec![dir("/"), dir("/usr"), dir("/usr/lib"), file("/usr/lib/os-release")],
+        )
+        .validate()
+        .is_ok()
+    );
+    // Base must reject symlinks at `/usr/lib/os-release` or targeting protected/out-of-root paths.
+    for bad_base in [
+        vec![dir("/"), dir("/usr"), dir("/usr/lib"), link("/usr/lib/os-release", "/usr/bin/echo")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/leak", "/etc/os-release")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/leak", "../lib/os-release")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/esc", "../../../etc/os-trust")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/root", "../..")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/etc-alias", "/etc")],
+        vec![dir("/"), dir("/usr"), file("/usr/lib")],
+        vec![dir("/"), dir("/usr"), dir("/usr/lib"), file("/usr/lib/.wh.os-release")],
+        vec![dir("/"), dir("/usr"), dir("/usr/lib"), file("/usr/lib/.wh..wh..opq")],
+    ] {
+        assert!(
+            image(Kind::Base, bad_base).validate().is_err(),
+            "Base must reject B12 violation"
+        );
+    }
+    // Standard usr-merge symlinks in Base (`/lib -> usr/lib`, `/lib64 -> usr/lib`, `/usr/lib64 -> lib`) remain valid!
+    let usr_merge_base = image(
+        Kind::Base,
+        vec![
+            dir("/"),
+            link("/bin", "usr/bin"),
+            link("/lib", "usr/lib"),
+            link("/lib64", "usr/lib"),
+            dir("/usr"),
+            dir("/usr/bin"),
+            file("/usr/bin/echo"),
+            dir("/usr/lib"),
+            file("/usr/lib/os-release"),
+            link("/usr/lib64", "lib"),
+        ],
+    );
+    assert!(usr_merge_base.validate().is_ok());
+    assert!(Composition::new(&usr_merge_base, &[]).is_ok());
 
     let sysext_img = image(Kind::Sysext, vec![]);
     assert!(!sysext_img.allows("/usr/lib/os-release", false));
@@ -2197,6 +2253,21 @@ fn phase4_protected_paths_whiteouts_opaque_dirs_and_symlinks() {
         ("/usr/lib", "/usr/fake-lib", DdiKind::Sysext),
         ("/usr/lib/alias", "os-release", DdiKind::Sysext),
         ("/usr/bin/alias", "/etc/os-release", DdiKind::Sysext),
+        // H8: symlinks resolving to `/` or protected ancestor directories (`/etc`, `/etc/os`, `/usr`, `/usr/lib`).
+        ("/etc/root", "/", DdiKind::Confext),
+        ("/etc/root", "..", DdiKind::Confext),
+        ("/etc/root-etc", "/etc", DdiKind::Confext),
+        ("/etc/sub/up", "..", DdiKind::Confext),
+        ("/etc/os-alias", "/etc/os", DdiKind::Confext),
+        ("/etc/sub/os-alias", "../os", DdiKind::Confext),
+        ("/etc/out-and-back", "/var/../etc/ok", DdiKind::Confext),
+        ("/usr/bin/root", "/", DdiKind::Sysext),
+        ("/usr/bin/root", "../..", DdiKind::Sysext),
+        ("/usr/bin/up", "..", DdiKind::Sysext),
+        ("/usr/lib-alias", "/usr/lib", DdiKind::Sysext),
+        ("/usr/bin/lib-alias", "../lib", DdiKind::Sysext),
+        ("/usr/out-and-back", "/var/../usr/bin/x", DdiKind::Sysext),
+        ("/etc/wh-link", "/etc/conf.d/.wh.foo", DdiKind::Confext),
     ] {
         assert!(
             is_forbidden_extension_symlink(link_path, target, class),

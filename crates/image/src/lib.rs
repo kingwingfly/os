@@ -680,34 +680,18 @@ fn path_in_extension_roots(path: &str, class: DdiKind) -> bool {
     }
 }
 
-/// Returns `true` when `path` MUST be rejected inside a `sysext` or `confext` extension image.
-///
-/// Rejects:
-/// - invalid paths and non-extension `DdiKind` values,
-/// - paths outside the class's managed hierarchy (`/usr`, `/opt` for `Sysext`; `/etc` for `Confext`),
-/// - any [`protected`] path (including `/etc/os-release`, `/usr/lib/os-release`,
-///   `/etc/initrd-release`, `/usr/lib/initrd-release`, `/etc/os-trust`, `/etc/os/homed-keys`,
-///   and `/etc/{passwd,group,shadow,gshadow,sudoers,sudoers.d}`),
-/// - OCI/overlayfs whiteouts (`.wh.<name>`) targeting any protected path or ancestor of a
-///   protected path (e.g. `.wh.os-release`, `.wh.passwd`, `.wh.os`, `.wh.lib`),
-/// - opaque directory markers (`.wh..wh..opq`) placed on `/etc`, `/usr`, `/usr/lib`, `/etc/os`,
-///   or any ancestor of a protected path,
-/// - malformed/nested `.wh.` path components or unknown `.wh..wh.*` internal markers.
-pub fn is_forbidden_extension_path(path: &str, class: DdiKind) -> bool {
-    if !valid_path(path) || !path_in_extension_roots(path, class) {
+fn has_forbidden_whiteout_or_opaque(path: &str, reject_all_whiteouts: bool) -> bool {
+    if !valid_path(path) {
         return true;
     }
     if path == "/" {
         return false;
     }
-    if protected(path) {
-        return true;
-    }
     let segments: Vec<&str> = path[1..].split('/').collect();
     for (idx, &seg) in segments.iter().enumerate() {
         let is_last = idx + 1 == segments.len();
         if seg == ".wh..wh..opq" {
-            if !is_last {
+            if reject_all_whiteouts || !is_last {
                 return true;
             }
             let dir = parent(path);
@@ -717,7 +701,8 @@ pub fn is_forbidden_extension_path(path: &str, class: DdiKind) -> bool {
         } else if seg.starts_with(".wh..wh.") {
             return true;
         } else if let Some(target_name) = seg.strip_prefix(".wh.") {
-            if !is_last
+            if reject_all_whiteouts
+                || !is_last
                 || target_name.is_empty()
                 || target_name == "."
                 || target_name == ".."
@@ -739,18 +724,14 @@ pub fn is_forbidden_extension_path(path: &str, class: DdiKind) -> bool {
     false
 }
 
-/// Returns `true` when setting `trusted.overlay.opaque = "y"` on `dir_path` inside an extension
-/// of `class` MUST be rejected (e.g. on `/etc`, `/etc/os`, `/usr`, `/usr/lib`).
-pub fn is_forbidden_extension_opaque_dir(dir_path: &str, class: DdiKind) -> bool {
-    is_forbidden_extension_path(dir_path, class) || is_protected_ancestor(dir_path)
-}
-
-/// Returns `true` when a symlink at `link_path -> target` inside an extension of `class` MUST be
-/// rejected (replaces a protected path/ancestor, escapes `/`, leaves the class's allowed roots,
-/// or resolves to a forbidden/protected/whiteout path).
-pub fn is_forbidden_extension_symlink(link_path: &str, target: &str, class: DdiKind) -> bool {
-    if is_forbidden_extension_path(link_path, class)
+/// Returns `true` when a symlink at `link_path -> target` inside a `Kind::Base` image MUST be
+/// rejected (replaces a protected path/ancestor such as `/usr/lib/os-release` or `/usr/lib`,
+/// escapes `/`, targets `/`, `/etc`, a protected path, a whiteout marker, or an out-of-root path).
+fn is_forbidden_base_symlink(link_path: &str, target: &str) -> bool {
+    if !valid_path(link_path)
+        || protected(link_path)
         || is_protected_ancestor(link_path)
+        || has_forbidden_whiteout_or_opaque(link_path, true)
         || target.is_empty()
         || target.len() > 4096
         || target.contains('\0')
@@ -788,7 +769,100 @@ pub fn is_forbidden_extension_symlink(link_path: &str, target: &str, class: DdiK
     } else {
         format!("/{}", parts.join("/"))
     };
-    is_forbidden_extension_path(&resolved, class)
+    if resolved == "/"
+        || protected(&resolved)
+        || has_forbidden_whiteout_or_opaque(&resolved, true)
+    {
+        return true;
+    }
+    !(below(&resolved, "/usr")
+        || below(&resolved, "/sys")
+        || matches!(resolved.as_str(), "/bin" | "/sbin" | "/lib" | "/lib64"))
+}
+
+/// Returns `true` when `path` MUST be rejected inside a `sysext` or `confext` extension image.
+///
+/// Rejects:
+/// - invalid paths and non-extension `DdiKind` values,
+/// - paths outside the class's managed hierarchy (`/usr`, `/opt` for `Sysext`; `/etc` for `Confext`),
+/// - any [`protected`] path (including `/etc/os-release`, `/usr/lib/os-release`,
+///   `/etc/initrd-release`, `/usr/lib/initrd-release`, `/etc/os-trust`, `/etc/os/homed-keys`,
+///   and `/etc/{passwd,group,shadow,gshadow,sudoers,sudoers.d}`),
+/// - OCI/overlayfs whiteouts (`.wh.<name>`) targeting any protected path or ancestor of a
+///   protected path (e.g. `.wh.os-release`, `.wh.passwd`, `.wh.os`, `.wh.lib`),
+/// - opaque directory markers (`.wh..wh..opq`) placed on `/etc`, `/usr`, `/usr/lib`, `/etc/os`,
+///   or any ancestor of a protected path,
+/// - malformed/nested `.wh.` path components or unknown `.wh..wh.*` internal markers.
+pub fn is_forbidden_extension_path(path: &str, class: DdiKind) -> bool {
+    if !valid_path(path) || !path_in_extension_roots(path, class) {
+        return true;
+    }
+    if path == "/" {
+        return false;
+    }
+    if protected(path) {
+        return true;
+    }
+    has_forbidden_whiteout_or_opaque(path, false)
+}
+
+/// Returns `true` when setting `trusted.overlay.opaque = "y"` on `dir_path` inside an extension
+/// of `class` MUST be rejected (e.g. on `/etc`, `/etc/os`, `/usr`, `/usr/lib`).
+pub fn is_forbidden_extension_opaque_dir(dir_path: &str, class: DdiKind) -> bool {
+    is_forbidden_extension_path(dir_path, class) || is_protected_ancestor(dir_path)
+}
+
+/// Returns `true` when a symlink at `link_path -> target` inside an extension of `class` MUST be
+/// rejected (replaces a protected path/ancestor, escapes `/`, traverses out-of-root prefixes,
+/// resolves to `"/"` or any protected ancestor directory, or resolves to a forbidden/protected/whiteout path).
+pub fn is_forbidden_extension_symlink(link_path: &str, target: &str, class: DdiKind) -> bool {
+    if is_forbidden_extension_path(link_path, class)
+        || is_protected_ancestor(link_path)
+        || target.is_empty()
+        || target.len() > 4096
+        || target.contains('\0')
+    {
+        return true;
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        let dir = parent(link_path);
+        if dir == "/" {
+            Vec::new()
+        } else {
+            dir[1..].split('/').collect()
+        }
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.is_empty() {
+                    return true;
+                }
+                if !path_in_extension_roots(&format!("/{}", parts[0]), class) {
+                    return true;
+                }
+                parts.pop();
+            }
+            name => {
+                if name.len() > 255 {
+                    return true;
+                }
+                parts.push(name);
+            }
+        }
+    }
+    let resolved = if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    resolved == "/"
+        || is_protected_ancestor(&resolved)
+        || is_forbidden_extension_path(&resolved, class)
+        || has_forbidden_whiteout_or_opaque(&resolved, true)
 }
 
 /// Combined extension entry policy check covering paths, opaque directories, and symlinks.
@@ -959,6 +1033,10 @@ impl Image {
                 Node::Symlink { target } => {
                     bounded(target, 4096)?;
                     match self.kind {
+                        Kind::Base => require(
+                            !is_forbidden_base_symlink(&entry.path, target),
+                            "base symlink targets forbidden or out-of-root path",
+                        )?,
                         Kind::Sysext => require(
                             !is_forbidden_extension_symlink(&entry.path, target, DdiKind::Sysext),
                             "sysext symlink targets forbidden or out-of-root path",
@@ -1026,11 +1104,15 @@ impl Image {
                             )))
             }
             Kind::Base => {
-                !protected(path)
-                    && (below(path, "/usr")
-                        || below(path, "/sys")
-                        || matches!(path, "/bin" | "/sbin" | "/lib" | "/lib64")
-                        || (directory && matches!(path, "/opt" | "/etc")))
+                let base_root_allowed = below(path, "/usr")
+                    || below(path, "/sys")
+                    || matches!(path, "/bin" | "/sbin" | "/lib" | "/lib64")
+                    || (directory && matches!(path, "/opt" | "/etc"));
+                let allowed_os_release = !directory && path == "/usr/lib/os-release";
+                base_root_allowed
+                    && !has_forbidden_whiteout_or_opaque(path, true)
+                    && (allowed_os_release
+                        || (!protected(path) && (directory || !is_protected_ancestor(path))))
             }
             Kind::Sysext => {
                 !is_forbidden_extension_path(path, DdiKind::Sysext)
@@ -2974,11 +3056,32 @@ mod root_template_allowlist_tests {
         assert!(!rt.allows("/usr/lib/os-release", true));
         assert!(!rt.allows("/etc/os-trust", false));
 
-        // Base, Sysext, and Confext continue rejecting protected os-release & homed-keys paths.
-        for kind in [Kind::Base, Kind::Sysext, Kind::Confext] {
+        // Kind::Base is the signed immutable OS `/usr` image: baked file `/usr/lib/os-release`
+        // is allowed (never as dir or symlink), while `/etc/*`, `/usr/lib/initrd-release`,
+        // `/.extra`, whiteouts, opaque markers, and non-dir protected ancestors stay rejected.
+        let base_img = empty_image(Kind::Base);
+        assert!(base_img.allows("/usr/lib/os-release", false));
+        assert!(!base_img.allows("/usr/lib/os-release", true));
+        assert!(!base_img.allows("/usr/lib/initrd-release", false));
+        assert!(!base_img.allows("/etc/os-release", false));
+        assert!(!base_img.allows("/etc/os/homed-keys", true));
+        assert!(!base_img.allows("/etc/os/homed-keys/k.json", false));
+        assert!(!base_img.allows("/.extra", true));
+        assert!(!base_img.allows("/usr/lib/.wh.os-release", false));
+        assert!(!base_img.allows("/usr/lib/.wh..wh..opq", false));
+        assert!(!base_img.allows("/usr/.wh.lib", false));
+        assert!(!base_img.allows("/usr/lib", false));
+        assert!(base_img.allows("/usr/lib", true));
+
+        // Sysext and Confext strictly reject ALL protected os-release, initrd-release,
+        // trust-store, homed-keys, and identity paths.
+        for kind in [Kind::Sysext, Kind::Confext] {
             let img = empty_image(kind);
             assert!(!img.allows("/etc/os-release", false), "{kind:?} must block /etc/os-release");
             assert!(!img.allows("/usr/lib/os-release", false), "{kind:?} must block /usr/lib/os-release");
+            assert!(!img.allows("/etc/initrd-release", false), "{kind:?} must block /etc/initrd-release");
+            assert!(!img.allows("/usr/lib/initrd-release", false), "{kind:?} must block /usr/lib/initrd-release");
+            assert!(!img.allows("/etc/os-trust", false), "{kind:?} must block /etc/os-trust");
             assert!(!img.allows("/etc/os/homed-keys", true), "{kind:?} must block /etc/os/homed-keys");
             assert!(!img.allows("/etc/os/homed-keys/k.json", false), "{kind:?} must block /etc/os/homed-keys/*");
             assert!(!img.allows("/.extra", true), "{kind:?} must block /.extra");

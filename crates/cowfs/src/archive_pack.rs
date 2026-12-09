@@ -23,7 +23,7 @@ use cowtree::{
     VolumeHead, VolumeId, WriterLease, WriterMode, digest_to_hex, sha384,
 };
 use os_core::xattr::{self, Space};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use vfs::{BoxFuture, Cred, FileRef, Filesystem, Result, now_or_never};
 
@@ -760,14 +760,37 @@ pub struct CowPackResult {
     pub blocks_written: u64,
 }
 
-struct StagedNode {
-    kind: CowPackEntryKind,
+#[derive(Clone, Copy)]
+enum PackPayload<'a> {
+    Directory,
+    File(&'a [u8]),
+    Symlink(&'a str),
+    Whiteout,
+}
+
+struct PackEntryRef<'a> {
+    path: &'a str,
+    kind: PackPayload<'a>,
     mode: u16,
     uid: u32,
     gid: u32,
     mtime: Timespec,
-    xattrs: BTreeMap<String, Vec<u8>>,
+    xattrs: &'a BTreeMap<String, Vec<u8>>,
+    /// Optional shared source inode identity for regular-file hardlinks discovered during a
+    /// directory tree walk (`(ino, generation)`). Entries sharing `Some(key)` emit a single
+    /// shared inode with `nlink = count` and zero duplicate payload storage.
+    hardlink_key: Option<(u64, u64)>,
+}
+
+struct StagedNode<'a> {
+    kind: PackPayload<'a>,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    mtime: Timespec,
+    xattrs: Option<&'a BTreeMap<String, Vec<u8>>>,
     explicit: bool,
+    hardlink_key: Option<(u64, u64)>,
 }
 
 fn normalize_pack_path(raw: &str, max_depth: usize) -> Result<Vec<String>> {
@@ -824,8 +847,11 @@ fn validate_xattrs(
         {
             return Err(Errno::E2BIG);
         }
-        *total_bytes = total_bytes
+        let entry_bytes = (name.len() as u64)
             .checked_add(val.len() as u64)
+            .ok_or(Errno::ENOSPC)?;
+        *total_bytes = total_bytes
+            .checked_add(entry_bytes)
             .ok_or(Errno::ENOSPC)?;
         if *total_bytes > limits.max_total_bytes {
             return Err(Errno::ENOSPC);
@@ -847,6 +873,35 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
     opts: &CowPackOptions,
     sink: &mut S,
 ) -> Result<CowPackResult> {
+    let refs: Vec<PackEntryRef<'_>> = entries
+        .iter()
+        .map(|entry| {
+            let kind = match &entry.kind {
+                CowPackEntryKind::Directory => PackPayload::Directory,
+                CowPackEntryKind::File(data) => PackPayload::File(data.as_slice()),
+                CowPackEntryKind::Symlink(target) => PackPayload::Symlink(target.as_str()),
+                CowPackEntryKind::Whiteout => PackPayload::Whiteout,
+            };
+            PackEntryRef {
+                path: entry.path.as_str(),
+                kind,
+                mode: entry.mode,
+                uid: entry.uid,
+                gid: entry.gid,
+                mtime: entry.mtime,
+                xattrs: &entry.xattrs,
+                hardlink_key: None,
+            }
+        })
+        .collect();
+    pack_entry_refs_to_cowpack(&refs, opts, sink).await
+}
+
+async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
+    entries: &[PackEntryRef<'_>],
+    opts: &CowPackOptions,
+    sink: &mut S,
+) -> Result<CowPackResult> {
     if opts.volume_uuid.is_empty()
         || opts.volume_uuid.len() > 255
         || opts.volume_uuid.contains('\0')
@@ -860,44 +915,54 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
     let mut total_bytes = 0u64;
     validate_xattrs(&opts.root_xattrs, &opts.limits, &mut total_bytes)?;
 
-    let mut tree: BTreeMap<Vec<String>, StagedNode> = BTreeMap::new();
+    let mut tree: BTreeMap<Vec<String>, StagedNode<'_>> = BTreeMap::new();
+    let mut accounted_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     for entry in entries {
-        let parts = normalize_pack_path(&entry.path, opts.limits.max_depth)?;
-        match &entry.kind {
-            CowPackEntryKind::Directory | CowPackEntryKind::Whiteout => {}
-            CowPackEntryKind::File(data) => {
+        let parts = normalize_pack_path(entry.path, opts.limits.max_depth)?;
+        let is_duplicate_hardlink = entry
+            .hardlink_key
+            .is_some_and(|k| !accounted_hardlinks.insert(k));
+        match entry.kind {
+            PackPayload::Directory | PackPayload::Whiteout => {}
+            PackPayload::File(data) => {
                 if data.len() as u64 > opts.limits.max_file_bytes {
                     return Err(Errno::EFBIG);
                 }
-                total_bytes = total_bytes
-                    .checked_add(data.len() as u64)
-                    .ok_or(Errno::ENOSPC)?;
-                if total_bytes > opts.limits.max_total_bytes {
-                    return Err(Errno::ENOSPC);
+                if !is_duplicate_hardlink {
+                    total_bytes = total_bytes
+                        .checked_add(data.len() as u64)
+                        .ok_or(Errno::ENOSPC)?;
+                    if total_bytes > opts.limits.max_total_bytes {
+                        return Err(Errno::ENOSPC);
+                    }
                 }
             }
-            CowPackEntryKind::Symlink(target) => {
+            PackPayload::Symlink(target) => {
                 if target.is_empty() || target.contains('\0') {
                     return Err(Errno::EINVAL);
                 }
                 if target.len() > PACK_MAX_SYMLINK_BYTES {
                     return Err(Errno::ENAMETOOLONG);
                 }
-                total_bytes = total_bytes
-                    .checked_add(target.len() as u64)
-                    .ok_or(Errno::ENOSPC)?;
-                if total_bytes > opts.limits.max_total_bytes {
-                    return Err(Errno::ENOSPC);
+                if !is_duplicate_hardlink {
+                    total_bytes = total_bytes
+                        .checked_add(target.len() as u64)
+                        .ok_or(Errno::ENOSPC)?;
+                    if total_bytes > opts.limits.max_total_bytes {
+                        return Err(Errno::ENOSPC);
+                    }
                 }
             }
         }
-        validate_xattrs(&entry.xattrs, &opts.limits, &mut total_bytes)?;
+        if !is_duplicate_hardlink {
+            validate_xattrs(entry.xattrs, &opts.limits, &mut total_bytes)?;
+        }
 
         // Ensure every ancestor prefix exists as a directory (synthesizing missing parents).
         for depth in 1..parts.len() {
             let prefix = parts[..depth].to_vec();
             match tree.get(&prefix) {
-                Some(existing) if matches!(existing.kind, CowPackEntryKind::Directory) => {}
+                Some(existing) if matches!(existing.kind, PackPayload::Directory) => {}
                 Some(_) => return Err(Errno::ENOTDIR),
                 None => {
                     if (tree.len() as u64) + 2 > opts.limits.max_inodes {
@@ -906,13 +971,14 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                     tree.insert(
                         prefix,
                         StagedNode {
-                            kind: CowPackEntryKind::Directory,
+                            kind: PackPayload::Directory,
                             mode: 0o755,
                             uid: 0,
                             gid: 0,
                             mtime: opts.root_mtime,
-                            xattrs: BTreeMap::new(),
+                            xattrs: None,
                             explicit: false,
+                            hardlink_key: None,
                         },
                     );
                 }
@@ -923,14 +989,14 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
             Some(existing) if existing.explicit => return Err(Errno::EEXIST),
             Some(existing) => {
                 // Only implicit synthesized directories can exist here.
-                if !matches!(entry.kind, CowPackEntryKind::Directory) {
+                if !matches!(entry.kind, PackPayload::Directory) {
                     return Err(Errno::ENOTDIR);
                 }
                 existing.mode = entry.mode & 0o7777;
                 existing.uid = entry.uid;
                 existing.gid = entry.gid;
                 existing.mtime = entry.mtime;
-                existing.xattrs = entry.xattrs.clone();
+                existing.xattrs = Some(entry.xattrs);
                 existing.explicit = true;
             }
             None => {
@@ -940,33 +1006,55 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                 tree.insert(
                     parts,
                     StagedNode {
-                        kind: entry.kind.clone(),
+                        kind: entry.kind,
                         mode: entry.mode & 0o7777,
                         uid: entry.uid,
                         gid: entry.gid,
                         mtime: entry.mtime,
-                        xattrs: entry.xattrs.clone(),
+                        xattrs: Some(entry.xattrs),
                         explicit: true,
+                        hardlink_key: entry.hardlink_key,
                     },
                 );
             }
         }
     }
 
-    let inode_count = (tree.len() as u64)
-        .checked_add(1)
-        .ok_or(Errno::ENOSPC)?;
-    if inode_count > opts.limits.max_inodes {
+    if (tree.len() as u64).checked_add(1).ok_or(Errno::ENOSPC)? > opts.limits.max_inodes {
         return Err(Errno::ENOSPC);
     }
 
-    // Assign deterministic monotonic inode numbers in sorted canonical path order.
+    // Assign deterministic monotonic inode numbers in sorted canonical path order, sharing a
+    // single inode across hardlink aliases with the same `hardlink_key`.
     let mut path_to_ino: BTreeMap<Vec<String>, u64> = BTreeMap::new();
+    let mut hardlink_to_ino: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut ino_nlink: BTreeMap<u64, u32> = BTreeMap::new();
     path_to_ino.insert(Vec::new(), ROOT_INO);
     let mut next_ino = ROOT_INO + 1;
-    for path in tree.keys() {
-        path_to_ino.insert(path.clone(), next_ino);
-        next_ino = next_ino.checked_add(1).ok_or(Errno::ENOSPC)?;
+    for (path, node) in &tree {
+        let ino = if let Some(hl_key) = node.hardlink_key {
+            if let Some(&existing_ino) = hardlink_to_ino.get(&hl_key) {
+                let n = ino_nlink.entry(existing_ino).or_insert(0);
+                *n = n.checked_add(1).ok_or(Errno::EMLINK)?;
+                existing_ino
+            } else {
+                let allocated = next_ino;
+                next_ino = next_ino.checked_add(1).ok_or(Errno::ENOSPC)?;
+                hardlink_to_ino.insert(hl_key, allocated);
+                ino_nlink.insert(allocated, 1);
+                allocated
+            }
+        } else {
+            let allocated = next_ino;
+            next_ino = next_ino.checked_add(1).ok_or(Errno::ENOSPC)?;
+            ino_nlink.insert(allocated, 1);
+            allocated
+        };
+        path_to_ino.insert(path.clone(), ino);
+    }
+    let inode_count = next_ino.checked_sub(ROOT_INO).ok_or(Errno::EIO)?;
+    if inode_count > opts.limits.max_inodes {
+        return Err(Errno::ENOSPC);
     }
 
     // Build sorted child tables per directory inode so dir_index and nlink are deterministic.
@@ -977,14 +1065,14 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
         let parent_path = &path[..path.len() - 1];
         let parent_ino = path_to_ino[parent_path];
         let name = path[path.len() - 1].clone();
-        let ft = match &node.kind {
-            CowPackEntryKind::Directory => {
+        let ft = match node.kind {
+            PackPayload::Directory => {
                 dir_children.entry(ino).or_default();
                 FileType::Dir
             }
-            CowPackEntryKind::File(_) => FileType::File,
-            CowPackEntryKind::Symlink(_) => FileType::Symlink,
-            CowPackEntryKind::Whiteout => FileType::CharDevice,
+            PackPayload::File(_) => FileType::File,
+            PackPayload::Symlink(_) => FileType::Symlink,
+            PackPayload::Whiteout => FileType::CharDevice,
         };
         dir_children
             .entry(parent_ino)
@@ -1059,13 +1147,24 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
     }
 
     // Pass 1: Stream out-of-line data packs (64 KiB chunks) and collect B+tree leaf items.
+    let mut emitted_inodes: HashSet<u64> = HashSet::new();
     for (path, node) in &tree {
         let ino = path_to_ino[path];
         let parent_ino = path_to_ino[&path[..path.len() - 1]];
         let name = &path[path.len() - 1];
 
-        let item = match &node.kind {
-            CowPackEntryKind::Directory => {
+        leaf_entries.push(LeafEntry {
+            key: TreeKey::inode_ref(ino, parent_ino, name),
+            value: Vec::new(),
+        });
+
+        // Hardlink aliases share a single inode_item, extents, and xattrs.
+        if !emitted_inodes.insert(ino) {
+            continue;
+        }
+
+        let item = match node.kind {
+            PackPayload::Directory => {
                 let kids = dir_children.get(&ino);
                 let subdirs = kids
                     .map(|m| m.values().filter(|(_, ft)| *ft == FileType::Dir).count() as u32)
@@ -1114,7 +1213,7 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                     default_acl_present: false,
                 }
             }
-            CowPackEntryKind::File(data) => {
+            PackPayload::File(data) => {
                 allocated_bytes = allocated_bytes
                     .checked_add(data.len() as u64)
                     .ok_or(Errno::ENOSPC)?;
@@ -1122,7 +1221,7 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                     if data.len() <= INLINE_MAX_BYTES {
                         leaf_entries.push(LeafEntry {
                             key: TreeKey::extent_data(ino, 0),
-                            value: ExtentDataValue::Inline(data.clone()).encode()?,
+                            value: ExtentDataValue::Inline(data.to_vec()).encode()?,
                         });
                     } else {
                         let chunk_sz = BLOCK_SIZE as usize;
@@ -1157,7 +1256,7 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                 InodeItem {
                     file_type: FileType::File,
                     mode: node.mode & 0o7777,
-                    nlink: 1,
+                    nlink: ino_nlink.get(&ino).copied().unwrap_or(1),
                     uid: node.uid,
                     gid: node.gid,
                     size: data.len() as u64,
@@ -1172,10 +1271,10 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                     default_acl_present: false,
                 }
             }
-            CowPackEntryKind::Symlink(target) => InodeItem {
+            PackPayload::Symlink(target) => InodeItem {
                 file_type: FileType::Symlink,
                 mode: node.mode & 0o7777,
-                nlink: 1,
+                nlink: ino_nlink.get(&ino).copied().unwrap_or(1),
                 uid: node.uid,
                 gid: node.gid,
                 size: 0,
@@ -1184,12 +1283,12 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
                 mtime: node.mtime,
                 ctime: node.mtime,
                 rdev: None,
-                symlink_target: Some(target.clone()),
+                symlink_target: Some(target.to_string()),
                 next_dir_index: 1,
                 acl_present: false,
                 default_acl_present: false,
             },
-            CowPackEntryKind::Whiteout => InodeItem {
+            PackPayload::Whiteout => InodeItem {
                 file_type: FileType::CharDevice,
                 mode: node.mode & 0o7777,
                 nlink: 1,
@@ -1212,15 +1311,13 @@ pub async fn pack_entries_to_cowpack<S: StreamSink + ?Sized>(
             key: TreeKey::inode_item(ino),
             value: item.encode(),
         });
-        leaf_entries.push(LeafEntry {
-            key: TreeKey::inode_ref(ino, parent_ino, name),
-            value: Vec::new(),
-        });
-        for (xk, xv) in &node.xattrs {
-            leaf_entries.push(LeafEntry {
-                key: TreeKey::xattr_item(ino, xk),
-                value: xv.clone(),
-            });
+        if let Some(xattrs) = node.xattrs {
+            for (xk, xv) in xattrs {
+                leaf_entries.push(LeafEntry {
+                    key: TreeKey::xattr_item(ino, xk),
+                    value: xv.clone(),
+                });
+            }
         }
     }
 
@@ -1384,6 +1481,7 @@ async fn read_node_xattrs<F: Filesystem + ?Sized>(
     cred: &Cred,
     handle: &Handle,
     limits: &CowPackLimits,
+    total_bytes: &mut u64,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let names = match fs.listxattr(cred, handle).await {
         Ok(names) => names,
@@ -1394,7 +1492,11 @@ async fn read_node_xattrs<F: Filesystem + ?Sized>(
         return Err(Errno::ENOSPC);
     }
     let mut out = BTreeMap::new();
+    let mut inode_xattr_total = 0usize;
     for name in names {
+        if name.is_empty() || name.contains('\0') {
+            return Err(Errno::EINVAL);
+        }
         match xattr::space(&name) {
             Ok(Space::User | Space::Trusted) => {}
             _ => continue,
@@ -1403,18 +1505,58 @@ async fn read_node_xattrs<F: Filesystem + ?Sized>(
         if val.len() > limits.max_xattr_value_bytes || val.len() > xattr::VALUE_MAX {
             return Err(Errno::E2BIG);
         }
+        inode_xattr_total = inode_xattr_total
+            .checked_add(name.len())
+            .and_then(|n| n.checked_add(val.len()))
+            .ok_or(Errno::E2BIG)?;
+        if inode_xattr_total > xattr::TOTAL_MAX {
+            return Err(Errno::ENOSPC);
+        }
+        let probe_key = TreeKey::xattr_item(ROOT_INO, &name);
+        if NODE_HEADER_BYTES + Node::leaf_entry_encoded_size(&probe_key, val.len()) > NODE_MAX_BYTES
+        {
+            return Err(Errno::E2BIG);
+        }
+        let entry_bytes = (name.len() as u64)
+            .checked_add(val.len() as u64)
+            .ok_or(Errno::ENOSPC)?;
+        *total_bytes = total_bytes
+            .checked_add(entry_bytes)
+            .ok_or(Errno::ENOSPC)?;
+        if *total_bytes > limits.max_total_bytes {
+            return Err(Errno::ENOSPC);
+        }
         out.insert(name, val);
     }
     Ok(out)
 }
 
+enum WalkedKind {
+    Directory,
+    File { blob_idx: usize },
+    Symlink(String),
+    Whiteout,
+}
+
+struct WalkedEntry {
+    path: String,
+    kind: WalkedKind,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    mtime: Timespec,
+    xattr_idx: usize,
+    hardlink_key: Option<(u64, u64)>,
+}
+
 /// Walk a [`vfs::Filesystem`] directory tree starting at `root_dir` (without following symlinks)
 /// and emit a deterministic, self-verifying `.cowpack` (`OSCOWA2\0`) `.raw` archive into `sink`.
 ///
-/// Preserves regular files, directories, symlinks, POSIX modes, `uid`/`gid`, `mtime`, `user.*` and
-/// `trusted.*` xattrs (including `trusted.overlay.opaque`), and `0:0` char-device whiteouts.
-/// Rejects escaping entry names (`.`/`..`), directory/hardlink cycles (`ELOOP`), unsupported
-/// special files (`EINVAL`), and exceeding `opts.limits` byte/inode/depth caps (`ENOSPC`/`EFBIG`/`ELOOP`).
+/// Preserves regular files (deduplicating hardlinked regular files without re-reading or cloning
+/// payloads), directories, symlinks, POSIX modes, `uid`/`gid`, `mtime`, `user.*` and `trusted.*`
+/// xattrs (including `trusted.overlay.opaque`), and `0:0` char-device whiteouts.
+/// Rejects escaping entry names (`.`/`..`), directory cycles (`ELOOP`), unsupported special files
+/// (`EINVAL`), and exceeding `opts.limits` byte/inode/depth caps (`ENOSPC`/`EFBIG`/`ELOOP`).
 pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?Sized>(
     fs: &F,
     cred: &Cred,
@@ -1430,21 +1572,29 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
         return Err(Errno::ENOSPC);
     }
 
+    let mut total_bytes = 0u64;
     let mut effective_opts = opts.clone();
     effective_opts.root_mode = root_meta.mode & 0o7777;
     effective_opts.root_uid = root_meta.uid;
     effective_opts.root_gid = root_meta.gid;
     effective_opts.root_mtime = root_meta.mtime;
-    let mut root_xattrs = read_node_xattrs(fs, cred, root_dir, &opts.limits).await?;
-    for (k, v) in &opts.root_xattrs {
-        root_xattrs.insert(k.clone(), v.clone());
+    let mut root_xattrs =
+        read_node_xattrs(fs, cred, root_dir, &opts.limits, &mut total_bytes).await?;
+    if !opts.root_xattrs.is_empty() {
+        for (k, v) in &opts.root_xattrs {
+            root_xattrs.insert(k.clone(), v.clone());
+        }
+        total_bytes = 0;
+        validate_xattrs(&root_xattrs, &opts.limits, &mut total_bytes)?;
     }
     effective_opts.root_xattrs = root_xattrs;
 
     let mut visited_dir_inos: HashSet<u64> = HashSet::new();
     visited_dir_inos.insert(root_dir.node.ino);
-    let mut total_bytes = 0u64;
-    let mut collected: Vec<CowPackEntry> = Vec::new();
+    let mut file_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut xattr_maps: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
+    let mut seen_hardlinks: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
+    let mut walked: Vec<WalkedEntry> = Vec::new();
     let mut stack: Vec<(Handle, String, usize)> = vec![(root_dir.clone(), String::new(), 0)];
 
     while let Some((dir_handle, prefix, depth)) = stack.pop() {
@@ -1461,7 +1611,7 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
             if child_depth > opts.limits.max_depth {
                 return Err(Errno::ELOOP);
             }
-            if (collected.len() as u64) + 2 > opts.limits.max_inodes {
+            if (walked.len() as u64) + 2 > opts.limits.max_inodes {
                 return Err(Errno::ENOSPC);
             }
             let child_path = if prefix.is_empty() {
@@ -1471,15 +1621,36 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
             };
             let child = fs.lookup(cred, &dir_handle, &de.name).await?;
             let meta = child.metadata;
-            let xattrs = read_node_xattrs(fs, cred, &child.handle, &opts.limits).await?;
 
-            let kind = match meta.file_type {
+            if meta.file_type == FileType::File && meta.nlink > 1 {
+                let hl_key = (child.handle.node.ino, child.handle.node.generation);
+                if let Some(&(blob_idx, xattr_idx)) = seen_hardlinks.get(&hl_key) {
+                    walked.push(WalkedEntry {
+                        path: child_path,
+                        kind: WalkedKind::File { blob_idx },
+                        mode: meta.mode & 0o7777,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        mtime: meta.mtime,
+                        xattr_idx,
+                        hardlink_key: Some(hl_key),
+                    });
+                    continue;
+                }
+            }
+
+            let xattrs =
+                read_node_xattrs(fs, cred, &child.handle, &opts.limits, &mut total_bytes).await?;
+            let xattr_idx = xattr_maps.len();
+            xattr_maps.push(xattrs);
+
+            let (kind, hardlink_key) = match meta.file_type {
                 FileType::Dir => {
                     if !visited_dir_inos.insert(child.handle.node.ino) {
                         return Err(Errno::ELOOP);
                     }
                     child_dirs.push((child.handle.clone(), child_path.clone(), child_depth));
-                    CowPackEntryKind::Directory
+                    (WalkedKind::Directory, None)
                 }
                 FileType::File => {
                     if meta.size > opts.limits.max_file_bytes {
@@ -1517,7 +1688,16 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
                     .await;
                     let _ = fs.release(&oref).await;
                     read_res?;
-                    CowPackEntryKind::File(data)
+                    let blob_idx = file_blobs.len();
+                    file_blobs.push(data);
+                    let hl_key = if meta.nlink > 1 {
+                        let key = (child.handle.node.ino, child.handle.node.generation);
+                        seen_hardlinks.insert(key, (blob_idx, xattr_idx));
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    (WalkedKind::File { blob_idx }, hl_key)
                 }
                 FileType::Symlink => {
                     let target = fs.read_link(cred, &child.handle).await?;
@@ -1533,22 +1713,23 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
                     if total_bytes > opts.limits.max_total_bytes {
                         return Err(Errno::ENOSPC);
                     }
-                    CowPackEntryKind::Symlink(target)
+                    (WalkedKind::Symlink(target), None)
                 }
                 FileType::CharDevice if meta.rdev.as_deref() == Some("0:0") => {
-                    CowPackEntryKind::Whiteout
+                    (WalkedKind::Whiteout, None)
                 }
                 _ => return Err(Errno::EINVAL),
             };
 
-            collected.push(CowPackEntry {
+            walked.push(WalkedEntry {
                 path: child_path,
                 kind,
                 mode: meta.mode & 0o7777,
                 uid: meta.uid,
                 gid: meta.gid,
                 mtime: meta.mtime,
-                xattrs,
+                xattr_idx,
+                hardlink_key,
             });
         }
         for d in child_dirs.into_iter().rev() {
@@ -1556,7 +1737,29 @@ pub async fn pack_dir_tree_to_cowpack<F: Filesystem + ?Sized, S: StreamSink + ?S
         }
     }
 
-    pack_entries_to_cowpack(&collected, &effective_opts, sink).await
+    let refs: Vec<PackEntryRef<'_>> = walked
+        .iter()
+        .map(|w| {
+            let kind = match &w.kind {
+                WalkedKind::Directory => PackPayload::Directory,
+                WalkedKind::File { blob_idx } => PackPayload::File(file_blobs[*blob_idx].as_slice()),
+                WalkedKind::Symlink(target) => PackPayload::Symlink(target.as_str()),
+                WalkedKind::Whiteout => PackPayload::Whiteout,
+            };
+            PackEntryRef {
+                path: w.path.as_str(),
+                kind,
+                mode: w.mode,
+                uid: w.uid,
+                gid: w.gid,
+                mtime: w.mtime,
+                xattrs: &xattr_maps[w.xattr_idx],
+                hardlink_key: w.hardlink_key,
+            }
+        })
+        .collect();
+
+    pack_entry_refs_to_cowpack(&refs, &effective_opts, sink).await
 }
 
 #[cfg(test)]
@@ -1983,5 +2186,214 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err, Errno::ELOOP);
+    }
+
+    #[test]
+    fn pack_dir_tree_charges_xattr_bytes_against_max_total_bytes_and_deduplicates_hardlinks() {
+        use std::cell::Cell;
+
+        struct CountingFs {
+            inner: MemFs,
+            open_count: Cell<usize>,
+            xattr_get_count: Cell<usize>,
+        }
+
+        impl Filesystem for CountingFs {
+            fn id(&self) -> &FsId { self.inner.id() }
+            fn capabilities(&self) -> FsCapabilities { self.inner.capabilities() }
+            fn root(&self) -> Handle { self.inner.root() }
+            fn lookup<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, Entry> {
+                self.inner.lookup(c, d, n)
+            }
+            fn walk<'a>(&'a self, c: &'a Cred, d: &'a Handle, ns: &'a [String]) -> BoxFuture<'a, Walked> {
+                self.inner.walk(c, d, ns)
+            }
+            fn parent<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Option<(Entry, String)>> {
+                self.inner.parent(c, h)
+            }
+            fn metadata<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Metadata> {
+                self.inner.metadata(c, h)
+            }
+            fn setattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, s: &'a SetAttr) -> BoxFuture<'a, Metadata> {
+                self.inner.setattr(c, h, s)
+            }
+            fn read_dir<'a>(&'a self, c: &'a Cred, d: &'a Handle) -> BoxFuture<'a, Vec<DirEntry>> {
+                self.inner.read_dir(c, d)
+            }
+            fn read_link<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, String> {
+                self.inner.read_link(c, h)
+            }
+            fn create<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16, o: &'a OpenOptions) -> BoxFuture<'a, (Entry, OpenRef)> {
+                self.inner.create(c, d, n, m, o)
+            }
+            fn mkdir<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16) -> BoxFuture<'a, Entry> {
+                self.inner.mkdir(c, d, n, m)
+            }
+            fn mknod<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16, r: &'a str) -> BoxFuture<'a, Entry> {
+                self.inner.mknod(c, d, n, m, r)
+            }
+            fn mksock<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16) -> BoxFuture<'a, Entry> {
+                self.inner.mksock(c, d, n, m)
+            }
+            fn symlink<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, t: &'a str) -> BoxFuture<'a, Entry> {
+                self.inner.symlink(c, d, n, t)
+            }
+            fn link<'a>(&'a self, c: &'a Cred, t: &'a Handle, d: &'a Handle, n: &'a str) -> BoxFuture<'a, Entry> {
+                self.inner.link(c, t, d, n)
+            }
+            fn unlink<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.unlink(c, d, n)
+            }
+            fn rmdir<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.rmdir(c, d, n)
+            }
+            fn rename<'a>(&'a self, c: &'a Cred, fd: &'a Handle, f: &'a str, td: &'a Handle, t: &'a str, fl: RenameFlags) -> BoxFuture<'a, ()> {
+                self.inner.rename(c, fd, f, td, t, fl)
+            }
+            fn getxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str) -> BoxFuture<'a, Vec<u8>> {
+                self.xattr_get_count.set(self.xattr_get_count.get() + 1);
+                self.inner.getxattr(c, h, n)
+            }
+            fn setxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str, v: &'a [u8], f: XattrFlags) -> BoxFuture<'a, ()> {
+                self.inner.setxattr(c, h, n, v, f)
+            }
+            fn listxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Vec<String>> {
+                self.inner.listxattr(c, h)
+            }
+            fn removexattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.removexattr(c, h, n)
+            }
+            fn statfs<'a>(&'a self, c: &'a Cred) -> BoxFuture<'a, abi::fs::StatFs> {
+                self.inner.statfs(c)
+            }
+            fn open<'a>(&'a self, c: &'a Cred, h: &'a Handle, o: &'a OpenOptions) -> BoxFuture<'a, OpenRef> {
+                self.open_count.set(self.open_count.get() + 1);
+                self.inner.open(c, h, o)
+            }
+            fn open_metadata<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, Metadata> {
+                self.inner.open_metadata(o)
+            }
+            fn read_at<'a>(&'a self, o: &'a OpenRef, b: &'a mut [u8], off: u64) -> BoxFuture<'a, usize> {
+                self.inner.read_at(o, b, off)
+            }
+            fn write_at<'a>(&'a self, o: &'a OpenRef, b: &'a [u8], at: WriteAt) -> BoxFuture<'a, Written> {
+                self.inner.write_at(o, b, at)
+            }
+            fn set_len<'a>(&'a self, o: &'a OpenRef, l: u64) -> BoxFuture<'a, ()> {
+                self.inner.set_len(o, l)
+            }
+            fn sync_all<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, ()> {
+                self.inner.sync_all(o)
+            }
+            fn release<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, ()> {
+                self.inner.release(o)
+            }
+            fn lock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, k: LockKind, r: LockRange) -> BoxFuture<'a, ()> {
+                self.inner.lock(o, f, k, r)
+            }
+            fn try_lock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, k: LockKind, r: LockRange) -> BoxFuture<'a, ()> {
+                self.inner.try_lock(o, f, k, r)
+            }
+            fn unlock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, r: LockRange) -> BoxFuture<'a, ()> {
+                self.inner.unlock(o, f, r)
+            }
+            fn test_lock<'a>(&'a self, o: &'a OpenRef, k: LockKind, r: LockRange) -> BoxFuture<'a, Option<Conflict>> {
+                self.inner.test_lock(o, k, r)
+            }
+        }
+
+        now_or_never(async {
+            let root = Cred::root();
+
+            // 1. Xattr key+value bytes are eagerly charged against `max_total_bytes` during walk.
+            let xfs = CountingFs {
+                inner: MemFs::new(FsId("mem-xattr-cap".into()), 1, 0, 0, 0o755, Box::new(|| (0, 0))),
+                open_count: Cell::new(0),
+                xattr_get_count: Cell::new(0),
+            };
+            let mut rw = OpenOptions::new();
+            rw.read(true).write(true);
+            for i in 0..10 {
+                let (e, fd) = xfs
+                    .create(&root, &xfs.root(), &format!("f{i}"), 0o644, &rw)
+                    .await
+                    .unwrap();
+                xfs.release(&fd).await.unwrap();
+                xfs.setxattr(&root, &e.handle, "user.blob", &vec![b'x'; 512], XattrFlags::empty())
+                    .await
+                    .unwrap();
+            }
+            let mut tight_opts = CowPackOptions::default();
+            tight_opts.limits.max_total_bytes = 1024;
+            let mut sink = VecSink::default();
+            assert_eq!(
+                pack_dir_tree_to_cowpack(&xfs, &root, &xfs.root(), &tight_opts, &mut sink)
+                    .await
+                    .err(),
+                Some(Errno::ENOSPC)
+            );
+            // Eager enforcement stops reading xattrs as soon as budget is exceeded (well before 10 files).
+            assert!(xfs.xattr_get_count.get() <= 3, "got {} getxattr calls", xfs.xattr_get_count.get());
+
+            // 2. Hardlinked regular files are read ONCE, deduplicated in the archive, and pass fsck!
+            let hlfs = CountingFs {
+                inner: MemFs::new(FsId("mem-hl-pack".into()), 1, 0, 0, 0o755, Box::new(|| (0, 0))),
+                open_count: Cell::new(0),
+                xattr_get_count: Cell::new(0),
+            };
+            let sub = hlfs.mkdir(&root, &hlfs.root(), "sub", 0o755).await.unwrap();
+            let (orig, fd) = hlfs
+                .create(&root, &hlfs.root(), "orig.bin", 0o644, &rw)
+                .await
+                .unwrap();
+            let payload = vec![0xab; 4096];
+            hlfs.write_at(&fd, &payload, WriteAt::Offset(0)).await.unwrap();
+            hlfs.release(&fd).await.unwrap();
+            hlfs.setxattr(&root, &orig.handle, "user.tag", b"shared", XattrFlags::empty())
+                .await
+                .unwrap();
+            hlfs.link(&root, &orig.handle, &hlfs.root(), "alias1.bin")
+                .await
+                .unwrap();
+            hlfs.link(&root, &orig.handle, &sub.handle, "alias2.bin")
+                .await
+                .unwrap();
+
+            // `max_total_bytes` fits 1 copy (4096 + xattr), NOT 3 copies (12288)!
+            let mut hl_opts = CowPackOptions::default();
+            hl_opts.limits.max_total_bytes = 5000;
+            let mut hl_sink = VecSink::default();
+            let res = pack_dir_tree_to_cowpack(&hlfs, &root, &hlfs.root(), &hl_opts, &mut hl_sink)
+                .await
+                .unwrap();
+            assert_eq!(hlfs.open_count.get(), 1, "hardlinked file must only be opened/read once");
+            assert_eq!(hlfs.xattr_get_count.get(), 1, "hardlinked file xattrs must only be read once");
+            assert_eq!(res.allocated_bytes, 4096);
+            // Unique inodes: root (1) + sub (2) + shared file (3) = 3.
+            assert_eq!(res.inode_count, 3);
+
+            // Verify archive passes fsck and all 3 paths share one inode with nlink == 3.
+            let reader = Rc::new(SliceArchiveReader(Rc::new(hl_sink.0)));
+            let report = verify_archive_file(reader.clone(), "hl-pack").await.unwrap();
+            assert!(report.ok, "hardlink archive failed fsck: {:?}", report.errors);
+
+            let now = Timespec { sec: 0, nsec: 0 };
+            let archive_fs = open_archive_cowfs(
+                reader,
+                "hl-pack".into(),
+                CowFsConfig::local_browser(Rc::new(move || now)),
+            )
+            .await
+            .unwrap();
+            let a = archive_fs.lookup(&root, &archive_fs.root(), "orig.bin").await.unwrap();
+            let b = archive_fs.lookup(&root, &archive_fs.root(), "alias1.bin").await.unwrap();
+            let s = archive_fs.lookup(&root, &archive_fs.root(), "sub").await.unwrap();
+            let c = archive_fs.lookup(&root, &s.handle, "alias2.bin").await.unwrap();
+            assert_eq!(a.handle.node, b.handle.node);
+            assert_eq!(a.handle.node, c.handle.node);
+            assert_eq!(a.metadata.nlink, 3);
+            assert_eq!(archive_fs.getxattr(&root, &c.handle, "user.tag").await.unwrap(), b"shared");
+        })
+        .unwrap();
     }
 }

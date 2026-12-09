@@ -1445,14 +1445,16 @@ pub fn load_headers_structural<R: Read + Seek>(
             }
         }
         (Ok(_), Err(Luks2Error::Io(e))) => Err(Luks2Error::Io(e)),
-        (Ok(_), Err(Luks2Error::Unsupported(msg))) => Err(Luks2Error::Unsupported(msg)),
+        // Any non-IO error from `read_single_header` (including unverified `parse_raw`
+        // `Unsupported` caused by a torn write or bit-flip in `version` or `csum_alg` before
+        // checksum verification) indicates an unverified/corrupt sibling copy; recover from the
+        // checksum-valid copy. Post-reconciliation feature checks run in `load_headers`.
         (Ok(primary), Err(_)) => Ok(LoadedHeaders {
             active: primary,
             primary_valid: true,
             secondary_valid: false,
             recovered_from_secondary: false,
         }),
-        (Err(Luks2Error::Unsupported(msg)), Ok(_)) => Err(Luks2Error::Unsupported(msg)),
         (Err(_), Ok(secondary)) => Ok(LoadedHeaders {
             active: secondary,
             primary_valid: false,
@@ -1484,7 +1486,13 @@ fn probe_secondary_header<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader
         match read_single_header(reader, offset, true) {
             Ok(hdr) => return Ok(hdr),
             Err(Luks2Error::Io(io_err)) => return Err(Luks2Error::Io(io_err)),
-            Err(err) => last_err = err,
+            Err(err) => {
+                if matches!(err, Luks2Error::Unsupported(_))
+                    || !matches!(last_err, Luks2Error::Unsupported(_))
+                {
+                    last_err = err;
+                }
+            }
         }
     }
     Err(last_err)

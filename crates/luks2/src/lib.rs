@@ -962,19 +962,15 @@ pub fn change_passphrase_with_limits<IO: Read + Write + Seek>(
         .next()
         .map(String::as_str)
         .ok_or_else(|| Luks2Error::InvalidHeader("no crypt segment present".into()))?;
-    let digest_id = old_meta
-        .digests
-        .iter()
-        .find(|(_, d)| {
-            d.keyslots.iter().any(|k| k == old_slot_id)
-                && d.segments.iter().any(|s| s == primary_segment_id)
-        })
-        .map(|(id, _)| id.clone())
-        .ok_or_else(|| {
-            Luks2Error::InvalidHeader(format!(
-                "no volume-key digest binds keyslot '{old_slot_id}' to segment '{primary_segment_id}'"
-            ))
-        })?;
+    let has_primary_digest = old_meta.digests.values().any(|d| {
+        d.keyslots.iter().any(|k| k == old_slot_id)
+            && d.segments.iter().any(|s| s == primary_segment_id)
+    });
+    if !has_primary_digest {
+        return Err(Luks2Error::InvalidHeader(format!(
+            "no volume-key digest binds keyslot '{old_slot_id}' to segment '{primary_segment_id}'"
+        )));
+    }
 
     let key_size = unlocked.volume_key.len();
     let new_area_size = aligned_keyslot_area_size(key_size, DEFAULT_AF_STRIPES)?;
@@ -1004,11 +1000,47 @@ pub fn change_passphrase_with_limits<IO: Read + Write + Seek>(
             priority: old_priority,
         },
     );
-    if let Some(dig) = new_meta.digests.get_mut(&digest_id) {
-        for ks_ref in &mut dig.keyslots {
+    // Remap ALL digests referencing `old_slot_id` to `new_slot_id`.
+    for dig in new_meta.digests.values_mut() {
+        let already_has_new = dig.keyslots.iter().any(|k| k == &new_slot_id);
+        let mut remapped = Vec::with_capacity(dig.keyslots.len());
+        let mut inserted_new = already_has_new;
+        for ks_ref in dig.keyslots.drain(..) {
             if ks_ref == old_slot_id {
-                *ks_ref = new_slot_id.clone();
+                if !inserted_new {
+                    remapped.push(new_slot_id.clone());
+                    inserted_new = true;
+                }
+            } else {
+                remapped.push(ks_ref);
             }
+        }
+        dig.keyslots = remapped;
+    }
+
+    // Remap every LUKS2 token's `"keyslots"` array from `old_slot_id` to `new_slot_id` inside
+    // the same dual-header commit so tokens (e.g. `os.homed.record`) never dangle on a deleted slot.
+    for token in new_meta.tokens.values_mut() {
+        if let Some(keyslots) = token
+            .get_mut("keyslots")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let already_has_new = keyslots
+                .iter()
+                .any(|v| v.as_str() == Some(new_slot_id.as_str()));
+            let mut inserted_new = already_has_new;
+            let mut remapped = Vec::with_capacity(keyslots.len());
+            for entry in keyslots.drain(..) {
+                if entry.as_str() == Some(old_slot_id) {
+                    if !inserted_new {
+                        remapped.push(serde_json::Value::String(new_slot_id.clone()));
+                        inserted_new = true;
+                    }
+                } else {
+                    remapped.push(entry);
+                }
+            }
+            *keyslots = remapped;
         }
     }
 
@@ -2691,7 +2723,12 @@ mod tests {
         assert_eq!(u_new.info.seqid, 2);
         assert_eq!(u_new.info.kdf, "argon2id");
         assert!(u_new.info.primary_valid && u_new.info.secondary_valid);
-        assert_eq!(read_tokens(&mut backing).unwrap().get("0"), Some(&tok));
+        let mut expected_tok_slot1 = tok.clone();
+        expected_tok_slot1["keyslots"] = serde_json::json!(["1"]);
+        assert_eq!(
+            read_tokens(&mut backing).unwrap().get("0"),
+            Some(&expected_tok_slot1)
+        );
         assert!(
             backing.get_ref()[old_slot_off..old_slot_off + old_slot_sz]
                 .iter()
@@ -2699,7 +2736,7 @@ mod tests {
             "old keyslot area must be wiped after dual-header commit"
         );
 
-        // Second rotation cleanly reuses slot "0" without exhausting keyslots area.
+        // Second rotation cleanly reuses slot "0" without exhausting keyslots area and remaps token back to "0".
         change_passphrase(&mut backing, b"new-secret", b"third-secret", &kdf_fast).unwrap();
         assert!(matches!(
             open_from_reader(&mut backing, b"new-secret", &KdfLimits::default()),
@@ -2710,6 +2747,7 @@ mod tests {
         assert_eq!(u_third.volume_key.as_bytes(), formatted.volume_key.as_bytes());
         assert_eq!(u_third.keyslot_id, "0");
         assert_eq!(u_third.info.seqid, 3);
+        assert_eq!(read_tokens(&mut backing).unwrap().get("0"), Some(&tok));
 
         // Crash matrix: at EVERY interruption boundary, either old OR new unlocks (never neither!).
         let hdr_sz = 65_536usize;
@@ -2836,5 +2874,185 @@ mod tests {
             write_token(&mut c, "0", deep_tok),
             Err(Luks2Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn dual_header_recovery_falls_back_on_unverified_version_or_csum_alg_corruption() {
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(2 * 1024 * 1024);
+        let formatted = format_to_writer(&mut backing, b"recover-pass", &opts).unwrap();
+        let clean = backing.into_inner();
+        let hdr_size = formatted.info.hdr_size as usize;
+
+        // 1. Primary header torn/flipped `version` (bytes 6..8) -> falls back to secondary.
+        for bad_ver in [1u16, 3u16, 0xffffu16] {
+            let mut raw = clean.clone();
+            raw[6..8].copy_from_slice(&bad_ver.to_be_bytes());
+            let mut c = Cursor::new(raw);
+            assert!(is_luks2(&mut c).unwrap());
+            let info = inspect_from_reader(&mut c).unwrap();
+            assert!(!info.primary_valid);
+            assert!(info.secondary_valid);
+            assert!(info.recovered_from_secondary);
+            let unlocked = open_from_reader(&mut c, b"recover-pass", &KdfLimits::default()).unwrap();
+            assert_eq!(unlocked.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+        }
+
+        // 2. Primary header torn/flipped `csum_alg` (bytes 0x48..0x68) -> falls back to secondary.
+        for bad_alg in [b"sha\0\0\0" as &[u8], b"sha257", b"whirlp"] {
+            let mut raw = clean.clone();
+            raw[0x48..0x48 + bad_alg.len()].copy_from_slice(bad_alg);
+            let mut c = Cursor::new(raw);
+            assert!(is_luks2(&mut c).unwrap());
+            let info = inspect_from_reader(&mut c).unwrap();
+            assert!(!info.primary_valid);
+            assert!(info.secondary_valid);
+            assert!(info.recovered_from_secondary);
+            let unlocked = open_from_reader(&mut c, b"recover-pass", &KdfLimits::default()).unwrap();
+            assert_eq!(unlocked.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+        }
+
+        // 3. Secondary header torn/flipped `version` or `csum_alg` -> falls back to primary.
+        {
+            let mut raw = clean.clone();
+            raw[hdr_size + 6..hdr_size + 8].copy_from_slice(&3u16.to_be_bytes());
+            let mut c = Cursor::new(raw);
+            assert!(is_luks2(&mut c).unwrap());
+            let info = inspect_from_reader(&mut c).unwrap();
+            assert!(info.primary_valid);
+            assert!(!info.secondary_valid);
+            assert!(!info.recovered_from_secondary);
+            let unlocked = open_from_reader(&mut c, b"recover-pass", &KdfLimits::default()).unwrap();
+            assert_eq!(unlocked.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+        }
+        {
+            let mut raw = clean.clone();
+            raw[hdr_size + 0x48..hdr_size + 0x48 + 6].copy_from_slice(b"sha257");
+            let mut c = Cursor::new(raw);
+            assert!(is_luks2(&mut c).unwrap());
+            let info = inspect_from_reader(&mut c).unwrap();
+            assert!(info.primary_valid);
+            assert!(!info.secondary_valid);
+            assert!(!info.recovered_from_secondary);
+        }
+
+        // 4. Neither header validates (genuine LUKS1 or both corrupted in version/csum_alg) -> Unsupported!
+        {
+            let mut raw = clean.clone();
+            raw[6..8].copy_from_slice(&1u16.to_be_bytes());
+            raw[hdr_size..hdr_size + 6].fill(0);
+            let mut c = Cursor::new(raw);
+            assert!(matches!(is_luks2(&mut c), Err(Luks2Error::Unsupported(_))));
+            assert!(matches!(
+                inspect_from_reader(&mut c),
+                Err(Luks2Error::Unsupported(_))
+            ));
+        }
+        {
+            let mut raw = clean;
+            raw[0x48..0x48 + 6].copy_from_slice(b"whirlp");
+            raw[hdr_size + 0x48..hdr_size + 0x48 + 6].copy_from_slice(b"whirlp");
+            let mut c = Cursor::new(raw);
+            assert!(matches!(
+                inspect_from_reader(&mut c),
+                Err(Luks2Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn change_passphrase_remaps_all_digests_and_token_keyslots_atomically() {
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(2 * 1024 * 1024);
+        let formatted = format_to_writer(&mut backing, b"old-pw", &opts).unwrap();
+
+        // Add a second digest referencing slot "0" AND tokens bound to slot "0" (plus an unbound token).
+        let mut meta = formatted.info.metadata.clone();
+        let dup_digest = meta.digests.get("0").unwrap().clone();
+        meta.digests.insert("1".to_string(), dup_digest);
+        meta.tokens.insert(
+            "0".to_string(),
+            serde_json::json!({
+                "type": "os.homed.record",
+                "keyslots": ["0"],
+                "record": { "userName": "alice" }
+            }),
+        );
+        meta.tokens.insert(
+            "1".to_string(),
+            serde_json::json!({
+                "type": "custom.multi",
+                "keyslots": ["0", "7"]
+            }),
+        );
+        meta.tokens.insert(
+            "2".to_string(),
+            serde_json::json!({
+                "type": "custom.unbound",
+                "keyslots": []
+            }),
+        );
+        let loaded = load_headers(&mut backing).unwrap();
+        let prepared = prepare_dual_headers(&loaded.active.binary, &meta).unwrap();
+        write_prepared_dual_headers(
+            &mut backing,
+            loaded.active.binary.is_secondary,
+            loaded.active.binary.hdr_size,
+            &prepared,
+        )
+        .unwrap();
+
+        // Rotate passphrase "old-pw" -> "new-pw" (moves slot "0" -> "1").
+        let kdf_fast = KdfParams::Pbkdf2 {
+            hash: "sha512".into(),
+            iterations: 1_000,
+        };
+        change_passphrase(&mut backing, b"old-pw", b"new-pw", &kdf_fast).unwrap();
+
+        assert!(matches!(
+            open_from_reader(&mut backing, b"old-pw", &KdfLimits::default()),
+            Err(Luks2Error::WrongPassphrase)
+        ));
+        let unlocked1 = open_from_reader(&mut backing, b"new-pw", &KdfLimits::default()).unwrap();
+        assert_eq!(unlocked1.keyslot_id, "1");
+        assert_eq!(unlocked1.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+
+        let info1 = inspect_from_reader(&mut backing).unwrap();
+        assert!(info1.primary_valid && info1.secondary_valid);
+        assert_eq!(info1.metadata.digests["0"].keyslots, vec!["1"]);
+        assert_eq!(info1.metadata.digests["1"].keyslots, vec!["1"]);
+        assert_eq!(
+            info1.metadata.tokens["0"]["keyslots"],
+            serde_json::json!(["1"])
+        );
+        assert_eq!(
+            info1.metadata.tokens["1"]["keyslots"],
+            serde_json::json!(["1", "7"])
+        );
+        assert_eq!(
+            info1.metadata.tokens["2"]["keyslots"],
+            serde_json::json!([])
+        );
+
+        // Rotate a second time ("new-pw" -> "third-pw", slot "1" -> "0") and verify remapping again.
+        change_passphrase(&mut backing, b"new-pw", b"third-pw", &kdf_fast).unwrap();
+        let unlocked2 = open_from_reader(&mut backing, b"third-pw", &KdfLimits::default()).unwrap();
+        assert_eq!(unlocked2.keyslot_id, "0");
+        assert_eq!(unlocked2.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+        let info2 = inspect_from_reader(&mut backing).unwrap();
+        assert_eq!(info2.metadata.digests["0"].keyslots, vec!["0"]);
+        assert_eq!(info2.metadata.digests["1"].keyslots, vec!["0"]);
+        assert_eq!(
+            info2.metadata.tokens["0"]["keyslots"],
+            serde_json::json!(["0"])
+        );
+        assert_eq!(
+            info2.metadata.tokens["1"]["keyslots"],
+            serde_json::json!(["0", "7"])
+        );
+        assert_eq!(
+            info2.metadata.tokens["2"]["keyslots"],
+            serde_json::json!([])
+        );
     }
 }

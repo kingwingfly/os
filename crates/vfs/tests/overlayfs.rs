@@ -1527,10 +1527,44 @@ fn parse_overlay_mount_options_valid_and_negative_cases() {
         Err(Errno::EINVAL)
     );
 
-    // Default locked base paths normalize redundant slashes / `.` / `..`.
-    assert!(default_locked_base_paths_for_target("/etc").contains(&"/os-release".to_string()));
-    assert!(default_locked_base_paths_for_target("/./etc/").contains(&"/os-release".to_string()));
-    assert!(default_locked_base_paths_for_target("/").contains(&"/etc/os-release".to_string()));
+    // Default locked base paths normalize redundant slashes / `.` / `..` and match both
+    // Stage 2 (`/`, `/etc`, `/usr`, `/usr/lib`) and Stage 1 (`/sysroot`, `/sysroot/etc`,
+    // `/sysroot/usr`, `/sysroot/usr/lib`) targets (B6).
+    for etc_target in ["/etc", "/./etc/", "/sysroot/etc", "/sysroot/./etc/"] {
+        let locked = default_locked_base_paths_for_target(etc_target);
+        for p in ["/os-release", "/initrd-release", "/os-trust", "/os/homed-keys"] {
+            assert!(
+                locked.contains(&p.to_string()),
+                "{etc_target} must lock {p}, got {locked:?}"
+            );
+        }
+    }
+    for usr_target in ["/usr", "/sysroot/usr"] {
+        let locked = default_locked_base_paths_for_target(usr_target);
+        assert!(locked.contains(&"/lib/os-release".to_string()));
+        assert!(locked.contains(&"/lib/initrd-release".to_string()));
+    }
+    for usr_lib_target in ["/usr/lib", "/sysroot/usr/lib"] {
+        let locked = default_locked_base_paths_for_target(usr_lib_target);
+        assert!(locked.contains(&"/os-release".to_string()));
+        assert!(locked.contains(&"/initrd-release".to_string()));
+    }
+    for root_target in ["/", "/sysroot"] {
+        let locked = default_locked_base_paths_for_target(root_target);
+        for p in [
+            "/etc/os-release",
+            "/usr/lib/os-release",
+            "/etc/initrd-release",
+            "/usr/lib/initrd-release",
+            "/etc/os-trust",
+            "/etc/os/homed-keys",
+        ] {
+            assert!(
+                locked.contains(&p.to_string()),
+                "{root_target} must lock {p}, got {locked:?}"
+            );
+        }
+    }
     assert!(default_locked_base_paths_for_target("/mnt/custom").is_empty());
 }
 
@@ -1739,7 +1773,7 @@ fn vfs_mount_overlay_from_options_pins_no_symlinks_tmpfs_only_and_locked_ro() {
 }
 
 #[test]
-fn devtmpfs_seeds_ext_ctl_and_homed_ctl_0644() {
+fn devtmpfs_seeds_ext_ctl_0644_and_homed_ctl_0666() {
     let dev = DevTmpFs::new(
         FsId("devtmpfs:phase4".into()),
         1,
@@ -1750,39 +1784,637 @@ fn devtmpfs_seeds_ext_ctl_and_homed_ctl_0644() {
     let user = user_cred(1000, 1000);
     let root = dev.root();
 
-    for name in ["ext-ctl", "homed-ctl"] {
-        let entry = run(dev.lookup(&rc, &root, name))
-            .unwrap_or_else(|e| panic!("{name} not seeded: {e:?}"));
-        let meta = run(dev.metadata(&rc, &entry.handle)).unwrap();
-        assert_eq!(meta.file_type, FileType::CharDevice);
-        assert_eq!(meta.rdev.as_deref(), Some(name));
-        assert_eq!(meta.uid, 0);
-        assert_eq!(meta.gid, 0);
-        assert_eq!(meta.mode & 0o777, 0o644);
-
-        // Non-root may open read-only, must not open read-write.
-        let u_ro = run(dev.open(
+    // /dev/ext-ctl stays 0o644 (non-root RO only; RW EACCES).
+    let ext_entry = run(dev.lookup(&rc, &root, "ext-ctl")).expect("ext-ctl seeded");
+    let ext_meta = run(dev.metadata(&rc, &ext_entry.handle)).unwrap();
+    assert_eq!(ext_meta.file_type, FileType::CharDevice);
+    assert_eq!(ext_meta.rdev.as_deref(), Some("ext-ctl"));
+    assert_eq!(ext_meta.uid, 0);
+    assert_eq!(ext_meta.gid, 0);
+    assert_eq!(ext_meta.mode & 0o777, 0o644);
+    let u_ext_ro = run(dev.open(
+        &user,
+        &ext_entry.handle,
+        &OpenOptions::from_flags(O_RDONLY).unwrap(),
+    ))
+    .unwrap();
+    run(dev.release(&u_ext_ro)).unwrap();
+    assert_eq!(
+        run(dev.open(
             &user,
-            &entry.handle,
-            &OpenOptions::from_flags(O_RDONLY).unwrap(),
-        ))
-        .unwrap();
-        run(dev.release(&u_ro)).unwrap();
-        assert_eq!(
-            run(dev.open(
-                &user,
-                &entry.handle,
-                &OpenOptions::from_flags(O_RDWR).unwrap(),
-            )),
-            Err(Errno::EACCES)
-        );
-        // Root may open read-write.
-        let r_rw = run(dev.open(
-            &rc,
-            &entry.handle,
+            &ext_entry.handle,
             &OpenOptions::from_flags(O_RDWR).unwrap(),
+        )),
+        Err(Errno::EACCES)
+    );
+    let r_ext_rw = run(dev.open(
+        &rc,
+        &ext_entry.handle,
+        &OpenOptions::from_flags(O_RDWR).unwrap(),
+    ))
+    .unwrap();
+    run(dev.release(&r_ext_rw)).unwrap();
+
+    // /dev/homed-ctl is 0o666 (B4) so active non-root homed users may open O_RDWR for
+    // authenticated self-service HOMED_IOC_PASSWD (kernel ioctl handlers enforce uid == 0 on admin ops).
+    let homed_entry = run(dev.lookup(&rc, &root, "homed-ctl")).expect("homed-ctl seeded");
+    let homed_meta = run(dev.metadata(&rc, &homed_entry.handle)).unwrap();
+    assert_eq!(homed_meta.file_type, FileType::CharDevice);
+    assert_eq!(homed_meta.rdev.as_deref(), Some("homed-ctl"));
+    assert_eq!(homed_meta.uid, 0);
+    assert_eq!(homed_meta.gid, 0);
+    assert_eq!(homed_meta.mode & 0o777, 0o666);
+    let u_homed_ro = run(dev.open(
+        &user,
+        &homed_entry.handle,
+        &OpenOptions::from_flags(O_RDONLY).unwrap(),
+    ))
+    .unwrap();
+    run(dev.release(&u_homed_ro)).unwrap();
+    let u_homed_rw = run(dev.open(
+        &user,
+        &homed_entry.handle,
+        &OpenOptions::from_flags(O_RDWR).unwrap(),
+    ))
+    .unwrap();
+    run(dev.release(&u_homed_rw)).unwrap();
+    let r_homed_rw = run(dev.open(
+        &rc,
+        &homed_entry.handle,
+        &OpenOptions::from_flags(O_RDWR).unwrap(),
+    ))
+    .unwrap();
+    run(dev.release(&r_homed_rw)).unwrap();
+}
+
+#[test]
+fn mkdir_on_ro_parent_returns_eexist_before_erofs_matching_posix() {
+    let vfs = boot_vfs_with_root();
+    run(vfs.mkdirat(1, StartAnchor::Root, "/run", 0o755)).unwrap();
+    run(vfs.mkdirat(1, StartAnchor::Root, "/root", 0o700)).unwrap();
+    let fd = run(vfs.openat(
+        1,
+        StartAnchor::Root,
+        "/existing-file",
+        O_CREAT | O_WRONLY | O_TRUNC,
+        0o644,
+    ))
+    .unwrap();
+    run(vfs.close(1, fd)).unwrap();
+    run(vfs.symlinkat(1, "/missing-target", StartAnchor::Root, "/dangling-sym")).unwrap();
+
+    // Remount `/` strictly read-only.
+    run(vfs.mount(
+        1,
+        "",
+        "/",
+        None,
+        mount_flags::MS_REMOUNT | mount_flags::MS_RDONLY,
+        None,
+    ))
+    .unwrap();
+
+    // Existing directories (including mountpoints like `/run`, `/root`), regular files, and
+    // symlinks on a RO parent MUST return EEXIST (POSIX/Linux), NOT EROFS!
+    assert_eq!(
+        run(vfs.mkdirat(1, StartAnchor::Root, "/run", 0o755)),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        run(vfs.mkdirat(1, StartAnchor::Root, "/root", 0o700)),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        run(vfs.mkdirat(1, StartAnchor::Root, "/existing-file", 0o755)),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        run(vfs.mkdirat(1, StartAnchor::Root, "/dangling-sym", 0o755)),
+        Err(Errno::EEXIST)
+    );
+    // Creating a genuinely new directory on RO `/` MUST still return EROFS!
+    assert_eq!(
+        run(vfs.mkdirat(1, StartAnchor::Root, "/new-dir-on-ro", 0o755)),
+        Err(Errno::EROFS)
+    );
+}
+
+#[test]
+fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() {
+    let vfs = boot_vfs_with_root();
+    for dir in [
+        "/base_etc",
+        "/base_usr",
+        "/base_usr/lib",
+        "/run",
+        "/tmp",
+        "/etc",
+        "/usr",
+        "/sysroot",
+        "/sysroot/etc",
+        "/sysroot/usr",
+    ] {
+        run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+    }
+    run(vfs.mount(1, "tmpfs", "/run", Some("tmpfs"), 0, None)).unwrap();
+    for dir in [
+        "/run/u1",
+        "/run/w1",
+        "/run/u2",
+        "/run/w2",
+        "/run/u3",
+        "/run/w3",
+        "/run/u4",
+        "/run/w4",
+    ] {
+        run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+    }
+    for (path, body) in [
+        ("/base_etc/os-release", b"ID=os\n" as &[u8]),
+        ("/base_etc/initrd-release", b"INITRD=1\n"),
+        ("/base_etc/os-trust", b"TRUST=1\n"),
+        ("/base_etc/mutable.conf", b"v=1\n"),
+        ("/base_usr/lib/os-release", b"USR_OS=1\n"),
+        ("/base_usr/lib/initrd-release", b"USR_INITRD=1\n"),
+    ] {
+        let fd = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            path,
+            O_CREAT | O_WRONLY | O_TRUNC,
+            0o644,
         ))
         .unwrap();
-        run(dev.release(&r_rw)).unwrap();
+        run(vfs.write(1, fd, body)).unwrap();
+        run(vfs.close(1, fd)).unwrap();
+    }
+    run(vfs.mkdirat(1, StartAnchor::Root, "/base_etc/os", 0o755)).unwrap();
+    run(vfs.mkdirat(1, StartAnchor::Root, "/base_etc/os/homed-keys", 0o755)).unwrap();
+    let kfd = run(vfs.openat(
+        1,
+        StartAnchor::Root,
+        "/base_etc/os/homed-keys/local.json",
+        O_CREAT | O_WRONLY | O_TRUNC,
+        0o644,
+    ))
+    .unwrap();
+    run(vfs.write(1, kfd, b"{}")).unwrap();
+    run(vfs.close(1, kfd)).unwrap();
+
+    // 1. Relative target `"."` from `cwd = /etc` MUST lock `/etc` protected base paths!
+    run(vfs.chdir(1, "/etc")).unwrap();
+    run(vfs.mount_overlay_from_options(
+        1,
+        ".",
+        0,
+        "lowerdir=/base_etc,upperdir=/run/u1,workdir=/run/w1",
+    ))
+    .unwrap();
+    for locked in [
+        "/etc/os-release",
+        "/etc/initrd-release",
+        "/etc/os-trust",
+        "/etc/os/homed-keys/local.json",
+    ] {
+        assert_eq!(
+            run(vfs.openat(1, StartAnchor::Root, locked, O_RDWR, 0)),
+            Err(Errno::EROFS),
+            "relative '.' mount at /etc must lock {locked}"
+        );
+        assert_eq!(
+            run(vfs.unlinkat(1, StartAnchor::Root, locked, false)),
+            Err(Errno::EROFS),
+            "relative '.' mount at /etc must refuse unlink {locked}"
+        );
+    }
+    // Mutable file in `/etc` stays writable.
+    let mfd = run(vfs.openat(1, StartAnchor::Root, "/etc/mutable.conf", O_RDWR, 0)).unwrap();
+    run(vfs.close(1, mfd)).unwrap();
+    run(vfs.chdir(1, "/")).unwrap();
+    run(vfs.umount2(1, "/etc", 0)).unwrap();
+
+    // 2. Relative target `"../etc"` from `cwd = /tmp` MUST lock `/etc` protected base paths!
+    run(vfs.chdir(1, "/tmp")).unwrap();
+    run(vfs.mount_overlay_from_options(
+        1,
+        "../etc",
+        0,
+        "lowerdir=/base_etc,upperdir=/run/u2,workdir=/run/w2",
+    ))
+    .unwrap();
+    assert_eq!(
+        run(vfs.openat(1, StartAnchor::Root, "/etc/os-release", O_RDWR, 0)),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(
+        run(vfs.openat(1, StartAnchor::Root, "/etc/os-trust", O_RDWR, 0)),
+        Err(Errno::EROFS)
+    );
+    run(vfs.chdir(1, "/")).unwrap();
+    run(vfs.umount2(1, "/etc", 0)).unwrap();
+
+    // 3. Stage 1 `/sysroot/etc` mount (both absolute and relative) MUST lock protected base paths!
+    run(vfs.mount_overlay_from_options(
+        1,
+        "/sysroot/etc",
+        0,
+        "lowerdir=/base_etc,upperdir=/run/u3,workdir=/run/w3",
+    ))
+    .unwrap();
+    for locked in [
+        "/sysroot/etc/os-release",
+        "/sysroot/etc/initrd-release",
+        "/sysroot/etc/os-trust",
+        "/sysroot/etc/os/homed-keys/local.json",
+    ] {
+        assert_eq!(
+            run(vfs.openat(1, StartAnchor::Root, locked, O_RDWR, 0)),
+            Err(Errno::EROFS),
+            "/sysroot/etc overlay must lock {locked}"
+        );
+    }
+    run(vfs.umount2(1, "/sysroot/etc", 0)).unwrap();
+
+    // 4. Relative target `"usr"` from `cwd = /sysroot` MUST lock `/lib/os-release` and `/lib/initrd-release`!
+    run(vfs.chdir(1, "/sysroot")).unwrap();
+    run(vfs.mount_overlay_from_options(
+        1,
+        "usr",
+        0,
+        "lowerdir=/base_usr,upperdir=/run/u4,workdir=/run/w4",
+    ))
+    .unwrap();
+    assert_eq!(
+        run(vfs.openat(1, StartAnchor::Root, "/sysroot/usr/lib/os-release", O_RDWR, 0)),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(
+        run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            "/sysroot/usr/lib/initrd-release",
+            O_RDWR,
+            0
+        )),
+        Err(Errno::EROFS)
+    );
+    run(vfs.chdir(1, "/")).unwrap();
+    run(vfs.umount2(1, "/sysroot/usr", 0)).unwrap();
+}
+
+#[test]
+fn lower_layer_hardlinks_coherent_across_copy_up_unlink_and_rename() {
+    let rc = root_cred();
+
+    // Case 1: lookup("a") then lookup("b"), copy-up & mutate "b", then unlink("a") ->
+    // "b" MUST retain mutated data without ESTALE/data loss, and upper/a must not leak!
+    {
+        let base = memfs("hl-base-1");
+        let (ufs, upper) = make_upper("hl-u-1");
+        let upper_root = upper.upper_root.clone();
+        let a_h = write_file(&*base, &base.root(), "a", 0o644, b"lower-orig");
+        run(base.link(&rc, &a_h, &base.root(), "b")).unwrap();
+
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            upper,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let _ea = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let eb = run(ovl.lookup(&rc, &root, "b")).unwrap();
+
+        let b_fd = run(ovl.open(&rc, &eb.handle, &OpenOptions::from_flags(O_RDWR).unwrap())).unwrap();
+        run(ovl.set_len(&b_fd, 0)).unwrap();
+        run(ovl.write_at(&b_fd, b"mutated-b", WriteAt::Offset(0))).unwrap();
+        run(ovl.release(&b_fd)).unwrap();
+
+        // Copy-up of "b" must materialize `upper/b`, NOT `upper/a`.
+        assert!(run(ufs.lookup(&rc, &upper_root, "b")).is_ok());
+        assert_eq!(run(ufs.lookup(&rc, &upper_root, "a")), Err(Errno::ENOENT));
+
+        run(ovl.unlink(&rc, &root, "a")).unwrap();
+        assert_eq!(run(ovl.lookup(&rc, &root, "a")), Err(Errno::ENOENT));
+        assert_eq!(read_path_str(&ovl, &["b"]), "mutated-b");
+        assert_eq!(read_all(&ovl, &rc, &eb.handle), b"mutated-b");
+    }
+
+    // Case 2: lookup("a") then lookup("b"), copy-up & mutate "a", then unlink("a") ->
+    // "b" MUST still read "lower-orig" cleanly without ESTALE!
+    {
+        let base = memfs("hl-base-2");
+        let (_ufs, upper) = make_upper("hl-u-2");
+        let a_h = write_file(&*base, &base.root(), "a", 0o644, b"lower-orig");
+        run(base.link(&rc, &a_h, &base.root(), "b")).unwrap();
+
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            upper,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let ea = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let eb = run(ovl.lookup(&rc, &root, "b")).unwrap();
+
+        let a_fd = run(ovl.open(&rc, &ea.handle, &OpenOptions::from_flags(O_RDWR).unwrap())).unwrap();
+        run(ovl.write_at(&a_fd, b"mutated-a", WriteAt::Offset(0))).unwrap();
+        run(ovl.release(&a_fd)).unwrap();
+
+        run(ovl.unlink(&rc, &root, "a")).unwrap();
+        assert_eq!(run(ovl.lookup(&rc, &root, "a")), Err(Errno::ENOENT));
+        assert_eq!(read_path_str(&ovl, &["b"]), "lower-orig");
+        assert_eq!(read_all(&ovl, &rc, &eb.handle), b"lower-orig");
+    }
+
+    // Case 3: lookup("a") then lookup("b"), rename("b", "c") ->
+    // MUST succeed (NO ENOENT!), NOT leak `upper/a`, and preserve both "a" and "c"!
+    {
+        let base = memfs("hl-base-3");
+        let (ufs, upper) = make_upper("hl-u-3");
+        let upper_root = upper.upper_root.clone();
+        let a_h = write_file(&*base, &base.root(), "a", 0o644, b"lower-orig");
+        run(base.link(&rc, &a_h, &base.root(), "b")).unwrap();
+
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            upper,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let _ea = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let _eb = run(ovl.lookup(&rc, &root, "b")).unwrap();
+
+        run(ovl.rename(&rc, &root, "b", &root, "c", RenameFlags::empty())).unwrap();
+        assert_eq!(run(ovl.lookup(&rc, &root, "b")), Err(Errno::ENOENT));
+        assert_eq!(read_path_str(&ovl, &["c"]), "lower-orig");
+        assert_eq!(read_path_str(&ovl, &["a"]), "lower-orig");
+        assert_eq!(run(ufs.lookup(&rc, &upper_root, "a")), Err(Errno::ENOENT));
+        assert!(run(ufs.lookup(&rc, &upper_root, "c")).is_ok());
+    }
+
+    // Case 4: copy-up "a" BEFORE ever looking up "b", then unlink("a") and rename("b", "d").
+    {
+        let base = memfs("hl-base-4");
+        let (_ufs, upper) = make_upper("hl-u-4");
+        let a_h = write_file(&*base, &base.root(), "a", 0o644, b"lower-orig");
+        run(base.link(&rc, &a_h, &base.root(), "b")).unwrap();
+
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            upper,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let ea = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let a_fd = run(ovl.open(&rc, &ea.handle, &OpenOptions::from_flags(O_RDWR).unwrap())).unwrap();
+        run(ovl.write_at(&a_fd, b"changed-a", WriteAt::Offset(0))).unwrap();
+        run(ovl.release(&a_fd)).unwrap();
+
+        run(ovl.unlink(&rc, &root, "a")).unwrap();
+        assert_eq!(read_path_str(&ovl, &["b"]), "lower-orig");
+        run(ovl.rename(&rc, &root, "b", &root, "d", RenameFlags::empty())).unwrap();
+        assert_eq!(run(ovl.lookup(&rc, &root, "b")), Err(Errno::ENOENT));
+        assert_eq!(read_path_str(&ovl, &["d"]), "lower-orig");
+    }
+}
+
+#[test]
+fn oci_whiteout_creation_failures_never_resurrect_deleted_lower_files() {
+    use abi::contract::FsCapabilities;
+    use abi::fs::{Conflict, DirEntry, Entry, Metadata, OpenRef, StatFs, Walked, Written};
+    use os_vfs::BoxFuture;
+    use std::cell::Cell;
+
+    struct FailCreateFs {
+        inner: Rc<MemFs>,
+        fail_mutations: Cell<bool>,
+    }
+
+    impl Filesystem for FailCreateFs {
+        fn id(&self) -> &FsId { self.inner.id() }
+        fn capabilities(&self) -> FsCapabilities { self.inner.capabilities() }
+        fn root(&self) -> Handle { self.inner.root() }
+        fn lookup<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, Entry> {
+            self.inner.lookup(c, d, n)
+        }
+        fn walk<'a>(&'a self, c: &'a Cred, d: &'a Handle, ns: &'a [String]) -> BoxFuture<'a, Walked> {
+            self.inner.walk(c, d, ns)
+        }
+        fn parent<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Option<(Entry, String)>> {
+            self.inner.parent(c, h)
+        }
+        fn metadata<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Metadata> {
+            self.inner.metadata(c, h)
+        }
+        fn setattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, s: &'a SetAttr) -> BoxFuture<'a, Metadata> {
+            self.inner.setattr(c, h, s)
+        }
+        fn read_dir<'a>(&'a self, c: &'a Cred, d: &'a Handle) -> BoxFuture<'a, Vec<DirEntry>> {
+            self.inner.read_dir(c, d)
+        }
+        fn read_link<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, String> {
+            self.inner.read_link(c, h)
+        }
+        fn create<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16, o: &'a OpenOptions) -> BoxFuture<'a, (Entry, OpenRef)> {
+            if self.fail_mutations.get() {
+                return Box::pin(async { Err(Errno::ENOSPC) });
+            }
+            self.inner.create(c, d, n, m, o)
+        }
+        fn mkdir<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16) -> BoxFuture<'a, Entry> {
+            self.inner.mkdir(c, d, n, m)
+        }
+        fn mknod<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16, r: &'a str) -> BoxFuture<'a, Entry> {
+            if self.fail_mutations.get() {
+                return Box::pin(async { Err(Errno::ENOSPC) });
+            }
+            self.inner.mknod(c, d, n, m, r)
+        }
+        fn mksock<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16) -> BoxFuture<'a, Entry> {
+            if self.fail_mutations.get() {
+                return Box::pin(async { Err(Errno::ENOSPC) });
+            }
+            self.inner.mksock(c, d, n, m)
+        }
+        fn symlink<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, t: &'a str) -> BoxFuture<'a, Entry> {
+            if self.fail_mutations.get() {
+                return Box::pin(async { Err(Errno::ENOSPC) });
+            }
+            self.inner.symlink(c, d, n, t)
+        }
+        fn link<'a>(&'a self, c: &'a Cred, t: &'a Handle, d: &'a Handle, n: &'a str) -> BoxFuture<'a, Entry> {
+            self.inner.link(c, t, d, n)
+        }
+        fn unlink<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.unlink(c, d, n)
+        }
+        fn rmdir<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.rmdir(c, d, n)
+        }
+        fn rename<'a>(&'a self, c: &'a Cred, fd: &'a Handle, f: &'a str, td: &'a Handle, t: &'a str, fl: RenameFlags) -> BoxFuture<'a, ()> {
+            self.inner.rename(c, fd, f, td, t, fl)
+        }
+        fn getxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str) -> BoxFuture<'a, Vec<u8>> {
+            self.inner.getxattr(c, h, n)
+        }
+        fn setxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str, v: &'a [u8], f: XattrFlags) -> BoxFuture<'a, ()> {
+            self.inner.setxattr(c, h, n, v, f)
+        }
+        fn listxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Vec<String>> {
+            self.inner.listxattr(c, h)
+        }
+        fn removexattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.removexattr(c, h, n)
+        }
+        fn statfs<'a>(&'a self, c: &'a Cred) -> BoxFuture<'a, StatFs> {
+            self.inner.statfs(c)
+        }
+        fn open<'a>(&'a self, c: &'a Cred, h: &'a Handle, o: &'a OpenOptions) -> BoxFuture<'a, OpenRef> {
+            self.inner.open(c, h, o)
+        }
+        fn open_metadata<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, Metadata> {
+            self.inner.open_metadata(o)
+        }
+        fn read_at<'a>(&'a self, o: &'a OpenRef, b: &'a mut [u8], off: u64) -> BoxFuture<'a, usize> {
+            self.inner.read_at(o, b, off)
+        }
+        fn write_at<'a>(&'a self, o: &'a OpenRef, b: &'a [u8], at: WriteAt) -> BoxFuture<'a, Written> {
+            self.inner.write_at(o, b, at)
+        }
+        fn set_len<'a>(&'a self, o: &'a OpenRef, l: u64) -> BoxFuture<'a, ()> {
+            self.inner.set_len(o, l)
+        }
+        fn sync_all<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, ()> {
+            self.inner.sync_all(o)
+        }
+        fn release<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, ()> {
+            self.inner.release(o)
+        }
+        fn lock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, k: LockKind, r: LockRange) -> BoxFuture<'a, ()> {
+            self.inner.lock(o, f, k, r)
+        }
+        fn try_lock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, k: LockKind, r: LockRange) -> BoxFuture<'a, ()> {
+            self.inner.try_lock(o, f, k, r)
+        }
+        fn unlock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, r: LockRange) -> BoxFuture<'a, ()> {
+            self.inner.unlock(o, f, r)
+        }
+        fn test_lock<'a>(&'a self, o: &'a OpenRef, k: LockKind, r: LockRange) -> BoxFuture<'a, Option<Conflict>> {
+            self.inner.test_lock(o, k, r)
+        }
+    }
+
+    let rc = root_cred();
+    let base = memfs("h14-base");
+    for name in ["f", "dev", "sock", "sym"] {
+        write_file(&*base, &base.root(), name, 0o644, b"deleted-lower-secret");
+    }
+
+    let raw_upper = memfs("h14-upper");
+    let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
+        .unwrap()
+        .handle;
+    let work_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "work", 0o755))
+        .unwrap()
+        .handle;
+    for wh in [".wh.f", ".wh.dev", ".wh.sock", ".wh.sym"] {
+        write_file(&*raw_upper, &upper_root, wh, 0o644, b"");
+    }
+
+    let fail_fs = Rc::new(FailCreateFs {
+        inner: Rc::clone(&raw_upper),
+        fail_mutations: Cell::new(true),
+    });
+    let ovl = OverlayFs::new_rw(
+        vec![make_layer(&base, base.root(), "base")],
+        OverlayUpper {
+            fs: Rc::clone(&fail_fs) as Rc<dyn Filesystem>,
+            upper_root: upper_root.clone(),
+            work_root,
+        },
+        OverlayConfig {
+            allow_volatile_upper: true,
+            ..OverlayConfig::default()
+        },
+    )
+    .unwrap();
+    let root = ovl.root();
+
+    // All four lower files start hidden by OCI `.wh.<name>` whiteouts.
+    for name in ["f", "dev", "sock", "sym"] {
+        assert_eq!(run(ovl.lookup(&rc, &root, name)), Err(Errno::ENOENT));
+    }
+
+    // Inject ENOSPC on create/mknod/mksock/symlink -> NONE may unlink `.wh.<name>` or resurrect lower!
+    let mut create_opts = OpenOptions::new();
+    create_opts.write(true).create(true);
+    assert_eq!(
+        run(ovl.create(&rc, &root, "f", 0o644, &create_opts)),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(
+        run(ovl.mknod(&rc, &root, "dev", 0o644, "1:3")),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(
+        run(ovl.mksock(&rc, &root, "sock", 0o644)),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(
+        run(ovl.symlink(&rc, &root, "sym", "/target")),
+        Err(Errno::ENOSPC)
+    );
+
+    for (name, wh) in [
+        ("f", ".wh.f"),
+        ("dev", ".wh.dev"),
+        ("sock", ".wh.sock"),
+        ("sym", ".wh.sym"),
+    ] {
+        assert_eq!(
+            run(ovl.lookup(&rc, &root, name)),
+            Err(Errno::ENOENT),
+            "deleted lower entry {name} was resurrected after failed creation!"
+        );
+        assert!(
+            run(raw_upper.lookup(&rc, &upper_root, wh)).is_ok(),
+            "OCI whiteout {wh} must remain intact after failed creation"
+        );
+    }
+
+    // Clear fault injection -> all four creations now succeed atomically and clear `.wh.<name>`.
+    fail_fs.fail_mutations.set(false);
+    let (_fe, f_open) = run(ovl.create(&rc, &root, "f", 0o644, &create_opts)).unwrap();
+    run(ovl.write_at(&f_open, b"brand-new", WriteAt::Offset(0))).unwrap();
+    run(ovl.release(&f_open)).unwrap();
+    let dev_e = run(ovl.mknod(&rc, &root, "dev", 0o644, "1:3")).unwrap();
+    assert_eq!(dev_e.metadata.file_type, FileType::CharDevice);
+    assert_eq!(dev_e.metadata.rdev.as_deref(), Some("1:3"));
+    let sock_e = run(ovl.mksock(&rc, &root, "sock", 0o644)).unwrap();
+    assert_eq!(sock_e.metadata.file_type, FileType::Socket);
+    let sym_e = run(ovl.symlink(&rc, &root, "sym", "/target")).unwrap();
+    assert_eq!(sym_e.metadata.file_type, FileType::Symlink);
+    assert_eq!(read_path_str(&ovl, &["f"]), "brand-new");
+    for wh in [".wh.f", ".wh.dev", ".wh.sock", ".wh.sym"] {
+        assert_eq!(
+            run(raw_upper.lookup(&rc, &upper_root, wh)),
+            Err(Errno::ENOENT)
+        );
     }
 }
