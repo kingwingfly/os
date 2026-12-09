@@ -20,8 +20,8 @@
 //! - [`securityfs`] (`security/inode.c`): `securityfs` (`/sys/kernel/security`, built on `kernfs`)
 //! - [`debugfs`] (`fs/debugfs/`): `debugfs` (`/sys/kernel/debug`, built on `kernfs`)
 //!
-//! ## Storage, image, host, and remote filesystems
-//! - [`imagefs`], [`cloud`], [`cloud_http`], [`hostfs`], [`helperfs`], [`sharefs`], [`sharefs_ipc`]
+//! ## Storage, image, overlay, host, and remote filesystems
+//! - [`imagefs`], [`overlayfs`], [`cloud`], [`cloud_http`], [`hostfs`], [`helperfs`], [`sharefs`], [`sharefs_ipc`]
 
 pub mod anon_inodes;
 pub mod cgroupfs;
@@ -37,6 +37,7 @@ pub mod libfs;
 pub mod memfs;
 pub mod mqueue;
 pub mod nsfs;
+pub mod overlayfs;
 pub mod pipefs;
 pub mod procfs;
 pub mod securityfs;
@@ -69,6 +70,8 @@ impl KernMounts {
 }
 
 /// Render Linux `/proc/filesystems` directly from [`FsType::ALL`].
+// INTEGRATION SEAM (P4-A): `FsType::Overlay` ("overlay", `nodev`) is automatically exposed here
+// once `p4-a-abi-image` adds it to `FsType::ALL` in `crates/abi/src/contract.rs`.
 pub fn format_proc_filesystems() -> String {
     let mut out = String::new();
     for &ft in FsType::ALL {

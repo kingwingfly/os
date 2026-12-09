@@ -2745,6 +2745,10 @@ impl Vfs {
             // 4. New filesystem mount (`fstype` required)
             let fstype_str = fstype.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
             let kind = FsType::parse(fstype_str)?;
+            // INTEGRATION SEAM (P4-A): wire FsType::Overlay => self.mount_overlay_from_options(...)
+            // if kind == FsType::Overlay {
+            //     return Ok(vec![self.mount_overlay_from_options(pid, target, flags, data.unwrap_or("")).await?]);
+            // }
             let is_unpriv = cred.identity.id != 0;
             let (dst_pin, dst_entry, dst_last_step) = self
                 .walk_mount_target_no_symlinks(
@@ -2881,6 +2885,256 @@ impl Vfs {
                 .flush_scoped(cred.identity.id, &[mounted_prov])
                 .await;
             Ok(vec![mount_id])
+        })
+        .await
+    }
+
+    /// Mount an [`crate::overlayfs::OverlayFs`] from Linux-style `-o` mount options
+    /// (`lowerdir=a:b[,upperdir=u,workdir=w]`).
+    ///
+    /// Resolves `target`, every `lowerdir`, `upperdir`, and `workdir` strictly via
+    /// `walk_mount_target_no_symlinks` (zero intermediate or terminal symlink following), enforces
+    /// same-filesystem non-overlapping `FsType::TmpFs` backing for volatile read-write upper
+    /// layers, pins all backing mounts via [`MountBacking::add_release_guard`], locks `MS_RDONLY`
+    /// on read-only overlays, and applies default immutable base paths for system targets.
+    pub async fn mount_overlay_from_options(
+        &self,
+        pid: u32,
+        target: &str,
+        flags: u64,
+        data: &str,
+    ) -> Result<MountId> {
+        self.with_caller(pid, async move {
+            let clean_with_priv = mount_flags::accepted(flags)?;
+            let clean = clean_with_priv & !mount_flags::MS_PRIVATE;
+            if clean
+                & (mount_flags::MS_REMOUNT
+                    | mount_flags::MS_BIND
+                    | mount_flags::MS_MOVE
+                    | mount_flags::MS_REC)
+                != 0
+            {
+                return Err(Errno::EINVAL);
+            }
+
+            let (cred, ns, fs_ctx, fds) = self.snapshot_proc(pid)?;
+            if cred.identity.id != 0 {
+                return Err(Errno::EPERM);
+            }
+            let ctx_snap = fs_ctx.borrow().clone();
+            let opts = crate::overlayfs::parse_overlay_mount_options(data)?;
+
+            let (dst_pin, dst_entry, dst_last_step) = self
+                .walk_mount_target_no_symlinks(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    true,
+                    false,
+                )
+                .await?;
+            let dst_last_step = self
+                .resolve_fallback_last_step(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    &dst_pin,
+                    &dst_entry,
+                    dst_last_step,
+                )
+                .await;
+
+            let mut pins: Vec<MountPin> = Vec::with_capacity(opts.lowerdirs.len() + 2);
+            let mut layers: Vec<crate::overlayfs::OverlayLayer> =
+                Vec::with_capacity(opts.lowerdirs.len());
+            for lower_path in &opts.lowerdirs {
+                let (l_pin, l_entry, _) = self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &ctx_snap,
+                        &fds,
+                        &StartAnchor::Root,
+                        lower_path,
+                        true,
+                        false,
+                    )
+                    .await?;
+                let l_fs = Rc::clone(l_pin.fs());
+                for prev in &layers {
+                    if crate::overlayfs::handles_overlap(&l_fs, &prev.root, &l_entry.handle).await?
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                layers.push(crate::overlayfs::OverlayLayer {
+                    fs: l_fs,
+                    root: l_entry.handle,
+                    label: lower_path.clone(),
+                });
+                pins.push(l_pin);
+            }
+
+            let upper_opt = match (&opts.upperdir, &opts.workdir) {
+                (Some(upper_path), Some(work_path)) => {
+                    let (u_pin, u_entry, _) = self
+                        .walk_mount_target_no_symlinks(
+                            &cred,
+                            &ns,
+                            &ctx_snap,
+                            &fds,
+                            &StartAnchor::Root,
+                            upper_path,
+                            true,
+                            false,
+                        )
+                        .await?;
+                    let (w_pin, w_entry, _) = self
+                        .walk_mount_target_no_symlinks(
+                            &cred,
+                            &ns,
+                            &ctx_snap,
+                            &fds,
+                            &StartAnchor::Root,
+                            work_path,
+                            true,
+                            false,
+                        )
+                        .await?;
+                    // Require same leaf volatile `tmpfs` backing — never persistent or stacked.
+                    if u_pin.fs().id() != w_pin.fs().id()
+                        || u_pin.fstype() != FsType::TmpFs
+                        || w_pin.fstype() != FsType::TmpFs
+                        || u_pin.fs().stack_depth() != 0
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    if u_pin.effective_rdonly() || w_pin.effective_rdonly() {
+                        return Err(Errno::EROFS);
+                    }
+                    let u_fs = Rc::clone(u_pin.fs());
+                    if crate::overlayfs::handles_overlap(&u_fs, &u_entry.handle, &w_entry.handle)
+                        .await?
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    for layer in &layers {
+                        if crate::overlayfs::handles_overlap(&u_fs, &layer.root, &u_entry.handle)
+                            .await?
+                            || crate::overlayfs::handles_overlap(&u_fs, &layer.root, &w_entry.handle)
+                                .await?
+                        {
+                            return Err(Errno::EINVAL);
+                        }
+                    }
+                    pins.push(u_pin);
+                    pins.push(w_pin);
+                    Some(crate::overlayfs::OverlayUpper {
+                        fs: u_fs,
+                        upper_root: u_entry.handle,
+                        work_root: w_entry.handle,
+                    })
+                }
+                (None, None) => None,
+                _ => return Err(Errno::EINVAL),
+            };
+
+            let mut locked_base_paths = opts.locked_base_paths;
+            let effective_target = if target.starts_with('/') {
+                target.to_string()
+            } else if ctx_snap.cwd.pin.id() == ctx_snap.root.pin.id()
+                && ctx_snap.cwd.handle.node == ctx_snap.root.handle.node
+            {
+                format!("/{target}")
+            } else {
+                target.to_string()
+            };
+            for p in crate::overlayfs::default_locked_base_paths_for_target(&effective_target) {
+                if !locked_base_paths.contains(&p) {
+                    locked_base_paths.push(p);
+                }
+            }
+
+            let mut mnt_flags = MountFlags::from_accepted(clean);
+            let mut locked_flags = 0u64;
+            let overlay_fs: Rc<dyn Filesystem> = match upper_opt {
+                Some(upper) => {
+                    let config = crate::overlayfs::OverlayConfig {
+                        locked_base_paths,
+                        max_lowers: crate::overlayfs::MAX_OVERLAY_LOWERS,
+                        allow_volatile_upper: true,
+                    };
+                    Rc::new(crate::overlayfs::OverlayFs::new_rw(layers, upper, config)?)
+                }
+                None => {
+                    mnt_flags.rdonly = true;
+                    locked_flags |= mount_flags::MS_RDONLY;
+                    let config = crate::overlayfs::OverlayConfig {
+                        locked_base_paths,
+                        max_lowers: crate::overlayfs::MAX_OVERLAY_LOWERS,
+                        allow_volatile_upper: false,
+                    };
+                    Rc::new(crate::overlayfs::OverlayFs::new_ro(layers, config)?)
+                }
+            };
+
+            // INTEGRATION SEAM (P4-A): replace `FsType::TmpFs` with `FsType::Overlay` once
+            // `p4-a-abi-image` lands `FsType::Overlay` in `crates/abi/src/contract.rs`.
+            let overlay_fstype = FsType::TmpFs;
+            let backing = Rc::new(MountBacking::new(Rc::clone(&overlay_fs), overlay_fstype));
+            backing.add_release_guard(Box::new(pins));
+
+            let root_handle = overlay_fs.root();
+            let root_open = self
+                .open_path_ref(&cred, &backing, None, &root_handle)
+                .await?;
+            let att = match self
+                .build_attachment(&cred, dst_pin, &dst_entry, dst_last_step)
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = root_open.close().await;
+                    return Err(e);
+                }
+            };
+
+            let ns_id = ns.borrow().id();
+            let mount_id = self.inner.alloc_mount_id();
+            let mounted_prov = Rc::as_ptr(&backing.provider);
+            let slot = MountSlot::new(
+                mount_id,
+                ns_id,
+                root_handle.node,
+                backing,
+                mnt_flags,
+                locked_flags,
+                None,
+            );
+            self.commit_mount_entry(
+                &ns,
+                MountEntry {
+                    slot,
+                    parent: Some(att),
+                    root: root_handle,
+                    root_open,
+                    root_in_fs: "/".to_string(),
+                    source: "overlay".to_string(),
+                },
+            )
+            .await?;
+            let _ = self
+                .inner
+                .releases
+                .flush_scoped(cred.identity.id, &[mounted_prov])
+                .await;
+            Ok(mount_id)
         })
         .await
     }
