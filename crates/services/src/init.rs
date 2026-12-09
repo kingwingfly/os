@@ -43,7 +43,8 @@ mod helpers {
     pub const RETAINED_RESCUE_PATH: &str = "/run/os/.rescue";
 
     /// Directory holding mutable system service enablement state off read-only `/etc`
-    /// (Phase 4 #135). Created with mode `0755` owned by `root:root`.
+    /// (Phase 4 #135). Created lazily on enable/disable with mode `0755` owned by `root:root`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const SYSTEM_ENABLED_DIR: &str = "/var/lib/os/services";
 
     /// Persistent system service enablement overrides file (Phase 4 #135).
@@ -148,6 +149,72 @@ mod helpers {
                 manager.boot_target(target).map_err(|e| e.to_string())?;
             }
             Ok(())
+        }
+    }
+
+    /// Gates publication of `/run/os/boot-healthy` so PID 1 refuses to mark boot healthy while
+    /// Stage 2 `_netdev` extension auto-merge is deferred (`R4-H8`), and immediately re-evaluates
+    /// health publication once deferred Stage 2 merge succeeds.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct BootHealthGate {
+        pub is_system: bool,
+        pub stage2_ext_deferred: bool,
+        pub boot_healthy_requested: bool,
+        pub boot_healthy_published: bool,
+    }
+
+    impl BootHealthGate {
+        pub fn new(is_system: bool, stage2_ext_deferred: bool) -> Self {
+            Self {
+                is_system,
+                stage2_ext_deferred,
+                boot_healthy_requested: false,
+                boot_healthy_published: false,
+            }
+        }
+
+        pub fn permits_publish(&self, failed: &FailedUnits, manager: &ServiceManager) -> bool {
+            self.is_system && !self.stage2_ext_deferred && failed.permits_boot_health(manager)
+        }
+
+        /// Record `ManagerAction::MarkBootHealthy` and return `true` iff `/run/os/boot-healthy`
+        /// should be written now.
+        pub fn on_mark_boot_healthy(
+            &mut self,
+            failed: &FailedUnits,
+            manager: &ServiceManager,
+        ) -> bool {
+            self.boot_healthy_requested = true;
+            self.try_publish(failed, manager)
+        }
+
+        /// Clear `stage2_ext_deferred` after deferred `_netdev` Stage 2 extension auto-merge
+        /// succeeds and return `true` iff a deferred `MarkBootHealthy` should now publish.
+        pub fn on_deferred_stage2_ext_succeeded(
+            &mut self,
+            failed: &FailedUnits,
+            manager: &ServiceManager,
+        ) -> bool {
+            self.stage2_ext_deferred = false;
+            if self.boot_healthy_requested || manager.is_boot_healthy() {
+                self.try_publish(failed, manager)
+            } else {
+                false
+            }
+        }
+
+        /// Clear published state when a mandatory post-boot/`_netdev` failure invalidates health.
+        pub fn on_mandatory_failure(&mut self) {
+            self.boot_healthy_published = false;
+        }
+
+        fn try_publish(&mut self, failed: &FailedUnits, manager: &ServiceManager) -> bool {
+            if !self.boot_healthy_published && self.permits_publish(failed, manager) {
+                self.boot_healthy_published = true;
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -462,7 +529,8 @@ mod helpers {
         matches!(
             norm_target,
             "/var" | "/var/lib" | "/var/lib/extensions" | "/var/lib/confexts"
-        )
+        ) || norm_target.starts_with("/var/lib/extensions/")
+            || norm_target.starts_with("/var/lib/confexts/")
     }
 
     fn parse_mountinfo_targets(mountinfo_text: &str) -> std::collections::BTreeSet<String> {
@@ -681,31 +749,76 @@ mod helpers {
         fs::create_dir_all(parent)
     }
 
+    /// Enforce `0:0` ownership and `0o755` permissions on a system directory ONLY when `lstat`
+    /// shows ownership or mode actually differs, avoiding unnecessary metadata writes that would
+    /// dirty unmodified `ForkOnBusy` `@var` subvolumes (`B-04`).
+    pub(super) fn set_system_dir_0755_with_batch<F>(path: &str, mut batch: F) -> io::Result<()>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        let stat_reply = batch(&[abi::Call::Lstat {
+            path: path.to_owned(),
+        }])?;
+        let val = stat_reply
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("missing lstat result"))?
+            .into_result()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let st: abi::Stat =
+            serde_json::from_value(val).map_err(|e| io::Error::other(e.to_string()))?;
+        if (st.mode & abi::S_IFMT) != abi::S_IFDIR {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system enablement parent path is not a directory",
+            ));
+        }
+        let mut calls = Vec::new();
+        if st.uid != 0 || st.gid != 0 {
+            calls.push(abi::Call::Chown {
+                path: path.to_owned(),
+                uid: Some(0),
+                gid: Some(0),
+                nofollow: true,
+            });
+        }
+        if (st.mode & 0o7777) != 0o755 {
+            calls.push(abi::Call::Chmod {
+                path: path.to_owned(),
+                mode: 0o755,
+            });
+        }
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let reply = batch(&calls)?;
+        for res in reply.results {
+            res.into_result()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn set_system_dir_0755(path: &str) -> io::Result<()> {
         #[cfg(target_os = "wasi")]
         {
-            let reply = os_posix::batch(&[
-                abi::Call::Chown {
-                    path: path.to_owned(),
-                    uid: Some(0),
-                    gid: Some(0),
-                    nofollow: true,
-                },
-                abi::Call::Chmod {
-                    path: path.to_owned(),
-                    mode: 0o755,
-                },
-            ])?;
-            for res in reply.results {
-                res.into_result()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-            }
-            Ok(())
+            set_system_dir_0755_with_batch(path, os_posix::batch)
         }
         #[cfg(all(unix, not(target_os = "wasi")))]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "system enablement parent path is not a directory",
+                ));
+            }
+            if (meta.permissions().mode() & 0o7777) != 0o755 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(())
         }
         #[cfg(not(any(unix, target_os = "wasi")))]
         {
@@ -1976,15 +2089,16 @@ mod helpers {
 #[cfg(target_os = "wasi")]
 mod runtime {
     use crate::helpers::{
-        ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, MAX_INIT_CONFIG_BYTES,
-        MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH, SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR,
-        SYSTEM_ENABLED_PATH, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
-        build_graph, build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
-        ensure_enabled_parent_dir, ensure_user_mode_runtime_dir, exportd_identity,
-        format_shutdown_record, host_lstat_is_symlink, load_and_apply_fstab_with_policy,
-        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
-        read_enabled_overrides, read_to_string_bounded, run_stage2_auto_merge_after_local_fstab,
-        run_stage2_auto_merge_after_netdev_fstab, setup_service_cgroup, unmount_shutdown_targets,
+        ACCEPTS_PER_TICK, BootHealthGate, CgroupOps, ControlClient, DirStat, FailedUnits,
+        MAX_INIT_CONFIG_BYTES, MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH,
+        SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_PATH, UserRuntimeDirOps, admit_control,
+        apply_enabled_overrides_map, build_graph, build_system_graph,
+        check_fstab_target_no_symlinks, dispatch_control, ensure_user_mode_runtime_dir,
+        exportd_identity, format_shutdown_record, host_lstat_is_symlink,
+        load_and_apply_fstab_with_policy, load_units_from_dir, lookup_passwd_uid_gid,
+        prepare_user_runtime_dir, read_enabled_overrides, read_to_string_bounded,
+        run_stage2_auto_merge_after_local_fstab, run_stage2_auto_merge_after_netdev_fstab,
+        setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -2250,7 +2364,7 @@ mod runtime {
     struct RuntimeScope<'a> {
         is_system: bool,
         user_home: Option<&'a str>,
-        stage2_ext_deferred: bool,
+        boot_health: BootHealthGate,
     }
 
     fn read_fstab_for_stage2_check() -> Option<String> {
@@ -2545,6 +2659,7 @@ mod runtime {
                         spec.options.as_deref(),
                     )
                     .map_err(|e| e.to_string());
+                    let mut deferred_stage2_ext_ok = false;
                     if res.is_ok() && unit == "cloud.mount" {
                         let netdev_res = mount_system_fstab(true);
                         if let Err(errs) = netdev_res {
@@ -2556,13 +2671,15 @@ mod runtime {
                                 "netdev-fstab.mount",
                                 summary.clone(),
                             );
+                            scope.boot_health.on_mandatory_failure();
                             if scope.is_system {
                                 let _ = fs::remove_file("/run/os/boot-healthy");
                             }
                             res = Err(summary);
-                        } else if scope.stage2_ext_deferred {
-                            // `R3-H4`: Trigger deferred Stage 2 extension auto-merge right after
-                            // `_netdev` `/var` finishes mounting in `mount_system_fstab(true)`.
+                        } else if scope.boot_health.stage2_ext_deferred {
+                            // `R3-H4` / `R4-H8`: Trigger deferred Stage 2 extension auto-merge
+                            // right after `_netdev` `/var` (or extension submount) finishes
+                            // mounting in `mount_system_fstab(true)`.
                             let fstab_opt = read_fstab_for_stage2_check();
                             let mountinfo = read_to_string_bounded(
                                 Path::new("/proc/self/mountinfo"),
@@ -2576,13 +2693,14 @@ mod runtime {
                                 os_posix::batch,
                             ) {
                                 Ok(()) => {
-                                    scope.stage2_ext_deferred = false;
+                                    deferred_stage2_ext_ok = true;
                                 }
                                 Err(err) => {
                                     failed.record_mandatory_boot_failure(
                                         "stage2-extensions.service",
                                         err.clone(),
                                     );
+                                    scope.boot_health.on_mandatory_failure();
                                     if scope.is_system {
                                         let _ = fs::remove_file("/run/os/boot-healthy");
                                     }
@@ -2592,6 +2710,14 @@ mod runtime {
                         }
                     }
                     let _ = manager.on_mount_result(&unit, res, now_ms);
+                    if deferred_stage2_ext_ok
+                        && scope
+                            .boot_health
+                            .on_deferred_stage2_ext_succeeded(failed, manager)
+                    {
+                        ensure_dir_mode("/run/os", 0o755);
+                        let _ = fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n");
+                    }
                 }
                 ManagerAction::UmountFs { target, .. } => {
                     let _ = os_posix::umount2(
@@ -2618,7 +2744,7 @@ mod runtime {
                     }
                 }
                 ManagerAction::MarkBootHealthy => {
-                    if scope.is_system && failed.permits_boot_health(manager) {
+                    if scope.boot_health.on_mark_boot_healthy(failed, manager) {
                         ensure_dir_mode("/run/os", 0o755);
                         let _ = fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n");
                     }
@@ -3065,7 +3191,7 @@ mod runtime {
                 RuntimeScope {
                     is_system: false,
                     user_home: Some(&creds.home),
-                    stage2_ext_deferred: false,
+                    boot_health: BootHealthGate::new(false, false),
                 },
             );
         }
@@ -3118,7 +3244,9 @@ mod runtime {
             &local_fstab_res,
             os_posix::batch,
         );
-        let _ = ensure_enabled_parent_dir(Path::new(SYSTEM_ENABLED_DIR), true);
+        // Do NOT eagerly create or chown/chmod `/var/lib/os/services` on boot (`B-04`):
+        // `read_enabled_overrides` treats `ENOENT` as empty and `write_enabled_file` creates it
+        // lazily on `enable`/`disable`, leaving unmodified `ForkOnBusy` `@var` forks 100% clean.
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
 
@@ -3155,7 +3283,7 @@ mod runtime {
             RuntimeScope {
                 is_system: true,
                 user_home: None,
-                stage2_ext_deferred,
+                boot_health: BootHealthGate::new(true, stage2_ext_deferred),
             },
         )
     }
@@ -4768,5 +4896,259 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         assert!(res.is_ok(), "local /var auto-merge must succeed: {res:?}");
         assert!(!deferred);
         assert!(saw_local_ioctl);
+    }
+
+    #[test]
+    fn b04_set_system_dir_0755_skips_mutating_syscalls_when_already_root_0755() {
+        use abi::Call;
+
+        let mk_stat = |uid: u32, gid: u32, mode: u32| abi::Stat {
+            mode,
+            uid,
+            gid,
+            ..abi::Stat::default()
+        };
+
+        // 1. Already `0:0 0o755` directory -> ONLY `Lstat` runs; ZERO `Chown`/`Chmod` calls
+        //    so unmodified `ForkOnBusy` `@var` forks stay 100% clean (`user_modified == false`)!
+        let mut seen_calls = Vec::new();
+        set_system_dir_0755_with_batch("/var/lib/os/services", |batch| {
+            seen_calls.extend(batch.iter().cloned());
+            assert_eq!(batch.len(), 1);
+            assert!(matches!(batch[0], Call::Lstat { .. }));
+            Ok(abi::Results {
+                results: vec![abi::Return::Ok(
+                    serde_json::to_value(mk_stat(0, 0, abi::S_IFDIR | 0o755)).unwrap(),
+                )],
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            seen_calls.len(),
+            1,
+            "must not emit Chown or Chmod when directory is already 0:0 0o755: {seen_calls:?}"
+        );
+
+        // 2. Wrong owner (`1000:0`), mode already `0o755` -> ONLY `Chown(0, 0)` (no `Chmod`)!
+        let mut owner_calls = Vec::new();
+        set_system_dir_0755_with_batch("/var/lib/os/services", |batch| {
+            owner_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(
+                        serde_json::to_value(mk_stat(1000, 0, abi::S_IFDIR | 0o755)).unwrap(),
+                    )],
+                }),
+                _ => Ok(abi::Results {
+                    results: batch.iter().map(|_| abi::Return::Ok(serde_json::Value::Null)).collect(),
+                }),
+            }
+        })
+        .unwrap();
+        assert_eq!(owner_calls.len(), 2);
+        assert!(matches!(
+            owner_calls[1],
+            Call::Chown {
+                uid: Some(0),
+                gid: Some(0),
+                nofollow: true,
+                ..
+            }
+        ));
+
+        // 3. Owner already `0:0`, wrong mode (`0o700`) -> ONLY `Chmod(0o755)` (no `Chown`)!
+        let mut mode_calls = Vec::new();
+        set_system_dir_0755_with_batch("/var/lib/os/services", |batch| {
+            mode_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(
+                        serde_json::to_value(mk_stat(0, 0, abi::S_IFDIR | 0o700)).unwrap(),
+                    )],
+                }),
+                _ => Ok(abi::Results {
+                    results: batch.iter().map(|_| abi::Return::Ok(serde_json::Value::Null)).collect(),
+                }),
+            }
+        })
+        .unwrap();
+        assert_eq!(mode_calls.len(), 2);
+        assert!(matches!(mode_calls[1], Call::Chmod { mode: 0o755, .. }));
+
+        // 4. Wrong owner AND wrong mode (`1000:1000 0o777`) -> BOTH `Chown` and `Chmod`!
+        let mut both_calls = Vec::new();
+        set_system_dir_0755_with_batch("/var/lib/os/services", |batch| {
+            both_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(
+                        serde_json::to_value(mk_stat(1000, 1000, abi::S_IFDIR | 0o777)).unwrap(),
+                    )],
+                }),
+                _ => Ok(abi::Results {
+                    results: batch.iter().map(|_| abi::Return::Ok(serde_json::Value::Null)).collect(),
+                }),
+            }
+        })
+        .unwrap();
+        assert_eq!(both_calls.len(), 3);
+        assert!(matches!(both_calls[1], Call::Chown { .. }));
+        assert!(matches!(both_calls[2], Call::Chmod { mode: 0o755, .. }));
+
+        // 5. Non-directory fails closed without mutating!
+        let mut file_calls = Vec::new();
+        let err = set_system_dir_0755_with_batch("/var/lib/os/services", |batch| {
+            file_calls.extend(batch.iter().cloned());
+            Ok(abi::Results {
+                results: vec![abi::Return::Ok(
+                    serde_json::to_value(mk_stat(0, 0, abi::S_IFREG | 0o755)).unwrap(),
+                )],
+            })
+        })
+        .expect_err("regular file must fail PermissionDenied");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(file_calls.len(), 1);
+
+        // 6. Reading overrides on an absent `/var/lib/os/services` returns empty WITHOUT creating
+        //    the directory, while `save_enabled_override` creates it lazily on demand!
+        let dir = test_dir("b04-lazy-enabled");
+        let missing_dir = dir.join("var/lib/os/services");
+        let enabled_path = missing_dir.join(".enabled.json");
+        assert!(read_enabled_overrides(&enabled_path).unwrap().is_empty());
+        assert!(
+            !missing_dir.exists(),
+            "read_enabled_overrides must not create missing services dir on boot"
+        );
+        save_enabled_override(&enabled_path, "netd.service", false).unwrap();
+        assert!(missing_dir.is_dir());
+        assert_eq!(
+            read_enabled_overrides(&enabled_path).unwrap().get("netd.service"),
+            Some(&false)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_h8_and_r4_m20_boot_health_waits_for_deferred_netdev_and_v_dir_mounts() {
+        use abi::Call;
+        use serde_json::json;
+
+        let mountinfo_root_only = "10 1 0:1 / / ro - cowfs /dev/vd0 ro\n";
+
+        // R4-M20: `_netdev` mounts on `.v` version directories under `/var/lib/extensions/` and
+        // `/var/lib/confexts/` MUST defer Stage 2 auto-merge until mounted!
+        let v_dir_fstab = "remote:/exts/app.v /var/lib/extensions/app.raw.v cloud _netdev,defaults 0 0\n\
+                           remote:/confs/corp.v /var/lib/confexts/10-corp.raw.v cloud _netdev,defaults 0 0\n";
+        let (res, deferred) = run_stage2_auto_merge_after_local_fstab(
+            Some(v_dir_fstab),
+            mountinfo_root_only,
+            &Ok(()),
+            |_| panic!("EXT_IOC_STAGE2_AUTO_MERGE must defer while _netdev .v dir is unmounted"),
+        );
+        assert!(res.is_ok());
+        assert!(
+            deferred,
+            "R4-M20: unmounted _netdev .v dir under /var/lib/extensions/ must defer Stage 2 merge"
+        );
+
+        // Partial mount (only extensions .v mounted, confexts .v still missing) MUST stay blocked!
+        let mountinfo_only_ext_v = "10 1 0:1 / / ro - cowfs /dev/vd0 ro\n\
+                                    11 10 0:2 / /var/lib/extensions/app.raw.v ro - cloud remote:/exts/app.v ro\n";
+        assert!(
+            run_stage2_auto_merge_after_netdev_fstab(
+                Some(v_dir_fstab),
+                mountinfo_only_ext_v,
+                &Ok(()),
+                |_| panic!("must not merge while /var/lib/confexts/10-corp.raw.v is unmounted"),
+            )
+            .is_err()
+        );
+
+        // Once BOTH `.v` mounts appear in mountinfo, deferred Stage 2 merge runs!
+        let mountinfo_both_v = "10 1 0:1 / / ro - cowfs /dev/vd0 ro\n\
+                                11 10 0:2 / /var/lib/extensions/app.raw.v ro - cloud remote:/exts/app.v ro\n\
+                                12 10 0:3 / /var/lib/confexts/10-corp.raw.v ro - cloud remote:/confs/corp.v ro\n";
+        let ok_stat = json!({
+            "ino": 1, "mode": abi::S_IFCHR | 0o600, "nlink": 1, "uid": 0, "gid": 0,
+            "user": "root", "group": "root", "size": 0, "mtime": 0, "ctime": 0,
+            "rdev": "ext-ctl"
+        });
+        let mut saw_ioctl = false;
+        run_stage2_auto_merge_after_netdev_fstab(
+            Some(v_dir_fstab),
+            mountinfo_both_v,
+            &Ok(()),
+            |batch| match &batch[0] {
+                Call::Open { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(json!({ "fd": 31, "stat": ok_stat }))],
+                }),
+                Call::Ioctl { request, .. } => {
+                    assert_eq!(*request, abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE);
+                    saw_ioctl = true;
+                    Ok(abi::Results {
+                        results: vec![abi::Return::Ok(json!({ "merged": true }))],
+                    })
+                }
+                Call::Close { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(serde_json::Value::Null)],
+                }),
+                other => panic!("unexpected call {other:?}"),
+            },
+        )
+        .expect("deferred Stage 2 auto-merge must run once both _netdev .v dirs mount");
+        assert!(saw_ioctl);
+
+        // Unrelated sibling path `/var/lib/extensions-other` must NOT be treated as an extension
+        // discovery mount target!
+        let unrelated_fstab = "remote:/other /var/lib/extensions-other cloud _netdev,defaults 0 0\n";
+        assert_eq!(
+            decide_stage2_auto_merge_after_local_fstab(
+                Some(unrelated_fstab),
+                mountinfo_root_only,
+                &Ok(()),
+            ),
+            Stage2AutoMergeDecision::RunNow
+        );
+
+        // R4-H8: `BootHealthGate` MUST refuse to publish `/run/os/boot-healthy` while
+        // `stage2_ext_deferred == true`, then immediately publish once deferred Stage 2 merge
+        // succeeds (and keep refusing if deferred Stage 2 merge fails!).
+        let by_name: BTreeMap<_, _> = default_system_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let mut failed_ok = FailedUnits::default();
+        let graph = build_system_graph(1000, by_name, &mut failed_ok).unwrap();
+        let manager = ServiceManager::new_system(graph).unwrap();
+
+        let mut gate = BootHealthGate::new(true, true);
+        assert!(
+            !gate.on_mark_boot_healthy(&failed_ok, &manager),
+            "R4-H8: MarkBootHealthy must NOT publish /run/os/boot-healthy while stage2_ext_deferred is true"
+        );
+        assert!(!gate.boot_healthy_published);
+        assert!(
+            gate.on_deferred_stage2_ext_succeeded(&failed_ok, &manager),
+            "R4-H8: clearing stage2_ext_deferred after MarkBootHealthy must re-evaluate and publish boot health"
+        );
+        assert!(gate.boot_healthy_published);
+        assert!(
+            !gate.on_deferred_stage2_ext_succeeded(&failed_ok, &manager),
+            "subsequent re-evaluation must not double-publish"
+        );
+
+        // When deferred Stage 2 merge fails, mandatory failure blocks boot health permanently.
+        let mut failed_ext = FailedUnits::default();
+        let mut gate_fail = BootHealthGate::new(true, true);
+        assert!(!gate_fail.on_mark_boot_healthy(&failed_ext, &manager));
+        failed_ext.record_mandatory_boot_failure(
+            "stage2-extensions.service",
+            "deferred _netdev /var extension verification failed".into(),
+        );
+        gate_fail.on_mandatory_failure();
+        assert!(
+            !gate_fail.permits_publish(&failed_ext, &manager),
+            "mandatory deferred stage2-extensions failure must continue blocking boot health"
+        );
     }
 }

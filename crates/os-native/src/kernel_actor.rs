@@ -532,6 +532,10 @@ pub struct KernelActor {
     pub pack_store: Rc<NativePackStore>,
     pub cowfs_mounts: CowFsMountList,
     pub dm_cowfs_mounts: Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
+    /// Detached dirty `DmCowFs` mounts whose final `MountBacking` dropped while uncommitted
+    /// (e.g., `MNT_DETACH` lazy unmount or final FD close after lazy detach); drained via async
+    /// `close_clean()` before releasing their `DmMountGuard` (`R4-H7`).
+    pub detached_dm_cowfs_to_close: Rc<RefCell<Vec<DetachedDmCowFs>>>,
     pub root_cowfs: RootCowFsCell,
     pub root_volume_uuid: Rc<RefCell<Option<String>>>,
     pub(crate) sysroot_pin_ctx: NativeSysrootPinContext,
@@ -1419,23 +1423,31 @@ pub(crate) async fn verify_amutable_root_layout<
         .map_err(|(_errno, msg)| msg)
 }
 
+/// Detached dirty `DmCowFs` + its `DmMountGuard` awaiting async `close_clean()` (`R4-H7`).
+pub type DetachedDmCowFs = (crate::homed_ctl::DmCowFs, Box<dyn std::any::Any>);
+
 /// Wrap a mounted `dm-crypt` `CowFs` in a [`MountBacking`] tracked by `dm_mounts` so
-/// periodic flushes and shutdown commit it while mounted, AND drop the strong `Rc<DmCowFs>`
-/// handle from `dm_mounts` immediately when the mount is released on unmount (`R3-M8`).
+/// periodic flushes and shutdown commit it while mounted, AND on release either drop it
+/// immediately when clean (`R3-M8`) or queue `(DmCowFs, dm_guard)` into `detached_to_close`
+/// when dirty (e.g., `MNT_DETACH` skipped `sync_fs`, or writes occurred on an open FD after lazy
+/// detach) so `drain_detached_dm_cowfs_to_close()` ALWAYS commits/closes it before dropping
+/// (`R4-H7`).
 fn build_dm_cowfs_mount_backing<G: 'static>(
     dm_mounts: &Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
+    detached_to_close: &Rc<RefCell<Vec<DetachedDmCowFs>>>,
     fs: crate::homed_ctl::DmCowFs,
     ro: bool,
     dm_guard: G,
 ) -> Rc<MountBacking> {
     let fs_weak = Rc::downgrade(&fs);
     let dm_mounts_release = Rc::clone(dm_mounts);
+    let detached_release = Rc::clone(detached_to_close);
     dm_mounts.borrow_mut().push(Rc::clone(&fs));
     Rc::new(
         MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
             .with_ceilings(ro, false)
             .with_on_release(move || {
-                let removed: Vec<_> = {
+                let mut removed: Vec<_> = {
                     let mut list = dm_mounts_release.borrow_mut();
                     let mut dropped = Vec::new();
                     let mut i = 0;
@@ -1448,8 +1460,18 @@ fn build_dm_cowfs_mount_backing<G: 'static>(
                     }
                     dropped
                 };
-                drop(removed);
-                drop(dm_guard);
+                if !ro
+                    && let Some(dirty_fs) = removed.pop()
+                    && dirty_fs.has_dirty_overlay()
+                {
+                    drop(removed);
+                    detached_release
+                        .borrow_mut()
+                        .push((dirty_fs, Box::new(dm_guard)));
+                } else {
+                    drop(removed);
+                    drop(dm_guard);
+                }
             }),
     )
 }
@@ -3352,6 +3374,8 @@ impl KernelActor {
         let cowfs_mounts: CowFsMountList = Rc::new(RefCell::new(Vec::new()));
         let dm_cowfs_mounts: Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>> =
             Rc::new(RefCell::new(Vec::new()));
+        let detached_dm_cowfs_to_close: Rc<RefCell<Vec<DetachedDmCowFs>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let boot_volatile_flag = Rc::new(Cell::new(boot_profile.volatile));
         let root_cowfs: RootCowFsCell = Rc::new(RefCell::new(None));
         let esp_cowfs_cell: RootCowFsCell = Rc::new(RefCell::new(None));
@@ -3484,6 +3508,7 @@ impl KernelActor {
             let dm_m = Arc::clone(&dm_reg);
             let mounts_m = Rc::clone(&cowfs_mounts);
             let dm_mounts_m = Rc::clone(&dm_cowfs_mounts);
+            let detached_dm_m = Rc::clone(&detached_dm_cowfs_to_close);
             let volatile_m = Rc::clone(&boot_volatile_flag);
             let root_cf_m = Rc::clone(&root_cowfs);
             let esp_cf_m = Rc::clone(&esp_cowfs_cell);
@@ -3507,6 +3532,7 @@ impl KernelActor {
                     let dm_m = Arc::clone(&dm_m);
                     let mounts_m = Rc::clone(&mounts_m);
                     let dm_mounts_m = Rc::clone(&dm_mounts_m);
+                    let detached_dm_m = Rc::clone(&detached_dm_m);
                     let volatile_m = Rc::clone(&volatile_m);
                     let root_cf_m = Rc::clone(&root_cf_m);
                     let esp_cf_m = Rc::clone(&esp_cf_m);
@@ -3639,8 +3665,13 @@ impl KernelActor {
                                     return Err(errno);
                                 }
                                 let root = fs.root();
-                                let backing =
-                                    build_dm_cowfs_mount_backing(&dm_mounts_m, fs, ro, dm_guard);
+                                let backing = build_dm_cowfs_mount_backing(
+                                    &dm_mounts_m,
+                                    &detached_dm_m,
+                                    fs,
+                                    ro,
+                                    dm_guard,
+                                );
                                 return Ok(MountedFs {
                                     backing,
                                     root,
@@ -5018,6 +5049,7 @@ impl KernelActor {
             pack_store,
             cowfs_mounts,
             dm_cowfs_mounts,
+            detached_dm_cowfs_to_close,
             root_cowfs,
             root_volume_uuid,
             sysroot_pin_ctx,
@@ -5356,6 +5388,7 @@ impl KernelActor {
                         }
                         Some(other) => {
                             self.handle_cmd(other).await;
+                            let _ = self.drain_detached_dm_cowfs_to_close().await;
                             self.overlay.drain_pending(&self.tun_reg);
                         }
                         None => {
@@ -5371,7 +5404,31 @@ impl KernelActor {
         }
     }
 
+    /// Flush and cleanly close every dirty `DmCowFs` queued by `MountBacking::on_release`
+    /// (e.g., after `MNT_DETACH` lazy unmount or final FD close on a detached mount) BEFORE
+    /// dropping the `DmCowFs` and releasing its `DmMountGuard` (`R4-H7`).
+    pub(crate) async fn drain_detached_dm_cowfs_to_close(&self) -> Result<(), Errno> {
+        let pending: Vec<DetachedDmCowFs> =
+            std::mem::take(&mut *self.detached_dm_cowfs_to_close.borrow_mut());
+        let mut first_err: Option<Errno> = None;
+        for (fs, dm_guard) in pending {
+            if let Err(e) = fs.close_clean().await {
+                eprintln!("os-native: detached DmCowFs close_clean failed: {e:?}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            drop(fs);
+            drop(dm_guard);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     async fn flush_dirty_cowfs_if_due(&self) {
+        let _ = self.drain_detached_dm_cowfs_to_close().await;
         for m in self.homed.active_mounts.values() {
             if m.cowfs.dirty_deadline_elapsed() {
                 let _ = m.cowfs.commit_tx_group().await;
@@ -5392,6 +5449,7 @@ impl KernelActor {
     }
 
     async fn commit_all_cowfs(&self) -> Result<(), Errno> {
+        self.drain_detached_dm_cowfs_to_close().await?;
         for m in self.homed.active_mounts.values() {
             m.cowfs.commit_tx_group().await.map(|_| ())?;
         }
@@ -5410,14 +5468,16 @@ impl KernelActor {
         if self.closed {
             return Ok(true);
         }
-        // Commit & close active `homed` + dm-crypt CowFs containers BEFORE removing dm-crypt
-        // mappings and closing backing CowFs volumes.
+        // Commit & close detached + active `homed` + dm-crypt CowFs containers BEFORE removing
+        // dm-crypt mappings and closing backing CowFs volumes (`R4-H7`).
         let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+        let _ = self.drain_detached_dm_cowfs_to_close().await;
         self.homed.commit_and_close_all(&dm_reg).await;
         let dm_mounts: Vec<_> = std::mem::take(&mut *self.dm_cowfs_mounts.borrow_mut());
         for fs in dm_mounts.into_iter().rev() {
             let _ = fs.close_clean().await;
         }
+        let _ = self.drain_detached_dm_cowfs_to_close().await;
         // Drain remaining active dm-crypt mappings in reverse order before closing backing CowFs volumes.
         let root_cred = Cred::root();
         for dev in dm_reg.list_devices().into_iter().rev() {
@@ -6246,18 +6306,34 @@ impl KernelActor {
     /// Roll back ALL Stage 1 early confext `/run` mounts, mountpoint directories, lowers file,
     /// and cached `/sysroot` base handles (`base_etc`, `base_opt`, `host_os_release`) so failed
     /// Stage 1 `/sysroot` acquisition never leaks stale mounts or handles onto a retry (`R3-M18`).
+    /// Any mount ID whose detach fails or remains attached is retained in
+    /// `self.ext.early_confext_mount_ids` so subsequent rollback retries never lose tracking (`R4-M11`).
     async fn rollback_stage1_early_confexts(&mut self, extra_dirs: &[String]) {
         let mounted = std::mem::take(&mut self.ext.early_confext_mount_ids);
+        let sys_ns = self.vfs.system_namespace();
+        let mut retained: Vec<(String, vfs::MountId)> = Vec::new();
         for (mnt_path, mid) in mounted.into_iter().rev() {
-            let _ = self.vfs.umount2_expected(1, &mnt_path, 2, Some(mid)).await;
-            let _ = self
-                .vfs
-                .unlinkat(1, StartAnchor::Root, &mnt_path, true)
-                .await;
+            let detach_res = self.vfs.umount2_expected(1, &mnt_path, 2, Some(mid)).await;
+            let still_attached = sys_ns.borrow().contains_mount(mid);
+            if detach_res.is_ok() && !still_attached {
+                let _ = self
+                    .vfs
+                    .unlinkat(1, StartAnchor::Root, &mnt_path, true)
+                    .await;
+            } else {
+                eprintln!(
+                    "os-native: Stage 1 early confext rollback failed to detach {mnt_path} (mid {mid:?}, res={detach_res:?}, still_attached={still_attached}); retaining tracking"
+                );
+                retained.push((mnt_path, mid));
+            }
         }
+        retained.reverse();
         for dir in extra_dirs.iter().rev() {
-            let _ = self.vfs.unlinkat(1, StartAnchor::Root, dir, true).await;
+            if !retained.iter().any(|(p, _)| p == dir) {
+                let _ = self.vfs.unlinkat(1, StartAnchor::Root, dir, true).await;
+            }
         }
+        self.ext.early_confext_mount_ids = retained;
         let _ = self
             .vfs
             .unlinkat(
@@ -6448,16 +6524,23 @@ impl KernelActor {
         if verified.is_empty() {
             return Ok(());
         }
-        // `R3-H10`: Validate the composed symlink graph across ALL selected Stage 1 early
-        // confexts PLUS immutable base `/etc` before mounting them into `/run/os/early-confexts`.
+        // `R3-H10` / `R4-H9`: Validate the composed symlink graph across ALL selected Stage 1 early
+        // confexts, any existing volatile `/etc` upper, AND immutable base `/etc` before mounting
+        // them into `/run/os/early-confexts`.
+        let volatile_etc_upper = if self.boot_volatile_mode {
+            self.ext.try_capture_volatile_etc_upper(&self.vfs).await
+        } else {
+            None
+        };
         let early_ext_layers: Vec<Rc<dyn Filesystem>> = verified
             .iter()
             .map(|l| Rc::clone(&l.archive_fs))
             .collect();
         self.ext
-            .audit_composed_symlinks(
+            .audit_composed_symlinks_with_upper(
                 abi::ext_ctl::ExtensionClass::Confext,
                 &early_ext_layers,
+                volatile_etc_upper.as_ref(),
             )
             .await
             .map_err(|e| {
@@ -6695,6 +6778,24 @@ impl KernelActor {
                 let _ = self.vfs.close(1, up_fd).await;
                 let _ = self.vfs.close(1, wk_fd).await;
                 let upper = upper_res?;
+                // `R4-H9`: Audit composed symlinks across existing volatile upper, early confext
+                // lowers, and immutable base `/etc` BEFORE attaching the volatile `/sysroot/etc`
+                // overlay!
+                if layers.len() > 1 {
+                    self.ext
+                        .audit_composed_etc_overlay_layers(
+                            &layers[..layers.len() - 1],
+                            layers.last(),
+                            Some(&upper),
+                        )
+                        .await
+                        .map_err(|e| {
+                            eprintln!(
+                                "os-native: Stage 1 volatile /sysroot/etc composed symlink audit failed: {e}"
+                            );
+                            e.errno
+                        })?;
+                }
                 self.ext.volatile_etc_upper = Some(upper.clone());
                 let cfg = vfs::OverlayConfig {
                     locked_base_paths,
@@ -7430,6 +7531,7 @@ impl KernelActor {
                 reply,
             } => {
                 let res = self.vfs.umount2(pid, &target, flags).await;
+                let _ = self.drain_detached_dm_cowfs_to_close().await;
                 let _ = reply.send(res);
             }
             KernelCmd::Statfs {
@@ -9277,10 +9379,14 @@ impl KernelActor {
                 Ok(()) => ret_ok(Value::Null),
                 Err(e) => ret_err(e),
             },
-            Call::Umount2 { target, flags } => match self.vfs.umount2(pid, &target, flags).await {
-                Ok(()) => ret_ok(Value::Null),
-                Err(e) => ret_err(e),
-            },
+            Call::Umount2 { target, flags } => {
+                let res = self.vfs.umount2(pid, &target, flags).await;
+                let _ = self.drain_detached_dm_cowfs_to_close().await;
+                match res {
+                    Ok(()) => ret_ok(Value::Null),
+                    Err(e) => ret_err(e),
+                }
+            }
             Call::Chdir { path } => match self.vfs.chdir(pid, &path).await {
                 Ok(()) => ret_ok(Value::Null),
                 Err(e) => ret_err(e),
@@ -12410,6 +12516,7 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 pack_store: Rc::clone(&ps),
                 cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
                 dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+                detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
                 root_cowfs: Rc::new(RefCell::new(None)),
                 root_volume_uuid: Rc::new(RefCell::new(None)),
                 sysroot_pin_ctx: sysroot_pin_ctx.clone(),
@@ -13948,6 +14055,7 @@ mod phase4_r2_tests {
             pack_store: Rc::clone(&ps),
             cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+            detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
             root_cowfs: Rc::new(RefCell::new(None)),
             root_volume_uuid: Rc::new(RefCell::new(None)),
             sysroot_pin_ctx: NativeSysrootPinContext::default(),
@@ -17487,7 +17595,13 @@ mod phase4_r2_tests {
                 .unwrap(),
             );
             let weak_fs = Rc::downgrade(&dm_fs);
-            let backing = build_dm_cowfs_mount_backing(&actor.dm_cowfs_mounts, dm_fs, false, dm_guard);
+            let backing = build_dm_cowfs_mount_backing(
+                &actor.dm_cowfs_mounts,
+                &actor.detached_dm_cowfs_to_close,
+                dm_fs,
+                false,
+                dm_guard,
+            );
             actor
                 .vfs
                 .mount_on_namespace(
@@ -17987,6 +18101,403 @@ mod phase4_r2_tests {
                     );
                 }
             }
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_h7_lazy_mnt_detach_dirty_dm_cowfs_preserves_committed_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r4-h7-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r4-h7-root".into()),
+                761,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            for d in ["mnt", "img"] {
+                root_mem
+                    .mkdir(&rcred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let mnt_h = root_mem
+                .lookup(&rcred, &root_mem.root(), "mnt")
+                .await
+                .unwrap()
+                .handle;
+            root_mem.mkdir(&rcred, &mnt_h, "enc", 0o755).await.unwrap();
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                None,
+            )
+            .await;
+
+            // Create a 4 MiB LUKS2 backing file, unlock via `DmCryptRegistry`, format CowFs inside.
+            let img_len = crate::homed_ctl::HOMED_MIN_IMAGE_BYTES;
+            let mut raw = vec![0u8; img_len as usize];
+            {
+                let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                os_luks2::format_to_writer(
+                    &mut cur,
+                    b"r4-h7-pass",
+                    &os_luks2::FormatOptions {
+                        data_offset: Some(1024 * 1024),
+                        hdr_size: Some(65_536),
+                        kdf: os_luks2::kdf::KdfParams::Argon2id {
+                            time: 1,
+                            memory_kib: 47_104,
+                            cpus: 1,
+                        },
+                        ..os_luks2::FormatOptions::default()
+                    },
+                )
+                .unwrap();
+            }
+            write_file_on_vfs(&actor.vfs, "/img/enc.luks", &raw, 0o600)
+                .await
+                .unwrap();
+            let fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/img/enc.luks", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let backing_file = actor.vfs.get_file(1, fd).unwrap();
+            let unlocked = os_luks2::open_from_reader(
+                &mut std::io::Cursor::new(raw.as_slice()),
+                b"r4-h7-pass",
+                &os_luks2::kdf::KdfLimits::default(),
+            )
+            .unwrap();
+            actor.vfs.close(1, fd).await.unwrap();
+
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            dm_reg
+                .create_mapping_from_unlocked(
+                    &rcred,
+                    backing_file,
+                    "r4-h7-vol".into(),
+                    "/img/enc.luks".into(),
+                    unlocked,
+                    false,
+                )
+                .await
+                .unwrap();
+
+            // Format the CowFs volume inside the dm-crypt container once.
+            {
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount("r4-h7-vol", true).unwrap();
+                let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+                let store = os_cowfs::format_block_store(blk, VolumeId("vol-r4-h7".into()))
+                    .await
+                    .unwrap();
+                let vid = store.volume_id();
+                CowFs::format_volume(
+                    &store,
+                    &store,
+                    vid,
+                    0,
+                    0,
+                    0o755,
+                    Timespec {
+                        sec: 1_700_000_000,
+                        nsec: 0,
+                    },
+                )
+                .await
+                .unwrap();
+                drop(dm_guard);
+            }
+
+            // Helper to open & mount the RW DmCowFs at `/mnt/enc`.
+            async fn mount_dm(
+                actor: &KernelActor,
+                dm_reg: &Arc<vfs::drivers::dmcrypt::DmCryptRegistry>,
+                rcred: &Cred,
+            ) -> crate::homed_ctl::DmCowFs {
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount("r4-h7-vol", true).unwrap();
+                let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+                let store = os_cowfs::open_block_store(blk).await.unwrap();
+                let vid = store.volume_id();
+                let dm_fs: crate::homed_ctl::DmCowFs = Rc::new(
+                    CowFs::open(
+                        Rc::new(store.clone()),
+                        Rc::new(store),
+                        vid,
+                        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                        CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let backing = build_dm_cowfs_mount_backing(
+                    &actor.dm_cowfs_mounts,
+                    &actor.detached_dm_cowfs_to_close,
+                    Rc::clone(&dm_fs),
+                    false,
+                    dm_guard,
+                );
+                actor
+                    .vfs
+                    .mount_on_namespace(
+                        &actor.vfs.system_namespace(),
+                        rcred,
+                        backing,
+                        None,
+                        "/dev/mapper/r4-h7-vol",
+                        "/mnt/enc",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                dm_fs
+            }
+
+            // 1. Lazy `MNT_DETACH` (flags=2) with NO open FDs after writing uncommitted data:
+            //    `on_release` MUST queue the dirty `DmCowFs` into `detached_dm_cowfs_to_close`
+            //    (NOT drop it dirty!), and draining MUST commit all data before releasing `dm_guard`!
+            let dm_fs1 = mount_dm(&actor, &dm_reg, &rcred).await;
+            let f1 = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/mnt/enc/lazy1.txt",
+                    abi::O_CREAT | abi::O_WRONLY,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            actor.vfs.pwrite(1, f1, b"lazy-detach-data-1", 0).await.unwrap();
+            actor.vfs.close(1, f1).await.unwrap();
+            assert!(dm_fs1.has_dirty_overlay());
+            drop(dm_fs1);
+
+            actor.vfs.umount2(1, "/mnt/enc", 2).await.unwrap();
+            assert!(actor.dm_cowfs_mounts.borrow().is_empty());
+            assert_eq!(
+                actor.detached_dm_cowfs_to_close.borrow().len(),
+                1,
+                "R4-H7: dirty DmCowFs detached via MNT_DETACH must be queued for async flush/close"
+            );
+            actor.drain_detached_dm_cowfs_to_close().await.unwrap();
+            assert!(actor.detached_dm_cowfs_to_close.borrow().is_empty());
+
+            // 2. Lazy `MNT_DETACH` WITH an open writable FD, writing MORE bytes AFTER `MNT_DETACH`,
+            //    then closing the FD -> `on_release` captures dirty `DmCowFs`, and `close_all_cowfs_clean`
+            //    commits it before shutting down!
+            let dm_fs2 = mount_dm(&actor, &dm_reg, &rcred).await;
+            // First verify `lazy1.txt` survived reopen from disk!
+            let read1 = read_vfs_file_as_root(&actor.vfs, "/mnt/enc/lazy1.txt")
+                .await
+                .expect("R4-H7: lazy1.txt must survive MNT_DETACH and reopen");
+            assert_eq!(read1, b"lazy-detach-data-1");
+
+            let f2 = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/mnt/enc/lazy2.txt",
+                    abi::O_CREAT | abi::O_WRONLY,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            actor.vfs.umount2(1, "/mnt/enc", 2).await.unwrap();
+            // Write AFTER `MNT_DETACH` returned, then close!
+            actor
+                .vfs
+                .pwrite(1, f2, b"post-detach-open-fd-write", 0)
+                .await
+                .unwrap();
+            drop(dm_fs2);
+            actor.vfs.close(1, f2).await.unwrap();
+            assert_eq!(
+                actor.detached_dm_cowfs_to_close.borrow().len(),
+                1,
+                "R4-H7: final FD close on lazy-detached dirty DmCowFs must queue flush/close"
+            );
+            // Drain & verify `lazy2.txt` persisted durably to the LUKS2 block store!
+            actor.drain_detached_dm_cowfs_to_close().await.unwrap();
+
+            let (dm_dev_chk, dm_guard_chk) = dm_reg.acquire_mount("r4-h7-vol", false).unwrap();
+            let blk_chk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev_chk));
+            let store_chk = os_cowfs::open_block_store(blk_chk).await.unwrap();
+            let vid_chk = store_chk.volume_id();
+            let ro_fs = CowFs::open(
+                Rc::new(store_chk.clone()),
+                Rc::new(store_chk),
+                vid_chk,
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_native(Rc::clone(&actor.clock)),
+            )
+            .await
+            .unwrap();
+            let ent2 = ro_fs.lookup(&rcred, &ro_fs.root(), "lazy2.txt").await.unwrap();
+            let mut ro_opts = abi::fs::OpenOptions::new();
+            ro_opts.read(true);
+            let open2 = ro_fs.open(&rcred, &ent2.handle, &ro_opts).await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = ro_fs.read_at(&open2, &mut buf, 0).await.unwrap();
+            ro_fs.release(&open2).await.unwrap();
+            ro_fs.close_clean().await.unwrap();
+            drop(dm_guard_chk);
+            assert_eq!(
+                &buf[..n],
+                b"post-detach-open-fd-write",
+                "R4-H7: post-MNT_DETACH open-FD write must be durably committed on release"
+            );
+
+            assert!(actor.close_all_cowfs_clean().await.unwrap());
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_m11_rollback_stage1_early_confexts_retains_failed_detach_tracking() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r4-m11-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r4-m11-root".into()),
+                762,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let run_h = root_mem.mkdir(&rcred, &root_mem.root(), "run", 0o755).await.unwrap().handle;
+            let os_h = root_mem.mkdir(&rcred, &run_h, "os", 0o755).await.unwrap().handle;
+            let ec_h = root_mem.mkdir(&rcred, &os_h, "early-confexts", 0o700).await.unwrap().handle;
+            root_mem.mkdir(&rcred, &ec_h, "10-early", 0o700).await.unwrap();
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                None,
+            )
+            .await;
+
+            let mnt_path = "/run/os/early-confexts/10-early".to_string();
+            let sys_ns = actor.vfs.system_namespace();
+            let conf_mem = Rc::new(MemFs::new(
+                FsId("mem:r4-m11-conf".into()),
+                763,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mid = actor
+                .vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &rcred,
+                    Rc::new(MountBacking::new(conf_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                    None,
+                    "early-confext:10-early",
+                    &mnt_path,
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            actor.ext.early_confext_mount_ids.push((mnt_path.clone(), mid));
+
+            // Stack an obstructing over-mount on top of `mnt_path` so `umount2_expected(..., Some(mid))`
+            // does NOT detach `mid` (the underlying mount stays attached in `sys_ns`).
+            let obstruct_mem = Rc::new(MemFs::new(
+                FsId("mem:r4-m11-obstruct".into()),
+                764,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let obstruct_mid = actor
+                .vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &rcred,
+                    Rc::new(MountBacking::new(
+                        obstruct_mem as Rc<dyn Filesystem>,
+                        FsType::TmpFs,
+                    )),
+                    None,
+                    "obstruct",
+                    &mnt_path,
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            actor
+                .rollback_stage1_early_confexts(std::slice::from_ref(&mnt_path))
+                .await;
+            assert!(
+                sys_ns.borrow().contains_mount(mid),
+                "obstructed early confext mount is still attached"
+            );
+            assert_eq!(
+                actor.ext.early_confext_mount_ids,
+                vec![(mnt_path.clone(), mid)],
+                "R4-M11: rollback_stage1_early_confexts must retain mount ID whose detach did not complete"
+            );
+
+            // Remove the obstructing over-mount and retry rollback -> now detaches cleanly!
+            actor
+                .vfs
+                .umount2_expected(1, &mnt_path, 2, Some(obstruct_mid))
+                .await
+                .unwrap();
+            actor
+                .rollback_stage1_early_confexts(std::slice::from_ref(&mnt_path))
+                .await;
+            assert!(
+                !sys_ns.borrow().contains_mount(mid),
+                "retry rollback must detach the retained early confext mount"
+            );
+            assert!(
+                actor.ext.early_confext_mount_ids.is_empty(),
+                "tracking must clear once detach actually succeeds"
+            );
         }));
         let _ = fs::remove_dir_all(&dir);
     }

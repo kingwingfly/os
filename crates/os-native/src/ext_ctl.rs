@@ -55,6 +55,10 @@ pub const STAGE1_EXTRA_TOTAL_MAX: usize = 16 * 1024 * 1024;
 const MAX_EXT_TREE_DEPTH: usize = 64;
 /// Maximum inode count audited inside a single extension tree.
 const MAX_EXT_TREE_ENTRIES: usize = 65_536;
+/// Safety depth ceiling for pure immutable base subtrees during composed symlink audits (`R4-M21`).
+const MAX_BASE_TREE_DEPTH: usize = 256;
+/// Safety entry ceiling for pure immutable base subtrees during composed symlink audits (`R4-M21`).
+const MAX_BASE_TREE_ENTRIES: usize = 1_048_576;
 /// Maximum entries scanned in one extension search directory (`H7` DoS guard).
 const MAX_EXT_DIR_ENTRIES: usize = 512;
 /// Maximum total extension candidates verified in a single discovery pass (`H7` DoS guard).
@@ -835,12 +839,15 @@ pub async fn audit_extension_archive(
 }
 
 /// Returns `true` when `norm_target` is `/var` or a Stage 2 extension discovery subtree under
-/// `/var` whose mount must complete before `EXT_IOC_STAGE2_AUTO_MERGE` runs (`R3-H4`).
+/// `/var` (including `.v` version directory descendants under `/var/lib/extensions/` and
+/// `/var/lib/confexts/`) whose mount must complete before `EXT_IOC_STAGE2_AUTO_MERGE` runs
+/// (`R3-H4` / `R4-M20`).
 fn is_var_extension_mount_target(norm_target: &str) -> bool {
     matches!(
         norm_target,
         "/var" | "/var/lib" | "/var/lib/extensions" | "/var/lib/confexts"
-    )
+    ) || norm_target.starts_with("/var/lib/extensions/")
+        || norm_target.starts_with("/var/lib/confexts/")
 }
 
 /// Inspect `/etc/fstab` against the live system mount namespace (`/proc/1/mountinfo` equivalent)
@@ -907,6 +914,203 @@ fn parent_path_str(path: &str) -> &str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposedLayerKind {
+    VolatileUpper,
+    Extension,
+    Base,
+}
+
+impl ComposedLayerKind {
+    fn is_ext_or_volatile(self) -> bool {
+        matches!(self, Self::VolatileUpper | Self::Extension)
+    }
+}
+
+type ComposedDirLayer = (Rc<dyn Filesystem>, Handle, ComposedLayerKind);
+
+/// Walk a stack of overlay layers rooted at `hierarchy` (highest precedence first), respecting
+/// opaque directories, whiteouts, directory-vs-non-directory shadowing, and `(FsId, ino)` cycle
+/// tracking (`R4-H9`), appending every visible symlink into `composed_symlinks`.
+async fn collect_composed_hierarchy_symlinks(
+    hierarchy: &str,
+    root_layers: Vec<ComposedDirLayer>,
+    max_ext_entries: usize,
+    ext_visited: &mut usize,
+    base_visited: &mut usize,
+    seen_dirs: &mut BTreeSet<(FsId, u64)>,
+    composed_symlinks: &mut BTreeMap<String, (String, ComposedLayerKind)>,
+) -> Result<(), abi::Error> {
+    if root_layers.is_empty() {
+        return Ok(());
+    }
+    let cred = Cred::root();
+    let mut stack: Vec<(String, Vec<ComposedDirLayer>, usize)> =
+        vec![(hierarchy.to_string(), root_layers, 0)];
+
+    while let Some((dir_path, active_layers, depth)) = stack.pop() {
+        let has_ext_or_vol = active_layers
+            .iter()
+            .any(|(_, _, kind)| kind.is_ext_or_volatile());
+        if has_ext_or_vol {
+            if depth > MAX_EXT_TREE_DEPTH {
+                return Err(abi::Error::because(
+                    Errno::EACCES,
+                    "composed extension directory depth exceeds safety cap",
+                ));
+            }
+        } else if depth > MAX_BASE_TREE_DEPTH {
+            return Err(abi::Error::because(
+                Errno::EACCES,
+                "composed base directory depth exceeds safety cap",
+            ));
+        }
+
+        struct EffectiveDirLayer {
+            fs: Rc<dyn Filesystem>,
+            handle: Handle,
+            kind: ComposedLayerKind,
+            entries: BTreeSet<String>,
+            whiteouts: BTreeSet<String>,
+        }
+        let mut effective: Vec<EffectiveDirLayer> = Vec::new();
+        let mut child_names: BTreeSet<String> = BTreeSet::new();
+
+        for (fs, dir_h, kind) in active_layers {
+            // `R4-H9`: Key `seen_dirs` by `(fs.id(), ino)` so separate base volumes (`/usr` DPS
+            // volume vs `/opt` root volume) with colliding inode numbers NEVER skip each other!
+            if !seen_dirs.insert((fs.id().clone(), dir_h.node.ino)) {
+                continue;
+            }
+            let opaque_xattr = match fs.getxattr(&cred, &dir_h, OVERLAY_OPAQUE_XATTR).await {
+                Ok(val) => val == b"y",
+                Err(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS) => false,
+                Err(e) => {
+                    return Err(abi::Error::because(
+                        e,
+                        format!("composed symlink audit getxattr {dir_path}: {e:?}"),
+                    ));
+                }
+            };
+            let raw_entries = fs.read_dir(&cred, &dir_h).await.map_err(|e| {
+                abi::Error::because(
+                    e,
+                    format!("composed symlink audit readdir {dir_path}: {e:?}"),
+                )
+            })?;
+            let mut entries = BTreeSet::new();
+            let mut whiteouts = BTreeSet::new();
+            let mut opaque_file = false;
+            for de in raw_entries {
+                if de.name == "." || de.name == ".." {
+                    continue;
+                }
+                if de.name == ".wh..wh..opq" {
+                    opaque_file = true;
+                    continue;
+                }
+                if let Some(target_name) = de.name.strip_prefix(".wh.") {
+                    if !target_name.is_empty() && !target_name.starts_with(".wh.") {
+                        whiteouts.insert(target_name.to_string());
+                    }
+                    continue;
+                }
+                child_names.insert(de.name.clone());
+                entries.insert(de.name);
+            }
+            effective.push(EffectiveDirLayer {
+                fs,
+                handle: dir_h,
+                kind,
+                entries,
+                whiteouts,
+            });
+            if opaque_xattr || opaque_file {
+                break;
+            }
+        }
+
+        for child_name in child_names {
+            if has_ext_or_vol {
+                *ext_visited += 1;
+                if *ext_visited > max_ext_entries {
+                    return Err(abi::Error::because(
+                        Errno::EACCES,
+                        "composed extension entry count exceeds safety cap",
+                    ));
+                }
+            } else {
+                *base_visited += 1;
+                if *base_visited > MAX_BASE_TREE_ENTRIES {
+                    return Err(abi::Error::because(
+                        Errno::EACCES,
+                        "composed base entry count exceeds safety cap",
+                    ));
+                }
+            }
+
+            let child_path = format!("{dir_path}/{child_name}");
+            let mut child_dir_layers: Vec<ComposedDirLayer> = Vec::new();
+
+            for layer in &effective {
+                if layer.whiteouts.contains(&child_name) {
+                    break;
+                }
+                if !layer.entries.contains(&child_name) {
+                    continue;
+                }
+                let ent = layer
+                    .fs
+                    .lookup(&cred, &layer.handle, &child_name)
+                    .await
+                    .map_err(|e| {
+                        abi::Error::because(
+                            e,
+                            format!("composed symlink audit lookup {child_path}: {e:?}"),
+                        )
+                    })?;
+                match ent.metadata.file_type {
+                    FileType::CharDevice if ent.metadata.rdev.as_deref() == Some("0:0") => {
+                        break;
+                    }
+                    FileType::Dir => {
+                        child_dir_layers.push((Rc::clone(&layer.fs), ent.handle, layer.kind));
+                    }
+                    _ if !child_dir_layers.is_empty() => {
+                        // Higher layer already has a directory at `child_path`, shadowing
+                        // this lower non-directory entry.
+                        break;
+                    }
+                    FileType::Symlink => {
+                        let target = layer
+                            .fs
+                            .read_link(&cred, &ent.handle)
+                            .await
+                            .map_err(|e| {
+                                abi::Error::because(
+                                    e,
+                                    format!("composed symlink audit readlink {child_path}: {e:?}"),
+                                )
+                            })?;
+                        composed_symlinks.insert(child_path.clone(), (target, layer.kind));
+                        break;
+                    }
+                    _ => {
+                        // Winning non-symlink file shadows any lower symlink or dir.
+                        break;
+                    }
+                }
+            }
+
+            if !child_dir_layers.is_empty() {
+                stack.push((child_path, child_dir_layers, depth + 1));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl NativeExtController {
     /// Record verified Stage 1 early confexts and track which initrd-only confexts were satisfied
     /// in Stage 1 so Stage 2 `ExtensionScope::System` enforcement does not fail `ENOENT` on them
@@ -926,38 +1130,58 @@ impl NativeExtController {
     }
 
     /// Audit the composed symlink graph across ALL selected extension layers (highest precedence
-    /// first, respecting overlay precedence, opaque directories, and whiteouts) PLUS the
-    /// underlying base layers (`/etc` for `Confext`; `/usr` + `/opt` for `Sysext`) before overlay
-    /// assembly (`R3-H10`), validating cross-layer and base-layer chained symlinks via
-    /// [`os_image::audit_extension_tree_symlinks`] and full composed expansion.
+    /// first, respecting overlay precedence, opaque directories, and whiteouts), any active
+    /// volatile upper layer (`R4-H9`), and the underlying base layers (`/etc` for `Confext`;
+    /// `/usr` + `/opt` for `Sysext`) before overlay assembly (`R3-H10` / `R4-H9` / `R4-M21`).
     pub async fn audit_composed_symlinks(
         &self,
         class: ExtensionClass,
         ext_layers: &[Rc<dyn Filesystem>],
     ) -> Result<(), abi::Error> {
+        let volatile_upper = if class == ExtensionClass::Confext {
+            self.volatile_etc_upper.as_ref()
+        } else {
+            None
+        };
+        self.audit_composed_symlinks_with_upper(class, ext_layers, volatile_upper)
+            .await
+    }
+
+    /// Audit composed symlinks across `volatile_upper` (highest precedence when `Confext`),
+    /// `ext_layers`, and underlying base layers (`R4-H9` / `R4-M21`).
+    pub async fn audit_composed_symlinks_with_upper(
+        &self,
+        class: ExtensionClass,
+        ext_layers: &[Rc<dyn Filesystem>],
+        volatile_upper: Option<&OverlayUpper>,
+    ) -> Result<(), abi::Error> {
         if ext_layers.is_empty() {
             return Ok(());
         }
-        let ddi_kind = match class {
-            ExtensionClass::Sysext => DdiKind::Sysext,
-            ExtensionClass::Confext => DdiKind::Confext,
-        };
         let cred = Cred::root();
-        let max_entries = MAX_EXT_TREE_ENTRIES.saturating_mul(4);
-        let mut visited: usize = 0;
-        let mut seen_dirs: BTreeSet<(usize, u64)> = BTreeSet::new();
-        // `link_path -> (target, is_from_extension)` for every visible symlink in the composed view.
-        let mut composed_symlinks: BTreeMap<String, (String, bool)> = BTreeMap::new();
-
-        type ComposedDirLayer = (usize, Rc<dyn Filesystem>, Handle, bool);
+        let mut hierarchy_specs: Vec<(&'static str, Vec<ComposedDirLayer>, Option<ComposedDirLayer>)> =
+            Vec::new();
         for &hierarchy in class.hierarchies() {
             let h_name = hierarchy.trim_start_matches('/');
-            let mut root_layers: Vec<ComposedDirLayer> = Vec::new();
-            for (idx, ext_fs) in ext_layers.iter().enumerate() {
+            let mut active_layers: Vec<ComposedDirLayer> = Vec::new();
+            if hierarchy == "/etc"
+                && let Some(upper) = volatile_upper
+            {
+                active_layers.push((
+                    Rc::clone(&upper.fs),
+                    upper.upper_root.clone(),
+                    ComposedLayerKind::VolatileUpper,
+                ));
+            }
+            for ext_fs in ext_layers {
                 if let Ok(ent) = ext_fs.lookup(&cred, &ext_fs.root(), h_name).await
                     && ent.metadata.file_type == FileType::Dir
                 {
-                    root_layers.push((idx, Rc::clone(ext_fs), ent.handle, true));
+                    active_layers.push((
+                        Rc::clone(ext_fs),
+                        ent.handle,
+                        ComposedLayerKind::Extension,
+                    ));
                 }
             }
             let base_opt = match hierarchy {
@@ -965,197 +1189,128 @@ impl NativeExtController {
                 "/opt" => self.base_opt.as_ref(),
                 "/etc" => self.base_etc.as_ref(),
                 _ => None,
-            };
-            if let Some(base) = base_opt {
-                root_layers.push((
-                    ext_layers.len(),
+            }
+            .map(|base| {
+                (
                     Rc::clone(&base.fs),
                     base.root.clone(),
-                    false,
-                ));
-            }
-            if root_layers.is_empty() {
-                continue;
-            }
-
-            let mut stack: Vec<(String, Vec<ComposedDirLayer>, usize)> =
-                vec![(hierarchy.to_string(), root_layers, 0)];
-
-            while let Some((dir_path, active_layers, depth)) = stack.pop() {
-                if depth > MAX_EXT_TREE_DEPTH {
-                    return Err(abi::Error::because(
-                        Errno::EACCES,
-                        "composed extension directory depth exceeds safety cap",
-                    ));
-                }
-                struct EffectiveDirLayer {
-                    layer_id: usize,
-                    fs: Rc<dyn Filesystem>,
-                    handle: Handle,
-                    is_ext: bool,
-                    entries: BTreeSet<String>,
-                    whiteouts: BTreeSet<String>,
-                }
-                let mut effective: Vec<EffectiveDirLayer> = Vec::new();
-                let mut child_names: BTreeSet<String> = BTreeSet::new();
-
-                for (layer_id, fs, dir_h, is_ext) in active_layers {
-                    if !seen_dirs.insert((layer_id, dir_h.node.ino)) {
-                        continue;
-                    }
-                    let opaque_xattr = match fs
-                        .getxattr(&cred, &dir_h, OVERLAY_OPAQUE_XATTR)
-                        .await
-                    {
-                        Ok(val) => val == b"y",
-                        Err(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS) => false,
-                        Err(e) => {
-                            return Err(abi::Error::because(
-                                e,
-                                format!("composed symlink audit getxattr {dir_path}: {e:?}"),
-                            ));
-                        }
-                    };
-                    let raw_entries = fs.read_dir(&cred, &dir_h).await.map_err(|e| {
-                        abi::Error::because(
-                            e,
-                            format!("composed symlink audit readdir {dir_path}: {e:?}"),
-                        )
-                    })?;
-                    let mut entries = BTreeSet::new();
-                    let mut whiteouts = BTreeSet::new();
-                    let mut opaque_file = false;
-                    for de in raw_entries {
-                        if de.name == "." || de.name == ".." {
-                            continue;
-                        }
-                        if de.name == ".wh..wh..opq" {
-                            opaque_file = true;
-                            continue;
-                        }
-                        if let Some(target_name) = de.name.strip_prefix(".wh.") {
-                            if !target_name.is_empty() && !target_name.starts_with(".wh.") {
-                                whiteouts.insert(target_name.to_string());
-                            }
-                            continue;
-                        }
-                        child_names.insert(de.name.clone());
-                        entries.insert(de.name);
-                    }
-                    effective.push(EffectiveDirLayer {
-                        layer_id,
-                        fs,
-                        handle: dir_h,
-                        is_ext,
-                        entries,
-                        whiteouts,
-                    });
-                    if opaque_xattr || opaque_file {
-                        break;
-                    }
-                }
-
-                for child_name in child_names {
-                    visited += 1;
-                    if visited > max_entries {
-                        return Err(abi::Error::because(
-                            Errno::EACCES,
-                            "composed extension entry count exceeds safety cap",
-                        ));
-                    }
-                    let child_path = format!("{dir_path}/{child_name}");
-                    let mut child_dir_layers: Vec<(usize, Rc<dyn Filesystem>, Handle, bool)> =
-                        Vec::new();
-
-                    for layer in &effective {
-                        if layer.whiteouts.contains(&child_name) {
-                            break;
-                        }
-                        if !layer.entries.contains(&child_name) {
-                            continue;
-                        }
-                        let ent = layer
-                            .fs
-                            .lookup(&cred, &layer.handle, &child_name)
-                            .await
-                            .map_err(|e| {
-                                abi::Error::because(
-                                    e,
-                                    format!("composed symlink audit lookup {child_path}: {e:?}"),
-                                )
-                            })?;
-                        match ent.metadata.file_type {
-                            FileType::CharDevice
-                                if ent.metadata.rdev.as_deref() == Some("0:0") =>
-                            {
-                                break;
-                            }
-                            FileType::Dir => {
-                                child_dir_layers.push((
-                                    layer.layer_id,
-                                    Rc::clone(&layer.fs),
-                                    ent.handle,
-                                    layer.is_ext,
-                                ));
-                            }
-                            _ if !child_dir_layers.is_empty() => {
-                                // Higher layer already has a directory at `child_path`, shadowing
-                                // this lower non-directory entry.
-                                break;
-                            }
-                            FileType::Symlink => {
-                                let target = layer
-                                    .fs
-                                    .read_link(&cred, &ent.handle)
-                                    .await
-                                    .map_err(|e| {
-                                        abi::Error::because(
-                                            e,
-                                            format!(
-                                                "composed symlink audit readlink {child_path}: {e:?}"
-                                            ),
-                                        )
-                                    })?;
-                                composed_symlinks.insert(child_path.clone(), (target, layer.is_ext));
-                                break;
-                            }
-                            _ => {
-                                // Winning non-symlink file shadows any lower symlink or dir.
-                                break;
-                            }
-                        }
-                    }
-
-                    if !child_dir_layers.is_empty() {
-                        stack.push((child_path, child_dir_layers, depth + 1));
-                    }
-                }
-            }
+                    ComposedLayerKind::Base,
+                )
+            });
+            hierarchy_specs.push((hierarchy, active_layers, base_opt));
         }
 
-        if !composed_symlinks.values().any(|(_, is_ext)| *is_ext) {
+        self.audit_composed_hierarchy_specs(class, hierarchy_specs)
+            .await
+    }
+
+    /// Audit pre-rooted `/etc` overlay layers (used by Stage 1 volatile `/sysroot/etc` overlay
+    /// mounting when early confexts and a volatile upper layer are composed together, `R4-H9`).
+    pub async fn audit_composed_etc_overlay_layers(
+        &self,
+        ext_etc_layers: &[OverlayLayer],
+        base_etc: Option<&OverlayLayer>,
+        volatile_upper: Option<&OverlayUpper>,
+    ) -> Result<(), abi::Error> {
+        if ext_etc_layers.is_empty() {
+            return Ok(());
+        }
+        let mut active_layers: Vec<ComposedDirLayer> = Vec::new();
+        if let Some(upper) = volatile_upper {
+            active_layers.push((
+                Rc::clone(&upper.fs),
+                upper.upper_root.clone(),
+                ComposedLayerKind::VolatileUpper,
+            ));
+        }
+        for ext_layer in ext_etc_layers {
+            active_layers.push((
+                Rc::clone(&ext_layer.fs),
+                ext_layer.root.clone(),
+                ComposedLayerKind::Extension,
+            ));
+        }
+        let base_opt = base_etc.map(|base| {
+            (
+                Rc::clone(&base.fs),
+                base.root.clone(),
+                ComposedLayerKind::Base,
+            )
+        });
+        self.audit_composed_hierarchy_specs(
+            ExtensionClass::Confext,
+            vec![("/etc", active_layers, base_opt)],
+        )
+        .await
+    }
+
+    async fn audit_composed_hierarchy_specs(
+        &self,
+        class: ExtensionClass,
+        hierarchy_specs: Vec<(&'static str, Vec<ComposedDirLayer>, Option<ComposedDirLayer>)>,
+    ) -> Result<(), abi::Error> {
+        let ddi_kind = match class {
+            ExtensionClass::Sysext => DdiKind::Sysext,
+            ExtensionClass::Confext => DdiKind::Confext,
+        };
+        let max_entries = MAX_EXT_TREE_ENTRIES.saturating_mul(4);
+
+        // `R4-M21`: First scan ONLY the extension + volatile upper layers (without walking the
+        // immutable base tree!). If they contain ZERO visible symlinks, skip the full base-tree
+        // walk cleanly so link-free extensions on deep/large bases are never rejected.
+        let mut pre_ext_visited: usize = 0;
+        let mut pre_base_visited: usize = 0;
+        let mut pre_seen_dirs: BTreeSet<(FsId, u64)> = BTreeSet::new();
+        let mut pre_symlinks: BTreeMap<String, (String, ComposedLayerKind)> = BTreeMap::new();
+        for (hierarchy, active_layers, _) in &hierarchy_specs {
+            collect_composed_hierarchy_symlinks(
+                hierarchy,
+                active_layers.clone(),
+                max_entries,
+                &mut pre_ext_visited,
+                &mut pre_base_visited,
+                &mut pre_seen_dirs,
+                &mut pre_symlinks,
+            )
+            .await?;
+        }
+        if pre_symlinks.is_empty() {
             return Ok(());
         }
 
-        // 1. Validate the composed graph of ALL extension-contributed symlinks plus every
-        //    policy-clean base symlink via `os_image::audit_extension_tree_symlinks`.
-        let policy_clean_iter = composed_symlinks.iter().filter_map(|(p, (t, is_ext))| {
-            if *is_ext || !os_image::is_forbidden_extension_symlink(p, t, ddi_kind) {
-                Some((p.as_str(), t.as_str()))
-            } else {
-                None
+        // At least one extension or volatile upper symlink exists — now walk the complete composed
+        // view (volatile upper -> extension layers -> immutable base) with `(FsId, ino)` directory
+        // tracking (`R4-H9`).
+        let mut ext_visited: usize = 0;
+        let mut base_visited: usize = 0;
+        let mut seen_dirs: BTreeSet<(FsId, u64)> = BTreeSet::new();
+        let mut composed_symlinks: BTreeMap<String, (String, ComposedLayerKind)> = BTreeMap::new();
+        for (hierarchy, mut root_layers, base_opt) in hierarchy_specs {
+            if let Some(base) = base_opt {
+                root_layers.push(base);
             }
-        });
-        os_image::audit_extension_tree_symlinks(ddi_kind, policy_clean_iter)
-            .map_err(|e| abi::Error::because(Errno::EACCES, e.to_string()))?;
+            collect_composed_hierarchy_symlinks(
+                hierarchy,
+                root_layers,
+                max_entries,
+                &mut ext_visited,
+                &mut base_visited,
+                &mut seen_dirs,
+                &mut composed_symlinks,
+            )
+            .await?;
+        }
 
-        // 2. Also expand every extension-contributed symlink (and any base symlink chain that
-        //    traverses an extension symlink) through the COMPLETE composed map — including
-        //    immutable OS base symlinks like `/usr/lib64 -> lib` or `/etc/mtab -> /proc/self/mounts`
-        //    — so an extension symlink can never chain through a base symlink to escape allowed
-        //    roots or reach a protected path!
-        for (link_path, (_, is_ext)) in &composed_symlinks {
-            if *is_ext {
+        if !composed_symlinks
+            .values()
+            .any(|(_, kind)| kind.is_ext_or_volatile())
+        {
+            return Ok(());
+        }
+
+        // 1. Reject any extension/volatile symlink placed beneath ANY composed symlink ancestor.
+        for (link_path, (_, kind)) in &composed_symlinks {
+            if kind.is_ext_or_volatile() {
                 let mut anc = parent_path_str(link_path);
                 while anc != "/" {
                     if composed_symlinks.contains_key(anc) {
@@ -1171,7 +1326,12 @@ impl NativeExtController {
             }
         }
 
-        for (link_path, (_, start_is_ext)) in &composed_symlinks {
+        // 2. Expand every symlink through the COMPLETE composed map (volatile upper + extension +
+        //    base) so no extension/volatile symlink can chain through volatile or base links to
+        //    escape allowed roots or reach a protected path, while collecting ONLY the
+        //    extension/volatile-involved symlink chains (`R4-M21`).
+        let mut involved_paths: BTreeSet<String> = BTreeSet::new();
+        for (link_path, (_, start_kind)) in &composed_symlinks {
             let mut todo: VecDeque<String> = link_path[1..]
                 .split('/')
                 .filter(|s| !s.is_empty())
@@ -1179,15 +1339,17 @@ impl NativeExtController {
                 .collect();
             let mut parts: Vec<String> = Vec::new();
             let mut hops: usize = 0;
-            let mut touched_ext = *start_is_ext;
+            let mut touched_active = start_kind.is_ext_or_volatile();
             let mut skipped_pure_base = false;
+            let mut deferred_forbidden: Option<String> = None;
+            let mut chain_nodes: Vec<String> = Vec::new();
 
             while let Some(seg) = todo.pop_front() {
                 match seg.as_str() {
                     "" | "." => continue,
                     ".." => {
                         if parts.is_empty() {
-                            if touched_ext {
+                            if touched_active {
                                 return Err(abi::Error::because(
                                     Errno::EACCES,
                                     format!(
@@ -1198,22 +1360,21 @@ impl NativeExtController {
                             skipped_pure_base = true;
                             break;
                         }
-                        if touched_ext
-                            && !path_in_ddi_extension_roots(&format!("/{}", parts[0]), ddi_kind)
-                        {
-                            return Err(abi::Error::because(
-                                Errno::EACCES,
-                                format!(
-                                    "composed {class} symlink '{link_path}' traverses outside {class} roots"
-                                ),
-                            ));
+                        if !path_in_ddi_extension_roots(&format!("/{}", parts[0]), ddi_kind) {
+                            let msg = format!(
+                                "composed {class} symlink '{link_path}' traverses outside {class} roots"
+                            );
+                            if touched_active {
+                                return Err(abi::Error::because(Errno::EACCES, msg));
+                            }
+                            deferred_forbidden.get_or_insert(msg);
                         }
                         parts.pop();
                         continue;
                     }
                     name => {
                         if name.len() > abi::NAME_MAX || name.contains('\0') {
-                            if touched_ext {
+                            if touched_active {
                                 return Err(abi::Error::because(
                                     Errno::EACCES,
                                     format!(
@@ -1229,13 +1390,17 @@ impl NativeExtController {
                 }
 
                 let current = format!("/{}", parts.join("/"));
-                if let Some((target, hit_is_ext)) = composed_symlinks.get(current.as_str()) {
-                    if *hit_is_ext {
-                        touched_ext = true;
+                if let Some((target, hit_kind)) = composed_symlinks.get(current.as_str()) {
+                    chain_nodes.push(current.clone());
+                    if hit_kind.is_ext_or_volatile() {
+                        touched_active = true;
+                        if let Some(msg) = deferred_forbidden.take() {
+                            return Err(abi::Error::because(Errno::EACCES, msg));
+                        }
                     }
                     hops += 1;
                     if hops > 40 {
-                        if touched_ext {
+                        if touched_active {
                             return Err(abi::Error::because(
                                 Errno::EACCES,
                                 format!(
@@ -1247,7 +1412,7 @@ impl NativeExtController {
                         break;
                     }
                     if target.is_empty() || target.len() > 4096 || target.contains('\0') {
-                        if touched_ext {
+                        if touched_active {
                             return Err(abi::Error::because(
                                 Errno::EACCES,
                                 format!(
@@ -1266,22 +1431,25 @@ impl NativeExtController {
                         todo.push_front(tseg.to_string());
                     }
                 } else if !todo.is_empty()
-                    && touched_ext
                     && (!path_in_ddi_extension_roots(&format!("/{}", parts[0]), ddi_kind)
                         || os_image::protected(&current)
                         || os_image::is_forbidden_extension_path(&current, ddi_kind))
                 {
-                    return Err(abi::Error::because(
-                        Errno::EACCES,
-                        format!(
-                            "composed {class} symlink '{link_path}' traverses forbidden intermediate path '{current}'"
-                        ),
-                    ));
+                    let msg = format!(
+                        "composed {class} symlink '{link_path}' traverses forbidden intermediate path '{current}'"
+                    );
+                    if touched_active {
+                        return Err(abi::Error::because(Errno::EACCES, msg));
+                    }
+                    deferred_forbidden.get_or_insert(msg);
                 }
             }
 
-            if skipped_pure_base || !touched_ext {
+            if skipped_pure_base || !touched_active {
                 continue;
+            }
+            if let Some(msg) = deferred_forbidden {
+                return Err(abi::Error::because(Errno::EACCES, msg));
             }
             let resolved = if parts.is_empty() {
                 "/".to_string()
@@ -1300,7 +1468,26 @@ impl NativeExtController {
                     ),
                 ));
             }
+            for node in chain_nodes {
+                involved_paths.insert(node);
+            }
         }
+
+        // 3. Validate ONLY extension/volatile-involved symlink chains via
+        //    `os_image::audit_extension_tree_symlinks` (never failing on unrelated immutable
+        //    base-only links or base-only loops, `R4-M21`).
+        let involved_iter = involved_paths.iter().filter_map(|p| {
+            let (target, kind) = composed_symlinks.get(p)?;
+            if kind.is_ext_or_volatile()
+                || !os_image::is_forbidden_extension_symlink(p, target, ddi_kind)
+            {
+                Some((p.as_str(), target.as_str()))
+            } else {
+                None
+            }
+        });
+        os_image::audit_extension_tree_symlinks(ddi_kind, involved_iter)
+            .map_err(|e| abi::Error::because(Errno::EACCES, e.to_string()))?;
 
         Ok(())
     }
@@ -2994,17 +3181,9 @@ impl NativeExtController {
             ));
         }
 
-        // `R3-H10`: Validate the composed symlink graph across ALL selected extension layers
-        // (respecting precedence, opaque dirs, and whiteouts) PLUS the underlying base layers
-        // BEFORE building or mutating any live overlay mount!
-        let selected_ext_layers: Vec<Rc<dyn Filesystem>> = selected
-            .iter()
-            .map(|c| Rc::clone(&c.archive_fs))
-            .collect();
-        self.audit_composed_symlinks(class, &selected_ext_layers)
-            .await?;
-
-        // Fail closed in volatile mode if the volatile `/etc` upper directory is missing (`H20`).
+        // Fail closed in volatile mode if the volatile `/etc` upper directory is missing (`H20`),
+        // AND capture it BEFORE auditing composed symlinks so existing volatile upper entries are
+        // included in `audit_composed_symlinks_with_upper` BEFORE attaching the overlay (`R4-H9`).
         let volatile_etc_upper = if class == ExtensionClass::Confext && volatile_mode {
             Some(
                 self.try_capture_volatile_etc_upper(vfs)
@@ -3021,6 +3200,20 @@ impl NativeExtController {
         } else {
             None
         };
+
+        // `R3-H10` / `R4-H9` / `R4-M21`: Validate the composed symlink graph across any existing
+        // volatile upper, ALL selected extension layers (respecting precedence, opaque dirs, and
+        // whiteouts), AND the underlying base layers BEFORE building or mutating any live overlay!
+        let selected_ext_layers: Vec<Rc<dyn Filesystem>> = selected
+            .iter()
+            .map(|c| Rc::clone(&c.archive_fs))
+            .collect();
+        self.audit_composed_symlinks_with_upper(
+            class,
+            &selected_ext_layers,
+            volatile_etc_upper.as_ref(),
+        )
+        .await?;
 
         // Pre-build EVERY hierarchy overlay BEFORE mutating ANY live mount (`H21`).
         type PlannedMount = (Rc<MountBacking>, MountFlags, u64);
@@ -5303,6 +5496,406 @@ mod tests {
             assert_ne!(
                 tracked.mount_id, old_mid,
                 "must keep tracking the actually-attached new mount without over-stacking prev"
+            );
+        }));
+    }
+
+    #[test]
+    fn r4_h9_r4_m20_r4_m21_composed_symlink_inode_collision_volatile_upper_and_v_dir_mounts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            // 1. R4-M20: `is_var_extension_mount_target` MUST match `.v` version directories under
+            //    `/var/lib/extensions/` and `/var/lib/confexts/`, while excluding unrelated siblings.
+            assert!(is_var_extension_mount_target("/var"));
+            assert!(is_var_extension_mount_target("/var/lib"));
+            assert!(is_var_extension_mount_target("/var/lib/extensions"));
+            assert!(is_var_extension_mount_target("/var/lib/confexts"));
+            assert!(is_var_extension_mount_target(
+                "/var/lib/extensions/myext.raw.v"
+            ));
+            assert!(is_var_extension_mount_target(
+                "/var/lib/confexts/10-corp.raw.v"
+            ));
+            assert!(!is_var_extension_mount_target("/var/lib/extensions-other"));
+            assert!(!is_var_extension_mount_target("/var/lib/os"));
+
+            // 2. R4-H9 (#1): `/usr` (separate DPS volume) and `/opt` (root volume) base directories
+            //    with IDENTICAL colliding inode numbers MUST NOT skip each other in `seen_dirs`!
+            let dps_usr_fs = Rc::new(MemFs::new(
+                FsId("cowfs:dps-usr".into()),
+                981,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let root_opt_fs = Rc::new(MemFs::new(
+                FsId("cowfs:root-vol".into()),
+                982,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let base_usr_h = dps_usr_fs
+                .mkdir(&cred, &dps_usr_fs.root(), "usr", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let base_opt_h = root_opt_fs
+                .mkdir(&cred, &root_opt_fs.root(), "opt", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            // Prove the two base directories literally have the EXACT same inode number!
+            assert_eq!(
+                base_usr_h.node.ino, base_opt_h.node.ino,
+                "test setup must reproduce colliding directory inodes across separate /usr and /opt volumes"
+            );
+            let usr_sub = dps_usr_fs
+                .mkdir(&cred, &base_usr_h, "sub", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let opt_sub = root_opt_fs
+                .mkdir(&cred, &base_opt_h, "sub", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            assert_eq!(usr_sub.node.ino, opt_sub.node.ino);
+            // Put an escape symlink inside `/opt/sub` on the root volume.
+            root_opt_fs
+                .symlink(&cred, &opt_sub, "escape", "/var/secret")
+                .await
+                .unwrap();
+
+            let ctl_collide = NativeExtController {
+                base_usr: Some(OverlayLayer {
+                    fs: dps_usr_fs as Rc<dyn Filesystem>,
+                    root: base_usr_h,
+                    label: "base:/usr".into(),
+                }),
+                base_opt: Some(OverlayLayer {
+                    fs: root_opt_fs as Rc<dyn Filesystem>,
+                    root: base_opt_h,
+                    label: "base:/opt".into(),
+                }),
+                ..NativeExtController::default()
+            };
+            let ext_opt_chain = Rc::new(MemFs::new(
+                FsId("mem:r4-h9-sysext".into()),
+                983,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let ext_opt_h = ext_opt_chain
+                .mkdir(&cred, &ext_opt_chain.root(), "opt", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let ext_opt_bin = ext_opt_chain
+                .mkdir(&cred, &ext_opt_h, "bin", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            ext_opt_chain
+                .symlink(&cred, &ext_opt_bin, "steal", "/opt/sub/escape")
+                .await
+                .unwrap();
+            assert_eq!(
+                ctl_collide
+                    .audit_composed_symlinks(
+                        ExtensionClass::Sysext,
+                        &[ext_opt_chain as Rc<dyn Filesystem>],
+                    )
+                    .await
+                    .expect_err("R4-H9: /opt base symlink must NOT be skipped due to /usr inode collision")
+                    .errno,
+                Errno::EACCES
+            );
+
+            // 3. R4-H9 (#2): Existing volatile `/etc` upper layer entries MUST be audited together
+            //    with extension layers BEFORE attaching the overlay (catching BOTH ext -> volatile
+            //    AND volatile -> ext chains)!
+            let vol_fs = Rc::new(MemFs::new(
+                FsId("tmpfs:r4-h9-vol-etc".into()),
+                984,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let vol_upper = vol_fs
+                .mkdir(&cred, &vol_fs.root(), "upper", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let vol_work = vol_fs
+                .mkdir(&cred, &vol_fs.root(), "work", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            vol_fs
+                .symlink(&cred, &vol_upper, "vlink", "/etc/os/sub")
+                .await
+                .unwrap();
+            let overlay_upper = OverlayUpper {
+                fs: Rc::clone(&vol_fs) as Rc<dyn Filesystem>,
+                upper_root: vol_upper.clone(),
+                work_root: vol_work,
+            };
+
+            let ext_chain_vol = Rc::new(MemFs::new(
+                FsId("mem:r4-h9-confext-vol".into()),
+                985,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let ext_etc = ext_chain_vol
+                .mkdir(&cred, &ext_chain_vol.root(), "etc", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            ext_chain_vol
+                .symlink(&cred, &ext_etc, "sneaky", "vlink/../homed-keys")
+                .await
+                .unwrap();
+
+            let ctl_vol = NativeExtController::default();
+            // Without volatile upper, `vlink/../homed-keys` resolves harmlessly to `/etc/homed-keys`.
+            ctl_vol
+                .audit_composed_symlinks_with_upper(
+                    ExtensionClass::Confext,
+                    &[Rc::clone(&ext_chain_vol) as Rc<dyn Filesystem>],
+                    None,
+                )
+                .await
+                .expect("without volatile upper, /etc/sneaky resolves harmlessly");
+            // With volatile upper present, `/etc/sneaky -> vlink/../homed-keys` chains through
+            // volatile `/etc/vlink -> /etc/os/sub` to protected `/etc/os/homed-keys` -> EACCES!
+            assert_eq!(
+                ctl_vol
+                    .audit_composed_symlinks_with_upper(
+                        ExtensionClass::Confext,
+                        &[ext_chain_vol as Rc<dyn Filesystem>],
+                        Some(&overlay_upper),
+                    )
+                    .await
+                    .expect_err("R4-H9: extension chaining through volatile upper symlink must fail EACCES")
+                    .errno,
+                Errno::EACCES
+            );
+
+            // End-to-end `apply_merge_or_refresh` in `volatile_mode = true` MUST capture
+            // `/run/os/etc-volatile/upper` and reject chaining BEFORE attaching `/etc` overlay!
+            let now_u64 = 1_700_000_000u64;
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (raw_v, man_v, sig_v, pins_json) = build_signed_test_ddi(
+                DdiKind::Confext,
+                "10-vol-chain",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/etc/extension-release.d/extension-release.10-vol-chain",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_symlink("/etc/sneaky", "vlink/../homed-keys"),
+                ],
+                now_u64,
+            );
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r4-h9-e2e".into()),
+                986,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["etc", "usr", "opt", "var", "run"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&cred, &root_mem.root(), "etc").await.unwrap().handle;
+            let trust_h = root_mem.mkdir(&cred, &etc_h, "os-trust", 0o755).await.unwrap().handle;
+            write_root_mem_file(
+                &root_mem,
+                &etc_h,
+                "os-release",
+                0o444,
+                UNIFIED_HOST_OS_RELEASE.as_bytes(),
+            )
+            .await;
+            write_root_mem_file(&root_mem, &trust_h, "publisher-pins.json", 0o444, &pins_json)
+                .await;
+            let var_h = root_mem.lookup(&cred, &root_mem.root(), "var").await.unwrap().handle;
+            let lib_h = root_mem.mkdir(&cred, &var_h, "lib", 0o755).await.unwrap().handle;
+            let conf_h = root_mem.mkdir(&cred, &lib_h, "confexts", 0o755).await.unwrap().handle;
+            write_root_mem_file(&root_mem, &conf_h, "10-vol-chain_1.0.0.raw", 0o644, &raw_v).await;
+            write_root_mem_file(
+                &root_mem,
+                &conf_h,
+                "10-vol-chain_1.0.0.manifest.json",
+                0o644,
+                &man_v,
+            )
+            .await;
+            write_root_mem_file(
+                &root_mem,
+                &conf_h,
+                "10-vol-chain_1.0.0.sig.json",
+                0o644,
+                &sig_v,
+            )
+            .await;
+            // Pre-populate `/run/os/etc-volatile/upper/vlink -> /etc/os/sub` before merge!
+            let run_h = root_mem.lookup(&cred, &root_mem.root(), "run").await.unwrap().handle;
+            let run_os = root_mem.mkdir(&cred, &run_h, "os", 0o755).await.unwrap().handle;
+            let vol_dir = root_mem.mkdir(&cred, &run_os, "etc-volatile", 0o700).await.unwrap().handle;
+            let e2e_upper = root_mem.mkdir(&cred, &vol_dir, "upper", 0o755).await.unwrap().handle;
+            root_mem.mkdir(&cred, &vol_dir, "work", 0o755).await.unwrap();
+            root_mem
+                .symlink(&cred, &e2e_upper, "vlink", "/etc/os/sub")
+                .await
+                .unwrap();
+
+            let vfs = Vfs::boot(
+                "ext-r4-h9-e2e",
+                Rc::new(MountBacking::new(
+                    Rc::clone(&root_mem) as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+            let mut ctl_e2e = NativeExtController::default();
+            ctl_e2e.ensure_base_layers_captured(&vfs).await.unwrap();
+            let err = ctl_e2e
+                .apply_merge_or_refresh(
+                    &vfs,
+                    ExtensionClass::Confext,
+                    None,
+                    &[],
+                    Rc::clone(&clk),
+                    true,
+                    now_u64,
+                    false,
+                    false,
+                )
+                .await
+                .expect_err("R4-H9: volatile apply_merge_or_refresh must reject volatile upper symlink chain BEFORE attaching overlay");
+            assert_eq!(err.errno, Errno::EACCES);
+            assert!(
+                !ctl_e2e.overlay_mounts.contains_key("/etc"),
+                "R4-H9: failed audit must NOT attach /etc overlay"
+            );
+
+            // 4. R4-M21: Link-free extension on a deep base (> MAX_EXT_TREE_DEPTH = 64) AND
+            //    benign extension alongside an unrelated immutable base-only symlink loop MUST pass!
+            let deep_base = Rc::new(MemFs::new(
+                FsId("mem:r4-m21-deep-base".into()),
+                987,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let deep_usr_h = deep_base
+                .mkdir(&cred, &deep_base.root(), "usr", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let mut cur_h = deep_usr_h.clone();
+            for lvl in 0..72 {
+                cur_h = deep_base
+                    .mkdir(&cred, &cur_h, &format!("d{lvl}"), 0o755)
+                    .await
+                    .unwrap()
+                    .handle;
+            }
+            // Also create an unrelated base-only symlink loop under `/usr/share`!
+            let share_h = deep_base
+                .mkdir(&cred, &deep_usr_h, "share", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            deep_base
+                .symlink(&cred, &share_h, "loop_a", "loop_b")
+                .await
+                .unwrap();
+            deep_base
+                .symlink(&cred, &share_h, "loop_b", "loop_a")
+                .await
+                .unwrap();
+
+            let ctl_m21 = NativeExtController {
+                base_usr: Some(OverlayLayer {
+                    fs: deep_base as Rc<dyn Filesystem>,
+                    root: deep_usr_h,
+                    label: "base:/usr".into(),
+                }),
+                ..NativeExtController::default()
+            };
+
+            // 4a. Link-free sysext on 72-deep base -> skips base walk cleanly and succeeds!
+            let (link_free_sys, _) = build_base_sysext_memfs("link-free").await;
+            ctl_m21
+                .audit_composed_symlinks(
+                    ExtensionClass::Sysext,
+                    &[link_free_sys as Rc<dyn Filesystem>],
+                )
+                .await
+                .expect("R4-M21: link-free extension on 72-deep base must pass without walking base");
+
+            // 4b. Benign sysext with its own symlink on 72-deep base WITH unrelated base-only loop ->
+            //     MUST pass (never failing on unrelated base-only loop or base depth > 64)!
+            let (good_sys, good_bin) = build_base_sysext_memfs("good-m21").await;
+            good_sys
+                .symlink(&cred, &good_bin, "tool", "/usr/bin/coreutils")
+                .await
+                .unwrap();
+            ctl_m21
+                .audit_composed_symlinks(
+                    ExtensionClass::Sysext,
+                    &[good_sys as Rc<dyn Filesystem>],
+                )
+                .await
+                .expect("R4-M21: benign extension symlink must not fail on unrelated base-only loop");
+
+            // 4c. Malicious sysext pointing INTO the base loop MUST still fail closed `EACCES`!
+            let (bad_loop_sys, bad_bin) = build_base_sysext_memfs("bad-loop").await;
+            bad_loop_sys
+                .symlink(&cred, &bad_bin, "evil", "/usr/share/loop_a")
+                .await
+                .unwrap();
+            assert_eq!(
+                ctl_m21
+                    .audit_composed_symlinks(
+                        ExtensionClass::Sysext,
+                        &[bad_loop_sys as Rc<dyn Filesystem>],
+                    )
+                    .await
+                    .expect_err("extension symlink chaining into base loop must fail EACCES")
+                    .errno,
+                Errno::EACCES
             );
         }));
     }

@@ -3248,6 +3248,7 @@ async fn boot_oci_actor(
             pack_store: Rc::clone(&work_pack_store),
             cowfs_mounts,
             dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+            detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
             root_cowfs,
             root_volume_uuid,
             sysroot_pin_ctx: Default::default(),
