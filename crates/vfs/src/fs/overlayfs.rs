@@ -638,8 +638,12 @@ struct LowerAlias {
 struct OverlayOpen {
     ino: u64,
     generation: u64,
+    /// Active advisory-lock and open-refcount target inode (`new_ino` after a diverged
+    /// lower-hardlink copy-up; otherwise equal to `ino`, `R3-M14`).
+    lock_ino: u64,
     access: Access,
     alias_id: Option<u64>,
+    posix_owners: HashSet<u64>,
     backend: BackendOpen,
 }
 
@@ -828,6 +832,31 @@ impl OverlayState {
             self.remove_origin_for_ino(ino);
             self.aliases
                 .retain(|_, a| !(a.unlinked && (a.current_ino == ino || a.origin_ino == ino)));
+        }
+    }
+
+    fn invalidate_cached_subtree(&mut self, prefix: &[String]) {
+        let paths: Vec<Vec<String>> = self
+            .path_to_ino
+            .keys()
+            .filter(|p| p.starts_with(prefix))
+            .cloned()
+            .collect();
+        for p in paths {
+            self.unlink_path(&p);
+        }
+        let alias_paths: Vec<Vec<String>> = self
+            .path_to_alias
+            .keys()
+            .filter(|p| p.starts_with(prefix))
+            .cloned()
+            .collect();
+        for p in alias_paths {
+            if let Some(aid) = self.path_to_alias.remove(&p)
+                && let Some(alias) = self.aliases.get_mut(&aid)
+            {
+                alias.unlinked = true;
+            }
         }
     }
 }
@@ -2052,7 +2081,7 @@ impl OverlayFs {
             }
         };
 
-        let (effective_ino, diverged) = {
+        let (effective_ino, diverged, diverged_aliases, wake_old_lock_waiters) = {
             let mut state = self.state.borrow_mut();
             let sibling_path = state
                 .path_to_ino
@@ -2060,9 +2089,10 @@ impl OverlayFs {
                 .find_map(|(p, &i)| (i == node_ino && p != &target_path).then(|| p.clone()));
 
             if let Some(other_path) = sibling_path {
-                // R2-H12: Sibling lower hardlink(s) still share `node_ino`; fork a fresh upper
-                // inode for `target_path` while leaving `node_ino` and its sibling lower aliases
-                // completely intact!
+                // R2-H12 / R3-M14: Sibling lower hardlink(s) still share `node_ino`; fork a fresh
+                // upper inode for `target_path` while leaving `node_ino` and its sibling lower
+                // aliases intact, and migrate existing open FDs (and their advisory locks +
+                // refcounts) on `target_path`'s alias(es) to `new_ino` so lock domains stay unified!
                 let new_ino = state.alloc_ino()?;
                 let new_node = OverlayNode {
                     ino: new_ino,
@@ -2082,11 +2112,71 @@ impl OverlayFs {
                 state.nodes.insert(new_ino, new_node);
                 state.path_to_ino.insert(target_path.clone(), new_ino);
                 state.by_origin.insert((None, upper_handle.node), new_ino);
+                let mut diverged_aliases: HashSet<u64> = HashSet::new();
                 for (&aid, alias) in state.aliases.iter_mut() {
                     if !alias.unlinked
                         && (alias_id == Some(aid) || alias.path == target_path)
                     {
                         alias.current_ino = new_ino;
+                        diverged_aliases.insert(aid);
+                    }
+                }
+                let mut migrated_open_ids: Vec<u64> = Vec::new();
+                let mut migrated_posix_owners: HashSet<u64> = HashSet::new();
+                for (&oid, rec) in state.opens.iter_mut() {
+                    if rec.lock_ino == node_ino
+                        && rec
+                            .alias_id
+                            .is_some_and(|aid| diverged_aliases.contains(&aid))
+                    {
+                        rec.lock_ino = new_ino;
+                        migrated_open_ids.push(oid);
+                        migrated_posix_owners.extend(rec.posix_owners.iter().copied());
+                    }
+                }
+                if !migrated_open_ids.is_empty() {
+                    let moved_count = migrated_open_ids.len();
+                    if let Some(orig) = state.nodes.get_mut(&node_ino) {
+                        orig.opens = orig.opens.saturating_sub(moved_count);
+                    }
+                    if let Some(nn) = state.nodes.get_mut(&new_ino) {
+                        nn.opens = nn.opens.saturating_add(moved_count);
+                    }
+                    let still_on_orig_posix: HashSet<u64> = state
+                        .opens
+                        .values()
+                        .filter(|rec| rec.lock_ino == node_ino)
+                        .flat_map(|rec| rec.posix_owners.iter().copied())
+                        .collect();
+                    let migrated_open_set: HashSet<u64> =
+                        migrated_open_ids.iter().copied().collect();
+                    if let Some(orig_locks) = state.locks.get_mut(&node_ino) {
+                        let mut moved_to_new = Vec::new();
+                        let mut kept_on_orig = Vec::with_capacity(orig_locks.len());
+                        for entry in orig_locks.drain(..) {
+                            match entry.family {
+                                LockFamily::Flock if migrated_open_set.contains(&entry.owner) => {
+                                    moved_to_new.push(entry);
+                                }
+                                LockFamily::Posix
+                                    if migrated_open_set.contains(&entry.owner)
+                                        || migrated_posix_owners.contains(&entry.owner) =>
+                                {
+                                    moved_to_new.push(entry);
+                                    if still_on_orig_posix.contains(&entry.owner) {
+                                        kept_on_orig.push(entry);
+                                    }
+                                }
+                                _ => kept_on_orig.push(entry),
+                            }
+                        }
+                        *orig_locks = kept_on_orig;
+                        if orig_locks.is_empty() {
+                            state.locks.remove(&node_ino);
+                        }
+                        if !moved_to_new.is_empty() {
+                            state.locks.entry(new_ino).or_default().extend(moved_to_new);
+                        }
                     }
                 }
                 // Ensure the remaining lower node's primary path points to a surviving lower sibling.
@@ -2106,7 +2196,12 @@ impl OverlayFs {
                     orig.parent_ino = other_parent;
                     orig.name = other_name;
                 }
-                (new_ino, true)
+                (
+                    new_ino,
+                    true,
+                    diverged_aliases,
+                    !migrated_open_ids.is_empty(),
+                )
             } else {
                 // Sole cached path for `node_ino`: promote in place, and detach the lower origin
                 // key so any unseen lower hardlink looked up later gets a clean lower node.
@@ -2120,18 +2215,17 @@ impl OverlayFs {
                     node.name = name;
                 }
                 state.by_origin.insert((None, upper_handle.node), node_ino);
-                (node_ino, false)
+                (node_ino, false, HashSet::new(), false)
             }
         };
 
+        if wake_old_lock_waiters {
+            self.wake_lock_waiters(node_ino);
+        }
+
         // Eagerly redirect active lower open references for this path to the new upper handle.
-        self.redirect_lower_opens(
-            node_ino,
-            if diverged { alias_id } else { None },
-            diverged,
-            &upper_handle,
-        )
-        .await;
+        self.redirect_lower_opens(node_ino, &diverged_aliases, diverged, &upper_handle)
+            .await;
 
         Ok((effective_ino, upper_handle))
     }
@@ -2139,14 +2233,14 @@ impl OverlayFs {
     async fn redirect_lower_opens(
         &self,
         node_ino: u64,
-        only_alias_id: Option<u64>,
+        diverged_aliases: &HashSet<u64>,
         diverged: bool,
         upper_handle: &Handle,
     ) {
         let Some(ref upper) = self.upper else {
             return;
         };
-        if diverged && only_alias_id.is_none() {
+        if diverged && diverged_aliases.is_empty() {
             return;
         }
         let to_redirect: Vec<(u64, Access)> = {
@@ -2157,7 +2251,10 @@ impl OverlayFs {
                 .filter_map(|(&id, rec)| {
                     if rec.ino == node_ino
                         && matches!(rec.backend, BackendOpen::Lower { .. })
-                        && (!diverged || rec.alias_id == only_alias_id)
+                        && (!diverged
+                            || rec
+                                .alias_id
+                                .is_some_and(|aid| diverged_aliases.contains(&aid)))
                     {
                         Some((id, rec.access))
                     } else {
@@ -2502,8 +2599,10 @@ impl OverlayFs {
             OverlayOpen {
                 ino,
                 generation,
+                lock_ino: ino,
                 access,
                 alias_id,
+                posix_owners: HashSet::new(),
                 backend,
             },
         );
@@ -2583,7 +2682,7 @@ impl OverlayFs {
         if family == LockFamily::Flock && range != LockRange::WHOLE {
             return Err(Errno::EINVAL);
         }
-        Ok(rec.ino)
+        Ok(rec.lock_ino)
     }
 
     fn wake_lock_waiters(&self, ino: u64) {
@@ -2609,7 +2708,7 @@ impl OverlayFs {
         waker: Option<&Waker>,
     ) -> Result<Option<u64>> {
         let mut state = self.state.borrow_mut();
-        let ino = self.lockable(&state, open, family, Some(kind), range)?;
+        let mut ino = self.lockable(&state, open, family, Some(kind), range)?;
         let owner = crate::locks::resolve_lock_owner(open, family);
         if family == LockFamily::Flock
             && let Some(locks) = state.locks.get_mut(&ino)
@@ -2621,7 +2720,7 @@ impl OverlayFs {
             drop(state);
             self.wake_lock_waiters(ino);
             state = self.state.borrow_mut();
-            self.lockable(&state, open, family, Some(kind), range)?;
+            ino = self.lockable(&state, open, family, Some(kind), range)?;
         }
         let wanted = LockEntry {
             owner,
@@ -2667,6 +2766,11 @@ impl OverlayFs {
             kind,
             range: merged,
         });
+        if family == LockFamily::Posix
+            && let Some(rec) = state.opens.get_mut(&open.id)
+        {
+            rec.posix_owners.insert(owner);
+        }
         drop(state);
         self.wake_lock_waiters(ino);
         Ok(None)
@@ -2891,6 +2995,26 @@ impl Filesystem for OverlayFs {
         self.depth
     }
 
+    fn is_locked_base_handle(&self, handle: &Handle) -> bool {
+        let Ok(node) = self.check_handle_snapshot(handle) else {
+            return false;
+        };
+        node.locked || self.is_locked_path(&node.path)
+    }
+
+    fn locked_base_paths_under(&self, handle: &Handle) -> Vec<String> {
+        let Ok(node) = self.check_handle_snapshot(handle) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for lp in &self.locked_paths {
+            if lp.len() > node.path.len() && lp.starts_with(&node.path) {
+                out.push(format!("/{}", lp[node.path.len()..].join("/")));
+            }
+        }
+        out
+    }
+
     fn root(&self) -> Handle {
         self.make_handle(NodeId {
             ino: ROOT_INO,
@@ -3073,6 +3197,7 @@ impl Filesystem for OverlayFs {
             let (node, alias_opt) = self.resolve_handle_snapshot(handle)?;
             let rec = self.check_open_snapshot(open)?;
             let same_node = (rec.ino == node.ino && rec.generation == node.generation)
+                || rec.lock_ino == node.ino
                 || alias_opt.as_ref().is_some_and(|(aid, a)| {
                     rec.alias_id == Some(*aid)
                         && rec.ino == a.origin_ino
@@ -4086,8 +4211,9 @@ impl Filesystem for OverlayFs {
                     )
                     .await
                 {
-                    if let Some((_, tmp_rm)) = parked_dst {
-                        let _ = upper
+                    let mut rollback_failed = false;
+                    if let Some((d_upper, tmp_rm)) = parked_dst {
+                        if upper
                             .fs
                             .rename(
                                 &root,
@@ -4097,32 +4223,52 @@ impl Filesystem for OverlayFs {
                                 to,
                                 RenameFlags::NOREPLACE,
                             )
-                            .await;
-                    } else if unlinked_chr_wh {
-                        let _ = upper
+                            .await
+                            .is_err()
+                        {
+                            rollback_failed = true;
+                            self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
+                            self.state.borrow_mut().invalidate_cached_subtree(&to_path);
+                        }
+                    } else if unlinked_chr_wh
+                        && upper
                             .fs
                             .mknod(&root, &upper_to, to, 0, WHITEOUT_RDEV)
-                            .await;
+                            .await
+                            .is_err()
+                    {
+                        rollback_failed = true;
+                        self.state.borrow_mut().invalidate_cached_subtree(&to_path);
                     }
-                    if make_src_opaque && !had_opaque {
-                        let _ = upper
+                    if make_src_opaque
+                        && !had_opaque
+                        && upper
                             .fs
                             .removexattr(&root, &src_upper, OVERLAY_OPAQUE_XATTR)
-                            .await;
+                            .await
+                            .is_err()
+                    {
+                        rollback_failed = true;
+                        if let Some(n) = self.state.borrow_mut().nodes.get_mut(&src_node.ino) {
+                            n.upper_opaque = true;
+                            n.lowers.clear();
+                        }
                     }
-                    return Err(e);
+                    return Err(if rollback_failed { Errno::EIO } else { e });
                 }
 
-                // R2-H13: Roll back the moved source directory AND restore `parked_dst` /
+                // R2-H13 / R3-M15: Roll back the moved source directory AND restore `parked_dst` /
                 // `unlinked_chr_wh` / `OVERLAY_OPAQUE_XATTR` if source whiteout creation fails
-                // (e.g. `ENOSPC`), keeping both the upper tree and `OverlayState` strictly consistent!
+                // (e.g. `ENOSPC`). On double-fault rollback failure, never leak `parked_dst` in
+                // `work_root` or retain stale `OverlayState` entries — clean up & return `EIO`.
                 if from_need_wh
                     && let Err(e) = upper
                         .fs
                         .mknod(&root, &upper_from, from, 0, WHITEOUT_RDEV)
                         .await
                 {
-                    let _ = upper
+                    let mut rollback_failed = false;
+                    let moved_back = upper
                         .fs
                         .rename(
                             &root,
@@ -4132,32 +4278,79 @@ impl Filesystem for OverlayFs {
                             from,
                             RenameFlags::NOREPLACE,
                         )
-                        .await;
-                    if let Some((_, tmp_rm)) = parked_dst {
-                        let _ = upper
-                            .fs
-                            .rename(
-                                &root,
-                                &upper.work_root,
-                                &tmp_rm,
-                                &upper_to,
+                        .await
+                        .is_ok();
+                    if moved_back {
+                        if let Some((d_upper, tmp_rm)) = parked_dst {
+                            if upper
+                                .fs
+                                .rename(
+                                    &root,
+                                    &upper.work_root,
+                                    &tmp_rm,
+                                    &upper_to,
+                                    to,
+                                    RenameFlags::NOREPLACE,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                rollback_failed = true;
+                                self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
+                                self.state.borrow_mut().invalidate_cached_subtree(&to_path);
+                            }
+                        } else if unlinked_chr_wh
+                            && upper
+                                .fs
+                                .mknod(&root, &upper_to, to, 0, WHITEOUT_RDEV)
+                                .await
+                                .is_err()
+                        {
+                            rollback_failed = true;
+                            self.state.borrow_mut().invalidate_cached_subtree(&to_path);
+                        }
+                        if make_src_opaque
+                            && !had_opaque
+                            && upper
+                                .fs
+                                .removexattr(&root, &src_upper, OVERLAY_OPAQUE_XATTR)
+                                .await
+                                .is_err()
+                        {
+                            rollback_failed = true;
+                            if let Some(n) = self.state.borrow_mut().nodes.get_mut(&src_node.ino) {
+                                n.upper_opaque = true;
+                                n.lowers.clear();
+                            }
+                        }
+                    } else {
+                        rollback_failed = true;
+                        if let Some((d_upper, tmp_rm)) = parked_dst {
+                            self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
+                        }
+                        if upper.fs.lookup(&root, &upper_to, to).await.is_ok() {
+                            self.state.borrow_mut().invalidate_cached_subtree(&to_path);
+                            self.relocate_subtree_paths(
+                                src_node.ino,
+                                &from_path,
+                                &to_path,
+                                to_node.ino,
                                 to,
-                                RenameFlags::NOREPLACE,
-                            )
-                            .await;
-                    } else if unlinked_chr_wh {
-                        let _ = upper
-                            .fs
-                            .mknod(&root, &upper_to, to, 0, WHITEOUT_RDEV)
-                            .await;
+                            );
+                            if make_src_opaque
+                                && let Some(n) =
+                                    self.state.borrow_mut().nodes.get_mut(&src_node.ino)
+                            {
+                                n.upper_opaque = true;
+                                n.lowers.clear();
+                            }
+                        } else {
+                            let mut st = self.state.borrow_mut();
+                            st.invalidate_cached_subtree(&from_path);
+                            st.invalidate_cached_subtree(&to_path);
+                        }
                     }
-                    if make_src_opaque && !had_opaque {
-                        let _ = upper
-                            .fs
-                            .removexattr(&root, &src_upper, OVERLAY_OPAQUE_XATTR)
-                            .await;
-                    }
-                    return Err(e);
+                    return Err(if rollback_failed { Errno::EIO } else { e });
                 }
                 if to_wh_file {
                     let _ = self.clear_upper_wh_file(&upper_to, to).await;
@@ -4232,8 +4425,9 @@ impl Filesystem for OverlayFs {
                 )
                 .await
             {
-                if let Some(tmp_rm) = parked_dst {
-                    let _ = upper
+                let mut rollback_failed = false;
+                if let Some(tmp_rm) = parked_dst
+                    && upper
                         .fs
                         .rename(
                             &root,
@@ -4243,9 +4437,14 @@ impl Filesystem for OverlayFs {
                             to,
                             RenameFlags::NOREPLACE,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                {
+                    rollback_failed = true;
+                    let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
+                    self.state.borrow_mut().unlink_path(&to_path);
                 }
-                return Err(e);
+                return Err(if rollback_failed { Errno::EIO } else { e });
             }
 
             if from_need_wh
@@ -4254,7 +4453,8 @@ impl Filesystem for OverlayFs {
                     .mknod(&root, &upper_from, from, 0, WHITEOUT_RDEV)
                     .await
             {
-                let _ = upper
+                let mut rollback_failed = false;
+                let moved_back = upper
                     .fs
                     .rename(
                         &root,
@@ -4264,21 +4464,64 @@ impl Filesystem for OverlayFs {
                         from,
                         RenameFlags::NOREPLACE,
                     )
-                    .await;
-                if let Some(tmp_rm) = parked_dst {
-                    let _ = upper
-                        .fs
-                        .rename(
-                            &root,
-                            &upper.work_root,
-                            &tmp_rm,
-                            &upper_to,
-                            to,
-                            RenameFlags::NOREPLACE,
-                        )
-                        .await;
+                    .await
+                    .is_ok();
+                if moved_back {
+                    if let Some(tmp_rm) = parked_dst
+                        && upper
+                            .fs
+                            .rename(
+                                &root,
+                                &upper.work_root,
+                                &tmp_rm,
+                                &upper_to,
+                                to,
+                                RenameFlags::NOREPLACE,
+                            )
+                            .await
+                            .is_err()
+                    {
+                        rollback_failed = true;
+                        let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
+                        self.state.borrow_mut().unlink_path(&to_path);
+                    }
+                } else {
+                    rollback_failed = true;
+                    if let Some(tmp_rm) = parked_dst {
+                        let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
+                    }
+                    if upper.fs.lookup(&root, &upper_to, to).await.is_ok() {
+                        let mut state = self.state.borrow_mut();
+                        state.path_to_ino.remove(&from_path);
+                        let moved_alias = state.path_to_alias.remove(&from_path);
+                        if dst_opt.is_some() {
+                            state.unlink_path(&to_path);
+                        }
+                        state.path_to_ino.insert(to_path.clone(), effective_src_ino);
+                        if let Some(aid) = moved_alias {
+                            if let Some(alias) = state.aliases.get_mut(&aid) {
+                                alias.current_ino = effective_src_ino;
+                                alias.path = to_path.clone();
+                                alias.parent_ino = to_node.ino;
+                                alias.name = to.to_string();
+                            }
+                            state.path_to_alias.insert(to_path.clone(), aid);
+                        }
+                        if let Some(n) = state.nodes.get_mut(&effective_src_ino) {
+                            if n.path == from_path {
+                                n.path = to_path;
+                                n.parent_ino = Some(to_node.ino);
+                                n.name = to.to_string();
+                            }
+                            n.lowers.clear();
+                        }
+                    } else {
+                        let mut state = self.state.borrow_mut();
+                        state.unlink_path(&from_path);
+                        state.unlink_path(&to_path);
+                    }
                 }
-                return Err(e);
+                return Err(if rollback_failed { Errno::EIO } else { e });
             }
 
             if let Some(tmp_rm) = parked_dst {
@@ -4658,16 +4901,17 @@ impl Filesystem for OverlayFs {
                     return Err(Errno::EBADF);
                 }
                 let rec = state.opens.remove(&open.id).expect("checked");
-                if let Some(locks) = state.locks.get_mut(&rec.ino) {
+                let lock_ino = rec.lock_ino;
+                if let Some(locks) = state.locks.get_mut(&lock_ino) {
                     locks.retain(|l| l.owner != open.id);
                 }
-                if let Some(node) = state.nodes.get_mut(&rec.ino) {
+                if let Some(node) = state.nodes.get_mut(&lock_ino) {
                     node.opens = node.opens.saturating_sub(1);
                 }
-                state.reclaim_if_unused(rec.ino);
+                state.reclaim_if_unused(lock_ino);
                 rec
             };
-            self.wake_lock_waiters(rec.ino);
+            self.wake_lock_waiters(rec.lock_ino);
             match rec.backend {
                 BackendOpen::Upper(u_open) => {
                     self.upper

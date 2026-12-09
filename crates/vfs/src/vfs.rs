@@ -696,13 +696,17 @@ impl Vfs {
     }
 
     /// Reject non-overlay mounts that directly overwrite or shadow immutable system base paths
-    /// (`R2-B5`), while preserving Stage 1 `/sysroot` and `/usr` setup prior to `switch_root`.
+    /// (`R2-B5` / `R3-B1`), while preserving Stage 1 `/sysroot` and `/usr` setup prior to `switch_root`.
     fn check_non_overlay_mount_target_policy(
         ns: &Rc<RefCell<MountNamespace>>,
         effective_target: &str,
+        dst_pin: &MountPin,
+        dst_entry: &Entry,
         allow_stage1_root_move: bool,
     ) -> Result<()> {
-        if crate::overlayfs::is_locked_base_mount_target(effective_target) {
+        if crate::overlayfs::is_locked_base_mount_target(effective_target)
+            || dst_pin.fs().is_locked_base_handle(&dst_entry.handle)
+        {
             return Err(Errno::EPERM);
         }
         let is_switched = ns.borrow().is_root_switched();
@@ -714,7 +718,12 @@ impl Vfs {
         {
             return Ok(());
         }
-        if crate::overlayfs::target_shadows_locked_base_path(effective_target) {
+        if crate::overlayfs::target_shadows_locked_base_path(effective_target)
+            || !dst_pin
+                .fs()
+                .locked_base_paths_under(&dst_entry.handle)
+                .is_empty()
+        {
             return Err(Errno::EPERM);
         }
         Ok(())
@@ -2602,8 +2611,13 @@ impl Vfs {
                         &dst_last_step,
                     )
                     .await?;
-                Self::check_non_overlay_mount_target_policy(&ns, &effective_target, false)?;
-
+                Self::check_non_overlay_mount_target_policy(
+                    &ns,
+                    &effective_target,
+                    &dst_pin,
+                    &dst_entry,
+                    false,
+                )?;
                 let root_in_fs = self
                     .compute_root_in_fs(&cred, &ns, &src_pin, &src_entry, src_last_step)
                     .await?;
@@ -2884,7 +2898,13 @@ impl Vfs {
                             &dst_last_step,
                         )
                         .await?;
-                    Self::check_non_overlay_mount_target_policy(&ns, &effective_target, false)?;
+                    Self::check_non_overlay_mount_target_policy(
+                        &ns,
+                        &effective_target,
+                        &dst_pin,
+                        &dst_entry,
+                        false,
+                    )?;
                     let new_att = self
                         .build_attachment(&cred, dst_pin, &dst_entry, dst_last_step)
                         .await?;
@@ -2958,7 +2978,13 @@ impl Vfs {
                     &dst_last_step,
                 )
                 .await?;
-            Self::check_non_overlay_mount_target_policy(&ns, &effective_target, false)?;
+            Self::check_non_overlay_mount_target_policy(
+                &ns,
+                &effective_target,
+                &dst_pin,
+                &dst_entry,
+                false,
+            )?;
 
             let mut mnt_flags = MountFlags::from_accepted(clean);
             let mut locked_flags = 0u64;
@@ -3162,12 +3188,20 @@ impl Vfs {
                     &dst_last_step,
                 )
                 .await?;
-            if crate::overlayfs::is_locked_base_mount_target(&effective_target) {
+            if crate::overlayfs::is_locked_base_mount_target(&effective_target)
+                || dst_pin.fs().is_locked_base_handle(&dst_entry.handle)
+            {
                 return Err(Errno::EPERM);
             }
             if opts.upperdir.is_some() && !self.volatile_overlay_allowed() {
                 return Err(Errno::EROFS);
             }
+            if effective_target == "/" && ns.borrow().is_root_switched() {
+                return Err(Errno::EPERM);
+            }
+            let inherited_locked = dst_pin.fs().locked_base_paths_under(&dst_entry.handle);
+            let shadows_locked = crate::overlayfs::target_shadows_locked_base_path(&effective_target)
+                || !inherited_locked.is_empty();
 
             let mut pins: Vec<MountPin> = Vec::with_capacity(opts.lowerdirs.len() + 2);
             let mut layers: Vec<crate::overlayfs::OverlayLayer> =
@@ -3198,6 +3232,17 @@ impl Vfs {
                     label: lower_path.clone(),
                 });
                 pins.push(l_pin);
+            }
+
+            // R3-B1: Whenever an overlay mounts onto an ancestor that shadows immutable base
+            // paths (e.g. `/etc`, `/usr`, `/usr/lib`, `/etc/os`, `/sysroot/etc`, or an already
+            // mounted OverlayFs carrying locked base paths), the bottom-most lower layer MUST be
+            // the exact underlying mounted target directory `(dst_pin.fs().id(), dst_entry.handle.node)`.
+            if shadows_locked {
+                let base = layers.last().ok_or(Errno::EINVAL)?;
+                if base.fs.id() != dst_pin.fs().id() || base.root.node != dst_entry.handle.node {
+                    return Err(Errno::EPERM);
+                }
             }
 
             let upper_opt = match (&opts.upperdir, &opts.workdir) {
@@ -3266,6 +3311,11 @@ impl Vfs {
 
             let mut locked_base_paths = opts.locked_base_paths;
             for p in crate::overlayfs::default_locked_base_paths_for_target(&effective_target) {
+                if !locked_base_paths.contains(&p) {
+                    locked_base_paths.push(p);
+                }
+            }
+            for p in inherited_locked {
                 if !locked_base_paths.contains(&p) {
                     locked_base_paths.push(p);
                 }

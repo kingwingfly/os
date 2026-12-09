@@ -153,6 +153,16 @@ pub trait Filesystem {
     fn stack_depth(&self) -> usize {
         0
     }
+    /// Returns `true` when `handle` resolves to (or beneath) an immutable locked base path
+    /// enforced by a stacked filesystem such as [`OverlayFs`].
+    fn is_locked_base_handle(&self, _handle: &Handle) -> bool {
+        false
+    }
+    /// Locked base paths relative to `handle` enforced beneath `handle` by a stacked filesystem
+    /// such as [`OverlayFs`]. Defaults to empty for non-stacking filesystems.
+    fn locked_base_paths_under(&self, _handle: &Handle) -> Vec<String> {
+        Vec::new()
+    }
     fn root(&self) -> Handle;
 
     fn lookup<'a>(&'a self, cred: &'a Cred, dir: &'a Handle, name: &'a str)

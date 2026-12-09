@@ -683,26 +683,13 @@ pub fn open_from_reader<R: Read + Seek>(
         .ok_or_else(|| Luks2Error::InvalidHeader("no crypt segment present".into()))?;
 
     // Order active `luks2` keyslots: `prefer` (2) first, then `normal` (1)/absent, skipping `ignore` (0).
-    let mut candidate_ids: Vec<(u8, u64, &str)> = Vec::new();
-    for (id, ks) in &active.metadata.keyslots {
-        if ks.slot_type != "luks2" {
-            continue;
-        }
-        let prio_rank = match ks.priority {
-            Some(KeyslotPriority::Prefer) => 0u8,
-            Some(KeyslotPriority::Normal) | None => 1u8,
-            Some(KeyslotPriority::Ignore) => continue,
-        };
-        let numeric_id = id.parse::<u64>().unwrap_or(u64::MAX);
-        candidate_ids.push((prio_rank, numeric_id, id.as_str()));
-    }
-    candidate_ids.sort();
+    let candidate_ids = ordered_candidate_keyslot_ids(&active.metadata);
 
     let mut budget = KdfUnlockBudget::new(*limits);
     let mut limit_error: Option<Luks2Error> = None;
     let mut unsupported_error: Option<Luks2Error> = None;
 
-    for (_, _, slot_id) in candidate_ids {
+    for slot_id in candidate_ids {
         let ks = &active.metadata.keyslots[slot_id];
         let Some(digest) =
             find_digest_for_keyslot_and_segment(&active.metadata, slot_id, primary_segment_id)
@@ -975,9 +962,9 @@ pub fn change_passphrase_with_limits<IO: Read + Write + Seek>(
     let key_size = unlocked.volume_key.len();
     let new_area_size = aligned_keyslot_area_size(key_size, DEFAULT_AF_STRIPES)?;
     let new_slot_id = allocate_free_keyslot_id(old_meta)?;
-    let new_area_offset = allocate_free_keyslot_area(active_bin, old_meta, new_area_size)?;
 
-    // Generate fresh KDF salt and encrypt the AF-split volume key in Zeroizing buffers.
+    // Generate fresh KDF salt and build replacement metadata in memory before allocating disk
+    // space or touching disk, verifying `new_slot_id` remains reachable within `limits`.
     let mut new_kdf_salt = Zeroizing::new([0u8; DEFAULT_SALT_LEN]);
     fill_random(&mut *new_kdf_salt)?;
 
@@ -991,7 +978,7 @@ pub fn change_passphrase_with_limits<IO: Read + Write + Seek>(
             af: Some(default_luks1_af()),
             area: KeyslotArea {
                 area_type: "raw".to_string(),
-                offset: new_area_offset,
+                offset: 0,
                 size: new_area_size,
                 encryption: Some(CIPHER_AES_XTS_PLAIN64.to_string()),
                 key_size: Some(key_size),
@@ -1016,6 +1003,20 @@ pub fn change_passphrase_with_limits<IO: Read + Write + Seek>(
             }
         }
         dig.keyslots = remapped;
+    }
+
+    // R3-H1: Verify `new_slot_id` stays reachable within `limits` BEFORE allocating/writing!
+    verify_keyslots_reachable_within_limits(
+        &new_meta,
+        primary_segment_id,
+        &[new_slot_id.as_str()],
+        limits,
+        false,
+    )?;
+
+    let new_area_offset = allocate_free_keyslot_area(active_bin, old_meta, new_area_size)?;
+    if let Some(ks) = new_meta.keyslots.get_mut(&new_slot_id) {
+        ks.area.offset = new_area_offset;
     }
 
     // Remap every LUKS2 token's `"keyslots"` array from `old_slot_id` to `new_slot_id` inside
@@ -1146,10 +1147,21 @@ pub fn add_passphrase_keyslot_with_limits<IO: Read + Write + Seek>(
         )));
     }
 
+    // R3-H1: Fail closed BEFORE allocating or writing anything if adding a new active keyslot
+    // would exceed `limits.max_keyslots_tried` (or leave `old_slot_id`/`new_slot_id` unreachable).
+    let active_non_ignore_after_add = ordered_candidate_keyslot_ids(old_meta)
+        .len()
+        .saturating_add(1);
+    if active_non_ignore_after_add > limits.max_keyslots_tried {
+        return Err(Luks2Error::KdfLimitExceeded(format!(
+            "adding keyslot would leave {active_non_ignore_after_add} active non-Ignore keyslots, exceeding max_keyslots_tried ({})",
+            limits.max_keyslots_tried
+        )));
+    }
+
     let key_size = unlocked.volume_key.len();
     let new_area_size = aligned_keyslot_area_size(key_size, DEFAULT_AF_STRIPES)?;
     let new_slot_id = allocate_free_keyslot_id(old_meta)?;
-    let new_area_offset = allocate_free_keyslot_area(active_bin, old_meta, new_area_size)?;
 
     let mut new_kdf_salt = Zeroizing::new([0u8; DEFAULT_SALT_LEN]);
     fill_random(&mut *new_kdf_salt)?;
@@ -1163,7 +1175,7 @@ pub fn add_passphrase_keyslot_with_limits<IO: Read + Write + Seek>(
             af: Some(default_luks1_af()),
             area: KeyslotArea {
                 area_type: "raw".to_string(),
-                offset: new_area_offset,
+                offset: 0,
                 size: new_area_size,
                 encryption: Some(CIPHER_AES_XTS_PLAIN64.to_string()),
                 key_size: Some(key_size),
@@ -1180,6 +1192,22 @@ pub fn add_passphrase_keyslot_with_limits<IO: Read + Write + Seek>(
         {
             dig.keyslots.push(new_slot_id.clone());
         }
+    }
+
+    // R3-H1: Verify BOTH `old_slot_id` and `new_slot_id` remain reachable within `limits`
+    // (including `max_keyslots_tried` and cumulative Argon2/PBKDF2 unlock budgets) BEFORE
+    // allocating a raw keyslot area or writing anything to disk!
+    verify_keyslots_reachable_within_limits(
+        &new_meta,
+        primary_segment_id,
+        &[old_slot_id, new_slot_id.as_str()],
+        limits,
+        true,
+    )?;
+
+    let new_area_offset = allocate_free_keyslot_area(active_bin, old_meta, new_area_size)?;
+    if let Some(ks) = new_meta.keyslots.get_mut(&new_slot_id) {
+        ks.area.offset = new_area_offset;
     }
 
     // Add `new_slot_id` to any token keyslot array referencing `old_slot_id` while keeping `old_slot_id`.
@@ -1232,8 +1260,8 @@ pub fn add_passphrase_keyslot_with_limits<IO: Read + Write + Seek>(
 /// Fails closed BEFORE touching disk if:
 /// - `token_id` and `token_value` are not both `Some` or both `None`,
 /// - `kill_slot_id` does not exist in active metadata,
-/// - killing `kill_slot_id` would leave zero other active `"luks2"` keyslots bound to the primary
-///   segment digest, or
+/// - killing `kill_slot_id` would leave zero other non-`Ignore` active `"luks2"` keyslots bound
+///   to the primary segment digest (`R3-M16`), or
 /// - `token_value` is invalid or references `kill_slot_id`.
 pub fn kill_keyslot_and_put_token<IO: Read + Write + Seek>(
     io: &mut IO,
@@ -1284,15 +1312,15 @@ pub fn kill_keyslot_and_put_token<IO: Read + Write + Seek>(
         dig.segments.iter().any(|s| s == primary_segment_id)
             && dig.keyslots.iter().any(|ks_id| {
                 ks_id != kill_slot_id
-                    && old_meta
-                        .keyslots
-                        .get(ks_id)
-                        .is_some_and(|ks| ks.slot_type == "luks2")
+                    && old_meta.keyslots.get(ks_id).is_some_and(|ks| {
+                        ks.slot_type == "luks2"
+                            && ks.priority != Some(KeyslotPriority::Ignore)
+                    })
             })
     });
     if !has_other_active_slot {
         return Err(Luks2Error::InvalidArgument(format!(
-            "cannot kill keyslot '{kill_slot_id}': no other active LUKS2 keyslot remains in primary digest"
+            "cannot kill keyslot '{kill_slot_id}': no other non-Ignore active LUKS2 keyslot remains in primary digest"
         )));
     }
 
@@ -1465,6 +1493,131 @@ fn serialize_metadata_checked(
     }
     validate_json_no_duplicate_keys(&raw_json)?;
     Ok(raw_json)
+}
+
+/// Order active `"luks2"` keyslots in exact [`open_from_reader`] evaluation precedence:
+/// `prefer` (2) first, then `normal` (1)/absent, skipping `ignore` (0), tie-broken by numeric ID.
+fn ordered_candidate_keyslot_ids(metadata: &Luks2Metadata) -> Vec<&str> {
+    let mut candidate_ids: Vec<(u8, u64, &str)> = Vec::new();
+    for (id, ks) in &metadata.keyslots {
+        if ks.slot_type != "luks2" {
+            continue;
+        }
+        let prio_rank = match ks.priority {
+            Some(KeyslotPriority::Prefer) => 0u8,
+            Some(KeyslotPriority::Normal) | None => 1u8,
+            Some(KeyslotPriority::Ignore) => continue,
+        };
+        let numeric_id = id.parse::<u64>().unwrap_or(u64::MAX);
+        candidate_ids.push((prio_rank, numeric_id, id.as_str()));
+    }
+    candidate_ids.sort();
+    candidate_ids.into_iter().map(|(_, _, id)| id).collect()
+}
+
+/// Simulate [`open_from_reader`]'s exact slot evaluation order and [`KdfUnlockBudget`] reservation
+/// to guarantee every slot in `required_slot_ids` remains reachable within `limits` (`R3-H1`).
+fn verify_keyslots_reachable_within_limits(
+    metadata: &Luks2Metadata,
+    primary_segment_id: &str,
+    required_slot_ids: &[&str],
+    limits: &KdfLimits,
+    require_total_within_budget: bool,
+) -> Result<(), Luks2Error> {
+    let candidate_ids = ordered_candidate_keyslot_ids(metadata);
+    if require_total_within_budget && candidate_ids.len() > limits.max_keyslots_tried {
+        return Err(Luks2Error::KdfLimitExceeded(format!(
+            "adding keyslot would leave {} active non-Ignore keyslots, exceeding max_keyslots_tried ({})",
+            candidate_ids.len(),
+            limits.max_keyslots_tried
+        )));
+    }
+
+    let mut budget = KdfUnlockBudget::new(*limits);
+    let mut reached = vec![false; required_slot_ids.len()];
+
+    for slot_id in candidate_ids {
+        let req_idx = required_slot_ids.iter().position(|&id| id == slot_id);
+        let ks = &metadata.keyslots[slot_id];
+        let Some(digest) =
+            find_digest_for_keyslot_and_segment(metadata, slot_id, primary_segment_id)
+        else {
+            if req_idx.is_some() {
+                return Err(Luks2Error::InvalidHeader(format!(
+                    "keyslot '{slot_id}' is not bound to primary segment '{primary_segment_id}'"
+                )));
+            }
+            continue;
+        };
+        if digest.digest_type != "pbkdf2" {
+            if req_idx.is_some() {
+                return Err(Luks2Error::Unsupported(format!(
+                    "unsupported digest type '{}' on keyslot {slot_id}",
+                    digest.digest_type
+                )));
+            }
+            continue;
+        }
+        if let Err(err) = validate_pbkdf2_hash(&digest.hash) {
+            if req_idx.is_some() {
+                return Err(err);
+            }
+            continue;
+        }
+        if let Err(err) = validate_keyslot_support(slot_id, ks) {
+            match err {
+                Luks2Error::Unsupported(msg) => {
+                    if req_idx.is_some() {
+                        return Err(Luks2Error::Unsupported(msg));
+                    }
+                    continue;
+                }
+                other => return Err(other),
+            }
+        }
+        let kdf = ks.kdf.as_ref().ok_or_else(|| {
+            Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing kdf"))
+        })?;
+        let kdf_params = kdf.params();
+        match budget.try_reserve(&kdf_params, digest.iterations) {
+            Ok(()) => {
+                if let Some(idx) = req_idx {
+                    reached[idx] = true;
+                    if reached.iter().all(|&r| r) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(Luks2Error::Unsupported(msg)) => {
+                if req_idx.is_some() {
+                    return Err(Luks2Error::Unsupported(msg));
+                }
+                continue;
+            }
+            Err(Luks2Error::KdfLimitExceeded(msg)) => {
+                if req_idx.is_some() {
+                    return Err(Luks2Error::KdfLimitExceeded(format!(
+                        "keyslot '{slot_id}' unreachable within unlock KDF budget: {msg}"
+                    )));
+                }
+                if budget.keyslots_exhausted() {
+                    break;
+                }
+                continue;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    for (idx, &is_reached) in reached.iter().enumerate() {
+        if !is_reached {
+            return Err(Luks2Error::KdfLimitExceeded(format!(
+                "keyslot '{}' unreachable within max_keyslots_tried ({}) and unlock KDF limits",
+                required_slot_ids[idx], limits.max_keyslots_tried
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn allocate_free_keyslot_id(metadata: &Luks2Metadata) -> Result<String, Luks2Error> {
@@ -3434,5 +3587,200 @@ mod tests {
             header::validate_header_structure(&loaded.active.binary, &bad_meta),
             Err(Luks2Error::InvalidHeader(_))
         ));
+    }
+
+    #[test]
+    fn r3_h1_rotation_respects_max_keyslots_tried_boundary_without_modifying_disk() {
+        let dev_size = 8 * 1024 * 1024u64;
+        let mut backing = Cursor::new(vec![0u8; dev_size as usize]);
+        let mut opts = fast_pbkdf2_opts(dev_size);
+        opts.keyslots_size = Some(4 * 1024 * 1024);
+        opts.data_offset = Some(4 * 1024 * 1024 + 32 * 1024);
+        let formatted = format_to_writer(&mut backing, b"pw-0", &opts).unwrap();
+
+        let kdf_fast = KdfParams::Pbkdf2 {
+            hash: "sha512".into(),
+            iterations: 1_000,
+        };
+        let limits = KdfLimits::default();
+        assert_eq!(limits.max_keyslots_tried, 8);
+
+        // Grow container from 1 active slot ("0") to 7 active slots ("0".."6"):
+        // each call stays <= 8 active slots and succeeds!
+        for i in 1..=6 {
+            let pw = format!("pw-{i}");
+            let (old_id, new_id) = add_passphrase_keyslot_with_limits(
+                &mut backing,
+                b"pw-0",
+                pw.as_bytes(),
+                &kdf_fast,
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(old_id, "0");
+            assert_eq!(new_id, i.to_string());
+        }
+
+        // 7-slot -> 8-slot transition (`0..=6` + `"7"` = 8 <= max_keyslots_tried) MUST SUCCEED
+        // and leave BOTH slot `"0"` and slot `"7"` unlockable under `limits`!
+        let (old_id, new_id) = add_passphrase_keyslot_with_limits(
+            &mut backing,
+            b"pw-0",
+            b"pw-7",
+            &kdf_fast,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(old_id, "0");
+        assert_eq!(new_id, "7");
+        let u0 = open_from_reader(&mut backing, b"pw-0", &limits).unwrap();
+        let u7 = open_from_reader(&mut backing, b"pw-7", &limits).unwrap();
+        assert_eq!(u0.keyslot_id, "0");
+        assert_eq!(u7.keyslot_id, "7");
+        assert_eq!(u7.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+
+        // 8-slot boundary (`0..=7`): adding a 9th active slot `"8"` would exceed
+        // `limits.max_keyslots_tried` (8) -> MUST return `KdfLimitExceeded` WITHOUT touching disk!
+        let snapshot_8 = backing.get_ref().clone();
+        assert!(matches!(
+            add_passphrase_keyslot_with_limits(
+                &mut backing,
+                b"pw-0",
+                b"pw-8",
+                &kdf_fast,
+                &limits,
+            ),
+            Err(Luks2Error::KdfLimitExceeded(_))
+        ));
+        assert_eq!(
+            backing.get_ref(),
+            &snapshot_8,
+            "rejected 8-slot rotation must leave container byte-for-byte untouched"
+        );
+
+        // Marking slot `"7"` as `KeyslotPriority::Ignore` reduces active non-Ignore slots to 7:
+        // now adding `"8"` yields 8 active non-Ignore slots (`0..=6, 8`) <= 8 and MUST succeed!
+        let loaded = load_headers(&mut backing).unwrap();
+        let mut meta_with_ignore = loaded.active.metadata.clone();
+        meta_with_ignore.keyslots.get_mut("7").unwrap().priority = Some(KeyslotPriority::Ignore);
+        commit_dual_headers(&mut backing, &loaded.active.binary, &meta_with_ignore).unwrap();
+
+        let (old_id2, new_id2) = add_passphrase_keyslot_with_limits(
+            &mut backing,
+            b"pw-0",
+            b"pw-8-ok",
+            &kdf_fast,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(old_id2, "0");
+        assert_eq!(new_id2, "8");
+        let u8 = open_from_reader(&mut backing, b"pw-8-ok", &limits).unwrap();
+        assert_eq!(u8.keyslot_id, "8");
+        assert_eq!(u8.volume_key.as_bytes(), formatted.volume_key.as_bytes());
+
+        // 9 active non-Ignore slots (`0..=8`, by flipping `"7"` back to `Normal`):
+        // BOTH `add_passphrase_keyslot_with_limits` AND `change_passphrase_with_limits` MUST
+        // reject rotating slot `"0"` (which would allocate `"9"`, unreachable at position 9 > 8)
+        // with `KdfLimitExceeded` and zero disk writes!
+        let loaded9 = load_headers(&mut backing).unwrap();
+        let mut meta9 = loaded9.active.metadata.clone();
+        meta9.keyslots.get_mut("7").unwrap().priority = Some(KeyslotPriority::Normal);
+        commit_dual_headers(&mut backing, &loaded9.active.binary, &meta9).unwrap();
+
+        let snapshot_9 = backing.get_ref().clone();
+        assert!(matches!(
+            add_passphrase_keyslot_with_limits(
+                &mut backing,
+                b"pw-0",
+                b"pw-9-fail",
+                &kdf_fast,
+                &limits,
+            ),
+            Err(Luks2Error::KdfLimitExceeded(_))
+        ));
+        assert!(matches!(
+            change_passphrase_with_limits(
+                &mut backing,
+                b"pw-0",
+                b"pw-9-fail",
+                &kdf_fast,
+                &limits,
+            ),
+            Err(Luks2Error::KdfLimitExceeded(_))
+        ));
+        assert_eq!(
+            backing.get_ref(),
+            &snapshot_9,
+            "rejected 9-slot rotations must leave container byte-for-byte untouched"
+        );
+
+        // Cumulative KDF budget guard: even with only 2 active slots, if `new_slot` would exceed
+        // `max_total_pbkdf2_iterations` when evaluated after existing slots, fail closed cleanly!
+        let mut small_backing = Cursor::new(vec![0u8; 4 * 1024 * 1024]);
+        let small_opts = fast_pbkdf2_opts(4 * 1024 * 1024);
+        format_to_writer(&mut small_backing, b"pw-a", &small_opts).unwrap();
+        let tight_limits = KdfLimits {
+            max_total_pbkdf2_iterations: 2_500, // slot 0 uses 1000+1000=2000; adding slot 1 needs 4000 > 2500
+            ..KdfLimits::default()
+        };
+        let snap_small = small_backing.get_ref().clone();
+        assert!(matches!(
+            add_passphrase_keyslot_with_limits(
+                &mut small_backing,
+                b"pw-a",
+                b"pw-b",
+                &kdf_fast,
+                &tight_limits,
+            ),
+            Err(Luks2Error::KdfLimitExceeded(_))
+        ));
+        assert_eq!(small_backing.get_ref(), &snap_small);
+    }
+
+    #[test]
+    fn r3_m16_kill_keyslot_rejects_ignore_only_survivor_without_modifying_disk() {
+        let mut backing = Cursor::new(vec![0u8; 4 * 1024 * 1024]);
+        let opts = fast_pbkdf2_opts(4 * 1024 * 1024);
+        format_to_writer(&mut backing, b"pw-active", &opts).unwrap();
+
+        let kdf_fast = KdfParams::Pbkdf2 {
+            hash: "sha512".into(),
+            iterations: 1_000,
+        };
+        let limits = KdfLimits::default();
+        let (slot0, slot1) = add_passphrase_keyslot_with_limits(
+            &mut backing,
+            b"pw-active",
+            b"pw-ignored",
+            &kdf_fast,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(slot0, "0");
+        assert_eq!(slot1, "1");
+
+        // Mark slot `"1"` as `KeyslotPriority::Ignore` so `"0"` is the ONLY non-Ignore slot!
+        let loaded = load_headers(&mut backing).unwrap();
+        let mut meta = loaded.active.metadata.clone();
+        meta.keyslots.get_mut("1").unwrap().priority = Some(KeyslotPriority::Ignore);
+        commit_dual_headers(&mut backing, &loaded.active.binary, &meta).unwrap();
+
+        // Killing the last non-Ignore keyslot (`"0"`) MUST be rejected without modifying disk!
+        let snapshot = backing.get_ref().clone();
+        assert!(matches!(
+            kill_keyslot_and_put_token(&mut backing, "0", None, None),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            backing.get_ref(),
+            &snapshot,
+            "rejected kill_keyslot_and_put_token must not modify disk"
+        );
+
+        // Killing the `Ignore` slot (`"1"`) while non-Ignore slot `"0"` survives MUST succeed!
+        kill_keyslot_and_put_token(&mut backing, "1", None, None).unwrap();
+        let unlocked = open_from_reader(&mut backing, b"pw-active", &limits).unwrap();
+        assert_eq!(unlocked.keyslot_id, "0");
     }
 }

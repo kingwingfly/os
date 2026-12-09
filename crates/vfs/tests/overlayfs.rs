@@ -1738,12 +1738,36 @@ fn vfs_mount_overlay_from_options_pins_no_symlinks_tmpfs_only_and_locked_ro() {
     assert_eq!(run(vfs.umount2(1, "/base", 0)), Err(Errno::EBUSY));
     assert_eq!(run(vfs.umount2(1, "/ext", 0)), Err(Errno::EBUSY));
 
-    // Mount RW overlay on `/etc`: automatically locks `/os-release` from base!
+    // R3-B1: Attempting to mount an overlay onto `/etc` with a spoofed bottom layer (`/base` != `/etc`)
+    // MUST fail with `EPERM`, even in volatile mode!
+    assert_eq!(
+        run(vfs.mount_overlay_from_options(
+            1,
+            "/etc",
+            0,
+            "lowerdir=/ext:/base,upperdir=/run/upper,workdir=/run/work",
+        )),
+        Err(Errno::EPERM)
+    );
+
+    // Seed true base `/etc/os-release` and mount RW overlay on `/etc` keeping `/etc` as bottom lowerdir:
+    // automatically locks `/os-release` from the true underlying `/etc` (ignoring `/ext/os-release`)!
+    let f_etc_osr = run(vfs.openat(
+        1,
+        StartAnchor::Root,
+        "/etc/os-release",
+        O_WRONLY | O_CREAT | O_TRUNC,
+        0o644,
+    ))
+    .unwrap();
+    run(vfs.write(1, f_etc_osr, b"BASE")).unwrap();
+    run(vfs.close(1, f_etc_osr)).unwrap();
+
     run(vfs.mount_overlay_from_options(
         1,
         "/etc",
         0,
-        "lowerdir=/ext:/base,upperdir=/run/upper,workdir=/run/work",
+        "lowerdir=/ext:/etc,upperdir=/run/upper,workdir=/run/work",
     ))
     .unwrap();
     let fd_osr = run(vfs.openat(1, StartAnchor::Root, "/etc/os-release", O_RDONLY, 0)).unwrap();
@@ -1914,10 +1938,16 @@ fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() 
         "/run",
         "/tmp",
         "/etc",
+        "/etc/os",
+        "/etc/os/homed-keys",
         "/usr",
+        "/usr/lib",
         "/sysroot",
         "/sysroot/etc",
+        "/sysroot/etc/os",
+        "/sysroot/etc/os/homed-keys",
         "/sysroot/usr",
+        "/sysroot/usr/lib",
     ] {
         run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
     }
@@ -1935,12 +1965,20 @@ fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() 
         run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
     }
     for (path, body) in [
-        ("/base_etc/os-release", b"ID=os\n" as &[u8]),
-        ("/base_etc/initrd-release", b"INITRD=1\n"),
-        ("/base_etc/os-trust", b"TRUST=1\n"),
-        ("/base_etc/mutable.conf", b"v=1\n"),
-        ("/base_usr/lib/os-release", b"USR_OS=1\n"),
-        ("/base_usr/lib/initrd-release", b"USR_INITRD=1\n"),
+        ("/etc/os-release", b"ID=os\n" as &[u8]),
+        ("/etc/initrd-release", b"INITRD=1\n"),
+        ("/etc/os-trust", b"TRUST=1\n"),
+        ("/etc/mutable.conf", b"v=1\n"),
+        ("/etc/os/homed-keys/local.json", b"{}"),
+        ("/sysroot/etc/os-release", b"ID=os\n"),
+        ("/sysroot/etc/initrd-release", b"INITRD=1\n"),
+        ("/sysroot/etc/os-trust", b"TRUST=1\n"),
+        ("/sysroot/etc/mutable.conf", b"v=1\n"),
+        ("/sysroot/etc/os/homed-keys/local.json", b"{}"),
+        ("/sysroot/usr/lib/os-release", b"USR_OS=1\n"),
+        ("/sysroot/usr/lib/initrd-release", b"USR_INITRD=1\n"),
+        ("/base_etc/os-release", b"ID=fake\n"),
+        ("/base_usr/lib/os-release", b"USR_FAKE=1\n"),
     ] {
         let fd = run(vfs.openat(
             1,
@@ -1953,26 +1991,24 @@ fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() 
         run(vfs.write(1, fd, body)).unwrap();
         run(vfs.close(1, fd)).unwrap();
     }
-    run(vfs.mkdirat(1, StartAnchor::Root, "/base_etc/os", 0o755)).unwrap();
-    run(vfs.mkdirat(1, StartAnchor::Root, "/base_etc/os/homed-keys", 0o755)).unwrap();
-    let kfd = run(vfs.openat(
-        1,
-        StartAnchor::Root,
-        "/base_etc/os/homed-keys/local.json",
-        O_CREAT | O_WRONLY | O_TRUNC,
-        0o644,
-    ))
-    .unwrap();
-    run(vfs.write(1, kfd, b"{}")).unwrap();
-    run(vfs.close(1, kfd)).unwrap();
 
-    // 1. Relative target `"."` from `cwd = /etc` MUST lock `/etc` protected base paths!
+    // 1. Relative target `"."` from `cwd = /etc`: mismatched bottom `/base_etc` MUST fail EPERM,
+    //    while matching bottom `/etc` succeeds and locks `/etc` protected base paths!
     run(vfs.chdir(1, "/etc")).unwrap();
+    assert_eq!(
+        run(vfs.mount_overlay_from_options(
+            1,
+            ".",
+            0,
+            "lowerdir=/base_etc,upperdir=/run/u1,workdir=/run/w1",
+        )),
+        Err(Errno::EPERM)
+    );
     run(vfs.mount_overlay_from_options(
         1,
         ".",
         0,
-        "lowerdir=/base_etc,upperdir=/run/u1,workdir=/run/w1",
+        "lowerdir=/etc,upperdir=/run/u1,workdir=/run/w1",
     ))
     .unwrap();
     for locked in [
@@ -2000,11 +2036,20 @@ fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() 
 
     // 2. Relative target `"../etc"` from `cwd = /tmp` MUST lock `/etc` protected base paths!
     run(vfs.chdir(1, "/tmp")).unwrap();
+    assert_eq!(
+        run(vfs.mount_overlay_from_options(
+            1,
+            "../etc",
+            0,
+            "lowerdir=/base_etc,upperdir=/run/u2,workdir=/run/w2",
+        )),
+        Err(Errno::EPERM)
+    );
     run(vfs.mount_overlay_from_options(
         1,
         "../etc",
         0,
-        "lowerdir=/base_etc,upperdir=/run/u2,workdir=/run/w2",
+        "lowerdir=/etc,upperdir=/run/u2,workdir=/run/w2",
     ))
     .unwrap();
     assert_eq!(
@@ -2018,12 +2063,22 @@ fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() 
     run(vfs.chdir(1, "/")).unwrap();
     run(vfs.umount2(1, "/etc", 0)).unwrap();
 
-    // 3. Stage 1 `/sysroot/etc` mount (both absolute and relative) MUST lock protected base paths!
+    // 3. Stage 1 `/sysroot/etc` mount (both absolute and relative) MUST require bottom `/sysroot/etc`
+    //    and lock protected base paths!
+    assert_eq!(
+        run(vfs.mount_overlay_from_options(
+            1,
+            "/sysroot/etc",
+            0,
+            "lowerdir=/base_etc,upperdir=/run/u3,workdir=/run/w3",
+        )),
+        Err(Errno::EPERM)
+    );
     run(vfs.mount_overlay_from_options(
         1,
         "/sysroot/etc",
         0,
-        "lowerdir=/base_etc,upperdir=/run/u3,workdir=/run/w3",
+        "lowerdir=/sysroot/etc,upperdir=/run/u3,workdir=/run/w3",
     ))
     .unwrap();
     for locked in [
@@ -2040,13 +2095,23 @@ fn mount_overlay_canonicalizes_relative_targets_and_locks_sysroot_etc_and_usr() 
     }
     run(vfs.umount2(1, "/sysroot/etc", 0)).unwrap();
 
-    // 4. Relative target `"usr"` from `cwd = /sysroot` MUST lock `/lib/os-release` and `/lib/initrd-release`!
+    // 4. Relative target `"usr"` from `cwd = /sysroot` MUST require bottom `/sysroot/usr`
+    //    and lock `/lib/os-release` and `/lib/initrd-release`!
     run(vfs.chdir(1, "/sysroot")).unwrap();
+    assert_eq!(
+        run(vfs.mount_overlay_from_options(
+            1,
+            "usr",
+            0,
+            "lowerdir=/base_usr,upperdir=/run/u4,workdir=/run/w4",
+        )),
+        Err(Errno::EPERM)
+    );
     run(vfs.mount_overlay_from_options(
         1,
         "usr",
         0,
-        "lowerdir=/base_usr,upperdir=/run/u4,workdir=/run/w4",
+        "lowerdir=/sysroot/usr,upperdir=/run/u4,workdir=/run/w4",
     ))
     .unwrap();
     assert_eq!(
@@ -3048,6 +3113,619 @@ fn overlay_m5_m6_m11_l1_guards_hold() {
         assert_eq!(
             run(os_vfs::overlayfs::handles_overlap(&cyc, &h1, &h2)),
             Err(Errno::ELOOP)
+        );
+    }
+}
+
+#[test]
+fn r3_b1_overlay_bottom_layer_identity_enforced_on_locked_ancestors_and_stacked_overlays() {
+    use os_vfs::{FsType, MountBacking, MountFlags};
+
+    let vfs = boot_vfs_with_root();
+    assert!(!vfs.volatile_overlay_allowed());
+
+    for dir in [
+        "/etc",
+        "/etc/os",
+        "/etc/os/homed-keys",
+        "/usr",
+        "/usr/lib",
+        "/sysroot",
+        "/sysroot/etc",
+        "/sysroot/etc/os",
+        "/sysroot/etc/os/homed-keys",
+        "/sysroot/usr",
+        "/sysroot/usr/lib",
+        "/tmp",
+        "/tmp/fake_etc",
+        "/tmp/fake_usr",
+        "/tmp/ext1",
+        "/tmp/ext2",
+        "/mnt",
+        "/mnt/custom",
+    ] {
+        run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+    }
+
+    let write_vfs = |path: &str, body: &[u8]| {
+        let fd = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            path,
+            O_CREAT | O_WRONLY | O_TRUNC,
+            0o644,
+        ))
+        .unwrap();
+        run(vfs.write(1, fd, body)).unwrap();
+        run(vfs.close(1, fd)).unwrap();
+    };
+    let read_vfs = |path: &str| -> String {
+        let fd = run(vfs.openat(1, StartAnchor::Root, path, O_RDONLY, 0)).unwrap();
+        let mut buf = vec![0u8; 256];
+        let n = run(vfs.read(1, fd, &mut buf)).unwrap();
+        run(vfs.close(1, fd)).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+
+    write_vfs("/etc/os-release", b"REAL_ETC_OS\n");
+    write_vfs("/etc/os-trust", b"REAL_TRUST\n");
+    write_vfs("/etc/os/homed-keys/root.json", b"{\"real\":true}");
+    write_vfs("/usr/lib/os-release", b"REAL_USR_OS\n");
+    write_vfs("/sysroot/etc/os-release", b"REAL_SYSROOT_ETC\n");
+    write_vfs("/tmp/fake_etc/os-release", b"EVIL_FAKE\n");
+    write_vfs("/tmp/fake_etc/os-trust", b"EVIL_TRUST\n");
+    write_vfs("/tmp/ext1/os-release", b"SPOOF_EXT1\n");
+    write_vfs("/tmp/ext1/ext1.conf", b"ext1=ok\n");
+    write_vfs("/tmp/ext2/os-release", b"SPOOF_EXT2\n");
+    write_vfs("/tmp/ext2/ext2.conf", b"ext2=ok\n");
+
+    // 1. Fresh read-only `-t overlay` with caller-supplied mismatched bottom layer MUST fail EPERM
+    //    on all locked ancestors (`/etc`, `/usr`, `/usr/lib`, `/etc/os`, `/sysroot/etc`, `/`, aliases).
+    for (target, opts) in [
+        ("/etc", "lowerdir=/tmp/fake_etc"),
+        ("//etc", "lowerdir=/tmp/fake_etc"),
+        ("/etc/.", "lowerdir=/tmp/fake_etc"),
+        ("/etc", "lowerdir=/tmp/ext1:/tmp/fake_etc"),
+        ("/etc", "lowerdir=/etc:/tmp/fake_etc"),
+        ("/etc/os", "lowerdir=/tmp/fake_etc"),
+        ("/usr", "lowerdir=/tmp/fake_usr"),
+        ("/usr/lib", "lowerdir=/tmp/fake_usr"),
+        ("/sysroot/etc", "lowerdir=/tmp/fake_etc"),
+        ("/sysroot/usr", "lowerdir=/tmp/fake_usr"),
+        ("/", "lowerdir=/tmp/fake_etc"),
+    ] {
+        assert_eq!(
+            run(vfs.mount(1, "overlay", target, Some("overlay"), 0, Some(opts))),
+            Err(Errno::EPERM),
+            "mismatched bottom layer ({opts}) onto {target} must fail EPERM"
+        );
+    }
+
+    // 2. Legitimate RO extension overlay onto `/etc` whose bottom layer IS `/etc` succeeds,
+    //    exposes `/etc/ext1.conf`, and STILL resolves `/etc/os-release`, `/etc/os-trust`, and
+    //    `/etc/os/homed-keys/root.json` strictly from real `/etc` (ignoring `/tmp/ext1/os-release`).
+    run(vfs.mount(
+        1,
+        "overlay",
+        "/etc",
+        Some("overlay"),
+        0,
+        Some("lowerdir=/tmp/ext1:/etc"),
+    ))
+    .unwrap();
+    assert_eq!(read_vfs("/etc/os-release"), "REAL_ETC_OS\n");
+    assert_eq!(read_vfs("/etc/os-trust"), "REAL_TRUST\n");
+    assert_eq!(read_vfs("/etc/os/homed-keys/root.json"), "{\"real\":true}");
+    assert_eq!(read_vfs("/etc/ext1.conf"), "ext1=ok\n");
+
+    // 3. Stacking on top of an ALREADY-mounted OverlayFs at `/etc`:
+    //    - Mismatched bottom layer (`/tmp/fake_etc` or `/tmp/ext2`) MUST fail EPERM!
+    assert_eq!(
+        run(vfs.mount(
+            1,
+            "overlay",
+            "/etc",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/tmp/fake_etc"),
+        )),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        run(vfs.mount(
+            1,
+            "overlay",
+            "/etc",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/tmp/ext2:/tmp/fake_etc"),
+        )),
+        Err(Errno::EPERM)
+    );
+
+    //    - Legitimate stacked overlay (`lowerdir=/tmp/ext2:/etc`) SUCCEEDS and preserves the
+    //      original immutable base layer beneath BOTH overlays!
+    run(vfs.mount(
+        1,
+        "overlay",
+        "/etc",
+        Some("overlay"),
+        0,
+        Some("lowerdir=/tmp/ext2:/etc"),
+    ))
+    .unwrap();
+    assert_eq!(read_vfs("/etc/os-release"), "REAL_ETC_OS\n");
+    assert_eq!(read_vfs("/etc/os-trust"), "REAL_TRUST\n");
+    assert_eq!(read_vfs("/etc/ext1.conf"), "ext1=ok\n");
+    assert_eq!(read_vfs("/etc/ext2.conf"), "ext2=ok\n");
+    run(vfs.umount2(1, "/etc", 0)).unwrap();
+    run(vfs.umount2(1, "/etc", 0)).unwrap();
+
+    // 4. Legitimate Stage 1 `/sysroot/etc` overlay with bottom `/sysroot/etc` succeeds and locks base!
+    run(vfs.mount(
+        1,
+        "overlay",
+        "/sysroot/etc",
+        Some("overlay"),
+        0,
+        Some("lowerdir=/tmp/ext1:/sysroot/etc"),
+    ))
+    .unwrap();
+    assert_eq!(read_vfs("/sysroot/etc/os-release"), "REAL_SYSROOT_ETC\n");
+    assert_eq!(read_vfs("/sysroot/etc/ext1.conf"), "ext1=ok\n");
+    run(vfs.umount2(1, "/sysroot/etc", 0)).unwrap();
+
+    // 5. Custom OverlayFs carrying non-default `locked_base_paths` mounted at `/mnt/custom`:
+    //    mounting an overlay or tmpfs shadowing `/mnt/custom/secret/key` with a spoofed bottom
+    //    layer MUST fail EPERM, while stacking with `/mnt/custom` as bottom preserves `/secret/key`!
+    let custom_base = memfs("custom-locked-base");
+    let rc = root_cred();
+    let sec_dir = run(custom_base.mkdir(&rc, &custom_base.root(), "secret", 0o755))
+        .unwrap()
+        .handle;
+    write_file(&*custom_base, &sec_dir, "key", 0o644, b"ORIGINAL_SECRET");
+    let custom_ovl = Rc::new(
+        OverlayFs::new_ro(
+            vec![make_layer(&custom_base, custom_base.root(), "base")],
+            OverlayConfig {
+                locked_base_paths: vec!["/secret/key".into()],
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let ns = vfs.system_namespace();
+    let backing = Rc::new(MountBacking::new(custom_ovl, FsType::Overlay));
+    run(vfs.mount_on_namespace(
+        &ns,
+        &rc,
+        backing,
+        None,
+        "overlay",
+        "/mnt/custom",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+
+    assert_eq!(
+        run(vfs.mount(
+            1,
+            "overlay",
+            "/mnt/custom",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/tmp/fake_etc"),
+        )),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        run(vfs.mount(
+            1,
+            "overlay",
+            "/mnt/custom/secret",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/tmp/fake_etc"),
+        )),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        run(vfs.mount(1, "tmpfs", "/mnt/custom/secret", Some("tmpfs"), 0, None)),
+        Err(Errno::EPERM)
+    );
+
+    // Stacking a legitimate extension overlay on `/mnt/custom` inherits `/secret/key` lock!
+    run(vfs.mkdirat(1, StartAnchor::Root, "/tmp/ext1/secret", 0o755)).unwrap();
+    write_vfs("/tmp/ext1/secret/key", b"SPOOFED_SECRET");
+    run(vfs.mount(
+        1,
+        "overlay",
+        "/mnt/custom",
+        Some("overlay"),
+        0,
+        Some("lowerdir=/tmp/ext1:/mnt/custom"),
+    ))
+    .unwrap();
+    assert_eq!(read_vfs("/mnt/custom/secret/key"), "ORIGINAL_SECRET");
+    assert_eq!(read_vfs("/mnt/custom/ext1.conf"), "ext1=ok\n");
+    run(vfs.umount2(1, "/mnt/custom", 0)).unwrap();
+    run(vfs.umount2(1, "/mnt/custom", 0)).unwrap();
+}
+
+#[test]
+fn r3_m14_copy_up_of_cached_lower_hardlink_keeps_open_fd_lock_domain_unified() {
+    let rc = root_cred();
+
+    // Case 1: `fa` holds an exclusive Flock BEFORE `"a"` copies up while sibling `"b"` is cached.
+    {
+        let base = memfs("m14-base-1");
+        let (_ufs, upper) = make_upper("m14-upper-1");
+        let a_h = write_file(&*base, &base.root(), "a", 0o644, b"orig-hardlink");
+        run(base.link(&rc, &a_h, &base.root(), "b")).unwrap();
+
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            upper,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let ea = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let eb = run(ovl.lookup(&rc, &root, "b")).unwrap();
+        assert_eq!(ea.handle.node, eb.handle.node);
+
+        let ro = OpenOptions::from_flags(O_RDONLY).unwrap();
+        let rw = OpenOptions::from_flags(O_RDWR).unwrap();
+        let fa = run(ovl.open(&rc, &ea.handle, &ro)).unwrap();
+        let fb = run(ovl.open(&rc, &eb.handle, &ro)).unwrap();
+
+        // Hold exclusive flock on `fa` BEFORE copy-up.
+        run(ovl.try_lock(&fa, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)).unwrap();
+        assert_eq!(
+            run(ovl.try_lock(&fb, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN)
+        );
+
+        // Open `"a"` read-write -> triggers diverged copy-up of `"a"` while `"b"` stays lower.
+        let fa_rw = run(ovl.open(&rc, &ea.handle, &rw)).unwrap();
+        run(ovl.write_at(&fa_rw, b"NEW!", WriteAt::Offset(0))).unwrap();
+
+        // `fa` was redirected to upper AND its lock moved to `fa_rw`'s new upper inode:
+        // both `fa_rw` and a fresh open `fa_ro2` on `"a"` MUST see `fa`'s exclusive lock!
+        assert_eq!(
+            run(ovl.try_lock(&fa_rw, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN),
+            "fa_rw must share lock domain with redirected pre-copy-up fd fa"
+        );
+        let ea_fresh = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let fa_ro2 = run(ovl.open(&rc, &ea_fresh.handle, &ro)).unwrap();
+        assert_eq!(
+            run(ovl.try_lock(&fa_ro2, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN),
+            "fresh open of copied-up path must share lock domain with redirected fa"
+        );
+
+        // Sibling lower hardlink `"b"` diverged from `"a"` and can now lock independently.
+        run(ovl.try_lock(&fb, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)).unwrap();
+
+        // Unlocking `fa` releases the lock on the new upper inode -> `fa_rw` acquires it,
+        // and subsequent lock attempts from `fa` conflict with `fa_rw`!
+        run(ovl.unlock(&fa, LockFamily::Flock, LockRange::WHOLE)).unwrap();
+        run(ovl.try_lock(&fa_rw, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
+            .unwrap();
+        assert_eq!(
+            run(ovl.try_lock(&fa, LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN),
+            "redirected fa must conflict with locks acquired by fa_rw on the copied-up inode"
+        );
+
+        // `fa` reads mutated upper contents and stays valid even if `"a"` is unlinked while open.
+        run(ovl.unlink(&rc, &root, "a")).unwrap();
+        let mut buf = [0u8; 4];
+        let n = run(ovl.read_at(&fa, &mut buf, 0)).unwrap();
+        assert_eq!(&buf[..n], b"NEW!");
+
+        run(ovl.release(&fa_rw)).unwrap();
+        run(ovl.release(&fa_ro2)).unwrap();
+        run(ovl.release(&fa)).unwrap();
+        run(ovl.release(&fb)).unwrap();
+    }
+
+    // Case 2: POSIX advisory locks held across diverged copy-up stay unified with fresh opens.
+    {
+        let base = memfs("m14-base-2");
+        let (_ufs, upper) = make_upper("m14-upper-2");
+        let a_h = write_file(&*base, &base.root(), "a", 0o644, b"posix-hl");
+        run(base.link(&rc, &a_h, &base.root(), "b")).unwrap();
+
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            upper,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let ea = run(ovl.lookup(&rc, &root, "a")).unwrap();
+        let _eb = run(ovl.lookup(&rc, &root, "b")).unwrap();
+
+        let ro = OpenOptions::from_flags(O_RDONLY).unwrap();
+        let rw = OpenOptions::from_flags(O_RDWR).unwrap();
+        let fa = run(ovl.open(&rc, &ea.handle, &ro)).unwrap();
+        run(ovl.try_lock(&fa, LockFamily::Posix, LockKind::Shared, LockRange::WHOLE)).unwrap();
+
+        // Trigger diverged copy-up via `fa_rw`: `fa`'s POSIX shared lock must block `fa_rw` WRLCK!
+        let fa_rw = run(ovl.open(&rc, &ea.handle, &rw)).unwrap();
+        assert!(
+            run(ovl.test_lock(&fa_rw, LockKind::Exclusive, LockRange::WHOLE))
+                .unwrap()
+                .is_some(),
+            "test_lock on fa_rw must observe migrated POSIX shared lock held by fa"
+        );
+        assert_eq!(
+            run(ovl.try_lock(&fa_rw, LockFamily::Posix, LockKind::Exclusive, LockRange::WHOLE)),
+            Err(Errno::EAGAIN)
+        );
+        run(ovl.release(&fa)).unwrap();
+        run(ovl.try_lock(&fa_rw, LockFamily::Posix, LockKind::Exclusive, LockRange::WHOLE))
+            .unwrap();
+        run(ovl.release(&fa_rw)).unwrap();
+    }
+}
+
+#[test]
+fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
+    use abi::contract::FsCapabilities;
+    use abi::fs::{Conflict, DirEntry, Entry, Metadata, OpenRef, StatFs, Walked, Written};
+    use os_vfs::BoxFuture;
+    use std::cell::Cell;
+
+    struct DoubleFaultRenameFs {
+        inner: Rc<MemFs>,
+        fail_whiteout: Cell<bool>,
+        rename_calls: Cell<usize>,
+        fail_rename_at_call: Cell<Option<usize>>,
+    }
+
+    impl Filesystem for DoubleFaultRenameFs {
+        fn id(&self) -> &FsId { self.inner.id() }
+        fn capabilities(&self) -> FsCapabilities { self.inner.capabilities() }
+        fn root(&self) -> Handle { self.inner.root() }
+        fn lookup<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, Entry> {
+            self.inner.lookup(c, d, n)
+        }
+        fn walk<'a>(&'a self, c: &'a Cred, d: &'a Handle, ns: &'a [String]) -> BoxFuture<'a, Walked> {
+            self.inner.walk(c, d, ns)
+        }
+        fn parent<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Option<(Entry, String)>> {
+            self.inner.parent(c, h)
+        }
+        fn metadata<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Metadata> {
+            self.inner.metadata(c, h)
+        }
+        fn setattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, s: &'a SetAttr) -> BoxFuture<'a, Metadata> {
+            self.inner.setattr(c, h, s)
+        }
+        fn read_dir<'a>(&'a self, c: &'a Cred, d: &'a Handle) -> BoxFuture<'a, Vec<DirEntry>> {
+            self.inner.read_dir(c, d)
+        }
+        fn read_link<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, String> {
+            self.inner.read_link(c, h)
+        }
+        fn create<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16, o: &'a OpenOptions) -> BoxFuture<'a, (Entry, OpenRef)> {
+            self.inner.create(c, d, n, m, o)
+        }
+        fn mkdir<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16) -> BoxFuture<'a, Entry> {
+            self.inner.mkdir(c, d, n, m)
+        }
+        fn mknod<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16, r: &'a str) -> BoxFuture<'a, Entry> {
+            if self.fail_whiteout.get() && r == "0:0" {
+                return Box::pin(async { Err(Errno::ENOSPC) });
+            }
+            self.inner.mknod(c, d, n, m, r)
+        }
+        fn mksock<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, m: u16) -> BoxFuture<'a, Entry> {
+            self.inner.mksock(c, d, n, m)
+        }
+        fn symlink<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str, t: &'a str) -> BoxFuture<'a, Entry> {
+            self.inner.symlink(c, d, n, t)
+        }
+        fn link<'a>(&'a self, c: &'a Cred, t: &'a Handle, d: &'a Handle, n: &'a str) -> BoxFuture<'a, Entry> {
+            self.inner.link(c, t, d, n)
+        }
+        fn unlink<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.unlink(c, d, n)
+        }
+        fn rmdir<'a>(&'a self, c: &'a Cred, d: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.rmdir(c, d, n)
+        }
+        fn rename<'a>(&'a self, c: &'a Cred, fd: &'a Handle, f: &'a str, td: &'a Handle, t: &'a str, fl: RenameFlags) -> BoxFuture<'a, ()> {
+            let call = self.rename_calls.get() + 1;
+            self.rename_calls.set(call);
+            if self.fail_rename_at_call.get() == Some(call) {
+                return Box::pin(async { Err(Errno::EIO) });
+            }
+            self.inner.rename(c, fd, f, td, t, fl)
+        }
+        fn getxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str) -> BoxFuture<'a, Vec<u8>> {
+            self.inner.getxattr(c, h, n)
+        }
+        fn setxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str, v: &'a [u8], fl: XattrFlags) -> BoxFuture<'a, ()> {
+            self.inner.setxattr(c, h, n, v, fl)
+        }
+        fn listxattr<'a>(&'a self, c: &'a Cred, h: &'a Handle) -> BoxFuture<'a, Vec<String>> {
+            self.inner.listxattr(c, h)
+        }
+        fn removexattr<'a>(&'a self, c: &'a Cred, h: &'a Handle, n: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.removexattr(c, h, n)
+        }
+        fn statfs<'a>(&'a self, c: &'a Cred) -> BoxFuture<'a, StatFs> {
+            self.inner.statfs(c)
+        }
+        fn open<'a>(&'a self, c: &'a Cred, h: &'a Handle, o: &'a OpenOptions) -> BoxFuture<'a, OpenRef> {
+            self.inner.open(c, h, o)
+        }
+        fn open_metadata<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, Metadata> {
+            self.inner.open_metadata(o)
+        }
+        fn read_at<'a>(&'a self, o: &'a OpenRef, b: &'a mut [u8], off: u64) -> BoxFuture<'a, usize> {
+            self.inner.read_at(o, b, off)
+        }
+        fn write_at<'a>(&'a self, o: &'a OpenRef, b: &'a [u8], at: WriteAt) -> BoxFuture<'a, Written> {
+            self.inner.write_at(o, b, at)
+        }
+        fn set_len<'a>(&'a self, o: &'a OpenRef, sz: u64) -> BoxFuture<'a, ()> {
+            self.inner.set_len(o, sz)
+        }
+        fn sync_all<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, ()> {
+            self.inner.sync_all(o)
+        }
+        fn lock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, k: LockKind, r: LockRange) -> BoxFuture<'a, ()> {
+            self.inner.lock(o, f, k, r)
+        }
+        fn try_lock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, k: LockKind, r: LockRange) -> BoxFuture<'a, ()> {
+            self.inner.try_lock(o, f, k, r)
+        }
+        fn unlock<'a>(&'a self, o: &'a OpenRef, f: LockFamily, r: LockRange) -> BoxFuture<'a, ()> {
+            self.inner.unlock(o, f, r)
+        }
+        fn test_lock<'a>(&'a self, o: &'a OpenRef, k: LockKind, r: LockRange) -> BoxFuture<'a, Option<Conflict>> {
+            self.inner.test_lock(o, k, r)
+        }
+        fn release<'a>(&'a self, o: &'a OpenRef) -> BoxFuture<'a, ()> {
+            self.inner.release(o)
+        }
+    }
+
+    let rc = root_cred();
+
+    // 1. File rename double-fault: whiteout fails ENOSPC AND rollback `rename(dst -> src)` fails EIO!
+    //    - Must return `Err(Errno::EIO)` (surfacing double-fault, NOT silently returning ENOSPC).
+    //    - Must clean `parked_dst` from `work_root` (zero leaks).
+    //    - Must reconcile `OverlayState` cache so `dst_f` reflects moved `src_f` ("src-upper").
+    {
+        let base = memfs("m15-file-base");
+        write_file(&*base, &base.root(), "src_f", 0o644, b"src-lower");
+        let raw_upper = memfs("m15-file-upper");
+        let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
+            .unwrap()
+            .handle;
+        let work_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "work", 0o755))
+            .unwrap()
+            .handle;
+        write_file(&*raw_upper, &upper_root, "src_f", 0o644, b"src-upper");
+        write_file(&*raw_upper, &upper_root, "dst_f", 0o644, b"dst-upper");
+
+        let fault_fs = Rc::new(DoubleFaultRenameFs {
+            inner: raw_upper.clone(),
+            fail_whiteout: Cell::new(true),
+            rename_calls: Cell::new(0),
+            // Call 1 = park dst_f -> work; Call 2 = src_f -> dst_f; Call 3 = rollback dst_f -> src_f!
+            fail_rename_at_call: Cell::new(Some(3)),
+        });
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            OverlayUpper {
+                fs: fault_fs.clone(),
+                upper_root: upper_root.clone(),
+                work_root: work_root.clone(),
+            },
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let _ = run(ovl.lookup(&rc, &root, "src_f")).unwrap();
+        let _ = run(ovl.lookup(&rc, &root, "dst_f")).unwrap();
+
+        assert_eq!(
+            run(ovl.rename(&rc, &root, "src_f", &root, "dst_f", RenameFlags::empty())),
+            Err(Errno::EIO)
+        );
+        assert!(
+            run(raw_upper.read_dir(&rc, &work_root)).unwrap().is_empty(),
+            "double-fault rollback must not leak parked_dst in work_root"
+        );
+        assert_eq!(read_path_str(&ovl, &["dst_f"]), "src-upper");
+        assert_eq!(read_path_str(&ovl, &["src_f"]), "src-lower");
+    }
+
+    // 2. Directory rename double-fault: whiteout fails ENOSPC, rollback Step 1 succeeds,
+    //    rollback Step 2 (`work -> dst_d`) fails EIO!
+    //    - Must return `Err(Errno::EIO)`, clean `work_root`, and invalidate stale `dst_d` cache!
+    {
+        let base = memfs("m15-dir-base");
+        run(base.mkdir(&rc, &base.root(), "src_d", 0o755)).unwrap();
+        let raw_upper = memfs("m15-dir-upper");
+        let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
+            .unwrap()
+            .handle;
+        let work_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "work", 0o755))
+            .unwrap()
+            .handle;
+        let u_src_d = run(raw_upper.mkdir(&rc, &upper_root, "src_d", 0o755))
+            .unwrap()
+            .handle;
+        run(raw_upper.setxattr(
+            &rc,
+            &u_src_d,
+            OVERLAY_OPAQUE_XATTR,
+            b"y",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        write_file(&*raw_upper, &u_src_d, "inside.txt", 0o644, b"dir-body");
+        let _u_dst_d = run(raw_upper.mkdir(&rc, &upper_root, "dst_d", 0o755))
+            .unwrap()
+            .handle;
+
+        let fault_fs = Rc::new(DoubleFaultRenameFs {
+            inner: raw_upper.clone(),
+            fail_whiteout: Cell::new(true),
+            rename_calls: Cell::new(0),
+            // Call 1 = park dst_d -> work; Call 2 = src_d -> dst_d; Call 3 = rollback dst_d -> src_d;
+            // Call 4 = restore work -> dst_d (FAIL!).
+            fail_rename_at_call: Cell::new(Some(4)),
+        });
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            OverlayUpper {
+                fs: fault_fs.clone(),
+                upper_root: upper_root.clone(),
+                work_root: work_root.clone(),
+            },
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let _ = run(ovl.lookup(&rc, &root, "src_d")).unwrap();
+        let _ = run(ovl.lookup(&rc, &root, "dst_d")).unwrap();
+
+        assert_eq!(
+            run(ovl.rename(&rc, &root, "src_d", &root, "dst_d", RenameFlags::empty())),
+            Err(Errno::EIO)
+        );
+        assert!(
+            run(raw_upper.read_dir(&rc, &work_root)).unwrap().is_empty(),
+            "double-fault dir rollback must clean parked_dst from work_root"
+        );
+        assert_eq!(read_path_str(&ovl, &["src_d", "inside.txt"]), "dir-body");
+        assert_eq!(
+            run(ovl.lookup(&rc, &root, "dst_d")),
+            Err(Errno::ENOENT),
+            "stale cached dst_d must be invalidated after failed parked_dst restore"
         );
     }
 }
