@@ -2,14 +2,29 @@
 //! early `<entry>.extra.d/` -> `/.extra/` encrypted `/var`, and portable `systemd-homed` E2E suite.
 
 use super::common::{
-    ExecOpts, SuiteContext, VOLATILE_CMDLINE_QUERY, build_signed_confext,
-    enroll_local_publisher_pin, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, page_errno,
-    page_get_bytes, page_put, run_terminal, unique_suffix, wait_for_desktop_ready,
+    ExecOpts, LocalPublisherKey, POLL, READY, SuiteContext, VOLATILE_CMDLINE_QUERY,
+    build_signed_confext, enroll_local_publisher_pin, exec_cmd, exec_cmd_ok, exec_sh,
+    no_exceptions, page_errno, page_get_bytes, page_put, run_terminal, unique_suffix,
+    wait_for_desktop_ready,
 };
 use super::suites::Suite;
 use crate::cdp::{CdpError, Result};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use abi::fs::Timespec;
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use cowfs::archive_pack::{
+    CowPackEntry, CowPackEntryKind, CowPackOptions, pack_entries_to_cowpack_vec,
+};
+use os_image::{
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, CatalogDdiManifestV4, CatalogScope,
+    DdiKind, Detached, DualSignatureV4, ENCRYPTION_MODE_ENCRYPTED, SIGNING_DOMAIN_CATALOG_DDI_V4,
+    SIGNATURE_VERSION, catalog_ddi_v4_transcript,
+};
+use pqc_auth::publisher_key::{PublisherKeyBundle, sign_dual_with_publisher_bundle_ctx};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub fn suites() -> Vec<Suite> {
     vec![Suite {
@@ -37,6 +52,131 @@ fn ensure_eq<T: PartialEq + std::fmt::Debug>(got: T, want: T, label: &str) -> Re
 fn parse_json(raw: &str, label: &str) -> Result<Value> {
     serde_json::from_str(raw)
         .map_err(|e| fail(format!("{label}: invalid JSON ({e}): {raw:?}")))
+}
+
+/// Craft a cryptographically authentic dual-signed (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) `OSCOWA2\0`
+/// confext triad directly in Rust, bypassing `importctl`'s CLI build-time checks so we can verify
+/// that the **kernel** `/dev/ext-ctl` rejects forbidden protected-path overrides (Phase 4 R2 H22).
+fn craft_signed_protected_confext_triad(
+    pub_key: &LocalPublisherKey,
+    bundle_file_bytes: &[u8],
+    name: &str,
+    version: &str,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let bundle_doc: Value = serde_json::from_slice(bundle_file_bytes)
+        .map_err(|e| fail(format!("parse enrolled sign-key bundle: {e}")))?;
+    let raw_b64 = bundle_doc["offline_bundle_b64"]
+        .as_str()
+        .ok_or_else(|| fail("enrolled sign-key bundle missing offline_bundle_b64"))?;
+    let raw_bundle = URL_SAFE_NO_PAD
+        .decode(raw_b64.as_bytes())
+        .map_err(|e| fail(format!("decode offline_bundle_b64: {e}")))?;
+    let bundle = PublisherKeyBundle::from_bytes(&raw_bundle)
+        .map_err(|e| fail(format!("parse PublisherKeyBundle: {e}")))?;
+
+    let zero = Timespec { sec: 0, nsec: 0 };
+    let entries = vec![
+        CowPackEntry {
+            path: "etc".into(),
+            kind: CowPackEntryKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        },
+        CowPackEntry {
+            path: "etc/extension-release.d".into(),
+            kind: CowPackEntryKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        },
+        CowPackEntry {
+            path: format!("etc/extension-release.d/extension-release.{name}"),
+            kind: CowPackEntryKind::File(
+                b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=\"system portable\"\nARCHITECTURE=wasm32\n"
+                    .to_vec(),
+            ),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        },
+        CowPackEntry {
+            path: "etc/os-release".into(),
+            kind: CowPackEntryKind::File(b"ID=\"evil\"\nVERSION_ID=\"999\"\n".to_vec()),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        },
+    ];
+    let pack_opts = CowPackOptions {
+        volume_uuid: format!("confext-{name}-{version}"),
+        ..CowPackOptions::default()
+    };
+    let (raw_bytes, pack_res) = pack_entries_to_cowpack_vec(&entries, &pack_opts)
+        .map_err(|e| fail(format!("pack crafted confext failed: {e:?}")))?;
+    let root_digest_sha384 = cowfs::digest_to_hex(&pack_res.root_digest);
+
+    let manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: pub_key.publisher.clone(),
+        scope: CatalogScope::Private,
+        kind: DdiKind::Confext,
+        slug: name.to_owned(),
+        version: version.to_owned(),
+        publisher_key_id: pub_key.key_id.clone(),
+        key_epoch: 1,
+        root_digest_sha384,
+        encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.to_owned()),
+        oci_ref: None,
+        volume_id: None,
+        tenant: None,
+        description: Some("crafted kernel protected-path test".into()),
+        architecture: Some("wasm32".into()),
+        size_bytes: Some(raw_bytes.len() as u64),
+        created_at: Some(1_700_000_000),
+    };
+    manifest
+        .validate()
+        .map_err(|e| fail(format!("crafted manifest invalid: {e}")))?;
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| fail(format!("serialize crafted manifest: {e}")))?;
+    let transcript = catalog_ddi_v4_transcript(&manifest, &manifest_bytes)
+        .map_err(|e| fail(format!("crafted transcript: {e}")))?;
+    let (mldsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+        &bundle,
+        &transcript,
+        SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+    )
+    .map_err(|e| fail(format!("dual-sign crafted manifest: {e}")))?;
+    let pubkeys = bundle.public_keys();
+    let sig = DualSignatureV4 {
+        version: SIGNATURE_VERSION,
+        domain: SIGNING_DOMAIN_CATALOG_DDI_V4.to_owned(),
+        mldsa: Detached {
+            format: "os.signature".into(),
+            version: SIGNATURE_VERSION,
+            alg: ALG_ML_DSA_87.into(),
+            key: pubkeys.dsa_kid_hex,
+            signature: URL_SAFE_NO_PAD.encode(&mldsa_sig),
+        },
+        slh: Detached {
+            format: "os.signature".into(),
+            version: SIGNATURE_VERSION,
+            alg: ALG_SLH_DSA_SHA2_256S.into(),
+            key: pubkeys.slh_kid_hex,
+            signature: URL_SAFE_NO_PAD.encode(&slh_sig),
+        },
+    };
+    let sig_bytes = serde_json::to_vec(&sig).map_err(|e| fail(format!("serialize sig: {e}")))?;
+    Ok((raw_bytes, manifest_bytes, sig_bytes))
 }
 
 fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
@@ -193,7 +333,7 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         page,
         "/var/tmp/p4-ext-pub.key",
         "e2e-p4-ext-key",
-        "local-admin",
+        "org:personal-0",
     )?;
 
     // 3a. Reject `/etc/os-release` override attempt at `importctl build-confext`.
@@ -233,6 +373,77 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     ensure(
         bad_osr_build.status != 0,
         format!("build-confext overriding /etc/os-release must fail: {bad_osr_build:?}"),
+    )?;
+
+    // 3a-kernel (H22): Bypass CLI build checks by staging a genuinely dual-signed archive that
+    // overrides `/etc/os-release`, and assert the KERNEL `/dev/ext-ctl` rejects it cleanly!
+    let pub_bundle_bytes = page_get_bytes(page, &pub_key.key_path)?;
+    let (kbad_raw, kbad_manifest, kbad_sig) =
+        craft_signed_protected_confext_triad(&pub_key, &pub_bundle_bytes, "p4kbad", "1.0.0")?;
+    exec_cmd_ok(
+        page,
+        &["mkdir", "-p", "/var/lib/confexts/p4kbad.v"],
+        sudo.clone(),
+    )?;
+    page_put(
+        page,
+        "/var/lib/confexts/p4kbad.v/p4kbad_1.0.0.raw",
+        &kbad_raw,
+        0o644,
+        true,
+        true,
+    )?;
+    page_put(
+        page,
+        "/var/lib/confexts/p4kbad.v/p4kbad_1.0.0.manifest.json",
+        &kbad_manifest,
+        0o644,
+        true,
+        true,
+    )?;
+    page_put(
+        page,
+        "/var/lib/confexts/p4kbad.v/p4kbad_1.0.0.sig.json",
+        &kbad_sig,
+        0o644,
+        true,
+        true,
+    )?;
+    let kbad_list = parse_json(
+        &exec_cmd_ok(page, &["systemd-confext", "list", "--json"], ExecOpts::default())?.stdout,
+        "systemd-confext list (kernel protected-path)",
+    )?;
+    let kbad_entry = kbad_list["candidates"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| c["name"] == "p4kbad"))
+        .cloned()
+        .ok_or_else(|| fail(format!("p4kbad missing from list: {kbad_list}")))?;
+    ensure(
+        kbad_entry["verified"] == false
+            && kbad_entry["rejection_reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty()),
+        format!("kernel /dev/ext-ctl must reject dual-signed /etc/os-release override: {kbad_entry}"),
+    )?;
+    let kbad_refresh = parse_json(
+        &exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?.stdout,
+        "systemd-confext refresh (kernel protected-path)",
+    )?;
+    ensure(
+        !kbad_refresh["active"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e["name"] == "p4kbad")),
+        format!("p4kbad must not be active after refresh: {kbad_refresh}"),
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["cat", "/etc/os-release"], ExecOpts::default())?.stdout,
+        etc_osr.clone(),
+        "/etc/os-release must stay untouched after kernel rejection of p4kbad",
+    )?;
+    exec_cmd_ok(
+        page,
+        &["importctl", "remove", "p4kbad", "--class=confext", "--all", "--json"],
+        sudo.clone(),
     )?;
 
     // 3b. Reject `VERSION_ID` mismatch (`VERSION_ID=99` vs host `"3"`).
@@ -287,7 +498,16 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             && badver_entry["rejection_reason"].as_str().is_some_and(|r| !r.is_empty()),
         format!("VERSION_ID=99 confext must be rejected: {badver_entry}"),
     )?;
-    let _ = exec_cmd(page, &["systemd-confext", "refresh", "--json"], sudo.clone());
+    let badver_refresh = parse_json(
+        &exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?.stdout,
+        "systemd-confext refresh (VERSION_ID mismatch)",
+    )?;
+    ensure(
+        !badver_refresh["active"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e["name"] == "p4badver")),
+        format!("VERSION_ID-mismatched confext must not be active: {badver_refresh}"),
+    )?;
     ensure(
         exec_cmd(page, &["stat", "/etc/p4-badver.conf"], ExecOpts::default())?.status != 0,
         "VERSION_ID-mismatched confext must not merge into /etc",
@@ -348,7 +568,16 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             && single_entry["rejection_reason"].as_str().is_some_and(|r| !r.is_empty()),
         format!("single-sig confext must be rejected: {single_entry}"),
     )?;
-    let _ = exec_cmd(page, &["systemd-confext", "refresh", "--json"], sudo.clone());
+    let single_refresh = parse_json(
+        &exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?.stdout,
+        "systemd-confext refresh (single-sig)",
+    )?;
+    ensure(
+        !single_refresh["active"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e["name"] == "p4single")),
+        format!("single-sig confext must not be active: {single_refresh}"),
+    )?;
     ensure(
         exec_cmd(page, &["stat", "/etc/p4-single.conf"], ExecOpts::default())?.status != 0,
         "single-sig confext must not merge into /etc",
@@ -510,6 +739,183 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     exec_cmd_ok(
         page,
         &["importctl", "remove", "p4demo", "--class=confext", "--all", "--json"],
+        sudo.clone(),
+    )?;
+
+    // 3e (H22): Full live `systemd-sysext` lifecycle (`build-sysext` v1 -> `merge` -> execute
+    //     from `/opt` & read `/usr` -> `/opt/private` preservation -> `importctl remove` `EBUSY`
+    //     -> live `refresh` `v1 -> v2` without reboot -> `unmerge` -> `remove --all`).
+    exec_cmd_ok(
+        page,
+        &[
+            "sh",
+            "-c",
+            "printf 'keep-opt-private\\n' > /opt/private/p4-keep.txt && \
+             rm -rf /var/tmp/p4-sysext-v1 /var/tmp/p4-sysext-v2 && \
+             mkdir -p /var/tmp/p4-sysext-v1/usr/share/p4tool /var/tmp/p4-sysext-v1/opt/p4tool \
+                      /var/tmp/p4-sysext-v2/usr/share/p4tool /var/tmp/p4-sysext-v2/opt/p4tool && \
+             printf 'sysext-v1\\n' > /var/tmp/p4-sysext-v1/usr/share/p4tool/version.txt && \
+             printf '#!/bin/sh\\necho sysext-v1\\n' > /var/tmp/p4-sysext-v1/opt/p4tool/hello.sh && \
+             chmod 755 /var/tmp/p4-sysext-v1/opt/p4tool/hello.sh && \
+             printf 'sysext-v2\\n' > /var/tmp/p4-sysext-v2/usr/share/p4tool/version.txt && \
+             printf '#!/bin/sh\\necho sysext-v2\\n' > /var/tmp/p4-sysext-v2/opt/p4tool/hello.sh && \
+             chmod 755 /var/tmp/p4-sysext-v2/opt/p4tool/hello.sh",
+        ],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        page,
+        &[
+            "importctl",
+            "build-sysext",
+            "/var/tmp/p4-sysext-v1",
+            "--name",
+            "p4tool",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            &pub_key.key_path,
+            "--scope",
+            "private",
+            "--publisher",
+            &pub_key.publisher,
+            "--publisher-key-id",
+            &pub_key.key_id,
+            "--key-epoch",
+            "1",
+            "--id",
+            "os",
+            "--version-id",
+            "3",
+            "--json",
+        ],
+        sudo.clone(),
+    )?;
+    let sysext_merge_v1 = parse_json(
+        &exec_cmd_ok(page, &["systemd-sysext", "merge", "--json"], sudo.clone())?.stdout,
+        "systemd-sysext merge v1",
+    )?;
+    ensure(
+        sysext_merge_v1["active"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e["name"] == "p4tool" && e["version"] == "1.0.0")),
+        format!("expected sysext p4tool 1.0.0 merged: {sysext_merge_v1}"),
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["cat", "/usr/share/p4tool/version.txt"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "sysext-v1",
+        "live sysext v1 /usr content",
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["sh", "/opt/p4tool/hello.sh"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "sysext-v1",
+        "live sysext v1 /opt script execution",
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["cat", "/opt/private/p4-keep.txt"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "keep-opt-private",
+        "/opt/private preserved across /opt sysext merge",
+    )?;
+    let sysext_rm_busy = exec_cmd(
+        page,
+        &[
+            "importctl",
+            "remove",
+            "p4tool",
+            "--class=sysext",
+            "--version",
+            "1.0.0",
+            "--json",
+        ],
+        sudo.clone(),
+    )?;
+    ensure(
+        sysext_rm_busy.status != 0
+            && (sysext_rm_busy.stderr.to_ascii_lowercase().contains("busy")
+                || sysext_rm_busy.stderr.to_ascii_lowercase().contains("merged")),
+        format!("removing merged sysext must fail EBUSY: {sysext_rm_busy:?}"),
+    )?;
+    exec_cmd_ok(
+        page,
+        &[
+            "importctl",
+            "build-sysext",
+            "/var/tmp/p4-sysext-v2",
+            "--name",
+            "p4tool",
+            "--version",
+            "2.0.0",
+            "--sign-key",
+            &pub_key.key_path,
+            "--scope",
+            "private",
+            "--publisher",
+            &pub_key.publisher,
+            "--publisher-key-id",
+            &pub_key.key_id,
+            "--key-epoch",
+            "1",
+            "--id",
+            "os",
+            "--version-id",
+            "3",
+            "--json",
+        ],
+        sudo.clone(),
+    )?;
+    let sysext_refresh_v2 = parse_json(
+        &exec_cmd_ok(page, &["systemd-sysext", "refresh", "--json"], sudo.clone())?.stdout,
+        "systemd-sysext refresh v2",
+    )?;
+    ensure(
+        sysext_refresh_v2["active"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e["name"] == "p4tool" && e["version"] == "2.0.0")),
+        format!("live sysext refresh must promote p4tool 2.0.0: {sysext_refresh_v2}"),
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["cat", "/usr/share/p4tool/version.txt"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "sysext-v2",
+        "live sysext v2 /usr content without reboot",
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["sh", "/opt/p4tool/hello.sh"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "sysext-v2",
+        "live sysext v2 /opt script execution without reboot",
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["cat", "/opt/private/p4-keep.txt"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "keep-opt-private",
+        "/opt/private preserved across /opt sysext refresh",
+    )?;
+    exec_cmd_ok(page, &["systemd-sysext", "unmerge", "--json"], sudo.clone())?;
+    ensure(
+        exec_cmd(page, &["stat", "/usr/share/p4tool/version.txt"], ExecOpts::default())?.status
+            != 0,
+        "/usr/share/p4tool/version.txt must disappear after sysext unmerge",
+    )?;
+    ensure_eq(
+        exec_cmd_ok(page, &["cat", "/opt/private/p4-keep.txt"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "keep-opt-private",
+        "/opt/private still intact after sysext unmerge",
+    )?;
+    exec_cmd_ok(
+        page,
+        &["importctl", "remove", "p4tool", "--class=sysext", "--all", "--json"],
         sudo.clone(),
     )?;
 
@@ -867,13 +1273,78 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         passwd_initial,
         "/etc/passwd must stay untouched when homed user is active",
     )?;
+    // H12: Removing an actively mounted home image via `importctl remove --class=home` MUST fail EBUSY!
+    let home_rm_busy = exec_cmd(
+        page,
+        &["importctl", "remove", "alice", "--class=home", "--json"],
+        sudo.clone(),
+    )?;
+    ensure(
+        home_rm_busy.status != 0
+            && (home_rm_busy.stderr.to_ascii_lowercase().contains("busy")
+                || home_rm_busy.stderr.to_ascii_lowercase().contains("active")),
+        format!("importctl remove --class=home on active alice must fail EBUSY: {home_rm_busy:?}"),
+    )?;
+
+    // H22: Exercise `homectl update` (revision 1 -> 2) and `homectl passwd` (revision 2 -> 3)!
+    let updated_alice = parse_json(
+        &exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "update",
+                "alice",
+                "--real-name",
+                "Alice Updated",
+                "--signer-key",
+                "/var/tmp/p4-homed-trusted.key",
+                "--json",
+            ],
+            sudo.clone(),
+        )?
+        .stdout,
+        "homectl update alice",
+    )?;
+    ensure_eq(&updated_alice["user"]["revision"], &json!(2), "homectl update revision")?;
+    let alice_pass_v2 = format!("alice-rotated-secret-{}", unique_suffix());
+    let passwd_stdin = format!("{alice_pass}\n{alice_pass_v2}\n");
+    let passwd_resp = parse_json(
+        &exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "passwd",
+                "alice",
+                "--signer-key",
+                "/var/tmp/p4-homed-trusted.key",
+                "--password-stdin",
+                "--pbkdf-memory",
+                "47104",
+                "--pbkdf-force-iterations",
+                "1",
+                "--pbkdf-parallel",
+                "1",
+                "--json",
+            ],
+            ExecOpts {
+                sudo: true,
+                stdin: &passwd_stdin,
+                ..ExecOpts::default()
+            },
+        )?
+        .stdout,
+        "homectl passwd alice",
+    )?;
+    ensure_eq(&passwd_resp["revision"], &json!(3), "homectl passwd revision")?;
+
     let inspect_alice =
         exec_cmd_ok(page, &["homectl", "inspect", "alice", "--json"], sudo.clone())?.stdout;
     ensure(
         inspect_alice.contains("\"alice\"")
+            && inspect_alice.contains("Alice Updated")
             && !inspect_alice.contains("$argon2")
             && !inspect_alice.contains("hashed_password"),
-        format!("homectl inspect leaked secret or missing user: {inspect_alice}"),
+        format!("homectl inspect leaked secret or missing updated metadata: {inspect_alice}"),
     )?;
 
     // Seed portable user data inside `alice`'s encrypted LUKS2 home.
@@ -890,15 +1361,53 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         sudo.clone(),
     )?;
 
-    // 5d. Switch desktop session to `alice` and verify GUI desktop app runs UNPRIVILEGED (`uid == 60001`).
+    // 5d. Switch desktop session to `alice` (verifying old password rejected, rotated password
+    //     accepted, GUI desktop app runs UNPRIVILEGED `uid == 60001`, and H11 stops prior shell!).
+    let old_pw_switch = page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser('alice', {}).then(() => true, () => false)",
+        json!(alice_pass)
+    ))?;
+    ensure_eq(old_pw_switch, json!(false), "old rotated passphrase must be rejected")?;
+
     page.evaluate_async(&format!(
         "window.osDesktop.switchLocalUser('alice', {})",
-        json!(alice_pass)
+        json!(alice_pass_v2)
     ))?;
     wait_for_desktop_ready(page)?;
 
     let session_uid = exec_cmd_ok(page, &["id", "-u"], ExecOpts::default())?.stdout;
     ensure_eq(session_uid.trim(), "60001", "desktop session switched to alice uid 60001")?;
+    let alice_shell_st = parse_json(
+        &exec_cmd_ok(
+            page,
+            &["service", "--user", "status", "desktop-shell.service", "--json"],
+            ExecOpts::default(),
+        )?
+        .stdout,
+        "alice desktop-shell.service status",
+    )?;
+    let alice_shell_pid = alice_shell_st["unit"]["pid"]
+        .as_u64()
+        .or_else(|| alice_shell_st["pid"].as_u64())
+        .ok_or_else(|| fail(format!("missing alice desktop-shell pid: {alice_shell_st}")))?;
+    let root_shell_while_alice = parse_json(
+        &exec_cmd_ok(
+            page,
+            &["service", "status", "desktop-shell-root.service", "--json"],
+            ExecOpts::default(),
+        )?
+        .stdout,
+        "desktop-shell-root.service status while alice active",
+    )?;
+    let root_shell_state = root_shell_while_alice["unit"]["state"]
+        .as_str()
+        .or_else(|| root_shell_while_alice["state"].as_str())
+        .unwrap_or("");
+    ensure(
+        root_shell_state != "active",
+        format!("H11: desktop-shell-root.service must be stopped while alice is active: {root_shell_while_alice}"),
+    )?;
+
     run_terminal(page, "id -u > /home/alice/gui-term-uid.txt", true)?;
     let gui_term_uid =
         exec_cmd_ok(page, &["cat", "/home/alice/gui-term-uid.txt"], ExecOpts::default())?.stdout;
@@ -920,10 +1429,20 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         exec_cmd_ok(page, &["cat", "/home/alice/portable-secret.txt"], ExecOpts::default())?.stdout;
     ensure_eq(alice_data.trim(), portable_payload.as_str(), "alice reads own encrypted home")?;
 
-    // 5e. Switch back to `root`, deactivate & export `alice.home`, then boot a BRAND-NEW fresh
-    //     immutable OS context and complete the portable `enroll-signer` + `import` + `activate` round-trip!
+    // 5e. Switch back to `root` (asserting H11 stopped `alice`'s `desktop-shell.service`!),
+    //     deactivate & export `alice.home`, then boot a BRAND-NEW fresh immutable OS context!
     page.evaluate_async(r#"window.osDesktop.switchLocalUser('root', '')"#)?;
     wait_for_desktop_ready(page)?;
+    ensure(
+        exec_cmd(
+            page,
+            &["stat", &format!("/proc/{alice_shell_pid}")],
+            ExecOpts::default(),
+        )?
+        .status
+            != 0,
+        format!("H11: prior alice desktop-shell PID {alice_shell_pid} must be stopped after switching to root"),
+    )?;
     exec_cmd_ok(page, &["homectl", "deactivate", "alice", "--json"], sudo.clone())?;
     exec_cmd_ok(
         page,
@@ -1009,7 +1528,11 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     exec_cmd_ok(
         &fresh_page,
         &["homectl", "activate", "alice", "--password-stdin", "--json"],
-        alice_pw_opts,
+        ExecOpts {
+            sudo: true,
+            stdin: &alice_pass_v2,
+            ..ExecOpts::default()
+        },
     )?;
 
     let fresh_alice_id = exec_cmd_ok(&fresh_page, &["id", "alice"], ExecOpts::default())?.stdout;
@@ -1034,7 +1557,168 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         portable_payload.as_str(),
         "portable homed data persisted across fresh immutable OS round-trip",
     )?;
-    no_exceptions(&fresh_page)
+
+    // H22: Exercise `homectl deactivate` + `homectl remove --purge`!
+    exec_cmd_ok(&fresh_page, &["homectl", "deactivate", "alice", "--json"], sudo.clone())?;
+    exec_cmd_ok(
+        &fresh_page,
+        &["homectl", "remove", "alice", "--purge", "--json"],
+        sudo.clone(),
+    )?;
+    ensure(
+        exec_cmd(&fresh_page, &["stat", "/home/alice.home"], ExecOpts::default())?.status != 0,
+        "homectl remove --purge must remove /home/alice.home",
+    )?;
+
+    // -----------------------------------------------------------------------
+    // 6 (H22). DPS volume-role auto-discovery (`trusted.cowfs.role = home`)
+    //          automatically mounts `/home` on reboot WITHOUT any `/etc/fstab` entry!
+    // -----------------------------------------------------------------------
+    exec_cmd_ok(
+        &fresh_page,
+        &["mkfs.cowfs", "--role", "home", "volume:p4-dps-home", "--json"],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        &fresh_page,
+        &[
+            "sh",
+            "-c",
+            "mkdir -p /tmp/p4-dps-mnt && \
+             mount -t cowfs volume:p4-dps-home /tmp/p4-dps-mnt && \
+             printf 'dps-auto-discovered-home\\n' > /tmp/p4-dps-mnt/p4-dps-marker.txt && \
+             sync && \
+             umount /tmp/p4-dps-mnt",
+        ],
+        sudo.clone(),
+    )?;
+    let fstab_dps = exec_cmd_ok(&fresh_page, &["cat", "/etc/fstab"], ExecOpts::default())?.stdout;
+    ensure(
+        !fstab_dps.lines().any(|l| {
+            let mut cols = l.split_whitespace();
+            cols.next().is_some() && cols.next() == Some("/home")
+        }),
+        format!("/etc/fstab must not declare /home for DPS auto-discovery: {fstab_dps}"),
+    )?;
+    fresh_page.evaluate_async("window.os.closeCleanRoot()")?;
+    fresh_page.navigate(&format!("{url}/"))?;
+    wait_for_desktop_ready(&fresh_page)?;
+    ensure_eq(
+        exec_cmd_ok(&fresh_page, &["cat", "/home/p4-dps-marker.txt"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "dps-auto-discovered-home",
+        "DPS role=home volume must auto-mount at /home without /etc/fstab",
+    )?;
+    no_exceptions(&fresh_page)?;
+    drop(fresh_page);
+    drop(fresh_ctx);
+
+    // -----------------------------------------------------------------------
+    // 7 (H22 + B9 + H9). Phase 3 legacy mutable-`/etc` + `default_user: "user"`
+    //                    cutover via Stage 0 recovery reset -> clean `uid=0` boot!
+    // -----------------------------------------------------------------------
+    let cutover_ctx = ctx.browser.new_context()?;
+    let cutover_page = cutover_ctx.new_page()?;
+    cutover_page.set_viewport(1280, 800, false, 1.0)?;
+    cutover_page.navigate(&format!("{url}/"))?;
+    wait_for_desktop_ready(&cutover_page)?;
+
+    // Format a legacy CowFS root volume (lacking `trusted.cowfs.layout_version = amutable-v1`)
+    // and seed a Phase 3 `/etc/passwd` inside it.
+    exec_cmd_ok(
+        &cutover_page,
+        &["mkfs.cowfs", "volume:p4-legacy-p3-root", "--json"],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        &cutover_page,
+        &[
+            "sh",
+            "-c",
+            "mkdir -p /tmp/p4-legacy-mnt && \
+             mount -t cowfs volume:p4-legacy-p3-root /tmp/p4-legacy-mnt && \
+             mkdir -p /tmp/p4-legacy-mnt/etc && \
+             printf 'root:x:0:0:root:/root:/bin/sh\\nuser:x:1000:1000:User:/home/user:/bin/sh\\n' > /tmp/p4-legacy-mnt/etc/passwd && \
+             sync && \
+             umount /tmp/p4-legacy-mnt",
+        ],
+        sudo.clone(),
+    )?;
+    cutover_page.evaluate_async("window.os.closeCleanRoot()")?;
+
+    // Rewrite IndexedDB `os-boot-profile-v1` to an upgraded Phase 3 profile
+    // (`volume_uuid = "p4-legacy-p3-root"`, `default_user = "user"`).
+    cutover_page.evaluate_async(
+        r#"(async () => {
+            const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open('os-boot-profile-v1', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('profile')) {
+                        req.result.createObjectStore('profile');
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+            try {
+                await new Promise((resolve, reject) => {
+                    const tx = db.transaction('profile', 'readwrite');
+                    const store = tx.objectStore('profile');
+                    store.put({
+                        version: 1,
+                        root: { cow_fs: { volume_uuid: 'p4-legacy-p3-root', writer_mode: 'fork_on_busy' } },
+                        default_user: 'user',
+                        generation: null,
+                        recovery: false,
+                    }, 'default');
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => reject(tx.error);
+                });
+            } finally {
+                db.close();
+            }
+        })()"#,
+    )?;
+    cutover_page.navigate(&format!("{url}/"))?;
+    cutover_page.wait_for(
+        READY,
+        POLL,
+        "Boolean(document.querySelector('[data-stage0-reset-legacy-root]'))",
+    )?;
+    cutover_page.click_selector("[data-stage0-reset-legacy-root]")?;
+    cutover_page.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('[data-stage0-reset-legacy-root]') === null && Boolean(document.querySelector('[data-stage0-boot-btn]:not([disabled])'))",
+    )?;
+    cutover_page.click_selector("[data-stage0-boot-btn]")?;
+    wait_for_desktop_ready(&cutover_page)?;
+
+    ensure_eq(
+        exec_cmd_ok(&cutover_page, &["id", "-u"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "0",
+        "B9 cutover must reset default_user='user' -> 'root' and boot cleanly as uid 0",
+    )?;
+    let cutover_passwd =
+        exec_cmd_ok(&cutover_page, &["cat", "/etc/passwd"], ExecOpts::default())?.stdout;
+    ensure(
+        !cutover_passwd.contains("user:x:1000:"),
+        format!("cutover fresh root /etc/passwd must not contain user:1000: {cutover_passwd}"),
+    )?;
+    let cutover_ro = page_errno(
+        &cutover_page,
+        json!({ "mknod": { "path": "/etc/p4-cutover-ro", "mode": 0o644 } }),
+        true,
+    )?;
+    ensure_eq(
+        cutover_ro.as_deref(),
+        Some("EROFS"),
+        "cutover root /etc must be strictly RO",
+    )?;
+    no_exceptions(&cutover_page)
 }
 
 #[cfg(test)]

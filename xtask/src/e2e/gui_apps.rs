@@ -143,13 +143,29 @@ fn page_mkdirp(page: &Page<'_>, path: &str, mode: u32, sudo: bool) -> Result<()>
     if parts.is_empty() {
         return Ok(());
     }
-    let mut calls = Vec::with_capacity(parts.len());
-    for i in 0..parts.len() {
-        let dir = format!("/{}", parts[..=i].join("/"));
-        calls.push(json!({"mkdir": {"path": dir, "mode": mode}}));
+    let prefixes: Vec<String> = (0..parts.len())
+        .map(|i| format!("/{}", parts[..=i].join("/")))
+        .collect();
+    let stat_calls: Vec<Value> = prefixes
+        .iter()
+        .map(|dir| json!({"stat": {"path": dir}}))
+        .collect();
+    let stat_results = page_sys(page, Value::Array(stat_calls), sudo)?;
+    let mut mkdir_calls = Vec::new();
+    for (dir, st) in prefixes.iter().zip(stat_results.iter()) {
+        let is_existing_dir = st
+            .get("ok")
+            .and_then(|ok| ok["mode"].as_u64())
+            .is_some_and(|m| (m & 0o170000) == 0o040000);
+        if !is_existing_dir {
+            mkdir_calls.push(json!({"mkdir": {"path": dir, "mode": mode}}));
+        }
     }
-    let results = page_sys(page, Value::Array(calls), sudo)?;
-    for res in results.into_iter().rev() {
+    if mkdir_calls.is_empty() {
+        return Ok(());
+    }
+    let results = page_sys(page, Value::Array(mkdir_calls), sudo)?;
+    for res in results {
         if let Some(err) = res.get("err")
             && err["errno"] != "EEXIST"
         {
@@ -3386,11 +3402,19 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         r#"document.querySelector('input[aria-label="Shell input"]')?.disabled === false"#,
     )?;
-    shell_page.wait_for(
-        READY,
-        POLL,
-        r#"/user@os:[^\n]* \$\s*$/.test(document.querySelector('.terminal-screen')?.textContent || '')"#,
-    )?;
+    let shell_creds = page_call(&shell_page, json!("getcreds"), false)?;
+    let shell_uid = shell_creds["uid"].as_u64().unwrap_or(0);
+    let shell_prompt_pred = if shell_uid == 0 {
+        r#"/root@os:[^\n]* #\s*$/.test(document.querySelector('.terminal-screen')?.textContent || '')"#
+            .to_owned()
+    } else {
+        let shell_user = shell_creds["user"].as_str().unwrap_or("user");
+        format!(
+            r#"/^{user}@os:[^\n]* \$\s*$/m.test(document.querySelector('.terminal-screen')?.textContent || '')"#,
+            user = shell_user
+        )
+    };
+    shell_page.wait_for(READY, POLL, &shell_prompt_pred)?;
     page_call(&shell_page, json!({"mkdir": {"path": sh_base, "mode": 0o700}}), false)?;
     shell_cmd(
         &shell_page,

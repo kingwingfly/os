@@ -269,10 +269,16 @@ fn initramfs(assets: &Path, out: &Path, name: &str) -> Result<Image> {
     Ok(manifest)
 }
 /// Stage 1 first-boot `RootTemplate` image: deterministic `/etc`, `/var`, `/root`, `/home`
-/// defaults (including default local user `uid 1000` in `wheel` with passwordless `sudo`,
-/// Contract §2.1 & §2.15). Never overwrites an existing root volume.
+/// defaults (Phase 4 root-only bootstrap: `root:0`, `exportd:998`, `nobody:65534`, passwordless
+/// `root::` bootstrap, zero pre-baked `uid 1000`). Never overwrites an existing root volume.
 const RECOVERY_UKI_DEFAULT_CMDLINE: &str =
     "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+
+/// Unified immutable OS identity file shipped in BOTH `RootTemplate` (`/etc/os-release` &
+/// `/usr/lib/os-release`) AND `Kind::Base` (`/usr/lib/os-release`) so mounting `Kind::Base`
+/// over `/usr` on boot never shadows `/usr/lib/os-release`.
+const OS_RELEASE_BYTES: &[u8] =
+    b"NAME=\"OS\"\nID=\"os\"\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n";
 
 #[cfg(test)]
 fn root_template(out: &Path, name: &str) -> Result<Image> {
@@ -357,8 +363,6 @@ fn root_template_with_digests(
         + "\n";
     let fstab_text = abi::boot::default_fstab(None);
     let crypttab_text = abi::boot::default_crypttab();
-    let os_release: &[u8] =
-        b"NAME=\"OS\"\nID=\"os\"\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n";
     let defaults: &[(&str, u16, &[u8])] = &[
         (abi::boot::BOOT_LOADER_CONF, 0o644, loader_conf.as_bytes()),
         (
@@ -399,8 +403,8 @@ fn root_template_with_digests(
             b"root ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n",
         ),
         ("/etc/hostname", 0o644, b"os\n"),
-        ("/etc/os-release", 0o644, os_release),
-        ("/usr/lib/os-release", 0o644, os_release),
+        ("/etc/os-release", 0o644, OS_RELEASE_BYTES),
+        ("/usr/lib/os-release", 0o644, OS_RELEASE_BYTES),
     ];
     for &(path, mode, content) in defaults {
         entries.push(Entry {
@@ -538,6 +542,13 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
             node: blob(out, &raw)?,
         });
     }
+    entries.push(Entry {
+        path: "/usr/lib/os-release".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+        node: blob(out, OS_RELEASE_BYTES)?,
+    });
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(image(Kind::Base, name, "1", entries))
 }

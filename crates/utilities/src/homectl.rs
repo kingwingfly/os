@@ -42,7 +42,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufRead, Read as _, Write as _};
+use std::io::{self, BufRead, Read as _};
+#[cfg(not(target_os = "wasi"))]
+use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
@@ -399,26 +401,148 @@ fn read_file_capped(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, S
     Ok(out)
 }
 
-fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
+fn ensure_parent_dir(parent: &Path, private_file: bool) -> Result<(), String> {
+    match fs::symlink_metadata(parent) {
+        Ok(pmeta) => {
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(format!(
+                    "refusing to write into non-directory or symlink '{}'",
+                    parent.display()
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot stat '{}': {e}", parent.display())),
+    }
+    if let Some(grandparent) = parent.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(grandparent)
+            .map_err(|e| format!("cannot create directory '{}': {e}", grandparent.display()))?;
+    }
+    let dir_mode = if private_file { 0o700 } else { 0o755 };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {:04o} '{}' failed: {e}", mode, path.display()))
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(dir_mode);
+        match builder.create(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot create directory '{}': {e}",
+                    parent.display()
+                ));
+            }
+        }
     }
     #[cfg(target_os = "wasi")]
     {
-        os_posix::chmod(path, mode)
-            .map_err(|e| format!("chmod {:04o} '{}' failed: {e}", mode, path.display()))
+        match os_posix::mkdir(parent, dir_mode) {
+            Ok(()) => {}
+            Err(e) if os_posix::errno_of(&e) == Some(Errno::EEXIST) => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot create directory '{}': {e}",
+                    parent.display()
+                ));
+            }
+        }
     }
     #[cfg(not(any(unix, target_os = "wasi")))]
     {
-        let _ = (path, mode);
-        Ok(())
+        let _ = dir_mode;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create directory '{}': {e}", parent.display()))?;
     }
+    let pmeta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("cannot stat '{}': {e}", parent.display()))?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!(
+            "refusing to write into non-directory or symlink '{}'",
+            parent.display()
+        ));
+    }
+    Ok(())
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Result<(), String> {
+/// Atomically create a new temporary file with exact `mode` (`O_WRONLY | O_CREAT | O_EXCL |
+/// O_NOFOLLOW`) via `abi::Call::{Open, Pwrite, Close}` so there is zero post-create `chmod`
+/// TOCTOU window on WASI (Phase 4 R2 H10).
+#[cfg(any(target_os = "wasi", test))]
+fn write_temp_file_via_batch(
+    abs_tmp_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    batch: &BatchFn<'_>,
+) -> Result<(), String> {
+    let tmp_str = abs_tmp_path
+        .to_str()
+        .ok_or_else(|| "temporary path must be valid UTF-8".to_string())?;
+    let mut open_reply = batch(&[abi::Call::Open {
+        path: tmp_str.to_owned(),
+        flags: abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
+        mode: (mode & 0o7777) as u16,
+        size: None,
+        sha256: None,
+        version: None,
+    }])
+    .map_err(|e| format!("cannot create temporary file '{tmp_str}': {e}"))?;
+    let open_val = open_reply
+        .results
+        .remove(0)
+        .into_result()
+        .map_err(|e| format!("cannot create temporary file '{tmp_str}': {}", abi_err_io(e)))?;
+    let fd = open_val["fd"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("invalid file descriptor creating '{tmp_str}'"))?;
+
+    let write_res: Result<(), String> = (|| {
+        for (idx, chunk) in bytes.chunks(abi::INLINE_MAX as usize).enumerate() {
+            let mut calls = [abi::Call::Pwrite {
+                fd: fd.into(),
+                index: idx as u64,
+                data: chunk.to_vec().into(),
+            }];
+            let res = batch(&calls);
+            if let abi::Call::Pwrite { ref mut data, .. } = calls[0] {
+                data.0.zeroize();
+            }
+            let mut reply = res.map_err(|e| format!("cannot write '{tmp_str}': {e}"))?;
+            let val = reply
+                .results
+                .remove(0)
+                .into_result()
+                .map_err(|e| format!("cannot write '{tmp_str}': {}", abi_err_io(e)))?;
+            if val["written"].as_u64() != Some(chunk.len() as u64) {
+                return Err(format!("short write to '{tmp_str}'"));
+            }
+        }
+        Ok(())
+    })();
+
+    let close_res = batch(&[abi::Call::Close { fd: fd.into() }])
+        .map_err(|e| format!("cannot close '{tmp_str}': {e}"))
+        .and_then(|mut reply| {
+            reply
+                .results
+                .remove(0)
+                .into_result()
+                .map(|_| ())
+                .map_err(|e| format!("cannot close '{tmp_str}': {}", abi_err_io(e)))
+        });
+
+    if let Err(err) = write_res.and(close_res) {
+        let _ = fs::remove_file(abs_tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn check_output_target(path: &Path, force: bool) -> Result<(), String> {
     let path_str = path
         .to_str()
         .ok_or_else(|| "path must be valid UTF-8".to_string())?;
@@ -442,20 +566,19 @@ fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Resul
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("cannot stat '{path_str}': {e}")),
     }
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Result<(), String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "path must be valid UTF-8".to_string())?;
+    check_output_target(path, force)?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create directory '{}': {e}", parent.display()))?;
-        let pmeta = fs::symlink_metadata(parent)
-            .map_err(|e| format!("cannot stat '{}': {e}", parent.display()))?;
-        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-            return Err(format!(
-                "refusing to write into non-directory or symlink '{}'",
-                parent.display()
-            ));
-        }
+        ensure_parent_dir(parent, (mode & 0o077) == 0)?;
     }
 
     let mut rand_suffix = [0u8; 8];
@@ -467,29 +590,50 @@ fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Resul
         .ok_or_else(|| format!("invalid filename in '{path_str}'"))?;
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{suffix}"));
 
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(target_os = "wasi")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
+        let abs_tmp = if tmp_path.is_absolute() {
+            tmp_path.clone()
+        } else {
+            os_posix::getcwd()
+                .map_err(|e| format!("cannot resolve working directory: {e}"))?
+                .join(&tmp_path)
+        };
+        write_temp_file_via_batch(&abs_tmp, bytes, mode, &os_posix::batch)?;
     }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("cannot create temporary file '{}': {e}", tmp_path.display()))?;
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            format!("cannot create temporary file '{}': {e}", tmp_path.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "fchmod {:04o} '{}' failed: {e}",
+                    mode,
+                    tmp_path.display()
+                ));
+            }
+        }
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("cannot write '{}': {e}", tmp_path.display()));
+        }
+        drop(file);
+    }
 
-    // Apply restrictive permissions BEFORE writing any bytes (critical for 0600 seeds on WASI).
-    if let Err(err) = set_path_mode(&tmp_path, mode) {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("cannot write '{}': {e}", tmp_path.display()));
-    }
-    drop(file);
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("cannot atomically install '{path_str}': {e}"));
@@ -508,6 +652,10 @@ pub fn generate_signer_key_files(
     if out_path == pub_path {
         return Err("--out and --pub-out must refer to distinct files".to_string());
     }
+    // Validate both target paths upfront before creating the private seed so a `!force` collision
+    // on `pub_path` never leaves an orphaned private key file on disk.
+    check_output_target(out_path, force)?;
+    check_output_target(pub_path, force)?;
     let signer = LoadedHomedSigner::generate()?;
     let pub_record = signer.signer_public_record(label)?;
     let seed_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(signer.seed.as_slice()));
@@ -716,6 +864,9 @@ fn read_bounded_line(reader: &mut impl BufRead) -> Result<Zeroizing<String>, Str
 
 pub trait HomedBackend {
     fn current_username(&mut self) -> io::Result<String>;
+    fn current_uid(&mut self) -> io::Result<u32> {
+        Ok(0)
+    }
     fn prompt_password(&mut self, prompt: &str) -> Result<Zeroizing<String>, String> {
         crate::prompt_password_bounded(prompt, MAX_PASSPHRASE_BYTES)
     }
@@ -875,17 +1026,25 @@ impl<'a> OsHomedBackend<'a> {
     }
 }
 
-impl HomedBackend for OsHomedBackend<'_> {
-    fn current_username(&mut self) -> io::Result<String> {
+impl OsHomedBackend<'_> {
+    fn current_creds(&self) -> io::Result<abi::Creds> {
         let mut reply = (self.batch)(&[abi::Call::Getcreds])?;
         let val = reply
             .results
             .remove(0)
             .into_result()
             .map_err(abi_err_io)?;
-        let creds: abi::Creds =
-            serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))?;
-        Ok(creds.user)
+        serde_json::from_value(val).map_err(|e| errno_io(Errno::EIO, &e.to_string()))
+    }
+}
+
+impl HomedBackend for OsHomedBackend<'_> {
+    fn current_username(&mut self) -> io::Result<String> {
+        Ok(self.current_creds()?.user)
+    }
+
+    fn current_uid(&mut self) -> io::Result<u32> {
+        Ok(self.current_creds()?.uid)
     }
 
     fn list(&mut self, req: &HomedListReq) -> io::Result<HomedListResp> {
@@ -1711,6 +1870,9 @@ fn cmd_passwd(
     }
     kdf.validate().map_err(|e| (e, 2))?;
 
+    let caller_uid = backend
+        .current_uid()
+        .map_err(|e| (format_io_err("passwd", &e), 1))?;
     let user_name = match user_name {
         Some(u) => u,
         None => backend
@@ -1721,8 +1883,23 @@ fn cmd_passwd(
         return Err((format!("invalid or reserved homed username '{user_name}'"), 2));
     }
 
-    let signer_path =
-        resolve_signer_key_path(signer_key_path.as_deref()).map_err(|e| (e, 1))?;
+    // Phase 4 R2 B4: non-root callers MUST NEVER attempt to read root-only 0600
+    // `/var/lib/systemd/home/local.private`; require explicit `--signer-key <FILE>`.
+    let signer_path = if caller_uid != 0 {
+        match signer_key_path.as_deref() {
+            Some(path) => path.to_owned(),
+            None => {
+                return Err((
+                    format!(
+                        "non-root 'homectl passwd' requires explicit --signer-key <FILE> (default '{DEFAULT_SIGNER_KEY_PATH}' is root-only 0600); pass --signer-key <FILE> or run via 'sudo homectl passwd {user_name}'"
+                    ),
+                    1,
+                ));
+            }
+        }
+    } else {
+        resolve_signer_key_path(signer_key_path.as_deref()).map_err(|e| (e, 1))?
+    };
     let signer = load_signer_key(Path::new(&signer_path)).map_err(|e| (e, 1))?;
 
     let current = backend
@@ -2195,6 +2372,7 @@ mod tests {
 
     struct MockHomed {
         caller: String,
+        caller_uid: u32,
         stored: Option<SignedHomedRecord>,
         last_create: Option<HomedCreateReq>,
         last_activate: Option<HomedActivateReq>,
@@ -2212,6 +2390,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 caller: "root".into(),
+                caller_uid: 0,
                 stored: None,
                 last_create: None,
                 last_activate: None,
@@ -2246,6 +2425,9 @@ mod tests {
     impl HomedBackend for MockHomed {
         fn current_username(&mut self) -> io::Result<String> {
             Ok(self.caller.clone())
+        }
+        fn current_uid(&mut self) -> io::Result<u32> {
+            Ok(self.caller_uid)
         }
         fn prompt_password(&mut self, _prompt: &str) -> Result<Zeroizing<String>, String> {
             Err("unexpected interactive prompt in unit test".into())
@@ -2704,7 +2886,7 @@ mod tests {
                     assert_ne!(flags & abi::O_NOFOLLOW, 0);
                     log.borrow_mut().push((*flags, 0));
                     let stat = abi::Stat {
-                        mode: abi::S_IFCHR | 0o644,
+                        mode: abi::S_IFCHR | 0o666,
                         rdev: Some("homed-ctl".into()),
                         ..Default::default()
                     };
@@ -2720,6 +2902,11 @@ mod tests {
                     log.borrow_mut().last_mut().unwrap().1 = *request;
                     match *request {
                         HOMED_IOC_LIST => serde_json::to_value(HomedListResp::default()).unwrap(),
+                        HOMED_IOC_PASSWD => serde_json::to_value(HomedPasswdResp {
+                            user_name: "alice".into(),
+                            revision: 2,
+                        })
+                        .unwrap(),
                         HOMED_IOC_DEACTIVATE => serde_json::to_value(HomedDeactivateResp {
                             user_name: "alice".into(),
                             deactivated: true,
@@ -2743,6 +2930,39 @@ mod tests {
 
         let mut backend = OsHomedBackend::with_batch(&batch);
         backend.list(&HomedListReq {}).unwrap();
+        let signer = LoadedHomedSigner::generate().unwrap();
+        let rec = HomedRecord {
+            format: HOMED_RECORD_FORMAT.to_string(),
+            version: HOMED_RECORD_VERSION,
+            user_name: "alice".into(),
+            uid: 60001,
+            gid: 60001,
+            real_name: "Alice".into(),
+            home_directory: "/home/alice".into(),
+            shell: "/bin/sh".into(),
+            member_of: vec![],
+            environment: vec![],
+            quota_bytes: None,
+            storage: HomedStorage::Luks2 {
+                image_path: "/home/alice.home".into(),
+                luks_uuid: "00000000-0000-4000-8000-000000000001".into(),
+                luks_cipher: HOMED_LUKS_CIPHER.to_string(),
+                luks_volume_key_size: HOMED_LUKS_VOLUME_KEY_SIZE,
+            },
+            pqc_pubkey_b64: None,
+            revision: 1,
+            last_change_usec: 1,
+            privileged_hash_sha384: "0".repeat(96),
+        };
+        let signed = signer.sign_record(rec, None).unwrap();
+        backend
+            .passwd(&HomedPasswdReq {
+                user_name: "alice".into(),
+                old_passphrase: "old".into(),
+                new_passphrase: "new".into(),
+                signed_record: signed,
+            })
+            .unwrap();
         backend
             .deactivate(&HomedDeactivateReq {
                 user_name: "alice".into(),
@@ -2759,9 +2979,180 @@ mod tests {
             *log.borrow(),
             vec![
                 (abi::O_RDONLY | abi::O_NOFOLLOW, HOMED_IOC_LIST),
+                (abi::O_RDWR | abi::O_NOFOLLOW, HOMED_IOC_PASSWD),
                 (abi::O_RDWR | abi::O_NOFOLLOW, HOMED_IOC_DEACTIVATE),
                 (abi::O_RDWR | abi::O_NOFOLLOW, HOMED_IOC_REMOVE),
             ]
         );
+    }
+
+    #[test]
+    fn b4_non_root_passwd_requires_explicit_signer_key_and_succeeds_with_one() {
+        let dir = temp_dir("os-homectl-b4");
+        let priv_path = dir.join("user-signer.private");
+        let pub_path = dir.join("user-signer.pub.json");
+        generate_signer_key_files(&priv_path, &pub_path, Some("b4".into()), false).unwrap();
+
+        let signer = load_signer_key(&priv_path).unwrap();
+        let phc = hash_password_argon2id_random(
+            b"old-secret-123",
+            Argon2PhcParams {
+                m_kib: 47_104,
+                t: 1,
+                p: 1,
+            },
+        )
+        .unwrap();
+        let priv_block = HomedPrivileged {
+            hashed_password: vec![phc.to_string()],
+        };
+        let priv_hash = compute_privileged_hash_sha384(&priv_block).unwrap();
+        let rec = HomedRecord {
+            format: HOMED_RECORD_FORMAT.to_string(),
+            version: HOMED_RECORD_VERSION,
+            user_name: "alice".into(),
+            uid: 60001,
+            gid: 60001,
+            real_name: "Alice".into(),
+            home_directory: "/home/alice".into(),
+            shell: "/bin/sh".into(),
+            member_of: vec![],
+            environment: vec![],
+            quota_bytes: None,
+            storage: HomedStorage::Luks2 {
+                image_path: "/home/alice.home".into(),
+                luks_uuid: "00000000-0000-4000-8000-000000000002".into(),
+                luks_cipher: HOMED_LUKS_CIPHER.to_string(),
+                luks_volume_key_size: HOMED_LUKS_VOLUME_KEY_SIZE,
+            },
+            pqc_pubkey_b64: None,
+            revision: 1,
+            last_change_usec: 1,
+            privileged_hash_sha384: priv_hash,
+        };
+        let signed = signer.sign_record(rec, Some(priv_block)).unwrap();
+
+        let mut mock = MockHomed::new();
+        mock.caller = "alice".into();
+        mock.caller_uid = 60001;
+        mock.stored = Some(signed);
+        mock.stdin_pair = Some(("old-secret-123".into(), "new-secret-456".into()));
+
+        // Without --signer-key, non-root `homectl passwd` MUST fail clearly without trying
+        // to open root-only `/var/lib/systemd/home/local.private`.
+        let (_, errs, code) = run_with(&s(&["passwd", "--password-stdin"]), &mut mock);
+        assert_eq!(code, 1);
+        assert!(
+            errs[0].contains("--signer-key") && errs[0].contains("non-root"),
+            "unexpected error: {errs:?}"
+        );
+        assert!(mock.last_passwd.is_none());
+
+        // With explicit --signer-key, non-root self-service passwd succeeds cleanly!
+        let (_, ok_errs, ok_code) = run_with(
+            &s(&[
+                "passwd",
+                "--signer-key",
+                priv_path.to_str().unwrap(),
+                "--password-stdin",
+                "--pbkdf-memory",
+                "47104",
+                "--pbkdf-force-iterations",
+                "1",
+                "--pbkdf-parallel",
+                "1",
+                "--json",
+            ]),
+            &mut mock,
+        );
+        assert_eq!(ok_code, 0, "errs={ok_errs:?}");
+        let pw_req = mock.last_passwd.as_ref().expect("passwd ioctl issued");
+        assert_eq!(pw_req.user_name, "alice");
+        assert_eq!(pw_req.signed_record.record.revision, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h10_wasi_atomic_temp_create_uses_0600_creat_excl_nofollow_and_no_chmod() {
+        let calls_seen = RefCell::new(Vec::<String>::new());
+        let written = RefCell::new(Vec::<u8>::new());
+        let batch = |calls: &[abi::Call]| {
+            let mut out = Vec::new();
+            for call in calls {
+                match call {
+                    abi::Call::Open {
+                        path, flags, mode, ..
+                    } => {
+                        assert_eq!(path, "/var/lib/systemd/home/.local.private.tmp.deadbeef");
+                        assert_eq!(
+                            *flags,
+                            abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW
+                        );
+                        assert_eq!(*mode, 0o600);
+                        calls_seen.borrow_mut().push("open".into());
+                        out.push(abi::Return::Ok(serde_json::json!({ "fd": 42 })));
+                    }
+                    abi::Call::Pwrite {
+                        fd: abi::FdRef::Fd(42),
+                        index,
+                        data,
+                    } => {
+                        assert_eq!(*index, 0);
+                        written.borrow_mut().extend_from_slice(&data.0);
+                        calls_seen.borrow_mut().push("pwrite".into());
+                        out.push(abi::Return::Ok(
+                            serde_json::json!({ "written": data.0.len() }),
+                        ));
+                    }
+                    abi::Call::Close {
+                        fd: abi::FdRef::Fd(42),
+                    } => {
+                        calls_seen.borrow_mut().push("close".into());
+                        out.push(abi::Return::Ok(Value::Null));
+                    }
+                    other => panic!("unexpected call (must not chmod post-create!): {other:?}"),
+                }
+            }
+            Ok(abi::Results { results: out })
+        };
+
+        let payload = b"secret-ml-dsa-87-seed";
+        write_temp_file_via_batch(
+            Path::new("/var/lib/systemd/home/.local.private.tmp.deadbeef"),
+            payload,
+            0o600,
+            &batch,
+        )
+        .unwrap();
+        assert_eq!(*calls_seen.borrow(), vec!["open", "pwrite", "close"]);
+        assert_eq!(*written.borrow(), payload);
+    }
+
+    #[test]
+    fn keygen_creates_private_parent_0700_and_avoids_orphan_on_pub_collision() {
+        let dir = temp_dir("os-homectl-h10");
+        let nested = dir.join("private-dir");
+        let priv_path = nested.join("local.private");
+        let pub_path = dir.join("existing.pub.json");
+        fs::write(&pub_path, b"already-here").unwrap();
+
+        // `!force` collision on pub_path must fail BEFORE writing priv_path.
+        let err = generate_signer_key_files(&priv_path, &pub_path, None, false).unwrap_err();
+        assert!(err.contains("already exists"), "err={err}");
+        assert!(!priv_path.exists(), "must not leave orphaned private seed");
+
+        // Fresh generation into nested parent creates 0700 dir and 0600 private key.
+        let pub_path_fresh = nested.join("local.pub.json");
+        generate_signer_key_files(&priv_path, &pub_path_fresh, None, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            let key_mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(key_mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

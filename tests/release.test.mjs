@@ -7802,3 +7802,413 @@ test('Phase 4 (#135): root-only BootProfile defaults, homed username validation,
   assert.ok(!consoleWinSrc.includes('innerHTML'));
   assert.ok(!consoleWinSrc.includes('window.confirm'));
 });
+
+test('Phase 4 R2 (#1338 #4, B9, H9, H11): offline-installer RootTemplate/Base/PROTECTED_PATHS sync, COI+non-COI legacy root cutover & H11 desktop-shell teardown', async () => {
+  const { createBootProfileStore } = await import('../web/kernel/boot-profile.js');
+  const makeMemProfileIdb = initial => {
+    let stored = structuredClone(initial);
+    return {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore() {},
+            transaction(_name, mode, opts) {
+              const tx = { oncomplete: null, onerror: null, onabort: null, error: null, _wrote: false, abort() { tx.onabort?.(); } };
+              return {
+                durability: opts?.durability ?? 'default',
+                get error() { return tx.error; },
+                set oncomplete(fn) { tx.oncomplete = fn; },
+                set onerror(fn) { tx.onerror = fn; },
+                set onabort(fn) { tx.onabort = fn; },
+                abort() { tx.abort(); },
+                objectStore() {
+                  return {
+                    get() {
+                      const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                      queueMicrotask(() => {
+                        g.result = structuredClone(stored);
+                        g.onsuccess?.();
+                        if (mode === 'readonly' || !tx._wrote) tx.oncomplete?.();
+                      });
+                      return g;
+                    },
+                    put(val) {
+                      tx._wrote = true;
+                      stored = structuredClone(val);
+                      queueMicrotask(() => tx.oncomplete?.());
+                    },
+                  };
+                },
+              };
+            },
+            close() {},
+          };
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+  };
+  const osrBytes = Buffer.from('NAME="OS"\nID="os"\nVERSION_ID="3"\nPRETTY_NAME="OS Release v3"\n');
+  const osrNode = {
+    type: 'file',
+    sha384: sha384(osrBytes),
+    size: osrBytes.length,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [sha384(osrBytes)],
+  };
+  const emptyFile = {
+    type: 'file',
+    sha384: EMPTY_SHA384,
+    size: 0,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [],
+  };
+  const baseManifest = (kind, entries) => ({
+    format: 'os.image',
+    version: 4,
+    kind,
+    name: `test-${kind}`,
+    revision: '1',
+    abi: 1,
+    features: [],
+    level: 1,
+    provenance: {},
+    entries: entries.slice().sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  });
+
+  // 1. #1338 #4: RootTemplate accepts `/.extra`, `/.extra/sysext`, `/.extra/confext`, `/usr/lib`,
+  //    and regular file `/usr/lib/os-release`.
+  validateImageV4Manifest(baseManifest('roottemplate', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/.extra', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/.extra/confext', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/.extra/sysext', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/group', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+    { path: '/etc/passwd', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/root', uid: 0, gid: 0, mode: 0o700, node: { type: 'directory' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+    { path: '/var', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+  ]), 'roottemplate');
+
+  // 2. #1338 #1 + B12: Kind::Base allows baked file `/usr/lib/os-release` and valid `/lib -> usr/lib`,
+  //    while rejecting non-file `/usr/lib/os-release`, `/usr/lib/initrd-release`, whiteouts,
+  //    non-dir `/usr/lib`, and symlinks targeting protected paths.
+  validateImageV4Manifest(baseManifest('base', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/lib', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/lib' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+  ]), 'base');
+
+  for (const badBaseEntry of [
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc/os-release' } },
+    { path: '/usr/lib/initrd-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/usr/lib/.wh.os-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/usr/bad-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc/os-release' } },
+    { path: '/usr/bad-root-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/' } },
+    { path: '/usr/bad-etc-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc' } },
+    { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+  ]) {
+    assert.throws(
+      () => validateImageV4Manifest(baseManifest('base', [
+        { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+        badBaseEntry,
+      ]), 'base'),
+      /disallowed|forbidden/i,
+      `Kind::Base must reject ${badBaseEntry.path}`,
+    );
+  }
+
+  // 3. PROTECTED_PATHS sync for sysext/confext: block os-release, initrd-release, homed-keys, whiteouts, root-escape symlinks.
+  for (const [kind, badEntry] of [
+    ['sysext', { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode }],
+    ['sysext', { path: '/usr/lib/initrd-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['sysext', { path: '/usr/lib/.wh.os-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['sysext', { path: '/usr/lib', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['sysext', { path: '/usr/esc', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/' } }],
+    ['sysext', { path: '/usr/wh-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/bin/.wh.foo' } }],
+    ['confext', { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode }],
+    ['confext', { path: '/etc/initrd-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['confext', { path: '/etc/os/homed-keys/evil.json', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['confext', { path: '/etc/.wh..wh..opq', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['confext', { path: '/etc/esc', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '..' } }],
+  ]) {
+    assert.throws(
+      () => validateImageV4Manifest(baseManifest(kind, [
+        { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+        badEntry,
+      ]), kind),
+      /disallowed|forbidden/i,
+      `${kind} must reject ${badEntry.path}`,
+    );
+  }
+
+  // 4. B9 + H9: Real `console-window.js` worker + main API in BOTH COI & non-COI modes!
+  const esbuildMod = await loadEsbuild();
+  const cwBuild = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/console-window.js'],
+    bundle: true,
+    format: 'iife',
+    minify: false,
+    write: false,
+    external: ['./pkg/*'],
+    define: {
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const cwBundle = cwBuild.outputFiles[0].text
+    .replaceAll('createOfflineInstaller()', '__vmCreateOfflineInstaller()')
+    .replaceAll('createBootProfileStore()', '__vmCreateBootProfileStore()')
+    .replaceAll('createCowfsStore({', '__vmCreateCowfsStore({')
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  const makeDomNode = () => {
+    const node = {
+      style: {},
+      dataset: {},
+      children: [],
+      textContent: '',
+      className: '',
+      value: '',
+      scrollTop: 0,
+      scrollHeight: 0,
+      append(...xs) { this.children.push(...xs); },
+      replaceChildren(...xs) { this.children = [...xs]; },
+      setAttribute() {},
+      removeAttribute() {},
+      remove() {},
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      scrollTo() {},
+      querySelector() { return null; },
+    };
+    return node;
+  };
+
+  for (const isolated of [true, false]) {
+    // Seed a Phase 3 profile with `default_user: 'user'` pointing at legacy root volume!
+    const idb = makeMemProfileIdb({
+      version: 1,
+      root: { cow_fs: { volume_uuid: 'legacy-p3-vol', writer_mode: 'fork_on_busy' } },
+      default_user: 'user',
+      generation: null,
+      recovery: false,
+    });
+    const locks = { request: async (_n, _o, fn) => fn({}) };
+    const profileStore = createBootProfileStore({ idb, locks });
+
+    let recoveryMode = true;
+    const resetCalls = [];
+    const bootProfilesSeen = [];
+    const wasmBytes = new Uint8Array([0, 97, 115, 109]);
+    const wasmSha = createHash('sha384').update(wasmBytes).digest('hex');
+
+    const mockStatus = () => (recoveryMode
+      ? {
+          stage: 'stage1_recovery',
+          mounted_root: null,
+          recovery: {
+            volume_uuid: 'legacy-p3-vol',
+            message: 'Legacy mutable /etc detected',
+            reason: { kind: 'amutable_legacy_etc_reset_required', found_layout: 'legacy', expected_layout: 'amutable-v1' },
+            available_snapshots: [],
+          },
+        }
+      : {
+          stage: 'stage2',
+          mounted_root: { volume_uuid: 'clean-amutable-v1-vol', writer_mode: 'fork_on_busy' },
+          recovery: null,
+        });
+
+    const mockWasmBindgen = async () => {};
+    mockWasmBindgen.Kernel = class MockKernel {
+      set_trust() {}
+      async boot_stage1_standalone(_store, profileJson) {
+        bootProfilesSeen.push(JSON.parse(profileJson));
+        return JSON.stringify(mockStatus());
+      }
+      async boot_menu_inspect() {
+        return JSON.stringify({ entries: [], loader: { timeout: { seconds: 0 } } });
+      }
+      standalone_status() { return JSON.stringify(mockStatus()); }
+      async boot_reset_root_volume(uuid) {
+        resetCalls.push({ mode: 'coi', uuid });
+        recoveryMode = false;
+        return JSON.stringify({ stage: 'stage0_menu' });
+      }
+      async close_clean_root() { return JSON.stringify({ closed: true }); }
+      async flush_root() { return JSON.stringify(null); }
+    };
+    mockWasmBindgen.OfflineBootRuntime = {
+      async boot(_store, profileJson) {
+        bootProfilesSeen.push(JSON.parse(profileJson));
+        return {
+          status: () => mockStatus(),
+          async boot_menu_inspect() {
+            return { entries: [], loader: { timeout: { seconds: 0 } } };
+          },
+          async reset_legacy_root_volume(uuid) {
+            resetCalls.push({ mode: 'non-coi', uuid });
+            recoveryMode = false;
+            return mockStatus();
+          },
+          async close_clean_with_prune() { return { closed: true }; },
+          async flush_for_suspend() { return null; },
+        };
+      },
+    };
+    const mockInstaller = {
+      async resolveInstalledForBoot() {
+        return {
+          releaseId: 'rel-p4-b9',
+          rolledBack: false,
+          pinnedGeneration: false,
+          release: { loader: { client_kernel_wasm: '/client_kernel_bg.wasm', client_kernel_sha384: wasmSha } },
+          imagesRaw: ['', '{}', '{}', '{}'],
+          images: { initramfs: {}, root_template: {}, base: {}, sysext: [], confext: [] },
+        };
+      },
+      async verifyInstalledOffline() {
+        return {
+          trustText: '{}', manifestText: '{}', signatureText: '{}',
+          kernelText: '{}', kernelSigText: '{}', initramfsDescText: '{}', initramfsSigText: '{}',
+          imagesRaw: ['', '{}', '{}', '{}'],
+          images: { initramfs: {}, root_template: {}, base: {}, sysext: [], confext: [] },
+        };
+      },
+      async readVerifiedBootAsset(_boot, path) {
+        return path.endsWith('.wasm') ? wasmBytes.slice() : new TextEncoder().encode('// mock');
+      },
+      async markBootHealthy() {},
+    };
+
+    class MockWorkerGlobalScope {
+      static [Symbol.hasInstance](v) { return Boolean(v && v.WorkerGlobalScope === MockWorkerGlobalScope); }
+    }
+    let hostOnMsg = null;
+    const workerSb = Object.assign(new MockWorkerGlobalScope(), {
+      WorkerGlobalScope: MockWorkerGlobalScope,
+      crossOriginIsolated: isolated,
+      location: new URL('https://os.test/console-window.js'),
+      crypto: webcrypto,
+      TextEncoder, TextDecoder, Headers, Request, Response,
+      URL: Object.assign(function (...a) { return new URL(...a); }, URL, {
+        createObjectURL: () => 'blob:https://os.test/mock-p4',
+        revokeObjectURL: () => {},
+      }),
+      Blob: class { constructor(p) { this.parts = p; } },
+      Uint8Array, ArrayBuffer,
+      structuredClone: v => JSON.parse(JSON.stringify(v)),
+      console, setTimeout, clearTimeout,
+      addEventListener() {}, removeEventListener() {},
+      postMessage(msg) { queueMicrotask(() => hostOnMsg?.({ data: msg })); },
+      onmessage: null,
+      __vmCreateOfflineInstaller: () => mockInstaller,
+      __vmCreateBootProfileStore: () => profileStore,
+      __vmCreateCowfsStore: () => ({ async listVolumes() { return []; } }),
+      __vmDynamicImport: async () => ({ default: mockWasmBindgen, Kernel: mockWasmBindgen.Kernel, OfflineBootRuntime: mockWasmBindgen.OfflineBootRuntime }),
+    });
+    workerSb.self = workerSb;
+    workerSb.globalThis = workerSb;
+
+    let created = false;
+    class LinkedWorker {
+      constructor() {
+        this._main = !created;
+        if (this._main) {
+          created = true;
+          vm.runInNewContext(cwBundle, workerSb, { filename: `p4-b9-worker-${isolated}.js` });
+        }
+      }
+      set onmessage(fn) { if (this._main) hostOnMsg = fn; }
+      get onmessage() { return this._main ? hostOnMsg : null; }
+      postMessage(msg) { if (this._main) queueMicrotask(() => workerSb.onmessage?.({ data: msg })); }
+      terminate() {}
+    }
+    const winSb = {
+      crossOriginIsolated: isolated,
+      location: new URL('https://os.test/console.html?standalone=1'),
+      opener: null,
+      crypto: webcrypto,
+      TextEncoder, TextDecoder, URL, URLSearchParams, Uint8Array, ArrayBuffer,
+      structuredClone: v => JSON.parse(JSON.stringify(v)),
+      Worker: LinkedWorker,
+      document: {
+        documentElement: makeDomNode(),
+        body: makeDomNode(),
+        title: '',
+        createElement: () => makeDomNode(),
+        createTextNode: t => ({ textContent: String(t) }),
+        getElementById: () => makeDomNode(),
+        querySelector: () => makeDomNode(),
+        addEventListener() {},
+      },
+      addEventListener() {}, removeEventListener() {},
+      console, setTimeout, clearTimeout,
+      __vmCreateOfflineInstaller: () => mockInstaller,
+      __vmCreateBootProfileStore: () => profileStore,
+      __vmCreateCowfsStore: () => ({ async listVolumes() { return []; } }),
+      __vmDynamicImport: async () => ({}),
+    };
+    winSb.window = winSb;
+    winSb.self = winSb;
+    winSb.globalThis = winSb;
+    vm.runInNewContext(cwBundle, winSb, { filename: `p4-b9-win-${isolated}.js` });
+    const api = winSb.osStandaloneConsole;
+    await api.ready;
+
+    // H9: Mismatched volume UUID MUST be rejected with EPERM (zero deletions)!
+    await assert.rejects(
+      () => api.resetLegacyRootVolume('other-unrelated-volume'),
+      err => err?.errno === 'EPERM',
+      `H9 (${isolated}): mismatched volume UUID must fail EPERM`,
+    );
+    assert.equal(resetCalls.length, 0);
+
+    // B9: Matching legacy volume UUID succeeds in BOTH COI and non-COI modes and resets default_user -> 'root'!
+    const nextStatus = await api.resetLegacyRootVolume('legacy-p3-vol');
+    assert.equal(nextStatus.stage, 'stage2');
+    assert.equal(nextStatus.mounted_root.volume_uuid, 'clean-amutable-v1-vol');
+    assert.deepEqual(resetCalls, [{ mode: isolated ? 'coi' : 'non-coi', uuid: 'legacy-p3-vol' }]);
+    const persisted = await profileStore.load();
+    assert.equal(persisted.default_user, 'root', `B9 (${isolated}): persisted profile must reset default_user -> 'root'`);
+    assert.equal(persisted.root.cow_fs.volume_uuid, 'clean-amutable-v1-vol');
+    assert.equal(persisted.recovery, false);
+    if (isolated) {
+      assert.equal(bootProfilesSeen.at(-1).default_user, 'root', 'B9 (COI): reboot profile must pass default_user=root');
+      assert.equal(bootProfilesSeen.at(-1).root.cow_fs.volume_uuid, null);
+    }
+
+    // H9: Once out of `amutable_legacy_etc_reset_required` recovery, calling resetLegacyRootVolume MUST fail EPERM!
+    await assert.rejects(
+      () => api.resetLegacyRootVolume('clean-amutable-v1-vol'),
+      err => err?.errno === 'EPERM',
+      `H9 (${isolated}): reset outside amutable_legacy_etc_reset_required must fail EPERM`,
+    );
+  }
+
+  // 5. Verify B9, H9 & H11 contracts in `web/kernel/client.js`.
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes("p.default_user = 'root';"), 'B9: client.js must reset default_user to root');
+  assert.ok(clientSrc.includes("activeFailure?.kind !== 'amutable_legacy_etc_reset_required'"), 'H9: client.js must gate stage0_reset_legacy_root on amutable_legacy_etc_reset_required');
+  assert.ok(clientSrc.includes('stopDesktopShellForOwner'), 'H11: client.js must stop prior desktop-shell across user switches');
+  assert.ok(clientSrc.includes('skipDesktopShellSync'), 'H11: client.js must coordinate desktop-shell stop/start between greeter switch and non-greeter login_refresh');
+});

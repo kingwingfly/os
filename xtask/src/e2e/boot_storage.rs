@@ -1068,7 +1068,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         page,
         "/var/tmp/vault-boot-pub.key",
         "e2e-vault-boot-key",
-        "local-admin",
+        "org:personal-0",
     )?;
     exec_cmd_ok(
         page,

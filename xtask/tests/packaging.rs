@@ -310,6 +310,19 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
         "os-release: {os_rel_txt}"
     );
     assert_eq!(read_tpl_file("/usr/lib/os-release"), os_rel_txt);
+    let base_osr = base
+        .entries
+        .iter()
+        .find(|e| e.path == "/usr/lib/os-release")
+        .expect("Kind::Base image must emit /usr/lib/os-release so /usr mount does not shadow it");
+    assert_eq!((base_osr.uid, base_osr.gid, base_osr.mode), (0, 0, 0o644));
+    match &base_osr.node {
+        os_image::Node::File { sha384, .. } => {
+            let base_osr_txt = fs::read_to_string(root.join(format!("one/blobs/{sha384}"))).unwrap();
+            assert_eq!(base_osr_txt, os_rel_txt);
+        }
+        other => panic!("expected regular file for base /usr/lib/os-release, got {other:?}"),
+    }
     let default_bls_txt = read_tpl_file("/boot/loader/entries/os-local.conf");
     let default_bls = abi::boot::parse_bls_entry("os-local.conf", &default_bls_txt).unwrap();
     let default_bls_cmdline = default_bls.cmdline();

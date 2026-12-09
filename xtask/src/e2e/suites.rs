@@ -150,7 +150,7 @@ fn desktop_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     terminal.wait_for(
         READY,
         POLL,
-        "(document.querySelector('#screen')?.innerText || '').split('\\n').some(l => l.trim() === '$')",
+        "(document.querySelector('#screen')?.innerText || '').split('\\n').some(l => l.trim() === '$' || l.trim() === '#')",
     )?;
     terminal.fill_input("#term-input", r#"echo "pty-dash-stdout" > /dev/std"#)?;
     terminal.press_key("Tab", "Tab", 9)?;

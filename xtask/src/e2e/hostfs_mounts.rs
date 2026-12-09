@@ -242,16 +242,30 @@ fn wait_for_user_services(page: &Page<'_>) -> Result<u64> {
     let uid = creds["uid"]
         .as_u64()
         .ok_or_else(|| CdpError::Message(format!("getcreds missing uid: {creds}")))?;
-    let calls = json!([
-        {"stat": {"path": "/run/mount/control.sock"}},
-        {"stat": {"path": format!("/run/user/{uid}/mount.sock")}},
-        {"stat": {"path": format!("/run/user/{uid}/export.sock")}},
-    ]);
+    // Phase 4 root-only fresh boot (`uid == 0`): no `user-session@0.service`; system
+    // `mountd.service` and `exportd.service` bind `/run/{mount,export}/control.sock`.
+    let paths: Vec<String> = if uid == 0 {
+        vec![
+            "/run/mount/control.sock".into(),
+            "/run/export/control.sock".into(),
+        ]
+    } else {
+        vec![
+            "/run/mount/control.sock".into(),
+            format!("/run/user/{uid}/mount.sock"),
+            format!("/run/user/{uid}/export.sock"),
+        ]
+    };
+    let expected_len = paths.len();
+    let calls: Vec<Value> = paths
+        .iter()
+        .map(|path| json!({"stat": {"path": path}}))
+        .collect();
     let body = json!({ "calls": calls, "sudo": false }).to_string();
     let pred = format!(
         r#"fetch('/api/sys', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: {} }})
             .then(r => r.json())
-            .then(j => Array.isArray(j.results) && j.results.length === 3 && j.results.every(r => (r.ok?.mode & 0o170000) === 0o140000))"#,
+            .then(j => Array.isArray(j.results) && j.results.length === {expected_len} && j.results.every(r => (r.ok?.mode & 0o170000) === 0o140000))"#,
         json!(body)
     );
     page.wait_for(READY, POLL, &pred)?;
@@ -1438,10 +1452,13 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
             || mountd_status.to_ascii_lowercase().contains("running"),
         format!("unexpected mountd.service status: {mountd_status}"),
     )?;
-    for (sock_path, expected_mode, expected_uid) in [
-        ("/run/mount/control.sock".to_owned(), 0o140666u64, 0u64),
-        (format!("/run/user/{uid}/mount.sock"), 0o140600u64, uid),
-    ] {
+    let mut sock_checks = vec![("/run/mount/control.sock".to_owned(), 0o140666u64, 0u64)];
+    if uid == 0 {
+        sock_checks.push(("/run/export/control.sock".to_owned(), 0o140666u64, 998u64));
+    } else {
+        sock_checks.push((format!("/run/user/{uid}/mount.sock"), 0o140600u64, uid));
+    }
+    for (sock_path, expected_mode, expected_uid) in sock_checks {
         let st = page_call(page, json!({"stat": {"path": sock_path}}), false)?;
         let mode = st["mode"].as_u64().unwrap_or(0) & 0o177777;
         assert_eq_val(&mode, &expected_mode, &format!("{sock_path} socket mode"))?;
@@ -1912,7 +1929,7 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
         page,
         "/var/tmp/fuse-allow-pub.key",
         "e2e-fuse-allow-key",
-        "local-admin",
+        "org:personal-0",
     )?;
     exec_cmd_ok(
         page,

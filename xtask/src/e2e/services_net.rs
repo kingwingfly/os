@@ -184,13 +184,28 @@ fn page_mkdirp(page: &Page<'_>, path: &str, mode: u32, sudo: bool) -> Result<()>
     if parts.is_empty() {
         return Ok(());
     }
-    let calls: Vec<Value> = (0..parts.len())
-        .map(|i| {
-            let p = format!("/{}", parts[..=i].join("/"));
-            json!({ "mkdir": { "path": p, "mode": mode } })
-        })
+    let prefixes: Vec<String> = (0..parts.len())
+        .map(|i| format!("/{}", parts[..=i].join("/")))
         .collect();
-    let results = page_sys(page, Value::Array(calls), sudo)?;
+    let stat_calls: Vec<Value> = prefixes
+        .iter()
+        .map(|p| json!({ "stat": { "path": p } }))
+        .collect();
+    let stat_results = page_sys(page, Value::Array(stat_calls), sudo)?;
+    let mkdir_calls: Vec<Value> = prefixes
+        .iter()
+        .zip(stat_results.iter())
+        .filter(|(_, st)| {
+            !st.get("ok")
+                .and_then(|ok| ok["mode"].as_u64())
+                .is_some_and(|m| (m & 0o170000) == 0o040000)
+        })
+        .map(|(p, _)| json!({ "mkdir": { "path": p, "mode": mode } }))
+        .collect();
+    if mkdir_calls.is_empty() {
+        return Ok(());
+    }
+    let results = page_sys(page, Value::Array(mkdir_calls), sudo)?;
     for res in results {
         if let Some(err) = res.get("err")
             && err["errno"] != "EEXIST"
@@ -2652,7 +2667,7 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             page,
             "/var/tmp/kubelet-cfg-pub.key",
             "e2e-kubelet-cfg-key",
-            "local-admin",
+            "org:personal-0",
         )?;
         page_mkdirp(page, "/var/tmp/kubelet-confext-src/etc/kubelet", 0o700, false)?;
         let cfg_json = json!({
@@ -3194,17 +3209,82 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             "Boolean(window.os?.loginSession) && window.os.loginSession().then(s => s?.connected === true)",
         )?;
         switch_local_user(page, "root", "", true)?;
+        // Phase 4 root-only bootstrap has no pre-baked `user:1000`; provision a real unprivileged
+        // `homed` user (`svcuser`, uid 60001) to exercise cross-UID account switching.
+        let svc_sudo = ExecOpts {
+            sudo: true,
+            ..ExecOpts::default()
+        };
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "keygen",
+                "--out",
+                "/var/tmp/svc-homed.key",
+                "--label",
+                "svc-lifecycle-e2e",
+                "--force",
+                "--json",
+            ],
+            svc_sudo.clone(),
+        )?;
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "enroll-signer",
+                "/var/tmp/svc-homed.key.pub.json",
+                "--json",
+            ],
+            svc_sudo.clone(),
+        )?;
+        let svc_pass = format!("svc-homed-{}", unique_suffix());
+        let svc_pw_opts = ExecOpts {
+            sudo: true,
+            stdin: &svc_pass,
+            ..ExecOpts::default()
+        };
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "create",
+                "svcuser",
+                "--storage=luks2",
+                "--uid",
+                "60001",
+                "--image-size-mib",
+                "2",
+                "--signer-key",
+                "/var/tmp/svc-homed.key",
+                "--password-stdin",
+                "--pbkdf-memory",
+                "47104",
+                "--pbkdf-force-iterations",
+                "1",
+                "--pbkdf-parallel",
+                "1",
+                "--json",
+            ],
+            svc_pw_opts.clone(),
+        )?;
+        exec_cmd_ok(
+            page,
+            &["homectl", "activate", "svcuser", "--password-stdin", "--json"],
+            svc_pw_opts,
+        )?;
         start_bg_tty_script(page, "older", "echo OLD-READY; sleep 120")?;
         page.wait_for(
             Duration::from_secs(20),
             POLL,
             "(window.older?.output || '').includes('OLD-READY')",
         )?;
-        switch_local_user(page, "user", "", true)?;
+        switch_local_user(page, "svcuser", &svc_pass, false)?;
         page.wait_for(
             Duration::from_secs(15),
             POLL,
-            "window.os.loginSession().then(s => s?.session?.uid !== 0)",
+            "window.os.loginSession().then(s => s?.session?.uid === 60001)",
         )?;
 
         let second = ctx.context.new_page()?;

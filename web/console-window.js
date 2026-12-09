@@ -1142,28 +1142,58 @@ if (IS_WORKER) {
           }
           break;
         case 'reset_legacy_root_volume': {
-          requireActiveRuntime();
-          await refreshStandaloneTrustForReboot();
-          requireActiveRuntime();
-          const volumeUuid = typeof args?.volumeUuid === 'string' && args.volumeUuid.trim()
-            ? args.volumeUuid.trim()
-            : (typeof lastBootArgs?.bootProfile?.root?.cow_fs?.volume_uuid === 'string'
-              ? lastBootArgs.bootProfile.root.cow_fs.volume_uuid.trim()
-              : '');
-          if (!volumeUuid || volumeUuid.includes('\0') || volumeUuid.includes('/')) {
-            throw Object.assign(new Error('Missing or invalid legacy root volume UUID.'), { errno: 'EINVAL' });
-          }
-          if (kernel && typeof kernel.boot_reset_root_volume === 'function') {
-            await kernel.boot_reset_root_volume(volumeUuid);
-            const nextProfile = structuredClone(lastBootArgs.bootProfile);
-            nextProfile.recovery = false;
-            if (nextProfile.root?.cow_fs) nextProfile.root.cow_fs.volume_uuid = null;
-            lastBootArgs.bootProfile = nextProfile;
-            const rb = await bootStandaloneOnKernel(nextProfile, lastBootArgs);
-            result = rb.status;
-          } else {
-            throw Object.assign(new Error('Kernel does not support boot_reset_root_volume.'), { errno: 'ENOSYS' });
-          }
+          result = await withExclusiveReboot(async () => {
+            requireActiveRuntime();
+            await refreshStandaloneTrustForReboot();
+            requireActiveRuntime();
+            // Phase 4 R2 H9: Strictly gate legacy root deletion on active Stage 1 recovery
+            // `amutable_legacy_etc_reset_required` AND exact `recovery.volume_uuid` match.
+            const curStatus = kernel
+              ? JSON.parse(kernel.standalone_status())
+              : (typeof runtime?.status === 'function' ? runtime.status() : null);
+            const rec = curStatus?.stage === 'stage1_recovery' ? curStatus?.recovery : null;
+            const expectedUuid = typeof rec?.volume_uuid === 'string' ? rec.volume_uuid.trim() : '';
+            if (rec?.reason?.kind !== 'amutable_legacy_etc_reset_required' || !expectedUuid) {
+              throw Object.assign(
+                new Error('Legacy root reset is only permitted during amutable_legacy_etc_reset_required recovery.'),
+                { errno: 'EPERM' },
+              );
+            }
+            const requestedUuid = typeof args?.volumeUuid === 'string' ? args.volumeUuid.trim() : '';
+            if (requestedUuid && requestedUuid !== expectedUuid) {
+              throw Object.assign(
+                new Error('Requested volume UUID does not match the active legacy root recovery volume.'),
+                { errno: 'EPERM' },
+              );
+            }
+            const volumeUuid = expectedUuid;
+            if (!volumeUuid || volumeUuid === 'os-esp-boot-v1' || volumeUuid.includes('\0') || volumeUuid.includes('/')) {
+              throw Object.assign(new Error('Missing or invalid legacy root volume UUID.'), { errno: 'EINVAL' });
+            }
+            if (kernel && typeof kernel.boot_reset_root_volume === 'function') {
+              await kernel.boot_reset_root_volume(volumeUuid);
+              const nextProfile = structuredClone(lastBootArgs.bootProfile);
+              nextProfile.recovery = false;
+              nextProfile.default_user = 'root';
+              if (nextProfile.root?.cow_fs) nextProfile.root.cow_fs.volume_uuid = null;
+              lastBootArgs.bootProfile = nextProfile;
+              const rb = await bootStandaloneOnKernel(nextProfile, lastBootArgs);
+              lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, rb?.status);
+              return rb.status;
+            }
+            if (runtime && typeof runtime.reset_legacy_root_volume === 'function') {
+              const st = await runtime.reset_legacy_root_volume(volumeUuid);
+              const nextProfile = structuredClone(lastBootArgs.bootProfile);
+              nextProfile.recovery = false;
+              nextProfile.default_user = 'root';
+              if (nextProfile.root?.cow_fs) {
+                nextProfile.root.cow_fs.volume_uuid = st?.mounted_root?.volume_uuid ?? null;
+              }
+              lastBootArgs.bootProfile = mergeProvisionedBootProfile(nextProfile, st);
+              return st;
+            }
+            throw Object.assign(new Error('Runtime does not support reset_legacy_root_volume.'), { errno: 'ENOSYS' });
+          });
           break;
         }
         case 'switch_root_attempt':
@@ -1947,8 +1977,12 @@ async function runStandaloneOfflineBoot(params) {
           type: 'button',
           'data-recovery-reset-legacy-root': '1',
           onClick: async () => {
-            currentStatus = await api.resetLegacyRootVolume(recovery.volume_uuid ?? null);
-            transcriptLines.push(`[recovery] Reset legacy root volume and provisioned ${currentStatus.mounted_root?.volume_uuid ?? 'clean root'}`);
+            try {
+              currentStatus = await api.resetLegacyRootVolume(recovery.volume_uuid ?? null);
+              transcriptLines.push(`[recovery] Reset legacy root volume and provisioned ${currentStatus.mounted_root?.volume_uuid ?? 'clean root'}`);
+            } catch (err) {
+              transcriptLines.push(`[recovery] Legacy root reset failed: ${err?.message ?? err}`);
+            }
             render();
           },
         }, 'Reset Legacy Root Volume'));
@@ -2363,11 +2397,21 @@ async function runStandaloneOfflineBoot(params) {
     },
     resetLegacyRootVolume: async volumeUuid => {
       currentStatus = await rpc.call('reset_legacy_root_volume', { volumeUuid });
-      if (currentStatus.mounted_root?.volume_uuid) {
-        const updatedProfile = await profileStore.setVolumeUuid(currentStatus.mounted_root.volume_uuid);
-        if (updatedProfile) {
-          await rpc.call('sync_boot_profile', { bootProfile: structuredClone(updatedProfile) }).catch(() => {});
+      // Phase 4 R2 B9: Persist reset `default_user: 'root'`, `recovery: false`, and updated
+      // `volume_uuid` (or `null`) so upgraded Phase 3 browser profiles boot cleanly.
+      const nextUuid = currentStatus?.mounted_root?.volume_uuid ?? null;
+      const updatedProfile = await profileStore.update(p => {
+        if (!p.root || typeof p.root !== 'object' || !p.root.cow_fs) {
+          p.root = { cow_fs: { volume_uuid: nextUuid, writer_mode: 'fork_on_busy' } };
+        } else {
+          p.root.cow_fs.volume_uuid = nextUuid;
         }
+        p.default_user = 'root';
+        p.recovery = false;
+        return p;
+      });
+      if (updatedProfile) {
+        await rpc.call('sync_boot_profile', { bootProfile: structuredClone(updatedProfile) }).catch(() => {});
       }
       render();
       return currentStatus;

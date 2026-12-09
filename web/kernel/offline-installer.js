@@ -119,8 +119,9 @@ const KERNEL_ABI_VERSION = 1;
 const ALLOWED_IMAGE_FEATURES = new Set(['wasi-preview1', 'os-abi-1', 'wasix-fork-v4']);
 const INITRAMFS_DIRS = new Set(['/dev', '/proc', '/run', '/sysroot', '/tmp']);
 const ROOT_TEMPLATE_DIRS = new Set([
+  '/.extra', '/.extra/sysext', '/.extra/confext',
   '/boot', '/dev', '/dev/pts', '/mnt', '/mnt/cloud', '/mnt/local', '/mnt/public', '/mnt/shared',
-  '/mnt/sysroots', '/opt', '/opt/private', '/proc', '/run', '/srv', '/sys', '/tmp', '/usr',
+  '/mnt/sysroots', '/opt', '/opt/private', '/proc', '/run', '/srv', '/sys', '/tmp', '/usr', '/usr/lib',
 ]);
 const BASE_TOP_LINKS = new Set(['/bin', '/sbin', '/lib', '/lib64']);
 const BASE_MERGE_DIRS = new Set(['/opt', '/etc']);
@@ -141,6 +142,11 @@ const PROTECTED_PATHS = [
   '/etc/sudoers',
   '/etc/sudoers.d',
   '/etc/os-trust',
+  '/etc/os/homed-keys',
+  '/etc/os-release',
+  '/usr/lib/os-release',
+  '/etc/initrd-release',
+  '/usr/lib/initrd-release',
 ];
 
 const HEX96 = /^[a-f0-9]{96}$/;
@@ -515,6 +521,59 @@ function below(path, root) {
 
 function isProtected(path) {
   return PROTECTED_PATHS.some(p => below(path, p));
+}
+
+function isProtectedAncestor(dir) {
+  if (!validPath(dir)) return false;
+  if (dir === '/') return true;
+  return PROTECTED_PATHS.some(p => below(p, dir));
+}
+
+function hasAnyWhiteoutSegment(path) {
+  if (path === '/') return false;
+  return path.slice(1).split('/').some(seg => seg.startsWith('.wh.'));
+}
+
+function hasForbiddenExtensionWhiteout(path) {
+  if (path === '/') return false;
+  const segments = path.slice(1).split('/');
+  for (let idx = 0; idx < segments.length; idx++) {
+    const seg = segments[idx];
+    const isLast = idx + 1 === segments.length;
+    if (seg === '.wh..wh..opq') {
+      if (!isLast) return true;
+      const dir = parentPath(path);
+      if (isProtected(dir) || isProtectedAncestor(dir)) return true;
+    } else if (seg.startsWith('.wh..wh.')) {
+      return true;
+    } else if (seg.startsWith('.wh.')) {
+      const targetName = seg.slice(4);
+      if (!isLast || !targetName || targetName === '.' || targetName === '..' || targetName.startsWith('.wh.')) {
+        return true;
+      }
+      const dir = parentPath(path);
+      const whitedOut = dir === '/' ? `/${targetName}` : `${dir}/${targetName}`;
+      if (isProtected(whitedOut) || isProtectedAncestor(whitedOut)) return true;
+    }
+  }
+  return false;
+}
+
+function resolveLexicalSymlink(linkPath, target) {
+  if (typeof target !== 'string' || !target || target.length > 4096 || target.includes('\0')) return null;
+  const parts = target.startsWith('/')
+    ? []
+    : parentPath(linkPath).split('/').filter(Boolean);
+  for (const seg of target.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return '/' + parts.join('/');
 }
 
 function parentPath(path) {
@@ -2441,7 +2500,7 @@ function resolveInMap(entriesMap, path) {
   return '/' + parts.join('/');
 }
 
-function allowsImagePath(kind, path, isDir) {
+function allowsImagePath(kind, path, isDir, nodeType = null) {
   if (path === '/') return isDir;
   switch (kind) {
     case 'boot':
@@ -2466,20 +2525,37 @@ function allowsImagePath(kind, path, isDir) {
           || below(path, '/var')
           || below(path, '/root')
           || below(path, '/home')
+          || (nodeType === 'file' && path === '/usr/lib/os-release')
           || (isDir && ROOT_TEMPLATE_DIRS.has(path))
         )
       );
     case 'base':
+      if (hasAnyWhiteoutSegment(path)) return false;
+      if (path === '/usr/lib/os-release') return nodeType === 'file';
       return (
-        below(path, '/usr')
-        || below(path, '/sys')
-        || BASE_TOP_LINKS.has(path)
-        || (isDir && BASE_MERGE_DIRS.has(path))
+        !isProtected(path)
+        && (isDir || !isProtectedAncestor(path))
+        && (
+          below(path, '/usr')
+          || below(path, '/sys')
+          || BASE_TOP_LINKS.has(path)
+          || (isDir && BASE_MERGE_DIRS.has(path))
+        )
       );
     case 'sysext':
-      return below(path, '/usr') || below(path, '/opt');
+      return (
+        (below(path, '/usr') || below(path, '/opt'))
+        && !isProtected(path)
+        && (isDir || !isProtectedAncestor(path))
+        && !hasForbiddenExtensionWhiteout(path)
+      );
     case 'confext':
-      return below(path, '/etc') && !isProtected(path);
+      return (
+        below(path, '/etc')
+        && !isProtected(path)
+        && (isDir || !isProtectedAncestor(path))
+        && !hasForbiddenExtensionWhiteout(path)
+      );
     case 'workload':
       return below(path, '/workload');
     default:
@@ -2549,7 +2625,7 @@ export function validateImageV4Manifest(image, expectedKind) {
       throw new Error('Invalid image entry node.');
     }
     const isDir = entry.node.type === 'directory';
-    if (!allowsImagePath(image.kind, entry.path, isDir)) {
+    if (!allowsImagePath(image.kind, entry.path, isDir, entry.node.type)) {
       throw new Error(`Image ${image.kind} entry disallowed: ${entry.path}`);
     }
     if (image.kind === 'boot' && entry.node.type === 'symlink') {
@@ -2578,6 +2654,33 @@ export function validateImageV4Manifest(image, expectedKind) {
       if (typeof target !== 'string' || !target || target.length > 4096 || target.includes('\0')) {
         throw new Error(`Invalid symlink target on ${entry.path}.`);
       }
+      if (image.kind === 'base') {
+        const resolved = resolveLexicalSymlink(entry.path, target);
+        if (
+          !resolved
+          || resolved === '/'
+          || below(resolved, '/etc')
+          || isProtected(resolved)
+          || hasAnyWhiteoutSegment(resolved)
+        ) {
+          throw new Error(`Base image symlink targets forbidden path: ${entry.path} -> ${target}`);
+        }
+      } else if (image.kind === 'sysext' || image.kind === 'confext') {
+        const resolved = resolveLexicalSymlink(entry.path, target);
+        const inRoots = image.kind === 'sysext'
+          ? (resolved !== null && (below(resolved, '/usr') || below(resolved, '/opt')))
+          : (resolved !== null && below(resolved, '/etc'));
+        if (
+          !resolved
+          || resolved === '/'
+          || !inRoots
+          || isProtected(resolved)
+          || isProtectedAncestor(resolved)
+          || hasAnyWhiteoutSegment(resolved)
+        ) {
+          throw new Error(`Extension image symlink targets forbidden path: ${entry.path} -> ${target}`);
+        }
+      }
     } else if (isDir) {
       assertPlainObjectWithKeys(entry.node, ['type'], [], 'directory node');
     } else {
@@ -2598,8 +2701,9 @@ export function validateImageV4Manifest(image, expectedKind) {
     for (const entry of image.entries) {
       if (entry.node.type === 'symlink') {
         const physical = resolveInMap(byPath, entry.path);
-        const targetIsDir = byPath.get(physical)?.node?.type === 'directory';
-        if (!allowsImagePath(image.kind, physical, targetIsDir)) {
+        const targetNode = byPath.get(physical)?.node;
+        const targetIsDir = targetNode?.type === 'directory';
+        if (!allowsImagePath(image.kind, physical, targetIsDir, targetNode?.type)) {
           throw new Error(`Image symlink escapes its roots: ${entry.path} -> ${physical}`);
         }
         if (image.kind === 'initramfs' && isProtected(physical)) {

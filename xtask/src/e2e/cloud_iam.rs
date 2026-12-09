@@ -1131,12 +1131,23 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
             !mounts_pre.contains(" /mnt/cloud cloud "),
             format!("unexpected implicit /mnt/cloud auto-mount in Phase 2: {mounts_pre}"),
         )?;
-        let non_sudo_ctl = exec_cmd(page, &["sysrootctl", "context", "--json"], ExecOpts::default())?;
+        let non_sudo_ctl = exec_cmd(
+            page,
+            &[
+                "su",
+                "-s",
+                "/bin/sh",
+                "nobody",
+                "-c",
+                "sysrootctl context --json",
+            ],
+            ExecOpts::default(),
+        )?;
         ensure(
             non_sudo_ctl.status != 0
                 && non_sudo_ctl.stderr.to_lowercase().contains("0600"),
             format!(
-                "expected non-sudo sysrootctl denied on 0600 /dev/cloud-ctl: status={} stderr={:?}",
+                "expected unprivileged sysrootctl denied on 0600 /dev/cloud-ctl: status={} stderr={:?}",
                 non_sudo_ctl.status, non_sudo_ctl.stderr
             ),
         )?;
@@ -7570,7 +7581,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         page,
         "/var/tmp/p3-crypt-pub.key",
         "e2e-p3-crypt-key",
-        "local-admin",
+        "org:personal-0",
     )?;
     exec_cmd_ok(
         page,

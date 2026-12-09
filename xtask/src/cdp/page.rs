@@ -1935,7 +1935,41 @@ impl OpaqueFrame<'_> {
         self.page.drag(x, y, x + dx, y + dy, 8)
     }
 
+    fn ensure_user_activation(&self) {
+        let has_focus = self
+            .evaluate("document.hasFocus()")
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !has_focus && self.click_selector("#viewport").is_err() {
+            let _ = self.click_selector("body");
+        }
+    }
+
     pub fn fill_input(&self, selector: &str, text: &str) -> Result<()> {
+        // Phase 4 R2 (#1338 #8): Establish Chromium user activation inside the opaque iframe
+        // before focusing `#term-input` or form controls (matching `common::run_terminal`,
+        // preventing Chromium `focus-without-user-activation`).
+        if selector == "#term-input" {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _ = self.click_selector("#viewport");
+                if self
+                    .evaluate("document.hasFocus() && document.activeElement?.id === 'term-input'")
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else if self.click_selector(selector).is_err() {
+            self.ensure_user_activation();
+        }
         self.evaluate(&format!(
             "(() => {{ const e = document.querySelector({}); e.focus(); e.select(); }})()",
             json!(selector)
@@ -1948,11 +1982,13 @@ impl OpaqueFrame<'_> {
     }
 
     pub fn press_key(&self, key: &str, code: &str, vk: u32) -> Result<()> {
+        self.ensure_user_activation();
         self.evaluate("window.focus()")?;
         self.page.press_key(key, code, vk)
     }
 
     pub fn press_key_chord(&self, modifiers: u32, key: &str, code: &str, vk: i64) -> Result<()> {
+        self.ensure_user_activation();
         self.evaluate("window.focus()")?;
         let vk_u32 = u32::try_from(vk).unwrap_or(0);
         self.page.press_key_chord(key, code, vk_u32, modifiers)
