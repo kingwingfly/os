@@ -35,7 +35,10 @@ pub const RECOVERY_SHELL_PATH: &str = "/bin/sh";
 pub const STAGE1_EXTRA_DIR: &str = "/.extra";
 pub const SYSROOT_EXTRA_DIR: &str = "/sysroot/.extra";
 pub const EARLY_CONFEXT_LOWERS_PATH: &str = "/run/os/early-confext-lowers";
-pub const VOLATILE_ETC_DIR: &str = "/run/os/volatile-etc";
+pub const EARLY_CONFEXT_MOUNT_PREFIX: &str = "/run/os/early-confexts/";
+pub const VOLATILE_ETC_DIR: &str = "/run/os/etc-volatile";
+const MAX_EARLY_CONFEXT_LOWERS_BYTES: usize = 64 * 1024;
+const MAX_EARLY_CONFEXT_LOWERS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -294,6 +297,16 @@ impl EarlyInitBackend for OsEarlyInitBackend {
     }
 }
 
+fn is_absent_subvol_err(err: &io::Error) -> bool {
+    matches!(
+        os_posix::errno_of(err),
+        Some(Errno::ENOENT | Errno::EOPNOTSUPP | Errno::ENOSYS)
+    ) || matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    )
+}
+
 fn probe_mount_home_subvol(
     backend: &mut impl EarlyInitBackend,
     source: &str,
@@ -308,19 +321,60 @@ fn probe_mount_home_subvol(
         Some(data),
     ) {
         Ok(()) => Ok(true),
+        Err(err) if is_absent_subvol_err(&err) => Ok(false),
         Err(err)
-            if matches!(
-                os_posix::errno_of(&err),
-                Some(Errno::ENOENT | Errno::EOPNOTSUPP | Errno::ENOSYS)
-            ) || matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-            ) =>
+            if (flags & mount_flags::MS_RDONLY) == 0
+                && os_posix::errno_of(&err) == Some(Errno::EROFS) =>
         {
-            Ok(false)
+            let ro_data = if data.split(',').any(|o| o == "ro") {
+                data.to_string()
+            } else {
+                format!("{data},ro")
+            };
+            match backend.mount(
+                Some(source),
+                "/sysroot/home",
+                Some("cowfs"),
+                flags | mount_flags::MS_RDONLY,
+                Some(&ro_data),
+            ) {
+                Ok(()) => Ok(true),
+                Err(ro_err) if is_absent_subvol_err(&ro_err) => Ok(false),
+                Err(ro_err) => Err(ro_err),
+            }
         }
         Err(err) => Err(err),
     }
+}
+
+fn normalize_mount_target_simple(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    }
+}
+
+fn fstab_text_overrides_target(fstab_text: &str, target: &str) -> bool {
+    abi::boot::parse_fstab(fstab_text).into_iter().any(|entry| {
+        !entry.is_swap_or_ignore() && normalize_mount_target_simple(&entry.file) == target
+    })
+}
+
+fn sysroot_fstab_overrides_target(backend: &impl EarlyInitBackend, target: &str) -> bool {
+    if let Ok(lowers) = read_early_confext_lowers(backend) {
+        for lower in lowers {
+            let candidate = format!("{lower}/fstab");
+            if let Ok(text) = backend.read_file(&candidate) {
+                return fstab_text_overrides_target(&text, target);
+            }
+        }
+    }
+    let sysroot_fstab_path = format!("/sysroot{FSTAB_PATH}");
+    backend
+        .read_file(&sysroot_fstab_path)
+        .is_ok_and(|text| fstab_text_overrides_target(&text, target))
 }
 
 fn enter_recovery_outcome(
@@ -529,20 +583,17 @@ fn sysroot_etc_overlay_already_mounted(
 
 fn validate_overlay_lower_path(raw: &str) -> Result<String, String> {
     if raw.is_empty()
-        || !raw.starts_with('/')
+        || !raw.starts_with(EARLY_CONFEXT_MOUNT_PREFIX)
+        || raw.len() <= EARLY_CONFEXT_MOUNT_PREFIX.len()
         || raw.len() > abi::PATH_MAX
         || raw.contains(['\0', ':', ','])
         || raw.chars().any(char::is_control)
+        || raw.ends_with('/')
+        || raw[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.len() > abi::NAME_MAX)
     {
         return Err(format!("invalid early confext lower path '{raw}'"));
-    }
-    if raw != "/"
-        && (raw.ends_with('/')
-            || raw[1..]
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.len() > abi::NAME_MAX))
-    {
-        return Err(format!("non-canonical early confext lower path '{raw}'"));
     }
     Ok(raw.to_string())
 }
@@ -552,6 +603,14 @@ fn read_early_confext_lowers(
 ) -> Result<Vec<String>, (String, Option<Errno>)> {
     match backend.read_file(EARLY_CONFEXT_LOWERS_PATH) {
         Ok(raw) => {
+            if raw.len() > MAX_EARLY_CONFEXT_LOWERS_BYTES {
+                return Err((
+                    format!(
+                        "{EARLY_CONFEXT_LOWERS_PATH} exceeds {MAX_EARLY_CONFEXT_LOWERS_BYTES} byte limit"
+                    ),
+                    Some(Errno::EFBIG),
+                ));
+            }
             let mut out = Vec::new();
             for line in raw.lines() {
                 let trimmed = line.trim();
@@ -561,6 +620,14 @@ fn read_early_confext_lowers(
                 let clean = validate_overlay_lower_path(trimmed)
                     .map_err(|e| (e, Some(Errno::EINVAL)))?;
                 if clean != "/sysroot/etc" && !out.contains(&clean) {
+                    if out.len() >= MAX_EARLY_CONFEXT_LOWERS {
+                        return Err((
+                            format!(
+                                "{EARLY_CONFEXT_LOWERS_PATH} exceeds {MAX_EARLY_CONFEXT_LOWERS} layer limit"
+                            ),
+                            Some(Errno::EINVAL),
+                        ));
+                    }
                     out.push(clean);
                 }
             }
@@ -634,7 +701,7 @@ fn mount_sysroot_etc_overlay(
     lowers.push("/sysroot/etc".to_string());
     let lowerdir = lowers.join(":");
     if volatile_mode {
-        backend.mkdir_all(VOLATILE_ETC_DIR, 0o755).map_err(|err| {
+        backend.mkdir_all(VOLATILE_ETC_DIR, 0o700).map_err(|err| {
             let errno = os_posix::errno_of(&err);
             (format!("failed to prepare {VOLATILE_ETC_DIR}: {err}"), errno)
         })?;
@@ -644,7 +711,7 @@ fn mount_sysroot_etc_overlay(
                 VOLATILE_ETC_DIR,
                 Some("tmpfs"),
                 mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
-                Some("mode=0755"),
+                Some("mode=0700"),
             )
             .map_err(|err| {
                 let errno = os_posix::errno_of(&err);
@@ -655,11 +722,11 @@ fn mount_sysroot_etc_overlay(
             })?;
         let upper = format!("{VOLATILE_ETC_DIR}/upper");
         let work = format!("{VOLATILE_ETC_DIR}/work");
-        backend.mkdir_all(&upper, 0o755).map_err(|err| {
+        backend.mkdir_all(&upper, 0o700).map_err(|err| {
             let errno = os_posix::errno_of(&err);
             (format!("failed to prepare {upper}: {err}"), errno)
         })?;
-        backend.mkdir_all(&work, 0o755).map_err(|err| {
+        backend.mkdir_all(&work, 0o700).map_err(|err| {
             let errno = os_posix::errno_of(&err);
             (format!("failed to prepare {work}: {err}"), errno)
         })?;
@@ -765,6 +832,13 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         stage2_init_path = parse_init_from_cmdline(cmdline);
     }
 
+    // Resolve `volatile_mode` strictly BEFORE mounting `/sysroot` and `@home` so `--volatile`
+    // CowFS boots never attempt persistent RW `@home` mounts on a read-only root (`B7`).
+    let volatile_mode = match resolve_volatile_mode(backend, bls_cmdline.as_deref()) {
+        Ok(v) => v,
+        Err((reason, errno)) => return enter_recovery_outcome(backend, reason, errno),
+    };
+
     // Step 2: Mount `/sysroot` from the selected BLS boot plan (or legacy/snapshot `BootProfile`).
     let use_bls_root = bls_cmdline.is_some()
         && !(matches!(profile.root, RootSpec::Snapshot { .. }) && is_default_local_entry);
@@ -851,7 +925,10 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                         mounted_at: 0,
                     }
                 };
-                if subvol == "@" {
+                if subvol == "@"
+                    && !volatile_mode
+                    && !sysroot_fstab_overrides_target(backend, "/home")
+                {
                     let home_source = info
                         .volume_uuid
                         .as_deref()
@@ -1089,19 +1166,22 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     }
                 };
 
-                let home_source = info
-                    .volume_uuid
-                    .as_deref()
-                    .map(|u| format!("volume:{u}"))
-                    .unwrap_or(source);
-                if let Err(err) = probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home")
-                {
-                    let errno = os_posix::errno_of(&err);
-                    return enter_recovery_outcome(
-                        backend,
-                        format!("failed to mount @home subvolume at /sysroot/home: {err}"),
-                        errno,
-                    );
+                if !volatile_mode && !sysroot_fstab_overrides_target(backend, "/home") {
+                    let home_source = info
+                        .volume_uuid
+                        .as_deref()
+                        .map(|u| format!("volume:{u}"))
+                        .unwrap_or(source);
+                    if let Err(err) =
+                        probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home")
+                    {
+                        let errno = os_posix::errno_of(&err);
+                        return enter_recovery_outcome(
+                            backend,
+                            format!("failed to mount @home subvolume at /sysroot/home: {err}"),
+                            errno,
+                        );
+                    }
                 }
                 info
             }
@@ -1141,12 +1221,15 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                         errno,
                     );
                 }
-                if let Err(err) = probe_mount_home_subvol(
-                    backend,
-                    &source,
-                    mount_flags::MS_RDONLY,
-                    "subvol=@home,ro",
-                ) {
+                if !volatile_mode
+                    && !sysroot_fstab_overrides_target(backend, "/home")
+                    && let Err(err) = probe_mount_home_subvol(
+                        backend,
+                        &source,
+                        mount_flags::MS_RDONLY,
+                        "subvol=@home,ro",
+                    )
+                {
                     let errno = os_posix::errno_of(&err);
                     return enter_recovery_outcome(
                         backend,
@@ -1242,10 +1325,6 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
     let root_json = serde_json::to_string_pretty(&root_info).map_err(io::Error::other)?;
     backend.write_file(MOUNTED_ROOT_PATH, &root_json, 0o444)?;
 
-    let volatile_mode = match resolve_volatile_mode(backend, bls_cmdline.as_deref()) {
-        Ok(v) => v,
-        Err((reason, errno)) => return enter_recovery_outcome(backend, reason, errno),
-    };
     if let Err((reason, errno)) = stage_extra_into_sysroot(backend) {
         return enter_recovery_outcome(backend, reason, errno);
     }
@@ -1309,9 +1388,22 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
 
     // Mount independent ESP (`volume:os-esp-boot-v1`) onto `/sysroot/boot` when Stage 1 exposed
     // `/boot` so Stage 2 `bootctl` and `fstab` see the live independent ESP (`BOOT-R3-P1-03`).
+    // Under `systemd.volatile=yes`, mount ESP strictly read-only (`H4`).
     if backend.list_dir(BOOT_ENTRIES_DIR).is_ok() {
         let esp_source = format!("volume:{ESP_VOLUME_ID}");
-        let _ = backend.mount(Some(&esp_source), "/sysroot/boot", Some("cowfs"), 0, None);
+        let esp_flags = if volatile_mode {
+            mount_flags::MS_RDONLY
+        } else {
+            0
+        };
+        let esp_data = volatile_mode.then_some("ro");
+        let _ = backend.mount(
+            Some(&esp_source),
+            "/sysroot/boot",
+            Some("cowfs"),
+            esp_flags,
+            esp_data,
+        );
     }
 
     // Step 3b: Auto-unlock non-`noauto` keyfile-backed `/sysroot/etc/crypttab` entries BEFORE
@@ -2025,12 +2117,79 @@ mod tests {
             .position(|m| m.0 == "overlay:overlay" && m.1 == "/sysroot/etc")
             .expect("volatile /sysroot/etc overlay mounted");
         assert!(tmpfs_idx < vol_etc_idx);
+        assert_eq!(vol_mock.mounts[tmpfs_idx].3.as_deref(), Some("mode=0700"));
         assert_eq!(vol_mock.mounts[vol_etc_idx].2 & mount_flags::MS_RDONLY, 0);
         assert_eq!(
             vol_mock.mounts[vol_etc_idx].3.as_deref(),
             Some(
-                "lowerdir=/sysroot/etc,upperdir=/run/os/volatile-etc/upper,workdir=/run/os/volatile-etc/work"
+                "lowerdir=/sysroot/etc,upperdir=/run/os/etc-volatile/upper,workdir=/run/os/etc-volatile/work"
             )
+        );
+    }
+
+    #[test]
+    fn early_init_volatile_skips_at_home_and_mounts_esp_ro() {
+        let mut mock = MockEarlyInit::new(&BootProfile::default());
+        mock.home_subvol_errno = Some(Errno::EROFS);
+        mock.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=vol-vol ro systemd.volatile=yes os.usr=current init=/usr/bin/init\n".into(),
+        );
+        let out = run_early_init(&mut mock).unwrap();
+        assert_eq!(
+            out,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: STAGE2_INIT_PATH.into()
+            }
+        );
+        assert!(
+            !mock.mounts.iter().any(|m| m.1 == "/sysroot/home"),
+            "volatile mode must skip persistent @home mount (B7): {:?}",
+            mock.mounts
+        );
+        let esp_m = mock
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot/boot")
+            .expect("ESP mounted at /sysroot/boot");
+        assert_ne!(
+            esp_m.2 & mount_flags::MS_RDONLY,
+            0,
+            "ESP must be mounted strictly RO in volatile mode (H4)"
+        );
+        assert_eq!(esp_m.3.as_deref(), Some("ro"));
+    }
+
+    #[test]
+    fn early_init_skips_at_home_when_fstab_overrides_home_and_validates_lower_paths() {
+        // 1. Explicit `/home` entry in `/sysroot/etc/fstab` prevents `@home` subvol hijack (H18).
+        let mut mock = MockEarlyInit::new(&BootProfile::default());
+        mock.home_subvol_errno = None;
+        mock.files.insert(
+            format!("/sysroot{FSTAB_PATH}"),
+            "/dev/mapper/home_enc /home cowfs defaults 0 0\n".into(),
+        );
+        let out = run_early_init(&mut mock).unwrap();
+        assert_eq!(
+            out,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: STAGE2_INIT_PATH.into()
+            }
+        );
+        assert!(
+            !mock.mounts.iter().any(|m| m.1 == "/sysroot/home"),
+            "@home must not hijack explicit /etc/fstab /home mount (H18): {:?}",
+            mock.mounts
+        );
+
+        // 2. Arbitrary or root paths in `/run/os/early-confext-lowers` are rejected (M21).
+        assert!(validate_overlay_lower_path("/").is_err());
+        assert!(validate_overlay_lower_path("/etc").is_err());
+        assert!(validate_overlay_lower_path("/run/os/early-confexts/../etc").is_err());
+        assert!(validate_overlay_lower_path("/run/os/early-confexts/").is_err());
+        assert_eq!(
+            validate_overlay_lower_path("/run/os/early-confexts/10-net/etc").unwrap(),
+            "/run/os/early-confexts/10-net/etc"
         );
     }
 }

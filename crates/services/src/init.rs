@@ -1170,6 +1170,9 @@ mod helpers {
                 upperdir: upper_opt,
                 workdir: work_opt,
             } = parse_overlay_fstab_dirs(&opts.fs_data)?;
+            if norm_target == "/etc" && lowers.last().map(String::as_str) != Some("/etc") {
+                return Err("EPERM: /etc overlay must keep /etc as the bottom lowerdir");
+            }
             match (upper_opt, work_opt) {
                 (Some(upper), Some(work)) => {
                     if norm_target != "/etc" {
@@ -1245,18 +1248,22 @@ mod helpers {
             && (norm_target == "/var"
                 || norm_target.starts_with("/var/")
                 || norm_target == "/etc"
-                || norm_target.starts_with("/etc/"))
+                || norm_target.starts_with("/etc/")
+                || norm_target == "/home"
+                || norm_target.starts_with("/home/")
+                || norm_target == "/root"
+                || norm_target.starts_with("/root/"))
         {
             if is_bind {
                 if !matches!(entry.vfstype.as_str(), "none" | "auto")
                     || (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
                 {
-                    return Err("EPERM: bind mount over volatile /var or /etc requires none/auto fstype and MS_RDONLY");
+                    return Err("EPERM: bind mount over volatile /var, /etc, /home, or /root requires none/auto fstype and MS_RDONLY");
                 }
             } else if entry.vfstype != "tmpfs"
                 && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
             {
-                return Err("EPERM: persistent writable mount over /var or /etc forbidden under systemd.volatile=yes");
+                return Err("EPERM: persistent writable mount over /var, /etc, /home, or /root forbidden under systemd.volatile=yes");
             }
         }
 
@@ -4061,5 +4068,48 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         );
         assert!(ok_vol_etc.is_empty(), "{ok_vol_etc:?}");
         assert_eq!(vol_etc_targets, vec!["/etc"]);
+
+        // 5. M21: `/etc` overlay MUST retain base `/etc` as its bottom lowerdir; omitting it fails EPERM.
+        let missing_base_etc = "overlay /etc overlay rw,lowerdir=/run/os/early-confexts/10-ext,upperdir=/run/etc/upper,workdir=/run/etc/work 0 0\n";
+        let errs_no_base = apply_fstab_mounts_with_policy(
+            missing_base_etc,
+            mountinfo,
+            false,
+            Some(&volatile_policy),
+            &empty,
+            || false,
+            |_, _, _, _, _| Ok(()),
+        );
+        assert_eq!(errs_no_base.len(), 1, "{errs_no_base:?}");
+        assert!(errs_no_base[0].contains("EPERM"), "{errs_no_base:?}");
+        let layered_etc = "overlay /etc overlay rw,lowerdir=/run/os/early-confexts/10-ext:/etc,upperdir=/run/etc/upper,workdir=/run/etc/work 0 0\n";
+        let ok_layered = apply_fstab_mounts_with_policy(
+            layered_etc,
+            mountinfo,
+            false,
+            Some(&volatile_policy),
+            &empty,
+            || false,
+            |_, _, _, _, _| Ok(()),
+        );
+        assert!(ok_layered.is_empty(), "{ok_layered:?}");
+
+        // 6. H4: `systemd.volatile=yes` rejects persistent RW fstab mounts targeting `/home` or `/root`.
+        for line in [
+            "volume:vol-home /home cowfs rw 0 0\n",
+            "volume:vol-root /root cowfs rw 0 0\n",
+        ] {
+            let errs = apply_fstab_mounts_with_policy(
+                line,
+                mountinfo,
+                false,
+                Some(&volatile_policy),
+                &empty,
+                || false,
+                |_, _, _, _, _| Ok(()),
+            );
+            assert_eq!(errs.len(), 1, "expected EPERM for {line}: {errs:?}");
+            assert!(errs[0].contains("EPERM"), "{errs:?}");
+        }
     }
 }
