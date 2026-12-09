@@ -3481,7 +3481,7 @@ fn r3_m14_copy_up_of_cached_lower_hardlink_keeps_open_fd_lock_domain_unified() {
 }
 
 #[test]
-fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
+fn r4_m10_rename_double_fault_rollback_preserves_parked_dst_and_invalidates_cache() {
     use abi::contract::FsCapabilities;
     use abi::fs::{Conflict, DirEntry, Entry, Metadata, OpenRef, StatFs, Walked, Written};
     use os_vfs::BoxFuture;
@@ -3491,7 +3491,7 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
         inner: Rc<MemFs>,
         fail_whiteout: Cell<bool>,
         rename_calls: Cell<usize>,
-        fail_rename_at_call: Cell<Option<usize>>,
+        fail_rename_from_call: Cell<Option<usize>>,
     }
 
     impl Filesystem for DoubleFaultRenameFs {
@@ -3549,7 +3549,7 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
         fn rename<'a>(&'a self, c: &'a Cred, fd: &'a Handle, f: &'a str, td: &'a Handle, t: &'a str, fl: RenameFlags) -> BoxFuture<'a, ()> {
             let call = self.rename_calls.get() + 1;
             self.rename_calls.set(call);
-            if self.fail_rename_at_call.get() == Some(call) {
+            if self.fail_rename_from_call.get().is_some_and(|start| call >= start) {
                 return Box::pin(async { Err(Errno::EIO) });
             }
             self.inner.rename(c, fd, f, td, t, fl)
@@ -3608,12 +3608,12 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
 
     // 1. File rename double-fault: whiteout fails ENOSPC AND rollback `rename(dst -> src)` fails EIO!
     //    - Must return `Err(Errno::EIO)` (surfacing double-fault, NOT silently returning ENOSPC).
-    //    - Must clean `parked_dst` from `work_root` (zero leaks).
+    //    - R4-M10: Must PRESERVE `parked_dst` ("dst-upper") in `work_root` instead of destroying it.
     //    - Must reconcile `OverlayState` cache so `dst_f` reflects moved `src_f` ("src-upper").
     {
-        let base = memfs("m15-file-base");
+        let base = memfs("m10-file-base-1");
         write_file(&*base, &base.root(), "src_f", 0o644, b"src-lower");
-        let raw_upper = memfs("m15-file-upper");
+        let raw_upper = memfs("m10-file-upper-1");
         let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
             .unwrap()
             .handle;
@@ -3627,8 +3627,8 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
             inner: raw_upper.clone(),
             fail_whiteout: Cell::new(true),
             rename_calls: Cell::new(0),
-            // Call 1 = park dst_f -> work; Call 2 = src_f -> dst_f; Call 3 = rollback dst_f -> src_f!
-            fail_rename_at_call: Cell::new(Some(3)),
+            // Call 1 = park dst_f -> work; Call 2 = src_f -> dst_f; Call 3 = rollback dst_f -> src_f (FAIL!).
+            fail_rename_from_call: Cell::new(Some(3)),
         });
         let ovl = OverlayFs::new_rw(
             vec![make_layer(&base, base.root(), "base")],
@@ -3651,21 +3651,152 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
             run(ovl.rename(&rc, &root, "src_f", &root, "dst_f", RenameFlags::empty())),
             Err(Errno::EIO)
         );
-        assert!(
-            run(raw_upper.read_dir(&rc, &work_root)).unwrap().is_empty(),
-            "double-fault rollback must not leak parked_dst in work_root"
+        let work_entries = run(raw_upper.read_dir(&rc, &work_root)).unwrap();
+        assert_eq!(
+            work_entries.len(),
+            1,
+            "double-fault rollback must preserve parked_dst in work_root"
         );
+        let parked_h = run(raw_upper.lookup(&rc, &work_root, &work_entries[0].name))
+            .unwrap()
+            .handle;
+        assert_eq!(read_all(&*raw_upper, &rc, &parked_h), b"dst-upper");
         assert_eq!(read_path_str(&ovl, &["dst_f"]), "src-upper");
         assert_eq!(read_path_str(&ovl, &["src_f"]), "src-lower");
     }
 
-    // 2. Directory rename double-fault: whiteout fails ENOSPC, rollback Step 1 succeeds,
-    //    rollback Step 2 (`work -> dst_d`) fails EIO!
-    //    - Must return `Err(Errno::EIO)`, clean `work_root`, and invalidate stale `dst_d` cache!
+    // 2. File rename double-fault: whiteout fails ENOSPC, rollback Step 1 (`dst -> src`) succeeds,
+    //    rollback Step 2 (`work -> dst`) fails EIO!
+    //    - Must return `Err(Errno::EIO)`, preserve `parked_dst` ("dst-upper") in `work_root`,
+    //      and invalidate stale `dst_f` cache!
     {
-        let base = memfs("m15-dir-base");
+        let base = memfs("m10-file-base-2");
+        write_file(&*base, &base.root(), "src_f", 0o644, b"src-lower");
+        let raw_upper = memfs("m10-file-upper-2");
+        let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
+            .unwrap()
+            .handle;
+        let work_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "work", 0o755))
+            .unwrap()
+            .handle;
+        write_file(&*raw_upper, &upper_root, "src_f", 0o644, b"src-upper");
+        write_file(&*raw_upper, &upper_root, "dst_f", 0o644, b"dst-upper");
+
+        let fault_fs = Rc::new(DoubleFaultRenameFs {
+            inner: raw_upper.clone(),
+            fail_whiteout: Cell::new(true),
+            rename_calls: Cell::new(0),
+            // Call 1 = park dst_f -> work; Call 2 = src_f -> dst_f; Call 3 = rollback dst_f -> src_f;
+            // Call 4 = restore work -> dst_f (FAIL!).
+            fail_rename_from_call: Cell::new(Some(4)),
+        });
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            OverlayUpper {
+                fs: fault_fs.clone(),
+                upper_root: upper_root.clone(),
+                work_root: work_root.clone(),
+            },
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let _ = run(ovl.lookup(&rc, &root, "src_f")).unwrap();
+        let _ = run(ovl.lookup(&rc, &root, "dst_f")).unwrap();
+
+        assert_eq!(
+            run(ovl.rename(&rc, &root, "src_f", &root, "dst_f", RenameFlags::empty())),
+            Err(Errno::EIO)
+        );
+        let work_entries = run(raw_upper.read_dir(&rc, &work_root)).unwrap();
+        assert_eq!(
+            work_entries.len(),
+            1,
+            "double-fault file restore failure must preserve parked_dst in work_root"
+        );
+        let parked_h = run(raw_upper.lookup(&rc, &work_root, &work_entries[0].name))
+            .unwrap()
+            .handle;
+        assert_eq!(read_all(&*raw_upper, &rc, &parked_h), b"dst-upper");
+        assert_eq!(read_path_str(&ovl, &["src_f"]), "src-upper");
+        assert_eq!(
+            run(ovl.lookup(&rc, &root, "dst_f")),
+            Err(Errno::ENOENT),
+            "stale cached dst_f must be invalidated after failed parked_dst restore"
+        );
+    }
+
+    // 3. File rename double-fault: initial `src_f -> dst_f` fails EIO AND restore `work -> dst_f` fails EIO!
+    //    - Must return `Err(Errno::EIO)`, preserve `parked_dst` ("dst-upper") in `work_root`,
+    //      and invalidate stale `dst_f` cache!
+    {
+        let base = memfs("m10-file-base-3");
+        let raw_upper = memfs("m10-file-upper-3");
+        let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
+            .unwrap()
+            .handle;
+        let work_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "work", 0o755))
+            .unwrap()
+            .handle;
+        write_file(&*raw_upper, &upper_root, "src_f", 0o644, b"src-upper");
+        write_file(&*raw_upper, &upper_root, "dst_f", 0o644, b"dst-upper");
+
+        let fault_fs = Rc::new(DoubleFaultRenameFs {
+            inner: raw_upper.clone(),
+            fail_whiteout: Cell::new(false),
+            rename_calls: Cell::new(0),
+            // Call 1 = park dst_f -> work; Call 2 = src_f -> dst_f (FAIL!); Call 3 = restore work -> dst_f (FAIL!).
+            fail_rename_from_call: Cell::new(Some(2)),
+        });
+        let ovl = OverlayFs::new_rw(
+            vec![make_layer(&base, base.root(), "base")],
+            OverlayUpper {
+                fs: fault_fs.clone(),
+                upper_root: upper_root.clone(),
+                work_root: work_root.clone(),
+            },
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap();
+        let root = ovl.root();
+        let _ = run(ovl.lookup(&rc, &root, "src_f")).unwrap();
+        let _ = run(ovl.lookup(&rc, &root, "dst_f")).unwrap();
+
+        assert_eq!(
+            run(ovl.rename(&rc, &root, "src_f", &root, "dst_f", RenameFlags::empty())),
+            Err(Errno::EIO)
+        );
+        let work_entries = run(raw_upper.read_dir(&rc, &work_root)).unwrap();
+        assert_eq!(
+            work_entries.len(),
+            1,
+            "failed rename + failed restore must preserve parked_dst in work_root"
+        );
+        let parked_h = run(raw_upper.lookup(&rc, &work_root, &work_entries[0].name))
+            .unwrap()
+            .handle;
+        assert_eq!(read_all(&*raw_upper, &rc, &parked_h), b"dst-upper");
+        assert_eq!(read_path_str(&ovl, &["src_f"]), "src-upper");
+        assert_eq!(
+            run(ovl.lookup(&rc, &root, "dst_f")),
+            Err(Errno::ENOENT),
+            "stale cached dst_f must be invalidated after failed parked_dst restore"
+        );
+    }
+
+    // 4. Directory rename double-fault: whiteout fails ENOSPC, rollback Step 1 succeeds,
+    //    rollback Step 2 (`work -> dst_d`) fails EIO!
+    //    - Must return `Err(Errno::EIO)`, preserve `parked_dst` in `work_root`, and invalidate stale `dst_d` cache!
+    {
+        let base = memfs("m10-dir-base");
         run(base.mkdir(&rc, &base.root(), "src_d", 0o755)).unwrap();
-        let raw_upper = memfs("m15-dir-upper");
+        let raw_upper = memfs("m10-dir-upper");
         let upper_root = run(raw_upper.mkdir(&rc, &raw_upper.root(), "upper", 0o755))
             .unwrap()
             .handle;
@@ -3684,9 +3815,11 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
         ))
         .unwrap();
         write_file(&*raw_upper, &u_src_d, "inside.txt", 0o644, b"dir-body");
-        let _u_dst_d = run(raw_upper.mkdir(&rc, &upper_root, "dst_d", 0o755))
+        let u_dst_d = run(raw_upper.mkdir(&rc, &upper_root, "dst_d", 0o755))
             .unwrap()
             .handle;
+        run(raw_upper.setxattr(&rc, &u_dst_d, "user.tag", b"keep-dst-dir", XattrFlags::empty()))
+            .unwrap();
 
         let fault_fs = Rc::new(DoubleFaultRenameFs {
             inner: raw_upper.clone(),
@@ -3694,7 +3827,7 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
             rename_calls: Cell::new(0),
             // Call 1 = park dst_d -> work; Call 2 = src_d -> dst_d; Call 3 = rollback dst_d -> src_d;
             // Call 4 = restore work -> dst_d (FAIL!).
-            fail_rename_at_call: Cell::new(Some(4)),
+            fail_rename_from_call: Cell::new(Some(4)),
         });
         let ovl = OverlayFs::new_rw(
             vec![make_layer(&base, base.root(), "base")],
@@ -3717,9 +3850,18 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
             run(ovl.rename(&rc, &root, "src_d", &root, "dst_d", RenameFlags::empty())),
             Err(Errno::EIO)
         );
-        assert!(
-            run(raw_upper.read_dir(&rc, &work_root)).unwrap().is_empty(),
-            "double-fault dir rollback must clean parked_dst from work_root"
+        let work_entries = run(raw_upper.read_dir(&rc, &work_root)).unwrap();
+        assert_eq!(
+            work_entries.len(),
+            1,
+            "double-fault dir rollback must preserve parked_dst in work_root"
+        );
+        let parked_d = run(raw_upper.lookup(&rc, &work_root, &work_entries[0].name))
+            .unwrap()
+            .handle;
+        assert_eq!(
+            run(raw_upper.getxattr(&rc, &parked_d, "user.tag")).unwrap(),
+            b"keep-dst-dir"
         );
         assert_eq!(read_path_str(&ovl, &["src_d", "inside.txt"]), "dir-body");
         assert_eq!(
@@ -3728,4 +3870,139 @@ fn r3_m15_rename_whiteout_double_fault_rollback_cleans_work_root_and_cache() {
             "stale cached dst_d must be invalidated after failed parked_dst restore"
         );
     }
+}
+
+#[test]
+fn underlying_lower_origin_unwraps_stacked_overlays_and_rejects_upper() {
+    let rc = root_cred();
+
+    let base = memfs("origin-base");
+    let base_bin = write_file(&*base, &base.root(), "svc.bin", 0o755, b"immutable-base");
+    let base_copy = write_file(&*base, &base.root(), "mutable.bin", 0o755, b"lower-orig");
+
+    let ext = memfs("origin-ext");
+    let ext_bin = write_file(&*ext, &ext.root(), "ext.bin", 0o755, b"immutable-ext");
+
+    // Non-overlay leaf filesystem defaults to `None`.
+    assert_eq!(base.underlying_lower_origin(base_bin.node), None);
+
+    // 1. Single-layer RW OverlayFs (2 lowers: ext over base + volatile upperdir).
+    let (_u1_fs, upper1) = make_upper("origin-u1");
+    let ovl1 = Rc::new(
+        OverlayFs::new_rw(
+            vec![
+                make_layer(&ext, ext.root(), "ext"),
+                make_layer(&base, base.root(), "base"),
+            ],
+            upper1,
+            OverlayConfig {
+                allow_volatile_upper: true,
+                ..OverlayConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let ovl1_base_h = run(ovl1.lookup(&rc, &ovl1.root(), "svc.bin"))
+        .unwrap()
+        .handle;
+    let ovl1_ext_h = run(ovl1.lookup(&rc, &ovl1.root(), "ext.bin"))
+        .unwrap()
+        .handle;
+    let ovl1_mut_h = run(ovl1.lookup(&rc, &ovl1.root(), "mutable.bin"))
+        .unwrap()
+        .handle;
+
+    // Untouched lower files return their exact underlying `(FsId, NodeId)`.
+    assert_eq!(
+        ovl1.underlying_lower_origin(ovl1_base_h.node),
+        Some((base.id().clone(), base_bin.node))
+    );
+    assert_eq!(
+        ovl1.underlying_lower_origin(ovl1_ext_h.node),
+        Some((ext.id().clone(), ext_bin.node))
+    );
+    assert_eq!(
+        ovl1.underlying_lower_origin(ovl1_mut_h.node),
+        Some((base.id().clone(), base_copy.node))
+    );
+
+    // Unknown or wrong-generation NodeId returns `None`.
+    assert_eq!(
+        ovl1.underlying_lower_origin(os_vfs::NodeId {
+            ino: ovl1_base_h.node.ino,
+            generation: ovl1_base_h.node.generation + 1,
+        }),
+        None
+    );
+    assert_eq!(
+        ovl1.underlying_lower_origin(os_vfs::NodeId {
+            ino: 999_999,
+            generation: 1,
+        }),
+        None
+    );
+
+    // Copy-up into volatile upperdir immediately invalidates lower-only origin (`None`).
+    let mut w_opts = OpenOptions::new();
+    w_opts.write(true);
+    let mut_open = run(ovl1.open(&rc, &ovl1_mut_h, &w_opts)).unwrap();
+    run(ovl1.write_at(&mut_open, b"tampered", WriteAt::Offset(0))).unwrap();
+    run(ovl1.release(&mut_open)).unwrap();
+    assert_eq!(ovl1.underlying_lower_origin(ovl1_mut_h.node), None);
+
+    // Newly created file in volatile upperdir returns `None`.
+    let ovl1_created_h = write_file(&*ovl1, &ovl1.root(), "upper-only.bin", 0o755, b"volatile");
+    assert_eq!(ovl1.underlying_lower_origin(ovl1_created_h.node), None);
+
+    // 2. Two-layer stacked OverlayFs (`ovl2` RW stacked on top of `ovl1` as its lower layer).
+    let (_u2_fs, upper2) = make_upper("origin-u2");
+    let ovl2 = OverlayFs::new_rw(
+        vec![OverlayLayer {
+            fs: Rc::clone(&ovl1) as Rc<dyn Filesystem>,
+            root: ovl1.root(),
+            label: "ovl1".to_string(),
+        }],
+        upper2,
+        OverlayConfig {
+            allow_volatile_upper: true,
+            ..OverlayConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Untouched files unwrap recursively across both OverlayFs layers to the real leaf origin.
+    let ovl2_base_h = run(ovl2.lookup(&rc, &ovl2.root(), "svc.bin"))
+        .unwrap()
+        .handle;
+    let ovl2_ext_h = run(ovl2.lookup(&rc, &ovl2.root(), "ext.bin"))
+        .unwrap()
+        .handle;
+    assert_eq!(
+        ovl2.underlying_lower_origin(ovl2_base_h.node),
+        Some((base.id().clone(), base_bin.node))
+    );
+    assert_eq!(
+        ovl2.underlying_lower_origin(ovl2_ext_h.node),
+        Some((ext.id().clone(), ext_bin.node))
+    );
+
+    // Files modified/created in the INNER overlay's volatile upperdir must NOT unwrap to any lower origin.
+    let ovl2_inner_mut_h = run(ovl2.lookup(&rc, &ovl2.root(), "mutable.bin"))
+        .unwrap()
+        .handle;
+    let ovl2_inner_new_h = run(ovl2.lookup(&rc, &ovl2.root(), "upper-only.bin"))
+        .unwrap()
+        .handle;
+    assert_eq!(ovl2.underlying_lower_origin(ovl2_inner_mut_h.node), None);
+    assert_eq!(ovl2.underlying_lower_origin(ovl2_inner_new_h.node), None);
+
+    // Copying up or creating directly in the OUTER overlay's volatile upperdir returns `None`.
+    let outer_open = run(ovl2.open(&rc, &ovl2_base_h, &w_opts)).unwrap();
+    run(ovl2.write_at(&outer_open, b"outer-copyup", WriteAt::Offset(0))).unwrap();
+    run(ovl2.release(&outer_open)).unwrap();
+    assert_eq!(ovl2.underlying_lower_origin(ovl2_base_h.node), None);
+
+    let ovl2_created_h = write_file(&ovl2, &ovl2.root(), "outer-only.bin", 0o755, b"outer-new");
+    assert_eq!(ovl2.underlying_lower_origin(ovl2_created_h.node), None);
 }

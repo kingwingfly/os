@@ -3015,6 +3015,29 @@ impl Filesystem for OverlayFs {
         out
     }
 
+    fn underlying_lower_origin(&self, node: NodeId) -> Option<(FsId, NodeId)> {
+        let (lower_idx, lower_node) = {
+            let state = self.state.borrow();
+            let ovl_node = state
+                .nodes
+                .get(&node.ino)
+                .filter(|n| n.generation == node.generation)?;
+            if ovl_node.upper.is_some() || ovl_node.upper_opaque {
+                return None;
+            }
+            let (idx, lower_handle) = ovl_node.lowers.first()?;
+            (*idx, lower_handle.node)
+        };
+        let lower_fs = &self.lowers[lower_idx].fs;
+        if let Some(origin) = lower_fs.underlying_lower_origin(lower_node) {
+            return Some(origin);
+        }
+        if lower_fs.stack_depth() > 0 {
+            return None;
+        }
+        Some((lower_fs.id().clone(), lower_node))
+    }
+
     fn root(&self) -> Handle {
         self.make_handle(NodeId {
             ino: ROOT_INO,
@@ -4212,7 +4235,7 @@ impl Filesystem for OverlayFs {
                     .await
                 {
                     let mut rollback_failed = false;
-                    if let Some((d_upper, tmp_rm)) = parked_dst {
+                    if let Some((_, tmp_rm)) = parked_dst {
                         if upper
                             .fs
                             .rename(
@@ -4227,7 +4250,8 @@ impl Filesystem for OverlayFs {
                             .is_err()
                         {
                             rollback_failed = true;
-                            self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
+                            // R4-M10: Preserve `parked_dst` in `work_root` instead of destroying
+                            // the last copy of an upper-only destination on double-fault failure.
                             self.state.borrow_mut().invalidate_cached_subtree(&to_path);
                         }
                     } else if unlinked_chr_wh
@@ -4257,10 +4281,11 @@ impl Filesystem for OverlayFs {
                     return Err(if rollback_failed { Errno::EIO } else { e });
                 }
 
-                // R2-H13 / R3-M15: Roll back the moved source directory AND restore `parked_dst` /
-                // `unlinked_chr_wh` / `OVERLAY_OPAQUE_XATTR` if source whiteout creation fails
-                // (e.g. `ENOSPC`). On double-fault rollback failure, never leak `parked_dst` in
-                // `work_root` or retain stale `OverlayState` entries — clean up & return `EIO`.
+                // R2-H13 / R3-M15 / R4-M10: Roll back the moved source directory AND restore
+                // `parked_dst` / `unlinked_chr_wh` / `OVERLAY_OPAQUE_XATTR` if source whiteout
+                // creation fails (e.g. `ENOSPC`). On double-fault rollback failure, preserve
+                // `parked_dst` in `work_root` (never destroy the last copy of an upper-only
+                // destination), reconcile/invalidate cached `OverlayState`, and return `EIO`.
                 if from_need_wh
                     && let Err(e) = upper
                         .fs
@@ -4281,7 +4306,7 @@ impl Filesystem for OverlayFs {
                         .await
                         .is_ok();
                     if moved_back {
-                        if let Some((d_upper, tmp_rm)) = parked_dst {
+                        if let Some((_, tmp_rm)) = parked_dst {
                             if upper
                                 .fs
                                 .rename(
@@ -4296,7 +4321,8 @@ impl Filesystem for OverlayFs {
                                 .is_err()
                             {
                                 rollback_failed = true;
-                                self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
+                                // R4-M10: Preserve `parked_dst` in `work_root` instead of
+                                // destroying the last copy of an upper-only destination.
                                 self.state.borrow_mut().invalidate_cached_subtree(&to_path);
                             }
                         } else if unlinked_chr_wh
@@ -4325,9 +4351,8 @@ impl Filesystem for OverlayFs {
                         }
                     } else {
                         rollback_failed = true;
-                        if let Some((d_upper, tmp_rm)) = parked_dst {
-                            self.cleanup_work_dir_entry(&d_upper, &tmp_rm).await;
-                        }
+                        // R4-M10: Preserve `parked_dst` in `work_root` rather than destroying it
+                        // when rolling back the moved source directory fails.
                         if upper.fs.lookup(&root, &upper_to, to).await.is_ok() {
                             self.state.borrow_mut().invalidate_cached_subtree(&to_path);
                             self.relocate_subtree_paths(
@@ -4441,7 +4466,8 @@ impl Filesystem for OverlayFs {
                         .is_err()
                 {
                     rollback_failed = true;
-                    let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
+                    // R4-M10: Preserve `parked_dst` in `work_root` instead of unlinking so the
+                    // last copy of an upper-only destination is never destroyed on double-fault.
                     self.state.borrow_mut().unlink_path(&to_path);
                 }
                 return Err(if rollback_failed { Errno::EIO } else { e });
@@ -4482,14 +4508,14 @@ impl Filesystem for OverlayFs {
                             .is_err()
                     {
                         rollback_failed = true;
-                        let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
+                        // R4-M10: Preserve `parked_dst` in `work_root` instead of unlinking so
+                        // the last copy of an upper-only destination is never destroyed.
                         self.state.borrow_mut().unlink_path(&to_path);
                     }
                 } else {
                     rollback_failed = true;
-                    if let Some(tmp_rm) = parked_dst {
-                        let _ = upper.fs.unlink(&root, &upper.work_root, &tmp_rm).await;
-                    }
+                    // R4-M10: Preserve `parked_dst` in `work_root` rather than unlinking it when
+                    // rolling back the moved source file fails.
                     if upper.fs.lookup(&root, &upper_to, to).await.is_ok() {
                         let mut state = self.state.borrow_mut();
                         state.path_to_ino.remove(&from_path);

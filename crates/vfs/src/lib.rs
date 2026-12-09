@@ -163,6 +163,13 @@ pub trait Filesystem {
     fn locked_base_paths_under(&self, _handle: &Handle) -> Vec<String> {
         Vec::new()
     }
+    /// If this filesystem is an immutable-layer union (e.g., `OverlayFs`) and `node`
+    /// is backed strictly by an unmodified read-only lower layer (never copied up or
+    /// created in a writable upper layer), returns the underlying `(FsId, NodeId)`
+    /// origin (unwrapping stacked overlays recursively). Returns `None` otherwise.
+    fn underlying_lower_origin(&self, _node: NodeId) -> Option<(FsId, NodeId)> {
+        None
+    }
     fn root(&self) -> Handle;
 
     fn lookup<'a>(&'a self, cred: &'a Cred, dir: &'a Handle, name: &'a str)
