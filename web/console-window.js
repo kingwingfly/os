@@ -861,6 +861,7 @@ if (IS_WORKER) {
             } else {
               await syncLocalOneshotBeforeClose('');
               await ensureClosedForReboot();
+              pendingLocalOneshotEntry = null;
               pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
               runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
                 store,
@@ -878,7 +879,6 @@ if (IS_WORKER) {
                 lastBootArgs.initramfsDescText ?? undefined,
                 lastBootArgs.initramfsSigText ?? undefined,
               );
-              pendingLocalOneshotEntry = null;
               bootResult = {
                 status: runtime.status(),
                 // Never mark a release healthy without real PID 1 readiness (Codex Finding #10).
@@ -920,6 +920,7 @@ if (IS_WORKER) {
             } else {
               await syncLocalOneshotBeforeClose('');
               await ensureClosedForReboot();
+              pendingLocalOneshotEntry = null;
               pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
               runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
                 store,
@@ -937,7 +938,6 @@ if (IS_WORKER) {
                 lastBootArgs.initramfsDescText ?? undefined,
                 lastBootArgs.initramfsSigText ?? undefined,
               );
-              pendingLocalOneshotEntry = null;
               bootResult = {
                 status: runtime.status(),
                 bootHealthy: false,
@@ -998,6 +998,11 @@ if (IS_WORKER) {
               }
               await syncLocalOneshotBeforeClose(rawEntry ? stripLocalPrefix(rawEntry) : '');
               await ensureClosedForReboot();
+              // Phase 3 R10 (`R10-W1`): Clear before entering `OfflineBootRuntime.boot()`, which
+              // durably unlinks `/boot/loader/oneshot` before fallible `switch_root`; if boot
+              // rejects, same-name retry with `!activeRuntime` rejects `EBUSY` instead of silently
+              // booting default, while empty-entry `''` recovery stays unwedged.
+              pendingLocalOneshotEntry = null;
               pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
               runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
                 store,
@@ -1015,7 +1020,6 @@ if (IS_WORKER) {
                 lastBootArgs.initramfsDescText ?? undefined,
                 lastBootArgs.initramfsSigText ?? undefined,
               );
-              pendingLocalOneshotEntry = null;
               bootResult = {
                 status: runtime.status(),
                 bootHealthy: false,

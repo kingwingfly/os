@@ -6619,6 +6619,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     onOneshotWriteHook = null,
     onOneshotUnlinkHook = null,
     onTrustVerifyHook = null,
+    onOfflineBootAfterConsumeHook = null,
     search = '?standalone=1',
     consoleObj = console,
   }) => {
@@ -6738,6 +6739,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         const prof = JSON.parse(profJson);
         const consumedOneshot = espOneshot;
         espOneshot = null;
+        if (onOfflineBootAfterConsumeHook) await onOfflineBootAfterConsumeHook(consumedOneshot, prof);
         const handleId = ++handleSeq;
         const opened = openOrProvision(prof);
         let closed = false;
@@ -7703,5 +7705,44 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       );
       assert.equal(sudoEnv.bootLog.at(-1).oneshot, null, `R9-W3 (${label}): must boot default after unlink`);
     }
+
+    // (f6) R10-W1: If non-isolated `OfflineBootRuntime.boot()` throws *after* consuming
+    //      `/boot/loader/oneshot`, retrying the same named entry while `runtime === null` MUST
+    //      fail closed with `EBUSY` (no second boot call, never silently booting default), while
+    //      empty-entry `''` recovery stays unwedged and succeeds.
+    let bootAttempts = 0;
+    let failPostConsumeBoot = true;
+    const postConsumeEnv = launchStandalonePair({
+      isolated: false,
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r10w1', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      onOfflineBootAfterConsumeHook: async consumed => {
+        bootAttempts += 1;
+        if (failPostConsumeBoot && consumed === 'second.conf') {
+          failPostConsumeBoot = false;
+          throw Object.assign(new Error('ENOEXEC: bad init during switch_root'), { errno: 'ENOEXEC' });
+        }
+      },
+    });
+    await postConsumeEnv.api.ready;
+    assert.equal(bootAttempts, 1);
+    await assert.rejects(
+      () => postConsumeEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' }),
+      err => err?.errno === 'ENOEXEC',
+      'R10-W1: simulated post-consume switch_root rejection must surface ENOEXEC',
+    );
+    assert.equal(bootAttempts, 2);
+    assert.equal(postConsumeEnv.bootLog.length, 1);
+    await assert.rejects(
+      () => postConsumeEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: 'local:second.conf' }),
+      err => err?.errno === 'EBUSY',
+      'R10-W1: same-name retry after post-consume boot failure must fail closed with EBUSY',
+    );
+    assert.equal(bootAttempts, 2, 'R10-W1: rejected same-name retry must NOT invoke OfflineBootRuntime.boot again');
+    assert.equal(postConsumeEnv.bootLog.length, 1);
+    // Empty-entry default recovery stays unwedged.
+    await postConsumeEnv.callWorkerDirect('reboot_with_boot_entry', { bootEntry: '' });
+    assert.equal(bootAttempts, 3);
+    assert.equal(postConsumeEnv.bootLog.length, 2);
+    assert.equal(postConsumeEnv.bootLog[1].oneshot, null);
   });
 });
