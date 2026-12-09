@@ -5,8 +5,8 @@ use os_kernel::accounts::{
     ARGON2_DEFAULT_M_COST, ARGON2_DEFAULT_P_COST, ARGON2_DEFAULT_T_COST, ARGON2_MAX_M_COST,
     ARGON2_MIN_M_COST, AccountFs, GROUP_MODE, GROUP_PATH, LocalAccountStore, MemoryAccountFs,
     PASSWD_MODE, PASSWD_PATH, SHADOW_MODE, SHADOW_PATH, SUDO_TIMESTAMP_TTL_SECS, SUDOERS_MODE,
-    SUDOERS_PATH, SudoCheck, UseraddReq, UsermodReq, constant_time_eq, hash_password,
-    hash_password_with_params, verify_password,
+    SUDOERS_PATH, SudoCheck, UseraddReq, UsermodReq, authenticate_local_bootstrap_at,
+    constant_time_eq, hash_password, hash_password_with_params, verify_password,
 };
 
 #[test]
@@ -64,8 +64,8 @@ fn password_hashing_and_constant_time_verification_handle_argon2id_bounds_locked
 }
 
 #[test]
-fn default_seed_supports_auto_login_wheel_nopasswd_and_exact_file_modes() {
-    let fs = MemoryAccountFs::seeded();
+fn default_seed_is_root_only_passwordless_bootstrap_with_exact_file_modes() {
+    let mut fs = MemoryAccountFs::seeded();
     let mut store = LocalAccountStore::new();
 
     // Verify exact Contract v2 modes on seeded /etc files.
@@ -76,52 +76,68 @@ fn default_seed_supports_auto_login_wheel_nopasswd_and_exact_file_modes() {
     assert_eq!(fs.files[SHADOW_PATH].uid, 0);
     assert_eq!(fs.files[SHADOW_PATH].gid, 0);
 
-    // Zero OS-level issuer or principals files exist.
+    // Zero OS-level issuer or principals files exist, and no pre-created `user:1000` or `/home/user`.
     assert!(!fs.exists("/etc/os/principals"));
-
-    // Default local `user` resolves cleanly (uid 1000, gid 1000, wheel gid 10).
-    let user = store.resolve_user(&fs, "user").unwrap();
-    assert_eq!(user.id, 1000);
-    assert_eq!(user.group, 1000);
-    assert!(user.groups.contains(&1000));
-    assert!(user.groups.contains(&10));
-
-    // Locked shadow hash "!" cannot password-authenticate...
+    assert!(!fs.exists("/home/user"));
+    assert!(fs.exists("/root"));
     assert_eq!(
-        store
-            .authenticate_at(&fs, "user", "", 1_700_000_000)
-            .unwrap_err()
-            .errno,
-        Errno::EACCES
-    );
-    assert_eq!(
-        store
-            .authenticate_at(&fs, "user", "anything", 1_700_000_000)
-            .unwrap_err()
-            .errno,
-        Errno::EACCES
+        store.resolve_user(&fs, "user").unwrap_err().errno,
+        Errno::ENOENT
     );
 
-    // ...yet auto-login + `%wheel ALL=(ALL:ALL) NOPASSWD: ALL` sudo works out of the box!
-    let gids: Vec<u32> = user.groups.iter().copied().collect();
-    assert_eq!(
-        store.check_sudo(&fs, user.id, &gids, 1, 1000).unwrap(),
-        SudoCheck::AllowedNoPassword
-    );
-    store
-        .sudo_authenticate(&fs, &user, 1, None, 1000)
-        .expect("wheel NOPASSWD works while shadow is '!'");
-
-    // `build_creds` produces local creds with zero network RPCs.
-    let creds = store.build_creds(&fs, 1000, 1, 1000).unwrap();
-    assert_eq!(creds.user, "user");
-    assert_eq!(creds.uid, 1000);
-    assert_eq!(creds.home, "/home/user");
-    assert!(creds.can_sudo);
-    assert!(creds.sudo_active);
-
-    // Non-wheel user (`nobody`) is denied sudo.
+    // System accounts remain present (`root:0`, `exportd:998`, `nobody:65534`, `wheel:10`, `nogroup:65534`).
+    let root_user = store.resolve_user(&fs, "root").unwrap();
+    assert_eq!(root_user.id, 0);
+    assert_eq!(root_user.group, 0);
+    assert_eq!(store.resolve_user(&fs, "exportd").unwrap().id, 998);
     let nobody = store.resolve_user(&fs, "nobody").unwrap();
+    assert_eq!(nobody.id, 65534);
+    let groups = store.list_groups(&fs).unwrap();
+    let wheel = groups.iter().find(|g| g.name == "wheel").unwrap();
+    assert_eq!(wheel.gid, 10);
+    assert!(wheel.members.is_empty());
+    assert!(groups.iter().any(|g| g.name == "nogroup" && g.gid == 65534));
+
+    // Strict `authenticate_at` rejects empty-password `root`...
+    assert_eq!(
+        store
+            .authenticate_at(&fs, "root", "", 1_700_000_000)
+            .unwrap_err()
+            .errno,
+        Errno::EACCES
+    );
+    assert_eq!(
+        store
+            .authenticate_at(&fs, "root", "anything", 1_700_000_000)
+            .unwrap_err()
+            .errno,
+        Errno::EACCES
+    );
+    // ...while trusted local TTY/seat bootstrap accepts empty password for unexpired passwordless root!
+    assert_eq!(
+        authenticate_local_bootstrap_at(&fs, "root", "", 1_700_000_000)
+            .unwrap()
+            .id,
+        0
+    );
+    assert_eq!(
+        authenticate_local_bootstrap_at(&fs, "root", "anything", 1_700_000_000)
+            .unwrap_err()
+            .errno,
+        Errno::EACCES
+    );
+
+    // `build_creds` for root works offline with zero network RPCs.
+    let root_creds = store.build_creds(&fs, 0, 1, 1000).unwrap();
+    assert_eq!(root_creds.user, "root");
+    assert_eq!(root_creds.uid, 0);
+    assert_eq!(root_creds.home, "/root");
+    assert!(root_creds.can_sudo);
+    assert!(root_creds.sudo_active);
+
+    // Root is always allowed sudo; non-wheel user (`nobody`) is denied sudo.
+    let root = Identity::root();
+    store.sudo_authenticate(&fs, &root, 1, None, 1000).unwrap();
     assert_eq!(
         store
             .sudo_authenticate(&fs, &nobody, 1, None, 1000)
@@ -130,11 +146,38 @@ fn default_seed_supports_auto_login_wheel_nopasswd_and_exact_file_modes() {
         Errno::EPERM
     );
 
-    // Root is always allowed.
-    let root = Identity::root();
-    store.sudo_authenticate(&fs, &root, 1, None, 1000).unwrap();
+    // An explicitly added wheel user with locked shadow ("!") still gets `%wheel NOPASSWD: ALL`.
+    let added = store
+        .useradd(
+            &mut fs,
+            &root,
+            UseraddReq {
+                name: "operator_local".into(),
+                groups: vec!["wheel".into()],
+                create_home: true,
+                ..Default::default()
+            },
+            [0x03; 16],
+        )
+        .unwrap();
+    assert_eq!(added.uid, 1000);
+    let added_id = store.resolve_user(&fs, "operator_local").unwrap();
+    let gids: Vec<u32> = added_id.groups.iter().copied().collect();
+    assert_eq!(
+        store.check_sudo(&fs, added_id.id, &gids, 1, 1000).unwrap(),
+        SudoCheck::AllowedNoPassword
+    );
+    store
+        .sudo_authenticate(&fs, &added_id, 1, None, 1000)
+        .expect("wheel NOPASSWD works while shadow is '!'");
+    assert_eq!(
+        authenticate_local_bootstrap_at(&fs, "operator_local", "", 1_700_000_000)
+            .unwrap_err()
+            .errno,
+        Errno::EACCES
+    );
 
-    // Ensure default seed files are writable/readable cleanly.
+    // Ensure default seed files are readable cleanly.
     assert!(fs.read_file(PASSWD_PATH).is_ok());
 }
 
@@ -143,6 +186,22 @@ fn sudo_password_mode_enforces_5_minute_sid_timestamp_and_revocation() {
     let mut fs = MemoryAccountFs::seeded();
     let mut store = LocalAccountStore::new();
     let root = Identity::root();
+
+    // Explicitly add a locked `user` (uid 1000) in `wheel` to exercise password-required sudo.
+    let added = store
+        .useradd(
+            &mut fs,
+            &root,
+            UseraddReq {
+                name: "user".into(),
+                groups: vec!["wheel".into()],
+                create_home: true,
+                ..Default::default()
+            },
+            [0x10; 16],
+        )
+        .unwrap();
+    assert_eq!(added.uid, 1000);
 
     // Switch `/etc/sudoers` to password-required wheel rule.
     fs.write_file(
@@ -251,6 +310,17 @@ fn full_local_user_and_group_crud_lifecycle_and_permissions() {
     let mut fs = MemoryAccountFs::seeded();
     let mut store = LocalAccountStore::new();
     let root = Identity::root();
+    store
+        .useradd(
+            &mut fs,
+            &root,
+            UseraddReq {
+                name: "user".into(),
+                ..Default::default()
+            },
+            [0x09; 16],
+        )
+        .unwrap();
     let regular = store.resolve_user(&fs, "user").unwrap();
 
     // Non-root cannot mutate accounts or groups.
@@ -471,7 +541,7 @@ fn atomic_temp_file_writes_preserve_modes_and_survive_crash_injection() {
         .passwd(
             &mut fs,
             &root,
-            Some("user"),
+            Some("root"),
             None,
             "new-strong-password-123",
             false,
@@ -495,7 +565,7 @@ fn atomic_temp_file_writes_preserve_modes_and_survive_crash_injection() {
         .passwd(
             &mut fs,
             &root,
-            Some("user"),
+            Some("root"),
             None,
             "new-strong-password-123",
             false,
@@ -585,6 +655,20 @@ fn input_validation_rejects_injection_delimiters_and_duplicates() {
         );
     }
 
+    // Explicitly add an initial user at uid 1000 so duplicate username & UID checks run cleanly.
+    let existing = store
+        .useradd(
+            &mut fs,
+            &root,
+            UseraddReq {
+                name: "existing".into(),
+                ..Default::default()
+            },
+            [0x04; 16],
+        )
+        .unwrap();
+    assert_eq!(existing.uid, 1000);
+
     // Duplicate username and duplicate explicit UID rejected with EEXIST.
     assert_eq!(
         store
@@ -592,7 +676,7 @@ fn input_validation_rejects_injection_delimiters_and_duplicates() {
                 &mut fs,
                 &root,
                 UseraddReq {
-                    name: "user".into(),
+                    name: "existing".into(),
                     ..Default::default()
                 },
                 [0; 16],

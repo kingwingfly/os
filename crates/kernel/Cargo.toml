@@ -8,11 +8,17 @@ os-net-policy = { path = "../net-policy" }
 serde.workspace = true
 serde_json.workspace = true
 abi = { package = "os-abi", path = "../abi" }
+image = { package = "os-image", path = "../image", default-features = false }
 os-core = { path = "../core" }
+pqc-verify = { path = "../pqc-verify" }
 argon2 = { version = "0.6", features = ["password-hash", "zeroize"] }
 sha2 = "0.11"
 subtle = "2.6"
 base64 = "0.23"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[dev-dependencies]
+pqc-auth = { path = "../pqc-auth", default-features = false }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }

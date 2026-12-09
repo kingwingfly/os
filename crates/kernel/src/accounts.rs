@@ -16,6 +16,7 @@ use os_core::permissions::Identity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const PASSWD_PATH: &str = "/etc/passwd";
 pub const GROUP_PATH: &str = "/etc/group";
@@ -70,28 +71,31 @@ pub const MIN_LOCAL_ID: u32 = 1000;
 /// Default primary group ID for `wheel`.
 pub const WHEEL_GID: u32 = 10;
 
-/// Default initial `/etc/passwd` contents for a freshly seeded local `os-cowfs` root.
+/// Default initial `/etc/passwd` contents for a freshly seeded root-only local `os-cowfs` root.
+///
+/// Human accounts are provisioned dynamically via `systemd-homed` (`60001..=60513`) and projected
+/// read-only into `/run/systemd/userdb/passwd` rather than pre-creating `user:1000`.
 pub const DEFAULT_PASSWD: &str = "\
 root:x:0:0:root:/root:/bin/sh
-user:x:1000:1000:Local User:/home/user:/bin/sh
 exportd:x:998:998:Export service:/nonexistent:/sbin/nologin
 nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin
 ";
 
-/// Default initial `/etc/group` contents (`user` in `wheel` for local `sudo`).
+/// Default initial `/etc/group` contents for a freshly seeded root-only local `os-cowfs` root.
 pub const DEFAULT_GROUP: &str = "\
 root:x:0:
-wheel:x:10:user
-user:x:1000:
+wheel:x:10:
 exportd:x:998:
 nogroup:x:65534:
 ";
 
-/// Default initial `/etc/shadow` contents (`!` = password locked; auto-login and `wheel NOPASSWD`
-/// continue to work until the user sets a password with `passwd`).
+/// Default initial `/etc/shadow` contents for a freshly seeded root-only local `os-cowfs` root.
+///
+/// `root` starts explicitly passwordless (`""`) exclusively for trusted local TTY/seat bootstrap
+/// via [`authenticate_local_bootstrap_at`]; strict password verification ([`verify_password`] and
+/// [`LocalAccountStore::authenticate_at`]) continues to reject empty and locked hashes.
 pub const DEFAULT_SHADOW: &str = "\
-root:!:0:0:99999:7:::
-user:!:0:0:99999:7:::
+root::0:0:99999:7:::
 exportd:*:0:0:99999:7:::
 nobody:*:0:0:99999:7:::
 ";
@@ -148,7 +152,6 @@ pub trait AccountFs {
 pub fn seed_default_etc(fs: &mut dyn AccountFs) -> Result<()> {
     fs.mkdir_p("/etc", 0o755, 0, 0)?;
     fs.mkdir_p("/root", 0o700, 0, 0)?;
-    fs.mkdir_p("/home/user", 0o750, 1000, 1000)?;
     atomic_write_etc(fs, PASSWD_PATH, DEFAULT_PASSWD.as_bytes(), PASSWD_MODE)?;
     atomic_write_etc(fs, GROUP_PATH, DEFAULT_GROUP.as_bytes(), GROUP_MODE)?;
     atomic_write_etc(fs, SHADOW_PATH, DEFAULT_SHADOW.as_bytes(), SHADOW_MODE)?;
@@ -292,60 +295,118 @@ fn parse_argon2id_phc_params(params_part: &str) -> Option<(u32, u32, u32)> {
     Some((m, t, p))
 }
 
-/// Verify `password` against an encoded `/etc/shadow` PHC Argon2id v19 hash in constant time.
+struct ParsedArgon2idPhc {
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: Zeroizing<[u8; ARGON2_MAX_SALT_LEN]>,
+    salt_len: usize,
+    expected_dk: Zeroizing<[u8; ARGON2_OUTPUT_LEN]>,
+}
+
+const MIN_SALT_B64_LEN: usize = (ARGON2_MIN_SALT_LEN * 4).div_ceil(3);
+const MAX_SALT_B64_LEN: usize = (ARGON2_MAX_SALT_LEN * 4).div_ceil(3);
+const DK_B64_LEN: usize = (ARGON2_OUTPUT_LEN * 4).div_ceil(3);
+
+/// Parse and strictly validate an Argon2id v19 PHC hash string without allocating heap memory.
 ///
-/// Strictly enforces algorithm (`$argon2id$v=19$`), parameter bounds (`m in [47104..=262144]`,
-/// `t in [1..=10]`, `p in [1..=4]`, `output_len == 32`) **BEFORE** allocating Argon2 memory.
-/// Locked accounts (`"!"`, `"*"`, `"!<hash>"`, or `""`), legacy `$pbkdf2-sha256$` hashes,
-/// non-Argon2id hashes, and malformed strings always return `false`.
-pub fn verify_password(password: &str, encoded_hash: &str) -> bool {
-    if password.is_empty()
-        || password.len() > MAX_PASSWORD_BYTES
-        || is_locked_hash(encoded_hash)
-        || encoded_hash.len() > MAX_PHC_HASH_LEN
-    {
-        return false;
+/// Checks `v=19`, `m ∈ [47104..=262144]` KiB, `t ∈ [1..=10]`, `p ∈ [1..=4]`,
+/// `salt ∈ [16..=64]` bytes, and `dk == 32` bytes (unpadded canonical base64).
+fn parse_argon2id_phc(encoded_hash: &str) -> Option<ParsedArgon2idPhc> {
+    if is_locked_hash(encoded_hash) || encoded_hash.len() > MAX_PHC_HASH_LEN {
+        return None;
     }
-    let Some(rest) = encoded_hash.strip_prefix("$argon2id$v=19$") else {
-        return false;
-    };
+    let rest = encoded_hash.strip_prefix("$argon2id$v=19$")?;
     let mut parts = rest.split('$');
     let (Some(params_part), Some(salt_part), Some(dk_part), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return false;
+        return None;
     };
-    let Some((m_cost, t_cost, p_cost)) = parse_argon2id_phc_params(params_part) else {
-        return false;
-    };
-    // Enforce strict parameter bounds BEFORE any allocation or base64 decoding.
+    let (m_cost, t_cost, p_cost) = parse_argon2id_phc_params(params_part)?;
+    // Enforce strict parameter bounds BEFORE decoding or allocating Argon2 memory.
     if !valid_argon2_params(m_cost, t_cost, p_cost) {
-        return false;
+        return None;
     }
-    if salt_part.is_empty() || dk_part.is_empty() {
-        return false;
-    }
-    let Ok(salt) = STANDARD_NO_PAD.decode(salt_part) else {
-        return false;
-    };
-    let Ok(expected_dk) = STANDARD_NO_PAD.decode(dk_part) else {
-        return false;
-    };
-    if !(ARGON2_MIN_SALT_LEN..=ARGON2_MAX_SALT_LEN).contains(&salt.len())
-        || expected_dk.len() != ARGON2_OUTPUT_LEN
+    if !(MIN_SALT_B64_LEN..=MAX_SALT_B64_LEN).contains(&salt_part.len())
+        || dk_part.len() != DK_B64_LEN
     {
+        return None;
+    }
+    // `base64::Engine::decode_slice` requires conservative decoded-length headroom (`(len/4+1)*3`).
+    let mut salt_tmp = Zeroizing::new([0u8; 72]);
+    let salt_len = STANDARD_NO_PAD
+        .decode_slice(salt_part.as_bytes(), &mut *salt_tmp)
+        .ok()?;
+    if !(ARGON2_MIN_SALT_LEN..=ARGON2_MAX_SALT_LEN).contains(&salt_len) {
+        return None;
+    }
+    let mut dk_tmp = Zeroizing::new([0u8; 36]);
+    let dk_len = STANDARD_NO_PAD
+        .decode_slice(dk_part.as_bytes(), &mut *dk_tmp)
+        .ok()?;
+    if dk_len != ARGON2_OUTPUT_LEN {
+        return None;
+    }
+    let mut salt = Zeroizing::new([0u8; ARGON2_MAX_SALT_LEN]);
+    salt[..salt_len].copy_from_slice(&salt_tmp[..salt_len]);
+    let mut expected_dk = Zeroizing::new([0u8; ARGON2_OUTPUT_LEN]);
+    expected_dk.copy_from_slice(&dk_tmp[..ARGON2_OUTPUT_LEN]);
+    Some(ParsedArgon2idPhc {
+        m_cost,
+        t_cost,
+        p_cost,
+        salt,
+        salt_len,
+        expected_dk,
+    })
+}
+
+/// Returns `true` if `encoded_hash` is a well-formed Argon2id v19 PHC string meeting all strict
+/// security bounds (`v=19`, `m ∈ [47104..=262144]` KiB, `t ∈ [1..=10]`, `p ∈ [1..=4]`,
+/// `salt ∈ [16..=64]` bytes, `dk == 32` bytes), validated with zero heap allocations.
+pub fn validate_argon2id_phc(encoded_hash: &str) -> bool {
+    parse_argon2id_phc(encoded_hash).is_some()
+}
+
+/// Verify raw `password` bytes against an encoded Argon2id v19 PHC hash in constant time.
+///
+/// Strictly enforces algorithm (`$argon2id$v=19$`), parameter bounds (`m ∈ [47104..=262144]` KiB,
+/// `t ∈ [1..=10]`, `p ∈ [1..=4]`, `salt ∈ [16..=64]` bytes, `dk == 32` bytes) **BEFORE**
+/// allocating Argon2 memory, wipes working blocks via `WipedBlocks`, and compares digests with
+/// `subtle::ConstantTimeEq`. Empty passwords, locked markers (`"!"`, `"*"`, `"!<hash>"`, `""`),
+/// legacy `$pbkdf2-sha256$` hashes, non-Argon2id hashes, and malformed strings return `false`.
+pub fn verify_argon2id_phc(password: &[u8], encoded_hash: &str) -> bool {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
         return false;
     }
-    let mut actual_dk = [0u8; ARGON2_OUTPUT_LEN];
-    if !derive_argon2id(password.as_bytes(), &salt, m_cost, t_cost, p_cost, &mut actual_dk) {
-        actual_dk.fill(0);
-        std::hint::black_box(&actual_dk);
+    let Some(parsed) = parse_argon2id_phc(encoded_hash) else {
+        return false;
+    };
+    let mut actual_dk = Zeroizing::new([0u8; ARGON2_OUTPUT_LEN]);
+    if !derive_argon2id(
+        password,
+        &parsed.salt[..parsed.salt_len],
+        parsed.m_cost,
+        parsed.t_cost,
+        parsed.p_cost,
+        &mut actual_dk,
+    ) {
         return false;
     }
-    let ok = constant_time_eq(&actual_dk, &expected_dk);
-    actual_dk.fill(0);
-    std::hint::black_box(&actual_dk);
+    let ok = constant_time_eq(&*actual_dk, &*parsed.expected_dk);
+    actual_dk.zeroize();
     ok
+}
+
+/// Verify `password` against an encoded `/etc/shadow` PHC Argon2id v19 hash in constant time.
+///
+/// Strictly enforces algorithm (`$argon2id$v=19$`), parameter bounds (`m in [47104..=262144]`,
+/// `t in [1..=10]`, `p in [1..=4]`, `salt in [16..=64]`, `output_len == 32`) **BEFORE**
+/// allocating Argon2 memory. Locked accounts (`"!"`, `"*"`, `"!<hash>"`, or `""`), legacy
+/// `$pbkdf2-sha256$` hashes, non-Argon2id hashes, and malformed strings always return `false`.
+pub fn verify_password(password: &str, encoded_hash: &str) -> bool {
+    verify_argon2id_phc(password.as_bytes(), encoded_hash)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1266,6 +1327,47 @@ impl LocalAccountStore {
         Ok(identity_for(entry, &groups))
     }
 
+    /// Authenticate `username` on a **trusted local TTY/seat bootstrap channel ONLY** at trusted
+    /// Unix timestamp `now_secs`.
+    ///
+    /// Permits an empty password (`""`) **exclusively** when `entry.uid == 0`,
+    /// `shadow.password_hash.is_empty()` (explicitly passwordless `root::...`; never `"!"`,
+    /// `"*"`, or `"!<hash>"`), `password.is_empty()`, and the account/password are unexpired at
+    /// `now_secs`. For all non-root accounts, or once `root` has a password hash, this enforces
+    /// the exact same strict Argon2id v19 verification as [`Self::authenticate_at`].
+    ///
+    /// **NEVER** call this helper for remote, relay, SSH, API, or cloud authentication.
+    pub fn authenticate_local_bootstrap_at(
+        &self,
+        fs: &dyn AccountFs,
+        username: &str,
+        password: &str,
+        now_secs: u64,
+    ) -> Result<Identity> {
+        let users = self.list_users(fs)?;
+        let Some(entry) = users.iter().find(|u| u.name == username) else {
+            return Err(Error::because(Errno::EACCES, "authentication failed"));
+        };
+        let shadows = parse_shadow(&read_text(fs, SHADOW_PATH)?)?;
+        let Some(shadow) = shadows.iter().find(|s| s.name == username) else {
+            return Err(Error::because(Errno::EACCES, "authentication failed"));
+        };
+        if entry.uid == 0 && shadow.password_hash.is_empty() {
+            if !password.is_empty() {
+                return Err(Error::because(Errno::EACCES, "authentication failed"));
+            }
+            verify_shadow_account_active(shadow, now_secs)?;
+            let groups = self.list_groups(fs)?;
+            return Ok(identity_for(entry, &groups));
+        }
+        if shadow.locked || !verify_password(password, &shadow.password_hash) {
+            return Err(Error::because(Errno::EACCES, "authentication failed"));
+        }
+        verify_shadow_account_active(shadow, now_secs)?;
+        let groups = self.list_groups(fs)?;
+        Ok(identity_for(entry, &groups))
+    }
+
     /// Authenticate a local `sudo` elevation request for `(caller, sid)`.
     /// Honors `NOPASSWD` rules (including locked default `user` in `wheel`), verifies local
     /// `/etc/shadow` password and account expiry when required, and records a 5-minute
@@ -1999,6 +2101,20 @@ impl LocalAccountStore {
     }
 }
 
+/// Module-level convenience wrapper around [`LocalAccountStore::authenticate_local_bootstrap_at`].
+///
+/// Permits empty-password `root` **strictly** for trusted local TTY/seat bootstrap when
+/// `uid == 0 && shadow.password_hash.is_empty()` and the account is unexpired at `now_secs`.
+/// **NEVER** use for remote or cloud authentication.
+pub fn authenticate_local_bootstrap_at(
+    fs: &dyn AccountFs,
+    username: &str,
+    password: &str,
+    now_secs: u64,
+) -> Result<Identity> {
+    LocalAccountStore::new().authenticate_local_bootstrap_at(fs, username, password, now_secs)
+}
+
 /// Metadata recorded per file in [`MemoryAccountFs`] (for portable unit tests and verification).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryFile {
@@ -2217,8 +2333,21 @@ mod tests {
     fn account_edits_restore_all_files_on_a_late_rename_error() {
         let mut store = LocalAccountStore::new();
         let root = Identity::root();
+        let mut inner = MemoryAccountFs::seeded();
+        store
+            .useradd(
+                &mut inner,
+                &root,
+                UseraddReq {
+                    name: "target".into(),
+                    groups: vec!["wheel".into()],
+                    ..Default::default()
+                },
+                [9; 16],
+            )
+            .unwrap();
         let mut fs = FailingReadFs {
-            inner: MemoryAccountFs::seeded(),
+            inner,
             fail_path: String::new(),
             fail_errno: Errno::EIO,
             fail_rename_to: None,
@@ -2247,7 +2376,7 @@ mod tests {
                             &mut fs,
                             &root,
                             UsermodReq {
-                                name: "user".into(),
+                                name: "target".into(),
                                 rename: Some("alice".into()),
                                 ..Default::default()
                             },
@@ -2256,7 +2385,7 @@ mod tests {
                 }
                 _ => {
                     fs.fail_rename_to = Some(GROUP_PATH);
-                    store.userdel(&mut fs, &root, "user", false).unwrap_err()
+                    store.userdel(&mut fs, &root, "target", false).unwrap_err()
                 }
             };
             assert_eq!(err.errno, Errno::EIO);
@@ -2324,7 +2453,7 @@ mod tests {
         inner
             .write_file(
                 GROUP_PATH,
-                b"root:x:0:\nwheel:x:10:user\nuser:x:1000:\ncustom:x:2000:user\n",
+                b"root:x:0:\nwheel:x:10:\nexportd:x:998:\nnogroup:x:65534:\ncustom:x:2000:\n",
                 GROUP_MODE,
                 0,
                 0,
@@ -2364,7 +2493,7 @@ mod tests {
                 .passwd(
                     &mut fs,
                     &root,
-                    Some("user"),
+                    Some("root"),
                     None,
                     "strong-password-1234",
                     false,
@@ -2392,7 +2521,7 @@ mod tests {
         let root = Identity::root();
 
         // 1. Shared home between two users (`alice` and `bob` share `/srv/shared`).
-        fs.mkdir_p("/srv/shared", 0o755, 1001, 1001).unwrap();
+        fs.mkdir_p("/srv/shared", 0o755, 1000, 1000).unwrap();
         let alice = store
             .useradd(
                 &mut fs,
@@ -2567,6 +2696,20 @@ mod tests {
     #[test]
     fn check_sudo_with_timestamps_isolates_sessions_per_uid_and_sid() {
         let mut fs = MemoryAccountFs::seeded();
+        let store = LocalAccountStore::new();
+        let alice = store
+            .useradd(
+                &mut fs,
+                &Identity::root(),
+                UseraddReq {
+                    name: "alice".into(),
+                    groups: vec!["wheel".into()],
+                    ..Default::default()
+                },
+                [0x12; 16],
+            )
+            .unwrap();
+        assert_eq!(alice.uid, 1000);
         fs.write_file(
             SUDOERS_PATH,
             b"root ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) ALL\n",
@@ -2575,40 +2718,47 @@ mod tests {
             0,
         )
         .unwrap();
-        let store = LocalAccountStore::new();
         let mut ts = BTreeMap::new();
-        ts.insert((1000, 11), 2000);
+        ts.insert((alice.uid, 11), 2000);
 
         assert_eq!(
             store
-                .check_sudo_with_timestamps(&fs, 1000, &[1000, 10], 11, 1999, &ts)
+                .check_sudo_with_timestamps(&fs, alice.uid, &[alice.gid, 10], 11, 1999, &ts)
                 .unwrap(),
             SudoCheck::AllowedNoPassword
         );
         // Different SID must NOT inherit session 11's timestamp.
         assert_eq!(
             store
-                .check_sudo_with_timestamps(&fs, 1000, &[1000, 10], 22, 1999, &ts)
+                .check_sudo_with_timestamps(&fs, alice.uid, &[alice.gid, 10], 22, 1999, &ts)
                 .unwrap(),
             SudoCheck::RequiresPassword
         );
         // Expired timestamp (now == expiry) requires password again.
         assert_eq!(
             store
-                .check_sudo_with_timestamps(&fs, 1000, &[1000, 10], 11, 2000, &ts)
+                .check_sudo_with_timestamps(&fs, alice.uid, &[alice.gid, 10], 11, 2000, &ts)
                 .unwrap(),
             SudoCheck::RequiresPassword
         );
     }
 
     #[test]
-    fn resolve_user_propagates_missing_renamed_default_and_corrupt_files_without_fallback() {
+    fn resolve_user_propagates_missing_default_user_and_corrupt_files_without_fallback() {
         let mut fs = MemoryAccountFs::seeded();
-        let mut store = LocalAccountStore::new();
+        let store = LocalAccountStore::new();
         let root = Identity::root();
 
-        // Delete default `user` (uid 1000) and create replacement `bob` (allocates uid 1000, non-wheel).
-        store.userdel(&mut fs, &root, "user", false).unwrap();
+        // Clean root-only bootstrap MUST NOT seed `user:1000` or `/home/user`!
+        assert!(!fs.exists("/home/user"));
+        assert_eq!(
+            store.resolve_user(&fs, "user").unwrap_err().errno,
+            Errno::ENOENT
+        );
+        let root_id = store.resolve_user(&fs, "root").unwrap();
+        assert_eq!(root_id.id, 0);
+
+        // First dynamically added static user allocates uid 1000 (non-wheel).
         let bob = store
             .useradd(
                 &mut fs,
@@ -2639,15 +2789,25 @@ mod tests {
     #[test]
     fn shadow_aging_and_expiry_fields_preserved_verbatim_across_all_mutations() {
         let mut fs = MemoryAccountFs::seeded();
+        let mut store = LocalAccountStore::new();
+        let root = Identity::root();
+        store
+            .useradd(
+                &mut fs,
+                &root,
+                UseraddReq {
+                    name: "user".into(),
+                    ..Default::default()
+                },
+                [0x13; 16],
+            )
+            .unwrap();
         let custom_shadow = "\
-root:!:19001:0:99999:7:::\n\
+root::19001:0:99999:7:::\n\
 user:!:19123:5:90:14:7:20500:reserved1\n\
 nobody:*:18000:1:365:30:10:25000:\n";
         fs.write_file(SHADOW_PATH, custom_shadow.as_bytes(), SHADOW_MODE, 0, 0)
             .unwrap();
-
-        let mut store = LocalAccountStore::new();
-        let root = Identity::root();
 
         // 1. `passwd` preserves both target's and untouched records' aging/expiry fields.
         store
@@ -2985,9 +3145,213 @@ nobody:*:18000:1:365:30:10:25000:\n";
             format!("!{encoded}"),
         ] {
             assert!(
+                !validate_argon2id_phc(&rejected),
+                "expected validate_argon2id_phc rejection for {rejected}"
+            );
+            assert!(
                 !verify_password("correct horse battery staple", &rejected),
                 "expected rejection for {rejected}"
             );
         }
+        assert!(validate_argon2id_phc(&encoded));
+        assert!(verify_argon2id_phc(b"correct horse battery staple", &encoded));
+        assert!(!verify_argon2id_phc(b"", &encoded));
+        // 64-byte upper salt bound validates and verifies cleanly.
+        let max_salt_hash =
+            hash_password_with_params("max-salt-pass", &[0x99u8; 64], ARGON2_MIN_M_COST, 1, 1)
+                .expect("64-byte salt valid");
+        assert!(validate_argon2id_phc(&max_salt_hash));
+        assert!(verify_argon2id_phc(b"max-salt-pass", &max_salt_hash));
+        let b64_long_salt = STANDARD_NO_PAD.encode([0x99u8; 65]);
+        assert!(!validate_argon2id_phc(&format!(
+            "$argon2id$v=19$m=47104,t=1,p=1${b64_long_salt}${b64_hash}"
+        )));
+    }
+
+    #[test]
+    fn local_bootstrap_permits_passwordless_root_strictly_when_unexpired() {
+        let mut fs = MemoryAccountFs::seeded();
+        let mut store = LocalAccountStore::new();
+        let root = Identity::root();
+        let now = 1_700_000_000u64;
+
+        // Seeded shadow has passwordless root (`root::0:0:99999:7:::`) and no `user:1000`.
+        let passwd_text = String::from_utf8(fs.read_file(PASSWD_PATH).unwrap()).unwrap();
+        let group_text = String::from_utf8(fs.read_file(GROUP_PATH).unwrap()).unwrap();
+        let shadow_text = String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap();
+        assert!(!passwd_text.contains("user:"));
+        assert!(!group_text.contains("user"));
+        assert!(shadow_text.starts_with("root::0:0:99999:7:::\n"));
+        assert!(!fs.exists("/home/user"));
+        assert!(fs.exists("/root"));
+
+        // Strict password verification and `authenticate_at` ALWAYS reject empty root password.
+        assert!(!verify_password("", ""));
+        assert_eq!(
+            store.authenticate_at(&fs, "root", "", now).unwrap_err().errno,
+            Errno::EACCES
+        );
+
+        // Trusted local bootstrap permits empty-password `root` (including `now == 0` when no
+        // day-based expiry is set), via both free function and method.
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "", now).unwrap().id,
+            0
+        );
+        assert_eq!(
+            store
+                .authenticate_local_bootstrap_at(&fs, "root", "", 0)
+                .unwrap()
+                .id,
+            0
+        );
+        // Rejects non-empty password while root is passwordless.
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "unexpected", now)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Non-root account with empty shadow hash MUST NEVER authenticate via local bootstrap!
+        store
+            .useradd(
+                &mut fs,
+                &root,
+                UseraddReq {
+                    name: "alice".into(),
+                    ..Default::default()
+                },
+                [0x01; 16],
+            )
+            .unwrap();
+        let mut shadows =
+            parse_shadow(&String::from_utf8(fs.read_file(SHADOW_PATH).unwrap()).unwrap()).unwrap();
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "alice")
+            .unwrap()
+            .password_hash = String::new();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "alice", "", now)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Expired passwordless `root` is denied (both `expire = 0` and day-based boundary + missing clock).
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "root")
+            .unwrap()
+            .extra_fields = "0:0:99999:7::0:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        shadows
+            .iter_mut()
+            .find(|s| s.name == "root")
+            .unwrap()
+            .extra_fields = "19000:0::7::20000:".into();
+        fs.write_file(
+            SHADOW_PATH,
+            format_shadow(&shadows).unwrap().as_bytes(),
+            SHADOW_MODE,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "", 0)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert!(authenticate_local_bootstrap_at(&fs, "root", "", 19_999 * 86_400).is_ok());
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "", 20_000 * 86_400)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Locked `root` (`!` or `*`) is strictly rejected even with empty password.
+        for locked_marker in ["!", "*"] {
+            shadows
+                .iter_mut()
+                .find(|s| s.name == "root")
+                .unwrap()
+                .extra_fields = DEFAULT_SHADOW_EXTRA_FIELDS.into();
+            shadows
+                .iter_mut()
+                .find(|s| s.name == "root")
+                .unwrap()
+                .password_hash = locked_marker.into();
+            fs.write_file(
+                SHADOW_PATH,
+                format_shadow(&shadows).unwrap().as_bytes(),
+                SHADOW_MODE,
+                0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                authenticate_local_bootstrap_at(&fs, "root", "", now)
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+        }
+
+        // Once root sets a password, empty password fails and only the real password passes.
+        store
+            .passwd(
+                &mut fs,
+                &root,
+                Some("root"),
+                None,
+                "root-strong-passphrase-1",
+                false,
+                [0x55; 16],
+            )
+            .unwrap();
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "", now)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "wrong-pass", now)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            authenticate_local_bootstrap_at(&fs, "root", "root-strong-passphrase-1", now)
+                .unwrap()
+                .id,
+            0
+        );
     }
 }
