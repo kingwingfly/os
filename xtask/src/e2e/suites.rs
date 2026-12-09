@@ -556,9 +556,21 @@ fn local_call(page: &Page<'_>, call: Value, sudo: bool) -> Result<Value> {
 }
 
 fn wait_for_sockets(page: &Page<'_>, uid: u64) -> Result<()> {
-    let calls: Vec<_> = ["mount", "export", "desktop-actions"]
+    let paths: Vec<String> = if uid == 0 {
+        vec![
+            "/run/mount/control.sock".into(),
+            "/run/export/control.sock".into(),
+            "/run/user/0/desktop-actions.sock".into(),
+        ]
+    } else {
+        ["mount", "export", "desktop-actions"]
+            .iter()
+            .map(|name| format!("/run/user/{uid}/{name}.sock"))
+            .collect()
+    };
+    let calls: Vec<_> = paths
         .iter()
-        .map(|name| json!({"stat":{"path":format!("/run/user/{uid}/{name}.sock")}}))
+        .map(|path| json!({"stat":{"path":path}}))
         .collect();
     let batch = sys_batch(json!(calls), false);
     page.wait_for(READY, POLL, &format!("{batch}.then(rows => rows.length === 3 && rows.every(r => (r.ok?.mode & 0o170000) === 0o140000))"))
@@ -573,7 +585,7 @@ fn check_local_boot(page: &Page<'_>, url: &str) -> Result<()> {
         POLL,
         "document.querySelector('input.location')?.value.startsWith('/') === true",
     )?;
-    wait_for_sockets(page, 1000)?;
+    wait_for_sockets(page, 0)?;
     let urls = page.requested_urls();
     let sys = urls.iter().find(|url| {
         url.split_once("://")
@@ -650,7 +662,7 @@ fn owner_desktop_actions(page: &Page<'_>, note: &str) -> Result<()> {
     })
 }
 
-fn other_user_isolation(page: &Page<'_>, grant_id: &str) -> Result<()> {
+fn other_user_isolation(page: &Page<'_>, owner_uid: u64, grant_id: &str) -> Result<()> {
     local_call(
         page,
         json!({"login":{"username":"bob","password":"local-e2e-password"}}),
@@ -660,7 +672,7 @@ fn other_user_isolation(page: &Page<'_>, grant_id: &str) -> Result<()> {
     let bob = local_call(page, json!("getcreds"), false)?;
     let uid = bob["uid"]
         .as_u64()
-        .filter(|&id| id != 1000 && id != 0)
+        .filter(|&id| id != owner_uid && id != 0)
         .ok_or_else(|| {
             CdpError::Message(format!("expected a second unprivileged uid, got {bob}"))
         })?;
@@ -679,8 +691,8 @@ fn other_user_isolation(page: &Page<'_>, grant_id: &str) -> Result<()> {
     close_preview(page, "rebound-uid")?;
 
     let calls = json!([
-        {"stat":{"path":"/run/user/1000/export.sock"}},
-        {"stat":{"path":"/run/user/1000/desktop-actions.sock"}},
+        {"stat":{"path":format!("/run/user/{owner_uid}/export.sock")}},
+        {"stat":{"path":format!("/run/user/{owner_uid}/desktop-actions.sock")}},
     ]);
     let stats = page.evaluate_async(&sys_batch(calls, false))?;
     if stats[0]["err"]["errno"] != "EACCES" || stats[1]["err"]["errno"] != "EACCES" {
@@ -714,28 +726,52 @@ fn other_user_isolation(page: &Page<'_>, grant_id: &str) -> Result<()> {
 fn local_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     check_local_boot(page, url)?;
-    let owner = local_call(page, json!("getcreds"), false)?;
-    if owner["uid"] != 1000 || owner["user"] != "user" {
+    let initial = local_call(page, json!("getcreds"), false)?;
+    if initial["uid"] != 0 || initial["user"] != "root" {
         return Err(CdpError::Message(format!(
-            "unexpected initial account: {owner}"
+            "unexpected initial bootstrap account: {initial}"
         )));
     }
-    let dir = "/home/user/e2e-private";
+    // Provision two unprivileged portable `systemd-homed` users (`alice` & `bob`) on strict RO `/etc`.
+    let alice_pass = "alice-local-e2e-password";
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-iso-homed.key",
+        "alice",
+        alice_pass,
+        Some(60001),
+        &[],
+    )?;
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-iso-homed.key",
+        "bob",
+        "local-e2e-password",
+        Some(60002),
+        &[],
+    )?;
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser('alice', {})",
+        json!(alice_pass)
+    ))?;
+    wait_for_sockets(page, 60001)?;
+    let owner = local_call(page, json!("getcreds"), false)?;
+    if owner["uid"] != 60001 || owner["user"] != "alice" {
+        return Err(CdpError::Message(format!(
+            "expected switched homed owner alice (60001), got {owner}"
+        )));
+    }
+    let dir = "/home/alice/e2e-private";
     checked_command(page, &["mkdir", "-m", "700", dir])?;
     checked_command(
         page,
         &[
             "sh",
             "-c",
-            "umask 077 && echo owner-only > /home/user/e2e-private/note.txt",
+            "umask 077 && echo owner-only > /home/alice/e2e-private/note.txt",
         ],
     )?;
-    owner_desktop_actions(page, "/home/user/e2e-private/note.txt")?;
-    local_call(
-        page,
-        json!({"useradd":{"name":"bob","password":"local-e2e-password","create_home":true}}),
-        true,
-    )?;
+    owner_desktop_actions(page, "/home/alice/e2e-private/note.txt")?;
     let published = checked_command(page, &["exportctl", "publish", "--ipc-only", "--json", dir])?;
     let reply: Value = serde_json::from_str(&published)
         .map_err(|e| CdpError::Message(format!("invalid exportctl reply: {e} ({published})")))?;
@@ -744,17 +780,21 @@ fn local_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CdpError::Message(format!("missing export id: {grant}")))?;
-    let result = if grant["owner_uid"] == 1000 {
-        other_user_isolation(page, id)
+    let result = if grant["owner_uid"] == 60001 {
+        other_user_isolation(page, 60001, id)
     } else {
         Err(CdpError::Message(format!(
             "incorrect IPC export owner: {grant}"
         )))
     };
     let cleanup = (|| {
-        local_call(page, json!("logout"), false)?;
+        local_call(
+            page,
+            json!({"login":{"username":"alice","password":alice_pass}}),
+            false,
+        )?;
         page.evaluate("window.dispatchEvent(new Event('os:login-changed'))")?;
-        wait_for_sockets(page, 1000)?;
+        wait_for_sockets(page, 60001)?;
         let revoke = command(page, &["exportctl", "revoke", id])?;
         if revoke["status"] != 0 {
             // Switching users can already have torn down the original user's exportd.
@@ -838,13 +878,21 @@ fn wait_desktop_ready(page: &Page<'_>) -> Result<(u64, u64)> {
         "document.querySelector('input.location')?.value.startsWith('/') === true",
     )?;
     let comp = wait_unit_state(page, false, "compositor.service", "active")?;
-    let shell = wait_unit_state(page, true, "desktop-shell.service", "active")?;
+    let uid = local_call(page, json!("getcreds"), false)?["uid"]
+        .as_u64()
+        .unwrap_or(0);
+    let (shell_is_user, shell_unit) = if uid == 0 {
+        (false, "desktop-shell-root.service")
+    } else {
+        (true, "desktop-shell.service")
+    };
+    let shell = wait_unit_state(page, shell_is_user, shell_unit, "active")?;
     let comp_pid = comp["pid"]
         .as_u64()
         .ok_or_else(|| CdpError::Message(format!("compositor.service has no pid: {comp}")))?;
     let shell_pid = shell["pid"]
         .as_u64()
-        .ok_or_else(|| CdpError::Message(format!("desktop-shell.service has no pid: {shell}")))?;
+        .ok_or_else(|| CdpError::Message(format!("{shell_unit} has no pid: {shell}")))?;
     Ok((comp_pid, shell_pid))
 }
 
@@ -1001,7 +1049,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
         )));
     }
 
-    // 3. Passwordless fresh local account (`user`) unlocks cleanly via the Unlock button.
+    // 3. Passwordless fresh local bootstrap (`root`) unlocks cleanly via the Unlock button.
     page.wait_for(
         READY,
         POLL,
@@ -1024,17 +1072,22 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
     }
     visible(page, r#".surface[data-app-id="terminal"]"#)?;
 
-    // 4. Verify /etc/shadow password enforcement on lock screen (wrong rejected, right unlocks).
+    // 4. Verify `homed` Argon2id password enforcement on lock screen (wrong rejected, right unlocks)
+    //    without mutating strict RO `/etc/shadow`.
     let secret = "os-lock-passphrase-42";
-    let pw = command_with_opts(
+    let _ = crate::e2e::common::provision_homed_user(
         page,
-        &["/usr/bin/passwd", "user"],
-        true,
-        &format!("{secret}\n{secret}\n"),
+        "/var/tmp/e2e-lock-homed.key",
+        "lockusr",
+        secret,
+        Some(60003),
+        &[],
     )?;
-    if pw["status"] != 0 {
-        return Err(CdpError::Message(format!("passwd user failed: {pw}")));
-    }
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser('lockusr', {})",
+        json!(secret)
+    ))?;
+    wait_desktop_ready(page)?;
     open_system_menu(page)?;
     click_menu_item(page, "Lock Screen")?;
     visible(page, ".greeter-modal-overlay #lock-password")?;
@@ -1059,6 +1112,8 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
         "document.querySelector('.greeter-modal-overlay') === null",
     )?;
     wait_unit_state(page, false, "greeter.service", "inactive")?;
+    page.evaluate_async(r#"window.osDesktop.switchLocalUser('root', '')"#)?;
+    wait_desktop_ready(page)?;
 
     // 5. Restart graphical session live without hang; verify new compositor PID + interactive UI.
     page.evaluate("void window.osDesktop.restartGraphical()")?;
@@ -1281,7 +1336,7 @@ fn desktop_shell(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         &format!(
             r#"(async () => {{
-                const r = await window.os.exec([['cat', '/home/user/.config/os/desktop-layout.json']], {{ stdin: '' }});
+                const r = await window.os.exec([['cat', '/root/.config/os/desktop-layout.json']], {{ stdin: '' }});
                 if (r.status !== 0) return false;
                 try {{
                     const layout = JSON.parse(r.stdout);

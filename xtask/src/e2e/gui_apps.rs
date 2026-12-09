@@ -1046,7 +1046,7 @@ fn build_wasi_echo_wasm() -> Vec<u8> {
 fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/home/user/files-e2e-{suffix}");
+    let base = format!("/root/files-e2e-{suffix}");
     let tmp_dir = temp_host_dir("os-e2e-files")?;
     let dl_dir = tmp_dir.join("downloads");
     fs::create_dir_all(&dl_dir)?;
@@ -1276,13 +1276,11 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         frame_fill_input(page, &ff, "input.location", "~")?;
         page.press_key("Enter", "Enter", 13)?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home/user'")?;
-        ff.click_selector(".files-up")?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home'")?;
+        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/root'")?;
         ff.click_selector(".files-up")?;
         ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/' && document.querySelector('.files-up')?.disabled === true")?;
         ff.click_selector(".files-home")?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home/user'")?;
+        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/root'")?;
 
         // 3. Multi-file upload via file chooser, duplicate conflict refusal, and drop isolation.
         browse_files(page, &format!("{base}/docs"))?;
@@ -1858,7 +1856,7 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
 fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/home/user/previews-e2e-{suffix}");
+    let base = format!("/root/previews-e2e-{suffix}");
     let server_svg_dir = format!("/previews-svg-{suffix}");
     let server_svg_created = false;
 
@@ -2607,7 +2605,7 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         let game_page = game_ctx.new_page()?;
         game_page.navigate(&format!("{}/", game_server.url()))?;
         wait_for_desktop_ready(&game_page)?;
-        let probe_path = format!("/home/user/probe-{suffix}.game");
+        let probe_path = format!("/root/probe-{suffix}.game");
         page_put(
             &game_page,
             &probe_path,
@@ -2695,7 +2693,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 
     page.click_selector(r#".dock button[aria-label="Settings"]"#)?;
     let sf = settings_frame(page)?;
-    wait_frame_text(&sf, "[data-local-summary]", "user (uid=1000, gid=1000)")?;
+    wait_frame_text(&sf, "[data-local-summary]", "root (uid=0, gid=0)")?;
     wait_frame_text(&sf, "[data-cloud-badge]", "Offline / Signed out")?;
 
     sf.click_selector("#settings-tab-appearance")?;
@@ -2711,7 +2709,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let stat_res = exec_cmd_ok(
         page,
-        &["stat", "-c", "%a", "/home/user/.config/os/settings.json"],
+        &["stat", "-c", "%a", "/root/.config/os/settings.json"],
         ExecOpts::default(),
     )?;
     ensure(
@@ -2720,7 +2718,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     let cat_res = exec_cmd_ok(
         page,
-        &["cat", "/home/user/.config/os/settings.json"],
+        &["cat", "/root/.config/os/settings.json"],
         ExecOpts::default(),
     )?;
     let disk_prefs: Value = serde_json::from_str(&cat_res.stdout)
@@ -2758,7 +2756,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
         READY,
         POLL,
         r#"(async () => {
-            const r = await window.os.exec([['cat', '/home/user/.config/os/settings.json']], { stdin: '' });
+            const r = await window.os.exec([['cat', '/root/.config/os/settings.json']], { stdin: '' });
             try { return JSON.parse(r.stdout).theme === 'light'; } catch { return false; }
         })()"#,
     )?;
@@ -3614,7 +3612,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/home/user/mobile-ux-{suffix}");
+    let base = format!("/root/mobile-ux-{suffix}");
 
     // 1. Mobile 390x844 Pixel 7 viewport + touch: single-window Dock, virtual keyboard, soft keys, long-name scroll, `.os-select-menu` clamping.
     // Run in an isolated BrowserContext so mobile layout geometry never persists into the 1440x1000 desktop session in Part 2.
@@ -4557,7 +4555,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
             let pdf_room = format!("pdf-{suffix}");
             let pdf_bytes = minimal_pdf(2, 70_000);
             ensure(pdf_bytes.len() > 64 * 1024, "PDF fixture must exceed 64 KiB")?;
-            page_put(&host, &format!("/home/user/{pdf_room}.pdf"), &pdf_bytes, 0o644, true, false)?;
+            page_put(&host, &format!("/root/{pdf_room}.pdf"), &pdf_bytes, 0o644, true, false)?;
             run_terminal(&host, &format!("present ~/{pdf_room}.pdf"), true)?;
             let hpr = present_frame(&host)?;
             wait_frame_text(&hpr, "[data-room-badge]", &format!("Room: {pdf_room}"))?;

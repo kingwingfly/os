@@ -151,9 +151,10 @@ async function serviceCall(s, socket, fallback, request, fd) {
 
 async function exportsFor(uid) {
   const s = registry.session;
-  if (s?.uid !== uid || uid === 0) return [];
+  if (s?.uid !== uid) return [];
   try {
-    const socket = `/run/user/${uid}/export.sock`, fallback = '/run/export/control.sock';
+    const socket = uid === 0 ? '/run/export/control.sock' : `/run/user/${uid}/export.sock`;
+    const fallback = uid === 0 ? null : '/run/export/control.sock';
     const { exports, errno } = await serviceCall(s, socket, fallback, { op: 'list' });
     if (!exports) throw fail(errno);
     const { exports: routes } = await serviceCall(s, socket, fallback, { op: 'transports' });

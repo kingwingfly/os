@@ -1860,23 +1860,90 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
     let _ = exec_cmd(page, &["/usr/bin/kill", &busy_pid.to_string()], ExecOpts::default());
     let _ = page.evaluate_async("window.__m06Sleep");
 
-    // 5. M-11: root-gated allow_other via /etc/fuse.conf (UI + multi-user POSIX sharing).
+    // 5. M-11: root-gated allow_other via signed `/etc/fuse.conf` confext (UI + multi-user POSIX sharing).
+    let owner_user = format!("mown{}", &unique_suffix()[..4]);
+    let owner_pass = "allow-other-owner-1";
+    let other_user = format!("louis{}", &unique_suffix()[..4]);
+    let other_pass = "allow-other-pass-1";
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-mounts-homed.key",
+        &owner_user,
+        owner_pass,
+        Some(60004),
+        &[],
+    )?;
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-mounts-homed.key",
+        &other_user,
+        other_pass,
+        Some(60005),
+        &[],
+    )?;
     let allow_denied = exec_cmd(
         page,
-        &["/usr/bin/mount", "-t", "opfs", "-o", "allow_other", "opfs:root", "/mnt/local/pub"],
+        &[
+            "/usr/bin/su",
+            "-s",
+            "/bin/sh",
+            &owner_user,
+            "-c",
+            "/usr/bin/mount -t opfs -o allow_other opfs:root /mnt/local/pub",
+        ],
         ExecOpts::default(),
     )?;
     assert_true(
         allow_denied.status != 0
             && (allow_denied.stderr.contains("user_allow_other")
                 || allow_denied.stderr.contains("fuse.conf")),
-        format!("expected fuse.conf refusal: {allow_denied:?}"),
+        format!("expected fuse.conf refusal for unprivileged user: {allow_denied:?}"),
+    )?;
+    let fuse_ro = exec_cmd(
+        page,
+        &["/usr/bin/sh", "-c", r#"printf "user_allow_other\n" > /etc/fuse.conf"#],
+        ExecOpts { sudo: true, ..ExecOpts::default() },
+    )?;
+    assert_true(
+        fuse_ro.status != 0,
+        format!("expected EROFS writing strict RO /etc/fuse.conf directly: {fuse_ro:?}"),
+    )?;
+    let fuse_pub_key = crate::e2e::common::enroll_local_publisher_pin(
+        page,
+        "/var/tmp/fuse-allow-pub.key",
+        "e2e-fuse-allow-key",
+        "local-admin",
     )?;
     exec_cmd_ok(
         page,
-        &["/usr/bin/sh", "-c", r#"printf "user_allow_other\n" > /etc/fuse.conf && chmod 644 /etc/fuse.conf"#],
+        &[
+            "/usr/bin/sh",
+            "-c",
+            r#"rm -rf /var/tmp/fuse-confext-src && mkdir -p /var/tmp/fuse-confext-src/etc && printf "user_allow_other\n" > /var/tmp/fuse-confext-src/etc/fuse.conf && chmod 644 /var/tmp/fuse-confext-src/etc/fuse.conf"#,
+        ],
         ExecOpts { sudo: true, ..ExecOpts::default() },
     )?;
+    let _ = crate::e2e::common::build_signed_confext(
+        page,
+        "/var/tmp/fuse-confext-src",
+        "fuse-allow",
+        "1.0.0",
+        &fuse_pub_key,
+        None,
+        false,
+        None,
+    )?;
+    exec_cmd_ok(
+        page,
+        &["systemd-confext", "refresh", "--json"],
+        ExecOpts { sudo: true, ..ExecOpts::default() },
+    )?;
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(owner_user),
+        json!(owner_pass)
+    ))?;
+    wait_for_desktop_ready(page)?;
     let app = open_mounts_pane(page, "mounted")?;
     app.click_selector("[data-action='refresh']")?;
     let app = open_mounts_pane(page, "add")?;
@@ -1905,18 +1972,6 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
         &["/usr/bin/sh", "-c", r#"printf "shared-local" > /mnt/local/pub/hello.txt && chmod 644 /mnt/local/pub/hello.txt"#],
         ExecOpts::default(),
     )?;
-    let other_user = format!("louis{}", &unique_suffix()[..4]);
-    let other_pass = "allow-other-pass-1";
-    exec_cmd_ok(
-        page,
-        &["/usr/bin/useradd", "-m", &other_user],
-        ExecOpts { sudo: true, ..ExecOpts::default() },
-    )?;
-    page_call(
-        page,
-        json!({"passwd": {"username": other_user, "password": other_pass, "force": true}}),
-        true,
-    )?;
     exec_cmd_ok(page, &["/usr/bin/chmod", "0700", "/mnt/local/pub"], ExecOpts::default())?;
     let blocked_su = exec_cmd(
         page,
@@ -1940,13 +1995,25 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     assert_eq_val(&allowed_su.stdout.trim(), &"shared-local", "0755 allow_other su read")?;
     exec_cmd_ok(page, &["/usr/bin/umount", "/mnt/local/pub"], ExecOpts::default())?;
+    page.evaluate_async(r#"window.osDesktop.switchLocalUser('root', '')"#)?;
+    wait_for_desktop_ready(page)?;
+    let _ = exec_cmd(
+        page,
+        &["systemd-confext", "unmerge", "--json"],
+        ExecOpts { sudo: true, ..ExecOpts::default() },
+    );
+    let _ = exec_cmd(
+        page,
+        &["importctl", "remove", "fuse-allow", "--class=confext", "--all", "--json"],
+        ExecOpts { sudo: true, ..ExecOpts::default() },
+    );
 
     // 6. M-10 + E-01: Offline mount & exportd IPC lifecycle with zero outbound requests.
     for cmd in ["mountctl", "mount", "umount", "findmnt", "mounts", "service", "ps", "cat", "exportctl"] {
         let _ = exec_cmd(page, &[cmd, "--help"], ExecOpts::default());
     }
     let _ = exec_cmd_ok(page, &["/usr/bin/cat", "/usr/share/gui/mounts/mounts.json"], ExecOpts::default())?;
-    let offline_dir = format!("/home/user/export-off-{}", unique_suffix());
+    let offline_dir = format!("/root/export-off-{}", unique_suffix());
     exec_cmd_ok(page, &["/usr/bin/mkdir", &offline_dir], ExecOpts::default())?;
     exec_cmd_ok(
         page,

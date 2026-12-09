@@ -1046,8 +1046,45 @@ const STAGE0_RPCS = new Set([
   'stage0_cloud_sign_in',
   'stage0_load_cloud_esp',
   'stage0_reset_legacy_profile',
+  'stage0_reset_legacy_root',
   'stage1_crypttab_reply',
 ]);
+
+function isAmutableLegacyEtcRecovery(bootRes) {
+  const reason = bootRes?.recovery?.reason;
+  if (reason && typeof reason === 'object' && reason.kind === 'amutable_legacy_etc_reset_required') {
+    return true;
+  }
+  const msg = typeof bootRes?.recovery?.message === 'string' ? bootRes.recovery.message : '';
+  return msg.startsWith('amutable_legacy_etc_reset_required');
+}
+
+function buildAmutableLegacyEtcFailure(recovery, profile) {
+  const reason = recovery?.reason && typeof recovery.reason === 'object' ? recovery.reason : {};
+  const foundLayout = typeof reason.found_layout === 'string' && reason.found_layout
+    ? reason.found_layout
+    : 'none/legacy';
+  const expectedLayout = typeof reason.expected_layout === 'string' && reason.expected_layout
+    ? reason.expected_layout
+    : 'amutable-v1';
+  const volumeUuid = typeof recovery?.volume_uuid === 'string' && recovery.volume_uuid.trim()
+    ? recovery.volume_uuid.trim()
+    : (typeof profile?.root?.cow_fs?.volume_uuid === 'string' && profile.root.cow_fs.volume_uuid.trim()
+      ? profile.root.cow_fs.volume_uuid.trim()
+      : null);
+  const baseMsg = typeof recovery?.message === 'string' && recovery.message.trim()
+    ? recovery.message.trim()
+    : 'amutable_legacy_etc_reset_required: legacy mutable /etc root is incompatible with strict RO layout — reset root volume to continue.';
+  return {
+    kind: 'amutable_legacy_etc_reset_required',
+    errno: 'EPROTONOSUPPORT',
+    message: baseMsg,
+    detail: `Detected layout "${foundLayout}" (expected "${expectedLayout}"${volumeUuid ? `, root volume ${volumeUuid}` : ''}). Reset the legacy root volume to provision a clean immutable root-only OS (create human accounts via homectl and /etc overrides via signed confext DDIs, or pass systemd.volatile=yes for ephemeral testing).`,
+    volume_uuid: volumeUuid,
+    found_layout: reason.found_layout ?? null,
+    expected_layout: expectedLayout,
+  };
+}
 
 // Phase 3 (#134) + R2 H17: Transient read-only Cloud `/boot` ESP entries keyed by
 // `<tenant>/<volumeId>`, fenced by monotonic `cloudEspEpoch` incremented on clear, vault lock,
@@ -1469,7 +1506,7 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
     return { failure: { kind: 'not_bootable', message: 'Could not construct a valid Stage 0 Cloud boot scope.' } };
   }
   if (!alreadyScoped(scope)) {
-    const nextUser = String(ctx.username ?? 'user');
+    const nextUser = String(ctx.username ?? 'root');
     const nextUid = Number(ctx.uid);
     if (current?.signed_in === true && (current.cloud_uid !== nextUid || current.cloud_user !== nextUser)) {
       clearKernelVolumeKeyMaterial();
@@ -2156,8 +2193,13 @@ function boot(bootOverride = null) {
           });
         }
 
+        let needsVfsResetBeforeRetry = false;
         for (;;) {
-          if (!profile && stage0CachedProfile) profile = stage0CachedProfile;
+          if (stage0CachedProfile) profile = stage0CachedProfile;
+          if (needsVfsResetBeforeRetry) {
+            needsVfsResetBeforeRetry = false;
+            await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
+          }
           currentBootStage = 'stage1';
           stage0BootInFlight = true;
           stage0PausedState = null;
@@ -2290,8 +2332,17 @@ function boot(bootOverride = null) {
           }
 
           lastBootRes = bootRes;
-          if (bootRes?.stage === 'stage0_menu') {
-            await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
+          const legacyEtcResetRequired = bootRes?.stage === 'stage1_recovery' && isAmutableLegacyEtcRecovery(bootRes);
+          if (bootRes?.stage === 'stage0_menu' || legacyEtcResetRequired) {
+            let stage0Failure = bootRes.stage1_failure ?? null;
+            if (legacyEtcResetRequired) {
+              // Keep the kernel in `stage1_recovery` while paused in Stage 0 so
+              // `stage0_reset_legacy_root` -> `kernel.boot_reset_root_volume(uuid)` is permitted.
+              needsVfsResetBeforeRetry = true;
+              stage0Failure = buildAmutableLegacyEtcFailure(bootRes.recovery, profile);
+            } else {
+              await kernel.boot_vfs(bootOptsCached ? JSON.stringify(bootOptsCached) : undefined);
+            }
             try {
               espInfo = JSON.parse(await kernel.stage0_inspect(
                 cowfsStore,
@@ -2303,14 +2354,14 @@ function boot(bootOverride = null) {
               pendingChoice.onAttemptResult({
                 ok: false,
                 stage: 'stage0_menu',
-                failure: bootRes.stage1_failure ?? null,
+                failure: stage0Failure,
                 esp: espInfo,
               });
             }
             pendingChoice = await waitForStage0Choice({
               paused: true,
               esp: espInfo,
-              failure: bootRes.stage1_failure ?? null,
+              failure: stage0Failure,
               bootEntryOverride: effectiveOverride.bootEntryOverride,
               cmdlineOverride: effectiveOverride.cmdlineOverride,
               timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
@@ -2791,7 +2842,7 @@ async function startOrRestartDesktop(restart) {
     }
     const workspace = await guiExecutor.currentWorkspace();
     const sid = workspace?.id || login?.current()?.session?.id;
-    const activeUid = workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 1000;
+    const activeUid = workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0;
     const isRootSeat = activeUid === 0;
     const shellIsSystem = isRootSeat;
     const shellStartUnit = isRootSeat ? 'desktop-shell-root.service' : 'graphical.target';
@@ -4513,6 +4564,7 @@ async function guiRequest(type, args) {
     const workspace = await guiExecutor.currentWorkspace();
     const sid = workspace?.id || login?.current()?.session?.id;
     if (!sid) throw { errno: 'EACCES' };
+    const prevUid = workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0;
     const username = typeof args?.username === 'string' ? args.username.trim() : '';
     const password = typeof args?.password === 'string' ? args.password : '';
     if (!username) throw { errno: 'EINVAL', message: 'Select a local account.' };
@@ -4526,6 +4578,42 @@ async function guiRequest(type, args) {
     // initial `{"t":"ready"}` DocumentMessage with EACCES.
     await self.kernelRequest('login_refresh', { fromServer: false, relaunchTerminal: true, deferSessionRebind: true });
     const nextSid = login?.current()?.session?.id || sid;
+    const nextUid = login?.current()?.session?.uid
+      ?? (Number.isInteger(switched?.uid) ? switched.uid : prevUid);
+    if (desktopActive && prevUid !== nextUid) {
+      if (nextUid !== 0) {
+        if (prevUid === 0) {
+          await kernel.gui_service_control_rpc(
+            true,
+            nextSid,
+            JSON.stringify({ op: 'stop', unit: 'desktop-shell-root.service' }),
+            guiExecutor.mountSocketOp,
+          ).catch(() => {});
+        }
+        await kernel.ensure_user_session_rpc(nextSid, guiExecutor.mountSocketOp).catch(() => {});
+        await kernel.gui_service_control_rpc(
+          false,
+          nextSid,
+          JSON.stringify({ op: 'start', unit: 'graphical.target' }),
+          guiExecutor.mountSocketOp,
+        ).catch(() => {});
+        await waitUnitActive(false, nextSid, 'desktop-shell.service').catch(() => {});
+      } else {
+        await kernel.gui_service_control_rpc(
+          false,
+          sid,
+          JSON.stringify({ op: 'stop', unit: 'desktop-shell.service' }),
+          guiExecutor.mountSocketOp,
+        ).catch(() => {});
+        await kernel.gui_service_control_rpc(
+          true,
+          nextSid,
+          JSON.stringify({ op: 'start', unit: 'desktop-shell-root.service' }),
+          guiExecutor.mountSocketOp,
+        ).catch(() => {});
+        await waitUnitActive(true, nextSid, 'desktop-shell-root.service').catch(() => {});
+      }
+    }
     await kernel.gui_service_control_rpc(
       true,
       nextSid,
@@ -7066,7 +7154,7 @@ async function handle(port, message) {
             if (ctx?.signed_in !== true) {
               throw Object.assign(new Error('Sign in to Cloud first to load a Cloud /boot ESP.'), { errno: 'EACCES' });
             }
-            const nextUser = String(ctx.username ?? 'user');
+            const nextUser = String(ctx.username ?? 'root');
             const nextUid = Number(ctx.uid);
             if (curCloud?.signed_in === true && (curCloud.cloud_uid !== nextUid || curCloud.cloud_user !== nextUser)) {
               clearKernelVolumeKeyMaterial();
@@ -7156,6 +7244,37 @@ async function handle(port, message) {
           stage0PausedState = { ...stage0PausedState, failure: null };
         }
         value = { ok: true, reset: true, profile: nextProfile };
+      } else if (message.type === 'stage0_reset_legacy_root') {
+        const requestedUuid = typeof a?.volumeUuid === 'string' ? a.volumeUuid.trim() : '';
+        const fallbackUuid = typeof stage0PausedState?.failure?.volume_uuid === 'string'
+          ? stage0PausedState.failure.volume_uuid.trim()
+          : (typeof stage0CachedProfile?.root?.cow_fs?.volume_uuid === 'string'
+            ? stage0CachedProfile.root.cow_fs.volume_uuid.trim()
+            : '');
+        const volumeUuid = requestedUuid || fallbackUuid;
+        if (!volumeUuid || volumeUuid.includes('\0') || volumeUuid.includes('/')) {
+          throw Object.assign(new Error('Missing or invalid legacy root volume UUID.'), { errno: 'EINVAL' });
+        }
+        if (typeof kernel?.boot_reset_root_volume !== 'function') {
+          throw Object.assign(new Error('Kernel does not support boot_reset_root_volume.'), { errno: 'ENOSYS' });
+        }
+        const statusJson = await kernel.boot_reset_root_volume(volumeUuid);
+        const status = typeof statusJson === 'string' ? JSON.parse(statusJson) : statusJson;
+        let nextProfile = stage0CachedProfile;
+        if (bootProfileStore) {
+          nextProfile = await bootProfileStore.update(p => {
+            if (p.root && typeof p.root === 'object' && p.root.cow_fs) {
+              p.root.cow_fs.volume_uuid = null;
+            }
+            p.recovery = false;
+            return p;
+          });
+        }
+        stage0CachedProfile = nextProfile;
+        if (stage0PausedState?.failure?.kind === 'amutable_legacy_etc_reset_required') {
+          stage0PausedState = { ...stage0PausedState, failure: null };
+        }
+        value = { ok: true, reset: true, volume_uuid: volumeUuid, profile: nextProfile, status };
       }
       port.postMessage({ v: VERSION, id: message.id, ok: value });
       return;

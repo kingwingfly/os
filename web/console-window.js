@@ -1044,7 +1044,7 @@ if (IS_WORKER) {
               sessionId: standaloneSessionId || undefined,
               cwd: cp?.home ?? '/',
               home: cp?.home ?? '/',
-              user: cp?.user ?? 'user',
+              user: cp?.user ?? 'root',
               tty: true,
               onOutput: (_fd, text) => { output += text; },
             });
@@ -1141,6 +1141,31 @@ if (IS_WORKER) {
             result = await runtime.fork_from_recovery();
           }
           break;
+        case 'reset_legacy_root_volume': {
+          requireActiveRuntime();
+          await refreshStandaloneTrustForReboot();
+          requireActiveRuntime();
+          const volumeUuid = typeof args?.volumeUuid === 'string' && args.volumeUuid.trim()
+            ? args.volumeUuid.trim()
+            : (typeof lastBootArgs?.bootProfile?.root?.cow_fs?.volume_uuid === 'string'
+              ? lastBootArgs.bootProfile.root.cow_fs.volume_uuid.trim()
+              : '');
+          if (!volumeUuid || volumeUuid.includes('\0') || volumeUuid.includes('/')) {
+            throw Object.assign(new Error('Missing or invalid legacy root volume UUID.'), { errno: 'EINVAL' });
+          }
+          if (kernel && typeof kernel.boot_reset_root_volume === 'function') {
+            await kernel.boot_reset_root_volume(volumeUuid);
+            const nextProfile = structuredClone(lastBootArgs.bootProfile);
+            nextProfile.recovery = false;
+            if (nextProfile.root?.cow_fs) nextProfile.root.cow_fs.volume_uuid = null;
+            lastBootArgs.bootProfile = nextProfile;
+            const rb = await bootStandaloneOnKernel(nextProfile, lastBootArgs);
+            result = rb.status;
+          } else {
+            throw Object.assign(new Error('Kernel does not support boot_reset_root_volume.'), { errno: 'ENOSYS' });
+          }
+          break;
+        }
         case 'switch_root_attempt':
           requireActiveRuntime();
           if (kernel) await kernel.standalone_switch_root_attempt(args.callerPid, args.newroot, args.initPath);
@@ -1909,6 +1934,25 @@ async function runStandaloneOfflineBoot(params) {
         el('div', { 'data-recovery-message': '1' }, recovery.message),
       );
       const recActions = el('div', { className: 'standalone-actions' });
+      if (recovery.reason?.kind === 'amutable_legacy_etc_reset_required') {
+        const foundLayout = recovery.reason?.found_layout || 'none/legacy';
+        const expectedLayout = recovery.reason?.expected_layout || 'amutable-v1';
+        recBox.append(el(
+          'div',
+          { 'data-recovery-guidance': 'amutable_legacy_etc_reset_required' },
+          `Greenfield cutover required: detected layout "${foundLayout}" (expected "${expectedLayout}"). Reset the legacy mutable /etc root volume to provision a clean immutable root-only OS (create human accounts via homectl and /etc overrides via signed confext DDIs, or boot with systemd.volatile=yes for ephemeral testing).`,
+        ));
+        recActions.append(el('button', {
+          className: 'standalone-btn',
+          type: 'button',
+          'data-recovery-reset-legacy-root': '1',
+          onClick: async () => {
+            currentStatus = await api.resetLegacyRootVolume(recovery.volume_uuid ?? null);
+            transcriptLines.push(`[recovery] Reset legacy root volume and provisioned ${currentStatus.mounted_root?.volume_uuid ?? 'clean root'}`);
+            render();
+          },
+        }, 'Reset Legacy Root Volume'));
+      }
       if (recovery.reason?.kind === 'volume_busy') {
         recActions.append(el('button', {
           className: 'standalone-btn',
@@ -2314,6 +2358,17 @@ async function runStandaloneOfflineBoot(params) {
     },
     forkFromRecovery: async () => {
       currentStatus = await rpc.call('fork_from_recovery');
+      render();
+      return currentStatus;
+    },
+    resetLegacyRootVolume: async volumeUuid => {
+      currentStatus = await rpc.call('reset_legacy_root_volume', { volumeUuid });
+      if (currentStatus.mounted_root?.volume_uuid) {
+        const updatedProfile = await profileStore.setVolumeUuid(currentStatus.mounted_root.volume_uuid);
+        if (updatedProfile) {
+          await rpc.call('sync_boot_profile', { bootProfile: structuredClone(updatedProfile) }).catch(() => {});
+        }
+      }
       render();
       return currentStatus;
     },

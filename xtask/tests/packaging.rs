@@ -250,19 +250,74 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
         fs::read(root.join(format!("one/images/{}.json", release.root_template))).unwrap();
     let root_tpl = os_image::Image::parse(&root_tpl_bytes).unwrap();
     assert_eq!(root_tpl.kind, os_image::Kind::RootTemplate);
-    assert!(root_tpl.entries.iter().any(|e| e.path == "/etc/passwd"));
+    let read_tpl_file = |path: &str| -> String {
+        let entry = root_tpl
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .unwrap_or_else(|| panic!("missing {path} in root_template"));
+        match &entry.node {
+            os_image::Node::File { sha384, .. } => {
+                fs::read_to_string(root.join(format!("one/blobs/{sha384}"))).unwrap()
+            }
+            other => panic!("expected file node for {path}, got {other:?}"),
+        }
+    };
+    let passwd_txt = read_tpl_file("/etc/passwd");
+    assert!(passwd_txt.contains("root:x:0:0:"), "passwd: {passwd_txt}");
+    assert!(
+        !passwd_txt.contains("user:x:1000:"),
+        "root_template must not pre-create user:1000: {passwd_txt}"
+    );
+    let shadow_txt = read_tpl_file("/etc/shadow");
+    assert!(
+        shadow_txt.contains("root::0:0:99999:7:::"),
+        "root_template must seed passwordless root:: bootstrap entry: {shadow_txt}"
+    );
+    assert!(
+        !shadow_txt.contains("\nuser:") && !shadow_txt.starts_with("user:"),
+        "root_template must not seed user shadow entry: {shadow_txt}"
+    );
+    assert!(
+        !root_tpl.entries.iter().any(|e| e.path == "/home/user"),
+        "root_template must not pre-create /home/user"
+    );
     assert!(root_tpl.entries.iter().any(|e| e.path == "/etc/sudoers"));
-    let os_rel_entry = root_tpl
-        .entries
-        .iter()
-        .find(|e| e.path == "/etc/os-release")
-        .unwrap();
-    if let os_image::Node::File { sha384, .. } = &os_rel_entry.node {
-        let os_rel_txt = fs::read_to_string(root.join(format!("one/blobs/{sha384}"))).unwrap();
-        assert!(os_rel_txt.contains("VERSION_ID=\"3\""), "os-release: {os_rel_txt}");
-    } else {
-        panic!("expected file node for /etc/os-release");
+    for dir in [
+        "/.extra",
+        "/.extra/sysext",
+        "/.extra/confext",
+        "/etc/os",
+        "/etc/os/homed-keys",
+        "/var/lib/extensions",
+        "/var/lib/confexts",
+        "/var/lib/os/services",
+        "/home",
+        "/opt",
+    ] {
+        assert!(
+            root_tpl
+                .entries
+                .iter()
+                .any(|e| e.path == dir && matches!(e.node, os_image::Node::Directory)),
+            "missing required directory {dir} in root_template"
+        );
     }
+    let os_rel_txt = read_tpl_file("/etc/os-release");
+    assert!(os_rel_txt.contains("ID=\"os\""), "os-release: {os_rel_txt}");
+    assert!(
+        os_rel_txt.contains("VERSION_ID=\"3\""),
+        "os-release: {os_rel_txt}"
+    );
+    assert_eq!(read_tpl_file("/usr/lib/os-release"), os_rel_txt);
+    let default_bls_txt = read_tpl_file("/boot/loader/entries/os-local.conf");
+    let default_bls = abi::boot::parse_bls_entry("os-local.conf", &default_bls_txt).unwrap();
+    let default_bls_cmdline = default_bls.cmdline();
+    let default_bls_tokens: Vec<&str> = default_bls_cmdline.split_whitespace().collect();
+    assert!(
+        default_bls_tokens.contains(&"ro") && !default_bls_tokens.contains(&"rw"),
+        "default BLS entry must emit ro root: {default_bls_cmdline}"
+    );
 
     // H2/C2/R2-B1 (#134): Generic packaged multi-root release kernel.json binds
     // kind=os.wasm.kernel (NEVER locking `root=cowfs:UUID=auto rw` via `os.wasm.uki`, which is

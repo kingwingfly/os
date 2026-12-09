@@ -2632,9 +2632,29 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let image_ref = format!("oci:tasks/kb08@{}", sha256_digest(&man_bytes));
 
-        // Provision /etc/kubelet/{config.json,bootstrap-token} as local root, enable & start kubelet.
-        switch_local_user(page, "root", "", true)?;
-        page_mkdirp(page, "/etc/kubelet", 0o700, false)?;
+        // Verify strict RO `/etc` refuses direct writes, then provision `/etc/kubelet/{config.json,bootstrap-token}`
+        // via a dual-signed `confext` DDI merged live (`systemd-confext refresh`) so `@var` stays
+        // persistent and `/var/lib/os/services/.enabled.json` survives reload cleanly.
+        let ro_etc = exec_cmd(
+            page,
+            &["/usr/bin/mkdir", "/etc/kubelet"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        )?;
+        ensure(
+            ro_etc.status != 0,
+            format!("expected EROFS creating /etc/kubelet on strict RO /etc, got {ro_etc:?}"),
+        )?;
+
+        let kubelet_pub_key = crate::e2e::common::enroll_local_publisher_pin(
+            page,
+            "/var/tmp/kubelet-cfg-pub.key",
+            "e2e-kubelet-cfg-key",
+            "local-admin",
+        )?;
+        page_mkdirp(page, "/var/tmp/kubelet-confext-src/etc/kubelet", 0o700, false)?;
         let cfg_json = json!({
             "control_plane_url": origin,
             "cluster": "default",
@@ -2642,14 +2662,39 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             "lease_ttl_secs": 15,
         })
         .to_string();
-        page_put(page, "/etc/kubelet/config.json", cfg_json.as_bytes(), 0o600, true, false)?;
         page_put(
             page,
-            "/etc/kubelet/bootstrap-token",
+            "/var/tmp/kubelet-confext-src/etc/kubelet/config.json",
+            cfg_json.as_bytes(),
+            0o600,
+            true,
+            false,
+        )?;
+        page_put(
+            page,
+            "/var/tmp/kubelet-confext-src/etc/kubelet/bootstrap-token",
             format!("{bt_token}\n").as_bytes(),
             0o600,
             true,
             false,
+        )?;
+        let _ = crate::e2e::common::build_signed_confext(
+            page,
+            "/var/tmp/kubelet-confext-src",
+            "kubelet-cfg",
+            "1.0.0",
+            &kubelet_pub_key,
+            None,
+            false,
+            None,
+        )?;
+        exec_cmd_ok(
+            page,
+            &["systemd-confext", "refresh", "--json"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
         )?;
 
         let en_out = run_service(page, &["enable", "kubelet"], false)?;
@@ -2788,8 +2833,24 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unexpected kubelet ResultRecord: {result_rec}"),
         )?;
 
-        // Reload tab -> kubelet.service stays enabled via /etc/services/.enabled.json.
-        page.reload()?;
+        // Non-volatile reload -> ephemeral `/etc/kubelet` vanishes while `kubelet.service` stays
+        // enabled via `/var/lib/os/services/.enabled.json` (never `/etc/services/.enabled.json`).
+        let var_enabled_pre = exec_cmd_ok(
+            page,
+            &["/usr/bin/cat", "/var/lib/os/services/.enabled.json"],
+            ExecOpts::default(),
+        )?;
+        ensure(
+            var_enabled_pre.stdout.contains("kubelet"),
+            format!("expected kubelet in /var/lib/os/services/.enabled.json: {}", var_enabled_pre.stdout),
+        )?;
+        ensure(
+            exec_cmd(page, &["/usr/bin/stat", "/etc/services/.enabled.json"], ExecOpts::default())?.status != 0,
+            "/etc/services/.enabled.json must not exist under Amutable RO /etc",
+        )?;
+
+        page.evaluate_async("window.os.closeCleanRoot()")?;
+        page.navigate(&format!("{url}/"))?;
         wait_for_desktop_ready(page)?;
         let reloaded = poll_until(READY, POLL, "kubelet status after reload", || {
             let s = run_service(page, &["status", "kubelet"], false)?;
@@ -2800,10 +2861,25 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("kubelet did not persist Enabled: yes across reload: {reloaded}"),
         )?;
 
-        // Clean up kubelet opt-in state.
-        switch_local_user(page, "root", "", true)?;
+        // Clean up kubelet opt-in state and signed confext image.
         let _ = run_service(page, &["stop", "kubelet"], false)?;
         let _ = run_service(page, &["disable", "kubelet"], false)?;
+        let _ = exec_cmd(
+            page,
+            &["systemd-confext", "unmerge", "--json"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        );
+        let _ = exec_cmd(
+            page,
+            &["importctl", "remove", "kubelet-cfg", "--class=confext", "--all", "--json"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        );
         let final_st = run_service(page, &["status", "kubelet"], false)?;
         ensure(
             service_field(&final_st, "Enabled").is_some_and(|v| v.eq_ignore_ascii_case("no")),
@@ -3370,7 +3446,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
                             const cur = getReq.result ?? {
                                 version: 1,
                                 root: { cow_fs: { volume_uuid: null, writer_mode: 'fork_on_busy' } },
-                                default_user: 'user',
+                                default_user: 'root',
                                 generation: null,
                                 recovery: false,
                             };

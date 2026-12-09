@@ -998,10 +998,14 @@ impl Image {
                         || below(path, "/var")
                         || below(path, "/root")
                         || below(path, "/home")
+                        || (!directory && path == "/usr/lib/os-release")
                         || (directory
                             && matches!(
                                 path,
-                                "/boot"
+                                "/.extra"
+                                    | "/.extra/sysext"
+                                    | "/.extra/confext"
+                                    | "/boot"
                                     | "/dev"
                                     | "/dev/pts"
                                     | "/mnt"
@@ -1018,6 +1022,7 @@ impl Image {
                                     | "/sys"
                                     | "/tmp"
                                     | "/usr"
+                                    | "/usr/lib"
                             )))
             }
             Kind::Base => {
@@ -2924,5 +2929,59 @@ impl Trust {
         )?;
         validate_rotation_delegation_fields(&rotation, &next_trust)?;
         Ok((next_raw_bytes, next_trust))
+    }
+}
+
+#[cfg(test)]
+mod root_template_allowlist_tests {
+    use super::*;
+
+    fn empty_image(kind: Kind) -> Image {
+        Image {
+            format: "os.image".into(),
+            version: IMAGE_VERSION,
+            kind,
+            name: "allowlist-test".into(),
+            revision: "1".into(),
+            abi: ABI,
+            level: LEVEL,
+            features: Vec::new(),
+            provenance: BTreeMap::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn root_template_allows_amutable_stage1_dirs_and_baked_os_release_only() {
+        let rt = empty_image(Kind::RootTemplate);
+        for dir in [
+            "/.extra",
+            "/.extra/sysext",
+            "/.extra/confext",
+            "/etc/os",
+            "/etc/os/homed-keys",
+            "/usr/lib",
+        ] {
+            assert!(rt.allows(dir, true), "RootTemplate must allow dir {dir}");
+        }
+        assert!(rt.allows("/etc/os-release", false));
+        assert!(rt.allows("/usr/lib/os-release", false));
+        // Files under /.extra or arbitrary /usr/lib/* stay rejected in RootTemplate.
+        assert!(!rt.allows("/.extra/evil.raw", false));
+        assert!(!rt.allows("/.extra/sysext/evil.raw", false));
+        assert!(!rt.allows("/.extra/confext/evil.raw", false));
+        assert!(!rt.allows("/usr/lib/other", false));
+        assert!(!rt.allows("/usr/lib/os-release", true));
+        assert!(!rt.allows("/etc/os-trust", false));
+
+        // Base, Sysext, and Confext continue rejecting protected os-release & homed-keys paths.
+        for kind in [Kind::Base, Kind::Sysext, Kind::Confext] {
+            let img = empty_image(kind);
+            assert!(!img.allows("/etc/os-release", false), "{kind:?} must block /etc/os-release");
+            assert!(!img.allows("/usr/lib/os-release", false), "{kind:?} must block /usr/lib/os-release");
+            assert!(!img.allows("/etc/os/homed-keys", true), "{kind:?} must block /etc/os/homed-keys");
+            assert!(!img.allows("/etc/os/homed-keys/k.json", false), "{kind:?} must block /etc/os/homed-keys/*");
+            assert!(!img.allows("/.extra", true), "{kind:?} must block /.extra");
+        }
     }
 }

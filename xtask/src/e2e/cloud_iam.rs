@@ -1020,13 +1020,13 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         "Boolean(window.os?.bootStatus && window.os?.cloudSignIn && window.os?.exec && window.__pageKernel)",
     )?;
-    page_wait_text(page, ".cloud-panel-trigger", "Local: user · Cloud: Signed out")?;
+    page_wait_text(page, ".cloud-panel-trigger", "Local: root · Cloud: Signed out")?;
     wait_for_desktop_ready(page)?;
 
     let passwd_before = exec_sh(page, "cat /etc/passwd", ExecOpts::default())?.stdout;
     ensure(
-        passwd_before.contains("user:x:1000:1000:"),
-        format!("missing local user in /etc/passwd: {passwd_before}"),
+        passwd_before.contains("root:x:0:0:") && !passwd_before.contains("user:x:1000:"),
+        format!("expected clean root-only /etc/passwd without user:1000: {passwd_before}"),
     )?;
 
     // Start local survivor process BEFORE Cloud Sign-In (must survive Sign-In, token revocation, AND Sign-Out!).
@@ -1090,7 +1090,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         if let Err(err) = page_wait_text(
             page,
             ".cloud-panel-trigger",
-            &format!("Local: user · Cloud: {cloud_user}"),
+            &format!("Local: root · Cloud: {cloud_user}"),
         ) {
             let diag = sframe
                 .evaluate(
@@ -1110,14 +1110,14 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Local account and `/etc/passwd` remain 100% unchanged!
         let whoami = exec_cmd_ok(page, &["whoami"], ExecOpts::default())?.stdout;
-        ensure_eq(whoami.trim(), "user", "local whoami after cloud sign-in")?;
+        ensure_eq(whoami.trim(), "root", "local whoami after cloud sign-in")?;
         let passwd_after = exec_sh(page, "cat /etc/passwd", ExecOpts::default())?.stdout;
         ensure_eq(passwd_after, passwd_before, "local /etc/passwd unchanged")?;
 
-        // `/run/user/1000/cloud-creds.json` has mode 0600.
+        // `/run/user/0/cloud-creds.json` has mode 0600.
         let cred_stat = exec_sh(
             page,
-            r#"stat -c "%a" /run/user/1000/cloud-creds.json"#,
+            r#"stat -c "%a" /run/user/0/cloud-creds.json"#,
             ExecOpts::default(),
         )?;
         ensure_eq(cred_stat.status, 0, "stat cloud-creds.json status")?;
@@ -1204,7 +1204,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         // S-08 part 2: Sign out via Settings UI -> unmounts `/mnt/cloud`, detaches devices, keeps local survivor alive!
         frame_wait_enabled(&sframe, ".cloud-btn-signout")?;
         sframe.click_selector(".cloud-btn-signout")?;
-        page_wait_text(page, ".cloud-panel-trigger", "Local: user · Cloud: Signed out")?;
+        page_wait_text(page, ".cloud-panel-trigger", "Local: root · Cloud: Signed out")?;
         let c_out = cloud_status(page)?;
         ensure_val(&c_out["signed_in"], json!(false), "signed_in after signout")?;
         ensure_val(&c_out["cloud_mounted"], json!(false), "cloud_mounted after signout")?;
@@ -1450,12 +1450,12 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         sec_res?;
     }
 
-    // Phase C: `service poweroff` EPERM vs `sudo` (`S-01`, `S-02`, `S-06`).
+    // Phase C: `service poweroff` EPERM vs root (`S-01`, `S-02`, `S-06`).
     page.wait_for(
         READY,
         POLL,
         r#"(async () => {
-            const r = await window.os.exec([['/bin/sh', '-c', 'test -S /run/init/control.sock && test -S /run/user/1000/manager.sock && test -f /run/os/boot-healthy && echo READY']], { stdin: '' });
+            const r = await window.os.exec([['/bin/sh', '-c', 'test -S /run/init/control.sock && test -f /run/os/boot-healthy && echo READY']], { stdin: '' });
             return (r.stdout || '').trim() === 'READY';
         })()"#,
     )?;
@@ -1466,8 +1466,12 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("unexpected service list: {}", list.stdout),
     )?;
 
-    // Unprivileged `service poweroff` fails with EPERM.
-    let unpriv = exec_cmd(page, &["service", "poweroff"], ExecOpts::default())?;
+    // Unprivileged `service poweroff` fails with EPERM (run dropped to `nobody`).
+    let unpriv = exec_cmd(
+        page,
+        &["su", "-s", "/bin/sh", "nobody", "-c", "service poweroff"],
+        ExecOpts::default(),
+    )?;
     ensure(unpriv.status != 0, "unprivileged service poweroff must fail")?;
     let unpriv_err = unpriv.stderr.to_lowercase();
     ensure(
@@ -1478,7 +1482,22 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("unexpected unprivileged poweroff stderr: {:?}", unpriv.stderr),
     )?;
 
-    // Non-root `rebootMachine()` rejects with EPERM without killing PID 1.
+    // Non-root `rebootMachine()` rejects with EPERM without killing PID 1 (verify under a homed user).
+    let unpriv_user = format!("unpriv{}", &unique_suffix()[..4]);
+    let unpriv_pass = "e2e-unpriv-reboot-pass-1";
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-cloud-auth-homed.key",
+        &unpriv_user,
+        unpriv_pass,
+        None,
+        &[],
+    )?;
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(unpriv_user),
+        json!(unpriv_pass)
+    ))?;
     let non_root_reboot = page.evaluate_async(
         r#"(async () => {
             try { await window.os.rebootMachine(); return { ok: true }; }
@@ -1491,6 +1510,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         rr_err.contains("eperm") || rr_err.contains("permission denied"),
         format!("unexpected non-root rebootMachine err: {non_root_reboot}"),
     )?;
+    page.evaluate_async(r#"window.osDesktop.switchLocalUser("root", "")"#)?;
     exec_cmd_ok(page, &["service", "list"], ExecOpts::default())?;
 
     // Privileged `sudo service poweroff` runs clean ordered shutdown.
@@ -1994,12 +2014,12 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
             let write_a = exec_sh(
                 tab_a,
                 &format!(
-                    "mkdir -p /run/user/1000 && printf tabA-tmp > /tmp/only-a && printf tabA-run > /run/user/1000/only-a && printf cloud-ok > /mnt/cloud{shared_file}"
+                    "mkdir -p /run/user/0 && printf tabA-tmp > /tmp/only-a && printf tabA-run > /run/user/0/only-a && printf cloud-ok > /mnt/cloud{shared_file}"
                 ),
                 ExecOpts::default(),
             )?;
             ensure_eq(write_a.status, 0, "tabA write")?;
-            let read_a = exec_cmd_ok(tab_a, &["/usr/bin/cat", "/tmp/only-a", "/run/user/1000/only-a"], ExecOpts::default())?;
+            let read_a = exec_cmd_ok(tab_a, &["/usr/bin/cat", "/tmp/only-a", "/run/user/0/only-a"], ExecOpts::default())?;
             ensure_eq(read_a.stdout, "tabA-tmptabA-run", "tabA local read")?;
 
             // Tab B shares `/mnt/cloud` but sees neither Tab A's `/tmp` nor `/run`.
@@ -2007,7 +2027,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
             ensure_eq(read_b_cloud.stdout, "cloud-ok", "tabB cloud read")?;
             let check_b = exec_sh(
                 &tab_b,
-                "test -e /tmp/only-a && echo LEAK || echo ISOLATED_TMP; test -e /run/user/1000/only-a && echo LEAK || echo ISOLATED_RUN",
+                "test -e /tmp/only-a && echo LEAK || echo ISOLATED_TMP; test -e /run/user/0/only-a && echo LEAK || echo ISOLATED_RUN",
                 ExecOpts::default(),
             )?;
             ensure_eq(check_b.status, 0, "tabB isolation check")?;
@@ -2078,12 +2098,12 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
         page1.wait_for(READY, POLL, "Boolean(window.os?.exec)")?;
         page2.wait_for(READY, POLL, "Boolean(window.os?.exec)")?;
 
-        let path = format!("/home/user/private-note-{}", unique_suffix());
+        let path = format!("/home/private-note-{}", unique_suffix());
         let made = page_call(&page1, json!({ "mknod": { "path": path, "mode": 0o600 } }), false)?;
         ensure_eq(made, Value::Null, "mknod result")?;
         let mine = page_call(&page1, json!({ "stat": { "path": path } }), false)?;
-        ensure_eq(mine["user"].as_str(), Some("user"), "context1 owner")?;
-        ensure_eq(mine["uid"].as_u64(), Some(1000), "context1 uid")?;
+        ensure_eq(mine["user"].as_str(), Some("root"), "context1 owner")?;
+        ensure_eq(mine["uid"].as_u64(), Some(0), "context1 uid")?;
         ensure_eq(mine["mode"].as_u64(), Some(0o100600), "context1 mode")?;
 
         let theirs_err = page_errno(&page2, json!({ "stat": { "path": path } }), false)?;
@@ -2593,8 +2613,8 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let local_id = exec_cmd_ok(&page, &["id"], ExecOpts::default())?;
         ensure(
-            local_id.stdout.contains("uid=1000(user)"),
-            format!("expected local user after restore, got {:?}", local_id.stdout),
+            local_id.stdout.contains("uid=0(root)"),
+            format!("expected local root after restore, got {:?}", local_id.stdout),
         )?;
         no_exceptions(&page)?;
     }
@@ -7230,24 +7250,35 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     ensure(r_inodes.status != 0, format!("inode quota overrun tar must fail: {r_inodes:?}"))?;
 
-    exec_cmd_ok(
+    // Verify strict RO `/opt` refuses direct extraction, then extract into writable `/var/tmp/p3-elf`.
+    let ro_opt = exec_cmd(
         page,
         &["importctl", "import-tar", "/tmp/p3-elf.tar", "--target", "/opt/p3-elf", "--json"],
         sudo.clone(),
     )?;
+    ensure(
+        ro_opt.status != 0,
+        format!("import-tar to strict RO /opt/p3-elf must fail: {ro_opt:?}"),
+    )?;
+
+    exec_cmd_ok(
+        page,
+        &["importctl", "import-tar", "/tmp/p3-elf.tar", "--target", "/var/tmp/p3-elf", "--json"],
+        sudo.clone(),
+    )?;
     let magic = exec_sh(
         page,
-        "head -c 4 /opt/p3-elf/usr/bin/init | base64 | tr -d '\\n'",
+        "head -c 4 /var/tmp/p3-elf/usr/bin/init | base64 | tr -d '\\n'",
         ExecOpts::default(),
     )?;
     ensure_eq(magic.stdout.as_str(), "f0VMRg==", "ELF magic bytes preserved verbatim")?;
-    let marker = exec_cmd_ok(page, &["cat", "/opt/p3-elf/etc/os-import-marker"], ExecOpts::default())?;
+    let marker = exec_cmd_ok(page, &["cat", "/var/tmp/p3-elf/etc/os-import-marker"], ExecOpts::default())?;
     ensure_eq(marker.stdout.trim(), "phase3-faithful-tar", "tar marker preserved")?;
 
-    // Stage local BLS entry pointing `init=/opt/p3-elf/usr/bin/init` (raw ELF binary).
+    // Stage local BLS entry pointing `init=/var/tmp/p3-elf/usr/bin/init` (raw ELF binary).
     let r_bls = exec_sh(
         page,
-        "printf 'title ELF Init ENOEXEC Test\\nversion 3.0.0-p3\\nlinux /boot/vmlinuz-os-wasm\\ninitrd /boot/initramfs-os.wasm\\noptions root=cowfs:UUID=auto rw os.usr=current init=/opt/p3-elf/usr/bin/init\\n' > /boot/loader/entries/os-p3-elf.conf",
+        "printf 'title ELF Init ENOEXEC Test\\nversion 3.0.0-p3\\nlinux /boot/vmlinuz-os-wasm\\ninitrd /boot/initramfs-os.wasm\\noptions root=cowfs:UUID=auto ro os.usr=current init=/var/tmp/p3-elf/usr/bin/init\\n' > /boot/loader/entries/os-p3-elf.conf",
         sudo.clone(),
     )?;
     ensure_eq(r_bls.status, 0, &format!("write os-p3-elf.conf: {r_bls:?}"))?;
@@ -7268,7 +7299,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         &format!(
             "mkdir -p {esp_mp}/loader/entries && \
              printf 'default os-local.conf\\ntimeout 0\\n' > {esp_mp}/loader/loader.conf && \
-             printf 'title Cloud Duplicate Local OS\\nversion 3.0.0-cloud\\nlinux /boot/vmlinuz-os-wasm\\ninitrd /boot/initramfs-os.wasm\\noptions root=cowfs:UUID=auto rw os.e2e=cloud-esp-dup\\n' > {esp_mp}/loader/entries/os-local.conf"
+             printf 'title Cloud Duplicate Local OS\\nversion 3.0.0-cloud\\nlinux /boot/vmlinuz-os-wasm\\ninitrd /boot/initramfs-os.wasm\\noptions root=cowfs:UUID=auto ro os.e2e=cloud-esp-dup\\n' > {esp_mp}/loader/entries/os-local.conf"
         ),
         sudo.clone(),
     )?;
@@ -7524,12 +7555,45 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         ],
         luks_opts,
     )?;
-    let r_ct = exec_sh(
+    // Verify direct append to strict RO `/etc/crypttab` fails (EROFS), then stage the interactive
+    // `p3vault` crypttab entry via a dual-signed early `confext` in `os-local.conf.extra.d/`.
+    let r_ct_ro = exec_sh(
         page,
         "printf 'p3vault /var/lib/p3-vault.img none luks,tries=3\\n' >> /etc/crypttab",
         sudo.clone(),
     )?;
-    ensure_eq(r_ct.status, 0, &format!("append /etc/crypttab: {r_ct:?}"))?;
+    ensure(
+        r_ct_ro.status != 0,
+        format!("direct append to strict RO /etc/crypttab must fail: {r_ct_ro:?}"),
+    )?;
+    let p3_pub_key = crate::e2e::common::enroll_local_publisher_pin(
+        page,
+        "/var/tmp/p3-crypt-pub.key",
+        "e2e-p3-crypt-key",
+        "local-admin",
+    )?;
+    exec_cmd_ok(
+        page,
+        &[
+            "sh",
+            "-c",
+            "rm -rf /var/tmp/p3crypt-src && mkdir -p /var/tmp/p3crypt-src/etc && \
+             cat /etc/crypttab > /var/tmp/p3crypt-src/etc/crypttab && \
+             printf 'p3vault /var/lib/p3-vault.img none luks,tries=3\\n' >> /var/tmp/p3crypt-src/etc/crypttab && \
+             chmod 600 /var/tmp/p3crypt-src/etc/crypttab",
+        ],
+        sudo.clone(),
+    )?;
+    let _ = crate::e2e::common::build_signed_confext(
+        page,
+        "/var/tmp/p3crypt-src",
+        "p3crypt",
+        "1.0.0",
+        &p3_pub_key,
+        Some("/var/tmp/p3crypt-out"),
+        true,
+        Some("os-local.conf"),
+    )?;
 
     page.evaluate_async("window.os.closeCleanRoot()")?;
     page.navigate(&format!("{}/", ctx.base_url))?;
@@ -7600,9 +7664,16 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         Some("stage1"),
         "boot-policy locked_at_stage",
     )?;
-    let tamper_policy = exec_sh(
+    let tamper_policy = exec_cmd(
         page,
-        "printf '{}' > /run/os/boot-policy.json 2>/dev/null",
+        &[
+            "su",
+            "-s",
+            "/bin/sh",
+            "nobody",
+            "-c",
+            "printf '{}' > /run/os/boot-policy.json 2>/dev/null",
+        ],
         ExecOpts::default(),
     )?;
     ensure(
@@ -7610,11 +7681,11 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         "unprivileged write to /run/os/boot-policy.json must fail",
     )?;
 
-    // Tidy up temporary local crypttab entry and test artifacts.
+    // Tidy up temporary early confext sidecars and test artifacts.
     let _ = exec_cmd(page, &["cryptsetup", "close", "p3vault"], sudo.clone());
     let _ = exec_sh(
         page,
-        "grep -v '^p3vault ' /etc/crypttab > /tmp/crypttab.clean && mv /tmp/crypttab.clean /etc/crypttab && rm -rf /var/lib/p3-vault.img /opt/p3-elf /tmp/p3-*.tar /tmp/p3-out-*",
+        "rm -rf /boot/loader/entries/os-local.conf.extra.d/p3crypt* /var/tmp/p3crypt-src /var/tmp/p3crypt-out /var/tmp/p3-crypt-pub.key /var/lib/p3-vault.img /var/tmp/p3-elf /tmp/p3-*.tar /tmp/p3-out-*",
         sudo,
     );
     let _ = api_json(&mut alice_cli, "DELETE", &format!("/api/cloud/orgs/{org_slug}"), None, &[]);

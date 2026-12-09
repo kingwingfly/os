@@ -674,10 +674,10 @@ export function installDesktopCompatBridge({
     const acct = boot?.account ?? {};
     const root = boot?.mounted_root ?? {};
     const local = {
-      username: String(acct.user ?? 'user'),
-      uid: Number.isInteger(acct.uid) ? acct.uid : 1000,
-      gid: Number.isInteger(acct.gid) ? acct.gid : 1000,
-      home: String(acct.home ?? '/home/user'),
+      username: String(acct.user ?? 'root'),
+      uid: Number.isInteger(acct.uid) ? acct.uid : 0,
+      gid: Number.isInteger(acct.gid) ? acct.gid : 0,
+      home: String(acct.home ?? '/root'),
       root_volume_uuid: typeof root.uuid === 'string' && root.uuid ? root.uuid : null,
       forked_from: typeof root.forked_from === 'string' && root.forked_from ? root.forked_from : null,
       ephemeral_if_unmodified: Boolean(root.ephemeral_if_unmodified),
@@ -2278,7 +2278,7 @@ export function installDesktopCompatBridge({
       }
     },
     async greeterStatus() {
-      if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };
+      if (!port) return { username: 'root', uid: 0, has_password: false, accounts: [] };
       return port.request('gui_greeter_status');
     },
     async startGreeter() {

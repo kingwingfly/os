@@ -602,8 +602,10 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     }
     let cmdline = exec_cmd_ok(page, &["cat", "/proc/cmdline"], ExecOpts::default())?.stdout;
     check(
-        cmdline.contains("root=cowfs:UUID=") && cmdline.contains("rw"),
-        format!("unexpected /proc/cmdline: {cmdline:?}"),
+        cmdline.contains("root=cowfs:UUID=")
+            && cmdline.split_whitespace().any(|t| t == "ro")
+            && !cmdline.split_whitespace().any(|t| t == "rw"),
+        format!("unexpected /proc/cmdline (expected ro Amutable default): {cmdline:?}"),
     )?;
     let boot_mnt = parse_json(
         &exec_cmd_ok(page, &["findmnt", "-M", "/boot", "-J"], ExecOpts::default())?.stdout,
@@ -653,24 +655,20 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("unexpected bootMenuInspect: {menu_snap}"),
     )?;
 
-    // 2. Non-root EPERM on bootctl & cryptsetup + bootctl remove guards.
-    for argv in [
-        &[
-            "bootctl",
-            "add",
-            "os-unpriv",
-            "--title",
-            "Unprivileged",
-            "--linux",
-            "/vmlinuz-os-wasm",
-        ][..],
-        &["bootctl", "set-default", "os-local.conf"][..],
-        &["bootctl", "remove", "os-local.conf"][..],
+    // 2. Non-root EPERM on bootctl & cryptsetup (dropped to `nobody`) + bootctl remove guards.
+    for cmd_str in [
+        "bootctl add os-unpriv --title Unprivileged --linux /vmlinuz-os-wasm",
+        "bootctl set-default os-local.conf",
+        "bootctl remove os-local.conf",
     ] {
-        let r = exec_cmd(page, argv, ExecOpts::default())?;
+        let r = exec_cmd(
+            page,
+            &["su", "-s", "/bin/sh", "nobody", "-c", cmd_str],
+            ExecOpts::default(),
+        )?;
         check(
             r.status != 0 && r.stderr.to_ascii_lowercase().contains("permission denied"),
-            format!("expected non-root {argv:?} EPERM, got {r:?}"),
+            format!("expected non-root `{cmd_str}` EPERM, got {r:?}"),
         )?;
     }
 
@@ -685,7 +683,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "--linux",
             "/vmlinuz-os-wasm",
             "--options",
-            "root=cowfs:UUID=auto rw",
+            "root=cowfs:UUID=auto ro",
         ],
         sudo.clone(),
     )?;
@@ -710,43 +708,20 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("expected sole-entry refusal, got {rm_sole:?}"),
     )?;
 
-    for (argv, stdin) in [
+    for (cmd_str, stdin) in [
         (
-            &[
-                "cryptsetup",
-                "luksFormat",
-                "/var/lib/unpriv.img",
-                "--size",
-                "2M",
-                "--hash",
-                "sha512",
-                "--key-size",
-                "512",
-                "--key-file",
-                "-",
-                "--pbkdf",
-                "pbkdf2",
-                "--pbkdf-force-iterations",
-                "1000",
-            ][..],
+            "cryptsetup luksFormat /var/lib/unpriv.img --size 2M --hash sha512 --key-size 512 --key-file - --pbkdf pbkdf2 --pbkdf-force-iterations 1000",
             "nope",
         ),
         (
-            &[
-                "cryptsetup",
-                "open",
-                "/var/lib/unpriv.img",
-                "unpriv",
-                "--key-file",
-                "-",
-            ][..],
+            "cryptsetup open /var/lib/unpriv.img unpriv --key-file -",
             "nope",
         ),
-        (&["cryptsetup", "close", "unpriv"][..], ""),
+        ("cryptsetup close unpriv", ""),
     ] {
         let r = exec_cmd(
             page,
-            argv,
+            &["su", "-s", "/bin/sh", "nobody", "-c", cmd_str],
             ExecOpts {
                 sudo: false,
                 stdin,
@@ -755,17 +730,31 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         check(
             r.status != 0 && r.stderr.to_ascii_lowercase().contains("permission denied"),
-            format!("expected non-root {argv:?} EPERM, got {r:?}"),
+            format!("expected non-root `{cmd_str}` EPERM, got {r:?}"),
         )?;
     }
 
-    // 3. Full LUKS2 cryptsetup lifecycle: keyfile + dm-crypt + ciphertext check + zero active-keys.json.
+    // 3. Full LUKS2 cryptsetup lifecycle: verify strict RO /etc refuses direct write, keep working
+    //    keyfile under /var/lib/vault.key (0600), and verify dm-crypt + zero active-keys.json.
+    let ro_etc_key = exec_cmd(
+        page,
+        &[
+            "sh",
+            "-c",
+            "printf 'denied' > /etc/cryptsetup-keys.d/vault.key",
+        ],
+        sudo.clone(),
+    )?;
+    check(
+        ro_etc_key.status != 0,
+        format!("direct write to strict RO /etc/cryptsetup-keys.d/vault.key must fail: {ro_etc_key:?}"),
+    )?;
     exec_cmd_ok(
         page,
         &[
             "sh",
             "-c",
-            "mkdir -p /etc/cryptsetup-keys.d /var/lib && printf 'super-secret-luks-key-125' > /etc/cryptsetup-keys.d/vault.key && chmod 600 /etc/cryptsetup-keys.d/vault.key",
+            "mkdir -p /var/lib && printf 'super-secret-luks-key-125' > /var/lib/vault.key && chmod 600 /var/lib/vault.key",
         ],
         sudo.clone(),
     )?;
@@ -782,7 +771,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "--key-size",
             "512",
             "--key-file",
-            "/etc/cryptsetup-keys.d/vault.key",
+            "/var/lib/vault.key",
             "--label",
             "vault",
             "--pbkdf",
@@ -825,7 +814,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "/var/lib/vault.img",
             "vault",
             "--key-file",
-            "/etc/cryptsetup-keys.d/vault.key",
+            "/var/lib/vault.key",
         ],
         sudo.clone(),
     )?;
@@ -1046,15 +1035,17 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         "/dev/mapper/tamperedvault must not exist after tampered open",
     )?;
 
-    // 5. Register /etc/crypttab + /etc/fstab entries, test mount -a / -O / noauto, and stage BLS oneshot.
-    exec_cmd_ok(
+    // 5. Verify direct `/etc/{crypttab,fstab}` appends return EROFS on strict RO `/etc`, then
+    //    supply them via a dual-signed `confext` DDI (`vault-boot`, merged live via
+    //    `systemd-confext refresh` AND staged in `os-custom.conf.extra.d/` for Stage 1 `/.extra/`).
+    let ro_ct = exec_cmd(
         page,
-        &[
-            "sh",
-            "-c",
-            "printf 'vault /var/lib/vault.img /etc/cryptsetup-keys.d/vault.key luks\\n' >> /etc/crypttab",
-        ],
+        &["sh", "-c", "printf '# nope\\n' >> /etc/crypttab"],
         sudo.clone(),
+    )?;
+    check(
+        ro_ct.status != 0,
+        format!("direct append to strict RO /etc/crypttab must fail: {ro_ct:?}"),
     )?;
 
     let fstab_list = parse_json(
@@ -1073,27 +1064,54 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("expected / and /tmp in /etc/fstab: {fstab_list}"),
     )?;
 
+    let pub_key = crate::e2e::common::enroll_local_publisher_pin(
+        page,
+        "/var/tmp/vault-boot-pub.key",
+        "e2e-vault-boot-key",
+        "local-admin",
+    )?;
     exec_cmd_ok(
         page,
         &[
             "sh",
             "-c",
             concat!(
-                "mkdir -p /mnt/fstab-auto /mnt/fstab-manual /mnt/fstab-netdev /mnt/fstab-broken-nofail && ",
-                "printf 'tmpfs /mnt/fstab-auto tmpfs rw,nosuid,nodev 0 0\\n' >> /etc/fstab && ",
-                "printf 'tmpfs /mnt/fstab-manual tmpfs rw,noauto 0 0\\n' >> /etc/fstab && ",
-                "printf 'tmpfs /mnt/fstab-netdev tmpfs rw,_netdev 0 0\\n' >> /etc/fstab && ",
-                "printf 'bogus /mnt/fstab-broken-nofail bogusfs rw,nofail 0 0\\n' >> /etc/fstab"
+                "rm -rf /var/tmp/vault-confext-src && ",
+                "mkdir -p /var/tmp/vault-confext-src/etc/cryptsetup-keys.d ",
+                "/var/tmp/fstab-auto /var/tmp/fstab-manual /var/tmp/fstab-netdev /var/tmp/fstab-broken-nofail && ",
+                "cp /var/lib/vault.key /var/tmp/vault-confext-src/etc/cryptsetup-keys.d/vault.key && ",
+                "chmod 700 /var/tmp/vault-confext-src/etc/cryptsetup-keys.d && ",
+                "chmod 600 /var/tmp/vault-confext-src/etc/cryptsetup-keys.d/vault.key && ",
+                "cat /etc/crypttab > /var/tmp/vault-confext-src/etc/crypttab && ",
+                "printf 'vault /var/lib/vault.img /etc/cryptsetup-keys.d/vault.key luks\\n' >> /var/tmp/vault-confext-src/etc/crypttab && ",
+                "chmod 600 /var/tmp/vault-confext-src/etc/crypttab && ",
+                "cat /etc/fstab > /var/tmp/vault-confext-src/etc/fstab && ",
+                "printf 'tmpfs /var/tmp/fstab-auto tmpfs rw,nosuid,nodev 0 0\\n' >> /var/tmp/vault-confext-src/etc/fstab && ",
+                "printf 'tmpfs /var/tmp/fstab-manual tmpfs rw,noauto 0 0\\n' >> /var/tmp/vault-confext-src/etc/fstab && ",
+                "printf 'tmpfs /var/tmp/fstab-netdev tmpfs rw,_netdev 0 0\\n' >> /var/tmp/vault-confext-src/etc/fstab && ",
+                "printf 'bogus /var/tmp/fstab-broken-nofail bogusfs rw,nofail 0 0\\n' >> /var/tmp/vault-confext-src/etc/fstab && ",
+                "chmod 644 /var/tmp/vault-confext-src/etc/fstab"
             ),
         ],
         sudo.clone(),
     )?;
+    let _ = crate::e2e::common::build_signed_confext(
+        page,
+        "/var/tmp/vault-confext-src",
+        "vault-boot",
+        "1.0.0",
+        &pub_key,
+        None,
+        true,
+        Some("os-custom.conf"),
+    )?;
+    exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?;
 
     exec_cmd_ok(page, &["mount", "-a", "-O", "no_netdev"], sudo.clone())?;
     let auto_mnt = parse_json(
         &exec_cmd_ok(
             page,
-            &["findmnt", "-M", "/mnt/fstab-auto", "-J"],
+            &["findmnt", "-M", "/var/tmp/fstab-auto", "-J"],
             ExecOpts::default(),
         )?
         .stdout,
@@ -1101,9 +1119,13 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     check(
         auto_mnt["filesystems"][0]["fstype"] == "tmpfs",
-        format!("expected /mnt/fstab-auto tmpfs: {auto_mnt}"),
+        format!("expected /var/tmp/fstab-auto tmpfs: {auto_mnt}"),
     )?;
-    for unmounted in ["/mnt/fstab-manual", "/mnt/fstab-netdev", "/mnt/fstab-broken-nofail"] {
+    for unmounted in [
+        "/var/tmp/fstab-manual",
+        "/var/tmp/fstab-netdev",
+        "/var/tmp/fstab-broken-nofail",
+    ] {
         check(
             exec_cmd(page, &["findmnt", "-M", unmounted, "-J"], ExecOpts::default())?.status != 0,
             format!("{unmounted} should not be mounted by mount -a -O no_netdev"),
@@ -1113,23 +1135,23 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     exec_cmd_ok(page, &["mount", "-a", "-O", "_netdev"], sudo.clone())?;
     exec_cmd_ok(
         page,
-        &["findmnt", "-M", "/mnt/fstab-netdev", "-J"],
+        &["findmnt", "-M", "/var/tmp/fstab-netdev", "-J"],
         ExecOpts::default(),
     )?;
     check(
         exec_cmd(
             page,
-            &["findmnt", "-M", "/mnt/fstab-manual", "-J"],
+            &["findmnt", "-M", "/var/tmp/fstab-manual", "-J"],
             ExecOpts::default(),
         )?
         .status
             != 0,
         "noauto must still be skipped by _netdev",
     )?;
-    exec_cmd_ok(page, &["mount", "/mnt/fstab-manual"], sudo.clone())?;
+    exec_cmd_ok(page, &["mount", "/var/tmp/fstab-manual"], sudo.clone())?;
     exec_cmd_ok(
         page,
-        &["findmnt", "-M", "/mnt/fstab-manual", "-J"],
+        &["findmnt", "-M", "/var/tmp/fstab-manual", "-J"],
         ExecOpts::default(),
     )?;
 
@@ -1157,7 +1179,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "--version",
             "3.0.0",
             "--options",
-            "root=cowfs:UUID=auto rw custom_kernel=1",
+            "root=cowfs:UUID=auto ro custom_kernel=1",
         ],
         sudo.clone(),
     )?;
@@ -1263,11 +1285,11 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("unexpected post-reload cryptsetup status: {post_crypt}"),
     )?;
 
-    // /etc/fstab auto-mounted /mnt/fstab-auto while leaving noauto, _netdev, and broken nofail unmounted.
+    // /etc/fstab (from signed confext) auto-mounted /var/tmp/fstab-auto while leaving noauto, _netdev, and broken nofail unmounted.
     let reboot_auto = parse_json(
         &exec_cmd_ok(
             page,
-            &["findmnt", "-M", "/mnt/fstab-auto", "-J"],
+            &["findmnt", "-M", "/var/tmp/fstab-auto", "-J"],
             ExecOpts::default(),
         )?
         .stdout,
@@ -1275,9 +1297,13 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     check(
         reboot_auto["filesystems"][0]["fstype"] == "tmpfs",
-        format!("expected /mnt/fstab-auto tmpfs after reload: {reboot_auto}"),
+        format!("expected /var/tmp/fstab-auto tmpfs after reload: {reboot_auto}"),
     )?;
-    for unmounted in ["/mnt/fstab-manual", "/mnt/fstab-netdev", "/mnt/fstab-broken-nofail"] {
+    for unmounted in [
+        "/var/tmp/fstab-manual",
+        "/var/tmp/fstab-netdev",
+        "/var/tmp/fstab-broken-nofail",
+    ] {
         check(
             exec_cmd(page, &["findmnt", "-M", unmounted, "-J"], ExecOpts::default())?.status != 0,
             format!("{unmounted} should remain unmounted after reload"),
@@ -1817,8 +1843,8 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         check(
             cproc["pid"].as_u64().unwrap_or(0) > 1
                 && cproc["ppid"] == 1
-                && cproc["uid"] == 1000
-                && cproc["user"] == "user"
+                && cproc["uid"] == 0
+                && cproc["user"] == "root"
                 && cproc["tty"] == "/dev/pts/0",
             format!("unexpected console_proc: {cproc}"),
         )?;
@@ -1830,15 +1856,17 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 const c = window.osStandaloneConsole;
                 const shadowSt = await c.stat('/etc/shadow', false);
                 const sudoersSt = await c.stat('/etc/sudoers', false);
-                let shadowReadErrno = null;
-                try { await c.readText('/etc/shadow'); } catch (e) { shadowReadErrno = e.errno ?? e.message; }
-                let sudoersReadErrno = null;
-                try { await c.readText('/etc/sudoers'); } catch (e) { sudoersReadErrno = e.errno ?? e.message; }
+                const passwdText = await c.readText('/etc/passwd');
+                const shadowText = await c.readText('/etc/shadow', { sudo: true });
+                const sudoersText = await c.readText('/etc/sudoers', { sudo: true });
                 let motdWriteErrno = null;
                 try { await c.writeFile('/etc/motd', 'denied\n', 0o644); } catch (e) { motdWriteErrno = e.errno ?? e.message; }
+                let motdSudoWriteErrno = null;
+                try { await c.writeFile('/etc/motd', 'denied-sudo\n', 0o644, { sudo: true }); } catch (e) { motdSudoWriteErrno = e.errno ?? e.message; }
+                let legacyHomeUserErrno = null;
+                try { await c.stat('/home/user', false); } catch (e) { legacyHomeUserErrno = e.errno ?? e.message; }
 
-                const sudoersText = await c.readText('/etc/sudoers', { sudo: true });
-                const homeSt = await c.stat('/home/user', false);
+                const rootDirSt = await c.stat('/root', false);
                 const sfRoot = await c.statfs('/');
                 const mounts = await c.readText('/proc/mounts');
                 const mountinfo = await c.readText('/proc/self/mountinfo');
@@ -1847,10 +1875,9 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 const runProfile = JSON.parse(await c.readText('/run/os/boot-profile.json'));
                 const bootHealthyText = await c.readText('/run/os/boot-healthy');
 
-                await c.writeFile('/etc/motd', 'hello standalone offline\n', 0o644, { sudo: true });
-                await c.writeFile('/home/user/notes.txt', 'persisted across offline reboot\n', 0o644);
+                await c.writeFile('/home/notes.txt', 'persisted across offline reboot\n', 0o644);
                 const suspendHead = await c.flushForSuspend();
-                await c.writeFile('/home/user/after-suspend.txt', 'writable-after-bfcache\n', 0o644);
+                await c.writeFile('/home/after-suspend.txt', 'writable-after-bfcache\n', 0o644);
                 const syncedHead = await c.syncFs();
 
                 let markerErrno = null;
@@ -1867,16 +1894,18 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                     shadowMode: shadowSt.mode & 0o7777,
                     shadowUid: shadowSt.uid,
                     shadowGid: shadowSt.gid,
-                    shadowReadErrno,
+                    passwdText,
+                    shadowText,
                     sudoersMode: sudoersSt.mode & 0o7777,
                     sudoersUid: sudoersSt.uid,
                     sudoersGid: sudoersSt.gid,
-                    sudoersReadErrno,
                     motdWriteErrno,
+                    motdSudoWriteErrno,
+                    legacyHomeUserErrno,
                     sudoersText,
-                    homeMode: homeSt.mode & 0o7777,
-                    homeUid: homeSt.uid,
-                    homeGid: homeSt.gid,
+                    rootDirMode: rootDirSt.mode & 0o7777,
+                    rootDirUid: rootDirSt.uid,
+                    rootDirGid: rootDirSt.gid,
                     rootMagic: sfRoot.f_type,
                     mounts,
                     mountinfo,
@@ -1908,12 +1937,18 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             inspect["shadowMode"] == 0o600
                 && inspect["shadowUid"] == 0
                 && inspect["shadowGid"] == 0
-                && inspect["shadowReadErrno"] == "EACCES"
+                && inspect["passwdText"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("root:x:0:0:") && !s.contains("user:x:1000:"))
+                && inspect["shadowText"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("root::0:0:99999:7:::") && !s.contains("\nuser:"))
                 && inspect["sudoersMode"] == 0o440
                 && inspect["sudoersUid"] == 0
                 && inspect["sudoersGid"] == 0
-                && inspect["sudoersReadErrno"] == "EACCES"
-                && inspect["motdWriteErrno"] == "EACCES"
+                && inspect["motdWriteErrno"] == "EROFS"
+                && inspect["motdSudoWriteErrno"] == "EROFS"
+                && inspect["legacyHomeUserErrno"] == "ENOENT"
                 && inspect["sudoersText"]
                     .as_str()
                     .is_some_and(|s| s.contains("%wheel ALL=(ALL:ALL) NOPASSWD: ALL"))
@@ -1922,9 +1957,9 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                     .is_some_and(|s| s.contains("healthy"))
                 && inspect["suspendEpoch"].as_u64().unwrap_or(0) > 1
                 && inspect["syncedEpoch"].as_u64().unwrap_or(0) > 1
-                && inspect["homeMode"] == 0o750
-                && inspect["homeUid"] == 1000
-                && inspect["homeGid"] == 1000
+                && inspect["rootDirMode"] == 0o700
+                && inspect["rootDirUid"] == 0
+                && inspect["rootDirGid"] == 0
                 && inspect["rootMagic"] == 0x4f53_4357u64
                 && mounts.contains(" / cowfs ")
                 && mounts.contains(" /usr image ro,nodev")
@@ -1944,7 +1979,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 && inspect["idOut"]["code"] == 0
                 && inspect["idOut"]["output"]
                     .as_str()
-                    .is_some_and(|s| s.contains("uid=1000(user)"))
+                    .is_some_and(|s| s.contains("uid=0(root)"))
                 && inspect["fsck"]["code"] == 0,
             format!("B-02/03/08 invariants failed: {inspect}"),
         )?;
@@ -1967,14 +2002,12 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let persisted = page.evaluate_async(
             r#"(async () => ({
-                motd: await window.osStandaloneConsole.readText('/etc/motd'),
-                notes: await window.osStandaloneConsole.readText('/home/user/notes.txt'),
-                after: await window.osStandaloneConsole.readText('/home/user/after-suspend.txt'),
+                notes: await window.osStandaloneConsole.readText('/home/notes.txt'),
+                after: await window.osStandaloneConsole.readText('/home/after-suspend.txt'),
             }))()"#,
         )?;
         check(
-            persisted["motd"] == "hello standalone offline\n"
-                && persisted["notes"] == "persisted across offline reboot\n"
+            persisted["notes"] == "persisted across offline reboot\n"
                 && persisted["after"] == "writable-after-bfcache\n",
             format!("offline persistence mismatch: {persisted}"),
         )?;
@@ -2860,7 +2893,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         let primary_uuid = tab1
             .evaluate_async(
                 r#"(async () => {
-                    await window.osStandaloneConsole.writeFile('/home/user/tab1.txt', 'from-tab-1\n', 0o644);
+                    await window.osStandaloneConsole.writeFile('/home/tab1.txt', 'from-tab-1\n', 0o644);
                     await window.osStandaloneConsole.syncFs();
                     return window.__osStandaloneBoot.status.mounted_root.volume_uuid;
                 })()"#,
@@ -2880,7 +2913,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
                     volumeUuid: boot.status.mounted_root.volume_uuid,
                     forkedFrom: boot.status.mounted_root.forked_from,
                     ephemeral: boot.status.mounted_root.ephemeral_if_unmodified,
-                    text: await window.osStandaloneConsole.readText('/home/user/tab1.txt'),
+                    text: await window.osStandaloneConsole.readText('/home/tab1.txt'),
                     bannerVisible: Boolean(document.querySelector('[data-fork-banner]')),
                 };
             })()"#,
@@ -2923,7 +2956,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         let fork2_uuid = tab2b
             .evaluate_async(
                 r#"(async () => {
-                    await window.osStandaloneConsole.writeFile('/home/user/fork-only.txt', 'fork-isolated\n', 0o644);
+                    await window.osStandaloneConsole.writeFile('/home/fork-only.txt', 'fork-isolated\n', 0o644);
                     await window.osStandaloneConsole.syncFs();
                     return window.__osStandaloneBoot.status.mounted_root.volume_uuid;
                 })()"#,
@@ -2935,7 +2968,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let tab1_isolation = tab1.evaluate_async(
             r#"(async () => {
-                try { await window.osStandaloneConsole.stat('/home/user/fork-only.txt', false); return 'exists'; }
+                try { await window.osStandaloneConsole.stat('/home/fork-only.txt', false); return 'exists'; }
                 catch (e) { return e.errno ?? 'err'; }
             })()"#,
         )?;
@@ -2972,7 +3005,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         let tab3 = bctx.new_page()?;
         let _ = boot_standalone_console(&tab3, &format!("{origin}/console.html"))?;
         let fork3_text =
-            tab3.evaluate_async("window.osStandaloneConsole.readText('/home/user/fork-only.txt')")?;
+            tab3.evaluate_async("window.osStandaloneConsole.readText('/home/fork-only.txt')")?;
         check(
             fork3_text == "fork-isolated\n",
             format!("Tab 3 failed to read retained fork file: {fork3_text}"),
@@ -2984,7 +3017,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         tab1.evaluate_async(&format!(
             r#"(async () => {{
                 await window.osStandaloneConsole.bootProfileStore.setVolumeUuid({uuid});
-                await window.osStandaloneConsole.writeFile('/home/user/precious.txt', 'safe-baseline\n', 0o644);
+                await window.osStandaloneConsole.writeFile('/home/precious.txt', 'safe-baseline\n', 0o644);
                 await window.osStandaloneConsole.syncFs();
                 await window.osStandaloneConsole.snapshot('good');
                 await window.osStandaloneConsole.bootProfileStore.setWriterMode('exclusive');
@@ -3009,7 +3042,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         tab1.evaluate_async(
             r#"(async () => {
                 await window.osStandaloneConsole.bootProfileStore.setWriterMode('fork_on_busy');
-                await window.osStandaloneConsole.writeFile('/home/user/post-snap.txt', 'later-write\n', 0o644);
+                await window.osStandaloneConsole.writeFile('/home/post-snap.txt', 'later-write\n', 0o644);
                 await window.osStandaloneConsole.syncFs();
                 await window.osStandaloneConsole.closeClean();
             })()"#,
@@ -3079,9 +3112,9 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let recovered = tab1.evaluate_async(
             r#"(async () => {
-                const precious = await window.osStandaloneConsole.readText('/home/user/precious.txt');
+                const precious = await window.osStandaloneConsole.readText('/home/precious.txt');
                 let postSnapErrno = null;
-                try { await window.osStandaloneConsole.stat('/home/user/post-snap.txt', false); }
+                try { await window.osStandaloneConsole.stat('/home/post-snap.txt', false); }
                 catch (e) { postSnapErrno = e.errno ?? 'err'; }
                 const status = await window.osStandaloneConsole.status();
                 await window.osStandaloneConsole.closeClean();

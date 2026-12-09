@@ -482,6 +482,34 @@ pub fn page_get_text(page: &Page<'_>, path: &str) -> Result<Option<String>> {
     Ok(res.as_str().map(str::to_owned))
 }
 
+pub fn page_get_bytes(page: &Page<'_>, path: &str) -> Result<Vec<u8>> {
+    let res = page.evaluate_async(&format!(
+        r#"(async () => {{
+            const r = await fetch('/api/file?path=' + encodeURIComponent({path}));
+            if (!r.ok) return {{ ok: false, status: r.status }};
+            const bytes = new Uint8Array(await r.arrayBuffer());
+            let bin = '';
+            const step = 32768;
+            for (let i = 0; i < bytes.length; i += step) {{
+                bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + step, bytes.length)));
+            }}
+            return {{ ok: true, b64: btoa(bin) }};
+        }})()"#,
+        path = json!(path)
+    ))?;
+    if res["ok"] != true {
+        return Err(CdpError::Message(format!(
+            "page_get_bytes({path}) failed: {res}"
+        )));
+    }
+    let b64 = res["b64"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("page_get_bytes({path}) missing b64")))?;
+    STANDARD
+        .decode(b64)
+        .map_err(|e| CdpError::Message(format!("page_get_bytes({path}) base64 decode: {e}")))
+}
+
 pub fn page_rmrf(page: &Page<'_>, path: &str, sudo: bool) -> Result<Option<String>> {
     let found = page_sys(page, json!([{"lstat": {"path": path}}]), sudo)?;
     let Some(first) = found.first() else {
@@ -1875,6 +1903,257 @@ pub fn build_valid_wasi_exit1_wasm() -> Vec<u8> {
     // Code section: body = 0 locals, i32.const 1, call 0, end
     bytes.extend_from_slice(&section(10, &[1, 6, 0, 0x41, 1, 0x10, 0, 0x0b]));
     bytes
+}
+
+/// URL query string booting the local immutable CowFS root with `systemd.volatile=yes`
+/// (ephemeral tmpfs `/etc` upperdir that vanishes on the next non-volatile reboot).
+pub const VOLATILE_CMDLINE_QUERY: &str =
+    "cmdline=root%3Dcowfs%3AUUID%3Dauto%20ro%20systemd.volatile%3Dyes%20os.usr%3Dcurrent%20init%3D%2Fusr%2Fbin%2Finit";
+
+/// Ensure a trusted local `ML-DSA-87` `homed` signer key exists at `signer_key_path` (enrolled via
+/// `homectl enroll-signer`), then create and activate a portable LUKS2 `systemd-homed` user
+/// (`uid` in `60001..=60513`) using `--password-stdin` (zero plaintext password on disk/argv).
+pub fn provision_homed_user(
+    page: &Page<'_>,
+    signer_key_path: &str,
+    username: &str,
+    password: &str,
+    uid: Option<u32>,
+    extra_groups: &[&str],
+) -> Result<Value> {
+    let sudo = ExecOpts {
+        sudo: true,
+        ..ExecOpts::default()
+    };
+    let pub_path = format!("{signer_key_path}.pub.json");
+    let has_key = exec_cmd(page, &["stat", signer_key_path], sudo.clone())?.status == 0
+        && exec_cmd(page, &["stat", &pub_path], sudo.clone())?.status == 0;
+    if !has_key {
+        let _ = exec_cmd(page, &["mkdir", "-p", "/var/tmp"], sudo.clone());
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "keygen",
+                "--out",
+                signer_key_path,
+                "--label",
+                "e2e-homed-signer",
+                "--force",
+                "--json",
+            ],
+            sudo.clone(),
+        )?;
+        exec_cmd_ok(
+            page,
+            &["homectl", "enroll-signer", &pub_path, "--json"],
+            sudo.clone(),
+        )?;
+    }
+
+    let mut owned_args: Vec<String> = vec![
+        "homectl".into(),
+        "create".into(),
+        username.into(),
+        "--storage=luks2".into(),
+        "--image-size-mib".into(),
+        "2".into(),
+        "--signer-key".into(),
+        signer_key_path.into(),
+        "--password-stdin".into(),
+        "--pbkdf-memory".into(),
+        "47104".into(),
+        "--pbkdf-force-iterations".into(),
+        "1".into(),
+        "--pbkdf-parallel".into(),
+        "1".into(),
+        "--activate".into(),
+        "--json".into(),
+    ];
+    if let Some(id) = uid {
+        owned_args.push("--uid".into());
+        owned_args.push(id.to_string());
+    }
+    for grp in extra_groups {
+        owned_args.push("--member-of".into());
+        owned_args.push((*grp).into());
+    }
+    let argv: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let res = exec_cmd_ok(
+        page,
+        &argv,
+        ExecOpts {
+            sudo: true,
+            stdin: password,
+            ..ExecOpts::default()
+        },
+    )?;
+    serde_json::from_str(&res.stdout).map_err(|e| {
+        CdpError::Message(format!(
+            "homectl create {username} returned invalid JSON ({e}): {:?}",
+            res.stdout
+        ))
+    })
+}
+
+/// Offline-generated dual (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) publisher key bundle and pinned
+/// metadata staged into the guest VFS (`/boot/publisher-pins.json` + `0600` key file).
+#[derive(Clone, Debug)]
+pub struct LocalPublisherKey {
+    pub key_path: String,
+    pub key_id: String,
+    pub publisher: String,
+    pub mldsa_87_pk_b64: String,
+    pub slh_dsa_sha2_256s_pk_b64: String,
+}
+
+/// Generate a fresh offline dual publisher keypair, write its `0600` signing bundle JSON to
+/// `key_path`, and register its [`os_image::PublisherPin`] in `/boot/publisher-pins.json` (`0644`).
+pub fn enroll_local_publisher_pin(
+    page: &Page<'_>,
+    key_path: &str,
+    key_id: &str,
+    publisher: &str,
+) -> Result<LocalPublisherKey> {
+    let generated = pqc_auth::publisher_key::generate_publisher_key_offline()
+        .map_err(|e| CdpError::Message(format!("generate_publisher_key_offline failed: {e}")))?;
+    let pin = os_image::PublisherPin {
+        key_id: key_id.to_owned(),
+        mldsa_87_pk_b64: generated.ml_dsa_87_pk_b64.clone(),
+        slh_dsa_sha2_256s_pk_b64: generated.slh_dsa_sha2_256s_pk_b64.clone(),
+        scope: os_image::CatalogScope::Private,
+        publisher: publisher.to_owned(),
+        revoked: false,
+    };
+    let _ = pin
+        .validate_and_decode()
+        .map_err(|e| CdpError::Message(format!("invalid PublisherPin: {e}")))?;
+
+    let sudo = ExecOpts {
+        sudo: true,
+        ..ExecOpts::default()
+    };
+    let mut pins: Vec<os_image::PublisherPin> =
+        match exec_cmd(page, &["cat", "/boot/publisher-pins.json"], sudo.clone()) {
+            Ok(out) if out.status == 0 && !out.stdout.trim().is_empty() => {
+                os_image::PublisherPin::parse_list(out.stdout.as_bytes()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+    pins.retain(|p| p.key_id != key_id);
+    pins.push(pin);
+    let pins_json = serde_json::to_string_pretty(&pins)
+        .map_err(|e| CdpError::Message(format!("serialize publisher-pins.json: {e}")))?
+        + "\n";
+    let bundle_json = serde_json::to_string(&json!({
+        "publisher_key_id": key_id,
+        "key_epoch": 1,
+        "offline_bundle_b64": generated.offline_bundle_b64,
+    }))
+    .map_err(|e| CdpError::Message(format!("serialize sign-key bundle: {e}")))?;
+
+    let _ = exec_cmd(page, &["mkdir", "-p", "/var/tmp"], sudo.clone());
+    page_put(page, key_path, bundle_json.as_bytes(), 0o600, true, true)?;
+    page_put(
+        page,
+        "/boot/publisher-pins.json",
+        pins_json.as_bytes(),
+        0o644,
+        true,
+        true,
+    )?;
+
+    Ok(LocalPublisherKey {
+        key_path: key_path.to_owned(),
+        key_id: key_id.to_owned(),
+        publisher: publisher.to_owned(),
+        mldsa_87_pk_b64: generated.ml_dsa_87_pk_b64.clone(),
+        slh_dsa_sha2_256s_pk_b64: generated.slh_dsa_sha2_256s_pk_b64.clone(),
+    })
+}
+
+/// Build a dual-signed `confext` DDI from `src_dir` using `importctl build-confext` into
+/// `/var/lib/confexts/<name>.v/` (or `out_dir`), optionally staging the triad into
+/// `/boot/loader/entries/<entry_file>.extra.d/<name>_<version>.confext.{raw,manifest.json,sig.json}`
+/// for Stage 1 `/.extra/confext/` early discovery.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_confext(
+    page: &Page<'_>,
+    src_dir: &str,
+    name: &str,
+    version: &str,
+    pub_key: &LocalPublisherKey,
+    out_dir: Option<&str>,
+    include_initrd_scope: bool,
+    extra_d_entry: Option<&str>,
+) -> Result<Value> {
+    let sudo = ExecOpts {
+        sudo: true,
+        ..ExecOpts::default()
+    };
+    let default_out = format!("/var/lib/confexts/{name}.v");
+    let target_dir = out_dir.unwrap_or(&default_out);
+    let mut owned: Vec<String> = vec![
+        "importctl".into(),
+        "build-confext".into(),
+        src_dir.into(),
+        "--name".into(),
+        name.into(),
+        "--version".into(),
+        version.into(),
+        "--sign-key".into(),
+        pub_key.key_path.clone(),
+        "--scope".into(),
+        "private".into(),
+        "--publisher".into(),
+        pub_key.publisher.clone(),
+        "--publisher-key-id".into(),
+        pub_key.key_id.clone(),
+        "--key-epoch".into(),
+        "1".into(),
+        "--id".into(),
+        "os".into(),
+        "--version-id".into(),
+        "3".into(),
+        "--out".into(),
+        target_dir.into(),
+        "--json".into(),
+    ];
+    if include_initrd_scope {
+        owned.push("--scope-opt".into());
+        owned.push("initrd".into());
+        owned.push("--scope-opt".into());
+        owned.push("system".into());
+    }
+    let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let built = exec_cmd_ok(page, &argv, sudo.clone())?;
+    let parsed: Value = serde_json::from_str(&built.stdout).map_err(|e| {
+        CdpError::Message(format!(
+            "importctl build-confext {name}@{version} invalid JSON ({e}): {:?}",
+            built.stdout
+        ))
+    })?;
+
+    if let Some(entry_file) = extra_d_entry {
+        let extra_dir = format!("/boot/loader/entries/{entry_file}.extra.d");
+        let stem = format!("{name}_{version}");
+        exec_cmd_ok(
+            page,
+            &[
+                "sh",
+                "-c",
+                &format!(
+                    "mkdir -p '{extra_dir}' && \
+                     cp '{target_dir}/{stem}.raw' '{extra_dir}/{stem}.confext.raw' && \
+                     cp '{target_dir}/{stem}.manifest.json' '{extra_dir}/{stem}.confext.manifest.json' && \
+                     cp '{target_dir}/{stem}.sig.json' '{extra_dir}/{stem}.confext.sig.json'"
+                ),
+            ],
+            sudo,
+        )?;
+    }
+
+    Ok(parsed)
 }
 
 #[cfg(test)]

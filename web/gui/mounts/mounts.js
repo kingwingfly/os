@@ -273,7 +273,7 @@
   let state = {
     tab: 'mounted',
     add_mode: '',
-    uid: 1000,
+    uid: 0,
     selected: null,
     helper_mode: false,
     helper_reason: 'This browser does not expose the directory picker API that OS uses for direct host-folder mounts.',

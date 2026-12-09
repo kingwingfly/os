@@ -766,7 +766,7 @@ test('Legacy pre-PQC profile detection (v2 IDB state, legacy 64-hex URL, legacy 
     let stored = {
       version: 1,
       root: { cow_fs: { volume_uuid: 'vol-keep-123', writer_mode: 'fork_on_busy' } },
-      default_user: 'user',
+      default_user: 'root',
       generation: 'b'.repeat(64),
       recovery: false,
     };
@@ -1036,8 +1036,10 @@ function makeSignedReleaseV3Bundle(name, {
     entries: [
       dirEntry('/'),
       dirEntry('/etc'),
-      { path: '/etc/group', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:\nwheel:x:10:root,user\n')) },
-      { path: '/etc/passwd', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n')) },
+      { path: '/etc/group', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:\nwheel:x:10:root\nexportd:x:998:\nnogroup:x:65534:\n')) },
+      { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('NAME="OS"\nID="os"\nVERSION_ID="3"\nPRETTY_NAME="OS Release v3"\n')) },
+      { path: '/etc/passwd', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:0:root:/root:/bin/sh\nexportd:x:998:998::/nonexistent:/sbin/nologin\nnobody:x:65534:65534::/nonexistent:/sbin/nologin\n')) },
+      { path: '/etc/shadow', uid: 0, gid: 0, mode: 0o600, node: fileNode(Buffer.from('root::0:0:99999:7:::\nexportd:*:0:0:99999:7:::\nnobody:!:0:0:99999:7:::\n')) },
       dirEntry('/root', 0o700),
       dirEntry('/var'),
     ],
@@ -6329,7 +6331,7 @@ self.__r5Test = {
     ['snapshot', { snapshot: { volume_uuid: 'vol-snap-src', snapshot: 'snap-1' } }, 'fork_on_busy'],
     ['cloud_opt_in', { cloud_opt_in: { subpath: '/home' } }, 'exclusive'],
   ]) {
-    const initial = { version: 1, root: rootSpec, default_user: 'user', generation: null, recovery: false };
+    const initial = { version: 1, root: rootSpec, default_user: 'root', generation: null, recovery: false };
     const idb = makeMemProfileIdb(initial);
     const locks = createMockWebLocks();
     const store = createBootProfileStore({ idb, locks });
@@ -6419,7 +6421,7 @@ self.__r5Test = {
     const winnerProfile = {
       version: 1,
       root: { cow_fs: { volume_uuid: 'vol-winner-tab', writer_mode: 'exclusive' } },
-      default_user: 'user',
+      default_user: 'root',
       generation: null,
       recovery: false,
     };
@@ -6450,7 +6452,7 @@ self.__r5Test = {
     await lossSb.__r5Test.boot({
       testStores: {
         bootProfileStore: {
-          async load() { return { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false }; },
+          async load() { return { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false }; },
           async withProvisionLock(fn) { return fn(); },
           async claimVolumeUuid(uuid, opts) {
             assert.equal(uuid, 'vol-loser-tab');
@@ -6678,7 +6680,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         return JSON.stringify({
           stage: 'stage2',
           mounted_root: { volume_uuid: this.opened?.uuid ?? null, writer_mode: this.opened?.writerMode ?? 'exclusive' },
-          console_proc: { home: '/home/user', user: 'user' },
+          console_proc: { home: '/root', user: 'root' },
         });
       }
       async boot_stage1_standalone(_store, profJson, _i, _r, _b, _e, optsJson) {
@@ -6985,24 +6987,24 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
   for (const isolated of [true, false]) {
     const env = launchStandalonePair({
       isolated,
-      initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
     });
     const cold = await env.api.ready;
     assert.equal(cold.error, undefined, `cold boot (${isolated}) failed: ${cold.error}`);
     assert.equal(cold.status.mounted_root.volume_uuid, 'vol-prov-1');
-    await env.api.writeFile('/etc/r6-marker', 'persisted-across-menu-reboot');
+    await env.api.writeFile('/var/r6-marker', 'persisted-across-menu-reboot');
 
-    const cmdOverride = isolated ? 'root=cowfs:UUID=auto rw quiet' : null;
+    const cmdOverride = isolated ? 'root=cowfs:UUID=auto ro quiet' : null;
     const rb = await env.api.rebootWithBootEntry('local:os-alt.conf', cmdOverride);
     assert.equal(rb.status.mounted_root.volume_uuid, 'vol-prov-1', `R5-H20 (${isolated}): menu reboot must reopen converted volume`);
     assert.equal(env.volumes.size, 1, `R5-H20 (${isolated}): must NOT provision a second volume on menu reboot`);
-    assert.equal(await env.api.readText('/etc/r6-marker'), 'persisted-across-menu-reboot');
+    assert.equal(await env.api.readText('/var/r6-marker'), 'persisted-across-menu-reboot');
 
     const rbRpc = env.rpcLog.find(r => r.cmd === 'reboot_with_boot_entry');
     assert.equal(rbRpc?.args?.bootProfile?.root?.cow_fs?.volume_uuid, 'vol-prov-1', 'R5-H20: RPC must pass refreshed bootProfile');
     if (isolated) {
       assert.equal(env.bootLog[1].opts?.bootEntry, 'local:os-alt.conf');
-      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto rw quiet');
+      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto ro quiet');
     } else {
       assert.equal(env.bootLog[1].oneshot, 'os-alt.conf');
     }
@@ -7020,13 +7022,13 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     const winnerProfile = {
       version: 1,
       root: { cow_fs: { volume_uuid: 'vol-winner-tab', writer_mode: 'exclusive' } },
-      default_user: 'user',
+      default_user: 'root',
       generation: null,
       recovery: false,
     };
     const env = launchStandalonePair({
       isolated,
-      initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
       onClaimHook: async (uuid, opts, rawStore) => {
         if (!coldBootDone) {
           // Simulate initial cold boot leaving profile unclaimed (e.g. entered menu before converting).
@@ -7040,12 +7042,12 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     });
     await env.api.ready;
     // Reset stored profile back to ephemeral (simulating a tab that initially stayed on menu/tmpfs before menu reboot converts).
-    await env.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+    await env.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false });
     coldBootDone = true;
     env.bootLog.length = 0;
     env.closeLog.length = 0;
 
-    const cmdOverride = isolated ? 'root=cowfs:UUID=auto rw os.test=r5h20' : null;
+    const cmdOverride = isolated ? 'root=cowfs:UUID=auto ro os.test=r5h20' : null;
     const rb = await env.api.rebootWithBootEntry('local:os-target.conf', cmdOverride);
     assert.equal(rb.status.mounted_root.volume_uuid, 'vol-winner-tab', `R5-H20 CAS-loss (${isolated}): must reopen winning tab UUID`);
     assert.equal(env.bootLog.length, 2, `R5-H20 CAS-loss (${isolated}): expected losing attempt + winner retry`);
@@ -7053,7 +7055,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     assert.ok(env.closeLog.some(c => c.uuid === env.bootLog[0].uuid), `R5-H20 CAS-loss (${isolated}): losing volume must be closed/pruned`);
     if (isolated) {
       assert.equal(env.bootLog[1].opts?.bootEntry, 'local:os-target.conf', 'R5-H20: CAS-loss retry must preserve bootEntry');
-      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto rw os.test=r5h20', 'R5-H20: CAS-loss retry must preserve cmdlineOverride');
+      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto ro os.test=r5h20', 'R5-H20: CAS-loss retry must preserve cmdlineOverride');
     } else {
       assert.equal(env.bootLog[1].oneshot, 'os-target.conf', 'R5-H20 non-COI: CAS-loss retry must preserve bootEntry via /boot/loader/oneshot');
     }
@@ -7070,7 +7072,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       // (c1) Cold boot claim failure
       const coldEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         consoleObj: quietConsole,
         onClaimHook: async () => {
           throw new Error('IDB TransactionInactiveError (cold)');
@@ -7108,7 +7110,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let failMenuClose = false;
       const menuEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         consoleObj: quietConsole,
         onClaimHook: async () => {
           if (failMenuClaim) {
@@ -7122,7 +7124,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         },
       });
       await menuEnv.api.ready;
-      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false });
       menuEnv.closeLog.length = 0;
       failMenuClaim = true;
 
@@ -7182,8 +7184,8 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       if (!isolated) {
         assert.equal(menuEnv.bootLog.at(-1).oneshot, 'os-alt.conf');
       }
-      await menuEnv.api.writeFile('/etc/recovered', 'ok');
-      assert.equal(await menuEnv.api.readText('/etc/recovered'), 'ok');
+      await menuEnv.api.writeFile('/var/recovered', 'ok');
+      assert.equal(await menuEnv.api.readText('/var/recovered'), 'ok');
     }
   }
 
@@ -7236,7 +7238,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const winEntered = deferred();
       const winEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onClaimHook: async uuid => {
           winEntered.resolve(uuid);
           await winGate.promise;
@@ -7255,15 +7257,15 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       winGate.resolve();
       const coldOk = await winEnv.api.ready;
       assert.equal(coldOk.error, undefined);
-      await winEnv.api.writeFile('/etc/after-win', 'claimed');
-      assert.equal(await winEnv.api.readText('/etc/after-win'), 'claimed');
+      await winEnv.api.writeFile('/var/after-win', 'claimed');
+      assert.equal(await winEnv.api.readText('/var/after-win'), 'claimed');
 
       // (d2) Cold boot: claim paused -> EBUSY -> claim rejects -> ENODEV (0 stranded writes)
       const failGate = deferred();
       const failEntered = deferred();
       const failEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onClaimHook: async uuid => {
           failEntered.resolve(uuid);
           await failGate.promise;
@@ -7287,13 +7289,13 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const winnerProfile = {
         version: 1,
         root: { cow_fs: { volume_uuid: 'vol-r8-winner', writer_mode: 'exclusive' } },
-        default_user: 'user',
+        default_user: 'root',
         generation: null,
         recovery: false,
       };
       const menuEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onClaimHook: async (uuid, _opts, rawStore) => {
           if (!coldDone) return null;
           menuEntered.resolve(uuid);
@@ -7303,7 +7305,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         },
       });
       await menuEnv.api.ready;
-      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false });
       coldDone = true;
 
       const rebootPromise = menuEnv.api.rebootWithBootEntry('local:os-local.conf');
@@ -7314,8 +7316,8 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const rb = await rebootPromise;
       assert.equal(rb.status.mounted_root.volume_uuid, 'vol-r8-winner');
       assert.equal(menuEnv.volumes.get(losingUuid).size, 0, 'losing candidate must remain empty after CAS-loss retry');
-      await menuEnv.api.writeFile('/etc/winner-ok', 'yes');
-      assert.equal(await menuEnv.api.readText('/etc/winner-ok'), 'yes');
+      await menuEnv.api.writeFile('/var/winner-ok', 'yes');
+      assert.equal(await menuEnv.api.readText('/var/winner-ok'), 'yes');
     }
   });
 
@@ -7332,7 +7334,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let attempt = 0;
       const errEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           attempt += 1;
           if (attempt === 1) throw Object.assign(new Error('transient flush EIO'), { errno: 'EIO' });
@@ -7364,7 +7366,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let deferAttempt = 0;
       const deferEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           deferAttempt += 1;
           return deferAttempt === 1 ? { closed: false, pruned: false } : { closed: true, pruned: false };
@@ -7393,7 +7395,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const closeStarted = deferred();
       const overlapEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           closeStarted.resolve();
           await closeGate.promise;
@@ -7427,7 +7429,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const phStarted = deferred();
       const phEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           phStarted.resolve();
           await phGate.promise;
@@ -7455,7 +7457,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let failClaimClose = true;
       const claimRetryEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         consoleObj: { ...console, warn: (...a) => warns.push(a.join(' ')) },
         onClaimHook: async () => { throw new Error('IDB quota failure'); },
         onCloseHook: async () => {
@@ -7486,7 +7488,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let failFirst = true;
       const oneshotEnv = launchStandalonePair({
         isolated: false,
-        initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           if (failFirst) {
             failFirst = false;
@@ -7534,7 +7536,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     const raceGate = deferred();
     const raceEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6-race', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6-race', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onCloseHook: async () => {
         await raceGate.promise;
         return { closed: true, pruned: false };
@@ -7559,7 +7561,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let pauseTrust = true;
     const trustRaceEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w1', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w1', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onTrustVerifyHook: async () => {
         if (!pauseTrust) return;
         pauseTrust = false;
@@ -7593,7 +7595,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let holdDupClose = true;
     const dupEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-dup', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-dup', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onCloseHook: async () => {
         if (holdDupClose) {
           holdDupClose = false;
@@ -7622,7 +7624,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let failNextTrust = false;
     const writeRaceEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onOneshotWriteHook: async entry => {
         if (delayFirstWrite && entry === 'first.conf') {
           delayFirstWrite = false;
@@ -7647,7 +7649,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     );
     await assert.rejects(
       () => writeRaceEnv.callWorkerDirect('reboot_with_profile', {
-        bootProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+        bootProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       }),
       err => err?.errno === 'EBUSY',
       'R9-W2: concurrent reboot_with_profile must also fail with EBUSY',
@@ -7671,7 +7673,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
 
     // (f5) R9-W3: Empty-entry cleanup across `reboot_with_boot_entry('')`, `reboot_with_profile`,
     //      and `boot` passes `sudo === true` to `unlink('/boot/loader/oneshot', true)`.
-    const sudoProfile = { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w3', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false };
+    const sudoProfile = { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w3', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false };
     let failCloseSudo = false;
     const sudoEnv = launchStandalonePair({
       isolated: false,
@@ -7714,7 +7716,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let failPostConsumeBoot = true;
     const postConsumeEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r10w1', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r10w1', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onOfflineBootAfterConsumeHook: async consumed => {
         bootAttempts += 1;
         if (failPostConsumeBoot && consumed === 'second.conf') {
@@ -7745,4 +7747,58 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     assert.equal(postConsumeEnv.bootLog.length, 2);
     assert.equal(postConsumeEnv.bootLog[1].oneshot, null);
   });
+});
+
+test('Phase 4 (#135): root-only BootProfile defaults, homed username validation, and Amutable legacy /etc reset contract', async () => {
+  const {
+    validateBootProfile,
+    isValidHomedUsername,
+    isValidDefaultUser,
+  } = await import('../web/kernel/boot-profile.js');
+
+  const def = defaultBootProfile();
+  assert.equal(def.default_user, 'root');
+  assert.equal(validateBootProfile({ version: 1, root: 'ephemeral' }).default_user, 'root');
+
+  for (const good of ['root', 'alice', 'bob_1-test', 'a', 'z'.repeat(32)]) {
+    assert.equal(isValidDefaultUser(good), true, `expected valid default_user '${good}'`);
+    assert.equal(validateBootProfile({ version: 1, root: 'ephemeral', default_user: good }).default_user, good);
+  }
+  assert.equal(isValidHomedUsername('root'), false, 'root is reserved for homed');
+  assert.equal(isValidHomedUsername('alice'), true);
+
+  for (const reserved of [
+    'nobody', 'exportd', 'wheel', 'nogroup', 'guest',
+    'admin', 'administrator', 'system', 'sysadmin', 'operator',
+    'official', 'support', 'security',
+    'daemon', 'bin', 'sys', 'sync', 'mail', 'www-data', 'sshd',
+    'root-alt', 'guest-1', 'systemd-homed',
+  ]) {
+    assert.equal(isValidDefaultUser(reserved), false, `reserved name '${reserved}' must be rejected`);
+    assert.throws(() => validateBootProfile({ version: 1, root: 'ephemeral', default_user: reserved }), /Invalid default_user/);
+  }
+  for (const bad of ['', 'Alice', '0bob', '-bob', '_bob', 'a'.repeat(33), 'bad:name', 'a/b', 'alice\n']) {
+    assert.equal(isValidDefaultUser(bad), false, `malformed name ${JSON.stringify(bad)} must be rejected`);
+    assert.throws(() => validateBootProfile({ version: 1, root: 'ephemeral', default_user: bad }), /Invalid default_user/);
+  }
+
+  // Verify web host & Stage 0 legacy mutable /etc reset guidance uses safe APIs (no window.confirm).
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes('amutable_legacy_etc_reset_required'));
+  assert.ok(clientSrc.includes('stage0_reset_legacy_root'));
+  assert.ok(clientSrc.includes('boot_reset_root_volume'));
+  assert.ok(clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0'));
+  assert.ok(!clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 1000'));
+
+  const stage0Src = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
+  assert.ok(stage0Src.includes('amutable_legacy_etc_reset_required'));
+  assert.ok(stage0Src.includes('data-stage0-reset-legacy-root'));
+  assert.ok(stage0Src.includes('stage0_reset_legacy_root'));
+  assert.ok(!stage0Src.includes('window.confirm'));
+
+  const consoleWinSrc = await readFile(join(ROOT, 'web/console-window.js'), 'utf8');
+  assert.ok(consoleWinSrc.includes('amutable_legacy_etc_reset_required'));
+  assert.ok(consoleWinSrc.includes('reset_legacy_root_volume'));
+  assert.ok(!consoleWinSrc.includes('innerHTML'));
+  assert.ok(!consoleWinSrc.includes('window.confirm'));
 });

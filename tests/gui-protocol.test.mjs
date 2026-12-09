@@ -971,10 +971,10 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
         outcome: {
           status: 'state',
           local: {
-            username: 'user',
-            uid: 1000,
-            gid: 1000,
-            home: '/home/user',
+            username: 'root',
+            uid: 0,
+            gid: 0,
+            home: '/root',
             root_volume_uuid: '12345678-aaaa',
             forked_from: null,
             ephemeral_if_unmodified: false,
