@@ -769,9 +769,6 @@ async fn umount2_expected_owned_seam(
         .await
 }
 
-/// R7-H11 (#134): Seam wrapper for `Vfs::move_mount_expected_source` (owned by `p3-r8-vfs-cli`).
-/// `@p3-integrator` 1-line swap after merging `p3-r8-vfs-cli`:
-/// `vfs.move_mount_expected_source(pid, source, target, flags, expected_source).await`
 pub(crate) async fn move_mount_expected_source_seam(
     vfs: &Vfs,
     pid: u32,
@@ -780,17 +777,8 @@ pub(crate) async fn move_mount_expected_source_seam(
     flags: u64,
     expected_source: vfs::MountId,
 ) -> vfs::Result<vfs::MountId> {
-    let resolved = vfs
-        .resolve_open(pid, StartAnchor::AtFdCwd, source, abi::O_PATH)
-        .await?;
-    let vfs::WalkResult::Found { pin, .. } = resolved else {
-        return Err(Errno::ENOENT);
-    };
-    if pin.id() != expected_source {
-        return Err(Errno::EACCES);
-    }
-    vfs.mount(pid, source, target, None, flags, None).await?;
-    Ok(expected_source)
+    vfs.move_mount_expected_source(pid, source, target, flags, expected_source)
+        .await
 }
 
 /// Unwind ONLY exact boot-created mounts in reverse order using `MNT_DETACH | UMOUNT_NOFOLLOW`
