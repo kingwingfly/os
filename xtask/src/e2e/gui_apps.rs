@@ -1062,7 +1062,10 @@ fn build_wasi_echo_wasm() -> Vec<u8> {
 fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/root/files-e2e-{suffix}");
+    let files_user = format!("fedit{}", &suffix[..suffix.len().min(4)]);
+    let files_pass = "files-editor-pass-1";
+    let user_home = format!("/home/{files_user}");
+    let base = format!("{user_home}/files-e2e-{suffix}");
     let tmp_dir = temp_host_dir("os-e2e-files")?;
     let dl_dir = tmp_dir.join("downloads");
     fs::create_dir_all(&dl_dir)?;
@@ -1070,6 +1073,25 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let outcome = (|| -> Result<()> {
         page.navigate(&format!("{url}/"))?;
+        wait_for_desktop_ready(page)?;
+
+        // Phase 4 (#135): Fresh boot is root-only (`uid=0`), which bypasses POSIX DAC checks.
+        // Provision and switch to an unprivileged `wheel` `homed` user so Files permission dimming
+        // (`0700`/`0600 root:root`), non-executable `0644` launch denial, and Editor read-only
+        // enforcement against `0644 root:root` files all exercise genuine non-root POSIX DAC.
+        let _ = crate::e2e::common::provision_homed_user(
+            page,
+            "/var/tmp/e2e-files-homed.key",
+            &files_user,
+            files_pass,
+            Some(60007),
+            &["wheel"],
+        )?;
+        page.evaluate_async(&format!(
+            "window.osDesktop.switchLocalUser({}, {})",
+            json!(files_user),
+            json!(files_pass)
+        ))?;
         wait_for_desktop_ready(page)?;
 
         // 1. Sealed /usr/bin/files process & Host compat EPERM check.
@@ -1292,11 +1314,21 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         frame_fill_input(page, &ff, "input.location", "~")?;
         page.press_key("Enter", "Enter", 13)?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/root'")?;
+        ff.wait_for(
+            READY,
+            POLL,
+            &format!("document.querySelector('input.location')?.value === {}", json!(user_home)),
+        )?;
+        ff.click_selector(".files-up")?;
+        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home'")?;
         ff.click_selector(".files-up")?;
         ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/' && document.querySelector('.files-up')?.disabled === true")?;
         ff.click_selector(".files-home")?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/root'")?;
+        ff.wait_for(
+            READY,
+            POLL,
+            &format!("document.querySelector('input.location')?.value === {}", json!(user_home)),
+        )?;
 
         // 3. Multi-file upload via file chooser, duplicate conflict refusal, and drop isolation.
         browse_files(page, &format!("{base}/docs"))?;

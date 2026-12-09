@@ -40,15 +40,79 @@ async fn accounts(sys: &impl Sys) -> Vec<Account> {
         .collect()
 }
 
+/// Merge static `/etc/group` with `/run/systemd/userdb/group`, preserving static supplementary
+/// group memberships (such as `wheel`) projected by `HomedRegistry::render_userdb_group` for
+/// active dynamic `homed` users (`60001..=60513`) without allowing reserved system groups or
+/// GID spoofing.
+fn merge_groups_with_supplementary(
+    static_group: &str,
+    dynamic_group: &str,
+    static_passwd: &str,
+    dynamic_passwd: &str,
+) -> Vec<(String, u32, Vec<String>)> {
+    let mut merged: Vec<(String, u32, Vec<String>)> =
+        os_core::userdb::merge_group(static_group, dynamic_group)
+            .lines()
+            .filter_map(parse_group_line)
+            .map(|rec| (rec.name, rec.gid, rec.members))
+            .collect();
+
+    if dynamic_group.is_empty() || dynamic_passwd.is_empty() {
+        return merged;
+    }
+
+    let static_users: std::collections::BTreeSet<String> = os_core::userdb::parse_passwd(static_passwd)
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    let active_homed_users: std::collections::BTreeSet<String> =
+        os_core::userdb::merge_passwd(static_passwd, dynamic_passwd)
+            .lines()
+            .filter_map(parse_passwd_line)
+            .filter(|u| {
+                abi::homed::valid_homed_uid(u.uid) && !static_users.contains(&u.name)
+            })
+            .map(|u| u.name)
+            .collect();
+    if active_homed_users.is_empty() {
+        return merged;
+    }
+
+    let static_groups: std::collections::BTreeSet<(String, u32)> =
+        os_core::userdb::parse_group(static_group)
+            .into_iter()
+            .filter(|g| abi::homed::valid_homed_group_name(&g.name))
+            .map(|g| (g.name, g.gid))
+            .collect();
+
+    for dyn_row in os_core::userdb::parse_group(dynamic_group) {
+        if !abi::homed::valid_homed_group_name(&dyn_row.name)
+            || !static_groups.contains(&(dyn_row.name.clone(), dyn_row.gid))
+        {
+            continue;
+        }
+        if let Some((_, _, members)) = merged
+            .iter_mut()
+            .find(|(name, gid, _)| *name == dyn_row.name && *gid == dyn_row.gid)
+        {
+            for member in dyn_row.members {
+                if active_homed_users.contains(&member) && !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+    }
+
+    merged
+}
+
 /// Each group of merged `/etc/group` and optional `/run/systemd/userdb/group`: its name, gid and members.
 async fn groups(sys: &impl Sys) -> Vec<(String, u32, Vec<String>)> {
-    let static_etc = read_optional_userdb(sys, "/etc/group").await;
-    let dynamic_userdb = read_optional_userdb(sys, abi::homed::HOMED_USERDB_GROUP).await;
-    os_core::userdb::merge_group(&static_etc, &dynamic_userdb)
-        .lines()
-        .filter_map(parse_group_line)
-        .map(|rec| (rec.name, rec.gid, rec.members))
-        .collect()
+    let static_group = read_optional_userdb(sys, "/etc/group").await;
+    let dynamic_group = read_optional_userdb(sys, abi::homed::HOMED_USERDB_GROUP).await;
+    let static_passwd = read_optional_userdb(sys, "/etc/passwd").await;
+    let dynamic_passwd = read_optional_userdb(sys, abi::homed::HOMED_USERDB_PASSWD).await;
+    merge_groups_with_supplementary(&static_group, &dynamic_group, &static_passwd, &dynamic_passwd)
 }
 
 /// Who `user` names, or the process: its uid and name, login group, and every group it is in
@@ -503,7 +567,9 @@ mod local_etc_tests {
             ),
             dyn_group: Some(
                 "alice:x:60001:alice\n\
-                 wheel:x:10:alice\n\
+                 wheel:x:10:alice,ghost\n\
+                 root:x:0:alice\n\
+                 wheel:x:99:alice\n\
                  bad:x:500:\n",
             ),
         };
@@ -535,8 +601,31 @@ mod local_etc_tests {
         assert_eq!(code, 0, "err={:?}", io.err);
         assert_eq!(
             io.out.trim(),
-            "uid=60001(alice) gid=60001(alice) groups=60001(alice)"
+            "uid=60001(alice) gid=60001(alice) groups=10(wheel),60001(alice)"
         );
         assert!(!io.out.contains("SECRET"));
+
+        // `groups <user>` also preserves static supplementary groups (`wheel`), while rejecting
+        // reserved system groups (`root`), GID mismatches (`wheel:99`), and unknown users (`ghost`).
+        let mut gio = Io {
+            args: vec!["groups".into(), "alice".into()],
+            cwd: "/".into(),
+            home: "/root".into(),
+            now: 0,
+            stdin: None,
+            out: String::new(),
+            err: Vec::new(),
+            found: Vec::new(),
+            cancelled: &|| false,
+            ask: &ask,
+        };
+        let gcode = run_fut(groups_program(&with_dyn, &mut gio));
+        assert_eq!(gcode, 0, "err={:?}", gio.err);
+        assert_eq!(gio.out.trim(), "wheel alice");
+        let merged_groups = run_fut(groups(&with_dyn));
+        let wheel = merged_groups.iter().find(|(n, _, _)| n == "wheel").unwrap();
+        assert_eq!(wheel.2, vec!["alice".to_owned()]);
+        let root_grp = merged_groups.iter().find(|(n, _, _)| n == "root").unwrap();
+        assert!(root_grp.2.is_empty());
     }
 }

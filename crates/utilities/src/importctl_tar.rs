@@ -522,10 +522,16 @@ fn parse_pax_records(
         let rec_len: usize = len_str
             .parse()
             .map_err(|_| format!("invalid PAX record length '{len_str}'"))?;
-        if rec_len < space_rel + 3 || pos + rec_len > data.len() {
+        let min_len = space_rel
+            .checked_add(3)
+            .ok_or_else(|| "PAX record length out of bounds".to_string())?;
+        let end = pos
+            .checked_add(rec_len)
+            .ok_or_else(|| "PAX record length out of bounds".to_string())?;
+        if rec_len < min_len || end > data.len() {
             return Err("PAX record length out of bounds".into());
         }
-        let rec = &data[pos..pos + rec_len];
+        let rec = &data[pos..end];
         if rec.last() != Some(&b'\n') {
             return Err("PAX record missing trailing newline".into());
         }
@@ -539,7 +545,7 @@ fn parse_pax_records(
             .to_owned();
         let val = body[eq + 1..].to_vec();
         out.insert(key, val);
-        pos += rec_len;
+        pos = end;
     }
     Ok(())
 }
@@ -671,13 +677,21 @@ fn ensure_parent_dirs_in_map(
 }
 
 fn remove_subtree_from_map(entries: &mut BTreeMap<String, CowPackEntry>, rel: &str) {
+    let Some(existing) = entries.remove(rel) else {
+        return;
+    };
+    if !matches!(existing.kind, CowPackEntryKind::Directory) {
+        return;
+    }
     let prefix = format!("{rel}/");
-    entries.retain(|k, _| k != rel && !k.starts_with(&prefix));
-}
-
-fn remove_children_from_map(entries: &mut BTreeMap<String, CowPackEntry>, dir_rel: &str) {
-    let prefix = format!("{dir_rel}/");
-    entries.retain(|k, _| !k.starts_with(&prefix));
+    let descendants: Vec<String> = entries
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in descendants {
+        entries.remove(&key);
+    }
 }
 
 /// Read an OCI `.tar` or `.tar.gz` archive directly into [`CowPackEntry`] records for a
@@ -874,14 +888,19 @@ pub(super) fn read_extension_tar_entries(
             }
             let parent_rel = parent_comps.join("/");
             let parent_abs = format!("/{parent_rel}");
-            if is_forbidden_extension_entry(&parent_abs, class, true, None, true) {
+            if matches!(class, DdiKind::Sysext | DdiKind::Confext)
+                && is_forbidden_extension_entry(&parent_abs, class, true, None, true)
+            {
                 return Err(format!(
                     "forbidden {} opaque whiteout marker on '{parent_abs}' rejected",
                     class.as_str()
                 ));
             }
+            // Phase 4 R3 (R2-M27): In the OCI layer spec, `.wh..wh..opq` hides all prior-layer
+            // entries beneath `parent_rel` while preserving sibling entries in the SAME tar layer
+            // regardless of tar entry ordering. Setting `trusted.overlay.opaque = "y"` without
+            // deleting already-collected same-layer children ensures order independence.
             ensure_parent_dirs_in_map(&mut entries, parent_comps, max_inodes)?;
-            remove_children_from_map(&mut entries, &parent_rel);
             if let Some(dir_entry) = entries.get_mut(&parent_rel) {
                 dir_entry
                     .xattrs
@@ -912,7 +931,9 @@ pub(super) fn read_extension_tar_entries(
                 format!("{}/{victim}", parent_comps.join("/"))
             };
             let victim_abs = format!("/{victim_rel}");
-            if is_forbidden_extension_entry(&victim_abs, class, false, None, false) {
+            if matches!(class, DdiKind::Sysext | DdiKind::Confext)
+                && is_forbidden_extension_entry(&victim_abs, class, false, None, false)
+            {
                 return Err(format!(
                     "forbidden {} whiteout targeting '{victim_abs}' rejected",
                     class.as_str()

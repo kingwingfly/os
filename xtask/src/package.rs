@@ -403,6 +403,11 @@ fn root_template_with_digests(
             b"root ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n",
         ),
         ("/etc/hostname", 0o644, b"os\n"),
+        (
+            "/etc/shells",
+            0o644,
+            b"/bin/sh\n/usr/bin/sh\n/bin/dash\n/usr/bin/dash\n/bin/osh\n/usr/bin/osh\n/bin/bash\n/usr/bin/bash\n",
+        ),
         ("/etc/os-release", 0o644, OS_RELEASE_BYTES),
         ("/usr/lib/os-release", 0o644, OS_RELEASE_BYTES),
     ];

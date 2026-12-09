@@ -2800,7 +2800,15 @@ export function validateSystemComposition(baseImage, extensionImages = []) {
     for (const entry of img.entries) {
       if (entry.node.type === 'symlink') {
         const physical = resolveInMap(composed, entry.path);
-        if (isProtected(physical) || !allowsImagePath(img.kind, physical, false)) {
+        const targetNode = composed.get(physical)?.node;
+        const targetIsDir = targetNode?.type === 'directory';
+        if (
+          physical === '/'
+          || isProtected(physical)
+          || !allowsImagePath(img.kind, physical, targetIsDir, targetNode?.type ?? null)
+          || (img.kind === 'base' && below(physical, '/etc'))
+          || ((img.kind === 'sysext' || img.kind === 'confext') && isProtectedAncestor(physical))
+        ) {
           throw new Error(`Image symlink escapes its roots: ${entry.path} -> ${physical}`);
         }
       }

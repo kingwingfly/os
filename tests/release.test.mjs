@@ -37,6 +37,7 @@ import {
   validateKernelDescriptorV3,
   validateReleaseV3Manifest,
   validateReleaseV4Manifest,
+  validateSystemComposition,
   validateTrustV3,
   validateTrustV4,
   verifyDualSignatureV4,
@@ -8211,4 +8212,115 @@ test('Phase 4 R2 (#1338 #4, B9, H9, H11): offline-installer RootTemplate/Base/PR
   assert.ok(clientSrc.includes("activeFailure?.kind !== 'amutable_legacy_etc_reset_required'"), 'H9: client.js must gate stage0_reset_legacy_root on amutable_legacy_etc_reset_required');
   assert.ok(clientSrc.includes('stopDesktopShellForOwner'), 'H11: client.js must stop prior desktop-shell across user switches');
   assert.ok(clientSrc.includes('skipDesktopShellSync'), 'H11: client.js must coordinate desktop-shell stop/start between greeter switch and non-greeter login_refresh');
+  assert.ok(clientSrc.includes('assertServiceControlOk'), 'R2-H15: client.js must inspect structured ControlResponse::Error replies');
+  assert.ok(clientSrc.includes('user manager control socket peer credentials mismatch'), 'R2-H15: client.js must verify fallback user manager socket peerCred');
+  assert.ok(clientSrc.includes('desktop-shell fallback helper credentials mismatch'), 'R2-H15: client.js must verify fallback helper PID uid/gid before signaling');
+  assert.ok(clientSrc.includes('remountRootForReboot'), 'E2E #15: client.js machine_reboot must remount /usr & root via remountRootForReboot');
+  assert.ok(clientSrc.includes('const nextWorkspace = await guiExecutor.currentWorkspace()'), 'E2E #4: gui_greeter_switch_user must initialize session VFS via currentWorkspace() before gui_service_control_rpc');
+});
+
+test('Phase 4 R3 (R2-B1): validateSystemComposition accepts Base /lib -> usr/lib & /lib64 -> usr/lib and enforces composition.rs parity', () => {
+  const osrBytes = Buffer.from('NAME="OS"\nID="os"\nVERSION_ID="4"\nPRETTY_NAME="OS Release v4"\n');
+  const osrNode = {
+    type: 'file',
+    sha384: sha384(osrBytes),
+    size: osrBytes.length,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [sha384(osrBytes)],
+  };
+  const emptyFile = {
+    type: 'file',
+    sha384: EMPTY_SHA384,
+    size: 0,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [],
+  };
+  const manifest = (kind, entries) => ({
+    format: 'os.image',
+    version: 4,
+    kind,
+    name: `r2-b1-${kind}`,
+    revision: '1',
+    abi: 1,
+    features: [],
+    level: 1,
+    provenance: {},
+    entries: entries.slice().sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  });
+
+  const base = manifest('base', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/bin', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/bin' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/lib', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/lib' } },
+    { path: '/lib64', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/lib' } },
+    { path: '/opt', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/sbin', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/sbin' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+    { path: '/usr/lib64', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'lib' } },
+    { path: '/usr/sbin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+  ]);
+  validateImageV4Manifest(base, 'base');
+  const composed = validateSystemComposition(base);
+  assert.equal(composed.get('/lib')?.node?.target, 'usr/lib');
+  assert.equal(composed.get('/lib64')?.node?.target, 'usr/lib');
+  assert.equal(composed.get('/usr/lib64')?.node?.target, 'lib');
+
+  // Valid sysext & confext symlinks compose cleanly alongside Base.
+  const goodSysext = manifest('sysext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin/demo', uid: 0, gid: 0, mode: 0o755, node: emptyFile },
+    { path: '/usr/bin/demo-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'demo' } },
+  ]);
+  const goodConfext = manifest('confext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/demo', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/demo/a.conf', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/etc/demo/cur.conf', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'a.conf' } },
+  ]);
+  validateSystemComposition(base, [goodSysext, goodConfext]);
+
+  // Base symlink targeting '/' or '/etc' or protected '/usr/lib/os-release' must be rejected.
+  for (const [label, extra] of [
+    ['base -> /', { path: '/usr/root-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/' } }],
+    ['base -> /etc', { path: '/usr/etc-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc' } }],
+    ['base -> /usr/lib/os-release', { path: '/usr/osr-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/lib/os-release' } }],
+  ]) {
+    assert.throws(
+      () => validateSystemComposition(manifest('base', [...base.entries, extra])),
+      /Image symlink escapes its roots/,
+      `composition must reject ${label}`,
+    );
+  }
+
+  // Sysext / Confext symlink targeting protected ancestor dirs ('/usr/lib', '/etc', '/etc/os') must be rejected.
+  const badSysext = manifest('sysext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin/lib-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/lib' } },
+  ]);
+  assert.throws(
+    () => validateSystemComposition(base, [badSysext]),
+    /Image symlink escapes its roots/,
+    'sysext symlink to protected ancestor /usr/lib must be rejected',
+  );
+
+  const badConfext = manifest('confext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/os', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/os-dir-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc/os' } },
+  ]);
+  assert.throws(
+    () => validateSystemComposition(base, [badConfext]),
+    /Image symlink escapes its roots/,
+    'confext symlink to protected ancestor /etc/os must be rejected',
+  );
 });

@@ -418,15 +418,26 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         .and_then(|arr| arr.iter().find(|c| c["name"] == "p4kbad"))
         .cloned()
         .ok_or_else(|| fail(format!("p4kbad missing from list: {kbad_list}")))?;
+    let kbad_reason = kbad_entry["rejection_reason"].as_str().unwrap_or("");
+    let kbad_reason_lc = kbad_reason.to_ascii_lowercase();
     ensure(
         kbad_entry["verified"] == false
-            && kbad_entry["rejection_reason"]
-                .as_str()
-                .is_some_and(|r| !r.is_empty()),
-        format!("kernel /dev/ext-ctl must reject dual-signed /etc/os-release override: {kbad_entry}"),
+            && kbad_reason_lc.contains("/etc/os-release")
+            && (kbad_reason_lc.contains("forbidden") || kbad_reason_lc.contains("protected")),
+        format!(
+            "kernel /dev/ext-ctl must reject dual-signed /etc/os-release override due to protected-path violation: {kbad_entry}"
+        ),
+    )?;
+    // R2-M33: When all discovered candidates are rejected, `systemd-confext refresh` exits non-zero
+    // while still emitting the structured JSON report on stdout.
+    let kbad_refresh_res =
+        exec_cmd(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?;
+    ensure(
+        kbad_refresh_res.status != 0,
+        format!("all-rejected systemd-confext refresh must exit non-zero: {kbad_refresh_res:?}"),
     )?;
     let kbad_refresh = parse_json(
-        &exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?.stdout,
+        &kbad_refresh_res.stdout,
         "systemd-confext refresh (kernel protected-path)",
     )?;
     ensure(
@@ -498,8 +509,16 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             && badver_entry["rejection_reason"].as_str().is_some_and(|r| !r.is_empty()),
         format!("VERSION_ID=99 confext must be rejected: {badver_entry}"),
     )?;
+    let badver_refresh_res =
+        exec_cmd(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?;
+    ensure(
+        badver_refresh_res.status != 0,
+        format!(
+            "all-rejected VERSION_ID-mismatch refresh must exit non-zero: {badver_refresh_res:?}"
+        ),
+    )?;
     let badver_refresh = parse_json(
-        &exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?.stdout,
+        &badver_refresh_res.stdout,
         "systemd-confext refresh (VERSION_ID mismatch)",
     )?;
     ensure(
@@ -568,8 +587,14 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             && single_entry["rejection_reason"].as_str().is_some_and(|r| !r.is_empty()),
         format!("single-sig confext must be rejected: {single_entry}"),
     )?;
+    let single_refresh_res =
+        exec_cmd(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?;
+    ensure(
+        single_refresh_res.status != 0,
+        format!("all-rejected single-sig refresh must exit non-zero: {single_refresh_res:?}"),
+    )?;
     let single_refresh = parse_json(
-        &exec_cmd_ok(page, &["systemd-confext", "refresh", "--json"], sudo.clone())?.stdout,
+        &single_refresh_res.stdout,
         "systemd-confext refresh (single-sig)",
     )?;
     ensure(
@@ -1380,20 +1405,30 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     let alice_shell_st = parse_json(
         &exec_cmd_ok(
             page,
-            &["service", "--user", "status", "desktop-shell.service", "--json"],
+            &["service", "--user", "--json", "status", "desktop-shell.service"],
             ExecOpts::default(),
         )?
         .stdout,
         "alice desktop-shell.service status",
     )?;
+    let alice_shell_state = alice_shell_st["unit"]["state"]
+        .as_str()
+        .or_else(|| alice_shell_st["state"].as_str())
+        .unwrap_or("");
+    ensure_eq(
+        alice_shell_state,
+        "active",
+        "alice desktop-shell.service must be active after user switch",
+    )?;
     let alice_shell_pid = alice_shell_st["unit"]["pid"]
         .as_u64()
         .or_else(|| alice_shell_st["pid"].as_u64())
-        .ok_or_else(|| fail(format!("missing alice desktop-shell pid: {alice_shell_st}")))?;
+        .filter(|&p| p > 0)
+        .ok_or_else(|| fail(format!("missing live alice desktop-shell pid: {alice_shell_st}")))?;
     let root_shell_while_alice = parse_json(
         &exec_cmd_ok(
             page,
-            &["service", "status", "desktop-shell-root.service", "--json"],
+            &["service", "--json", "status", "desktop-shell-root.service"],
             ExecOpts::default(),
         )?
         .stdout,
@@ -1403,9 +1438,15 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_str()
         .or_else(|| root_shell_while_alice["state"].as_str())
         .unwrap_or("");
+    let root_shell_pid = root_shell_while_alice["unit"]["pid"]
+        .as_u64()
+        .or_else(|| root_shell_while_alice["pid"].as_u64())
+        .filter(|&p| p > 0);
     ensure(
-        root_shell_state != "active",
-        format!("H11: desktop-shell-root.service must be stopped while alice is active: {root_shell_while_alice}"),
+        matches!(root_shell_state, "inactive" | "stopped" | "dead") && root_shell_pid.is_none(),
+        format!(
+            "H11/R2-M35: desktop-shell-root.service must be stopped with zero live PID while alice is active: {root_shell_while_alice}"
+        ),
     )?;
 
     run_terminal(page, "id -u > /home/alice/gui-term-uid.txt", true)?;

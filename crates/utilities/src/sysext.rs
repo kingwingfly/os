@@ -610,6 +610,7 @@ pub fn run_with(
         },
         ExtSubcommand::Merge => match backend.merge(&ExtMergeReq { class, selector }) {
             Ok(resp) => {
+                let all_rejected = resp.active.is_empty() && !resp.rejected.is_empty();
                 let out = if opts.json != JsonMode::Off {
                     format_json(&resp, opts.json)
                 } else {
@@ -622,7 +623,18 @@ pub fn run_with(
                         opts.no_reload,
                     )
                 };
-                (out, Vec::new(), 0)
+                if all_rejected {
+                    (
+                        out,
+                        vec![format!(
+                            "{prog}: merge: all {} discovered {class} candidate(s) were rejected",
+                            resp.rejected.len()
+                        )],
+                        1,
+                    )
+                } else {
+                    (out, Vec::new(), 0)
+                }
             }
             Err(err) => (String::new(), vec![format_io_error(prog, "merge", &err)], 1),
         },
@@ -643,6 +655,7 @@ pub fn run_with(
         },
         ExtSubcommand::Refresh => match backend.refresh(&ExtRefreshReq { class, selector }) {
             Ok(resp) => {
+                let all_rejected = resp.active.is_empty() && !resp.rejected.is_empty();
                 let out = if opts.json != JsonMode::Off {
                     format_json(&resp, opts.json)
                 } else {
@@ -655,7 +668,18 @@ pub fn run_with(
                         opts.no_reload,
                     )
                 };
-                (out, Vec::new(), 0)
+                if all_rejected {
+                    (
+                        out,
+                        vec![format!(
+                            "{prog}: refresh: all {} discovered {class} candidate(s) were rejected",
+                            resp.rejected.len()
+                        )],
+                        1,
+                    )
+                } else {
+                    (out, Vec::new(), 0)
+                }
             }
             Err(err) => (
                 String::new(),
@@ -935,6 +959,65 @@ mod tests {
         let (_, errs_p, code_p) = run_with(ExtensionClass::Confext, &s(&["merge"]), &mut mock);
         assert_eq!(code_p, 1);
         assert!(errs_p[0].contains("EPERM"));
+    }
+
+    #[test]
+    fn r2_m33_merge_and_refresh_exit_nonzero_when_all_candidates_rejected() {
+        struct AllRejectedBackend;
+        impl ExtCtlBackend for AllRejectedBackend {
+            fn status(&mut self, req: &ExtStatusReq) -> io::Result<ExtStatusResp> {
+                Ok(ExtStatusResp {
+                    class: req.class,
+                    merged: false,
+                    hierarchies: vec![],
+                    volatile: false,
+                    active: vec![],
+                    host_os_release: None,
+                })
+            }
+            fn list(&mut self, req: &ExtListReq) -> io::Result<ExtListResp> {
+                Ok(ExtListResp {
+                    class: req.class,
+                    candidates: vec![sample_rejected()],
+                })
+            }
+            fn merge(&mut self, req: &ExtMergeReq) -> io::Result<ExtMergeResp> {
+                Ok(ExtMergeResp {
+                    class: req.class,
+                    active: vec![],
+                    rejected: vec![sample_rejected()],
+                    reload_manager_requested: false,
+                })
+            }
+            fn unmerge(&mut self, req: &ExtUnmergeReq) -> io::Result<ExtUnmergeResp> {
+                Ok(ExtUnmergeResp {
+                    class: req.class,
+                    unmerged: vec![],
+                    reload_manager_requested: false,
+                })
+            }
+            fn refresh(&mut self, req: &ExtRefreshReq) -> io::Result<ExtRefreshResp> {
+                Ok(ExtRefreshResp {
+                    class: req.class,
+                    active: vec![],
+                    rejected: vec![sample_rejected()],
+                    reload_manager_requested: false,
+                })
+            }
+        }
+        let mut backend = AllRejectedBackend;
+        for verb in ["merge", "refresh"] {
+            let (out, errs, code) =
+                run_with(ExtensionClass::Confext, &s(&[verb, "--json"]), &mut backend);
+            assert_eq!(code, 1, "verb={verb} must exit non-zero when all rejected");
+            assert!(
+                errs.iter().any(|e| e.contains("rejected")),
+                "verb={verb} errs={errs:?}"
+            );
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["active"].as_array().unwrap().len(), 0);
+            assert_eq!(parsed["rejected"].as_array().unwrap().len(), 1);
+        }
     }
 
     #[test]

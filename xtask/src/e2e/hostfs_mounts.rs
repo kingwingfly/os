@@ -1430,7 +1430,29 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
         .grant_permissions(Some(ctx.base_url), &["clipboard-read", "clipboard-write"])?;
     page.navigate(&format!("{}/", ctx.base_url))?;
     wait_for_desktop_ready(page)?;
+
+    // Phase 4 (#135): Fresh boot is root-only (`uid=0`), while `exportd` Publish and per-user
+    // `/run/user/<uid>/mount.sock` strictly require a non-root session. Provision and switch to
+    // an unprivileged `homed` user so all Mounts UI, Publish, and non-root remount ceiling checks
+    // exercise real unprivileged behavior.
+    let ui_user = format!("mntu{}", &unique_suffix()[..4]);
+    let ui_pass = "mounts-ui-pass-1";
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-mounts-homed.key",
+        &ui_user,
+        ui_pass,
+        Some(60003),
+        &["wheel"],
+    )?;
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(ui_user),
+        json!(ui_pass)
+    ))?;
+    wait_for_desktop_ready(page)?;
     let uid = wait_for_user_services(page)?;
+    assert_eq_val(&uid, &60003u64, "mounts-manager-ui non-root homed uid")?;
 
     // 1. Sealed Document app process invariants (mounts-process.spec.js) & M-01 mountd socket ownership.
     let host_mounts_count = page.evaluate(
@@ -1878,6 +1900,9 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
     let _ = page.evaluate_async("window.__m06Sleep");
 
     // 5. M-11: root-gated allow_other via signed `/etc/fuse.conf` confext (UI + multi-user POSIX sharing).
+    // Switch back to `root` to provision test users, verify `allow_other` denial via `su`, and install the confext.
+    page.evaluate_async(r#"window.osDesktop.switchLocalUser('root', '')"#)?;
+    wait_for_desktop_ready(page)?;
     let owner_user = format!("mown{}", &unique_suffix()[..4]);
     let owner_pass = "allow-other-owner-1";
     let other_user = format!("louis{}", &unique_suffix()[..4]);

@@ -2407,8 +2407,32 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
     let denied_pub = exec_cmd(page, &["/usr/bin/netctl", "connect", "example.com", "80"], ExecOpts::default())?;
     ensure(denied_pub.status != 0, "netctl connect without scope must fail")?;
 
-    // 3. OV-08a: unpriv tunctl EACCES, root tunctl without overlay scope fails closed, zero /api/overlay/* calls.
-    let unpriv_tun = exec_cmd(page, &["/usr/bin/tunctl", "info"], ExecOpts::default())?;
+    // 3. OV-08a: unpriv homed user `tunctl info` EACCES on 0600 root:root `/dev/net/tun`,
+    //    root `tunctl` without overlay scope fails closed, zero `/api/overlay/*` calls.
+    let tun_user = format!("tunu{}", &unique_suffix()[..4]);
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-svc-homed.key",
+        &tun_user,
+        "tun-unpriv-pass-1",
+        Some(60008),
+        &[],
+    )?;
+    let unpriv_tun = exec_cmd(
+        page,
+        &[
+            "/usr/bin/su",
+            "-s",
+            "/bin/sh",
+            &tun_user,
+            "-c",
+            "/usr/bin/tunctl info",
+        ],
+        ExecOpts {
+            sudo: true,
+            ..ExecOpts::default()
+        },
+    )?;
     ensure(
         unpriv_tun.status != 0
             && (unpriv_tun.stderr.contains("EACCES")

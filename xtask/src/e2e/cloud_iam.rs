@@ -1170,7 +1170,10 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure(dev_list.contains(&"snd"), format!("missing /dev/snd: {dev_list:?}"))?;
         ensure(!dev_list.contains(&"present"), format!("unexpected /dev/present: {dev_list:?}"))?;
 
-        // S-07: Local `sudo` elevates local UID to 0 ONLY — `/mnt/cloud/root` stays denied!
+        // S-07: Local `uid=0` (`sudo`) NEVER elevates CloudFS identity to Cloud root (creating a
+        // file inside `0755 root:root /mnt/cloud/etc` as non-admin `cloud_user` fails `EACCES`),
+        // AND an unprivileged non-owner `homed` user cannot access the signed-in session's
+        // `/mnt/cloud` mount (`EACCES`).
         let sudo_uid = exec_sh(
             page,
             "id -u",
@@ -1180,22 +1183,58 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
             },
         )?;
         ensure_eq(sudo_uid.stdout.trim(), "0", "local sudo id -u")?;
-        let remote_root = exec_sh(
+        let remote_root_etc = exec_sh(
             page,
-            "ls /mnt/cloud/root",
+            "touch /mnt/cloud/etc/s07-denied",
             ExecOpts {
                 sudo: true,
                 ..ExecOpts::default()
             },
         )?;
-        ensure(remote_root.status != 0, "S-07: local sudo must be denied /mnt/cloud/root")?;
-        let err_lc = remote_root.stderr.to_lowercase();
+        ensure(
+            remote_root_etc.status != 0,
+            "S-07: local sudo must not gain Cloud root write access to /mnt/cloud/etc",
+        )?;
+        let err_lc = remote_root_etc.stderr.to_lowercase();
         ensure(
             err_lc.contains("permission denied")
                 || err_lc.contains("operation not permitted")
                 || err_lc.contains("eacces")
                 || err_lc.contains("eperm"),
-            format!("unexpected S-07 stderr: {:?}", remote_root.stderr),
+            format!("unexpected S-07 Cloud root-dir stderr: {:?}", remote_root_etc.stderr),
+        )?;
+
+        let s07_user = format!("cs07{}", &unique_suffix()[..4]);
+        let _ = crate::e2e::common::provision_homed_user(
+            page,
+            "/var/tmp/e2e-s07-homed.key",
+            &s07_user,
+            "s07-unpriv-pass-1",
+            Some(60006),
+            &[],
+        )?;
+        let non_owner_cloud = exec_cmd(
+            page,
+            &["su", "-s", "/bin/sh", &s07_user, "-c", "ls /mnt/cloud"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        )?;
+        ensure(
+            non_owner_cloud.status != 0,
+            "S-07: unprivileged non-owner homed user must be denied /mnt/cloud",
+        )?;
+        let non_owner_err = non_owner_cloud.stderr.to_lowercase();
+        ensure(
+            non_owner_err.contains("permission denied")
+                || non_owner_err.contains("operation not permitted")
+                || non_owner_err.contains("eacces")
+                || non_owner_err.contains("eperm"),
+            format!(
+                "unexpected S-07 non-owner stderr: {:?}",
+                non_owner_cloud.stderr
+            ),
         )?;
 
         // S-08 part 1: Token-only revocation denies `/mnt/cloud` while keeping local survivor alive!
@@ -2511,6 +2550,26 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         let b3_ctx = ctx.browser.new_context()?;
         let page = b3_ctx.new_page()?;
         page.navigate(&format!("{}/", ctx.base_url))?;
+        wait_for_desktop_ready(&page)?;
+
+        // Phase 4 (#135): Fresh boot is root-only (`uid=0`), so provision and switch to an
+        // unprivileged `wheel` `homed` user before opening Settings so `/usr/bin/settings` runs
+        // unprivileged and genuinely triggers the `0600 root:root /dev/cloud-ctl` `"sudo sysrootctl attach"` error.
+        let sr_user = format!("srui{}", &suffix[..suffix.len().min(4)]);
+        let sr_pass = "sysroot-ui-pass-1";
+        let _ = crate::e2e::common::provision_homed_user(
+            &page,
+            "/var/tmp/e2e-b1-homed.key",
+            &sr_user,
+            sr_pass,
+            Some(60009),
+            &["wheel"],
+        )?;
+        page.evaluate_async(&format!(
+            "window.osDesktop.switchLocalUser({}, {})",
+            json!(sr_user),
+            json!(sr_pass)
+        ))?;
         wait_for_desktop_ready(&page)?;
 
         open_app(&page, "settings")?;

@@ -24,7 +24,10 @@ use abi::ext_ctl::{
     ExtensionScope, SYSEXT_SEARCH_DIRS, parse_vpick_filename,
 };
 use abi::fs::{FileType as AbiFileType, OpenOptions as VfsOpenOptions, Timespec};
-use abi::homed::{HomedListReq, HomedListResp, HomedUserState, valid_homed_username};
+use abi::homed::{
+    HomedListReq, HomedListResp, HomedRemoveReq, HomedRemoveResp, HomedUserState,
+    valid_homed_username,
+};
 use os_utilities::homectl::{HomedBackend as _, OsHomedBackend};
 use abi::registry::{
     CowfsOciAttachSig, CowfsOciImportReq, CowfsOciImportResp, CowfsOciPushReq, CowfsOciPushResp,
@@ -57,7 +60,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
+#[cfg(not(target_os = "wasi"))]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -3728,9 +3733,9 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
                 &raw_bytes,
                 &dest_dir,
             )?)
-        } else if target_dir.is_some() {
+        } else if expected_class.is_some() || target_dir.is_some() {
             return Err(
-                "--out requested local staging, but neither --raw-file nor catalog archive_b64 was provided"
+                "--class/--out requested local staging, but neither --raw-file nor catalog archive_b64 was provided"
                     .into(),
             );
         } else {
@@ -4118,18 +4123,54 @@ fn set_local_mode(path: &Path, mode: u32) -> Result<(), String> {
     }
 }
 
+/// Ensure `dir` exists as a real non-symlink directory without modifying permissions on any
+/// pre-existing directory (preserving `0o700` private dirs and sticky `0o1777` dirs such as
+/// `/var/tmp`; only newly created directories receive `0o755`).
 fn ensure_dir_0755_nofollow(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("cannot create directory '{}': {e}", dir.display()))?;
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| format!("cannot stat directory '{}': {e}", dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(format!(
-            "refusing to write into symlink or non-directory '{}'",
-            dir.display()
-        ));
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into symlink or non-directory '{}'",
+                    dir.display()
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot stat directory '{}': {e}", dir.display())),
     }
-    set_local_mode(dir, 0o755)
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != dir
+    {
+        ensure_dir_0755_nofollow(parent)?;
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("cannot stat directory '{}': {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into symlink or non-directory '{}'",
+                    dir.display()
+                ));
+            }
+            set_local_mode(dir, 0o755)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("cannot stat directory '{}': {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into symlink or non-directory '{}'",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("cannot create directory '{}': {e}", dir.display())),
+    }
 }
 
 fn random_hex_8() -> Result<String, String> {
@@ -4142,7 +4183,74 @@ fn random_hex_8() -> Result<String, String> {
     Ok(out)
 }
 
-fn write_file_atomic_0644(path: &Path, bytes: &[u8]) -> Result<(), String> {
+#[cfg(target_os = "wasi")]
+fn write_temp_file_wasi_atomic(tmp: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let abs_tmp = if tmp.is_absolute() {
+        tmp.to_path_buf()
+    } else {
+        os_posix::getcwd()
+            .map_err(|e| format!("cannot resolve working directory: {e}"))?
+            .join(tmp)
+    };
+    let tmp_str = abs_tmp
+        .to_str()
+        .ok_or_else(|| "temporary path must be valid UTF-8".to_string())?;
+    let mut open_reply = os_posix::batch(&[Call::Open {
+        path: tmp_str.to_owned(),
+        flags: abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
+        mode: (mode & 0o7777) as u16,
+        size: None,
+        sha256: None,
+        version: None,
+    }])
+    .map_err(|e| format!("cannot create temp file '{tmp_str}': {e}"))?;
+    let open_val = open_reply
+        .results
+        .remove(0)
+        .into_result()
+        .map_err(|e| format!("cannot create temp file '{tmp_str}': {e}"))?;
+    let fd = open_val["fd"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("invalid file descriptor creating '{tmp_str}'"))?;
+
+    let write_res: Result<(), String> = (|| {
+        for (idx, chunk) in bytes.chunks(abi::INLINE_MAX as usize).enumerate() {
+            let mut reply = os_posix::batch(&[Call::Pwrite {
+                fd: fd.into(),
+                index: idx as u64,
+                data: chunk.to_vec().into(),
+            }])
+            .map_err(|e| format!("cannot write temp file '{tmp_str}': {e}"))?;
+            let val = reply
+                .results
+                .remove(0)
+                .into_result()
+                .map_err(|e| format!("cannot write temp file '{tmp_str}': {e}"))?;
+            if val["written"].as_u64() != Some(chunk.len() as u64) {
+                return Err(format!("short write to temp file '{tmp_str}'"));
+            }
+        }
+        Ok(())
+    })();
+    let close_res = os_posix::batch(&[Call::Close { fd: fd.into() }])
+        .map_err(|e| format!("cannot close temp file '{tmp_str}': {e}"))
+        .and_then(|mut reply| {
+            reply
+                .results
+                .remove(0)
+                .into_result()
+                .map(|_| ())
+                .map_err(|e| format!("cannot close temp file '{tmp_str}': {e}"))
+        });
+    if let Err(err) = write_res.and(close_res) {
+        let _ = fs::remove_file(&abs_tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -4156,21 +4264,36 @@ fn write_file_atomic_0644(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid target filename '{}'", path.display()))?;
     let tmp = path.with_file_name(format!(".{fname}.tmp.{}", random_hex_8()?));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("cannot create temp file '{}': {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+
+    #[cfg(target_os = "wasi")]
+    {
+        write_temp_file_wasi_atomic(&tmp, bytes, mode)?;
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("cannot create temp file '{}': {e}", tmp.display()))?;
+        if let Err(err) = set_local_mode(&tmp, mode) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot write temp file '{}': {e}", tmp.display()));
+        }
         drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot write temp file '{}': {e}", tmp.display()));
     }
-    drop(f);
-    if let Err(err) = set_local_mode(&tmp, 0o644) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("cannot install '{}': {e}", path.display()));
@@ -4200,6 +4323,7 @@ struct TriadWriteSpec<'a> {
     version: &'a str,
     root_digest_sha384: &'a str,
     raw_bytes: &'a [u8],
+    raw_mode: u32,
     manifest_bytes: &'a [u8],
     sig: &'a DualSignatureV4,
     delegation_bytes: Option<&'a [u8]>,
@@ -4213,6 +4337,7 @@ fn write_triad_atomic(spec: &TriadWriteSpec<'_>) -> Result<StagedTriadPaths, Str
         version,
         root_digest_sha384,
         raw_bytes,
+        raw_mode,
         manifest_bytes,
         sig,
         delegation_bytes,
@@ -4223,21 +4348,54 @@ fn write_triad_atomic(spec: &TriadWriteSpec<'_>) -> Result<StagedTriadPaths, Str
     let raw_path = dest_dir.join(format!("{stem}.raw"));
     let manifest_path = dest_dir.join(format!("{stem}.manifest.json"));
     let sig_path = dest_dir.join(format!("{stem}.sig.json"));
+    let del_path = dest_dir.join(format!("{stem}.delegation.json"));
     let sig_bytes = serde_json::to_vec_pretty(sig)
         .map_err(|e| format!("cannot encode dual signature JSON: {e}"))?;
 
-    // Write companion metadata/signatures BEFORE publishing `.raw` so concurrent readers never
-    // observe an unverified `.raw` missing its sibling signature triad.
-    write_file_atomic_0644(&manifest_path, manifest_bytes)?;
-    write_file_atomic_0644(&sig_path, &sig_bytes)?;
-    let delegation_path = if let Some(del) = delegation_bytes {
-        let dp = dest_dir.join(format!("{stem}.delegation.json"));
-        write_file_atomic_0644(&dp, del)?;
-        Some(dp.to_string_lossy().into_owned())
-    } else {
-        None
+    let is_replacement = match fs::symlink_metadata(&raw_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite symlink or non-regular file '{}'",
+                    raw_path.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot stat '{}': {e}", raw_path.display())),
     };
-    write_file_atomic_0644(&raw_path, raw_bytes)?;
+
+    // Phase 4 R3 (R2-M28): On same-version replacement, install `.raw` BEFORE overwriting
+    // `.manifest.json`/`.sig.json` so an I/O error writing the payload never leaves a mixed
+    // new-metadata + old-archive triad on disk, and remove any stale `.delegation.json`.
+    // On fresh creation, install companion metadata/signatures BEFORE publishing `.raw`.
+    let delegation_path = if is_replacement {
+        write_file_atomic_mode(&raw_path, raw_bytes, raw_mode)?;
+        write_file_atomic_mode(&manifest_path, manifest_bytes, 0o644)?;
+        write_file_atomic_mode(&sig_path, &sig_bytes, 0o644)?;
+        if let Some(del) = delegation_bytes {
+            write_file_atomic_mode(&del_path, del, 0o644)?;
+            Some(del_path.to_string_lossy().into_owned())
+        } else {
+            let mut cleaned = Vec::new();
+            let _ = unlink_regular_nofollow(&del_path, &mut cleaned)?;
+            None
+        }
+    } else {
+        write_file_atomic_mode(&manifest_path, manifest_bytes, 0o644)?;
+        write_file_atomic_mode(&sig_path, &sig_bytes, 0o644)?;
+        let dp = if let Some(del) = delegation_bytes {
+            write_file_atomic_mode(&del_path, del, 0o644)?;
+            Some(del_path.to_string_lossy().into_owned())
+        } else {
+            let mut cleaned = Vec::new();
+            let _ = unlink_regular_nofollow(&del_path, &mut cleaned)?;
+            None
+        };
+        write_file_atomic_mode(&raw_path, raw_bytes, raw_mode)?;
+        dp
+    };
 
     Ok(StagedTriadPaths {
         class: class.as_str().to_string(),
@@ -4801,11 +4959,11 @@ fn validate_and_prepare_extension_entries(
     Ok((parsed, true))
 }
 
-fn verify_cowpack_extension_contents(
+fn verify_cowpack_extension_contents_inner(
     raw_bytes: &[u8],
     class: DdiKind,
     slug: &str,
-) -> Result<ExtensionRelease, String> {
+) -> Result<(ExtensionRelease, bool), String> {
     let ext_class = extension_class_of(class)?;
     let expected_rel_abs = ext_class.release_file_path(slug);
     let expected_rel_dir = ext_parent(&expected_rel_abs).to_string();
@@ -4825,6 +4983,7 @@ fn verify_cowpack_extension_contents(
     let mut found_release: Option<Vec<u8>> = None;
     let limits = CowPackLimits::default();
     let mut seen_inodes: u64 = 1;
+    let mut has_restricted_entry = false;
 
     while let Some((dir_handle, prefix, depth)) = stack.pop() {
         let mut dirents = futures::executor::block_on(cowfs_fs.read_dir(&cred, &dir_handle))
@@ -4856,6 +5015,13 @@ fn verify_cowpack_extension_contents(
                     "archive contains forbidden setuid/setgid mode bits (0o{:04o}) at '{abs}'",
                     meta.mode & 0o7777
                 ));
+            }
+            if !matches!(
+                meta.file_type,
+                AbiFileType::Symlink | AbiFileType::CharDevice
+            ) && (meta.mode & 0o077) == 0
+            {
+                has_restricted_entry = true;
             }
             let is_dir = meta.file_type == AbiFileType::Dir;
             let mut sym_target: Option<String> = None;
@@ -4970,8 +5136,18 @@ fn verify_cowpack_extension_contents(
     }
     let bytes = found_release
         .ok_or_else(|| format!("archive missing required '{expected_rel_abs}'"))?;
-    ExtensionRelease::parse_bytes(&bytes)
-        .map_err(|e| format!("invalid '{expected_rel_abs}' in archive: {e}"))
+    let rel = ExtensionRelease::parse_bytes(&bytes)
+        .map_err(|e| format!("invalid '{expected_rel_abs}' in archive: {e}"))?;
+    Ok((rel, has_restricted_entry))
+}
+
+#[cfg(test)]
+fn verify_cowpack_extension_contents(
+    raw_bytes: &[u8],
+    class: DdiKind,
+    slug: &str,
+) -> Result<ExtensionRelease, String> {
+    verify_cowpack_extension_contents_inner(raw_bytes, class, slug).map(|(rel, _)| rel)
 }
 
 fn stage_verified_cowpack_triad(
@@ -5010,9 +5186,16 @@ fn stage_verified_cowpack_triad(
             report.root, manifest.root_digest_sha384
         ));
     }
-    if matches!(manifest.kind, DdiKind::Sysext | DdiKind::Confext) {
-        let _ = verify_cowpack_extension_contents(raw_bytes, manifest.kind, &manifest.slug)?;
-    }
+    let has_restricted_entry = if matches!(manifest.kind, DdiKind::Sysext | DdiKind::Confext) {
+        verify_cowpack_extension_contents_inner(raw_bytes, manifest.kind, &manifest.slug)?.1
+    } else {
+        false
+    };
+    let raw_mode = if manifest.scope == CatalogScope::Private || has_restricted_entry {
+        0o600
+    } else {
+        0o644
+    };
     write_triad_atomic(&TriadWriteSpec {
         dest_dir,
         class: manifest.kind,
@@ -5020,6 +5203,7 @@ fn stage_verified_cowpack_triad(
         version: &manifest.version,
         root_digest_sha384: &manifest.root_digest_sha384,
         raw_bytes,
+        raw_mode,
         manifest_bytes,
         sig,
         delegation_bytes,
@@ -5201,6 +5385,15 @@ fn build_and_stage_cowpack_from_entries(
         serde_json::to_string(&manifest).map_err(|e| format!("cannot encode manifest: {e}"))?;
     let dual_sig = sign_catalog_manifest_dual(&manifest_json, &loaded.bundle)?;
 
+    let has_restricted_entry = entries.iter().any(|e| {
+        !matches!(e.kind, CowPackEntryKind::Symlink(_) | CowPackEntryKind::Whiteout)
+            && (e.mode & 0o077) == 0
+    });
+    let raw_mode = if scope == CatalogScope::Private || has_restricted_entry {
+        0o600
+    } else {
+        0o644
+    };
     let dest_dir = resolve_vpick_dest_dir(class, name, out_dir)?;
     let staged = write_triad_atomic(&TriadWriteSpec {
         dest_dir: &dest_dir,
@@ -5209,6 +5402,7 @@ fn build_and_stage_cowpack_from_entries(
         version,
         root_digest_sha384: &root_digest_sha384,
         raw_bytes: &raw_bytes,
+        raw_mode,
         manifest_bytes: manifest_json.as_bytes(),
         sig: &dual_sig,
         delegation_bytes: delegation_bytes.as_deref(),
@@ -5774,18 +5968,22 @@ fn remove_triad_for_raw(raw_path: &Path, removed: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
-fn remove_local_image_with<F, H>(
+#[allow(clippy::too_many_arguments)]
+fn remove_local_image_with<F, H, R>(
     class: DdiKind,
     name: &str,
     version: Option<&str>,
     all: bool,
     store_dir: &Path,
+    managed_home: bool,
     mut query_ext_status: F,
     mut query_homed_list: H,
+    mut remove_homed: R,
 ) -> Result<(Vec<String>, bool), String>
 where
     F: FnMut(ExtensionClass) -> io::Result<ExtStatusResp>,
     H: FnMut() -> io::Result<HomedListResp>,
+    R: FnMut(&HomedRemoveReq) -> io::Result<HomedRemoveResp>,
 {
     if version.is_some() && all {
         return Err("--version and --all are mutually exclusive".into());
@@ -5837,9 +6035,36 @@ where
         }
     }
 
-    // Phase 4 R2 H12: for `--class=home`, query `/dev/homed-ctl` (`HOMED_IOC_LIST`) fail-closed
-    // before unlinking `/home/<user>.home` so an actively mounted LUKS2 home is never deleted
-    // underneath a live `dm-crypt` mapping.
+    // Phase 4 R3 (R2-M36): For managed `--class=home` (default `/home`), route removal atomically
+    // through `HOMED_IOC_REMOVE` under the kernel's `op_lock` (no `HOMED_IOC_LIST` + `unlink`
+    // race window). For non-default `--dir <DIR>`, fail closed against `HOMED_IOC_LIST` before
+    // unlinking the staging image.
+    if class == DdiKind::Home && managed_home {
+        let resp = remove_homed(&HomedRemoveReq {
+            user_name: name.to_owned(),
+            purge_storage: true,
+        })
+        .map_err(|e| {
+            if os_posix::errno_of(&e) == Some(Errno::EBUSY) || e.to_string().contains("EBUSY") {
+                format!(
+                    "EBUSY: home '{}' is currently active/mounted; run 'homectl deactivate {}' first ({e})",
+                    name, name
+                )
+            } else {
+                format!(
+                    "cannot remove managed home '{}' via /dev/homed-ctl (failing closed): {e}",
+                    name
+                )
+            }
+        })?;
+        let removed = if resp.removed_storage {
+            vec![store_dir.join(format!("{name}.home")).to_string_lossy().into_owned()]
+        } else {
+            vec![format!("homed:{name}")]
+        };
+        return Ok((removed, false));
+    }
+
     if class == DdiKind::Home {
         let listed = query_homed_list().map_err(|e| {
             format!(
@@ -6056,14 +6281,18 @@ fn cmd_remove(args: &[String], as_json: bool) -> Result<String, String> {
             .as_deref()
             .unwrap_or_else(|| default_writable_store_dir(class)),
     );
+    let managed_home = class == DdiKind::Home
+        && (custom_dir.is_none() || store_dir == Path::new(default_writable_store_dir(DdiKind::Home)));
     let (removed_files, removed_vdir) = remove_local_image_with(
         class,
         name,
         version.as_deref(),
         all,
         &store_dir,
+        managed_home,
         os_utilities::sysext::query_status,
         || OsHomedBackend::new().list(&HomedListReq {}),
+        |req| OsHomedBackend::new().remove(req),
     )?;
 
     if as_json {
@@ -6354,55 +6583,92 @@ mod tests {
         let spoof_ml = URL_SAFE_NO_PAD.encode(&wpks.ml_dsa_87_pk);
         let spoof_slh = URL_SAFE_NO_PAD.encode(&wpks.slh_dsa_sha2_256s_pk);
 
+        let item_body = json!({
+            "item": {
+                "id": "ddi:acme:my-rootfs:1.0.0",
+                "publisher": "org:acme",
+                "scope": "org",
+                "kind": "rootfs",
+                "slug": "my-rootfs",
+                "version": "1.0.0",
+                "publisher_org_id": "org:acme",
+                "publisher_key_id": "pk-acme-1",
+                "key_epoch": 2,
+                "root_digest_sha384": root_hex,
+                "encryption_mode": "encrypted",
+                "tenant": null,
+                "volume_id": null,
+                "oci_ref": null,
+                "manifest_json": manifest_json,
+                "mldsa_sig_b64": mldsa_b64,
+                "slh_sig_b64": slh_b64,
+                // Spoofed attacker pubkeys embedded in catalog metadata MUST be ignored:
+                "ml_dsa_87_pk_b64": spoof_ml,
+                "slh_dsa_sha2_256s_pk_b64": spoof_slh,
+                "revoked_at": null,
+            }
+        });
+        let pins_body = json!({
+            "pins": [{
+                "publisher_key_id": "pk-acme-1",
+                "subject_org_id": "org:acme",
+                "ml_dsa_87_pk_b64": good_pin_ml,
+                "slh_dsa_sha2_256s_pk_b64": good_pin_slh,
+                "revoked_at": null
+            }]
+        });
         let pulled = with_mock(
-            move |method, path, _body| match (method, path) {
-                ("GET", p) if p.starts_with("/api/cloud/catalog/") => Ok(CloudApiIoctlResp {
-                    status: 200,
-                    body: json!({
-                        "item": {
-                            "id": "ddi:acme:my-rootfs:1.0.0",
-                            "publisher": "org:acme",
-                            "scope": "org",
-                            "kind": "rootfs",
-                            "slug": "my-rootfs",
-                            "version": "1.0.0",
-                            "publisher_org_id": "org:acme",
-                            "publisher_key_id": "pk-acme-1",
-                            "key_epoch": 2,
-                            "root_digest_sha384": root_hex,
-                            "encryption_mode": "encrypted",
-                            "tenant": null,
-                            "volume_id": null,
-                            "oci_ref": null,
-                            "manifest_json": manifest_json,
-                            "mldsa_sig_b64": mldsa_b64,
-                            "slh_sig_b64": slh_b64,
-                            // Spoofed attacker pubkeys embedded in catalog metadata MUST be ignored:
-                            "ml_dsa_87_pk_b64": spoof_ml,
-                            "slh_dsa_sha2_256s_pk_b64": spoof_slh,
-                            "revoked_at": null,
-                        }
+            {
+                let item_body = item_body.clone();
+                let pins_body = pins_body.clone();
+                move |method, path, _body| match (method, path) {
+                    ("GET", p) if p.starts_with("/api/cloud/catalog/") => Ok(CloudApiIoctlResp {
+                        status: 200,
+                        body: item_body.clone(),
                     }),
-                }),
-                ("GET", "/api/cloud/trust/publisher-pins") => Ok(CloudApiIoctlResp {
-                    status: 200,
-                    body: json!({
-                        "pins": [{
-                            "publisher_key_id": "pk-acme-1",
-                            "subject_org_id": "org:acme",
-                            "ml_dsa_87_pk_b64": good_pin_ml,
-                            "slh_dsa_sha2_256s_pk_b64": good_pin_slh,
-                            "revoked_at": null
-                        }]
+                    ("GET", "/api/cloud/trust/publisher-pins") => Ok(CloudApiIoctlResp {
+                        status: 200,
+                        body: pins_body.clone(),
                     }),
-                }),
-                _ => Err(format!("unexpected call {method} {path}")),
+                    _ => Err(format!("unexpected call {method} {path}")),
+                }
             },
             || run_inner(&sv(&["pull-oci", "ddi:acme:my-rootfs:1.0.0", "--verify-pins", "--json"])),
         )
         .unwrap();
         let pv: Value = serde_json::from_str(&pulled).unwrap();
         assert_eq!(pv["verified"], true);
+
+        // R2-M31: `pull-oci --class=<CLASS>` without `--raw-file` and without `archive_b64`
+        // MUST fail non-zero instead of exiting 0 with `"staged": null`.
+        let (m31_err, m31_code) = with_mock(
+            move |method, path, _body| match (method, path) {
+                ("GET", p) if p.starts_with("/api/cloud/catalog/") => Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: item_body.clone(),
+                }),
+                ("GET", "/api/cloud/trust/publisher-pins") => Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: pins_body.clone(),
+                }),
+                _ => Err(format!("unexpected call {method} {path}")),
+            },
+            || {
+                run_inner(&sv(&[
+                    "pull-oci",
+                    "ddi:acme:my-rootfs:1.0.0",
+                    "--verify-pins",
+                    "--class=rootfs",
+                    "--json",
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert_ne!(m31_code, 0);
+        assert!(
+            m31_err.contains("archive_b64"),
+            "R2-M31 expected archive_b64 error, got: {m31_err}"
+        );
 
         // EACCES from /dev/cloud-ctl surfaces clear sudo hint.
         let (eacces_err, _) = with_mock(
@@ -9290,6 +9556,7 @@ mod tests {
         assert_eq!(listed[2].name, "alice");
 
         let no_homed = || Ok(HomedListResp::default());
+        let no_homed_rm = |_: &HomedRemoveReq| -> io::Result<HomedRemoveResp> { unreachable!() };
 
         // remove rejects path traversal.
         assert!(
@@ -9299,8 +9566,10 @@ mod tests {
                 None,
                 true,
                 &store,
+                false,
                 |_| unreachable!(),
                 no_homed,
+                no_homed_rm,
             )
             .is_err()
         );
@@ -9312,6 +9581,7 @@ mod tests {
             Some("2.0.0"),
             false,
             &store,
+            false,
             |cls| {
                 Ok(ExtStatusResp {
                     class: cls,
@@ -9333,6 +9603,7 @@ mod tests {
                 })
             },
             no_homed,
+            no_homed_rm,
         )
         .unwrap_err();
         assert!(busy_err.contains("EBUSY"), "busy_err={busy_err}");
@@ -9355,8 +9626,10 @@ mod tests {
                 None,
                 false,
                 &store,
+                false,
                 unmerged_status,
                 no_homed,
+                no_homed_rm,
             )
             .is_err()
         );
@@ -9368,8 +9641,10 @@ mod tests {
             Some("1.0.0"),
             false,
             &store,
+            false,
             unmerged_status,
             no_homed,
+            no_homed_rm,
         )
         .unwrap();
         assert_eq!(rem1.len(), 3);
@@ -9383,8 +9658,10 @@ mod tests {
             None,
             true,
             &store,
+            false,
             unmerged_status,
             no_homed,
+            no_homed_rm,
         )
         .unwrap();
         assert_eq!(rem2.len(), 3);
@@ -9398,8 +9675,10 @@ mod tests {
             Some("1.0.0"),
             false,
             &det_dir,
+            false,
             unmerged_status,
             no_homed,
+            no_homed_rm,
         )
         .unwrap();
         assert_eq!(rem_flat.len(), 3);
@@ -9506,7 +9785,10 @@ mod tests {
                     xattrs: BTreeMap::new(),
                 },
             ],
-            &CowPackOptions::default(),
+            &CowPackOptions {
+                allow_setid_bits: true,
+                ..CowPackOptions::default()
+            },
         )
         .unwrap();
         let suid_err =
@@ -9817,19 +10099,21 @@ mod tests {
             signer_key_id: "0".repeat(96),
         };
 
-        // 1. Active home -> EBUSY, file untouched!
+        // 1. Custom `--dir` non-managed home: Active home -> EBUSY, file untouched!
         let err_busy = remove_local_image_with(
             DdiKind::Home,
             "alice",
             None,
             false,
             &root,
+            false,
             |_| unreachable!(),
             || {
                 Ok(HomedListResp {
                     users: vec![make_summary(HomedUserState::Active)],
                 })
             },
+            |_| unreachable!(),
         )
         .unwrap_err();
         assert!(err_busy.contains("EBUSY"), "err_busy={err_busy}");
@@ -9842,30 +10126,308 @@ mod tests {
             None,
             false,
             &root,
+            false,
             |_| unreachable!(),
             || Err(io::Error::new(io::ErrorKind::PermissionDenied, "EACCES")),
+            |_| unreachable!(),
         )
         .unwrap_err();
         assert!(err_ctl.contains("failing closed"), "err_ctl={err_ctl}");
         assert!(home_file.exists(), "home image must not be unlinked on ctl error");
 
-        // 3. Inactive home -> succeeds and unlinks `/home/alice.home`!
+        // 3. Managed `/home` (R2-M36): routes atomically through `HOMED_IOC_REMOVE` without
+        //    calling `HOMED_IOC_LIST` or direct `unlink`.
+        let mut saw_remove_req: Option<HomedRemoveReq> = None;
+        let err_managed_busy = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            Path::new("/home"),
+            true,
+            |_| unreachable!(),
+            || unreachable!("managed home removal must not do list-then-unlink"),
+            |_| Err(io::Error::other("EBUSY: active")),
+        )
+        .unwrap_err();
+        assert!(err_managed_busy.contains("EBUSY"), "err={err_managed_busy}");
+
+        let (managed_removed, _) = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            Path::new("/home"),
+            true,
+            |_| unreachable!(),
+            || unreachable!("managed home removal must not do list-then-unlink"),
+            |req| {
+                saw_remove_req = Some(req.clone());
+                Ok(HomedRemoveResp {
+                    user_name: req.user_name.clone(),
+                    removed_storage: true,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saw_remove_req,
+            Some(HomedRemoveReq {
+                user_name: "alice".into(),
+                purge_storage: true,
+            })
+        );
+        assert_eq!(managed_removed, vec!["/home/alice.home".to_string()]);
+
+        // 4. Custom `--dir` inactive home -> succeeds and unlinks `<dir>/alice.home`!
         let (removed, _) = remove_local_image_with(
             DdiKind::Home,
             "alice",
             None,
             false,
             &root,
+            false,
             |_| unreachable!(),
             || {
                 Ok(HomedListResp {
                     users: vec![make_summary(HomedUserState::Inactive)],
                 })
             },
+            |_| unreachable!(),
         )
         .unwrap();
         assert_eq!(removed.len(), 1);
         assert!(!home_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_h16_m27_m28_m31_m34_hardening() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "os-importctl-r3-{}",
+            random_hex_8().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (bundle_path, _mldsa_pk_b64, _slh_pk_b64) = write_test_publisher_bundle(&root);
+
+        // 1. R2-H16: Pre-existing 0o700 `--out` dir keeps 0o700 (never chmodded to 0o755), and
+        //    private scope / 0o600-containing archives produce 0o600 `.raw` while org public-mode
+        //    archives produce 0o644 `.raw`.
+        let priv_out = root.join("priv-out");
+        fs::create_dir(&priv_out).unwrap();
+        fs::set_permissions(&priv_out, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let src_sec = root.join("src-sec");
+        fs::create_dir_all(src_sec.join("etc/keys")).unwrap();
+        fs::write(src_sec.join("etc/keys/disk.key"), b"secret-key-material").unwrap();
+        fs::set_permissions(
+            src_sec.join("etc/keys/disk.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        run_inner(&sv(&[
+            "build-confext",
+            src_sec.to_str().unwrap(),
+            "--name",
+            "secbox",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            priv_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&priv_out).unwrap().permissions().mode() & 0o7777,
+            0o700,
+            "R2-H16: pre-existing 0o700 --out dir must not be widened to 0o755"
+        );
+        assert_eq!(
+            fs::symlink_metadata(priv_out.join("secbox_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R2-H16: archive containing 0o600 secret file must be written 0o600"
+        );
+
+        // Private scope with 0o644 contents still writes `.raw` as 0o600.
+        let src_pub = root.join("src-pub");
+        fs::create_dir_all(src_pub.join("etc/app")).unwrap();
+        fs::write(src_pub.join("etc/app/a.conf"), b"k=v\n").unwrap();
+        fs::set_permissions(
+            src_pub.join("etc/app/a.conf"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let priv_scope_out = root.join("priv-scope-out");
+        run_inner(&sv(&[
+            "build-confext",
+            src_pub.to_str().unwrap(),
+            "--name",
+            "privext",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "private",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            priv_scope_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(priv_scope_out.join("privext_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R2-H16: --scope private .raw must be 0o600"
+        );
+
+        // Org scope with only world-readable files writes `.raw` as 0o644.
+        let org_out = root.join("org-out");
+        run_inner(&sv(&[
+            "build-confext",
+            src_pub.to_str().unwrap(),
+            "--name",
+            "orgext",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            org_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(org_out.join("orgext_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+
+        // 2. R2-M28: Same-version replacement cleans stale `.delegation.json`.
+        let stale_del = org_out.join("orgext_1.0.0.delegation.json");
+        fs::write(&stale_del, b"{\"stale\":true}").unwrap();
+        assert!(stale_del.exists());
+        run_inner(&sv(&[
+            "build-confext",
+            src_pub.to_str().unwrap(),
+            "--name",
+            "orgext",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            org_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert!(
+            !stale_del.exists(),
+            "R2-M28: stale .delegation.json must be removed on same-version replacement"
+        );
+
+        // 3. R2-M27: `.wh..wh..opq` appearing AFTER same-layer entries preserves those entries,
+        //    and Rootfs/Boot tars allow whiteouts (extension-only check scoped to Sysext/Confext).
+        let mut opq_after_tar = Vec::new();
+        write_ustar_entry(&mut opq_after_tar, "etc/app/", &[], 0o755, b'5');
+        write_ustar_entry(&mut opq_after_tar, "etc/app/first.conf", b"keep=1\n", 0o644, b'0');
+        write_ustar_entry(&mut opq_after_tar, "etc/app/.wh..wh..opq", &[], 0o644, b'0');
+        write_ustar_entry(&mut opq_after_tar, "etc/app/second.conf", b"keep=2\n", 0o644, b'0');
+        opq_after_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let opq_entries = tar_ext::read_extension_tar_entries(
+            &opq_after_tar,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            opq_entries.iter().any(|e| e.path == "etc/app/first.conf"),
+            "R2-M27: same-layer file before .wh..wh..opq must be preserved"
+        );
+        assert!(
+            opq_entries.iter().any(|e| e.path == "etc/app/second.conf"),
+            "R2-M27: same-layer file after .wh..wh..opq must be preserved"
+        );
+        let app_dir = opq_entries.iter().find(|e| e.path == "etc/app").unwrap();
+        assert_eq!(
+            app_dir.xattrs.get("trusted.overlay.opaque").map(Vec::as_slice),
+            Some(&b"y"[..])
+        );
+
+        let mut rootfs_wh_tar = Vec::new();
+        write_ustar_entry(&mut rootfs_wh_tar, "var/cache/", &[], 0o755, b'5');
+        write_ustar_entry(&mut rootfs_wh_tar, "var/cache/.wh.old", &[], 0o644, b'0');
+        write_ustar_entry(&mut rootfs_wh_tar, "var/cache/.wh..wh..opq", &[], 0o644, b'0');
+        rootfs_wh_tar.extend(std::iter::repeat_n(0u8, 1024));
+        for kind in [DdiKind::Rootfs, DdiKind::Boot] {
+            let entries = tar_ext::read_extension_tar_entries(
+                &rootfs_wh_tar,
+                kind,
+                &OciTarImportOptions::default(),
+                &CowPackLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.path == "var/cache/old" && matches!(e.kind, CowPackEntryKind::Whiteout)),
+                "R2-M27: {kind:?} whiteouts must not be rejected by extension-only root check"
+            );
+        }
+
+        // 4. R2-M34: Crafted PAX record length causing `pos + rec_len` overflow fails cleanly
+        //    without panicking.
+        let mut overflow_tar = Vec::new();
+        let pax_payload = format!("6 a=b\n{} c=d\n", usize::MAX);
+        write_ustar_entry(
+            &mut overflow_tar,
+            "PaxHeader",
+            pax_payload.as_bytes(),
+            0o644,
+            b'x',
+        );
+        overflow_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let pax_err = tar_ext::read_extension_tar_entries(
+            &overflow_tar,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            pax_err.contains("PAX record length out of bounds"),
+            "R2-M34: unexpected pax_err={pax_err}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

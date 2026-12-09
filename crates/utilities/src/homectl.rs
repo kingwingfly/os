@@ -45,7 +45,7 @@ use std::fs;
 use std::io::{self, BufRead, Read as _};
 #[cfg(not(target_os = "wasi"))]
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -106,7 +106,7 @@ Commands:
   passwd [USER] [--signer-key <FILE>]
       [--old-password-file <FILE>] [--new-password-file <FILE> | --password-file <FILE> | --password-stdin]
       [--pbkdf-memory <47104..=262144>] [--pbkdf-force-iterations <1..=10>]
-      [--pbkdf-parallel <1..=4>] [--json]
+      [--pbkdf-parallel <1..=4>] [--json]  (requires root; run via 'sudo homectl passwd <USER>')
   update <USER> [--signer-key <FILE>] [--shell <PATH>] [--real-name <TEXT>]
       [--member-of <GROUP>]... [--clear-groups] [--env KEY=VAL]... [--clear-env]
       [--quota-bytes <N>] [--pqc-pubkey <B64URL>] [--json]
@@ -569,12 +569,10 @@ fn check_output_target(path: &Path, force: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Result<(), String> {
+fn stage_temp_file(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf, String> {
     let path_str = path
         .to_str()
         .ok_or_else(|| "path must be valid UTF-8".to_string())?;
-    check_output_target(path, force)?;
-
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -634,11 +632,38 @@ fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Resul
         drop(file);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("cannot atomically install '{path_str}': {e}"));
+    Ok(tmp_path)
+}
+
+fn install_staged_file(tmp_path: &Path, path: &Path, force: bool) -> Result<(), String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "path must be valid UTF-8".to_string())?;
+    if force {
+        if let Err(e) = fs::rename(tmp_path, path) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!("cannot atomically install '{path_str}': {e}"));
+        }
+        return Ok(());
     }
-    Ok(())
+    // Phase 4 R3 (R2-M29): Use atomic `hard_link` (NOREPLACE) when `!force` so a concurrent
+    // writer cannot be silently overwritten between `check_output_target` and install.
+    match fs::hard_link(tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path);
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Err(format!(
+                    "'{path_str}' already exists (pass --force to overwrite)"
+                ))
+            } else {
+                Err(format!("cannot atomically install '{path_str}': {e}"))
+            }
+        }
+    }
 }
 
 /// Generate a fresh `ML-DSA-87` `homed` signer keypair, writing the `0600` private seed file at
@@ -668,9 +693,60 @@ pub fn generate_signer_key_files(
         .map_err(|e| format!("cannot encode public signer key: {e}"))?
         + "\n";
 
-    write_file_atomic(out_path, private_doc.as_bytes(), 0o600, force)?;
+    // Stage BOTH temporary files before publishing either target so directory/write errors never
+    // leave a half-installed keypair.
+    let tmp_priv = stage_temp_file(out_path, private_doc.as_bytes(), 0o600)?;
     private_doc.zeroize();
-    write_file_atomic(pub_path, pub_json.as_bytes(), 0o644, force)?;
+    let tmp_pub = match stage_temp_file(pub_path, pub_json.as_bytes(), 0o644) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_priv);
+            return Err(e);
+        }
+    };
+
+    // If `--force` is replacing an existing private key, keep a temporary backup hard link so we
+    // can restore the prior private key if installing `pub_path` fails.
+    let backup_priv = if force && fs::symlink_metadata(out_path).is_ok() {
+        let mut rand_suffix = [0u8; 8];
+        getrandom::fill(&mut rand_suffix).map_err(|e| {
+            let _ = fs::remove_file(&tmp_priv);
+            let _ = fs::remove_file(&tmp_pub);
+            format!("CSPRNG unavailable: {e}")
+        })?;
+        let fname = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("key");
+        let bak = out_path.with_file_name(format!(".{fname}.bak.{}", encode_hex_lower(&rand_suffix)));
+        match fs::hard_link(out_path, &bak) {
+            Ok(()) => Some(bak),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = install_staged_file(&tmp_priv, out_path, force) {
+        let _ = fs::remove_file(&tmp_pub);
+        if let Some(ref bak) = backup_priv {
+            let _ = fs::remove_file(bak);
+        }
+        return Err(e);
+    }
+    if let Err(e) = install_staged_file(&tmp_pub, pub_path, force) {
+        // Phase 4 R3 (R2-M29): Roll back the newly installed private half when publishing the
+        // public half fails so the private key is never left orphaned without its public record.
+        if let Some(ref bak) = backup_priv {
+            let _ = fs::rename(bak, out_path);
+        } else {
+            let _ = fs::remove_file(out_path);
+        }
+        return Err(e);
+    }
+    if let Some(ref bak) = backup_priv {
+        let _ = fs::remove_file(bak);
+    }
     Ok(pub_record)
 }
 
@@ -1883,23 +1959,18 @@ fn cmd_passwd(
         return Err((format!("invalid or reserved homed username '{user_name}'"), 2));
     }
 
-    // Phase 4 R2 B4: non-root callers MUST NEVER attempt to read root-only 0600
-    // `/var/lib/systemd/home/local.private`; require explicit `--signer-key <FILE>`.
-    let signer_path = if caller_uid != 0 {
-        match signer_key_path.as_deref() {
-            Some(path) => path.to_owned(),
-            None => {
-                return Err((
-                    format!(
-                        "non-root 'homectl passwd' requires explicit --signer-key <FILE> (default '{DEFAULT_SIGNER_KEY_PATH}' is root-only 0600); pass --signer-key <FILE> or run via 'sudo homectl passwd {user_name}'"
-                    ),
-                    1,
-                ));
-            }
-        }
-    } else {
-        resolve_signer_key_path(signer_key_path.as_deref()).map_err(|e| (e, 1))?
-    };
+    // Phase 4 R3 (R2-H2): `HOMED_IOC_PASSWD` requires root (`uid == 0`), matching
+    // `create`/`update`/`remove`/`activate`/`deactivate` and `/dev/homed-ctl` `0o644`, so
+    // unprivileged users never need access to a host-trusted ML-DSA-87 signing key.
+    if caller_uid != 0 {
+        return Err((
+            format!(
+                "passwd: root privileges required (homed records must be signed by a host-trusted ML-DSA-87 key; run 'sudo homectl passwd {user_name}')"
+            ),
+            1,
+        ));
+    }
+    let signer_path = resolve_signer_key_path(signer_key_path.as_deref()).map_err(|e| (e, 1))?;
     let signer = load_signer_key(Path::new(&signer_path)).map_err(|e| (e, 1))?;
 
     let current = backend
@@ -2987,11 +3058,11 @@ mod tests {
     }
 
     #[test]
-    fn b4_non_root_passwd_requires_explicit_signer_key_and_succeeds_with_one() {
-        let dir = temp_dir("os-homectl-b4");
+    fn r2_h2_passwd_requires_root_even_with_signer_key() {
+        let dir = temp_dir("os-homectl-r2-h2");
         let priv_path = dir.join("user-signer.private");
         let pub_path = dir.join("user-signer.pub.json");
-        generate_signer_key_files(&priv_path, &pub_path, Some("b4".into()), false).unwrap();
+        generate_signer_key_files(&priv_path, &pub_path, Some("r2-h2".into()), false).unwrap();
 
         let signer = load_signer_key(&priv_path).unwrap();
         let phc = hash_password_argon2id_random(
@@ -3038,20 +3109,28 @@ mod tests {
         mock.stored = Some(signed);
         mock.stdin_pair = Some(("old-secret-123".into(), "new-secret-456".into()));
 
-        // Without --signer-key, non-root `homectl passwd` MUST fail clearly without trying
-        // to open root-only `/var/lib/systemd/home/local.private`.
-        let (_, errs, code) = run_with(&s(&["passwd", "--password-stdin"]), &mut mock);
-        assert_eq!(code, 1);
-        assert!(
-            errs[0].contains("--signer-key") && errs[0].contains("non-root"),
-            "unexpected error: {errs:?}"
-        );
-        assert!(mock.last_passwd.is_none());
+        // Non-root `homectl passwd` MUST fail both with and without `--signer-key`.
+        for extra in [&[][..], &["--signer-key", priv_path.to_str().unwrap()][..]] {
+            let mut argv = vec!["passwd"];
+            argv.extend_from_slice(extra);
+            argv.push("--password-stdin");
+            let (_, errs, code) = run_with(&s(&argv), &mut mock);
+            assert_eq!(code, 1);
+            assert!(
+                errs[0].contains("root privileges required")
+                    && errs[0].contains("sudo homectl passwd alice"),
+                "unexpected error: {errs:?}"
+            );
+            assert!(mock.last_passwd.is_none());
+        }
 
-        // With explicit --signer-key, non-root self-service passwd succeeds cleanly!
+        // Root (`uid == 0`) succeeds cleanly with the host signer key.
+        mock.caller = "root".into();
+        mock.caller_uid = 0;
         let (_, ok_errs, ok_code) = run_with(
             &s(&[
                 "passwd",
+                "alice",
                 "--signer-key",
                 priv_path.to_str().unwrap(),
                 "--password-stdin",
@@ -3069,6 +3148,28 @@ mod tests {
         let pw_req = mock.last_passwd.as_ref().expect("passwd ioctl issued");
         assert_eq!(pw_req.user_name, "alice");
         assert_eq!(pw_req.signed_record.record.revision, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_m29_install_staged_file_is_atomic_noreplace_and_keygen_rolls_back_on_pub_failure() {
+        let dir = temp_dir("os-homectl-r2-m29");
+        let existing = dir.join("existing.key");
+        fs::write(&existing, b"keep-me").unwrap();
+        let staged = stage_temp_file(&existing, b"overwrite-attempt", 0o600).unwrap();
+        let err = install_staged_file(&staged, &existing, false).unwrap_err();
+        assert!(err.contains("already exists"), "err={err}");
+        assert!(!staged.exists(), "staged temp must be cleaned up on collision");
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // When `pub_path` parent is a regular file (staging fails), `out_path` must not be left behind.
+        let blocking_file = dir.join("not-a-dir");
+        fs::write(&blocking_file, b"blocker").unwrap();
+        let out_priv = dir.join("new.private");
+        let bad_pub = blocking_file.join("new.pub.json");
+        assert!(generate_signer_key_files(&out_priv, &bad_pub, None, false).is_err());
+        assert!(!out_priv.exists(), "private key must not exist when pub staging fails");
 
         let _ = fs::remove_dir_all(&dir);
     }
