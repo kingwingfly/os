@@ -3160,14 +3160,14 @@ impl Kernel {
                             ));
                         }
                         let size = req.image_size_bytes.unwrap_or(DEFAULT_HOMED_IMAGE_BYTES);
-                        create_luks2_home_image(
+                        Box::pin(create_luks2_home_image(
                             vfs,
                             &dm_reg,
                             &req.signed_record,
                             pw,
                             luks_uuid,
                             size,
-                        )
+                        ))
                         .await?;
                     }
                     HomedStorage::CowfsCloud { volume_id, .. } => {
@@ -3226,7 +3226,7 @@ impl Kernel {
 
                 let summary = if req.activate {
                     let extra_nss = self.collect_extra_namespaces(vfs);
-                    let resp = activate_homed_user_core(
+                    let resp = Box::pin(activate_homed_user_core(
                         vfs,
                         &dm_reg,
                         &homed_state,
@@ -3234,7 +3234,7 @@ impl Kernel {
                         &extra_nss,
                         &req.signed_record.record.user_name,
                         passphrase_opt.as_deref().map(Vec::as_slice),
-                    )
+                    ))
                     .await?;
                     self.notify_namespaces_changed(vfs, &extra_nss);
                     self.refresh_local_account_caches(vfs).await;
@@ -3259,7 +3259,7 @@ impl Kernel {
                     .take()
                     .map(|p| Zeroizing::new(p.into_bytes()));
                 let extra_nss = self.collect_extra_namespaces(vfs);
-                let resp = activate_homed_user_core(
+                let resp = Box::pin(activate_homed_user_core(
                     vfs,
                     &dm_reg,
                     &homed_state,
@@ -3267,7 +3267,7 @@ impl Kernel {
                     &extra_nss,
                     &req.user_name,
                     pw.as_deref().map(Vec::as_slice),
-                )
+                ))
                 .await?;
                 self.notify_namespaces_changed(vfs, &extra_nss);
                 self.refresh_local_account_caches(vfs).await;
@@ -3293,14 +3293,14 @@ impl Kernel {
                         })
                 });
                 let extra_nss = self.collect_extra_namespaces(vfs);
-                let (uid, resp) = deactivate_homed_user_with_namespaces(
+                let (uid, resp) = Box::pin(deactivate_homed_user_with_namespaces(
                     vfs,
                     &dm_reg,
                     &homed_state,
                     &extra_nss,
                     &req.user_name,
                     has_live,
-                )
+                ))
                 .await?;
                 self.notify_namespaces_changed(vfs, &extra_nss);
                 self.state

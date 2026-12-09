@@ -2198,14 +2198,16 @@ async fn apply_extension_layers(
     for (hierarchy, new_mount) in planned {
         let prev = state.borrow().overlay_backings.get(hierarchy).cloned();
         if let Err(err) =
-            atomic_swap_hierarchy_overlay(vfs, state, extra_nss, hierarchy, new_mount).await
+            Box::pin(atomic_swap_hierarchy_overlay(vfs, state, extra_nss, hierarchy, new_mount))
+                .await
         {
             for (rb_h, rb_backing) in swapped.into_iter().rev() {
                 let rb = rb_backing.map(|b| {
                     let (f, l) = hierarchy_overlay_flags(rb_h, b.ceiling_rdonly);
                     (b, f, l)
                 });
-                let _ = atomic_swap_hierarchy_overlay(vfs, state, extra_nss, rb_h, rb).await;
+                let _ =
+                    Box::pin(atomic_swap_hierarchy_overlay(vfs, state, extra_nss, rb_h, rb)).await;
             }
             return Err(err);
         }
@@ -2304,7 +2306,7 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
     let publisher_pins =
         load_effective_publisher_pins(vfs, &base_pins, esp_sha384.as_deref()).await?;
 
-    let (verified_by_name, all_candidates) = discover_and_verify_extensions_bounded(
+    let (verified_by_name, all_candidates) = Box::pin(discover_and_verify_extensions_bounded(
         vfs,
         class,
         scope,
@@ -2316,7 +2318,7 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
         true,
         MAX_EXT_DIR_ENTRIES,
         MAX_EXT_SCAN_BYTES,
-    )
+    ))
     .await;
 
     let all_verified_for_cleanup: Vec<VerifiedExtLayer> = verified_by_name
@@ -2344,7 +2346,15 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
         .filter(|c| !c.verified)
         .collect();
 
-    apply_extension_layers(vfs, state, extra_nss, class, selected, !active_infos.is_empty()).await?;
+    Box::pin(apply_extension_layers(
+        vfs,
+        state,
+        extra_nss,
+        class,
+        selected,
+        !active_infos.is_empty(),
+    ))
+    .await?;
     if scope == ExtensionScope::System {
         state.borrow_mut().stage2_merged = true;
     }
@@ -2484,7 +2494,7 @@ pub async fn auto_merge_stage2_extensions(
             continue;
         }
         let early_count = state.borrow().active_for(class).len();
-        let res = merge_or_refresh_extensions_core(
+        let res = Box::pin(merge_or_refresh_extensions_core(
             vfs,
             state,
             class,
@@ -2493,7 +2503,7 @@ pub async fn auto_merge_stage2_extensions(
             true,
             fallback_trust.clone(),
             now,
-        )
+        ))
         .await;
         match res {
             Ok((active, rejected, _)) => {
@@ -2676,14 +2686,14 @@ impl Kernel {
             }
             EXT_IOC_LIST => {
                 let req: ExtListReq = parse_strict_ext_req(&arg)?;
-                let resp = list_extensions_core(
+                let resp = Box::pin(list_extensions_core(
                     vfs,
                     &ext_state,
                     req.class,
                     caller_uid,
                     fallback_trust,
                     now,
-                )
+                ))
                 .await?;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
@@ -2691,7 +2701,7 @@ impl Kernel {
                 let req: ExtMergeReq = parse_strict_ext_req(&arg)?;
                 let extra_nss = self.collect_extra_namespaces(vfs);
                 let (active, rejected, reload_manager_requested) =
-                    merge_or_refresh_extensions_in_namespaces(
+                    Box::pin(merge_or_refresh_extensions_in_namespaces(
                         vfs,
                         &ext_state,
                         &extra_nss,
@@ -2701,7 +2711,7 @@ impl Kernel {
                         false,
                         fallback_trust,
                         now,
-                    )
+                    ))
                     .await?;
                 self.notify_namespaces_changed(vfs, &extra_nss);
                 Ok(serde_json::to_value(ExtMergeResp {
@@ -2715,9 +2725,13 @@ impl Kernel {
             EXT_IOC_UNMERGE => {
                 let req: ExtUnmergeReq = parse_strict_ext_req(&arg)?;
                 let extra_nss = self.collect_extra_namespaces(vfs);
-                let resp =
-                    unmerge_extensions_in_namespaces(vfs, &ext_state, &extra_nss, req.class)
-                        .await?;
+                let resp = Box::pin(unmerge_extensions_in_namespaces(
+                    vfs,
+                    &ext_state,
+                    &extra_nss,
+                    req.class,
+                ))
+                .await?;
                 self.notify_namespaces_changed(vfs, &extra_nss);
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
@@ -2725,7 +2739,7 @@ impl Kernel {
                 let req: ExtRefreshReq = parse_strict_ext_req(&arg)?;
                 let extra_nss = self.collect_extra_namespaces(vfs);
                 let (active, rejected, reload_manager_requested) =
-                    merge_or_refresh_extensions_in_namespaces(
+                    Box::pin(merge_or_refresh_extensions_in_namespaces(
                         vfs,
                         &ext_state,
                         &extra_nss,
@@ -2735,7 +2749,7 @@ impl Kernel {
                         true,
                         fallback_trust,
                         now,
-                    )
+                    ))
                     .await?;
                 self.notify_namespaces_changed(vfs, &extra_nss);
                 Ok(serde_json::to_value(ExtRefreshResp {

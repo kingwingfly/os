@@ -4318,7 +4318,7 @@ impl Kernel {
         let result = self
             .with_page_scope(
                 false,
-                self.boot_selected_root(store, boot_profile_json, opts_json, &mut attempt),
+                Box::pin(self.boot_selected_root(store, boot_profile_json, opts_json, &mut attempt)),
             )
             .await;
         if let Err(e) = attempt.cleanup(self).await {
