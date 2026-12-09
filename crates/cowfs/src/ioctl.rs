@@ -632,21 +632,26 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         readers?;
                         return Err(Errno::EEXIST);
                     }
+                    // INTEGRATION SEAM (P4-A): pass `req.role.as_deref()` once
+                    // `abi::volume::CowfsMkfsReq` gains `role` from `p4-a-abi-image`.
                     let (new_head, initial_nodes) =
-                        CowFs::<H, P>::build_initial_volume_nodes_with_label(
+                        CowFs::<H, P>::build_initial_volume_nodes_with_role(
                             target_vol.clone(),
                             0,
                             0,
                             0o755,
                             now,
                             req.label.as_deref(),
+                            None,
                         )?;
                     self.head_store
                         .reformat_volume_with_lease(lease, &new_head, &initial_nodes)
                         .await?
                 }
                 Err(Errno::ENOENT) => {
-                    CowFs::format_volume_with_label(
+                    // INTEGRATION SEAM (P4-A): pass `req.role.as_deref()` once
+                    // `abi::volume::CowfsMkfsReq` gains `role` from `p4-a-abi-image`.
+                    CowFs::format_volume_with_role(
                         &*self.head_store,
                         &*self.pack_store,
                         target_vol.clone(),
@@ -655,6 +660,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         0o755,
                         now,
                         req.label.as_deref(),
+                        None,
                     )
                     .await?
                 }

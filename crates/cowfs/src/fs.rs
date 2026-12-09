@@ -42,6 +42,32 @@ pub const ROOT_INO: u64 = 1;
 pub const DEFAULT_SUBVOL: &str = "@";
 /// Maximum dirty transaction-group commit deadline while dirty (`contract.md` §2.15: 5 seconds).
 pub const DIRTY_COMMIT_DEADLINE_SECS: u64 = 5;
+/// Root-inode xattr recording an optional volume label.
+pub const XATTR_COWFS_LABEL: &str = "trusted.cowfs.label";
+/// Root-inode xattr recording the Discoverable Partition Specification (DPS) volume role
+/// (`esp`, `root`, `usr`, `var`, or `home`).
+pub const XATTR_COWFS_ROLE: &str = "trusted.cowfs.role";
+/// Root-inode xattr recording the root layout version (e.g. `"amutable-v1"`).
+pub const XATTR_COWFS_LAYOUT_VERSION: &str = "trusted.cowfs.layout_version";
+/// Root-inode xattr recording the 96-hex SHA-384 digest of the immutable base `/etc` manifest.
+pub const XATTR_COWFS_ETC_SHA384: &str = "trusted.cowfs.etc_sha384";
+/// Canonical Phase 4 amutable root layout version stamped on fresh roots.
+pub const AMUTABLE_LAYOUT_VERSION: &str = "amutable-v1";
+/// Allowed values for [`XATTR_COWFS_ROLE`] (`trusted.cowfs.role`).
+pub const VALID_COWFS_ROLES: [&str; 5] = ["esp", "root", "usr", "var", "home"];
+
+/// Returns `true` if `role` is one of the five DPS volume roles (`esp|root|usr|var|home`).
+pub fn is_valid_cowfs_role(role: &str) -> bool {
+    VALID_COWFS_ROLES.contains(&role)
+}
+
+/// Returns `true` if `hex` is a canonical 96-character lowercase hexadecimal SHA-384 digest.
+pub fn is_valid_sha384_hex(hex: &str) -> bool {
+    hex.len() == 96
+        && hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 /// Max single read/write byte count (Linux `MAX_RW_COUNT`).
 const RW_MAX: usize = 0x7fff_f000;
 
@@ -918,19 +944,26 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     }
 
     /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) with an
-    /// optional volume label xattr (`trusted.cowfs.label`) and optional Wave E
-    /// [`VolumeCryptoContext`].
-    pub fn build_initial_volume_nodes_with_crypto(
+    /// optional volume label xattr (`trusted.cowfs.label`), optional DPS role xattr
+    /// (`trusted.cowfs.role`), and optional Wave E [`VolumeCryptoContext`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_initial_volume_nodes_with_meta(
         volume: VolumeId,
         root_uid: u32,
         root_gid: u32,
         root_mode: u16,
         now: Timespec,
         label: Option<&str>,
+        role: Option<&str>,
         crypto: Option<&VolumeCryptoContext>,
     ) -> Result<(VolumeHead, InitialVolumeNodes)> {
         if let Some(lbl) = label
             && (lbl.contains('\0') || lbl.len() > 64)
+        {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(r) = role
+            && !is_valid_cowfs_role(r)
         {
             return Err(Errno::EINVAL);
         }
@@ -970,10 +1003,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             && !lbl.is_empty()
         {
             entries.push(cowtree::LeafEntry {
-                key: TreeKey::xattr_item(ROOT_INO, "trusted.cowfs.label"),
+                key: TreeKey::xattr_item(ROOT_INO, XATTR_COWFS_LABEL),
                 value: lbl.as_bytes().to_vec(),
             });
         }
+        if let Some(r) = role {
+            entries.push(cowtree::LeafEntry {
+                key: TreeKey::xattr_item(ROOT_INO, XATTR_COWFS_ROLE),
+                value: r.as_bytes().to_vec(),
+            });
+        }
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
         let leaf = Node::Leaf { entries };
         let (leaf_digest, leaf_bytes) = Self::encode_node_bytes(crypto, &leaf)?;
 
@@ -1012,6 +1052,39 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             head,
             vec![(leaf_digest, leaf_bytes), (root_digest, root_bytes)],
         ))
+    }
+
+    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) with an
+    /// optional volume label xattr (`trusted.cowfs.label`) and optional Wave E
+    /// [`VolumeCryptoContext`].
+    pub fn build_initial_volume_nodes_with_crypto(
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+        crypto: Option<&VolumeCryptoContext>,
+    ) -> Result<(VolumeHead, InitialVolumeNodes)> {
+        Self::build_initial_volume_nodes_with_meta(
+            volume, root_uid, root_gid, root_mode, now, label, None, crypto,
+        )
+    }
+
+    /// Build initial empty-volume metadata nodes with optional label (`trusted.cowfs.label`) and
+    /// optional DPS role (`trusted.cowfs.role`).
+    pub fn build_initial_volume_nodes_with_role(
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<(VolumeHead, InitialVolumeNodes)> {
+        Self::build_initial_volume_nodes_with_meta(
+            volume, root_uid, root_gid, root_mode, now, label, role, None,
+        )
     }
 
     /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
@@ -1065,6 +1138,31 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         }
         let (head, nodes) = Self::build_initial_volume_nodes_with_crypto(
             volume, root_uid, root_gid, root_mode, now, label, crypto,
+        )?;
+        head_store.create_volume(&head, &nodes).await
+    }
+
+    /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with optional label and optional
+    /// DPS role (`trusted.cowfs.role` in `esp|root|usr|var|home`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn format_volume_with_role(
+        head_store: &H,
+        _pack_store: &P,
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<VolumeHead> {
+        if let Some(v) = head_store.format_version().await?
+            && v != COWFS_FORMAT_VERSION
+        {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        let (head, nodes) = Self::build_initial_volume_nodes_with_role(
+            volume, root_uid, root_gid, root_mode, now, label, role,
         )?;
         head_store.create_volume(&head, &nodes).await
     }
@@ -1752,6 +1850,136 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 Ok(head)
             }
         }
+    }
+
+    /// Read the DPS volume role (`trusted.cowfs.role`) stored on `ROOT_INO`.
+    /// Returns `Ok(None)` when unset, or `Err(Errno::EIO)` if the stored value is not one of
+    /// `esp|root|usr|var|home`.
+    pub async fn volume_role(&self) -> Result<Option<String>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(self.default_ctx(), &Cred::root(), &root_handle, XATTR_COWFS_ROLE)
+            .await
+        {
+            Ok(bytes) => {
+                let role = String::from_utf8(bytes).map_err(|_| Errno::EIO)?;
+                if !is_valid_cowfs_role(&role) {
+                    return Err(Errno::EIO);
+                }
+                Ok(Some(role))
+            }
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp the DPS volume role (`trusted.cowfs.role`) on `ROOT_INO`.
+    /// Accepts strictly `esp`, `root`, `usr`, `var`, or `home` (`EINVAL` otherwise, `EROFS` on RO mounts).
+    pub async fn set_volume_role(&self, role: &str) -> Result<()> {
+        if !is_valid_cowfs_role(role) {
+            return Err(Errno::EINVAL);
+        }
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_COWFS_ROLE,
+            role.as_bytes(),
+            XattrFlags::empty(),
+        )
+        .await
+    }
+
+    /// Read the root layout version (`trusted.cowfs.layout_version`) stored on `ROOT_INO`.
+    /// Returns `Ok(None)` when unset (e.g. legacy pre-Phase-4 roots).
+    pub async fn layout_version(&self) -> Result<Option<String>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(
+                self.default_ctx(),
+                &Cred::root(),
+                &root_handle,
+                XATTR_COWFS_LAYOUT_VERSION,
+            )
+            .await
+        {
+            Ok(bytes) => {
+                let ver = String::from_utf8(bytes).map_err(|_| Errno::EIO)?;
+                if ver.is_empty()
+                    || ver.len() > 64
+                    || ver.bytes().any(|b| b == 0 || b.is_ascii_control())
+                {
+                    return Err(Errno::EIO);
+                }
+                Ok(Some(ver))
+            }
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp the root layout version (`trusted.cowfs.layout_version`, e.g. `"amutable-v1"`) on
+    /// `ROOT_INO`. Rejects empty, control-char, NUL, or `> 64`-byte strings with `EINVAL`.
+    pub async fn set_layout_version(&self, version: &str) -> Result<()> {
+        if version.is_empty()
+            || version.len() > 64
+            || version.bytes().any(|b| b == 0 || b.is_ascii_control())
+        {
+            return Err(Errno::EINVAL);
+        }
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_COWFS_LAYOUT_VERSION,
+            version.as_bytes(),
+            XattrFlags::empty(),
+        )
+        .await
+    }
+
+    /// Read the pinned base `/etc` SHA-384 hex digest (`trusted.cowfs.etc_sha384`) on `ROOT_INO`.
+    /// Returns `Ok(None)` when unset, or `Err(Errno::EIO)` if malformed.
+    pub async fn etc_sha384(&self) -> Result<Option<String>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(
+                self.default_ctx(),
+                &Cred::root(),
+                &root_handle,
+                XATTR_COWFS_ETC_SHA384,
+            )
+            .await
+        {
+            Ok(bytes) => {
+                let hex = String::from_utf8(bytes).map_err(|_| Errno::EIO)?;
+                if !is_valid_sha384_hex(&hex) {
+                    return Err(Errno::EIO);
+                }
+                Ok(Some(hex))
+            }
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp the 96-char lowercase hex SHA-384 digest (`trusted.cowfs.etc_sha384`) on `ROOT_INO`.
+    pub async fn set_etc_sha384(&self, hex: &str) -> Result<()> {
+        if !is_valid_sha384_hex(hex) {
+            return Err(Errno::EINVAL);
+        }
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_COWFS_ETC_SHA384,
+            hex.as_bytes(),
+            XattrFlags::empty(),
+        )
+        .await
     }
 
     /// List all named snapshots for this volume.
@@ -9178,5 +9406,159 @@ mod tests {
         assert_eq!(fut2.as_mut().poll(&mut cx), Poll::Ready(Err(Errno::EAGAIN)));
         assert_eq!(fs.pending_commit_op_id(), None);
         block_on(fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn volume_role_layout_version_and_etc_sha384_root_xattr_helpers() {
+        use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let now = Timespec {
+            sec: 1_765_000_000,
+            nsec: 0,
+        };
+        let vol = VolumeId("dps-root-vol".into());
+
+        // Reject invalid role on format_volume_with_role before creating volume.
+        assert_eq!(
+            block_on(CowFs::format_volume_with_role(
+                &*hs,
+                &*ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                Some("sysroot"),
+                Some("invalid-role"),
+            )),
+            Err(Errno::EINVAL)
+        );
+
+        block_on(CowFs::format_volume_with_role(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            Some("sysroot"),
+            Some("root"),
+        ))
+        .unwrap();
+
+        let fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+
+        assert_eq!(block_on(fs.volume_role()).unwrap().as_deref(), Some("root"));
+        assert_eq!(block_on(fs.layout_version()).unwrap(), None);
+        assert_eq!(block_on(fs.etc_sha384()).unwrap(), None);
+
+        // Verify all 5 valid DPS roles succeed and invalid ones fail EINVAL.
+        for role in ["esp", "root", "usr", "var", "home"] {
+            block_on(fs.set_volume_role(role)).unwrap();
+            assert_eq!(block_on(fs.volume_role()).unwrap().as_deref(), Some(role));
+        }
+        for bad in ["", "ROOT", "boot", "tmp", "swap", "root\0"] {
+            assert_eq!(block_on(fs.set_volume_role(bad)), Err(Errno::EINVAL));
+        }
+
+        // Layout version stamping + validation.
+        block_on(fs.set_layout_version(AMUTABLE_LAYOUT_VERSION)).unwrap();
+        assert_eq!(
+            block_on(fs.layout_version()).unwrap().as_deref(),
+            Some("amutable-v1")
+        );
+        assert_eq!(block_on(fs.set_layout_version("")), Err(Errno::EINVAL));
+        assert_eq!(block_on(fs.set_layout_version("bad\nver")), Err(Errno::EINVAL));
+        assert_eq!(
+            block_on(fs.set_layout_version(&"x".repeat(65))),
+            Err(Errno::EINVAL)
+        );
+
+        // etc_sha384 strict 96-hex lowercase validation.
+        let digest_hex = "0123456789abcdef".repeat(6);
+        block_on(fs.set_etc_sha384(&digest_hex)).unwrap();
+        assert_eq!(
+            block_on(fs.etc_sha384()).unwrap().as_deref(),
+            Some(digest_hex.as_str())
+        );
+        assert_eq!(block_on(fs.set_etc_sha384("abcd")), Err(Errno::EINVAL));
+        assert_eq!(
+            block_on(fs.set_etc_sha384(&digest_hex.to_uppercase())),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            block_on(fs.set_etc_sha384(&"g".repeat(96))),
+            Err(Errno::EINVAL)
+        );
+
+        // Persist across commit & RO reopen; verify setters fail with EROFS on RO mount.
+        block_on(fs.set_volume_role("var")).unwrap();
+        block_on(fs.commit_tx_group()).unwrap();
+        block_on(fs.close_clean()).unwrap();
+
+        let ro_fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+        assert_eq!(block_on(ro_fs.volume_role()).unwrap().as_deref(), Some("var"));
+        assert_eq!(
+            block_on(ro_fs.layout_version()).unwrap().as_deref(),
+            Some("amutable-v1")
+        );
+        assert_eq!(
+            block_on(ro_fs.etc_sha384()).unwrap().as_deref(),
+            Some(digest_hex.as_str())
+        );
+        assert_eq!(block_on(ro_fs.set_volume_role("home")), Err(Errno::EROFS));
+        assert_eq!(
+            block_on(ro_fs.set_layout_version("amutable-v2")),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(block_on(ro_fs.set_etc_sha384(&digest_hex)), Err(Errno::EROFS));
+        drop(ro_fs);
+
+        // Corrupted on-disk xattr values fail closed with EIO on read.
+        let rw_fs = block_on(CowFs::open(
+            hs,
+            ps,
+            vol,
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+        let root_h = rw_fs.root();
+        block_on(rw_fs.setxattr(
+            &Cred::root(),
+            &root_h,
+            XATTR_COWFS_ROLE,
+            b"bogus",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        assert_eq!(block_on(rw_fs.volume_role()), Err(Errno::EIO));
+        block_on(rw_fs.setxattr(
+            &Cred::root(),
+            &root_h,
+            XATTR_COWFS_ETC_SHA384,
+            b"not-hex",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        assert_eq!(block_on(rw_fs.etc_sha384()), Err(Errno::EIO));
+        block_on(rw_fs.close_clean()).unwrap();
     }
 }

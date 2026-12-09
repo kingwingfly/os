@@ -5,6 +5,7 @@
 //! `wasm-bindgen` dependencies (`docs/architecture/contract.md` §2.2, §2.5, §2.15, §3, §5).
 
 pub mod archive_pack;
+pub mod block_store;
 pub mod fs;
 pub mod fsck;
 pub mod gc;
@@ -26,8 +27,18 @@ pub use remote::{
 pub mod send_recv;
 
 pub use archive_pack::{
-    ArchiveHeadStore, ArchivePackStore, FileRefArchiveReader, SliceArchiveReader,
-    export_archive_pack, open_archive_cowfs,
+    ArchiveHeadStore, ArchivePackStore, CowPackEntry, CowPackEntryKind, CowPackLimits,
+    CowPackOptions, CowPackResult, FileRefArchiveReader, SliceArchiveReader, export_archive_pack,
+    open_archive_cowfs, pack_dir_tree_to_cowpack, pack_entries_to_cowpack,
+    pack_entries_to_cowpack_vec,
+};
+pub use block_store::{
+    ARENA_START_OFFSET, BLOCK_STORE_DEFAULT_SECTOR_SIZE, BLOCK_STORE_MAGIC, BLOCK_STORE_MIN_BYTES,
+    BLOCK_STORE_VERSION, BlockBacking, BlockStore, DmCryptBlockBacking, MAX_INDEX_BYTES,
+    MemBlockBacking, RECORD_HEADER_BYTES, RECORD_KIND_INDEX, RECORD_KIND_NODE, RECORD_KIND_PACK,
+    RECORD_MAGIC, RECORD_OVERHEAD_BYTES, RECORD_TRAILER_BYTES, SUPERBLOCK_SIZE,
+    SUPERBLOCK_SLOT_0_OFFSET, SUPERBLOCK_SLOT_1_OFFSET, SyncBlockBacking, format_block_store,
+    open_block_store,
 };
 pub use cowtree::store::{
     BlockLoc, CasDigest, CommitRequest, Digest, ERRNO_REKEY_REQUIRED, ForkRequest, GcLockGuard,
@@ -65,8 +76,10 @@ pub use cowtree::{
     pack_block_nonce, seal_encrypted_pack_block, sha384, validate_revoked_recipient_kids,
 };
 pub use fs::{
-    CowFs, CowFsClock, CowFsConfig, CowFsOpenMode, DEFAULT_SUBVOL, DIRTY_COMMIT_DEADLINE_SECS,
-    ROOT_INO,
+    AMUTABLE_LAYOUT_VERSION, CowFs, CowFsClock, CowFsConfig, CowFsOpenMode, DEFAULT_SUBVOL,
+    DIRTY_COMMIT_DEADLINE_SECS, ROOT_INO, VALID_COWFS_ROLES, XATTR_COWFS_ETC_SHA384,
+    XATTR_COWFS_LABEL, XATTR_COWFS_LAYOUT_VERSION, XATTR_COWFS_ROLE, is_valid_cowfs_role,
+    is_valid_sha384_hex,
 };
 pub use fsck::{
     FsckReport, verify_archive_file, verify_root_reachable, verify_snapshot, verify_volume,
