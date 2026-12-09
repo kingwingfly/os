@@ -71,6 +71,17 @@ pub fn boot_host(state_dir: &Path, spawn_console_shell: bool) -> NativeOsHost {
     NativeOsHost::boot(cfg).expect("boot NativeOsHost")
 }
 
+/// Boot a `NativeOsHost` with `systemd.volatile=yes` (ephemeral `tmpfs` `/etc` overlay).
+#[allow(dead_code)]
+pub fn boot_host_volatile(state_dir: &Path, spawn_console_shell: bool) -> NativeOsHost {
+    let mut cfg = NativeBootConfig::new(test_bundle_dir(), state_dir.to_path_buf());
+    cfg.trust_path = Some(test_trust_path());
+    cfg.spawn_console_shell = spawn_console_shell;
+    cfg.volatile = true;
+    cfg.boot_timeout = Duration::from_secs(30);
+    NativeOsHost::boot(cfg).expect("boot volatile NativeOsHost")
+}
+
 /// Execute `/bin/sh -c <script>` as `uid` inside `host` with a 15-second timeout.
 #[allow(dead_code)]
 pub fn exec_sh(host: &NativeOsHost, uid: u32, script: &str) -> ExecOutput {

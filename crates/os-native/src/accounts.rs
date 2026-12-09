@@ -232,6 +232,32 @@ fn remove_dir_all_as_root<'a>(
     })
 }
 
+/// Read and merge `/etc/passwd` + optional `/run/systemd/userdb/passwd` (`ENOENT` ignored)
+/// using [`os_core::userdb::merge_passwd`] (stripping any hashes to `"x"`).
+pub async fn read_merged_passwd_as_root(vfs: &Vfs) -> Result<String, Errno> {
+    let static_raw = read_vfs_file_as_root(vfs, PASSWD_PATH).await?;
+    let static_text = std::str::from_utf8(&static_raw).map_err(|_| Errno::EIO)?;
+    let dyn_text = match read_vfs_file_as_root(vfs, abi::homed::HOMED_USERDB_PASSWD).await {
+        Ok(raw) => String::from_utf8(raw).unwrap_or_default(),
+        Err(Errno::ENOENT | Errno::ENOTDIR) => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(os_core::userdb::merge_passwd(static_text, &dyn_text))
+}
+
+/// Read and merge `/etc/group` + optional `/run/systemd/userdb/group` (`ENOENT` ignored)
+/// using [`os_core::userdb::merge_group`].
+pub async fn read_merged_group_as_root(vfs: &Vfs) -> Result<String, Errno> {
+    let static_raw = read_vfs_file_as_root(vfs, GROUP_PATH).await?;
+    let static_text = std::str::from_utf8(&static_raw).map_err(|_| Errno::EIO)?;
+    let dyn_text = match read_vfs_file_as_root(vfs, abi::homed::HOMED_USERDB_GROUP).await {
+        Ok(raw) => String::from_utf8(raw).unwrap_or_default(),
+        Err(Errno::ENOENT | Errno::ENOTDIR) => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(os_core::userdb::merge_group(static_text, &dyn_text))
+}
+
 /// Sync `AccountFs` snapshot over async `os_vfs::Vfs`.
 pub struct VfsAccountFs {
     files: HashMap<String, Vec<u8>>,
@@ -262,12 +288,7 @@ impl VfsAccountFs {
             }
         }
 
-        let mut to_stat: Vec<String> = vec![
-            "/etc".into(),
-            "/home".into(),
-            "/home/user".into(),
-            "/root".into(),
-        ];
+        let mut to_stat: Vec<String> = vec!["/etc".into(), "/home".into(), "/root".into()];
         for &p in extra_paths {
             if !p.is_empty() {
                 to_stat.push(p.to_string());

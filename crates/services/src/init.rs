@@ -42,6 +42,13 @@ mod helpers {
     /// Stage 2 PID 1 unlinks it cleanly on startup once PID 1 is alive.
     pub const RETAINED_RESCUE_PATH: &str = "/run/os/.rescue";
 
+    /// Directory holding mutable system service enablement state off read-only `/etc`
+    /// (Phase 4 #135). Created with mode `0755` owned by `root:root`.
+    pub const SYSTEM_ENABLED_DIR: &str = "/var/lib/os/services";
+
+    /// Persistent system service enablement overrides file (Phase 4 #135).
+    pub const SYSTEM_ENABLED_PATH: &str = "/var/lib/os/services/.enabled.json";
+
     /// Targets unmounted by PID 1 during `CloseCleanRoot`.
     pub const SHUTDOWN_UNMOUNT_TARGETS: &[&str] = &["/mnt/cloud", "/tmp", "/usr"];
 
@@ -333,11 +340,117 @@ mod helpers {
         }
     }
 
+    pub(super) fn ensure_enabled_parent_dir(parent: &Path, is_system: bool) -> io::Result<()> {
+        if let Some(parent_str) = parent.to_str()
+            && parent_str.starts_with('/')
+        {
+            if is_system {
+                check_fstab_target_no_symlinks(parent_str, &mut host_lstat_is_symlink).map_err(
+                    |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg),
+                )?;
+            } else if host_lstat_is_symlink(parent_str)? == Some(true) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing enablement directory symlink",
+                ));
+            }
+            let mut prefix = String::new();
+            for seg in parent_str.split('/').filter(|s| !s.is_empty()) {
+                prefix.push('/');
+                prefix.push_str(seg);
+                match host_lstat_is_symlink(&prefix)? {
+                    Some(true) => {
+                        if is_system || Path::new(&prefix) == parent {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("refusing symlink component '{prefix}' in enablement dir"),
+                            ));
+                        }
+                    }
+                    Some(false) => {}
+                    None => {
+                        match fs::create_dir(&prefix) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                if host_lstat_is_symlink(&prefix)? == Some(true) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        format!(
+                                            "refusing symlink component '{prefix}' in enablement dir"
+                                        ),
+                                    ));
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        if is_system {
+                            set_system_dir_0755(&prefix)?;
+                        }
+                    }
+                }
+            }
+            if is_system {
+                let meta = fs::symlink_metadata(parent)?;
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "system enablement parent path is not a directory",
+                    ));
+                }
+                set_system_dir_0755(parent_str)?;
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(parent)
+    }
+
+    fn set_system_dir_0755(path: &str) -> io::Result<()> {
+        #[cfg(target_os = "wasi")]
+        {
+            let reply = os_posix::batch(&[
+                abi::Call::Chown {
+                    path: path.to_owned(),
+                    uid: Some(0),
+                    gid: Some(0),
+                    nofollow: true,
+                },
+                abi::Call::Chmod {
+                    path: path.to_owned(),
+                    mode: 0o755,
+                },
+            ])?;
+            for res in reply.results {
+                res.into_result()
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+            Ok(())
+        }
+        #[cfg(all(unix, not(target_os = "wasi")))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        }
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        {
+            let _ = path;
+            Ok(())
+        }
+    }
+
     pub(super) fn write_enabled_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        fs::create_dir_all(parent)?;
+        let is_system = path == Path::new(SYSTEM_ENABLED_PATH);
+        ensure_enabled_parent_dir(parent, is_system)?;
+        if let Some(path_str) = path.to_str()
+            && host_lstat_is_symlink(path_str)? == Some(true)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to overwrite symlinked enablement file",
+            ));
+        }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -578,7 +691,8 @@ mod helpers {
         value
     }
 
-    /// Resolve `(uid, gid)` for a unit's `grant.user` (numeric UID or username) from `/etc/passwd`.
+    /// Resolve `(uid, gid)` for a unit's `grant.user` (numeric UID or username) from merged
+    /// `/etc/passwd` + `/run/systemd/userdb/passwd` text (`os_core::userdb::merge_passwd`).
     pub fn lookup_passwd_uid_gid(passwd_text: &str, user_spec: &str) -> Result<(u32, u32), String> {
         let numeric = user_spec.parse::<u32>().ok();
         for line in passwd_text.lines() {
@@ -822,7 +936,7 @@ mod helpers {
     }
 
     const LOCKED_SYSTEM_PATHS: &[&str] = &[
-        "/", "/boot", "/usr", "/etc", "/proc", "/dev", "/sys", "/run",
+        "/", "/boot", "/usr", "/opt", "/etc", "/proc", "/dev", "/sys", "/run",
     ];
 
     /// Canonicalize an `/etc/fstab` target by collapsing duplicate and trailing `/` segments
@@ -854,10 +968,112 @@ mod helpers {
         }
     }
 
+    fn is_opt_private_carrier(norm_target: &str) -> bool {
+        matches!(
+            norm_target.strip_prefix("/opt/private/"),
+            Some(rest) if !rest.is_empty() && !rest.contains('/')
+        )
+    }
+
     fn is_locked_system_path(norm_target: &str) -> bool {
+        if is_opt_private_carrier(norm_target) {
+            return false;
+        }
         LOCKED_SYSTEM_PATHS.iter().any(|&p| {
             norm_target == p || (p != "/" && norm_target.starts_with(&format!("{p}/")))
         })
+    }
+
+    fn path_overlaps(a: &str, b: &str) -> bool {
+        a == b
+            || a == "/"
+            || b == "/"
+            || a.starts_with(&format!("{b}/"))
+            || b.starts_with(&format!("{a}/"))
+    }
+
+    struct OverlayFstabDirs {
+        lowerdirs: Vec<String>,
+        upperdir: Option<String>,
+        workdir: Option<String>,
+    }
+
+    fn parse_overlay_fstab_dirs(fs_data: &str) -> Result<OverlayFstabDirs, &'static str> {
+        if fs_data.is_empty()
+            || fs_data.contains('\0')
+            || fs_data.chars().any(char::is_control)
+        {
+            return Err("EPERM: invalid overlay mount options");
+        }
+        let mut lowerdirs: Option<Vec<String>> = None;
+        let mut upperdir: Option<String> = None;
+        let mut workdir: Option<String> = None;
+        for item in fs_data.split(',') {
+            let Some((key, val)) = item.split_once('=') else {
+                return Err("EPERM: malformed overlay mount option");
+            };
+            if val.is_empty() {
+                return Err("EPERM: empty overlay mount option");
+            }
+            match key {
+                "lowerdir" => {
+                    if lowerdirs.is_some() {
+                        return Err("EPERM: duplicate overlay lowerdir option");
+                    }
+                    let mut parsed = Vec::new();
+                    for raw_dir in val.split(':') {
+                        parsed.push(normalize_fstab_target(raw_dir)?);
+                    }
+                    if parsed.is_empty() {
+                        return Err("EPERM: empty overlay lowerdir option");
+                    }
+                    lowerdirs = Some(parsed);
+                }
+                "upperdir" => {
+                    if upperdir.is_some() {
+                        return Err("EPERM: duplicate overlay upperdir option");
+                    }
+                    upperdir = Some(normalize_fstab_target(val)?);
+                }
+                "workdir" => {
+                    if workdir.is_some() {
+                        return Err("EPERM: duplicate overlay workdir option");
+                    }
+                    workdir = Some(normalize_fstab_target(val)?);
+                }
+                _ => return Err("EPERM: unsupported overlay mount option"),
+            }
+        }
+        let lowers = lowerdirs.ok_or("EPERM: overlay missing lowerdir option")?;
+        match (&upperdir, &workdir) {
+            (Some(u), Some(w)) => {
+                if path_overlaps(u, w) {
+                    return Err("EPERM: overlay upperdir and workdir overlap");
+                }
+            }
+            (None, None) => {}
+            _ => return Err("EPERM: overlay upperdir requires matching workdir"),
+        }
+        Ok(OverlayFstabDirs {
+            lowerdirs: lowers,
+            upperdir,
+            workdir,
+        })
+    }
+
+    fn backing_fstype_for_path<'a>(
+        norm_path: &str,
+        mounted_fstypes: &'a BTreeMap<String, String>,
+    ) -> Option<&'a str> {
+        let mut best: Option<(&str, &str)> = None;
+        for (mp, fstype) in mounted_fstypes {
+            let matches =
+                norm_path == mp || mp == "/" || norm_path.starts_with(&format!("{mp}/"));
+            if matches && best.is_none_or(|(prev, _)| mp.len() >= prev.len()) {
+                best = Some((mp.as_str(), fstype.as_str()));
+            }
+        }
+        best.map(|(_, fs)| fs)
     }
 
     fn is_canonical_default_system_fstab_entry(
@@ -879,6 +1095,18 @@ mod helpers {
             "/usr" => {
                 entry.vfstype == "image" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0
             }
+            "/etc" => {
+                entry.vfstype == "overlay"
+                    && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0
+                    && matches!(
+                        parse_overlay_fstab_dirs(&opts.fs_data),
+                        Ok(OverlayFstabDirs {
+                            upperdir: None,
+                            workdir: None,
+                            ..
+                        })
+                    )
+            }
             _ => false,
         }
     }
@@ -899,6 +1127,7 @@ mod helpers {
         policy: Option<&abi::boot::LockedBootPolicy>,
         active_crypt_mappers: &std::collections::BTreeSet<String>,
         already_mounted: &std::collections::BTreeSet<String>,
+        mounted_fstypes: &BTreeMap<String, String>,
         boot_loader_exists: &mut impl FnMut() -> bool,
     ) -> Result<String, &'static str> {
         let norm_target = normalize_fstab_target(&entry.file)?;
@@ -924,7 +1153,64 @@ mod helpers {
         }
 
         let is_remount = (opts.mount_flags & abi::mount_flags::MS_REMOUNT) != 0;
-        if is_locked_system_path(&norm_target) {
+        let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+
+        // Phase 4 (#135): Any `/etc` `overlay` upperdir is accepted EXCLUSIVELY when
+        // `locked_policy.volatile_mode == true` AND both `upperdir` and `workdir` are backed by
+        // `tmpfs` (never a persistent filesystem!).
+        let mut allowed_volatile_etc_overlay = false;
+        if entry.vfstype == "overlay"
+            && (norm_target == "/etc" || norm_target.starts_with("/etc/"))
+        {
+            if is_remount || is_bind {
+                return Err("EPERM: remounting or bind-mounting /etc overlay is forbidden");
+            }
+            let OverlayFstabDirs {
+                lowerdirs: lowers,
+                upperdir: upper_opt,
+                workdir: work_opt,
+            } = parse_overlay_fstab_dirs(&opts.fs_data)?;
+            match (upper_opt, work_opt) {
+                (Some(upper), Some(work)) => {
+                    if norm_target != "/etc" {
+                        return Err("EPERM: overlay upperdir under /etc subpath is forbidden");
+                    }
+                    if !policy.is_some_and(|p| p.volatile_mode) {
+                        return Err(
+                            "EPERM: /etc overlay upperdir requires systemd.volatile=yes",
+                        );
+                    }
+                    if backing_fstype_for_path(&upper, mounted_fstypes) != Some("tmpfs")
+                        || backing_fstype_for_path(&work, mounted_fstypes) != Some("tmpfs")
+                    {
+                        return Err(
+                            "EPERM: /etc overlay upperdir and workdir must be backed by tmpfs",
+                        );
+                    }
+                    if path_overlaps(&upper, "/etc")
+                        || path_overlaps(&work, "/etc")
+                        || lowers
+                            .iter()
+                            .any(|l| path_overlaps(&upper, l) || path_overlaps(&work, l))
+                    {
+                        return Err(
+                            "EPERM: /etc overlay upperdir/workdir must not overlap /etc or lowerdir",
+                        );
+                    }
+                    allowed_volatile_etc_overlay = true;
+                }
+                (None, None) => {
+                    if (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0 {
+                        return Err(
+                            "EPERM: /etc overlay without volatile tmpfs upperdir must be read-only",
+                        );
+                    }
+                }
+                _ => return Err("EPERM: overlay upperdir requires matching workdir"),
+            }
+        }
+
+        if is_locked_system_path(&norm_target) && !allowed_volatile_etc_overlay {
             if is_remount {
                 return Err("EPERM: remounting locked system path is forbidden");
             }
@@ -954,8 +1240,8 @@ mod helpers {
             return Err("EPERM: cannot remount read-only boot root rw");
         }
 
-        let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
         if policy.is_some_and(|p| p.volatile_mode)
+            && !allowed_volatile_etc_overlay
             && (norm_target == "/var"
                 || norm_target.starts_with("/var/")
                 || norm_target == "/etc"
@@ -1070,12 +1356,28 @@ mod helpers {
         U: FnMut(&str) -> io::Result<()>,
     {
         let mut mounted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut mounted_fstypes: BTreeMap<String, String> = BTreeMap::new();
         for line in mountinfo_text.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 5 {
-                let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
-                if let Ok(norm) = normalize_fstab_target(&t) {
-                    mounted.insert(norm);
+            if let Some((pre, post)) = line.split_once(" - ") {
+                let pre_cols: Vec<&str> = pre.split_whitespace().collect();
+                let post_cols: Vec<&str> = post.split_whitespace().collect();
+                if pre_cols.len() >= 5 {
+                    let t = abi::mount_ctl::unescape_mountinfo(pre_cols[4]);
+                    if let Ok(norm) = normalize_fstab_target(&t) {
+                        if let Some(raw_fs) = post_cols.first() {
+                            mounted_fstypes
+                                .insert(norm.clone(), abi::mount_ctl::unescape_mountinfo(raw_fs));
+                        }
+                        mounted.insert(norm);
+                    }
+                }
+            } else {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 5 {
+                    let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
+                    if let Ok(norm) = normalize_fstab_target(&t) {
+                        mounted.insert(norm);
+                    }
                 }
             }
         }
@@ -1112,6 +1414,7 @@ mod helpers {
                 policy,
                 active_crypt_mappers,
                 &mounted,
+                &mounted_fstypes,
                 &mut boot_loader_exists,
             ) {
                 Ok(t) => t,
@@ -1120,6 +1423,31 @@ mod helpers {
                     continue;
                 }
             };
+            if entry.vfstype == "overlay"
+                && (norm_target == "/etc" || norm_target.starts_with("/etc/"))
+                && let Ok(OverlayFstabDirs {
+                    lowerdirs: lowers,
+                    upperdir: upper_opt,
+                    workdir: work_opt,
+                }) = parse_overlay_fstab_dirs(&opts.fs_data)
+            {
+                let mut sym_err = None;
+                for dir in lowers
+                    .iter()
+                    .chain(upper_opt.iter())
+                    .chain(work_opt.iter())
+                {
+                    if let Err(reason) = check_fstab_target_no_symlinks(dir, &mut lstat_is_symlink)
+                    {
+                        sym_err = Some(reason);
+                        break;
+                    }
+                }
+                if let Some(reason) = sym_err {
+                    errors.push(format!("{}: {reason}", entry.file));
+                    continue;
+                }
+            }
             if only_netdev && !opts.netdev {
                 continue;
             }
@@ -1144,6 +1472,9 @@ mod helpers {
             // `MS_BIND | MS_REMOUNT | MS_RDONLY` or pathname rollback `umount2`.
             match mount_fn(&src, &norm_target, fstype, opts.mount_flags, data) {
                 Ok(()) => {
+                    if let Some(fs_name) = fstype {
+                        mounted_fstypes.insert(norm_target.clone(), fs_name.to_owned());
+                    }
                     mounted.insert(norm_target);
                 }
                 Err(err) => {
@@ -1362,12 +1693,13 @@ mod helpers {
 mod runtime {
     use crate::helpers::{
         ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
-        SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
-        build_graph, build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
+        SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
+        admit_control, apply_enabled_overrides_map, build_graph, build_system_graph,
+        check_fstab_target_no_symlinks, dispatch_control, ensure_enabled_parent_dir,
         ensure_user_mode_runtime_dir, exportd_identity, format_shutdown_record,
-        host_lstat_is_symlink, load_and_apply_fstab_with_policy,
-        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
-        read_enabled_overrides, setup_service_cgroup, unmount_shutdown_targets,
+        host_lstat_is_symlink, load_and_apply_fstab_with_policy, load_units_from_dir,
+        lookup_passwd_uid_gid, prepare_user_runtime_dir, read_enabled_overrides,
+        setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -1467,22 +1799,16 @@ mod runtime {
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|v| v["default_user"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "user".to_owned());
+            .unwrap_or_else(|| "root".to_owned());
         if wanted_user == "root" {
             return 0;
         }
-        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-            for line in passwd.lines() {
-                let fields: Vec<&str> = line.split(':').collect();
-                if fields.len() >= 3
-                    && fields[0] == wanted_user
-                    && let Ok(uid) = fields[2].parse::<u32>()
-                {
-                    return uid;
-                }
-            }
+        if let Ok(passwd) = os_services::userdb::read_merged_passwd()
+            && let Ok((uid, _gid)) = lookup_passwd_uid_gid(&passwd, &wanted_user)
+        {
+            return uid;
         }
-        1000
+        0
     }
 
     struct OsRuntimeOps;
@@ -1584,6 +1910,13 @@ mod runtime {
             true,
         )?;
         load_units_from_dir(
+            Path::new("/usr/lib/services"),
+            &mut units,
+            &mut failed,
+            0,
+            false,
+        )?;
+        load_units_from_dir(
             Path::new("/etc/services"),
             &mut units,
             &mut failed,
@@ -1591,11 +1924,7 @@ mod runtime {
             false,
         )?;
         let mut graph = build_system_graph(default_uid, units, &mut failed)?;
-        apply_enabled_file(
-            Path::new("/etc/services/.enabled.json"),
-            &mut graph,
-            &mut failed,
-        );
+        apply_enabled_file(Path::new(SYSTEM_ENABLED_PATH), &mut graph, &mut failed);
         Ok((graph, failed))
     }
 
@@ -1667,8 +1996,8 @@ mod runtime {
                         && unit.starts_with("user-session@")
                         && let Some(ref user_spec) = spec.grant.user
                     {
-                        let prep = fs::read_to_string("/etc/passwd")
-                            .map_err(|e| format!("read /etc/passwd: {e}"))
+                        let prep = os_services::userdb::read_merged_passwd()
+                            .map_err(|e| format!("read merged passwd userdb: {e}"))
                             .and_then(|passwd| lookup_passwd_uid_gid(&passwd, user_spec))
                             .and_then(|(uid, gid)| {
                                 let mut ops = OsRuntimeOps;
@@ -2008,7 +2337,7 @@ mod runtime {
         let mut live: BTreeMap<String, LiveUnit> = BTreeMap::new();
         let mut clients = Vec::new();
         let enabled_path = if is_system {
-            Some(std::path::PathBuf::from("/etc/services/.enabled.json"))
+            Some(std::path::PathBuf::from(SYSTEM_ENABLED_PATH))
         } else {
             user_home
                 .filter(|h| !h.is_empty())
@@ -2401,7 +2730,7 @@ mod runtime {
         ensure_dir_mode("/run/os", 0o755);
         ensure_dir_mode("/run/user", 0o755);
         let mut dirs = OsRuntimeOps;
-        let passwd = fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?;
+        let passwd = os_services::userdb::read_merged_passwd().map_err(|e| e.to_string())?;
         let (uid, gid) = exportd_identity(&passwd)?;
         for (path, mode) in [
             ("/run/mount", 0o755),
@@ -2422,6 +2751,7 @@ mod runtime {
         // Distinguish ENOENT from unreadable `/etc/fstab` and record mandatory failures to block
         // `MarkBootHealthy` (`/run/os/boot-healthy`).
         let local_fstab_res = mount_system_fstab(false);
+        let _ = ensure_enabled_parent_dir(Path::new(SYSTEM_ENABLED_DIR), true);
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
 
@@ -3569,5 +3899,167 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         );
         assert!(unmounted.is_empty(), "must not umount by pathname on failed atomic bind: {unmounted:?}");
         assert_eq!(errs_ro_fail.len(), 1, "{errs_ro_fail:?}");
+    }
+
+    #[test]
+    fn phase4_enabled_path_opt_lock_etc_overlay_and_dynamic_userdb() {
+        assert_eq!(SYSTEM_ENABLED_DIR, "/var/lib/os/services");
+        assert_eq!(SYSTEM_ENABLED_PATH, "/var/lib/os/services/.enabled.json");
+
+        // 1. Atomic enablement override writes safely into freshly created 0755 dir.
+        let base = std::env::temp_dir().join(format!(
+            "os-init-p4-enabled-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let nested = base.join("var/lib/os/services");
+        let enabled_file = nested.join(".enabled.json");
+        ensure_enabled_parent_dir(&nested, true).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        save_enabled_override(&enabled_file, "netd.service", false).unwrap();
+        let loaded = read_enabled_overrides(&enabled_file).unwrap();
+        assert_eq!(loaded.get("netd.service"), Some(&false));
+
+        // 2. Dynamic userdb merge resolves `homed` UID 60001 for `user-session@60001.service`
+        //    and gracefully ignores `ENOENT` when `/run/systemd/userdb/passwd` is absent.
+        let static_pw = base.join("etc-passwd");
+        let dyn_pw = base.join("userdb-passwd");
+        std::fs::write(
+            &static_pw,
+            "root:x:0:0:root:/root:/bin/sh\nexportd:x:998:998:Export:/nonexistent:/sbin/nologin\n",
+        )
+        .unwrap();
+        let only_static = os_services::userdb::read_merged_passwd_from(&static_pw, &dyn_pw).unwrap();
+        assert_eq!(lookup_passwd_uid_gid(&only_static, "root").unwrap(), (0, 0));
+        assert!(lookup_passwd_uid_gid(&only_static, "60001").is_err());
+
+        std::fs::write(
+            &dyn_pw,
+            "alice:$argon2id$SECRET:60001:60001:Alice:/home/alice:/bin/sh\n\
+             root:x:60002:60002:Spoof:/home/root:/bin/sh\n",
+        )
+        .unwrap();
+        let merged = os_services::userdb::read_merged_passwd_from(&static_pw, &dyn_pw).unwrap();
+        assert!(!merged.contains("SECRET"));
+        assert_eq!(lookup_passwd_uid_gid(&merged, "60001").unwrap(), (60001, 60001));
+        assert_eq!(lookup_passwd_uid_gid(&merged, "alice").unwrap(), (60001, 60001));
+        assert!(lookup_passwd_uid_gid(&merged, "60002").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 3. `/opt` is locked EXCEPT explicit single-component `/opt/private/<name>` user carriers.
+        let non_volatile_policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "aa".repeat(48),
+            initrd_sha384: Some("bb".repeat(48)),
+            default_cmdline: Some("root=cowfs:UUID=vol-1 ro init=/usr/bin/init".into()),
+            expected_root_sha384: Some("cc".repeat(48)),
+            extra_sidecars: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=vol-1 ro init=/usr/bin/init".into(),
+            root_target: abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: Some("vol-1".into()),
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: false,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
+        };
+        non_volatile_policy.validate().unwrap();
+        let mut volatile_policy = non_volatile_policy.clone();
+        volatile_policy.effective_cmdline =
+            "root=cowfs:UUID=vol-1 ro systemd.volatile=yes init=/usr/bin/init".into();
+        volatile_policy.volatile_mode = true;
+        volatile_policy.validate().unwrap();
+
+        let mountinfo = "1 0 0:1 / / ro - cowfs cowfs:vol-1 ro\n\
+                         2 1 0:2 / /var rw - cowfs cowfs:vol-var rw\n\
+                         3 1 0:3 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n";
+        let empty = std::collections::BTreeSet::new();
+        for blocked_opt in [
+            "tmpfs /opt tmpfs rw,nofail 0 0\n",
+            "tmpfs /opt/evil tmpfs rw,nofail 0 0\n",
+            "tmpfs /opt/private tmpfs rw,nofail 0 0\n",
+            "tmpfs /opt/private/pkg/nested tmpfs rw,nofail 0 0\n",
+        ] {
+            let errs = apply_fstab_mounts_with_policy(
+                blocked_opt,
+                mountinfo,
+                false,
+                Some(&non_volatile_policy),
+                &empty,
+                || false,
+                |_, _, _, _, _| Ok(()),
+            );
+            assert_eq!(errs.len(), 1, "expected EPERM for {blocked_opt}: {errs:?}");
+            assert!(errs[0].contains("EPERM"), "{errs:?}");
+        }
+        let mut allowed_targets = Vec::new();
+        let ok_opt = apply_fstab_mounts_with_policy(
+            "pkg-img /opt/private/tools image ro,nosuid,nodev,noexec 0 0\n",
+            mountinfo,
+            false,
+            Some(&non_volatile_policy),
+            &empty,
+            || false,
+            |_, tgt, _, _, _| {
+                allowed_targets.push(tgt.to_string());
+                Ok(())
+            },
+        );
+        assert!(ok_opt.is_empty(), "{ok_opt:?}");
+        assert_eq!(allowed_targets, vec!["/opt/private/tools"]);
+
+        // 4. `/etc` overlay upperdir rejected when non-volatile or backed by persistent `cowfs`,
+        //    accepted exclusively when `volatile_mode == true` AND upper+work live on `tmpfs`.
+        let etc_tmpfs_overlay = "overlay /etc overlay rw,lowerdir=/etc,upperdir=/run/etc/upper,workdir=/run/etc/work 0 0\n";
+        let etc_persist_overlay = "overlay /etc overlay rw,lowerdir=/etc,upperdir=/var/etc/upper,workdir=/var/etc/work 0 0\n";
+        let etc_mixed_overlay = "overlay /etc overlay rw,lowerdir=/etc,upperdir=/run/etc/upper,workdir=/var/etc/work 0 0\n";
+        for (pol, line) in [
+            (&non_volatile_policy, etc_tmpfs_overlay),
+            (&non_volatile_policy, etc_persist_overlay),
+            (&volatile_policy, etc_persist_overlay),
+            (&volatile_policy, etc_mixed_overlay),
+            (&volatile_policy, "overlay /etc overlay rw,lowerdir=/etc,upperdir=/run/etc/upper 0 0\n"),
+        ] {
+            let errs = apply_fstab_mounts_with_policy(
+                line,
+                mountinfo,
+                false,
+                Some(pol),
+                &empty,
+                || false,
+                |_, _, _, _, _| Ok(()),
+            );
+            assert_eq!(errs.len(), 1, "expected EPERM for {line}: {errs:?}");
+            assert!(errs[0].contains("EPERM"), "{errs:?}");
+        }
+        let mut vol_etc_targets = Vec::new();
+        let ok_vol_etc = apply_fstab_mounts_with_policy(
+            etc_tmpfs_overlay,
+            mountinfo,
+            false,
+            Some(&volatile_policy),
+            &empty,
+            || false,
+            |_, tgt, _, _, _| {
+                vol_etc_targets.push(tgt.to_string());
+                Ok(())
+            },
+        );
+        assert!(ok_vol_etc.is_empty(), "{ok_vol_etc:?}");
+        assert_eq!(vol_etc_targets, vec!["/etc"]);
     }
 }

@@ -129,20 +129,8 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn lookup_passwd_home(uid: u32) -> Option<String> {
-    let content = std::fs::read_to_string("/etc/passwd").ok()?;
-    for line in content.lines() {
-        let mut parts = line.split(':');
-        let _name = parts.next()?;
-        let _pw = parts.next()?;
-        let id = parts.next()?.parse::<u32>().ok()?;
-        let _gid = parts.next()?;
-        let _gecos = parts.next()?;
-        let home = parts.next()?;
-        if id == uid && !home.is_empty() {
-            return Some(home.to_owned());
-        }
-    }
-    None
+    let (_name, home) = os_services::userdb::lookup_passwd_by_uid(uid)?;
+    (!home.is_empty()).then_some(home)
 }
 
 fn resolve_abs_path(raw: &str, cwd: &str, home: &str) -> Result<String, Errno> {
