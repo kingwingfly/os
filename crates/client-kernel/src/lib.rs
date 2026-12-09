@@ -17,9 +17,12 @@ pub mod boot_stage;
 mod cloud_session;
 mod cloudfs;
 mod cowfs_bridge;
+pub use cowfs_bridge::{AMUTABLE_LEGACY_ETC_CODE, stamp_amutable_root_layout};
 pub mod export_bridge;
+pub mod ext_bridge;
 pub mod gui_bridge;
 mod helper;
+pub mod homed_bridge;
 mod hostfs;
 pub mod kubelet_bridge;
 pub mod linux_boot;
@@ -1428,17 +1431,17 @@ pub(crate) struct LocalAccount {
     pub signed_in: bool,
 }
 
-/// Default zero-friction local OS account (`uid 1000` in `wheel` with passwordless `sudo`,
-/// Contract v2 §2.1 & §2.15). Zero network RPCs; independent of optional Cloud Sign-In.
+/// Default zero-friction root-only local OS bootstrap account (`uid 0 / gid 0 / "root"`,
+/// Phase 4 #135). Zero network RPCs; independent of optional Cloud Sign-In.
 impl Default for LocalAccount {
     fn default() -> Self {
         Self {
-            uid: 1000,
-            gid: 1000,
-            groups: vec![1000, 10],
-            user: "user".into(),
-            group: "user".into(),
-            home: "/home/user".into(),
+            uid: 0,
+            gid: 0,
+            groups: vec![0],
+            user: "root".into(),
+            group: "root".into(),
+            home: "/root".into(),
             shell: "/bin/sh".into(),
             signed_in: true,
         }

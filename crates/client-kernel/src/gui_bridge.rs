@@ -948,15 +948,25 @@ impl Kernel {
     /// Return `{ username, uid, has_password, accounts }` for the active local user and all
     /// login-eligible local POSIX accounts so the in-session lock screen can unlock or switch users.
     pub async fn gui_local_lock_status(&self) -> Result<JsValue, JsValue> {
-        let (vfs, uid, fallback_user) = {
+        let (vfs, uid, fallback_user, homed) = {
             let st = self.state.borrow();
-            let vfs = self.vfs_rt.borrow().vfs.clone();
-            (vfs, st.account.uid, st.account.user.clone())
+            let rt = self.vfs_rt.borrow();
+            (
+                rt.vfs.clone(),
+                st.account.uid,
+                st.account.user.clone(),
+                rt.homed_state.borrow().registry.clone(),
+            )
         };
         let (username, uid, has_password, accounts) =
-            crate::local_accounts::local_lock_status_vfs(&vfs, uid, &fallback_user)
-                .await
-                .map_err(map_errno)?;
+            crate::local_accounts::local_lock_status_with_homed(
+                &vfs,
+                uid,
+                &fallback_user,
+                Some(&homed),
+            )
+            .await
+            .map_err(map_errno)?;
         json_to_js(&json!({
             "username": username,
             "uid": uid,
@@ -995,14 +1005,25 @@ impl Kernel {
     /// (stopping `greeter.service`). Succeeds passwordlessly when the user has not set a local
     /// password via `passwd`, and rejects with `EACCES` when a password is set and does not match.
     pub async fn gui_local_unlock_verify(&self, password: String) -> Result<bool, JsValue> {
-        let (vfs, uid, fallback_user) = {
+        let (vfs, uid, fallback_user, homed) = {
             let st = self.state.borrow();
-            let vfs = self.vfs_rt.borrow().vfs.clone();
-            (vfs, st.account.uid, st.account.user.clone())
+            let rt = self.vfs_rt.borrow();
+            (
+                rt.vfs.clone(),
+                st.account.uid,
+                st.account.user.clone(),
+                rt.homed_state.borrow().registry.clone(),
+            )
         };
-        crate::local_accounts::local_unlock_verify_vfs(&vfs, uid, &fallback_user, &password)
-            .await
-            .map_err(map_errno)?;
+        crate::local_accounts::local_unlock_verify_with_homed(
+            &vfs,
+            uid,
+            &fallback_user,
+            &password,
+            Some(&homed),
+        )
+        .await
+        .map_err(map_errno)?;
         Ok(true)
     }
 

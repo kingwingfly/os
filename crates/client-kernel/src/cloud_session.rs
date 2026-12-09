@@ -236,6 +236,7 @@ impl ParsedKernelBootSecurity {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_cmdline_root_read_only(cmdline: &str) -> bool {
     let mut read_only = false;
     for tok in cmdline.split_whitespace() {
@@ -414,31 +415,91 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
     }
     // Ensure core Stage 2 mountpoint directories exist on volatile tmpfs BEFORE any `ro` mount.
     let root_h = fs.root();
-    for (name, mode) in [
-        ("boot", 0o755u16),
-        ("dev", 0o755u16),
-        ("proc", 0o555u16),
-        ("run", 0o755u16),
-        ("sys", 0o555u16),
-        ("tmp", 0o1777u16),
-        ("usr", 0o755u16),
+    for (dir_path, mode) in [
+        ("/.extra", 0o755u16),
+        ("/.extra/sysext", 0o755u16),
+        ("/.extra/confext", 0o755u16),
+        ("/boot", 0o755u16),
+        ("/dev", 0o755u16),
+        ("/etc", 0o755u16),
+        ("/etc/os", 0o755u16),
+        ("/etc/os/homed-keys", 0o755u16),
+        ("/etc/cryptsetup-keys.d", 0o700u16),
+        ("/home", 0o755u16),
+        ("/mnt", 0o755u16),
+        ("/mnt/local", 0o755u16),
+        ("/mnt/public", 0o755u16),
+        ("/mnt/shared", 0o755u16),
+        ("/mnt/sysroots", 0o755u16),
+        ("/opt", 0o755u16),
+        ("/opt/private", 0o755u16),
+        ("/proc", 0o555u16),
+        ("/root", 0o700u16),
+        ("/run", 0o755u16),
+        ("/sys", 0o555u16),
+        ("/tmp", 0o1777u16),
+        ("/usr", 0o755u16),
+        ("/usr/lib", 0o755u16),
+        ("/var", 0o755u16),
+        ("/var/lib", 0o755u16),
+        ("/var/lib/extensions", 0o755u16),
+        ("/var/lib/confexts", 0o755u16),
+        ("/var/lib/os", 0o755u16),
+        ("/var/lib/os/services", 0o755u16),
     ] {
-        match fs.lookup(&root_cred, &root_h, name).await {
-            Ok(_) => {}
-            Err(Errno::ENOENT) => {
-                let created = fs.mkdir(&root_cred, &root_h, name, mode).await?;
-                let _ = fs
-                    .setattr(
-                        &root_cred,
-                        &created.handle,
-                        &SetAttr {
-                            mode: Some(mode),
-                            ..SetAttr::default()
-                        },
-                    )
-                    .await;
+        let mut cur = root_h.clone();
+        let segs: Vec<&str> = dir_path.split('/').filter(|s| !s.is_empty()).collect();
+        for (idx, seg) in segs.iter().enumerate() {
+            let is_last = idx + 1 == segs.len();
+            let seg_mode = if is_last { mode } else { 0o755u16 };
+            match fs.lookup(&root_cred, &cur, seg).await {
+                Ok(e) => cur = e.handle,
+                Err(Errno::ENOENT) => {
+                    let created = fs.mkdir(&root_cred, &cur, seg, seg_mode).await?;
+                    let _ = fs
+                        .setattr(
+                            &root_cred,
+                            &created.handle,
+                            &SetAttr {
+                                mode: Some(seg_mode),
+                                ..SetAttr::default()
+                            },
+                        )
+                        .await;
+                    cur = created.handle;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        }
+    }
+    // Seed unified `/etc/os-release` & `/usr/lib/os-release` if absent in root_template.
+    for (dir_parts, file_name) in [
+        (&["etc"][..], "os-release"),
+        (&["usr", "lib"][..], "os-release"),
+    ] {
+        let mut cur = root_h.clone();
+        let mut ok = true;
+        for seg in dir_parts {
+            match fs.lookup(&root_cred, &cur, seg).await {
+                Ok(e) => cur = e.handle,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && matches!(fs.lookup(&root_cred, &cur, file_name).await, Err(Errno::ENOENT)) {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            let (_created, open) = fs.create(&root_cred, &cur, file_name, 0o644, &opts).await?;
+            let _ = fs
+                .write_at(
+                    &open,
+                    crate::local_accounts::UNIFIED_OS_RELEASE.as_bytes(),
+                    WriteAt::Offset(0),
+                )
+                .await?;
+            fs.release(&open).await?;
         }
     }
     Ok(())
@@ -458,6 +519,8 @@ struct Stage1BootAttempt {
     crypt_mappers: Vec<String>,
     root: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
     root_dirty: Option<DirtyFlushGuard>,
+    dps: Vec<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
+    dps_dirty: Vec<DirtyFlushGuard>,
     esp: Option<crate::linux_boot::OpenedEsp<JsCowfsStore, JsCowfsStore>>,
     esp_dirty: Option<DirtyFlushGuard>,
     cloud_esp: Option<vfs::MountedFs>,
@@ -557,6 +620,10 @@ impl Stage1BootAttempt {
                 rt.root_cowfs = Some(fs);
                 rt.root_dirty_guard = self.root_dirty;
             }
+            if !self.dps.is_empty() {
+                rt.dps_cowfs.extend(self.dps);
+                rt.dps_dirty_guards.extend(self.dps_dirty);
+            }
             if let Some(esp) = self.esp {
                 rt.esp_cowfs = Some(esp.fs);
                 rt.esp_dirty_guard = self.esp_dirty;
@@ -575,6 +642,15 @@ impl Stage1BootAttempt {
                     {
                         result = result.and(Err(e));
                     }
+                }
+            }
+            drop(self.dps_dirty);
+            for dps_fs in self.dps.into_iter().rev() {
+                if let Err(e) = dps_fs.close_clean().await {
+                    let mut rt = kernel.vfs_rt.borrow_mut();
+                    rt.dps_cowfs.push(dps_fs);
+                    rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
+                    result = result.and(Err(e));
                 }
             }
             if let Some(fs) = self.root {
@@ -615,6 +691,8 @@ impl Stage1BootAttempt {
             let vfs = {
                 let mut rt = kernel.vfs_rt.borrow_mut();
                 rt.boot_policy.reset_for_reboot();
+                *rt.ext_state.borrow_mut() = crate::ext_bridge::ExtManagerState::new();
+                *rt.homed_state.borrow_mut() = crate::homed_bridge::HomedManagerState::new();
                 rt.vfs.clone()
             };
             let _ = vfs
@@ -2991,6 +3069,786 @@ impl Kernel {
         .await?;
         serde_json::to_value(reply).map_err(|_| Errno::EIO.into())
     }
+
+    /// Stage 1 Phase 4 (#135) Amutable helper: mount verified RO `/.extra` into `/sysroot/.extra`,
+    /// capture immutable base `os-release`, base `/etc/os-trust/publisher-pins.json`, base
+    /// `/etc/os/homed-keys/*.json`, and base `OverlayLayer`s (`"/etc"`, `"/opt"`), dual-verify
+    /// early `confext`s under `ExtensionScope::Initrd`, and mount `/sysroot/etc` `OverlayFs`
+    /// (`[early_confexts..., base_etc]`, ephemeral `tmpfs` upper strictly when `volatile_mode`)
+    /// **BEFORE** `crypttab` unlock or `/etc/fstab` evaluation!
+    #[allow(clippy::too_many_arguments)]
+    async fn mount_amutable_sysroot_etc_and_extra_for_attempt(
+        &self,
+        vfs: &Vfs,
+        root_fs: Rc<dyn Filesystem>,
+        root_handle: abi::fs::Handle,
+        extra_fs: &Rc<MemFs>,
+        locked_policy: &abi::boot::LockedBootPolicy,
+        boot_trust: Option<image::Trust>,
+        esp_publisher_pins: &[image::PublisherPin],
+        esp_homed_keys: &[(abi::boot::ExtraSidecarEntry, Vec<u8>)],
+        attempt: &mut Stage1BootAttempt,
+    ) -> Result<(), Error> {
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+
+        // 1. Carry verified RO `/.extra` into `/sysroot/.extra`.
+        if vfs
+            .statat(INIT, StartAnchor::Root, "/sysroot/.extra", false)
+            .await
+            .is_ok_and(|st| st.kind() == S_IFDIR)
+        {
+            let extra_id = crate::linux_boot::mount_extra_ro_tmpfs(
+                vfs,
+                Rc::clone(extra_fs),
+                "/sysroot/.extra",
+            )
+            .await
+            .map_err(|e| Error::because(e, "mount /sysroot/.extra"))?;
+            attempt.record_mount(extra_id);
+        }
+
+        // 2. Capture immutable base `os-release`, publisher pins, and `/etc/os/homed-keys` directly
+        //    from the underlying `root_fs` BEFORE mounting any overlay on `/sysroot/etc`!
+        let host_os_release =
+            crate::ext_bridge::read_immutable_os_release_at(&*root_fs, &root_handle)
+                .await
+                .ok();
+        let base_etc_layer = crate::ext_bridge::lookup_base_dir_layer_at(
+            Rc::clone(&root_fs),
+            &root_handle,
+            "etc",
+        )
+        .await;
+        let base_opt_layer = crate::ext_bridge::lookup_base_dir_layer_at(
+            Rc::clone(&root_fs),
+            &root_handle,
+            "opt",
+        )
+        .await;
+        let base_publisher_pins = match &base_etc_layer {
+            Some(etc_layer) => crate::ext_bridge::read_base_publisher_pins(
+                &*etc_layer.fs,
+                &etc_layer.root,
+            )
+            .await
+            .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let etc_homed_keys = match &base_etc_layer {
+            Some(etc_layer) => crate::homed_bridge::read_base_etc_homed_signers(
+                &*etc_layer.fs,
+                &etc_layer.root,
+            )
+            .await
+            .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let effective_trust = boot_trust.or_else(crate::current_boot_trust);
+        {
+            let homed_state = Rc::clone(&self.vfs_rt.borrow().homed_state);
+            if let Err(e) = homed_state.borrow_mut().load_pinned_signers(
+                effective_trust.as_ref(),
+                &etc_homed_keys,
+                esp_homed_keys,
+            ) {
+                return Err(Error::because(e.errno(), e.to_string()));
+            }
+        }
+
+        // 3. Dual-verify early `confext`s from `extra_fs` (`/.extra/confext/`) with `Initrd` scope.
+        let mut combined_pins = base_publisher_pins.clone();
+        combined_pins.extend(esp_publisher_pins.iter().cloned());
+        let trust_ref = effective_trust
+            .clone()
+            .unwrap_or_else(crate::ext_bridge::empty_v4_trust);
+        let early_confexts = if let Some(ref os_rel) = host_os_release {
+            let (verified, _rejected) = crate::ext_bridge::verify_early_extra_confexts(
+                extra_fs,
+                os_rel,
+                &trust_ref,
+                &combined_pins,
+                &locked_policy.confext_selectors,
+                now_secs(),
+            )
+            .await?;
+            verified
+        } else {
+            Vec::new()
+        };
+
+        // 4. Configure `ExtManagerState` and mount `/sysroot/etc` `OverlayFs`.
+        let volatile = locked_policy.volatile_mode;
+        let ext_state = Rc::clone(&self.vfs_rt.borrow().ext_state);
+        {
+            let mut ext = ext_state.borrow_mut();
+            ext.configure_boot(
+                host_os_release,
+                volatile,
+                locked_policy.sysext_selectors.clone(),
+                locked_policy.confext_selectors.clone(),
+                effective_trust,
+                base_publisher_pins,
+            );
+            if let Some(ref etc_l) = base_etc_layer {
+                ext.set_base_layer("/etc", etc_l.clone());
+            }
+            if let Some(ref opt_l) = base_opt_layer {
+                ext.set_base_layer("/opt", opt_l.clone());
+            }
+        }
+
+        if let Some(base_etc) = base_etc_layer {
+            let mut lowers: Vec<vfs::overlayfs::OverlayLayer> = Vec::new();
+            for layer in &early_confexts {
+                if let Ok(e) = layer.fs.lookup(&root_cred, &layer.fs.root(), "etc").await
+                    && e.metadata.file_type == abi::fs::FileType::Dir
+                {
+                    lowers.push(vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&layer.fs),
+                        root: e.handle,
+                        label: format!("confext:{}", layer.info.name),
+                    });
+                }
+            }
+            lowers.push(base_etc);
+            let volatile_upper = if volatile {
+                let u = crate::ext_bridge::make_ephemeral_volatile_upper(
+                    "etc",
+                    Box::new(|| {
+                        let ts = now_timespec();
+                        (ts.sec, ts.nsec)
+                    }),
+                )
+                .await
+                .map_err(|e| Error::because(e, "volatile /etc upper"))?;
+                ext_state
+                    .borrow_mut()
+                    .volatile_uppers
+                    .insert("/etc".to_string(), u.clone());
+                Some(u)
+            } else {
+                None
+            };
+            let (ov_backing, ov_flags, ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay("/etc", lowers, volatile_upper)
+                    .map_err(|e| Error::because(e, "build /sysroot/etc overlay"))?;
+            let etc_mnt_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&ov_backing),
+                    None,
+                    "overlay",
+                    "/sysroot/etc",
+                    ov_flags,
+                    ov_locked,
+                    None,
+                )
+                .await
+                .map_err(|e| Error::because(e, "mount /sysroot/etc overlay"))?;
+            attempt.record_mount(etc_mnt_id);
+            let mut ext = ext_state.borrow_mut();
+            ext.record_overlay_mount("/etc", etc_mnt_id, ov_backing);
+            ext.confext_merged = !early_confexts.is_empty();
+            ext.active_confext = early_confexts;
+        }
+
+        if volatile && let Some(base_opt) = base_opt_layer {
+            let u = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "opt",
+                Box::new(|| {
+                    let ts = now_timespec();
+                    (ts.sec, ts.nsec)
+                }),
+            )
+            .await
+            .map_err(|e| Error::because(e, "volatile /opt upper"))?;
+            ext_state
+                .borrow_mut()
+                .volatile_uppers
+                .insert("/opt".to_string(), u.clone());
+            let (opt_backing, opt_flags, opt_locked) =
+                crate::ext_bridge::build_hierarchy_overlay("/opt", vec![base_opt], Some(u))
+                    .map_err(|e| Error::because(e, "build volatile /sysroot/opt"))?;
+            if let Ok(opt_id) = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&opt_backing),
+                    None,
+                    "overlay",
+                    "/sysroot/opt",
+                    opt_flags,
+                    opt_locked,
+                    None,
+                )
+                .await
+            {
+                attempt.record_mount(opt_id);
+                ext_state
+                    .borrow_mut()
+                    .record_overlay_mount("/opt", opt_id, opt_backing);
+                let _ = ensure_dir_vfs(vfs, "/sysroot/opt/private", 0o755).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn mount_ephemeral_tmpfs_on_sysroot(
+        &self,
+        vfs: &Vfs,
+        label: &str,
+        target: &str,
+        mode: u16,
+        seed_var_dirs: bool,
+        attempt: &mut Stage1BootAttempt,
+    ) -> vfs::Result<()> {
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let mem = Rc::new(MemFs::new(
+            FsId(format!("tmpfs:{label}")),
+            0,
+            0,
+            0,
+            mode,
+            Box::new(|| {
+                let ts = now_timespec();
+                (ts.sec, ts.nsec)
+            }),
+        ));
+        let root_h = mem.root();
+        let _ = mem
+            .setattr(
+                &root_cred,
+                &root_h,
+                &SetAttr {
+                    mode: Some(mode),
+                    uid: Some(0),
+                    gid: Some(0),
+                    ..SetAttr::default()
+                },
+            )
+            .await;
+        if seed_var_dirs {
+            for parts in [
+                &["lib"][..],
+                &["lib", "extensions"][..],
+                &["lib", "confexts"][..],
+                &["lib", "os"][..],
+                &["lib", "os", "services"][..],
+                &["log"][..],
+                &["tmp"][..],
+                &["cache"][..],
+                &["run"][..],
+            ] {
+                let mut cur = root_h.clone();
+                for seg in parts {
+                    match mem.lookup(&root_cred, &cur, seg).await {
+                        Ok(e) => cur = e.handle,
+                        Err(Errno::ENOENT) => {
+                            let m = if *seg == "tmp" { 0o1777u16 } else { 0o755u16 };
+                            let e = mem.mkdir(&root_cred, &cur, seg, m).await?;
+                            cur = e.handle;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        let backing = Rc::new(MountBacking::new(mem as Rc<dyn Filesystem>, FsType::TmpFs));
+        let id = vfs
+            .mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                backing,
+                None,
+                &format!("tmpfs:{label}"),
+                target,
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                None,
+            )
+            .await?;
+        attempt.record_mount(id);
+        Ok(())
+    }
+
+    /// Mount `/sysroot/var`, `/sysroot/home`, `/sysroot/root` and discover optional DPS `usr`
+    /// volume for local roots (`CowFs`, `Snapshot`, `Ephemeral`). Explicit `/etc/fstab` &
+    /// `/etc/crypttab` entries ALWAYS override DPS auto-discovery; duplicate DPS roles fail closed!
+    #[allow(clippy::too_many_arguments)]
+    async fn mount_amutable_local_state_and_dps(
+        &self,
+        vfs: &Vfs,
+        js_store: &Rc<JsCowfsStore>,
+        root_cowfs: Option<&Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
+        is_snapshot: bool,
+        root_source: &str,
+        root_uuid: &str,
+        writer_mode: BootWriterMode,
+        volatile_mode: bool,
+        allow_ddi_usr: bool,
+        attempt: &mut Stage1BootAttempt,
+    ) -> Result<Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>, Error> {
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
+
+        let overridden_roles =
+            crate::linux_boot::collect_fstab_and_crypttab_overridden_roles(vfs, "/sysroot").await;
+
+        let mut dps_usr_fs: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>> = None;
+        let dps = if !is_snapshot && root_cowfs.is_some() {
+            match crate::cowfs_bridge::discover_dps_role_volumes(
+                Rc::clone(js_store),
+                Rc::clone(js_store),
+                Some(root_uuid),
+                &overridden_roles,
+                Rc::clone(&clock),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(crate::cowfs_bridge::DpsDiscoveryError::DuplicateRole { role, volumes }) => {
+                    return Err(Error::because(
+                        Errno::EINVAL,
+                        format!(
+                            "ambiguous duplicate DPS volume role '{role}' across volumes [{}]",
+                            volumes.join(", ")
+                        ),
+                    ));
+                }
+                Err(crate::cowfs_bridge::DpsDiscoveryError::Errno(e)) => {
+                    return Err(Error::because(e, format!("DPS role discovery failed: {e:?}")));
+                }
+            }
+        } else {
+            crate::cowfs_bridge::DpsDiscoveryResult::default()
+        };
+
+        if !allow_ddi_usr
+            && !overridden_roles.contains("usr")
+            && let Some(ref usr_vol) = dps.usr
+        {
+            let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                .with_arena(ArenaConfig::fixed_32mib());
+            let fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(js_store),
+                    Rc::clone(js_store),
+                    VolumeId(usr_vol.clone()),
+                    cowfs::CowFsOpenMode::ReadOnly,
+                    cfg,
+                )
+                .await
+                .map_err(|e| Error::because(e, format!("open DPS usr volume {usr_vol}: {e:?}")))?,
+            );
+            attempt.dps.push(Rc::clone(&fs));
+            dps_usr_fs = Some(fs);
+        }
+
+        if volatile_mode || root_cowfs.is_none() {
+            if !overridden_roles.contains("var")
+                && vfs
+                    .statat(INIT, StartAnchor::Root, "/sysroot/var", false)
+                    .await
+                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            {
+                self.mount_ephemeral_tmpfs_on_sysroot(
+                    vfs,
+                    "volatile-var",
+                    "/sysroot/var",
+                    0o755,
+                    true,
+                    attempt,
+                )
+                .await
+                .map_err(|e| Error::because(e, "mount volatile /sysroot/var"))?;
+            }
+            if !overridden_roles.contains("home")
+                && vfs
+                    .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
+                    .await
+                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            {
+                self.mount_ephemeral_tmpfs_on_sysroot(
+                    vfs,
+                    "volatile-home",
+                    "/sysroot/home",
+                    0o755,
+                    false,
+                    attempt,
+                )
+                .await
+                .map_err(|e| Error::because(e, "mount volatile /sysroot/home"))?;
+            }
+            if vfs
+                .statat(INIT, StartAnchor::Root, "/sysroot/root", false)
+                .await
+                .is_ok_and(|st| st.kind() == S_IFDIR)
+            {
+                self.mount_ephemeral_tmpfs_on_sysroot(
+                    vfs,
+                    "volatile-root",
+                    "/sysroot/root",
+                    0o700,
+                    false,
+                    attempt,
+                )
+                .await
+                .map_err(|e| Error::because(e, "mount volatile /sysroot/root"))?;
+            }
+            return Ok(dps_usr_fs);
+        }
+
+        let cowfs = root_cowfs.expect("checked Some above");
+        if is_snapshot {
+            if cowfs.has_subvol("@home")
+                && vfs
+                    .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
+                    .await
+                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            {
+                let home_view = cowfs
+                    .open_subvol_view("@home")
+                    .map_err(|e| Error::because(e, "open snapshot @home"))?;
+                let home_backing = Rc::new(
+                    MountBacking::new(home_view, FsType::Cowfs)
+                        .with_ceilings(true, false)
+                        .with_volume_device(Rc::new(
+                            crate::boot_stage::cowfs_volume_device_for_subvol(
+                                Rc::clone(cowfs),
+                                "@home",
+                            ),
+                        )),
+                );
+                let id = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        home_backing,
+                        None,
+                        &format!("{root_source}:@home"),
+                        "/sysroot/home",
+                        MountFlags {
+                            rdonly: true,
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_RDONLY | mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Error::because(e, "mount snapshot @home"))?;
+                attempt.record_mount(id);
+            }
+            return Ok(dps_usr_fs);
+        }
+
+        // `/sysroot/var` (fstab > DPS role=var > @var subvol, RW nosuid,nodev)
+        if !overridden_roles.contains("var")
+            && vfs
+                .statat(INIT, StartAnchor::Root, "/sysroot/var", false)
+                .await
+                .is_ok_and(|st| st.kind() == S_IFDIR)
+        {
+            if let Some(ref var_vol) = dps.var {
+                let (cfg, binder) = bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
+                    CowFsConfig::local_browser(Rc::clone(&clock))
+                        .with_arena(ArenaConfig::fixed_32mib()),
+                );
+                let fs = Rc::new(
+                    CowFs::open(
+                        Rc::clone(js_store),
+                        Rc::clone(js_store),
+                        VolumeId(var_vol.clone()),
+                        cowfs::CowFsOpenMode::ReadWrite(writer_mode.to_cowtree_mode()),
+                        cfg,
+                    )
+                    .await
+                    .map_err(|e| {
+                        Error::because(e, format!("open DPS var volume {var_vol}: {e:?}"))
+                    })?,
+                );
+                attempt.dps_dirty.push(binder.attach(&fs));
+                let backing = Rc::new(
+                    MountBacking::new(Rc::clone(&fs) as Rc<dyn Filesystem>, FsType::Cowfs)
+                        .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
+                            &fs,
+                        )))),
+                );
+                let id = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        backing,
+                        None,
+                        &format!("cowfs:{var_vol}"),
+                        "/sysroot/var",
+                        MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Error::because(e, "mount DPS /sysroot/var"))?;
+                attempt.record_mount(id);
+                attempt.dps.push(fs);
+            } else if cowfs.has_subvol("@var") {
+                let view = cowfs
+                    .open_subvol_view("@var")
+                    .map_err(|e| Error::because(e, "open @var subvol"))?;
+                let backing = Rc::new(
+                    MountBacking::new(view, FsType::Cowfs).with_volume_device(Rc::new(
+                        crate::boot_stage::cowfs_volume_device_for_subvol(Rc::clone(cowfs), "@var"),
+                    )),
+                );
+                let id = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        backing,
+                        None,
+                        &format!("{root_source}:@var"),
+                        "/sysroot/var",
+                        MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Error::because(e, "mount @var /sysroot/var"))?;
+                attempt.record_mount(id);
+            }
+        }
+
+        // `/sysroot/home` (fstab > DPS role=home > @home subvol, RW nosuid,nodev)
+        if !overridden_roles.contains("home")
+            && vfs
+                .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
+                .await
+                .is_ok_and(|st| st.kind() == S_IFDIR)
+        {
+            if let Some(ref home_vol) = dps.home {
+                let (cfg, binder) = bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
+                    CowFsConfig::local_browser(Rc::clone(&clock))
+                        .with_arena(ArenaConfig::fixed_32mib()),
+                );
+                let fs = Rc::new(
+                    CowFs::open(
+                        Rc::clone(js_store),
+                        Rc::clone(js_store),
+                        VolumeId(home_vol.clone()),
+                        cowfs::CowFsOpenMode::ReadWrite(writer_mode.to_cowtree_mode()),
+                        cfg,
+                    )
+                    .await
+                    .map_err(|e| {
+                        Error::because(e, format!("open DPS home volume {home_vol}: {e:?}"))
+                    })?,
+                );
+                attempt.dps_dirty.push(binder.attach(&fs));
+                let backing = Rc::new(
+                    MountBacking::new(Rc::clone(&fs) as Rc<dyn Filesystem>, FsType::Cowfs)
+                        .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
+                            &fs,
+                        )))),
+                );
+                let id = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        backing,
+                        None,
+                        &format!("cowfs:{home_vol}"),
+                        "/sysroot/home",
+                        MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Error::because(e, "mount DPS /sysroot/home"))?;
+                attempt.record_mount(id);
+                attempt.dps.push(fs);
+            } else if cowfs.has_subvol("@home") {
+                let view = cowfs
+                    .open_subvol_view("@home")
+                    .map_err(|e| Error::because(e, "open @home subvol"))?;
+                let backing = Rc::new(
+                    MountBacking::new(view, FsType::Cowfs).with_volume_device(Rc::new(
+                        crate::boot_stage::cowfs_volume_device_for_subvol(
+                            Rc::clone(cowfs),
+                            "@home",
+                        ),
+                    )),
+                );
+                let id = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        backing,
+                        None,
+                        &format!("{root_source}:@home"),
+                        "/sysroot/home",
+                        MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Error::because(e, "mount @home /sysroot/home"))?;
+                attempt.record_mount(id);
+            }
+        }
+
+        // `/sysroot/root` (`@root` subvol RW nosuid,nodev so root bootstrap config persists)
+        if cowfs.has_subvol("@root")
+            && vfs
+                .statat(INIT, StartAnchor::Root, "/sysroot/root", false)
+                .await
+                .is_ok_and(|st| st.kind() == S_IFDIR)
+        {
+            let view = cowfs
+                .open_subvol_view("@root")
+                .map_err(|e| Error::because(e, "open @root subvol"))?;
+            let backing = Rc::new(
+                MountBacking::new(view, FsType::Cowfs).with_volume_device(Rc::new(
+                    crate::boot_stage::cowfs_volume_device_for_subvol(Rc::clone(cowfs), "@root"),
+                )),
+            );
+            let id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    backing,
+                    None,
+                    &format!("{root_source}:@root"),
+                    "/sysroot/root",
+                    MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .map_err(|e| Error::because(e, "mount @root /sysroot/root"))?;
+            attempt.record_mount(id);
+        }
+
+        Ok(dps_usr_fs)
+    }
+
+    /// Register `/usr` base `OverlayLayer` in `ExtManagerState` and mount `/sysroot/usr` strictly
+    /// RO (`MS_RDONLY | MS_NODEV`) or with an ephemeral volatile `tmpfs` upper strictly when
+    /// `volatile_mode == true`.
+    #[allow(clippy::too_many_arguments)]
+    async fn mount_stage2_usr_with_ext_base(
+        &self,
+        vfs: &Vfs,
+        usr_fs: Rc<dyn Filesystem>,
+        usr_subroot: Option<(abi::fs::Handle, String)>,
+        source_label: &str,
+        fstype: FsType,
+        volatile_mode: bool,
+        attempt: &mut Stage1BootAttempt,
+    ) -> vfs::Result<()> {
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let base_root = usr_subroot
+            .as_ref()
+            .map(|(h, _)| h.clone())
+            .unwrap_or_else(|| usr_fs.root());
+        let base_layer = vfs::overlayfs::OverlayLayer {
+            fs: Rc::clone(&usr_fs),
+            root: base_root,
+            label: format!("base:{source_label}"),
+        };
+        let ext_state = Rc::clone(&self.vfs_rt.borrow().ext_state);
+        ext_state
+            .borrow_mut()
+            .set_base_layer("/usr", base_layer.clone());
+
+        if volatile_mode {
+            let u = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "usr",
+                Box::new(|| {
+                    let ts = now_timespec();
+                    (ts.sec, ts.nsec)
+                }),
+            )
+            .await?;
+            ext_state
+                .borrow_mut()
+                .volatile_uppers
+                .insert("/usr".to_string(), u.clone());
+            let (ov_backing, ov_flags, ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay("/usr", vec![base_layer], Some(u))?;
+            let id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&ov_backing),
+                    None,
+                    "overlay",
+                    "/sysroot/usr",
+                    ov_flags,
+                    ov_locked,
+                    None,
+                )
+                .await?;
+            attempt.record_mount(id);
+            ext_state
+                .borrow_mut()
+                .record_overlay_mount("/usr", id, ov_backing);
+        } else {
+            let usr_backing =
+                Rc::new(MountBacking::new(usr_fs, fstype).with_ceilings(true, false));
+            let id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    usr_backing,
+                    usr_subroot,
+                    source_label,
+                    "/sysroot/usr",
+                    MountFlags {
+                        rdonly: true,
+                        nodev: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+                    None,
+                )
+                .await?;
+            attempt.record_mount(id);
+        }
+        Ok(())
+    }
 }
 
 #[wasm_bindgen]
@@ -3043,6 +3901,7 @@ impl Kernel {
         let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
             .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
         let js_store = Rc::new(JsCowfsStore { obj: store });
+        self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
 
         let opened = crate::linux_boot::open_or_create_esp_with_seed(
@@ -3190,6 +4049,7 @@ impl Kernel {
             return Ok(json!({ "ok": true, "default": entry_id }).to_string());
         }
         let js_store = Rc::new(JsCowfsStore { obj: store });
+        self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
         let opened = crate::linux_boot::open_or_create_esp(
             Rc::clone(&js_store),
@@ -3243,6 +4103,7 @@ impl Kernel {
             return Ok(json!({ "ok": true, "id": entry.id, "default": set_default }).to_string());
         }
         let js_store = Rc::new(JsCowfsStore { obj: store });
+        self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
         let opened = crate::linux_boot::open_or_create_esp(
             Rc::clone(&js_store),
@@ -3272,6 +4133,92 @@ impl Kernel {
             .map_err(crate::vfs_engine::map_errno)?;
         res.map_err(|e| fail(Error::from(e)))?;
         Ok(json!({ "ok": true, "id": entry.id, "default": set_default }).to_string())
+    }
+
+    /// Phase 4 (#135) greenfield recovery RPC: delete an unmounted legacy mutable `/etc` local
+    /// root volume and reset `boot_profile.root` to `volume_uuid: None` for clean `"amutable-v1"`
+    /// re-provisioning. Strictly requires Stage 0 or `Stage1Recovery`.
+    pub async fn boot_reset_root_volume(
+        &self,
+        volume_uuid: String,
+        store: Option<JsValue>,
+    ) -> Result<String, JsValue> {
+        let _guard = self.esp_lock.lock().await;
+        let (target_uuid, js_store) = {
+            let rt = self.vfs_rt.borrow();
+            if !matches!(
+                rt.boot_stage,
+                BootStage::Stage0Menu | BootStage::Stage1Recovery
+            ) {
+                return Err(fail(Error::because(
+                    Errno::EBUSY,
+                    "boot_reset_root_volume requires Stage 0 or Stage 1 Recovery",
+                )));
+            }
+            if rt.root_cowfs.is_some() {
+                return Err(fail(Error::because(
+                    Errno::EBUSY,
+                    "root volume is currently mounted",
+                )));
+            }
+            let trimmed = volume_uuid.trim();
+            let vol = if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                rt.recovery
+                    .as_ref()
+                    .and_then(|r| r.volume_uuid.clone())
+                    .ok_or_else(|| {
+                        fail(Error::because(
+                            Errno::EINVAL,
+                            "volume_uuid is required to reset root volume",
+                        ))
+                    })?
+            };
+            if !abi::auth_v2::valid_id(&vol) || vol == abi::boot::ESP_VOLUME_ID {
+                return Err(fail(Error::because(
+                    Errno::EINVAL,
+                    format!("refusing to reset invalid or protected volume '{vol}'"),
+                )));
+            }
+            if rt.cowfs_ctx.borrow().active_volumes.contains_key(&vol) {
+                return Err(fail(Error::because(
+                    Errno::EBUSY,
+                    format!("volume '{vol}' is still active"),
+                )));
+            }
+            let store_rc = match store.filter(|v| !v.is_null() && !v.is_undefined()) {
+                Some(s) => Rc::new(JsCowfsStore { obj: s }),
+                None => rt.cowfs_ctx.borrow().store.clone().ok_or_else(|| {
+                    fail(Error::because(
+                        Errno::ENODEV,
+                        "local cowfs store unavailable; pass store handle or inspect Stage 0 first",
+                    ))
+                })?,
+            };
+            (vol, store_rc)
+        };
+        match js_store.delete_volume(&VolumeId(target_uuid.clone())).await {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(e) => return Err(fail(Error::from(e))),
+        }
+        {
+            let mut rt = self.vfs_rt.borrow_mut();
+            let writer_mode = match rt.boot_profile.root {
+                RootSpec::CowFs { writer_mode, .. } => writer_mode,
+                _ => BootWriterMode::ForkOnBusy,
+            };
+            rt.boot_profile.root = RootSpec::CowFs {
+                volume_uuid: None,
+                writer_mode,
+            };
+            rt.boot_profile.pending_provision = true;
+            rt.recovery = None;
+            rt.stage1_failure = None;
+            rt.stage1_failure_errno = None;
+            rt.boot_stage = BootStage::Stage0Menu;
+        }
+        Ok(self.boot_status_json().to_string())
     }
 
     /// Boot the root selected by the BLS entry on the independent local ESP.
@@ -3333,6 +4280,7 @@ impl Kernel {
             ParsedKernelBootSecurity::from_opts_json(opts_json.as_deref()).map_err(fail)?;
 
         let js_store = Rc::new(JsCowfsStore { obj: store });
+        self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let vfs = self.vfs_rt.borrow().vfs.clone();
 
         // Record profile in `/run/os/boot-profile.json` (`0444`).
@@ -3413,7 +4361,6 @@ impl Kernel {
             None
         };
 
-        let mut opened_ro_home_cowfs: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>> = None;
         let mut mounted_remote = None;
         let mut mounted_root_fs: Option<Rc<dyn Filesystem>> = None;
         let mut mounted_root_fstype = FsType::Cowfs;
@@ -3566,7 +4513,14 @@ impl Kernel {
             (None, None) => {}
         }
 
-        let (state, kernel_desc, extra_sidecars, esp_read_only_flag) = match &requested_esp_source {
+        let (
+            state,
+            kernel_desc,
+            discovered_sidecars,
+            esp_homed_keys_full,
+            esp_publisher_pins,
+            esp_read_only_flag,
+        ) = match &requested_esp_source {
             abi::boot::BlsEntrySource::Local => {
                 let (esp_cfg, binder) = bind_dirty_flush_timer(
                     CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
@@ -3647,8 +4601,8 @@ impl Kernel {
                         ));
                     }
                 };
-                let sidecars = match crate::linux_boot::discover_esp_entry_sidecars(
-                    &esp.fs,
+                let discovered_sidecars = match crate::linux_boot::discover_esp_entry_sidecars_with_bytes_fs(
+                    &*esp.fs,
                     &chosen.id,
                 )
                 .await
@@ -3667,7 +4621,42 @@ impl Kernel {
                         ));
                     }
                 };
-                (state, kernel_desc, sidecars, esp_ro)
+                let esp_homed_keys_full =
+                    match crate::linux_boot::discover_esp_homed_signer_pins_with_bytes_fs(&*esp.fs)
+                        .await
+                    {
+                        Ok(k) => k,
+                        Err(e) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::NotBootable,
+                                format!("Invalid ESP /boot/homed-keys ({e:?})."),
+                                Some(format!("{e:?}")),
+                                None,
+                                chosen.id.clone(),
+                            ));
+                        }
+                    };
+                let esp_publisher_pins =
+                    match crate::linux_boot::read_esp_publisher_pins_fs(&*esp.fs).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::NotBootable,
+                                format!("Invalid ESP /boot/publisher-pins.json ({e:?})."),
+                                Some(format!("{e:?}")),
+                                None,
+                                chosen.id.clone(),
+                            ));
+                        }
+                    };
+                (
+                    state,
+                    kernel_desc,
+                    discovered_sidecars,
+                    esp_homed_keys_full,
+                    esp_publisher_pins,
+                    esp_ro,
+                )
             }
             abi::boot::BlsEntrySource::Cloud { tenant, volume_id } => {
                 // Strictly verify UKI + `<entry>.extra.d/` from THIS exact Cloud ESP volume
@@ -3757,7 +4746,7 @@ impl Kernel {
                         ));
                     }
                 };
-                let sidecars = match crate::linux_boot::discover_esp_entry_sidecars_fs(
+                let discovered_sidecars = match crate::linux_boot::discover_esp_entry_sidecars_with_bytes_fs(
                     &*cloud_esp.backing.fs,
                     &chosen.id,
                 )
@@ -3777,7 +4766,45 @@ impl Kernel {
                         ));
                     }
                 };
-                (state, kernel_desc, sidecars, true)
+                let esp_homed_keys_full = match crate::linux_boot::discover_esp_homed_signer_pins_with_bytes_fs(
+                    &*cloud_esp.backing.fs,
+                )
+                .await
+                {
+                    Ok(k) => k,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            format!("Invalid Cloud ESP /boot/homed-keys ({e:?})."),
+                            Some(format!("{e:?}")),
+                            None,
+                            chosen.qualified_id.clone(),
+                        ));
+                    }
+                };
+                let esp_publisher_pins =
+                    match crate::linux_boot::read_esp_publisher_pins_fs(&*cloud_esp.backing.fs)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::NotBootable,
+                                format!("Invalid Cloud ESP /boot/publisher-pins.json ({e:?})."),
+                                Some(format!("{e:?}")),
+                                None,
+                                chosen.qualified_id.clone(),
+                            ));
+                        }
+                    };
+                (
+                    state,
+                    kernel_desc,
+                    discovered_sidecars,
+                    esp_homed_keys_full,
+                    esp_publisher_pins,
+                    true,
+                )
             }
         };
         let chosen_bls_entry_owned = match preset {
@@ -3904,13 +4931,23 @@ impl Kernel {
             }
         }
         let init_path = abi::boot::parse_init_from_cmdline(&effective_cmdline);
-        // Phase 3 (#134): Lock immutable `LockedBootPolicy` + `/run/os/boot-policy.json` (`0444`)
-        // immediately after UKI + same-ESP `.extra.d/` verification & cmdline finalization —
+        // Phase 3 (#134) + Phase 4 (#135): Lock immutable `LockedBootPolicy` (incl. `sysext` /
+        // `confext` selectors and `/boot/homed-keys` SHA-384 pins) + `/run/os/boot-policy.json`
+        // (`0444`), and stage verified `.extra.d/` bytes into an in-memory RO `tmpfs` (zero TOCTOU!)
         // strictly BEFORE consuming oneshot, mounting `/sysroot`, any `crypttab` prompt, or `/var` unlock!
-        let locked_policy = match crate::linux_boot::build_locked_boot_policy(
+        let extra_sidecar_entries: Vec<abi::boot::ExtraSidecarEntry> = discovered_sidecars
+            .iter()
+            .map(|s| s.entry.clone())
+            .collect();
+        let homed_signer_pins: Vec<abi::boot::ExtraSidecarEntry> = esp_homed_keys_full
+            .iter()
+            .map(|(pin, _)| pin.clone())
+            .collect();
+        let locked_policy = match crate::linux_boot::build_locked_boot_policy_with_pins(
             chosen_bls_entry,
             &kernel_desc,
-            extra_sidecars,
+            extra_sidecar_entries,
+            homed_signer_pins,
             &effective_cmdline,
         ) {
             Ok(p) => p,
@@ -3920,6 +4957,27 @@ impl Kernel {
                     format!("Invalid Stage 1 boot policy: {e}"),
                     Some(format!("{:?}", e.errno)),
                     Some(effective_cmdline),
+                    chosen_bls_entry.id.clone(),
+                ));
+            }
+        };
+        let extra_fs = match crate::linux_boot::verify_and_stage_extra_sidecars(
+            &locked_policy,
+            &discovered_sidecars,
+            Box::new(|| {
+                let ts = now_timespec();
+                (ts.sec, ts.nsec)
+            }),
+        )
+        .await
+        {
+            Ok(fs) => fs,
+            Err(e) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    format!("Failed to stage verified ESP .extra.d sidecars: {e}"),
+                    Some(format!("{:?}", e.errno)),
+                    None,
                     chosen_bls_entry.id.clone(),
                 ));
             }
@@ -4567,7 +5625,7 @@ impl Kernel {
                 }
                 mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
                 mounted_root_fstype = FsType::TmpFs;
-                mounted_root_rdonly = parse_cmdline_root_read_only(&effective_cmdline);
+                mounted_root_rdonly = true;
                 mounted_root_source = "tmpfs:ephemeral".into();
                 info_opt = Some(MountedRootInfo {
                     fstype: "tmpfs".into(),
@@ -4631,7 +5689,7 @@ impl Kernel {
                     }
                     mounted_root_fs = Some(eph_fs as Rc<dyn Filesystem>);
                     mounted_root_fstype = FsType::TmpFs;
-                    mounted_root_rdonly = parse_cmdline_root_read_only(&effective_cmdline);
+                    mounted_root_rdonly = true;
                     mounted_root_source = "tmpfs:ephemeral".into();
                     info_opt = Some(MountedRootInfo {
                         fstype: "tmpfs".into(),
@@ -4748,11 +5806,23 @@ impl Kernel {
                             chosen_bls_entry.qualified_id.clone(),
                         ));
                     }
-                    // R6-H9 (#134): Never reopen `@home` by mutable snapshot name; retain the
-                    // already-verified `snap_fs` handle and open `@home` directly via
-                    // `open_subvol_view("@home")` at mount time.
-                    if snap_fs.has_subvol("@home") {
-                        opened_ro_home_cowfs = Some(Rc::clone(&snap_fs));
+                    if let Err(found_layout) =
+                        crate::cowfs_bridge::verify_amutable_root_layout(&snap_fs).await
+                    {
+                        let _ = snap_fs.close_clean().await;
+                        let msg = crate::cowfs_bridge::format_legacy_etc_message(
+                            &volume_uuid,
+                            found_layout.as_deref(),
+                        );
+                        return Ok(enter_recovery(
+                            RecoveryReason::AmutableLegacyEtcResetRequired {
+                                found_layout,
+                                expected_layout: abi::volume::AMUTABLE_LAYOUT_V1.to_string(),
+                            },
+                            Some(volume_uuid),
+                            vec![snapshot],
+                            msg,
+                        ));
                     }
                     {
                         let (vblk, dev_fs, cowfs_ctx) = {
@@ -4852,11 +5922,15 @@ impl Kernel {
                     //    - Codex #14: binds the 5-second dirty commit deadline timer via `on_dirty`.
                     //    - Codex #7: when a verified Release v2 `RootTemplate` is supplied, seeds
                     //      strictly from it; otherwise on fresh dev boot only, seeds built-in defaults.
+                    let _ = target_local_ro;
+                    let open_backing_ro = locked_policy.volatile_mode
+                        && volume_uuid.is_some()
+                        && !may_provision;
                     let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
                     let config = CowFsConfig::local_browser(clock.clone())
                         .with_arena(ArenaConfig::fixed_32mib())
                         .with_subvol(&target_local_subvol);
-                    let (config, dirty_binder) = if target_local_ro {
+                    let (config, dirty_binder) = if open_backing_ro {
                         (config, None)
                     } else {
                         let (cfg, binder) = bind_dirty_flush_timer(config);
@@ -4868,7 +5942,7 @@ impl Kernel {
                             Rc::clone(&js_store),
                             Some(existing_uuid.clone()),
                             writer_mode.to_cowtree_mode(),
-                            target_local_ro,
+                            open_backing_ro,
                             may_provision,
                             parsed_root_template.as_ref(),
                             parsed_root_template
@@ -5074,7 +6148,7 @@ impl Kernel {
                             Rc::clone(&js_store),
                             None,
                             writer_mode.to_cowtree_mode(),
-                            target_local_ro,
+                            open_backing_ro,
                             may_provision,
                             parsed_root_template.as_ref(),
                             parsed_root_template
@@ -5153,6 +6227,32 @@ impl Kernel {
                                 format!("Failed to seed fresh os-cowfs root ({e:?})."),
                             ));
                         }
+                        if let Err(e) =
+                            crate::cowfs_bridge::stamp_amutable_root_layout(&opened.fs).await
+                        {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{e:?}"),
+                                    detail: format!("failed to stamp amutable-v1 root layout: {e:?}"),
+                                },
+                                Some(opened.volume_uuid),
+                                Vec::new(),
+                                format!("Failed to stamp amutable-v1 root layout ({e:?})."),
+                            ));
+                        }
+                        if let Err(e) =
+                            crate::cowfs_bridge::ensure_amutable_subvols(&opened.fs).await
+                        {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{e:?}"),
+                                    detail: format!("failed to create @var/@home/@root subvols: {e:?}"),
+                                },
+                                Some(opened.volume_uuid),
+                                Vec::new(),
+                                format!("Failed to create persistent root subvolumes ({e:?})."),
+                            ));
+                        }
                         if let Err(e) = opened.fs.commit_tx_group().await {
                             return Ok(enter_recovery(
                                 RecoveryReason::IoError {
@@ -5166,6 +6266,56 @@ impl Kernel {
                         }
                         opened.first_boot_seeded = true;
                         opened.base_epoch = opened.fs.current_head().epoch;
+                    }
+
+                    // Phase 4 (#135) Greenfield cutover: reject any existing local root lacking
+                    // `"amutable-v1"` + matching canonical `/etc` SHA-384 without mutating it!
+                    if !opened.newly_created
+                        && let Err(found_layout) =
+                            crate::cowfs_bridge::verify_amutable_root_layout(&opened.fs).await
+                    {
+                        let has_etc = opened
+                            .fs
+                            .lookup(&Cred::root(), &opened.fs.root(), "etc")
+                            .await
+                            .is_ok();
+                        let has_role_root = opened.fs.volume_role().await.unwrap_or(None).as_deref()
+                            == Some(abi::volume::VolumeRole::Root.as_str());
+                        let vol_id = opened.volume_uuid.clone();
+                        attempt.root_dirty = None;
+                        attempt.root = None;
+                        let _ = opened.fs.close_clean().await;
+                        if !has_etc && !has_role_root && found_layout.is_none() {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::NotBootable,
+                                format!(
+                                    "Root filesystem '{vol_id}' is not bootable (missing OS layout and /etc)."
+                                ),
+                                Some("plain data volume lacking amutable-v1 OS root".into()),
+                                Some(format!("cowfs:{vol_id}")),
+                                chosen_bls_entry.id.clone(),
+                            ));
+                        }
+                        let snaps: Vec<String> = js_store
+                            .list_snapshots(&VolumeId(vol_id.clone()))
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|s| s.name)
+                            .collect();
+                        let msg = crate::cowfs_bridge::format_legacy_etc_message(
+                            &vol_id,
+                            found_layout.as_deref(),
+                        );
+                        return Ok(enter_recovery(
+                            RecoveryReason::AmutableLegacyEtcResetRequired {
+                                found_layout,
+                                expected_layout: abi::volume::AMUTABLE_LAYOUT_V1.to_string(),
+                            },
+                            Some(vol_id),
+                            snaps,
+                            msg,
+                        ));
                     }
 
                     // R3-H11 / R4-H18 (#134): Existing volumes are verified inside
@@ -5253,9 +6403,8 @@ impl Kernel {
                         }
                     }
 
-                    if target_local_ro {
-                        mounted_root_rdonly = true;
-                    }
+                    // Phase 4 (#135): Local CowFS root (`/`) is ALWAYS mounted strictly RO!
+                    mounted_root_rdonly = true;
                     mounted_root_source = if target_local_subvol == "@" {
                         format!("cowfs:{}", opened.volume_uuid)
                     } else {
@@ -5297,6 +6446,7 @@ impl Kernel {
 
         let account;
         let oldroot: Option<(u32, u64)>;
+        let esp_mount_ro_final: bool;
         let mut stage1_entries_seeded = 0usize;
         if root_statfs.f_type != fs_magic::TMPFS_MAGIC {
             return Ok(fail_to_stage0(
@@ -5355,22 +6505,35 @@ impl Kernel {
                     "Mounted root backend disagrees with LockedBootPolicy (EPERM).".into(),
                 ));
             }
-            let (root_backing, subroot) = if let Some(mounted) = mounted_remote {
-                (mounted.backing, Some((mounted.root, mounted.root_in_fs)))
-            } else {
-                let mut backing = MountBacking::new(
-                    mounted_root_fs.expect("prepared filesystem"),
-                    mounted_root_fstype,
-                );
-                if let Some(ref fs) = attempt.root {
-                    backing = backing
-                        .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(fs.clone())));
-                }
-                (
-                    Rc::new(backing.with_ceilings(mounted_root_rdonly, false)),
-                    None,
-                )
-            };
+            let (root_backing, subroot, root_fs_for_ext, root_handle_for_ext) =
+                if let Some(mounted) = mounted_remote {
+                    let fs_rc = Rc::clone(&mounted.backing.fs);
+                    let root_h = mounted.root.clone();
+                    (
+                        mounted.backing,
+                        Some((mounted.root, mounted.root_in_fs)),
+                        fs_rc,
+                        root_h,
+                    )
+                } else {
+                    let prepared_fs = mounted_root_fs.expect("prepared filesystem");
+                    let root_h = prepared_fs.root();
+                    let mut backing = MountBacking::new(
+                        Rc::clone(&prepared_fs),
+                        mounted_root_fstype,
+                    );
+                    if let Some(ref fs) = attempt.root {
+                        backing = backing.with_volume_device(Rc::new(
+                            CowFsVolumeDevice::from_mounted(fs.clone()),
+                        ));
+                    }
+                    (
+                        Rc::new(backing.with_ceilings(mounted_root_rdonly, false)),
+                        None,
+                        prepared_fs,
+                        root_h,
+                    )
+                };
             let sysroot_id = match self
                 .with_page_scope(
                     false,
@@ -5383,10 +6546,11 @@ impl Kernel {
                         "/sysroot",
                         MountFlags {
                             rdonly: mounted_root_rdonly,
+                            nodev: mounted_root_rdonly,
                             ..MountFlags::default()
                         },
                         if mounted_root_rdonly {
-                            mount_flags::MS_RDONLY
+                            mount_flags::MS_RDONLY | mount_flags::MS_NODEV
                         } else {
                             0
                         },
@@ -5413,112 +6577,34 @@ impl Kernel {
             // defeats clean-shutdown pruning (`BOOT-R2-P1-08`).
             let preserve_unmodified = mounted_root_rdonly || info.ephemeral_if_unmodified;
 
-            // Mount RO `@home` subvolume on snapshot roots or RW `@home` subvolume on RW roots (Codex #32).
-            if let Some(snap_parent) = opened_ro_home_cowfs.take()
-                && vfs
-                    .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
-                    .await
-                    .is_ok_and(|st| st.kind() == S_IFDIR)
+            // Phase 4 (#135): Mount RO `/sysroot/.extra` and dual-verified early `confext`
+            // `/sysroot/etc` `OverlayFs` (`[early_confexts..., base_etc]`, ephemeral `tmpfs` upper
+            // strictly when `volatile_mode == true`) BEFORE `/etc/fstab` reading, DPS discovery,
+            // and `crypttab` unlock!
+            if let Err(e) = self
+                .with_page_scope(
+                    false,
+                    self.mount_amutable_sysroot_etc_and_extra_for_attempt(
+                        &vfs,
+                        Rc::clone(&root_fs_for_ext),
+                        root_handle_for_ext.clone(),
+                        &extra_fs,
+                        &locked_policy,
+                        security.trust.clone(),
+                        &esp_publisher_pins,
+                        &esp_homed_keys_full,
+                        attempt,
+                    ),
+                )
+                .await
             {
-                let home_view = match snap_parent.open_subvol_view("@home") {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Ok(abort_before_pivot(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("open @home subvol view failed: {e:?}"),
-                            },
-                            format!("Failed to open @home subvolume view ({e:?})."),
-                        ));
-                    }
-                };
-                let home_backing = MountBacking::new(home_view, FsType::Cowfs)
-                    .with_ceilings(true, false)
-                    .with_volume_device(Rc::new(
-                        crate::boot_stage::cowfs_volume_device_for_subvol(snap_parent, "@home"),
-                    ));
-                let home_backing = Rc::new(home_backing);
-                match vfs
-                    .mount_on_namespace(
-                        &sys_ns,
-                        &root_cred,
-                        home_backing,
-                        None,
-                        &format!("{mounted_root_source}:@home"),
-                        "/sysroot/home",
-                        MountFlags {
-                            rdonly: true,
-                            ..MountFlags::default()
-                        },
-                        mount_flags::MS_RDONLY,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(id) => attempt.record_mount(id),
-                    Err(e) => {
-                        return Ok(abort_before_pivot(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("mount @home on /sysroot/home failed: {e:?}"),
-                            },
-                            format!("Failed to mount @home subvolume ({e:?})."),
-                        ));
-                    }
-                }
-            } else if !mounted_root_rdonly
-                && let Some(ref cowfs) = attempt.root
-                && cowfs.has_subvol("@home")
-            {
-                let mount_home_res: vfs::Result<Option<vfs::MountId>> = async {
-                    let can_mount_home = if preserve_unmodified {
-                        vfs.statat(INIT, StartAnchor::Root, "/sysroot/home", false)
-                            .await
-                            .is_ok_and(|st| st.kind() == S_IFDIR)
-                    } else {
-                        ensure_dir_vfs(&vfs, "/sysroot/home", 0o755).await?;
-                        true
-                    };
-                    if !can_mount_home {
-                        return Ok(None);
-                    }
-                    let home_view = cowfs.open_subvol_view("@home")?;
-                    let home_backing = Rc::new(
-                        MountBacking::new(home_view, FsType::Cowfs).with_volume_device(Rc::new(
-                            crate::boot_stage::cowfs_volume_device_for_subvol(
-                                Rc::clone(cowfs),
-                                "@home",
-                            ),
-                        )),
-                    );
-                    vfs.mount_on_namespace(
-                        &sys_ns,
-                        &root_cred,
-                        home_backing,
-                        None,
-                        &format!("{mounted_root_source}:@home"),
-                        "/sysroot/home",
-                        MountFlags::default(),
-                        0,
-                        None,
-                    )
-                    .await
-                    .map(Some)
-                }
-                .await;
-                match mount_home_res {
-                    Ok(Some(id)) => attempt.record_mount(id),
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Ok(abort_before_pivot(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("mount RW @home on /sysroot/home failed: {e:?}"),
-                            },
-                            format!("Failed to mount @home subvolume ({e:?})."),
-                        ));
-                    }
-                }
+                return Ok(abort_before_pivot(
+                    RecoveryReason::IoError {
+                        errno: format!("{:?}", e.errno),
+                        detail: e.to_string(),
+                    },
+                    format!("Failed to stage Phase 4 /sysroot/etc & /.extra: {e}"),
+                ));
             }
 
             // Strict Linux/DDI bootability verification BEFORE touching `/sysroot` (#128):
@@ -5605,7 +6691,44 @@ impl Kernel {
                 }
             };
             let allow_ddi_usr = resolved_usr_ddi.is_some();
-            if !has_native_init && !allow_ddi_usr {
+
+            // Phase 4 (#135): DPS volume-role auto-discovery + persistent RW `/var`, `/home`,
+            // `/root` (or volatile `tmpfs` under `systemd.volatile=yes`) for local roots.
+            let is_snapshot_root = info.fstype == "cowfs-snapshot";
+            let dps_usr_fs = if !mounted_root_is_cloud {
+                let root_cowfs_opt = attempt.root.clone();
+                match self
+                    .mount_amutable_local_state_and_dps(
+                        &vfs,
+                        &js_store,
+                        root_cowfs_opt.as_ref(),
+                        is_snapshot_root,
+                        &mounted_root_source,
+                        &info.volume_uuid,
+                        info.writer_mode,
+                        locked_policy.volatile_mode,
+                        allow_ddi_usr,
+                        attempt,
+                    )
+                    .await
+                {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let detail = e.to_string();
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{:?}", e.errno),
+                                detail: detail.clone(),
+                            },
+                            format!("Refusing to boot: {detail}"),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+
+            if !has_native_init && !allow_ddi_usr && dps_usr_fs.is_none() {
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
                     format!(
@@ -5717,7 +6840,9 @@ impl Kernel {
                         };
                         (Rc::clone(&cloud_esp.backing), true, vol_label)
                     } else if let Some(ref local_esp) = attempt.esp {
-                        let ro = esp_read_only_flag || mounted_root_rdonly;
+                        // Phase 4 (#135): keep `/boot` ESP writable on normal non-snapshot boots
+                        // (so `homectl enroll-signer` and `bootctl` work on RO `/`) when ESP lock is RW!
+                        let ro = esp_read_only_flag || is_snapshot_root;
                         let mut b = MountBacking::new(
                             Rc::clone(&local_esp.fs) as Rc<dyn Filesystem>,
                             FsType::Cowfs,
@@ -5742,6 +6867,7 @@ impl Kernel {
                             chosen_bls_entry.id.clone(),
                         ));
                     };
+                esp_mount_ro_final = esp_ro;
                 match self
                     .with_page_scope(false, async {
                         if !preserve_unmodified {
@@ -5914,40 +7040,98 @@ impl Kernel {
                     }
                 }
                 let usr_subroot = usr_image.handle_at("/usr").map(|h| (h, "/usr".to_string()));
-                let usr_backing = Rc::new(
-                    MountBacking::new(Rc::new(usr_image), FsType::Image).with_ceilings(true, false),
-                );
-                match vfs
-                    .mount_on_namespace(
-                        &sys_ns,
-                        &root_cred,
-                        usr_backing,
+                if let Err(e) = self
+                    .mount_stage2_usr_with_ext_base(
+                        &vfs,
+                        Rc::new(usr_image) as Rc<dyn Filesystem>,
                         usr_subroot,
                         "usr",
-                        "/sysroot/usr",
-                        MountFlags {
-                            rdonly: true,
-                            nodev: true,
-                            ..MountFlags::default()
-                        },
-                        mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
-                        None,
+                        FsType::Image,
+                        locked_policy.volatile_mode,
+                        attempt,
                     )
                     .await
                 {
-                    Ok(id) => attempt.record_mount(id),
-                    Err(e) => {
-                        return Ok(abort_before_pivot(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("mount /sysroot/usr failed: {e:?}"),
-                            },
-                            format!("Failed to mount Stage 2 /usr ({e:?})."),
-                        ));
-                    }
+                    return Ok(abort_before_pivot(
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("mount /sysroot/usr failed: {e:?}"),
+                        },
+                        format!("Failed to mount Stage 2 /usr ({e:?})."),
+                    ));
+                }
+            } else if let Some(dps_usr) = dps_usr_fs {
+                usr_fs_id = FsId(format!("dps-usr:{}", dps_usr.current_head().volume.0));
+                if let Err(e) = self
+                    .mount_stage2_usr_with_ext_base(
+                        &vfs,
+                        dps_usr as Rc<dyn Filesystem>,
+                        None,
+                        "dps-usr",
+                        FsType::Cowfs,
+                        locked_policy.volatile_mode,
+                        attempt,
+                    )
+                    .await
+                {
+                    return Ok(abort_before_pivot(
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("mount DPS /sysroot/usr failed: {e:?}"),
+                        },
+                        format!("Failed to mount DPS /usr ({e:?})."),
+                    ));
                 }
             } else if has_native_init {
                 usr_fs_id = FsId(format!("native-usr:{}", info.volume_uuid));
+                if let Some(base_usr) = crate::ext_bridge::lookup_base_dir_layer_at(
+                    Rc::clone(&root_fs_for_ext),
+                    &root_handle_for_ext,
+                    "usr",
+                )
+                .await
+                {
+                    let ext_state = Rc::clone(&self.vfs_rt.borrow().ext_state);
+                    ext_state
+                        .borrow_mut()
+                        .set_base_layer("/usr", base_usr.clone());
+                    if locked_policy.volatile_mode
+                        && let Ok(u) = crate::ext_bridge::make_ephemeral_volatile_upper(
+                            "usr",
+                            Box::new(|| {
+                                let ts = now_timespec();
+                                (ts.sec, ts.nsec)
+                            }),
+                        )
+                        .await
+                    {
+                        ext_state
+                            .borrow_mut()
+                            .volatile_uppers
+                            .insert("/usr".to_string(), u.clone());
+                        if let Ok((ov_backing, ov_flags, ov_locked)) =
+                            crate::ext_bridge::build_hierarchy_overlay("/usr", vec![base_usr], Some(u))
+                            && let Ok(id) = vfs
+                                .mount_on_namespace(
+                                    &sys_ns,
+                                    &root_cred,
+                                    Rc::clone(&ov_backing),
+                                    None,
+                                    "overlay",
+                                    "/sysroot/usr",
+                                    ov_flags,
+                                    ov_locked,
+                                    None,
+                                )
+                                .await
+                        {
+                            attempt.record_mount(id);
+                            ext_state
+                                .borrow_mut()
+                                .record_overlay_mount("/usr", id, ov_backing);
+                        }
+                    }
+                }
             }
 
             // Preflight `/sysroot<init_path>` executable header (`\0asm` or valid `#!` interpreter)
@@ -6065,48 +7249,13 @@ impl Kernel {
                 }
             }
 
-            // Non-destructively ensure Linux `/etc/fstab` and `/etc/crypttab` exist on RW primary
-            // local volumes (never clobbering Cloud or custom sysroots!), resolve & publish the
-            // active BLS entry (`fallback_used: false`) and `/proc/cmdline`, and auto-unlock
-            // keyfile-backed `/etc/crypttab` containers into `/dev/mapper/<name>` (#128).
+            // Phase 4 (#135): NEVER run legacy runtime `/etc` mutations (`seed_local_tables`)
+            // against a sealed read-only `/sysroot/etc`! `/sysroot/etc` (including any verified
+            // early `confext` supplying `/etc/crypttab` + `/etc/fstab`) is already mounted above.
+            // Publish the active BLS entry (`fallback_used: false`) and `/proc/cmdline`, and
+            // auto-unlock keyfile-backed `/etc/crypttab` containers into `/dev/mapper/<name>` (#128).
             let active_boot_entry_opt: Option<abi::boot::ActiveBootEntry>;
             {
-                let seed_local_etc = !mounted_root_is_cloud
-                    && !mounted_root_rdonly
-                    && !info.ephemeral_if_unmodified
-                    && target_local_subvol == "@";
-                if seed_local_etc {
-                    let concrete_uuid = Some(info.volume_uuid.as_str())
-                        .filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
-                    let setup: Result<(), Error> = async {
-                        for (dir, mode) in [
-                            ("/sysroot/etc", 0o755),
-                            ("/sysroot/etc/cryptsetup-keys.d", 0o700),
-                        ] {
-                            crate::linux_boot::ensure_dir_ro_tolerant(&vfs, dir, mode).await?;
-                        }
-                        for (dir, mode) in [
-                            ("/sysroot/mnt", 0o755),
-                            ("/sysroot/mnt/public", 0o755),
-                            ("/sysroot/mnt/sysroots", 0o755),
-                        ] {
-                            ensure_dir_vfs(&vfs, dir, mode)
-                                .await
-                                .map_err(|e| Error::because(e, dir))?;
-                        }
-                        crate::linux_boot::seed_local_tables(&vfs, "/sysroot", concrete_uuid).await
-                    }
-                    .await;
-                    if let Err(e) = setup {
-                        return Ok(fail_to_stage0(
-                            abi::boot::Stage1FailureKind::MountFailed,
-                            e.to_string(),
-                            Some(format!("{:?}", e.errno)),
-                            None,
-                            chosen_bls_entry.id.clone(),
-                        ));
-                    }
-                }
                 let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
                 let published = self
                     .with_page_scope(
@@ -6511,6 +7660,17 @@ impl Kernel {
                                     )
                                     .await?,
                                 );
+                                // Phase 4 (#135): Auto-merge Stage 2 `confext` & `sysext` once
+                                // `/var` and `/etc/fstab` mounts are live!
+                                let ext_state = Rc::clone(&self.vfs_rt.borrow().ext_state);
+                                let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions(
+                                    &vfs,
+                                    &ext_state,
+                                    security.trust.clone(),
+                                    now_secs(),
+                                )
+                                .await?;
+                                banners.extend(ext_warnings);
                                 if mounted_root_is_cloud
                                     && !self.boot_cloud_session_is_current(boot_cloud_gen)
                                 {
@@ -6574,9 +7734,9 @@ impl Kernel {
             attempt.cloud_esp.take();
             rt.root_cowfs = attempt.root.take();
             rt.root_dirty_guard = attempt.root_dirty.take();
-            rt.esp_mount_read_only = mounted_root_rdonly
-                || esp_read_only_flag
-                || attempt.esp.as_ref().is_some_and(|e| e.read_only);
+            rt.dps_cowfs = std::mem::take(&mut attempt.dps);
+            rt.dps_dirty_guards = std::mem::take(&mut attempt.dps_dirty);
+            rt.esp_mount_read_only = esp_mount_ro_final;
             rt.esp_cowfs = attempt.esp.take().map(|e| e.fs);
             rt.esp_dirty_guard = attempt.esp_dirty.take();
             rt.mounted_root = Some(info);
@@ -6714,11 +7874,18 @@ impl Kernel {
             }
             let _ = vfs.close(INIT, fd).await;
         }
-        let (cowfs, esp_cowfs, base_epoch) = {
+        let (cowfs, esp_cowfs, dps_cowfs, homed_state, base_epoch) = {
             let rt = self.vfs_rt.borrow();
             let base = rt.mounted_root.as_ref().map_or(0, |m| m.base_epoch);
-            (rt.root_cowfs.clone(), rt.esp_cowfs.clone(), base)
+            (
+                rt.root_cowfs.clone(),
+                rt.esp_cowfs.clone(),
+                rt.dps_cowfs.clone(),
+                Rc::clone(&rt.homed_state),
+                base,
+            )
         };
+        let _ = crate::homed_bridge::commit_all_active_homed(&homed_state).await;
         if let Some(esp) = esp_cowfs {
             esp.close_clean().await.map_err(|e| {
                 self.vfs_rt.borrow_mut().last_shutdown = Some(json!({"clean":false,"errno":e}));
@@ -6727,6 +7894,20 @@ impl Kernel {
             let mut rt = self.vfs_rt.borrow_mut();
             rt.esp_dirty_guard = None;
             rt.esp_cowfs = None;
+        }
+        if !dps_cowfs.is_empty() {
+            let mut remaining = Vec::new();
+            for dps in dps_cowfs {
+                if let Err(e) = dps.close_clean().await {
+                    remaining.push(dps);
+                    self.vfs_rt.borrow_mut().dps_cowfs = remaining;
+                    self.vfs_rt.borrow_mut().last_shutdown = Some(json!({"clean":false,"errno":e}));
+                    return Err(fail(Error::from(e)));
+                }
+            }
+            let mut rt = self.vfs_rt.borrow_mut();
+            rt.dps_dirty_guards.clear();
+            rt.dps_cowfs.clear();
         }
         let ctx = Rc::clone(&self.vfs_rt.borrow().cowfs_ctx);
         let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
@@ -6795,12 +7976,25 @@ impl Kernel {
     /// Codex Finding #16). Does not mutate unmodified ephemeral forks.
     pub async fn flush_root(&self) -> Result<String, JsValue> {
         let _guard = self.esp_lock.lock().await;
-        let (cowfs, esp_cowfs) = {
+        let (cowfs, esp_cowfs, dps_cowfs, homed_state) = {
             let rt = self.vfs_rt.borrow();
-            (rt.root_cowfs.clone(), rt.esp_cowfs.clone())
+            (
+                rt.root_cowfs.clone(),
+                rt.esp_cowfs.clone(),
+                rt.dps_cowfs.clone(),
+                Rc::clone(&rt.homed_state),
+            )
         };
+        crate::homed_bridge::commit_all_active_homed(&homed_state)
+            .await
+            .map_err(crate::vfs_engine::map_errno)?;
         if let Some(esp) = esp_cowfs {
             esp.flush_for_suspend()
+                .await
+                .map_err(crate::vfs_engine::map_errno)?;
+        }
+        for dps in dps_cowfs {
+            dps.flush_for_suspend()
                 .await
                 .map_err(crate::vfs_engine::map_errno)?;
         }
@@ -7633,6 +8827,7 @@ impl Kernel {
         let _ = write_file_vfs(&vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await;
 
         let js_store = Rc::new(JsCowfsStore { obj: store });
+        self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let enter_recovery = |prof: &BootProfile,
                               reason: RecoveryReason,
                               vol: Option<String>,
@@ -8018,11 +9213,13 @@ impl Kernel {
                 None,
             ));
         }
-        // Phase 3 (#134): Discover lex-ordered `<entry>.extra.d/` sidecars from the same ESP and
-        // lock immutable `LockedBootPolicy` + `/run/os/boot-policy.json` (`0444`) strictly BEFORE
-        // oneshot consumption, `/sysroot` mount, or any `crypttab` prompt!
-        let extra_sidecars = match crate::linux_boot::discover_esp_entry_sidecars(
-            &esp.fs,
+        // Phase 3 (#134) + Phase 4 (#135): Discover lex-ordered `<entry>.extra.d/` sidecars,
+        // `/boot/homed-keys/*.json` pins, and `/boot/publisher-pins.json` from the same ESP, lock
+        // immutable `LockedBootPolicy` + `/run/os/boot-policy.json` (`0444`), and stage verified
+        // sidecars into RO `tmpfs` (zero TOCTOU!) strictly BEFORE oneshot consumption, `/sysroot`
+        // mount, or any `crypttab` prompt!
+        let discovered_sidecars = match crate::linux_boot::discover_esp_entry_sidecars_with_bytes_fs(
+            &*esp.fs,
             &chosen_bls_entry.id,
         )
         .await
@@ -8042,10 +9239,53 @@ impl Kernel {
                 ));
             }
         };
-        let locked_policy = match crate::linux_boot::build_locked_boot_policy(
+        let esp_homed_keys_full =
+            match crate::linux_boot::discover_esp_homed_signer_pins_with_bytes_fs(&*esp.fs).await {
+                Ok(k) => k,
+                Err(e) => {
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("invalid ESP /boot/homed-keys: {e:?}"),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        format!("Refusing to boot: invalid ESP /boot/homed-keys ({e:?})."),
+                        None,
+                    ));
+                }
+            };
+        let esp_publisher_pins =
+            match crate::linux_boot::read_esp_publisher_pins_fs(&*esp.fs).await {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("invalid ESP /boot/publisher-pins.json: {e:?}"),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        format!("Refusing to boot: invalid ESP /boot/publisher-pins.json ({e:?})."),
+                        None,
+                    ));
+                }
+            };
+        let extra_sidecars: Vec<abi::boot::ExtraSidecarEntry> = discovered_sidecars
+            .iter()
+            .map(|s| s.entry.clone())
+            .collect();
+        let homed_signer_pins: Vec<abi::boot::ExtraSidecarEntry> = esp_homed_keys_full
+            .iter()
+            .map(|(pin, _)| pin.clone())
+            .collect();
+        let locked_policy = match crate::linux_boot::build_locked_boot_policy_with_pins(
             &chosen_bls_entry,
             &kernel_desc,
             extra_sidecars,
+            homed_signer_pins,
             &effective_cmdline,
         ) {
             Ok(p) => p,
@@ -8059,6 +9299,31 @@ impl Kernel {
                     profile_vol_hint,
                     Vec::new(),
                     format!("Invalid Stage 1 boot policy: {e}"),
+                    None,
+                ));
+            }
+        };
+        let extra_fs = match crate::linux_boot::verify_and_stage_extra_sidecars(
+            &locked_policy,
+            &discovered_sidecars,
+            Box::new(|| {
+                let ts = now_timespec();
+                (ts.sec, ts.nsec)
+            }),
+        )
+        .await
+        {
+            Ok(fs) => fs,
+            Err(e) => {
+                return Ok(enter_recovery(
+                    &profile,
+                    RecoveryReason::IoError {
+                        errno: format!("{:?}", e.errno),
+                        detail: e.to_string(),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    format!("Failed to stage verified ESP .extra.d sidecars: {e}"),
                     None,
                 ));
             }
@@ -8173,10 +9438,9 @@ impl Kernel {
             }
         };
 
-        let mut opened_ro_home: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>> = None;
         let root_fs: Rc<dyn Filesystem>;
         let mut root_fstype = FsType::Cowfs;
-        let mut root_rdonly = target_ro;
+        let root_rdonly;
         let root_source: String;
         let info: MountedRootInfo;
         let mut banners: Vec<String> = Vec::new();
@@ -8240,7 +9504,7 @@ impl Kernel {
                 }
                 root_fs = eph as Rc<dyn Filesystem>;
                 root_fstype = FsType::TmpFs;
-                root_rdonly = parse_cmdline_root_read_only(&effective_cmdline);
+                root_rdonly = true;
                 root_source = "tmpfs:ephemeral".into();
                 info = MountedRootInfo {
                     fstype: "tmpfs".into(),
@@ -8362,10 +9626,25 @@ impl Kernel {
                         None,
                     ));
                 }
-                // R6-H9 (#134): Never reopen `@home` by mutable snapshot name; retain the
-                // already-verified `snap_fs` handle and open `@home` via `open_subvol_view`.
-                if snap_fs.has_subvol("@home") {
-                    opened_ro_home = Some(Rc::clone(&snap_fs));
+                if let Err(found_layout) =
+                    crate::cowfs_bridge::verify_amutable_root_layout(&snap_fs).await
+                {
+                    let _ = snap_fs.close_clean().await;
+                    let msg = crate::cowfs_bridge::format_legacy_etc_message(
+                        &volume_uuid,
+                        found_layout.as_deref(),
+                    );
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::AmutableLegacyEtcResetRequired {
+                            found_layout,
+                            expected_layout: abi::volume::AMUTABLE_LAYOUT_V1.to_string(),
+                        },
+                        Some(volume_uuid),
+                        vec![snapshot],
+                        msg,
+                        None,
+                    ));
                 }
                 {
                     let (vblk, dev_fs, cowfs_ctx) = {
@@ -8418,6 +9697,10 @@ impl Kernel {
                 volume_uuid,
                 writer_mode,
             } => {
+                let _ = target_ro;
+                let open_backing_ro = locked_policy.volatile_mode
+                    && volume_uuid.is_some()
+                    && !profile.pending_provision;
                 let (cfg, dirty_binder) = bind_dirty_flush_timer::<JsCowfsStore, JsCowfsStore>(
                     CowFsConfig::local_browser(Rc::clone(&clock))
                         .with_arena(ArenaConfig::fixed_32mib())
@@ -8428,7 +9711,7 @@ impl Kernel {
                     Rc::clone(&js_store),
                     volume_uuid.clone(),
                     writer_mode.to_cowtree_mode(),
-                    target_ro,
+                    open_backing_ro,
                     profile.pending_provision,
                     Some(&root_template),
                     Some(&VerifiedAssetBlobStore),
@@ -8641,9 +9924,40 @@ impl Kernel {
                         fsck_report,
                     ));
                 }
-                if !target_ro {
+                // Phase 4 (#135) Greenfield cutover: reject existing legacy mutable `/etc` roots!
+                if !opened.newly_created
+                    && let Err(found_layout) =
+                        crate::cowfs_bridge::verify_amutable_root_layout(&opened.fs).await
+                {
+                    let vol_id = opened.volume_uuid.clone();
+                    let _ = opened.fs.close_clean().await;
+                    let snaps: Vec<String> = js_store
+                        .list_snapshots(&VolumeId(vol_id.clone()))
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| s.name)
+                        .collect();
+                    let msg = crate::cowfs_bridge::format_legacy_etc_message(
+                        &vol_id,
+                        found_layout.as_deref(),
+                    );
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::AmutableLegacyEtcResetRequired {
+                            found_layout,
+                            expected_layout: abi::volume::AMUTABLE_LAYOUT_V1.to_string(),
+                        },
+                        Some(vol_id),
+                        snaps,
+                        msg,
+                        fsck_report,
+                    ));
+                }
+                if !open_backing_ro {
                     attempt.root_dirty = Some(dirty_binder.attach(&opened.fs));
                 }
+                root_rdonly = true;
                 profile.pending_provision = false;
                 persist_provisioned_cowfs_profile_root(
                     &mut profile,
@@ -8715,12 +10029,15 @@ impl Kernel {
         let info_bytes = serde_json::to_vec_pretty(&info).unwrap_or_else(|_| b"{}".to_vec());
         let _ = write_file_vfs(&vfs, MOUNTED_ROOT_INFO_PATH, &info_bytes, 0o444).await;
 
-        // Mount prepared root at `/sysroot`, optional `@home`, independent ESP `/sysroot/boot`,
-        // optional Stage 2 `/usr`, fresh `/tmp`.
+        // Mount prepared root strictly RO (`MS_RDONLY | MS_NODEV`) at `/sysroot`, stage RO
+        // `/.extra` & dual-verified early `confext` `/sysroot/etc` BEFORE DPS & `crypttab`,
+        // mount DPS / persistent RW `/var`, `/home`, `/root` (or volatile `tmpfs`), independent
+        // ESP `/sysroot/boot`, Stage 2 `/usr`, fresh `/tmp`.
         ensure_dir_vfs(&vfs, "/sysroot", 0o755)
             .await
             .map_err(|e| fail(Error::from(e)))?;
-        let mut root_backing = MountBacking::new(root_fs, root_fstype);
+        let root_handle_for_ext = root_fs.root();
+        let mut root_backing = MountBacking::new(Rc::clone(&root_fs), root_fstype);
         if let Some(ref cowfs) = attempt.root {
             root_backing = root_backing
                 .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(cowfs))));
@@ -8738,10 +10055,11 @@ impl Kernel {
                 "/sysroot",
                 MountFlags {
                     rdonly: root_rdonly,
+                    nodev: root_rdonly,
                     ..MountFlags::default()
                 },
                 if root_rdonly {
-                    mount_flags::MS_RDONLY
+                    mount_flags::MS_RDONLY | mount_flags::MS_NODEV
                 } else {
                     0
                 },
@@ -8752,82 +10070,70 @@ impl Kernel {
         attempt.record_sysroot(standalone_sysroot_id);
 
         let preserve_unmodified = root_rdonly || info.ephemeral_if_unmodified;
-        if let Some(snap_parent) = opened_ro_home.take()
-            && vfs
-                .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
-                .await
-                .is_ok_and(|st| st.kind() == S_IFDIR)
+
+        // Phase 4 (#135): Mount RO `/sysroot/.extra` and dual-verified early `confext`
+        // `/sysroot/etc` `OverlayFs` (`[early_confexts..., base_etc]`, ephemeral `tmpfs` upper
+        // strictly when `volatile_mode == true`) BEFORE DPS discovery, `passwd_check`, & `crypttab`!
+        if let Err(e) = self
+            .mount_amutable_sysroot_etc_and_extra_for_attempt(
+                &vfs,
+                Rc::clone(&root_fs),
+                root_handle_for_ext.clone(),
+                &extra_fs,
+                &locked_policy,
+                security.trust.clone(),
+                &esp_publisher_pins,
+                &esp_homed_keys_full,
+                attempt,
+            )
+            .await
         {
-            let home_view = snap_parent
-                .open_subvol_view("@home")
-                .map_err(|e| fail(Error::from(e)))?;
-            let home_backing = MountBacking::new(home_view, FsType::Cowfs)
-                .with_ceilings(true, false)
-                .with_volume_device(Rc::new(
-                    crate::boot_stage::cowfs_volume_device_for_subvol(snap_parent, "@home"),
-                ));
-            let home_backing = Rc::new(home_backing);
-            let home_id = vfs
-                .mount_on_namespace(
-                    &sys_ns,
-                    &root_cred,
-                    home_backing,
-                    None,
-                    &format!("{root_source}:@home"),
-                    "/sysroot/home",
-                    MountFlags {
-                        rdonly: true,
-                        ..MountFlags::default()
-                    },
-                    mount_flags::MS_RDONLY,
-                    None,
-                )
-                .await
-                .map_err(|e| fail(Error::from(e)))?;
-            attempt.record_mount(home_id);
-        } else if !root_rdonly
-            && let Some(ref cowfs) = attempt.root
-            && cowfs.has_subvol("@home")
-        {
-            let can_mount_home = if preserve_unmodified {
-                vfs.statat(INIT, StartAnchor::Root, "/sysroot/home", false)
-                    .await
-                    .is_ok_and(|st| st.kind() == S_IFDIR)
-            } else {
-                ensure_dir_vfs(&vfs, "/sysroot/home", 0o755)
-                    .await
-                    .map_err(|e| fail(Error::from(e)))?;
-                true
-            };
-            if can_mount_home {
-                let home_view = cowfs
-                    .open_subvol_view("@home")
-                    .map_err(|e| fail(Error::from(e)))?;
-                let home_backing = Rc::new(
-                    MountBacking::new(home_view, FsType::Cowfs).with_volume_device(Rc::new(
-                        crate::boot_stage::cowfs_volume_device_for_subvol(
-                            Rc::clone(cowfs),
-                            "@home",
-                        ),
-                    )),
-                );
-                let home_id = vfs
-                    .mount_on_namespace(
-                        &sys_ns,
-                        &root_cred,
-                        home_backing,
-                        None,
-                        &format!("{root_source}:@home"),
-                        "/sysroot/home",
-                        MountFlags::default(),
-                        0,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| fail(Error::from(e)))?;
-                attempt.record_mount(home_id);
-            }
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: format!("{:?}", e.errno),
+                    detail: e.to_string(),
+                },
+                Some(info.volume_uuid),
+                Vec::new(),
+                format!("Failed to stage Phase 4 /sysroot/etc & /.extra: {e}"),
+                fsck_report,
+            ));
         }
+
+        let is_snapshot_root = info.fstype == "cowfs-snapshot";
+        let root_cowfs_opt = attempt.root.clone();
+        let dps_usr_fs = match self
+            .mount_amutable_local_state_and_dps(
+                &vfs,
+                &js_store,
+                root_cowfs_opt.as_ref(),
+                is_snapshot_root,
+                &root_source,
+                &info.volume_uuid,
+                info.writer_mode,
+                locked_policy.volatile_mode,
+                mount_ddi_usr,
+                attempt,
+            )
+            .await
+        {
+            Ok(u) => u,
+            Err(e) => {
+                let detail = e.to_string();
+                return Ok(enter_recovery(
+                    &profile,
+                    RecoveryReason::IoError {
+                        errno: format!("{:?}", e.errno),
+                        detail: detail.clone(),
+                    },
+                    Some(info.volume_uuid),
+                    Vec::new(),
+                    format!("Refusing to boot: {detail}"),
+                    fsck_report,
+                ));
+            }
+        };
 
         for (sub, mode) in [
             ("/sysroot/proc", 0o555),
@@ -8865,7 +10171,8 @@ impl Kernel {
         }
 
         // Mount independent ESP (`os-esp-boot-v1`) onto `/sysroot/boot` (`BOOT-R3-P1-03`).
-        let esp_mount_ro = root_rdonly || attempt.esp.as_ref().is_some_and(|e| e.read_only);
+        // Keep `/boot` writable on non-snapshot boots when ESP lock is RW so root can enroll signers!
+        let esp_mount_ro = is_snapshot_root || attempt.esp.as_ref().is_some_and(|e| e.read_only);
         {
             let esp_ref = attempt.esp.as_ref().expect("opened independent ESP");
             let boot_dir_res = if !preserve_unmodified {
@@ -8966,7 +10273,7 @@ impl Kernel {
         }
 
         // Compose Stage 2 `/usr` strictly from verified Release v2 `base` + `extensions`
-        // unless the BLS cmdline specified `os.usr=none`.
+        // unless the BLS cmdline specified `os.usr=none` (in which case mount DPS `usr` or native `/usr`).
         if mount_ddi_usr {
             let stage2_usr_entries =
                 crate::release_v2::compose_system_image_entries(&base, &extensions)
@@ -8983,28 +10290,76 @@ impl Kernel {
                 .handle_at("/usr")
                 .map(|h| (h, "/usr".to_string()))
                 .ok_or_else(|| fail(Error::from(Errno::ENOENT)))?;
-            let usr_backing = Rc::new(
-                MountBacking::new(Rc::new(stage2_usr_fs), FsType::Image).with_ceilings(true, false),
-            );
-            let usr_id = vfs
-                .mount_on_namespace(
-                    &sys_ns,
-                    &root_cred,
-                    usr_backing,
-                    Some(usr_subroot),
+            self.mount_stage2_usr_with_ext_base(
+                &vfs,
+                Rc::new(stage2_usr_fs) as Rc<dyn Filesystem>,
+                Some(usr_subroot),
+                "usr",
+                FsType::Image,
+                locked_policy.volatile_mode,
+                attempt,
+            )
+            .await
+            .map_err(|e| fail(Error::from(e)))?;
+        } else if let Some(dps_usr) = dps_usr_fs {
+            self.mount_stage2_usr_with_ext_base(
+                &vfs,
+                dps_usr as Rc<dyn Filesystem>,
+                None,
+                "dps-usr",
+                FsType::Cowfs,
+                locked_policy.volatile_mode,
+                attempt,
+            )
+            .await
+            .map_err(|e| fail(Error::from(e)))?;
+        } else if let Some(base_usr) = crate::ext_bridge::lookup_base_dir_layer_at(
+            Rc::clone(&root_fs),
+            &root_handle_for_ext,
+            "usr",
+        )
+        .await
+        {
+            let ext_state = Rc::clone(&self.vfs_rt.borrow().ext_state);
+            ext_state
+                .borrow_mut()
+                .set_base_layer("/usr", base_usr.clone());
+            if locked_policy.volatile_mode
+                && let Ok(u) = crate::ext_bridge::make_ephemeral_volatile_upper(
                     "usr",
-                    "/sysroot/usr",
-                    MountFlags {
-                        rdonly: true,
-                        nodev: true,
-                        ..MountFlags::default()
-                    },
-                    mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
-                    None,
+                    Box::new(|| {
+                        let ts = now_timespec();
+                        (ts.sec, ts.nsec)
+                    }),
                 )
                 .await
-                .map_err(|e| fail(Error::from(e)))?;
-            attempt.record_mount(usr_id);
+            {
+                ext_state
+                    .borrow_mut()
+                    .volatile_uppers
+                    .insert("/usr".to_string(), u.clone());
+                if let Ok((ov_backing, ov_flags, ov_locked)) =
+                    crate::ext_bridge::build_hierarchy_overlay("/usr", vec![base_usr], Some(u))
+                    && let Ok(id) = vfs
+                        .mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            Rc::clone(&ov_backing),
+                            None,
+                            "overlay",
+                            "/sysroot/usr",
+                            ov_flags,
+                            ov_locked,
+                            None,
+                        )
+                        .await
+                {
+                    attempt.record_mount(id);
+                    ext_state
+                        .borrow_mut()
+                        .record_overlay_mount("/usr", id, ov_backing);
+                }
+            }
         }
 
         // Fresh `tmpfs` (`01777`, `nosuid,nodev`) at `/sysroot/tmp`.
@@ -9107,45 +10462,9 @@ impl Kernel {
             ));
         }
 
-        // Seed `/etc/fstab` & `/etc/crypttab` on writable primary roots, publish the resolved
-        // ESP BLS entry to `/run/os/boot-entry.json` and `/proc/cmdline`, and auto-unlock
-        // keyfile-backed `/etc/crypttab` volumes BEFORE launching `/init` -> `switch_root`.
-        if !preserve_unmodified && target_subvol == "@" {
-            let concrete_uuid = Some(info.volume_uuid.as_str())
-                .filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
-            let setup: Result<(), Error> = async {
-                for (dir, mode) in [
-                    ("/sysroot/etc", 0o755u16),
-                    ("/sysroot/etc/cryptsetup-keys.d", 0o700u16),
-                ] {
-                    crate::linux_boot::ensure_dir_ro_tolerant(&vfs, dir, mode).await?;
-                }
-                for (dir, mode) in [
-                    ("/sysroot/mnt", 0o755u16),
-                    ("/sysroot/mnt/public", 0o755u16),
-                    ("/sysroot/mnt/sysroots", 0o755u16),
-                ] {
-                    ensure_dir_vfs(&vfs, dir, mode)
-                        .await
-                        .map_err(|e| Error::because(e, dir))?;
-                }
-                crate::linux_boot::seed_local_tables(&vfs, "/sysroot", concrete_uuid).await
-            }
-            .await;
-            if let Err(e) = setup {
-                return Ok(enter_recovery(
-                    &profile,
-                    RecoveryReason::IoError {
-                        errno: format!("{:?}", e.errno),
-                        detail: e.to_string(),
-                    },
-                    Some(info.volume_uuid),
-                    Vec::new(),
-                    e.to_string(),
-                    fsck_report,
-                ));
-            }
-        }
+        // Phase 4 (#135): NEVER run `seed_local_tables` against sealed RO `/sysroot/etc`!
+        // Publish the resolved ESP BLS entry to `/run/os/boot-entry.json` and `/proc/cmdline`,
+        // and auto-unlock keyfile-backed `/etc/crypttab` volumes BEFORE launching `/init` -> `switch_root`.
         let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
         let active_boot_entry = match crate::linux_boot::publish_active_boot_entry_tracked_with_policy(
             &vfs,
@@ -9187,6 +10506,8 @@ impl Kernel {
             let mut rt = self.vfs_rt.borrow_mut();
             rt.root_cowfs = attempt.root.take();
             rt.root_dirty_guard = attempt.root_dirty.take();
+            rt.dps_cowfs = std::mem::take(&mut attempt.dps);
+            rt.dps_dirty_guards = std::mem::take(&mut attempt.dps_dirty);
             rt.esp_mount_read_only = esp_mount_ro;
             rt.esp_cowfs = attempt.esp.take().map(|e| e.fs);
             rt.esp_dirty_guard = attempt.esp_dirty.take();
@@ -9233,10 +10554,32 @@ impl Kernel {
     /// allocates a local PTY `/dev/pts/0`, and spawns a separate non-PID-1 console login process
     /// (`console_pid != 1`) in `LocalProcessTable` + `Vfs` (Codex Findings #2 & #24).
     pub async fn standalone_finalize_stage2(&self, host: &str) -> Result<String, JsValue> {
-        let (vfs, default_user) = {
+        let (vfs, default_user, ext_state) = {
             let rt = self.vfs_rt.borrow();
-            (rt.vfs.clone(), rt.boot_profile.default_user.clone())
+            (
+                rt.vfs.clone(),
+                rt.boot_profile.default_user.clone(),
+                Rc::clone(&rt.ext_state),
+            )
         };
+        if !ext_state.borrow().stage2_merged {
+            let boot_trust = ext_state
+                .borrow()
+                .boot_trust
+                .clone()
+                .or_else(crate::current_boot_trust);
+            if let Ok(ext_warnings) = crate::ext_bridge::auto_merge_stage2_extensions(
+                &vfs,
+                &ext_state,
+                boot_trust,
+                now_secs(),
+            )
+            .await
+                && !ext_warnings.is_empty()
+            {
+                self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
+            }
+        }
         let account = match self.resolve_local_user_account(&vfs, &default_user).await {
             Ok(acc) => acc,
             Err(err) => {
@@ -9590,12 +10933,24 @@ impl Kernel {
     }
 
     pub async fn standalone_sync_fs(&self) -> Result<String, JsValue> {
-        let cowfs = self
-            .vfs_rt
-            .borrow()
-            .root_cowfs
-            .clone()
-            .ok_or_else(|| fail(Error::from(Errno::ENODEV)))?;
+        let (cowfs, dps_cowfs, homed_state) = {
+            let rt = self.vfs_rt.borrow();
+            (
+                rt.root_cowfs.clone(),
+                rt.dps_cowfs.clone(),
+                Rc::clone(&rt.homed_state),
+            )
+        };
+        crate::homed_bridge::commit_all_active_homed(&homed_state)
+            .await
+            .map_err(|e| fail(Error::from(e)))?;
+        for dps in dps_cowfs {
+            let _ = dps
+                .commit_tx_group()
+                .await
+                .map_err(|e| fail(Error::from(e)))?;
+        }
+        let cowfs = cowfs.ok_or_else(|| fail(Error::from(Errno::ENODEV)))?;
         let head = cowfs
             .commit_tx_group()
             .await

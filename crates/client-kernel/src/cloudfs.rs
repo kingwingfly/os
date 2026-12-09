@@ -1748,9 +1748,9 @@ mod tests {
             Some(Errno::ENOTCONN)
         );
 
-        // 2. User A (uid 1000, epoch 1) signs into Cloud.
+        // 2. Default local user A (root, uid 0, epoch 1) signs into Cloud.
         let epoch1 = state.borrow().account_epoch;
-        state.borrow_mut().cloud_session = Some(make_session(1000, epoch1, "tok-alice"));
+        state.borrow_mut().cloud_session = Some(make_session(0, epoch1, "tok-alice"));
         assert!(driver.verify_cloud_session_binding(None).is_ok());
         assert_eq!(driver.page_cloud_token().as_deref(), Some("tok-alice"));
 
@@ -1775,7 +1775,7 @@ mod tests {
         state.borrow_mut().cloud_session.as_mut().unwrap().revoked = false;
         assert_eq!(driver.page_cloud_token().as_deref(), Some("tok-alice"));
 
-        // 3. Page switches local user from A (1000) to B (1001) via sync_account.
+        // 3. Page switches local user from A (0) to B (1001) via sync_account.
         state.borrow_mut().sync_account(LocalAccount {
             uid: 1001,
             gid: 1001,
@@ -1794,10 +1794,10 @@ mod tests {
             Some(Errno::EACCES)
         );
 
-        // 4. Even if the page switches BACK to user A (uid 1000), `account_epoch` advanced so the
+        // 4. Even if the page switches BACK to user A (uid 0), `account_epoch` advanced so the
         //    old CloudSession bound to `epoch1` is STILL rejected!
         state.borrow_mut().sync_account(LocalAccount::default());
-        assert_eq!(state.borrow().account.uid, 1000);
+        assert_eq!(state.borrow().account.uid, 0);
         assert!(state.borrow().account_epoch > epoch1);
         assert_eq!(
             block_on(driver.resolve_cloud(&cred)).err(),
@@ -1806,7 +1806,7 @@ mod tests {
 
         // 5. Re-binding a fresh CloudSession to the new epoch succeeds until revoked.
         let epoch3 = state.borrow().account_epoch;
-        state.borrow_mut().cloud_session = Some(make_session(1000, epoch3, "tok-alice-2"));
+        state.borrow_mut().cloud_session = Some(make_session(0, epoch3, "tok-alice-2"));
         assert!(driver.verify_cloud_session_binding(None).is_ok());
         state.borrow_mut().cloud_session.as_mut().unwrap().revoked = true;
         assert_eq!(
@@ -1819,8 +1819,8 @@ mod tests {
     fn post_await_rechecks_reject_mid_await_user_switch_for_page_and_process() {
         let (state, driver) = make_test_state_and_driver("inst-cloud-2");
         let epoch1 = state.borrow().account_epoch;
-        state.borrow_mut().cloud_session = Some(make_session(1000, epoch1, "tok-page-1"));
-        let binding = (2001, 1000, epoch1);
+        state.borrow_mut().cloud_session = Some(make_session(0, epoch1, "tok-page-1"));
+        let binding = (2001, 0, epoch1);
 
         // Spawn a real process owned by uid 1000 with an active remote cred.
         let proc_token = "tok-proc-1".to_string();

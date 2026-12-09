@@ -39,11 +39,25 @@ use zeroize::Zeroizing;
 
 const INIT_PID: u32 = 1;
 const MAX_BOOT_FILE_BYTES: usize = 512 * 1024;
+/// Maximum byte size of a single `<entry>.extra.d/*` sidecar file (8 MiB, Phase 4 #135).
+pub const MAX_EXTRA_SIDECAR_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum cumulative byte size across all `<entry>.extra.d/*` sidecar files (16 MiB).
+pub const MAX_EXTRA_SIDECAR_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum byte size of a single `/boot/homed-keys/*.json` signer file (64 KiB).
+const MAX_HOMED_SIGNER_FILE_BYTES: usize = 64 * 1024;
 const MAX_EXTRA_SIDECARS: usize = 64;
 const MAX_CRYPTTAB_TRIES: u32 = 16;
 const LOCKED_SYSTEM_PATHS: &[&str] = &[
-    "/", "/boot", "/usr", "/etc", "/proc", "/dev", "/sys", "/run",
+    "/", "/boot", "/usr", "/opt", "/etc", "/proc", "/dev", "/sys", "/run",
 ];
+
+/// Verified ESP sidecar entry paired with the exact bytes read ONCE from the ESP (eliminating
+/// any TOCTOU window between Stage 1 `LockedBootPolicy` pinning and staging into RO `/.extra/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredEspSidecar {
+    pub entry: ExtraSidecarEntry,
+    pub bytes: Vec<u8>,
+}
 
 /// Write-once Stage 1 boot policy lock cell (`#134` Phase 3).
 ///
@@ -134,6 +148,19 @@ pub fn build_locked_boot_policy(
     extra_sidecars: Vec<ExtraSidecarEntry>,
     effective_cmdline: &str,
 ) -> Result<LockedBootPolicy, Error> {
+    build_locked_boot_policy_with_pins(entry, kernel, extra_sidecars, Vec::new(), effective_cmdline)
+}
+
+/// Same as [`build_locked_boot_policy`], additionally embedding Stage 0 ESP
+/// `/boot/homed-keys/*.json` SHA-384 pins and parsing `os.sysext=` / `os.confext=` selectors
+/// strictly BEFORE `consume_esp_oneshot` and before any `crypttab` prompt (Phase 4 #135).
+pub fn build_locked_boot_policy_with_pins(
+    entry: &BlsEntry,
+    kernel: &abi::boot::WasmKernelDescriptor,
+    extra_sidecars: Vec<ExtraSidecarEntry>,
+    homed_signer_pins: Vec<ExtraSidecarEntry>,
+    effective_cmdline: &str,
+) -> Result<LockedBootPolicy, Error> {
     verify_uki_cmdline_authority(kernel, effective_cmdline)?;
     let qualified_id = entry
         .effective_qualified_id()
@@ -143,6 +170,17 @@ pub fn build_locked_boot_policy(
     let volatile_mode =
         parse_systemd_volatile(effective_cmdline).map_err(|e| Error::because(Errno::EINVAL, e))?;
     let init_path = parse_init_from_cmdline(effective_cmdline);
+    let sysext_selectors: Vec<String> = abi::boot::parse_ext_selectors(effective_cmdline, "os.sysext")
+        .map_err(|e| Error::because(Errno::EINVAL, e))?
+        .into_iter()
+        .map(|s| s.to_token())
+        .collect();
+    let confext_selectors: Vec<String> =
+        abi::boot::parse_ext_selectors(effective_cmdline, "os.confext")
+            .map_err(|e| Error::because(Errno::EINVAL, e))?
+            .into_iter()
+            .map(|s| s.to_token())
+            .collect();
     let policy = LockedBootPolicy {
         version: LOCKED_BOOT_POLICY_VERSION,
         qualified_id,
@@ -158,9 +196,9 @@ pub fn build_locked_boot_policy(
         volatile_mode,
         init_path,
         locked_at_stage: "stage1".to_string(),
-        sysext_selectors: Vec::new(),
-        confext_selectors: Vec::new(),
-        homed_signer_pins: Vec::new(),
+        sysext_selectors,
+        confext_selectors,
+        homed_signer_pins,
     };
     policy
         .validate()
@@ -387,6 +425,7 @@ async fn seed_file_ro_tolerant(
 
 /// Non-destructively ensure `path` exists as a directory, tolerating `Errno::EROFS` so read-only
 /// build-time seeded `/etc` boots cleanly without failing Stage 1 (`#134` Phase 3).
+#[allow(dead_code)]
 pub(crate) async fn ensure_dir_ro_tolerant(vfs: &Vfs, path: &str, mode: u16) -> Result<(), Error> {
     match ensure_dir(vfs, path, mode).await {
         Ok(()) | Err(Errno::EROFS) => Ok(()),
@@ -1283,9 +1322,10 @@ async fn esp_ensure_dir<H: HeadStore + 'static, P: PackStore + 'static>(
     Ok(dir)
 }
 
-async fn esp_read_file_fs<F: Filesystem + ?Sized>(
+async fn esp_read_file_fs_capped<F: Filesystem + ?Sized>(
     esp: &F,
     rel_parts: &[&str],
+    max_bytes: usize,
 ) -> vfs::Result<Vec<u8>> {
     if rel_parts.is_empty()
         || rel_parts
@@ -1307,7 +1347,7 @@ async fn esp_read_file_fs<F: Filesystem + ?Sized>(
             if kind != FileType::File {
                 return Err(Errno::EINVAL);
             }
-            if e.metadata.size > MAX_BOOT_FILE_BYTES as u64 {
+            if e.metadata.size > max_bytes as u64 {
                 return Err(Errno::EFBIG);
             }
         } else if kind != FileType::Dir {
@@ -1332,7 +1372,7 @@ async fn esp_read_file_fs<F: Filesystem + ?Sized>(
         if n == 0 {
             break;
         }
-        if out.len().saturating_add(n) > MAX_BOOT_FILE_BYTES {
+        if out.len().saturating_add(n) > max_bytes {
             let _ = esp.release(&open).await;
             return Err(Errno::EFBIG);
         }
@@ -1343,6 +1383,13 @@ async fn esp_read_file_fs<F: Filesystem + ?Sized>(
     Ok(out)
 }
 
+async fn esp_read_file_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    rel_parts: &[&str],
+) -> vfs::Result<Vec<u8>> {
+    esp_read_file_fs_capped(esp, rel_parts, MAX_BOOT_FILE_BYTES).await
+}
+
 async fn esp_read_file<H: HeadStore + 'static, P: PackStore + 'static>(
     esp: &CowFs<H, P>,
     rel_parts: &[&str],
@@ -1351,28 +1398,36 @@ async fn esp_read_file<H: HeadStore + 'static, P: PackStore + 'static>(
 }
 
 fn classify_sidecar_kind(name: &str) -> &'static str {
-    if name.ends_with(".addon.wasm") || name.ends_with(".addon") {
-        "addon"
-    } else if name.ends_with(".raw") {
+    if name.ends_with(".confext.raw") {
+        "confext"
+    } else if name.ends_with(".sysext.raw") || name.ends_with(".raw") {
         "sysext"
+    } else if name.ends_with(".manifest.json") {
+        "manifest"
+    } else if name.ends_with(".sig.json") || name.ends_with(".sig") {
+        "signature"
+    } else if name.ends_with(".delegation.json") {
+        "delegation"
+    } else if name.ends_with(".addon.wasm") || name.ends_with(".addon") {
+        "addon"
     } else if name.ends_with(".conf") || name.ends_with(".cmdline") {
         "cmdline"
     } else if name.ends_with(".cred") || name.ends_with(".creds") {
         "credential"
-    } else if name.ends_with(".sig") {
-        "signature"
     } else {
         "extra"
     }
 }
 
 /// Discover lex-ordered `<entry_id>.extra.d/*` sidecar files strictly from the **same ESP**
-/// filesystem `esp` as the selected BLS entry, computing lowercase hex SHA-384 digests and
-/// rejecting symlinks, `..`/traversal, control chars, non-regular files, and oversized files.
-pub async fn discover_esp_entry_sidecars_fs<F: Filesystem + ?Sized>(
+/// filesystem `esp` as the selected BLS entry, returning BOTH the [`ExtraSidecarEntry`] metadata
+/// and the exact bytes read ONCE (zero TOCTOU re-read from ESP!). Enforces `8 MiB` per file and
+/// `16 MiB` total caps, rejecting symlinks (`ELOOP`), dotfiles, `..`/traversal, control chars,
+/// and non-regular files.
+pub async fn discover_esp_entry_sidecars_with_bytes_fs<F: Filesystem + ?Sized>(
     esp: &F,
     entry_id: &str,
-) -> vfs::Result<Vec<ExtraSidecarEntry>> {
+) -> vfs::Result<Vec<DiscoveredEspSidecar>> {
     if !valid_bls_entry_id(entry_id) {
         return Err(Errno::EINVAL);
     }
@@ -1405,6 +1460,7 @@ pub async fn discover_esp_entry_sidecars_fs<F: Filesystem + ?Sized>(
             continue;
         }
         if de.name.is_empty()
+            || de.name.starts_with('.')
             || de.name.len() > 128
             || de.name.contains("..")
             || de.name.contains(['/', '\\', '\0'])
@@ -1418,9 +1474,19 @@ pub async fn discover_esp_entry_sidecars_fs<F: Filesystem + ?Sized>(
     if names.len() > MAX_EXTRA_SIDECARS {
         return Err(Errno::EFBIG);
     }
+    let mut total_bytes = 0usize;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let raw = esp_read_file_fs(esp, &["loader", "entries", &dir_name, &name]).await?;
+        let raw = esp_read_file_fs_capped(
+            esp,
+            &["loader", "entries", &dir_name, &name],
+            MAX_EXTRA_SIDECAR_FILE_BYTES,
+        )
+        .await?;
+        total_bytes = total_bytes.checked_add(raw.len()).ok_or(Errno::EFBIG)?;
+        if total_bytes > MAX_EXTRA_SIDECAR_TOTAL_BYTES {
+            return Err(Errno::EFBIG);
+        }
         let sidecar = ExtraSidecarEntry {
             kind: classify_sidecar_kind(&name).to_string(),
             sha384: image::digest(&raw),
@@ -1428,9 +1494,24 @@ pub async fn discover_esp_entry_sidecars_fs<F: Filesystem + ?Sized>(
             name,
         };
         sidecar.validate().map_err(|_| Errno::EINVAL)?;
-        out.push(sidecar);
+        out.push(DiscoveredEspSidecar {
+            entry: sidecar,
+            bytes: raw,
+        });
     }
     Ok(out)
+}
+
+/// Discover lex-ordered `<entry_id>.extra.d/*` sidecar entries strictly from the **same ESP**.
+pub async fn discover_esp_entry_sidecars_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    entry_id: &str,
+) -> vfs::Result<Vec<ExtraSidecarEntry>> {
+    Ok(discover_esp_entry_sidecars_with_bytes_fs(esp, entry_id)
+        .await?
+        .into_iter()
+        .map(|s| s.entry)
+        .collect())
 }
 
 pub async fn discover_esp_entry_sidecars<H: HeadStore + 'static, P: PackStore + 'static>(
@@ -1438,6 +1519,372 @@ pub async fn discover_esp_entry_sidecars<H: HeadStore + 'static, P: PackStore + 
     entry_id: &str,
 ) -> vfs::Result<Vec<ExtraSidecarEntry>> {
     discover_esp_entry_sidecars_fs(esp, entry_id).await
+}
+
+/// Discover and validate Stage 0 ESP `/boot/homed-keys/*.json` `ML-DSA-87` signer public keys
+/// with SHA-384 pins (strictly before `consume_esp_oneshot` and before any `crypttab` prompt).
+pub async fn discover_esp_homed_signer_pins_with_bytes_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+) -> vfs::Result<Vec<(ExtraSidecarEntry, Vec<u8>)>> {
+    let cred = Cred::root();
+    let keys_dir = match esp.lookup(&cred, &esp.root(), "homed-keys").await {
+        Ok(e) if e.metadata.file_type == FileType::Dir => e.handle,
+        Ok(e) if e.metadata.file_type == FileType::Symlink => return Err(Errno::ELOOP),
+        Ok(_) => return Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for de in esp.read_dir(&cred, &keys_dir).await? {
+        if de.name == "." || de.name == ".." {
+            continue;
+        }
+        if de.name.is_empty()
+            || de.name.starts_with('.')
+            || de.name.len() > 128
+            || de.name.contains("..")
+            || de.name.contains(['/', '\\', '\0'])
+            || de.name.chars().any(char::is_control)
+            || !de.name.ends_with(".json")
+        {
+            return Err(Errno::EINVAL);
+        }
+        names.push(de.name);
+    }
+    names.sort();
+    if names.len() > abi::boot::MAX_HOMED_SIGNER_PINS {
+        return Err(Errno::EFBIG);
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let raw = esp_read_file_fs_capped(esp, &["homed-keys", &name], MAX_HOMED_SIGNER_FILE_BYTES)
+            .await?;
+        let key: abi::homed::HomedSignerKey =
+            image::parse(&raw).map_err(|_| Errno::EINVAL)?;
+        key.validate().map_err(|_| Errno::EINVAL)?;
+        let pin = ExtraSidecarEntry {
+            kind: "homed-key".to_string(),
+            sha384: image::digest(&raw),
+            path: format!("/boot/homed-keys/{name}"),
+            name,
+        };
+        pin.validate().map_err(|_| Errno::EINVAL)?;
+        out.push((pin, raw));
+    }
+    Ok(out)
+}
+
+/// Read optional root-only Stage 0 ESP `/boot/publisher-pins.json` directly from the opened ESP.
+pub async fn read_esp_publisher_pins_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+) -> vfs::Result<Vec<image::PublisherPin>> {
+    match esp_read_file_fs_capped(
+        esp,
+        &["publisher-pins.json"],
+        crate::ext_bridge::MAX_EXT_META_BYTES,
+    )
+    .await
+    {
+        Ok(raw) => image::PublisherPin::parse_list(&raw).map_err(|_| Errno::EINVAL),
+        Err(Errno::ENOENT) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verify buffered ESP sidecars strictly 1-to-1 against `policy.extra_sidecars` (exact ordered
+/// names, kinds, canonical same-ESP paths, and SHA-384 digests — rejecting extra, missing,
+/// cross-ESP, or tampered bytes) and stage them into a fresh `MemFs` with `/sysext`, `/confext`,
+/// and `/cred` directories ready to be mounted strictly read-only at `/.extra` and
+/// `/sysroot/.extra`.
+pub async fn verify_and_stage_extra_sidecars(
+    policy: &LockedBootPolicy,
+    sidecars: &[DiscoveredEspSidecar],
+    clock: Box<dyn Fn() -> (u64, u32)>,
+) -> Result<Rc<vfs::memfs::MemFs>, Error> {
+    if sidecars.len() != policy.extra_sidecars.len() {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!(
+                "ESP .extra.d sidecar count mismatch (policy={}, staged={})",
+                policy.extra_sidecars.len(),
+                sidecars.len()
+            ),
+        ));
+    }
+    let expected_prefix = format!("{BOOT_ENTRIES_DIR}/{}.extra.d/", policy.entry_id);
+    let mut total = 0usize;
+    for (expected, actual) in policy.extra_sidecars.iter().zip(sidecars.iter()) {
+        if actual.entry.name != expected.name
+            || actual.entry.kind != expected.kind
+            || actual.entry.path != expected.path
+            || !expected.path.starts_with(&expected_prefix)
+            || expected.path != format!("{expected_prefix}{}", expected.name)
+        {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "ESP sidecar '{}' disagrees with locked boot policy",
+                    actual.entry.name
+                ),
+            ));
+        }
+        if actual.bytes.len() > MAX_EXTRA_SIDECAR_FILE_BYTES {
+            return Err(Error::from(Errno::EFBIG));
+        }
+        total = total
+            .checked_add(actual.bytes.len())
+            .ok_or_else(|| Error::from(Errno::EFBIG))?;
+        if total > MAX_EXTRA_SIDECAR_TOTAL_BYTES {
+            return Err(Error::from(Errno::EFBIG));
+        }
+        let digest = image::digest(&actual.bytes);
+        if digest != expected.sha384 || actual.entry.sha384 != expected.sha384 {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "ESP sidecar '{}' SHA-384 mismatch against locked boot policy",
+                    expected.name
+                ),
+            ));
+        }
+    }
+
+    let mem = Rc::new(vfs::memfs::MemFs::new(
+        abi::fs::FsId("tmpfs:extra".to_string()),
+        1,
+        0,
+        0,
+        0o755,
+        clock,
+    ));
+    let mut cred = Cred::root();
+    cred.umask = 0;
+    let root = mem.root();
+    let sysext_dir = mem
+        .mkdir(&cred, &root, "sysext", 0o755)
+        .await
+        .map_err(Error::from)?
+        .handle;
+    let confext_dir = mem
+        .mkdir(&cred, &root, "confext", 0o755)
+        .await
+        .map_err(Error::from)?
+        .handle;
+    let mut cred_dir: Option<Handle> = None;
+
+    // Collect stems of `.confext.raw` and `.sysext.raw`/`.raw` so bare companion JSON files
+    // (`<stem>.manifest.json`, `<stem>.sig.json`, `<stem>.delegation.json`) route cleanly.
+    let mut confext_stems: BTreeSet<String> = BTreeSet::new();
+    let mut sysext_stems: BTreeSet<String> = BTreeSet::new();
+    for sc in sidecars {
+        if let Some(stem) = sc.entry.name.strip_suffix(".confext.raw") {
+            confext_stems.insert(stem.to_string());
+        } else if let Some(stem) = sc.entry.name.strip_suffix(".sysext.raw") {
+            sysext_stems.insert(stem.to_string());
+        } else if let Some(stem) = sc.entry.name.strip_suffix(".raw") {
+            sysext_stems.insert(stem.to_string());
+        }
+    }
+
+    let mut placed: BTreeSet<(String, String)> = BTreeSet::new();
+    for sc in sidecars {
+        let name = sc.entry.name.as_str();
+        let (target_dir_label, target_handle, staged_name, mode): (&str, Handle, String, u16) =
+            if let Some(stem) = name.strip_suffix(".confext.raw") {
+                ("confext", confext_dir.clone(), format!("{stem}.raw"), 0o444)
+            } else if let Some(stem) = name.strip_suffix(".sysext.raw") {
+                ("sysext", sysext_dir.clone(), format!("{stem}.raw"), 0o444)
+            } else if let Some(stem) = name.strip_suffix(".raw") {
+                ("sysext", sysext_dir.clone(), format!("{stem}.raw"), 0o444)
+            } else if let Some((kind_sub, stem, suffix)) = split_ext_companion(name) {
+                match kind_sub {
+                    Some("confext") => (
+                        "confext",
+                        confext_dir.clone(),
+                        format!("{stem}.{suffix}"),
+                        0o444,
+                    ),
+                    Some("sysext") => (
+                        "sysext",
+                        sysext_dir.clone(),
+                        format!("{stem}.{suffix}"),
+                        0o444,
+                    ),
+                    _ => {
+                        let in_conf = confext_stems.contains(stem);
+                        let in_sys = sysext_stems.contains(stem);
+                        if in_conf && in_sys {
+                            return Err(Error::because(
+                                Errno::EINVAL,
+                                format!(
+                                    "ambiguous companion '{name}': matches both confext and sysext stem '{stem}'"
+                                ),
+                            ));
+                        } else if in_conf {
+                            (
+                                "confext",
+                                confext_dir.clone(),
+                                format!("{stem}.{suffix}"),
+                                0o444,
+                            )
+                        } else if in_sys {
+                            (
+                                "sysext",
+                                sysext_dir.clone(),
+                                format!("{stem}.{suffix}"),
+                                0o444,
+                            )
+                        } else {
+                            ("root", root.clone(), name.to_string(), 0o444)
+                        }
+                    }
+                }
+            } else if name.ends_with(".cred") || name.ends_with(".creds") {
+                let ch = match cred_dir {
+                    Some(ref h) => h.clone(),
+                    None => {
+                        let h = mem
+                            .mkdir(&cred, &root, "cred", 0o700)
+                            .await
+                            .map_err(Error::from)?
+                            .handle;
+                        cred_dir = Some(h.clone());
+                        h
+                    }
+                };
+                ("cred", ch, name.to_string(), 0o400)
+            } else {
+                ("root", root.clone(), name.to_string(), 0o444)
+            };
+
+        if !placed.insert((target_dir_label.to_string(), staged_name.clone())) {
+            return Err(Error::because(
+                Errno::EEXIST,
+                format!("duplicate staged /.extra/{target_dir_label}/{staged_name}"),
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).create_new(true);
+        let (_, open) = mem
+            .create(&cred, &target_handle, &staged_name, mode, &opts)
+            .await
+            .map_err(Error::from)?;
+        let mut off = 0u64;
+        while (off as usize) < sc.bytes.len() {
+            let w = mem
+                .write_at(&open, &sc.bytes[off as usize..], WriteAt::Offset(off))
+                .await
+                .map_err(Error::from)?;
+            if w.len == 0 {
+                let _ = mem.release(&open).await;
+                return Err(Error::from(Errno::EIO));
+            }
+            off += w.len as u64;
+        }
+        let _ = mem.release(&open).await;
+    }
+
+    Ok(mem)
+}
+
+fn split_ext_companion(name: &str) -> Option<(Option<&'static str>, &str, &'static str)> {
+    for suffix in ["manifest.json", "sig.json", "delegation.json"] {
+        let dot_suf = format!(".{suffix}");
+        if let Some(prefix) = name.strip_suffix(dot_suf.as_str()) {
+            if let Some(stem) = prefix.strip_suffix(".confext") {
+                return Some((Some("confext"), stem, suffix));
+            }
+            if let Some(stem) = prefix.strip_suffix(".sysext") {
+                return Some((Some("sysext"), stem, suffix));
+            }
+            return Some((None, prefix, suffix));
+        }
+    }
+    None
+}
+
+/// Mount a verified staged `/.extra` `MemFs` strictly read-only (`ceiling_rdonly = true`,
+/// `MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC`) at `target` (e.g. `"/.extra"` or
+/// `"/sysroot/.extra"`).
+pub async fn mount_extra_ro_tmpfs(
+    vfs: &Vfs,
+    extra_fs: Rc<vfs::memfs::MemFs>,
+    target: &str,
+) -> vfs::Result<vfs::MountId> {
+    let sys_ns = vfs.system_namespace();
+    let mut cred = Cred::root();
+    cred.umask = 0;
+    let backing = Rc::new(
+        vfs::MountBacking::new(extra_fs as Rc<dyn Filesystem>, vfs::FsType::TmpFs)
+            .with_ceilings(true, false),
+    );
+    let flags = vfs::MountFlags {
+        rdonly: true,
+        nodev: true,
+        nosuid: true,
+        noexec: true,
+        ..vfs::MountFlags::default()
+    };
+    let locked = abi::mount_flags::MS_RDONLY
+        | abi::mount_flags::MS_NODEV
+        | abi::mount_flags::MS_NOSUID
+        | abi::mount_flags::MS_NOEXEC;
+    vfs.mount_on_namespace(
+        &sys_ns,
+        &cred,
+        backing,
+        None,
+        "tmpfs:extra",
+        target,
+        flags,
+        locked,
+        None,
+    )
+    .await
+}
+
+/// Collect DPS role names (`"var"`, `"home"`, `"usr"`) explicitly configured in `<prefix>/etc/fstab`
+/// (non-swap, non-`noauto`) or `<prefix>/etc/crypttab` (non-`noauto` mapping names) so explicit
+/// admin configuration ALWAYS overrides DPS auto-discovery.
+pub async fn collect_fstab_and_crypttab_overridden_roles(
+    vfs: &Vfs,
+    prefix: &str,
+) -> BTreeSet<String> {
+    let mut roles = BTreeSet::new();
+    let fstab_path = join_prefix(prefix, FSTAB_PATH);
+    if let Ok(Some(text)) = read_optional_text(vfs, &fstab_path).await {
+        for entry in parse_fstab(&text) {
+            if entry.is_swap_or_ignore() || entry.parsed_options().noauto {
+                continue;
+            }
+            if let Ok(norm) = normalize_fstab_target(&entry.file) {
+                match norm.as_str() {
+                    "/var" => {
+                        roles.insert("var".to_string());
+                    }
+                    "/home" => {
+                        roles.insert("home".to_string());
+                    }
+                    "/usr" => {
+                        roles.insert("usr".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let crypttab_path = join_prefix(prefix, CRYPTTAB_PATH);
+    if let Ok(Some(text)) = read_optional_text(vfs, &crypttab_path).await {
+        for entry in parse_crypttab(&text) {
+            if entry.parsed_options().noauto {
+                continue;
+            }
+            if matches!(entry.name.as_str(), "var" | "home" | "usr") {
+                roles.insert(entry.name);
+            }
+        }
+    }
+    roles
 }
 
 async fn esp_write_file<H: HeadStore + 'static, P: PackStore + 'static>(
@@ -1848,17 +2295,36 @@ pub(crate) fn stock_default_bls_refresh_for_upgrade(
     let clean_uuid =
         default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
     let stock_auto = default_local_bls_entry(None, version);
+    let mut legacy_stock_rw_auto = stock_auto.clone();
+    legacy_stock_rw_auto.options = vec![format!(
+        "root=cowfs:UUID=auto rw os.usr={} init={}",
+        abi::boot::OS_USR_IMAGE_CURRENT,
+        crate::boot_stage::DEFAULT_STAGE2_INIT
+    )];
     let stock_uuid = clean_uuid.map(|u| default_local_bls_entry(Some(u), version));
+    let legacy_stock_rw_uuid = clean_uuid.map(|u| {
+        let mut e = default_local_bls_entry(Some(u), version);
+        e.options = vec![format!(
+            "root=cowfs:UUID={u} rw os.usr={} init={}",
+            abi::boot::OS_USR_IMAGE_CURRENT,
+            crate::boot_stage::DEFAULT_STAGE2_INIT
+        )];
+        e
+    });
     let stock_recovery = stock_recovery_bls_entry(version);
     let prev_auto = prev_kernel_raw.map(|raw| seeded_default_bls_entry(None, version, Some(raw)));
     let prev_uuid = prev_kernel_raw
         .zip(clean_uuid)
         .map(|(raw, u)| seeded_default_bls_entry(Some(u), version, Some(raw)));
 
-    let matched_std_auto = bls_matches_stock_ignoring_version(&existing_entry, &stock_auto);
+    let matched_std_auto = bls_matches_stock_ignoring_version(&existing_entry, &stock_auto)
+        || bls_matches_stock_ignoring_version(&existing_entry, &legacy_stock_rw_auto);
     let matched_std_uuid = stock_uuid
         .as_ref()
-        .is_some_and(|s| bls_matches_stock_ignoring_version(&existing_entry, s));
+        .is_some_and(|s| bls_matches_stock_ignoring_version(&existing_entry, s))
+        || legacy_stock_rw_uuid
+            .as_ref()
+            .is_some_and(|s| bls_matches_stock_ignoring_version(&existing_entry, s));
     let matched_prev_or_recovery = bls_matches_stock_ignoring_version(&existing_entry, &stock_recovery)
         || prev_auto
             .as_ref()
@@ -2468,7 +2934,7 @@ fn streamed_keyslot_read_len(key_size: usize, af_stripes: u32, area_size: u64) -
     Ok((af_len, read_len_usize))
 }
 
-async fn stream_open_luks2(
+pub(crate) async fn stream_open_luks2(
     file: &FileRef,
     file_size: u64,
     passphrase: &[u8],
@@ -2980,7 +3446,14 @@ fn normalize_fstab_target(raw: &str) -> vfs::Result<String> {
     }
 }
 
+fn is_opt_private_carrier(norm_target: &str) -> bool {
+    norm_target == "/opt/private" || norm_target.starts_with("/opt/private/")
+}
+
 fn is_locked_system_path(norm_target: &str) -> bool {
+    if is_opt_private_carrier(norm_target) {
+        return false;
+    }
     LOCKED_SYSTEM_PATHS.iter().any(|&p| {
         norm_target == p || (p != "/" && norm_target.starts_with(&format!("{p}/")))
     })
@@ -3048,6 +3521,26 @@ pub fn validate_fstab_entry_against_policy(
                 || !active_crypt_mappers.contains(mapper))
         {
             return Err(Errno::EPERM);
+        }
+    }
+
+    // Phase 4 (#135): Strictly reject ANY persistent or non-volatile `/etc` overlay upperdir!
+    // Ephemeral `tmpfs` upperdirs on `/etc` are ONLY permitted when `locked_policy.volatile_mode`
+    // is explicitly `true` (`systemd.volatile=yes`).
+    if entry.vfstype == "overlay" && (norm_target == "/etc" || norm_target.starts_with("/etc/")) {
+        let ov_opts = vfs::overlayfs::parse_overlay_mount_options(&opts.fs_data)
+            .map_err(|_| Errno::EPERM)?;
+        if let Some(ref upper) = ov_opts.upperdir {
+            let is_volatile = policy.is_some_and(|p| p.volatile_mode);
+            let upper_is_ephemeral_tmpfs =
+                upper.starts_with("/run/") || upper.starts_with("/tmp/");
+            let work_is_ephemeral_tmpfs = ov_opts
+                .workdir
+                .as_deref()
+                .is_some_and(|w| w.starts_with("/run/") || w.starts_with("/tmp/"));
+            if !is_volatile || !upper_is_ephemeral_tmpfs || !work_is_ephemeral_tmpfs {
+                return Err(Errno::EPERM);
+            }
         }
     }
 
@@ -5997,8 +6490,8 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
                 .await
                 .unwrap();
 
-            // Oversized sidecar (> 512 KiB) MUST be rejected (`EFBIG`).
-            let huge = vec![0xABu8; MAX_BOOT_FILE_BYTES + 1];
+            // Oversized sidecar (> 8 MiB Phase 4 cap) MUST be rejected (`EFBIG`).
+            let huge = vec![0xABu8; MAX_EXTRA_SIDECAR_FILE_BYTES + 1];
             esp_write_file(
                 &local_esp.fs,
                 &["loader", "entries", "os-local.conf.extra.d"],
@@ -6680,8 +7173,14 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             "seeded recovery default BLS entry must match recovery UKI ro target"
         );
 
-        // Stock `rw` default entry conflicts with recovery UKI and IS refreshed on upgrade.
-        let stock_rw = default_local_bls_entry(None, "3.0.0-os");
+        // Legacy stock `rw` default entry conflicts with recovery UKI (`ro`) and IS refreshed on upgrade,
+        // and new stock `ro` default entry is also refreshed to recovery UKI cmdline!
+        let mut stock_rw = default_local_bls_entry(None, "3.0.0-os");
+        stock_rw.options = vec![format!(
+            "root=cowfs:UUID=auto rw os.usr={} init={}",
+            abi::boot::OS_USR_IMAGE_CURRENT,
+            crate::boot_stage::DEFAULT_STAGE2_INIT
+        )];
         assert!(abi::boot::check_uki_requested_root_conflict(&stock_rw, &uki, None, false).is_err());
         let refreshed_raw = stock_default_bls_refresh_for_uki(
             format_bls_entry(&stock_rw).as_bytes(),
@@ -6694,6 +7193,18 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             abi::boot::parse_bls_entry(BOOT_DEFAULT_ENTRY_ID, std::str::from_utf8(&refreshed_raw).unwrap())
                 .unwrap();
         assert_eq!(refreshed.options, vec![rec_cmd.to_string()]);
+        let stock_ro = default_local_bls_entry(None, "3.0.0-os");
+        let refreshed_ro = stock_default_bls_refresh_for_uki(
+            format_bls_entry(&stock_ro).as_bytes(),
+            None,
+            "3.0.0-os",
+            &uki_raw,
+        )
+        .expect("stock ro default entry must refresh for recovery UKI");
+        let refreshed_ro_parsed =
+            abi::boot::parse_bls_entry(BOOT_DEFAULT_ENTRY_ID, std::str::from_utf8(&refreshed_ro).unwrap())
+                .unwrap();
+        assert_eq!(refreshed_ro_parsed.options, vec![rec_cmd.to_string()]);
 
         // User-customized entry is NOT silently overwritten on upgrade (options, title, kernel, or initrd).
         let mut custom = stock_rw.clone();
@@ -6759,7 +7270,8 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         )
         .unwrap();
         assert_eq!(back_to_std.title, "OS Local (CowFS)");
-        assert!(back_to_std.options[0].contains(" rw "));
+        assert!(back_to_std.options[0].contains(" ro "));
+        assert!(!back_to_std.options[0].contains("systemd.volatile=yes"));
         assert!(!back_to_std.options[0].contains("os.recovery=1"));
     }
 
@@ -7399,5 +7911,232 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         ))
         .unwrap();
         assert!(block_on(vfs.statat(INIT_PID, StartAnchor::Root, "/mnt/local/keep", false)).is_ok());
+    }
+
+    #[test]
+    fn phase4_amutable_locked_opt_volatile_etc_overlay_and_homed_pins() {
+        // 1. `/opt` is a locked system path while explicit `/opt/private*` carrier remains allowed.
+        assert!(is_locked_system_path("/opt"));
+        assert!(is_locked_system_path("/opt/vendor"));
+        assert!(!is_locked_system_path("/opt/private"));
+        assert!(!is_locked_system_path("/opt/private/app"));
+
+        // 2. Sidecar classifier covers Phase 4 `.confext.raw`, `.sysext.raw`, `.manifest.json`,
+        //    `.sig.json`, `.delegation.json`, `.cred` and rejects unknown extensions.
+        assert_eq!(classify_sidecar_kind("10-net.confext.raw"), "confext");
+        assert_eq!(classify_sidecar_kind("20-tools.sysext.raw"), "sysext");
+        assert_eq!(classify_sidecar_kind("10-net.manifest.json"), "manifest");
+        assert_eq!(classify_sidecar_kind("10-net.sig.json"), "signature");
+        assert_eq!(classify_sidecar_kind("10-net.delegation.json"), "delegation");
+        assert_eq!(classify_sidecar_kind("unlock.cred"), "credential");
+        assert_eq!(classify_sidecar_kind("notes.txt"), "extra");
+
+        // 3. `/etc` overlay upperdir rejected in non-volatile mode and for non-tmpfs persistent paths,
+        //    permitted strictly for ephemeral `/run/...` upperdir when `volatile_mode == true`.
+        let base_policy = LockedBootPolicy {
+            version: LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:default.conf".into(),
+            source: BlsEntrySource::Local,
+            entry_id: "default.conf".into(),
+            uki_sha384: "a".repeat(96),
+            initrd_sha384: Some("b".repeat(96)),
+            default_cmdline: Some("root=cowfs:UUID=vol-1 ro".into()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=vol-1 ro".into(),
+            root_target: parse_root_target_from_cmdline("root=cowfs:UUID=vol-1 ro").unwrap(),
+            volatile_mode: false,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
+        };
+        let mut volatile_policy = base_policy.clone();
+        volatile_policy.volatile_mode = true;
+        let no_mappers = BTreeSet::new();
+        let no_mounted = BTreeSet::new();
+
+        let persistent_etc_overlay = abi::boot::FstabEntry {
+            spec: "overlay".into(),
+            file: "/etc".into(),
+            vfstype: "overlay".into(),
+            options: "lowerdir=/etc,upperdir=/var/lib/etc-upper,workdir=/var/lib/etc-work".into(),
+            freq: 0,
+            passno: 0,
+        };
+        let persistent_opts = abi::boot::parse_fstab_options(&persistent_etc_overlay.options);
+        assert_eq!(
+            validate_fstab_entry_against_policy(
+                &persistent_etc_overlay,
+                &persistent_opts,
+                Some(&base_policy),
+                &no_mappers,
+                &no_mounted,
+            )
+            .unwrap_err(),
+            Errno::EPERM
+        );
+        assert_eq!(
+            validate_fstab_entry_against_policy(
+                &persistent_etc_overlay,
+                &persistent_opts,
+                Some(&volatile_policy),
+                &no_mappers,
+                &no_mounted,
+            )
+            .unwrap_err(),
+            Errno::EPERM,
+            "persistent /var upperdir on /etc must be rejected even in volatile mode"
+        );
+
+        let volatile_etc_overlay = abi::boot::FstabEntry {
+            spec: "overlay".into(),
+            file: "/etc".into(),
+            vfstype: "overlay".into(),
+            options: "lowerdir=/etc,upperdir=/run/etc-upper,workdir=/run/etc-work".into(),
+            freq: 0,
+            passno: 0,
+        };
+        let volatile_opts = abi::boot::parse_fstab_options(&volatile_etc_overlay.options);
+        assert_eq!(
+            validate_fstab_entry_against_policy(
+                &volatile_etc_overlay,
+                &volatile_opts,
+                Some(&base_policy),
+                &no_mappers,
+                &no_mounted,
+            )
+            .unwrap_err(),
+            Errno::EPERM,
+            "non-volatile boot must reject any writable /etc overlay upperdir"
+        );
+        // Even in volatile mode, `/etc` is in `LOCKED_SYSTEM_PATHS` so `/etc/fstab` cannot shadow
+        // the kernel-managed `/etc` overlay (only Stage 1 kernel sets up volatile `/etc` upperdir);
+        // meanwhile `/opt` is locked while explicit `/opt/private/app` carrier remains permitted.
+        assert_eq!(
+            validate_fstab_entry_against_policy(
+                &volatile_etc_overlay,
+                &volatile_opts,
+                Some(&volatile_policy),
+                &no_mappers,
+                &no_mounted,
+            )
+            .unwrap_err(),
+            Errno::EPERM,
+            "/etc/fstab must not shadow locked /etc even in volatile mode"
+        );
+        let opt_shadow = abi::boot::FstabEntry {
+            spec: "tmpfs".into(),
+            file: "/opt/vendor".into(),
+            vfstype: "tmpfs".into(),
+            options: "rw,nosuid,nodev".into(),
+            freq: 0,
+            passno: 0,
+        };
+        let opt_shadow_opts = abi::boot::parse_fstab_options(&opt_shadow.options);
+        assert_eq!(
+            validate_fstab_entry_against_policy(
+                &opt_shadow,
+                &opt_shadow_opts,
+                Some(&base_policy),
+                &no_mappers,
+                &no_mounted,
+            )
+            .unwrap_err(),
+            Errno::EPERM,
+            "/opt/vendor must be rejected by LOCKED_SYSTEM_PATHS"
+        );
+        let opt_private = abi::boot::FstabEntry {
+            spec: "tmpfs".into(),
+            file: "/opt/private/app".into(),
+            vfstype: "tmpfs".into(),
+            options: "rw,nosuid,nodev".into(),
+            freq: 0,
+            passno: 0,
+        };
+        let opt_private_opts = abi::boot::parse_fstab_options(&opt_private.options);
+        assert!(
+            validate_fstab_entry_against_policy(
+                &opt_private,
+                &opt_private_opts,
+                Some(&base_policy),
+                &no_mappers,
+                &no_mounted,
+            )
+            .is_ok(),
+            "explicit /opt/private/app carrier must remain permitted"
+        );
+
+        // 4. ESP `/boot/homed-keys/*.json` discovery + SHA-384 pinning + `build_locked_boot_policy_with_pins`.
+        let esp = Rc::new(MemFs::new(
+            vfs::FsId("tmpfs:esp-homed".into()),
+            91,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_735_000_000, 0)),
+        ));
+        let root_cred = Cred::root();
+        let keys_dir = block_on(esp.mkdir(&root_cred, &esp.root(), "homed-keys", 0o700))
+            .unwrap()
+            .handle;
+        let pk_bytes = vec![0x42u8; abi::homed::HOMED_ML_DSA_87_PK_LEN];
+        let key_id = image::key_id_hex(abi::homed::HOMED_SIG_ALG_ML_DSA_87, &pk_bytes);
+        let signer = abi::homed::HomedSignerKey {
+            key_id: key_id.clone(),
+            alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.to_string(),
+            public_key_b64: image::b64url_encode(&pk_bytes),
+            label: Some("local-admin".to_string()),
+            revoked: false,
+        };
+        let signer_json = serde_json::to_vec(&signer).unwrap();
+        let mut opts = abi::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let (_, open) = block_on(esp.create(
+            &root_cred,
+            &keys_dir,
+            &format!("{key_id}.json"),
+            0o600,
+            &opts,
+        ))
+        .unwrap();
+        block_on(esp.write_at(&open, &signer_json, abi::fs::WriteAt::Offset(0))).unwrap();
+        block_on(esp.release(&open)).unwrap();
+
+        let discovered = block_on(discover_esp_homed_signer_pins_with_bytes_fs(esp.as_ref()))
+            .expect("valid homed signer key on ESP");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].0.kind, "homed-key");
+        assert_eq!(discovered[0].0.sha384, image::digest(&signer_json));
+        assert_eq!(discovered[0].0.path, format!("/boot/homed-keys/{key_id}.json"));
+
+        let mut kernel_desc = abi::boot::default_kernel_descriptor("3.0.0-os");
+        kernel_desc.default_cmdline =
+            Some("root=cowfs:UUID=vol-1 ro os.sysext=10-tools@1.2.0 os.confext=-99-bad".into());
+        let cmdline = kernel_desc.default_cmdline.clone().unwrap();
+        let entry_raw = format!(
+            "title OS\nversion 3.0.0-os\nlinux /boot/vmlinuz-os-wasm\noptions {cmdline}\n"
+        );
+        let entry = abi::boot::parse_bls_entry("default.conf", &entry_raw).unwrap();
+        let locked = build_locked_boot_policy_with_pins(
+            &entry,
+            &kernel_desc,
+            Vec::new(),
+            vec![discovered[0].0.clone()],
+            &cmdline,
+        )
+        .expect("build locked policy with homed pins and selectors");
+        assert_eq!(locked.sysext_selectors, vec!["10-tools@1.2.0"]);
+        assert_eq!(locked.confext_selectors, vec!["-99-bad"]);
+        assert_eq!(locked.homed_signer_pins.len(), 1);
+        assert_eq!(locked.homed_signer_pins[0].sha384, image::digest(&signer_json));
+
+        // Symlink inside `/boot/homed-keys` MUST fail closed with ELOOP.
+        block_on(esp.symlink(&root_cred, &keys_dir, "evil.json", "/etc/passwd")).unwrap();
+        assert_eq!(
+            block_on(discover_esp_homed_signer_pins_with_bytes_fs(esp.as_ref())).unwrap_err(),
+            Errno::ELOOP
+        );
     }
 }

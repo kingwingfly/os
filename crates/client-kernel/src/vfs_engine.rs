@@ -2236,6 +2236,13 @@ pub(crate) struct VfsRuntime {
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
     pub(crate) root_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
+    /// Auto-discovered DPS role volumes (`/var`, `/home`, `/usr`) kept alive for clean sync/close.
+    pub(crate) dps_cowfs: Vec<
+        Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
+    >,
+    pub(crate) dps_dirty_guards: Vec<crate::cowfs_bridge::DirtyFlushGuard>,
+    pub(crate) ext_state: Rc<RefCell<crate::ext_bridge::ExtManagerState>>,
+    pub(crate) homed_state: Rc<RefCell<crate::homed_bridge::HomedManagerState>>,
     pub(crate) esp_cowfs: Option<
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
@@ -2353,7 +2360,7 @@ fn install_vfs_proc_hooks(vfs: &Vfs, state: &Rc<RefCell<crate::State>>) {
 fn default_uid_names() -> HashMap<u32, String> {
     HashMap::from([
         (0u32, "root".to_string()),
-        (1000u32, "user".to_string()),
+        (998u32, "exportd".to_string()),
         (65534u32, "nobody".to_string()),
     ])
 }
@@ -2362,7 +2369,7 @@ fn default_gid_names() -> HashMap<u32, String> {
     HashMap::from([
         (0u32, "root".to_string()),
         (10u32, "wheel".to_string()),
-        (1000u32, "user".to_string()),
+        (998u32, "exportd".to_string()),
         (65534u32, "nogroup".to_string()),
     ])
 }
@@ -2533,17 +2540,68 @@ fn register_cowfs_mounter(
                 });
             }
 
-            // 1b. Read-only `.cowpack` (`OSCOWA1`) dm-crypt archive mount (`/dev/mapper/<name>`, `BOOT-R3-P1-02`).
+            // 1b. dm-crypt `/dev/mapper/<name>` mount: supports BOTH RW/RO `OSCOWB1\0`
+            // `DmCryptBlockBacking` `BlockStore` volumes (Phase 4 #135) AND read-only
+            // `.cowpack` (`OSCOWA1`/`OSCOWA2`) archives (`BOOT-R3-P1-02`).
             if let Some(dm_name) = vfs::dmcrypt::parse_dm_device_path(&source) {
-                if !ro {
-                    return Err(Errno::EROFS);
-                }
-                let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, false)?;
-                let reader = Rc::new(DmCryptArchiveReader(dm_dev));
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, !ro)?;
+                let mut magic = [0u8; 8];
+                let is_block_store = dm_dev.data_size() >= cowfs::block_store::BLOCK_STORE_MIN_BYTES
+                    && dm_dev.read_at(0, &mut magic).await.is_ok_and(|n| n == 8)
+                    && magic == cowfs::block_store::BLOCK_STORE_MAGIC;
                 let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
                 let cfg = cowfs::CowFsConfig::local_browser(clock)
                     .with_arena(cowtree::ArenaConfig::fixed_32mib())
                     .with_subvol(&opts.subvol);
+                if is_block_store {
+                    let block_backing = Rc::new(cowfs::block_store::DmCryptBlockBacking(dm_dev));
+                    let store = match cowfs::block_store::open_block_store(block_backing).await {
+                        Ok(s) => Rc::new(s),
+                        Err(e) => {
+                            drop(dm_guard);
+                            return Err(e);
+                        }
+                    };
+                    let mode = if ro {
+                        cowfs::CowFsOpenMode::ReadOnly
+                    } else {
+                        cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive)
+                    };
+                    let fs = match cowfs::CowFs::open(
+                        Rc::clone(&store),
+                        Rc::clone(&store),
+                        store.volume_id(),
+                        mode,
+                        cfg,
+                    )
+                    .await
+                    {
+                        Ok(f) => Rc::new(f),
+                        Err(e) => {
+                            drop(dm_guard);
+                            return Err(e);
+                        }
+                    };
+                    let root = fs.root();
+                    let dev: Rc<dyn vfs::vblk::VolumeDevice> =
+                        Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                    let mut mb = MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
+                        .with_volume_device(dev)
+                        .with_on_release(move || drop(dm_guard));
+                    if ro {
+                        mb = mb.with_ceilings(true, false);
+                    }
+                    return Ok(vfs::MountedFs {
+                        backing: Rc::new(mb),
+                        root,
+                        root_in_fs: "/".to_string(),
+                    });
+                }
+                if !ro {
+                    drop(dm_guard);
+                    return Err(Errno::EROFS);
+                }
+                let reader = Rc::new(DmCryptArchiveReader(dm_dev));
                 let fs = match cowfs::open_archive_cowfs(reader, format!("dm:{dm_name}"), cfg).await
                 {
                     Ok(f) => Rc::new(f),
@@ -3548,6 +3606,10 @@ impl VfsRuntime {
             staged_publish_locks: HashMap::new(),
             root_cowfs: None,
             root_dirty_guard: None,
+            dps_cowfs: Vec::new(),
+            dps_dirty_guards: Vec::new(),
+            ext_state: Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new())),
+            homed_state: Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new())),
             esp_cowfs: None,
             esp_mount_read_only: false,
             esp_dirty_guard: None,
@@ -7317,9 +7379,13 @@ impl Kernel {
                         .map(|sf| match want_type {
                             vfs::FsType::Cowfs => {
                                 sf.f_type == abi::contract::fs_magic::OS_COWFS_MAGIC
+                                    || (target == "/sysroot/home"
+                                        && sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC)
                             }
                             vfs::FsType::Image => {
                                 sf.f_type == abi::contract::fs_magic::SQUASHFS_MAGIC
+                                    || sf.f_type == abi::contract::fs_magic::OVERLAYFS_SUPER_MAGIC
+                                    || sf.f_type == abi::contract::fs_magic::OS_COWFS_MAGIC
                             }
                             vfs::FsType::TmpFs => sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC,
                             vfs::FsType::Cloud => {
@@ -7429,6 +7495,7 @@ impl Kernel {
         let remount_target = (raw_flags & mount_flags::MS_REMOUNT != 0).then(|| target.clone());
         let move_onto_root =
             pid == INIT && (raw_flags & mount_flags::MS_MOVE) != 0 && target == "/";
+        let target_is_var = target == "/var";
         self.with_proc_scope(pid, async move {
             vfs.mount(
                 pid,
@@ -7444,10 +7511,55 @@ impl Kernel {
         .map_err(map_errno)?;
         // `WEB-R3-P1-02`: transition `boot_stage` from `Stage1` -> `Stage2` strictly when PID 1
         // completes the real `switch_root` root pivot (`MS_MOVE` onto `"/"`).
+        let mut trigger_stage2_ext_merge = false;
         if move_onto_root {
             let mut rt = self.vfs_rt.borrow_mut();
             if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
                 rt.boot_stage = crate::boot_stage::BootStage::Stage2;
+                let root_id = rt.vfs.system_namespace().borrow().root_mount_id();
+                let var_mounted = rt
+                    .vfs
+                    .system_namespace()
+                    .borrow()
+                    .mounts()
+                    .values()
+                    .any(|m| {
+                        m.parent.as_ref().is_some_and(|p| {
+                            p.parent_pin.id() == root_id && p.mp_name.as_deref() == Some("var")
+                        })
+                    });
+                if var_mounted && !rt.ext_state.borrow().stage2_merged {
+                    trigger_stage2_ext_merge = true;
+                }
+            }
+        } else if pid == INIT
+            && remount_target.is_none()
+            && target_is_var
+            && self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage2
+            && !self.vfs_rt.borrow().ext_state.borrow().stage2_merged
+        {
+            trigger_stage2_ext_merge = true;
+        }
+        if trigger_stage2_ext_merge {
+            let (vfs_ref, ext_state) = {
+                let rt = self.vfs_rt.borrow();
+                (rt.vfs.clone(), Rc::clone(&rt.ext_state))
+            };
+            let boot_trust = ext_state
+                .borrow()
+                .boot_trust
+                .clone()
+                .or_else(crate::current_boot_trust);
+            if let Ok(ext_warnings) = crate::ext_bridge::auto_merge_stage2_extensions(
+                &vfs_ref,
+                &ext_state,
+                boot_trust,
+                crate::now_secs(),
+            )
+            .await
+                && !ext_warnings.is_empty()
+            {
+                self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
             }
         }
         if let Some(ref target) = remount_target {
@@ -8981,15 +9093,42 @@ async fn resolve_local_group_gid(vfs: &Vfs, group_spec: &str) -> vfs::Result<u32
     raw.truncate(off);
     let _ = file.close().await;
     let text = std::str::from_utf8(&raw).map_err(|_| Errno::EIO)?;
-    let groups = kernel::accounts::parse_group(text).map_err(|_| Errno::EIO)?;
+    let _ = kernel::accounts::parse_group(text).map_err(|_| Errno::EIO)?;
+    let dyn_text = match vfs
+        .open_file(
+            crate::INIT,
+            StartAnchor::Root,
+            abi::homed::HOMED_USERDB_GROUP,
+            abi::O_RDONLY | abi::O_NOFOLLOW,
+            0,
+        )
+        .await
+    {
+        Ok((df, de)) => {
+            let dcap = usize::try_from(de.metadata.size.min(1024 * 1024)).unwrap_or(0);
+            let mut draw = vec![0u8; dcap];
+            let mut doff = 0usize;
+            while doff < draw.len() {
+                match df.read_at(&mut draw[doff..], doff as u64).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => doff += n,
+                }
+            }
+            draw.truncate(doff);
+            let _ = df.close().await;
+            String::from_utf8(draw).unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    };
+    let merged = os_core::userdb::merge_group_entries(text, &dyn_text);
     if let Ok(num_gid) = group_spec.parse::<u32>() {
-        groups
+        merged
             .iter()
             .find(|g| g.gid == num_gid)
             .map(|g| g.gid)
             .ok_or(Errno::ENOENT)
     } else {
-        groups
+        merged
             .iter()
             .find(|g| g.name == group_spec)
             .map(|g| g.gid)
@@ -13601,6 +13740,12 @@ impl Kernel {
                 | abi::overlay::tun_ioctl::TUN_IOC_SET_MTU
         ) {
             return self.tun_ioctl(vfs, pid, raw_fd, request, arg).await;
+        }
+        if crate::ext_bridge::is_ext_ioctl(request) {
+            return self.ext_ioctl(vfs, pid, raw_fd, request, arg).await;
+        }
+        if crate::homed_bridge::is_homed_ioctl(request) {
+            return self.homed_ioctl(vfs, pid, raw_fd, request, arg).await;
         }
         if matches!(
             request,

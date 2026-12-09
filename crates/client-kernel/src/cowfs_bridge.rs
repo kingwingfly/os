@@ -1691,7 +1691,7 @@ pub async fn seed_root_template_fs<
     P: PackStore + 'static,
     B: vfs::imagefs::BlobStore,
 >(
-    fs: &CowFs<H, P>,
+    fs: &Rc<CowFs<H, P>>,
     template: &image::Image,
     blobs: &B,
 ) -> vfs::Result<VolumeHead> {
@@ -1786,13 +1786,75 @@ pub async fn seed_root_template_fs<
         }
     }
 
-    // Ensure `/mnt/cloud` and `/mnt/public` mountpoint directories exist alongside `/mnt/{local,shared}`.
-    if let Some(mnt_h) = handles.get("/mnt").cloned() {
-        for sub in ["cloud", "public"] {
-            if fs.lookup(&root_cred, &mnt_h, sub).await.is_err() {
-                let _ = fs.mkdir(&root_cred, &mnt_h, sub, 0o755).await;
-            }
+    // Ensure Phase 4 Amutable empty mountpoint directories exist on `@`.
+    for &(path, mode) in &[
+        ("/.extra", 0o755u16),
+        ("/.extra/sysext", 0o755),
+        ("/.extra/confext", 0o755),
+        ("/boot", 0o755),
+        ("/etc", 0o755),
+        ("/etc/cryptsetup-keys.d", 0o700),
+        ("/etc/os", 0o755),
+        ("/etc/os/homed-keys", 0o755),
+        ("/home", 0o755),
+        ("/mnt", 0o755),
+        ("/mnt/cloud", 0o755),
+        ("/mnt/local", 0o755),
+        ("/mnt/public", 0o755),
+        ("/mnt/shared", 0o755),
+        ("/mnt/sysroots", 0o755),
+        ("/opt", 0o755),
+        ("/opt/private", 0o755),
+        ("/root", 0o700),
+        ("/usr", 0o755),
+        ("/usr/lib", 0o755),
+        ("/var", 0o755),
+        ("/var/cache", 0o755),
+        ("/var/lib", 0o755),
+        ("/var/lib/extensions", 0o755),
+        ("/var/lib/confexts", 0o755),
+        ("/var/lib/os", 0o755),
+        ("/var/lib/os/services", 0o755),
+        ("/var/log", 0o755),
+        ("/var/tmp", 0o1777),
+    ] {
+        ensure_dir_tree_on_fs(&**fs, path, mode).await?;
+    }
+
+    // Ensure baseline `/etc/{fstab,crypttab,os-release}` and `/usr/lib/os-release` exist before
+    // sealing the root read-only (never mutating sealed `/etc` at runtime!).
+    let etc_h = fs.lookup(&root_cred, &fs.root(), "etc").await?.handle;
+    let default_fstab_text = abi::boot::default_fstab(None);
+    let default_crypttab_text = abi::boot::default_crypttab();
+    let etc_defaults: &[(&str, u16, &[u8])] = &[
+        ("fstab", 0o644, default_fstab_text.as_bytes()),
+        ("crypttab", 0o600, default_crypttab_text.as_bytes()),
+        (
+            "os-release",
+            0o644,
+            crate::local_accounts::UNIFIED_OS_RELEASE.as_bytes(),
+        ),
+    ];
+    for &(name, mode, bytes) in etc_defaults {
+        if matches!(fs.lookup(&root_cred, &etc_h, name).await, Err(Errno::ENOENT)) {
+            write_small_file_on_fs(&**fs, &etc_h, name, mode, bytes).await?;
         }
+    }
+    let usr_h = fs.lookup(&root_cred, &fs.root(), "usr").await?.handle;
+    let usr_lib_h = fs.lookup(&root_cred, &usr_h, "lib").await?.handle;
+    if matches!(
+        fs.lookup(&root_cred, &usr_lib_h, "os-release").await,
+        Err(Errno::ENOENT)
+    ) {
+        let os_rel_bytes = match fs.lookup(&root_cred, &etc_h, "os-release").await {
+            Ok(e) if e.metadata.file_type == abi::fs::FileType::File => {
+                read_small_file_on_fs(&**fs, &e.handle, abi::ext_ctl::MAX_OS_RELEASE_BYTES)
+                    .await
+                    .unwrap_or_else(|_| crate::local_accounts::UNIFIED_OS_RELEASE.as_bytes().to_vec())
+            }
+            _ => crate::local_accounts::UNIFIED_OS_RELEASE.as_bytes().to_vec(),
+        };
+        write_small_file_on_fs(&**fs, &usr_lib_h, "os-release", 0o644, &os_rel_bytes).await?;
     }
 
     // Ensure merged-`/usr` compatibility symlinks exist on the local root so `/bin/sh` etc. work
@@ -1809,7 +1871,419 @@ pub async fn seed_root_template_fs<
         }
     }
 
+    // Stamp Amutable Phase 4 metadata (`role = "root"`, `layout_version = "amutable-v1"`,
+    // `etc_sha384 = <sha384>`) on `ROOT_INO` and initialize persistent RW `@var`, `@home`, `@root`
+    // subvolumes (keeping `@` strictly immutable RO on mount).
+    let _ = stamp_amutable_root_layout(fs).await?;
+    ensure_amutable_subvols(fs).await?;
     fs.commit_tx_group().await
+}
+
+async fn ensure_dir_tree_on_fs<F: Filesystem + ?Sized>(
+    fs: &F,
+    path: &str,
+    mode: u16,
+) -> vfs::Result<Handle> {
+    let mut root_cred = Cred::root();
+    root_cred.umask = 0;
+    let mut cur = fs.root();
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let is_last = i + 1 == parts.len();
+        match fs.lookup(&root_cred, &cur, part).await {
+            Ok(e) => cur = e.handle,
+            Err(Errno::ENOENT) => {
+                let m = if is_last { mode } else { 0o755 };
+                let created = fs.mkdir(&root_cred, &cur, part, m).await?;
+                if is_last && (mode & 0o7000) != 0 {
+                    let _ = fs
+                        .setattr(
+                            &root_cred,
+                            &created.handle,
+                            &SetAttr {
+                                mode: Some(mode),
+                                ..SetAttr::default()
+                            },
+                        )
+                        .await;
+                }
+                cur = created.handle;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+
+async fn write_small_file_on_fs<F: Filesystem + ?Sized>(
+    fs: &F,
+    dir: &Handle,
+    name: &str,
+    mode: u16,
+    bytes: &[u8],
+) -> vfs::Result<()> {
+    let mut root_cred = Cred::root();
+    root_cred.umask = 0;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let (created, open) = fs.create(&root_cred, dir, name, mode, &opts).await?;
+    let mut off = 0u64;
+    while (off as usize) < bytes.len() {
+        let w = fs
+            .write_at(&open, &bytes[off as usize..], WriteAt::Offset(off))
+            .await?;
+        if w.len == 0 {
+            let _ = fs.release(&open).await;
+            return Err(Errno::EIO);
+        }
+        off += w.len as u64;
+    }
+    fs.release(&open).await?;
+    let _ = fs
+        .setattr(
+            &root_cred,
+            &created.handle,
+            &SetAttr {
+                mode: Some(mode),
+                uid: Some(0),
+                gid: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .await;
+    Ok(())
+}
+
+async fn read_small_file_on_fs<F: Filesystem + ?Sized>(
+    fs: &F,
+    handle: &Handle,
+    max_bytes: usize,
+) -> vfs::Result<Vec<u8>> {
+    let cred = Cred::root();
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let open = fs.open(&cred, handle, &opts).await?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 16_384];
+    let mut off = 0u64;
+    loop {
+        let n = match fs.read_at(&open, &mut buf, off).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs.release(&open).await;
+                return Err(e);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            let _ = fs.release(&open).await;
+            return Err(Errno::EFBIG);
+        }
+        out.extend_from_slice(&buf[..n]);
+        off += n as u64;
+    }
+    let _ = fs.release(&open).await;
+    Ok(out)
+}
+
+/// Compute a deterministic lowercase 96-hex SHA-384 digest over the canonical `/etc` tree
+/// (sorted paths, file type, mode, uid, gid, file contents / symlink target; zero symlink deref).
+pub async fn compute_canonical_etc_sha384<F: Filesystem + ?Sized>(fs: &F) -> vfs::Result<String> {
+    use sha2::{Digest as _, Sha384};
+    let cred = Cred::root();
+    let etc_entry = match fs.lookup(&cred, &fs.root(), "etc").await {
+        Ok(e) if e.metadata.file_type == abi::fs::FileType::Dir => e,
+        Ok(_) => return Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) => {
+            let mut h = Sha384::new();
+            h.update(b"os.amutable.etc.v1\0empty\0");
+            return Ok(encode_hex_lower(&h.finalize()));
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut hasher = Sha384::new();
+    hasher.update(b"os.amutable.etc.v1\0");
+    let mut stack: Vec<(Handle, String, usize)> = vec![(etc_entry.handle, "/etc".to_string(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir_h, dir_path, depth)) = stack.pop() {
+        if depth > 64 {
+            return Err(Errno::ELOOP);
+        }
+        let mut entries = fs.read_dir(&cred, &dir_h).await?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut subdirs = Vec::new();
+        for de in entries {
+            if de.name == "." || de.name == ".." {
+                continue;
+            }
+            visited += 1;
+            if visited > 65_536 {
+                return Err(Errno::EFBIG);
+            }
+            let child_path = format!("{dir_path}/{}", de.name);
+            let entry = fs.lookup(&cred, &dir_h, &de.name).await?;
+            let m = &entry.metadata;
+            hasher.update((child_path.len() as u32).to_be_bytes());
+            hasher.update(child_path.as_bytes());
+            hasher.update(m.mode.to_be_bytes());
+            hasher.update(m.uid.to_be_bytes());
+            hasher.update(m.gid.to_be_bytes());
+            match m.file_type {
+                abi::fs::FileType::Dir => {
+                    hasher.update(b"D");
+                    subdirs.push((entry.handle, child_path, depth + 1));
+                }
+                abi::fs::FileType::File => {
+                    hasher.update(b"F");
+                    hasher.update(m.size.to_be_bytes());
+                    let mut opts = OpenOptions::new();
+                    opts.read(true);
+                    let open = fs.open(&cred, &entry.handle, &opts).await?;
+                    let mut buf = vec![0u8; 16_384];
+                    let mut off = 0u64;
+                    loop {
+                        let n = match fs.read_at(&open, &mut buf, off).await {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let _ = fs.release(&open).await;
+                                return Err(e);
+                            }
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        off += n as u64;
+                    }
+                    let _ = fs.release(&open).await;
+                }
+                abi::fs::FileType::Symlink => {
+                    hasher.update(b"L");
+                    let target = fs.read_link(&cred, &entry.handle).await?;
+                    hasher.update((target.len() as u32).to_be_bytes());
+                    hasher.update(target.as_bytes());
+                }
+                abi::fs::FileType::CharDevice => {
+                    hasher.update(b"C");
+                    let rdev = m.rdev.as_deref().unwrap_or("");
+                    hasher.update((rdev.len() as u32).to_be_bytes());
+                    hasher.update(rdev.as_bytes());
+                }
+                abi::fs::FileType::Socket => hasher.update(b"S"),
+                abi::fs::FileType::Fifo => hasher.update(b"P"),
+            }
+        }
+        // Push in reverse so lexicographically smallest subdir pops first.
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+    Ok(encode_hex_lower(&hasher.finalize()))
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Stamp a freshly provisioned local `CowFs` root volume's `ROOT_INO` with
+/// `trusted.cowfs.role = "root"`, `trusted.cowfs.layout_version = "amutable-v1"`, and
+/// `trusted.cowfs.etc_sha384 = <sha384>`.
+pub async fn stamp_amutable_root_layout<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &CowFs<H, P>,
+) -> vfs::Result<String> {
+    let etc_digest = compute_canonical_etc_sha384(fs).await?;
+    fs.set_volume_role(abi::volume::VolumeRole::Root.as_str())
+        .await?;
+    fs.set_layout_version(abi::volume::AMUTABLE_LAYOUT_V1)
+        .await?;
+    fs.set_etc_sha384(&etc_digest).await?;
+    Ok(etc_digest)
+}
+
+/// Initialize persistent writable `@var` (with FHS dirs), `@home` (`0755`), and `@root` (`0700`)
+/// subvolumes on a freshly provisioned Amutable local `CowFs` root volume so `/`, `/usr`, `/opt`,
+/// and `/etc` remain strictly read-only while runtime state, extensions, `homed` images, and
+/// root bootstrap settings persist cleanly across reboots.
+pub async fn ensure_amutable_subvols<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &Rc<CowFs<H, P>>,
+) -> vfs::Result<()> {
+    if !fs.has_subvol("@var") {
+        fs.create_subvol("@var", 0o755).await?;
+        let var_view = fs.open_subvol_view("@var")?;
+        for &(sub, mode) in &[
+            ("/cache", 0o755u16),
+            ("/lib", 0o755),
+            ("/lib/extensions", 0o755),
+            ("/lib/confexts", 0o755),
+            ("/lib/os", 0o755),
+            ("/lib/os/services", 0o755),
+            ("/log", 0o755),
+            ("/tmp", 0o1777),
+        ] {
+            ensure_dir_tree_on_fs(&*var_view, sub, mode).await?;
+        }
+    }
+    if !fs.has_subvol("@home") {
+        fs.create_subvol("@home", 0o755).await?;
+    }
+    if !fs.has_subvol("@root") {
+        fs.create_subvol("@root", 0o700).await?;
+    }
+    Ok(())
+}
+
+/// Canonical error message prefix returned when an existing local `CowFs` root lacks the
+/// Phase 4 `"amutable-v1"` layout stamp (or its baked `/etc` digest disagrees).
+pub const AMUTABLE_LEGACY_ETC_CODE: &str = "amutable_legacy_etc_reset_required";
+
+/// Format a clear, consistent human-readable recovery message for a legacy mutable `/etc` root.
+pub fn format_legacy_etc_message(volume_uuid: &str, found: Option<&str>) -> String {
+    match found {
+        Some(v) => format!(
+            "{AMUTABLE_LEGACY_ETC_CODE}: legacy mutable /etc root volume '{volume_uuid}' (layout '{v}') is incompatible with strict read-only layout ('{}') — reset root volume to continue.",
+            abi::volume::AMUTABLE_LAYOUT_V1
+        ),
+        None => format!(
+            "{AMUTABLE_LEGACY_ETC_CODE}: legacy mutable /etc root volume '{volume_uuid}' is incompatible with strict read-only layout ('{}') — reset root volume to continue.",
+            abi::volume::AMUTABLE_LAYOUT_V1
+        ),
+    }
+}
+
+/// Verify an existing local `CowFs` root volume carries `trusted.cowfs.layout_version == "amutable-v1"`
+/// and a matching `trusted.cowfs.etc_sha384` on `ROOT_INO`. Fails closed on legacy roots without
+/// mutating user data!
+pub async fn verify_amutable_root_layout<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &CowFs<H, P>,
+) -> std::result::Result<(), Option<String>> {
+    let found = fs.layout_version().await.unwrap_or(None);
+    if found.as_deref() != Some(abi::volume::AMUTABLE_LAYOUT_V1) {
+        return Err(found);
+    }
+    let stamped_etc = fs.etc_sha384().await.unwrap_or(None);
+    let Some(expected_hex) = stamped_etc else {
+        return Err(Some("amutable-v1:missing-etc-sha384".to_string()));
+    };
+    if !abi::boot::is_lower_hex_sha384(&expected_hex) {
+        return Err(Some("amutable-v1:invalid-etc-sha384".to_string()));
+    }
+    match compute_canonical_etc_sha384(fs).await {
+        Ok(actual) if actual == expected_hex => Ok(()),
+        _ => Err(Some("amutable-v1:etc-sha384-mismatch".to_string())),
+    }
+}
+
+/// Unique auto-discovered DPS volume UUIDs (`trusted.cowfs.role`) for `/var`, `/home`, and `/usr`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DpsDiscoveryResult {
+    pub var: Option<String>,
+    pub home: Option<String>,
+    pub usr: Option<String>,
+}
+
+/// Failure returned by [`discover_dps_role_volumes`] when multiple non-ephemeral volumes claim the
+/// same auto-discovered role (`var`, `home`, or `usr`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DpsDiscoveryError {
+    DuplicateRole { role: String, volumes: Vec<String> },
+    Errno(Errno),
+}
+
+impl std::fmt::Display for DpsDiscoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateRole { role, volumes } => write!(
+                f,
+                "ambiguous duplicate DPS volume role '{role}': {}",
+                volumes.join(", ")
+            ),
+            Self::Errno(e) => write!(f, "DPS volume role discovery failed: {e:?}"),
+        }
+    }
+}
+
+/// Scan `head_store.list_volumes()` for `trusted.cowfs.role` (`var`, `home`, `usr`), skipping
+/// `active_root_uuid`, the ESP (`os-esp-boot-v1`), unmodified ephemeral `ForkOnBusy` forks, and
+/// any role listed in `overridden_roles` (explicit `/etc/fstab` or `/etc/crypttab` entries ALWAYS
+/// win!). Fails closed on ambiguous duplicate role volumes.
+pub async fn discover_dps_role_volumes<H: HeadStore + 'static, P: PackStore + 'static>(
+    head_store: Rc<H>,
+    pack_store: Rc<P>,
+    active_root_uuid: Option<&str>,
+    overridden_roles: &std::collections::BTreeSet<String>,
+    clock: cowfs::CowFsClock,
+) -> std::result::Result<DpsDiscoveryResult, DpsDiscoveryError> {
+    let heads = head_store
+        .list_volumes()
+        .await
+        .map_err(DpsDiscoveryError::Errno)?;
+    let mut by_role: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for head in heads {
+        let vid = head.volume.0.as_str();
+        if vid == abi::boot::ESP_VOLUME_ID || active_root_uuid == Some(vid) {
+            continue;
+        }
+        if head.ephemeral_if_unmodified && head.parent_volume.is_some() {
+            continue;
+        }
+        let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+            .with_arena(cowtree::ArenaConfig::fixed_32mib())
+            .with_defer_orphan_reap(true);
+        let Ok(fs) = CowFs::open(
+            Rc::clone(&head_store),
+            Rc::clone(&pack_store),
+            head.volume.clone(),
+            CowFsOpenMode::ReadOnly,
+            cfg,
+        )
+        .await
+        else {
+            continue;
+        };
+        let role_opt = fs.volume_role().await.unwrap_or(None);
+        let _ = fs.close_clean().await;
+        if let Some(role) = role_opt
+            && matches!(role.as_str(), "var" | "home" | "usr")
+        {
+            by_role.entry(role).or_default().push(head.volume.0);
+        }
+    }
+
+    let mut out = DpsDiscoveryResult::default();
+    for role in ["var", "home", "usr"] {
+        if overridden_roles.contains(role) {
+            continue;
+        }
+        let Some(mut vols) = by_role.remove(role) else {
+            continue;
+        };
+        vols.sort();
+        vols.dedup();
+        if vols.len() > 1 {
+            return Err(DpsDiscoveryError::DuplicateRole {
+                role: role.to_string(),
+                volumes: vols,
+            });
+        }
+        let chosen = vols.into_iter().next();
+        match role {
+            "var" => out.var = chosen,
+            "home" => out.home = chosen,
+            "usr" => out.usr = chosen,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// Pre-mount integrity & format-version verifier (`cowfsck`) that NEVER mutates user data and
