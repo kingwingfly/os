@@ -621,86 +621,7 @@ impl Kernel {
     /// Unprivileged session-scoped helper PID in the active login session (`PeerGrants::default()`,
     /// zero seat privileges) used for `/run/user/<uid>/desktop-actions.sock` and per-app control sockets.
     pub fn gui_session_helper(&self, session_id: &str) -> Result<u32, JsValue> {
-        let mut state = self.state.borrow_mut();
-        let mut rt = self.vfs_rt.borrow_mut();
-        if state.login_session.shutdown.is_some()
-            || state.login_session.id != session_id
-            || rt.active_session_id.as_deref() != Some(session_id)
-        {
-            return Err(map_errno(Errno::EACCES));
-        }
-        let vfs = rt.vfs.clone();
-        let cloud_root = rt
-            .mounted_root
-            .as_ref()
-            .is_some_and(|m| m.fstype == "cloudfs");
-        let sess = rt
-            .sessions
-            .get_mut(session_id)
-            .ok_or_else(|| map_errno(Errno::EACCES))?;
-        let identity = state.account.identity();
-        if sess.uid != identity.id
-            || sess.gid != identity.group
-            || state.login_session.uid != sess.uid
-        {
-            return Err(map_errno(Errno::EACCES));
-        }
-        let login_gen = state.login_session.generation();
-        if let Some(pid) = sess.gui_session_helper
-            && state
-                .table
-                .proc(pid)
-                .is_some_and(|p| p.state != abi::ProcState::Zombie)
-        {
-            if let Some(meta) = rt.proc_meta.get_mut(&pid) {
-                meta.login_generation = Some(login_gen);
-            }
-            return Ok(pid);
-        }
-        let mut spec = kernel::proc_table::SpawnSpec::new(
-            "gui-session-helper",
-            kernel::proc_table::LocalCred {
-                identity: identity.clone(),
-                umask: 0o022,
-                remote: None,
-                cloud_access: cloud_root,
-                allowed_remote_scope: None,
-            },
-            "gui-session-helper",
-        );
-        spec.login_scope = Some(session_id.into());
-        spec.initial_state = abi::ProcState::Running;
-        let pid = state
-            .table
-            .spawn(spec, crate::now_secs())
-            .map_err(|e| map_errno(e.errno))?
-            .pid;
-        let ep = state.account_epoch;
-        state.proc_account_epoch.insert(pid, ep);
-        let cred = vfs::Cred::new(identity);
-        if let Err(e) = vfs.spawn_process(
-            pid,
-            crate::INIT,
-            cred.clone(),
-            Some(sess.mnt_ns.clone()),
-            None,
-            None,
-        ) {
-            let _ = state
-                .table
-                .exit("gui-session-helper", pid, 1, None, crate::now_secs());
-            return Err(map_errno(e));
-        }
-        sess.gui_session_helper = Some(pid);
-        rt.cloud_mount.set_cloud_access(pid, cloud_root);
-        let mut meta = crate::vfs_engine::ProcessVfsMeta::with_cred(
-            Some(session_id.into()),
-            cloud_root,
-            cred,
-        );
-        meta.login_generation = Some(login_gen);
-        rt.proc_meta.insert(pid, meta);
-        Ok(pid)
+        self.gui_session_helper_core(session_id).map_err(map_errno)
     }
 
     /// Ensure the per-user service manager `user-session@<uid>.service` is running on system PID 1
@@ -711,6 +632,12 @@ impl Kernel {
         session_id: String,
         socket_op: Function,
     ) -> Result<JsValue, JsValue> {
+        // Materialize & activate the VFS session namespace for `session_id` before starting the
+        // user manager so immediate `gui_service_control_rpc(false, session_id, ...)` calls after
+        // a local user switch (`gui_local_switch_user` / `login_refresh`) never hit `EACCES`.
+        self.ensure_active_login_session_core(&session_id)
+            .await
+            .map_err(map_errno)?;
         let uid = {
             let st = self.state.borrow();
             if st.login_session.shutdown.is_some() || st.login_session.id != session_id {
@@ -1029,6 +956,9 @@ impl Kernel {
 
     /// Read the active user's `$HOME/.config/os/settings.json` via the unprivileged session helper.
     pub async fn gui_read_user_settings(&self, session_id: String) -> Result<String, JsValue> {
+        self.ensure_active_login_session_core(&session_id)
+            .await
+            .map_err(map_errno)?;
         let helper_pid = self.gui_session_helper(&session_id)?;
         let (vfs, home) = {
             let st = self.state.borrow();
@@ -1070,6 +1000,9 @@ impl Kernel {
         if !matches!(theme.as_str(), "light" | "dark") {
             return Err(map_errno(Errno::EINVAL));
         }
+        self.ensure_active_login_session_core(&session_id)
+            .await
+            .map_err(map_errno)?;
         let helper_pid = self.gui_session_helper(&session_id)?;
         let (vfs, home) = {
             let st = self.state.borrow();
@@ -1134,6 +1067,146 @@ impl Kernel {
 }
 
 impl Kernel {
+    pub(crate) fn gui_session_helper_core(&self, session_id: &str) -> Result<u32, Errno> {
+        let mut state = self.state.borrow_mut();
+        let mut rt = self.vfs_rt.borrow_mut();
+        if state.login_session.shutdown.is_some()
+            || state.login_session.id != session_id
+            || rt.active_session_id.as_deref() != Some(session_id)
+        {
+            return Err(Errno::EACCES);
+        }
+        let vfs = rt.vfs.clone();
+        let cloud_root = rt
+            .mounted_root
+            .as_ref()
+            .is_some_and(|m| m.fstype == "cloudfs");
+        let sess = rt.sessions.get_mut(session_id).ok_or(Errno::EACCES)?;
+        let identity = state.account.identity();
+        if sess.uid != identity.id
+            || sess.gid != identity.group
+            || state.login_session.uid != sess.uid
+        {
+            return Err(Errno::EACCES);
+        }
+        let login_gen = state.login_session.generation();
+        if let Some(pid) = sess.gui_session_helper
+            && state
+                .table
+                .proc(pid)
+                .is_some_and(|p| p.state != abi::ProcState::Zombie)
+        {
+            if let Some(meta) = rt.proc_meta.get_mut(&pid) {
+                meta.login_generation = Some(login_gen);
+            }
+            return Ok(pid);
+        }
+        let mut spec = kernel::proc_table::SpawnSpec::new(
+            "gui-session-helper",
+            kernel::proc_table::LocalCred {
+                identity: identity.clone(),
+                umask: 0o022,
+                remote: None,
+                cloud_access: cloud_root,
+                allowed_remote_scope: None,
+            },
+            "gui-session-helper",
+        );
+        spec.login_scope = Some(session_id.into());
+        spec.initial_state = abi::ProcState::Running;
+        let pid = state
+            .table
+            .spawn(spec, crate::now_secs())
+            .map_err(|e| e.errno)?
+            .pid;
+        let ep = state.account_epoch;
+        state.proc_account_epoch.insert(pid, ep);
+        let cred = vfs::Cred::new(identity);
+        if let Err(e) = vfs.spawn_process(
+            pid,
+            crate::INIT,
+            cred.clone(),
+            Some(sess.mnt_ns.clone()),
+            None,
+            None,
+        ) {
+            let _ = state
+                .table
+                .exit("gui-session-helper", pid, 1, None, crate::now_secs());
+            return Err(e);
+        }
+        sess.gui_session_helper = Some(pid);
+        rt.cloud_mount.set_cloud_access(pid, cloud_root);
+        let mut meta = crate::vfs_engine::ProcessVfsMeta::with_cred(
+            Some(session_id.into()),
+            cloud_root,
+            cred,
+        );
+        meta.login_generation = Some(login_gen);
+        rt.proc_meta.insert(pid, meta);
+        Ok(pid)
+    }
+
+    /// Idempotently materialize and activate `rt.sessions[session_id]` for the currently active
+    /// login session (`state.login_session.id == session_id` and `state.login_session.uid ==
+    /// state.account.uid`). Prevents `EACCES` when `gui_service_control_rpc(false, nextSid, ...)`
+    /// runs after a local user switch (`gui_local_switch_user` / `login_refresh`) before a
+    /// deferred `currentWorkspace()` calls `session_begin(nextSid, ...)`.
+    pub(crate) async fn ensure_active_login_session_core(
+        &self,
+        session_id: &str,
+    ) -> Result<(), Errno> {
+        let identity = {
+            let st = self.state.borrow();
+            if st.login_session.shutdown.is_some() || st.login_session.id != session_id {
+                return Err(Errno::EACCES);
+            }
+            let id = st.account.identity();
+            if st.login_session.uid != id.id {
+                return Err(Errno::EACCES);
+            }
+            id
+        };
+        let needs_begin = {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if let Some(sess) = rt.sessions.get_mut(session_id) {
+                if sess.uid != identity.id {
+                    return Err(Errno::EACCES);
+                }
+                sess.gid = identity.group;
+                sess.groups = identity.groups.clone();
+                sess.groups.insert(identity.group);
+                rt.active_session_id = Some(session_id.to_owned());
+                false
+            } else {
+                true
+            }
+        };
+        if needs_begin {
+            let groups: Vec<u32> = identity.groups.iter().copied().collect();
+            self.session_begin_core(
+                session_id.to_owned(),
+                identity.id,
+                identity.group,
+                groups,
+            )
+            .await?;
+            // Re-verify login session did not rotate or shut down across the await.
+            let still_active = {
+                let st = self.state.borrow();
+                st.login_session.shutdown.is_none()
+                    && st.login_session.id == session_id
+                    && st.login_session.uid == identity.id
+                    && st.account.uid == identity.id
+            };
+            if !still_active {
+                self.session_end_core(session_id.to_owned()).await;
+                return Err(Errno::EACCES);
+            }
+        }
+        Ok(())
+    }
+
     async fn send_init_control_rpc(
         &self,
         is_system: bool,
@@ -1145,6 +1218,9 @@ impl Kernel {
             (crate::INIT, "/run/init/control.sock".to_owned(), 0u32)
         } else {
             let sid = session_id.ok_or_else(|| map_errno(Errno::EACCES))?;
+            self.ensure_active_login_session_core(sid)
+                .await
+                .map_err(map_errno)?;
             let helper = self.gui_session_helper(sid)?;
             let uid = self.state.borrow().login_session.uid;
             (helper, format!("/run/user/{uid}/manager.sock"), uid)
@@ -1408,5 +1484,89 @@ mod tests {
             validate_cloud_control_request(r#"{"op":"poweroff","unit":"cloud-online.target"}"#),
             Err(Errno::EPERM)
         );
+    }
+
+    #[test]
+    fn ensure_active_login_session_allows_homed_user_switch_before_session_begin() {
+        let kernel = Kernel::new("boot-gui-switch", "inst-gui-switch").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        vfs::now_or_never(async {
+            for dir in ["/run", "/run/user", "/mnt", "/mnt/local", "/mnt/shared", "/opt", "/opt/private"] {
+                let _ = vfs.mkdirat(crate::INIT, vfs::StartAnchor::Root, dir, 0o755).await;
+            }
+            // Start in root (uid 0) login session and initialize its VFS session namespace.
+            let root_sid = kernel.state.borrow().login_session.id.clone();
+            kernel
+                .apply_account_update(crate::LocalAccount {
+                    uid: 0,
+                    gid: 0,
+                    groups: vec![0],
+                    user: "root".into(),
+                    group: "root".into(),
+                    home: "/root".into(),
+                    shell: "/bin/sh".into(),
+                    signed_in: true,
+                });
+            let root_sid_after = kernel.state.borrow().login_session.id.clone();
+            let _ = root_sid;
+            kernel
+                .session_begin_core(root_sid_after.clone(), 0, 0, vec![0])
+                .await
+                .unwrap();
+
+            // Simulate local greeter switch to dynamic `homed` user `alice` (uid 60001).
+            // `apply_account_update` rotates `state.login_session.id` to `alice_sid`, while
+            // `rt.active_session_id` is still `root_sid_after` and `rt.sessions` lacks `alice_sid`.
+            kernel.apply_account_update(crate::LocalAccount {
+                uid: 60_001,
+                gid: 60_001,
+                groups: vec![60_001, 10],
+                user: "alice".into(),
+                group: "alice".into(),
+                home: "/home/alice".into(),
+                shell: "/bin/sh".into(),
+                signed_in: true,
+            });
+            let alice_sid = kernel.state.borrow().login_session.id.clone();
+            assert_ne!(alice_sid, root_sid_after);
+
+            // Before `ensure_active_login_session_core`, raw `gui_session_helper_core` rejects
+            // with EACCES (the exact regression observed in `local-isolation`).
+            assert_eq!(
+                kernel.gui_session_helper_core(&alice_sid),
+                Err(Errno::EACCES)
+            );
+            // Stale / wrong session IDs must stay rejected with EACCES.
+            assert_eq!(
+                kernel.ensure_active_login_session_core(&root_sid_after).await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                kernel.ensure_active_login_session_core("bogus-sid").await,
+                Err(Errno::EACCES)
+            );
+
+            // Materialize the active login session for `alice` (as `ensure_user_session_rpc` and
+            // `send_init_control_rpc` now do) and verify `gui_session_helper_core` succeeds and
+            // spawns an unprivileged helper with uid 60001 + gid 60001.
+            kernel
+                .ensure_active_login_session_core(&alice_sid)
+                .await
+                .unwrap();
+            let helper_pid = kernel.gui_session_helper_core(&alice_sid).unwrap();
+            let helper_cred = vfs.process_cred(helper_pid).unwrap();
+            assert_eq!(helper_cred.identity.id, 60_001);
+            assert_eq!(helper_cred.identity.group, 60_001);
+            assert!(helper_cred.identity.groups.contains(&10));
+
+            // Subsequent `session_end_core` of the old root session must NOT clear `alice_sid`.
+            kernel.session_end_core(root_sid_after).await;
+            assert_eq!(
+                kernel.vfs_rt.borrow().active_session_id.as_deref(),
+                Some(alice_sid.as_str())
+            );
+            assert_eq!(kernel.gui_session_helper_core(&alice_sid), Ok(helper_pid));
+        })
+        .unwrap();
     }
 }

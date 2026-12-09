@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 use vfs::dmcrypt::{DmCryptRegistry, DmMountGuard};
@@ -51,7 +51,11 @@ use vfs::{
     Cred, FileRef, Filesystem, FsType, MountBacking, MountFlags, MountId, MountNamespace,
     OpenOptions, RenameFlags, SetAttr, StartAnchor, Vfs, WriteAt,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Durable directory storing secret-free ML-DSA-87 signed public metadata for `CowfsCloud` homes
+/// so cloud-backed homes survive runtime restarts (`R2-H11`).
+pub const HOMED_CLOUD_RECORDS_DIR: &str = "/var/lib/os/homed-cloud";
 
 /// Canonical LUKS2 metadata area size (64 KiB) for portable `<user>.home` containers so the
 /// signed `os.homed.record` token fits comfortably alongside keyslot metadata.
@@ -392,23 +396,153 @@ fn verify_passphrase_any(passphrase: &[u8], hashes: &[String]) -> bool {
     matched == 1
 }
 
-/// Returns `true` iff every non-password metadata field of `new` matches `old` verbatim
-/// (required for self-service non-root `HOMED_IOC_PASSWD` so unprivileged callers cannot mutate
-/// groups, shell, quota, environment, or storage metadata even with a signed record).
-fn non_password_metadata_unchanged(old: &HomedRecord, new: &HomedRecord) -> bool {
-    old.format == new.format
-        && old.version == new.version
-        && old.user_name == new.user_name
-        && old.uid == new.uid
-        && old.gid == new.gid
-        && old.real_name == new.real_name
-        && old.home_directory == new.home_directory
-        && old.shell == new.shell
-        && old.member_of == new.member_of
-        && old.environment == new.environment
-        && old.quota_bytes == new.quota_bytes
-        && old.storage == new.storage
-        && old.pqc_pubkey_b64 == new.pqc_pubkey_b64
+/// Recursively zeroize every JSON string inside `val` (`R2-M15`).
+fn zeroize_json_value(val: &mut Value) {
+    match val {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+            map.clear();
+        }
+        _ => {}
+    }
+    *val = Value::Null;
+}
+
+/// Owned `serde_json::Value` wrapper whose `Drop` recursively zeroizes all secret string fields.
+struct ZeroizingValue(Value);
+
+impl Drop for ZeroizingValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+fn canonical_cloud_record_path(user_name: &str) -> String {
+    format!("{HOMED_CLOUD_RECORDS_DIR}/{user_name}.record.json")
+}
+
+/// Durably persist a secret-free ML-DSA-87 signed public `CowfsCloud` record (`0o644` `root:root`)
+/// under `/var/lib/os/homed-cloud/<user>.record.json` so cloud homes remain discoverable and
+/// activatable across runtime restarts (`R2-H11`).
+pub async fn persist_cloud_public_record(
+    vfs: &Vfs,
+    signed: &SignedHomedRecord,
+) -> Result<(), Error> {
+    let public = signed.without_privileged();
+    public
+        .validate()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    if !matches!(public.record.storage, HomedStorage::CowfsCloud { .. }) {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "persist_cloud_public_record requires CowfsCloud storage",
+        ));
+    }
+    ensure_dir_no_symlink(vfs, HOMED_CLOUD_RECORDS_DIR, 0o755)
+        .await
+        .map_err(Error::from)?;
+    let bytes = serde_json::to_vec_pretty(&public).map_err(|_| Error::from(Errno::EIO))?;
+    let path = canonical_cloud_record_path(&public.record.user_name);
+    write_file_atomic_root(vfs, &path, &bytes, 0o644, false)
+        .await
+        .map_err(Error::from)?;
+    Ok(())
+}
+
+/// Load and cryptographically verify a persisted `CowfsCloud` public record for `user_name`
+/// from `/var/lib/os/homed-cloud/<user>.record.json` (`R2-H11`).
+pub async fn load_cloud_public_record(
+    vfs: &Vfs,
+    signers: &TrustedHomedSignerStore,
+    user_name: &str,
+) -> Result<Option<SignedHomedRecord>, Error> {
+    if !valid_homed_username(user_name) {
+        return Err(Error::because(Errno::EINVAL, "invalid username"));
+    }
+    let path = canonical_cloud_record_path(user_name);
+    match read_file_capped_nofollow(vfs, &path, MAX_HOMED_RECORD_JSON_BYTES).await {
+        Ok((bytes, _st)) => {
+            let tok = parse_signed_homed_record_strict(&bytes)?;
+            if tok.privileged.is_some() {
+                return Err(HomedError::TokenContainsPrivileged.into());
+            }
+            if tok.record.user_name != user_name {
+                return Err(HomedError::IdentityMismatch(format!(
+                    "cloud record user_name '{}' does not match '{user_name}'",
+                    tok.record.user_name
+                ))
+                .into());
+            }
+            if !matches!(tok.record.storage, HomedStorage::CowfsCloud { .. }) {
+                return Err(HomedError::IdentityMismatch(
+                    "persisted cloud record does not declare cowfs_cloud storage".into(),
+                )
+                .into());
+            }
+            verify_signed_homed_record(&tok, signers, false)?;
+            Ok(Some(tok))
+        }
+        Err(Errno::ENOENT) => Ok(None),
+        Err(e) => Err(Error::from(e)),
+    }
+}
+
+pub async fn scan_inactive_cloud_homes(
+    vfs: &Vfs,
+    signers: &TrustedHomedSignerStore,
+    active_registry: &HomedRegistry,
+) -> Vec<(String, SignedHomedRecord)> {
+    let mut out = Vec::new();
+    if reject_symlink_chain(vfs, HOMED_CLOUD_RECORDS_DIR, true)
+        .await
+        .is_err()
+    {
+        return out;
+    }
+    let Ok(fd) = vfs
+        .openat(
+            INIT,
+            StartAnchor::Root,
+            HOMED_CLOUD_RECORDS_DIR,
+            abi::O_RDONLY | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+            0,
+        )
+        .await
+    else {
+        return out;
+    };
+    let entries = vfs
+        .readdir(INIT, StartAnchor::DirFd(fd), ".")
+        .await
+        .unwrap_or_default();
+    let _ = vfs.close(INIT, fd).await;
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .filter_map(|e| {
+            let user = e.name.strip_suffix(".record.json")?;
+            if valid_homed_username(user) && active_registry.get_by_name(user).is_none() {
+                Some(user.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    for user in names {
+        if let Ok(Some(tok)) = load_cloud_public_record(vfs, signers, &user).await {
+            out.push((user, tok));
+        }
+    }
+    out
 }
 
 /// Strictly decode the single secret-free `os.homed.record` token from a LUKS2 token map.
@@ -769,11 +903,136 @@ async fn read_luks2_tokens_from_file(
     os_luks2::read_tokens(&mut cursor).map_err(map_luks_err)
 }
 
-async fn read_luks2_data_offset(file: &FileRef) -> Result<u64, Error> {
-    let (dual_bytes, _) = read_luks2_metadata_prefix(file).await?;
-    let mut cursor = Cursor::new(dual_bytes);
-    let info = os_luks2::inspect_from_reader(&mut cursor).map_err(map_luks_err)?;
-    Ok(info.data_offset)
+/// Bounded, flush-ordered LUKS2 metadata/header I/O adapter (`R2-B2`).
+///
+/// Captures writes from synchronous `os_luks2` operations grouped by `Write::flush()` barriers
+/// and strictly enforces `offset + len <= max_write_offset` (`<= 2 * hdr_size < data_offset` for
+/// header/token-only commits, and `<= data_offset` for keyslot ops — NEVER touching `>= data_offset`).
+/// Replaying via [`Self::commit_fsynced`] writes ONLY touched regions in exact dual-header crash
+/// order and calls `FileRef::sync_all()` after every flush barrier!
+pub(crate) struct FlushOrderedLuks2Io {
+    buf: Zeroizing<Vec<u8>>,
+    pos: u64,
+    max_write_offset: u64,
+    pending: Vec<(u64, Zeroizing<Vec<u8>>)>,
+    batches: Vec<Vec<(u64, Zeroizing<Vec<u8>>)>>,
+}
+
+impl FlushOrderedLuks2Io {
+    pub(crate) fn new(initial: Vec<u8>, max_write_offset: u64) -> Result<Self, Error> {
+        if max_write_offset as usize > initial.len() {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "LUKS2 bounded I/O max_write_offset exceeds loaded prefix",
+            ));
+        }
+        Ok(Self {
+            buf: Zeroizing::new(initial),
+            pos: 0,
+            max_write_offset,
+            pending: Vec::new(),
+            batches: Vec::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_count(&self) -> usize {
+        self.batches.len() + usize::from(!self.pending.is_empty())
+    }
+
+    pub(crate) async fn commit_fsynced(mut self, file: &FileRef) -> Result<(), Error> {
+        if !self.pending.is_empty() {
+            self.batches.push(std::mem::take(&mut self.pending));
+        }
+        for batch in self.batches {
+            for (offset, data) in batch {
+                let end = offset
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| Error::from(Errno::EINVAL))?;
+                if end > self.max_write_offset {
+                    return Err(Error::because(
+                        Errno::EINVAL,
+                        "LUKS2 write exceeded bounded header/metadata ceiling",
+                    ));
+                }
+                write_file_ref_exact(file, offset, &data)
+                    .await
+                    .map_err(Error::from)?;
+            }
+            file.sync_all().await.map_err(Error::from)?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for FlushOrderedLuks2Io {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let start = usize::try_from(self.pos)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow"))?;
+        if start >= self.buf.len() {
+            return Ok(0);
+        }
+        let avail = self.buf.len() - start;
+        let n = out.len().min(avail);
+        out[..n].copy_from_slice(&self.buf[start..start + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for FlushOrderedLuks2Io {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let end = self
+            .pos
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "write overflow"))?;
+        if end > self.max_write_offset {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "LUKS2 write exceeds bounded metadata offset",
+            ));
+        }
+        let start_u = self.pos as usize;
+        let end_u = end as usize;
+        self.buf[start_u..end_u].copy_from_slice(data);
+        if !data.is_empty() {
+            if let Some((last_off, last_bytes)) = self.pending.last_mut()
+                && last_off.saturating_add(last_bytes.len() as u64) == self.pos
+            {
+                last_bytes.extend_from_slice(data);
+            } else {
+                self.pending.push((self.pos, Zeroizing::new(data.to_vec())));
+            }
+        }
+        self.pos = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            self.batches.push(std::mem::take(&mut self.pending));
+        }
+        Ok(())
+    }
+}
+
+impl Seek for FlushOrderedLuks2Io {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let len = self.buf.len() as i128;
+        let next = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(d) => (self.pos as i128).saturating_add(d as i128),
+            SeekFrom::End(d) => len.saturating_add(d as i128),
+        };
+        if next < 0 || next > len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "LUKS2 seek out of bounded prefix",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
 }
 
 async fn write_luks2_token_to_file(
@@ -781,54 +1040,88 @@ async fn write_luks2_token_to_file(
     token_id: &str,
     token_value: Value,
 ) -> Result<(), Error> {
-    let (dual_bytes, _) = read_luks2_metadata_prefix(file).await?;
-    let backup = Zeroizing::new(dual_bytes);
-    let mut cursor = Cursor::new(backup.to_vec());
-    os_luks2::write_token(&mut cursor, token_id, token_value).map_err(map_luks_err)?;
-    let updated = Zeroizing::new(cursor.into_inner());
-    if let Err(e) = write_file_ref_exact(file, 0, &updated).await {
-        let _ = write_file_ref_exact(file, 0, &backup).await;
-        return Err(Error::from(e));
+    let (info, _, _) = read_luks2_info_and_tokens_from_file(file).await?;
+    let dual_len = info
+        .hdr_size
+        .checked_mul(2)
+        .ok_or_else(|| Error::from(Errno::EINVAL))?;
+    if dual_len > info.data_offset || dual_len as usize > MAX_LUKS2_META_PREFIX_BYTES {
+        return Err(Error::because(
+            Errno::EFBIG,
+            "LUKS2 dual header area exceeds data_offset or metadata prefix cap",
+        ));
     }
-    Ok(())
+    let dual_bytes = read_file_ref_exact(file, 0, dual_len as usize)
+        .await
+        .map_err(Error::from)?;
+    let mut io = FlushOrderedLuks2Io::new(dual_bytes, dual_len)?;
+    os_luks2::write_token(&mut io, token_id, token_value).map_err(map_luks_err)?;
+    io.commit_fsynced(file).await
 }
 
-async fn change_luks2_passphrase_and_token_on_file(
+/// Phase 1 of crash-safe 3-phase `HOMED_IOC_PASSWD` (`R2-B2`): add a fresh keyslot for
+/// `new_passphrase` while keeping `old_passphrase`'s keyslot active, replaying flush-delimited
+/// keyslot + dual-header batches with `sync_all()` strictly within `0..data_offset`.
+async fn add_luks2_passphrase_keyslot_on_file(
     file: &FileRef,
     old_passphrase: &[u8],
     new_passphrase: &[u8],
     kdf: &KdfParams,
-    token_id: &str,
-    token_value: Value,
-) -> Result<(), Error> {
-    let data_offset = read_luks2_data_offset(file).await?;
-    if data_offset as usize > MAX_LUKS2_META_PREFIX_BYTES {
+) -> Result<(String, String), Error> {
+    let (info, _, _) = read_luks2_info_and_tokens_from_file(file).await?;
+    let dual_len = info
+        .hdr_size
+        .checked_mul(2)
+        .ok_or_else(|| Error::from(Errno::EINVAL))?;
+    if dual_len > info.data_offset || info.data_offset as usize > MAX_LUKS2_META_PREFIX_BYTES {
         return Err(Error::because(
             Errno::EFBIG,
             "LUKS2 keyslot area exceeds metadata prefix cap",
         ));
     }
-    let backup = Zeroizing::new(
-        read_file_ref_exact(file, 0, data_offset as usize)
-            .await
-            .map_err(Error::from)?,
-    );
-    let mut cursor = Cursor::new(backup.to_vec());
-    let res = os_luks2::change_passphrase_with_limits(
-        &mut cursor,
+    let prefix = read_file_ref_exact(file, 0, info.data_offset as usize)
+        .await
+        .map_err(Error::from)?;
+    let mut io = FlushOrderedLuks2Io::new(prefix, info.data_offset)?;
+    let slots = os_luks2::add_passphrase_keyslot_with_limits(
+        &mut io,
         old_passphrase,
         new_passphrase,
         kdf,
         &KdfLimits::default(),
     )
-    .and_then(|_| os_luks2::write_token(&mut cursor, token_id, token_value));
-    let updated = Zeroizing::new(cursor.into_inner());
-    res.map_err(map_luks_err)?;
-    if let Err(e) = write_file_ref_exact(file, 0, &updated).await {
-        let _ = write_file_ref_exact(file, 0, &backup).await;
-        return Err(Error::from(e));
+    .map_err(map_luks_err)?;
+    io.commit_fsynced(file).await?;
+    Ok(slots)
+}
+
+/// Phase 3 of crash-safe 3-phase `HOMED_IOC_PASSWD` (`R2-B2`): atomically remove `kill_slot_id`
+/// and install the updated `os.homed.record` token (`keyslots: []`) across dual headers, then
+/// zero-wipe `kill_slot_id`'s old keyslot area with `sync_all()` after every flush barrier.
+async fn kill_luks2_keyslot_and_put_token_on_file(
+    file: &FileRef,
+    kill_slot_id: &str,
+    token_id: Option<&str>,
+    token_value: Option<Value>,
+) -> Result<(), Error> {
+    let (info, _, _) = read_luks2_info_and_tokens_from_file(file).await?;
+    let dual_len = info
+        .hdr_size
+        .checked_mul(2)
+        .ok_or_else(|| Error::from(Errno::EINVAL))?;
+    if dual_len > info.data_offset || info.data_offset as usize > MAX_LUKS2_META_PREFIX_BYTES {
+        return Err(Error::because(
+            Errno::EFBIG,
+            "LUKS2 keyslot area exceeds metadata prefix cap",
+        ));
     }
-    Ok(())
+    let prefix = read_file_ref_exact(file, 0, info.data_offset as usize)
+        .await
+        .map_err(Error::from)?;
+    let mut io = FlushOrderedLuks2Io::new(prefix, info.data_offset)?;
+    os_luks2::kill_keyslot_and_put_token(&mut io, kill_slot_id, token_id, token_value)
+        .map_err(map_luks_err)?;
+    io.commit_fsynced(file).await
 }
 
 async fn read_static_etc_tables(vfs: &Vfs) -> Result<(Vec<PasswdEntry>, Vec<GroupEntry>), Error> {
@@ -1396,11 +1689,24 @@ pub(crate) async fn activate_homed_user_core(
         .is_ok_and(|st| st.kind() == S_IFREG);
 
     let cloud_token = if !has_local_image {
-        state
+        let mem = state
             .borrow()
             .cloud_public_records
             .get(user_name)
-            .cloned()
+            .cloned();
+        match mem {
+            Some(tok) => Some(tok),
+            None => {
+                let loaded = load_cloud_public_record(vfs, &signers, user_name).await?;
+                if let Some(ref tok) = loaded {
+                    state
+                        .borrow_mut()
+                        .cloud_public_records
+                        .insert(user_name.to_string(), tok.clone());
+                }
+                loaded
+            }
+        }
     } else {
         None
     };
@@ -1592,7 +1898,10 @@ pub(crate) async fn activate_homed_user_core(
                 .map_err(Error::from)?;
             mounted_in.push((Rc::clone(&sys_ns), mnt_id));
             for sns in extra_nss {
-                if let Ok(sid) = vfs
+                if Rc::ptr_eq(sns, &sys_ns) {
+                    continue;
+                }
+                let sid = vfs
                     .mount_on_namespace(
                         sns,
                         &root_cred,
@@ -1605,9 +1914,8 @@ pub(crate) async fn activate_homed_user_core(
                         None,
                     )
                     .await
-                {
-                    mounted_in.push((Rc::clone(sns), sid));
-                }
+                    .map_err(Error::from)?;
+                mounted_in.push((Rc::clone(sns), sid));
             }
 
             let summary =
@@ -1754,7 +2062,10 @@ pub(crate) async fn activate_homed_user_core(
                 .map_err(Error::from)?;
             mounted_in.push((Rc::clone(&sys_ns), mnt_id));
             for sns in extra_nss {
-                if let Ok(sid) = vfs
+                if Rc::ptr_eq(sns, &sys_ns) {
+                    continue;
+                }
+                let sid = vfs
                     .mount_on_namespace(
                         sns,
                         &root_cred,
@@ -1767,9 +2078,8 @@ pub(crate) async fn activate_homed_user_core(
                         None,
                     )
                     .await
-                {
-                    mounted_in.push((Rc::clone(sns), sid));
-                }
+                    .map_err(Error::from)?;
+                mounted_in.push((Rc::clone(sns), sid));
             }
 
             let summary =
@@ -1851,6 +2161,31 @@ pub async fn deactivate_homed_user_with_namespaces(
     user_name: &str,
     has_live_procs_for_uid: bool,
 ) -> Result<(u32, HomedDeactivateResp), Error> {
+    let snapshot: Vec<Rc<RefCell<MountNamespace>>> = extra_nss.to_vec();
+    let (uid, resp, _nss) = deactivate_homed_user_dynamic(
+        vfs,
+        dm_reg,
+        state,
+        || snapshot.clone(),
+        |_| has_live_procs_for_uid,
+        user_name,
+    )
+    .await?;
+    Ok((uid, resp))
+}
+
+/// Core deactivation helper (`R2-H6`) that re-collects live session namespaces and re-checks live
+/// UID processes STRICTLY AFTER `active_mnt.fs.commit().await` (eliminating any `session_begin`
+/// clone race across the commit await), verifies zero lingering `MountBacking` references before
+/// `close_clean()`, and propagates `dm_reg.remove_mapping` errors rather than ignoring them.
+async fn deactivate_homed_user_dynamic(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    collect_extra_nss: impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    has_live_procs_for_uid: impl Fn(u32) -> bool,
+    user_name: &str,
+) -> Result<(u32, HomedDeactivateResp, Vec<Rc<RefCell<MountNamespace>>>), Error> {
     if !valid_homed_username(user_name) {
         return Err(Error::because(Errno::EINVAL, "invalid username"));
     }
@@ -1862,7 +2197,7 @@ pub async fn deactivate_homed_user_with_namespaces(
         .ok_or_else(|| {
             Error::because(Errno::ENOENT, format!("homed user '{user_name}' is not active"))
         })?;
-    if has_live_procs_for_uid {
+    if has_live_procs_for_uid(uid) {
         return Err(Error::because(
             Errno::EBUSY,
             format!("processes owned by uid {uid} are still running"),
@@ -1884,12 +2219,25 @@ pub async fn deactivate_homed_user_with_namespaces(
         return Err(Error::from(e));
     }
 
-    // Collect every mount entry across `sys_ns` + all cloned session namespaces referencing this
-    // home's `MountBacking` and pre-check `EBUSY` BEFORE unmounting ANY namespace (`H1`).
+    // Re-verify live processes AND re-collect every active session namespace AFTER awaiting
+    // `commit()` — zero `.await` points exist between here and completing `unmount_ordinary`
+    // across every namespace, eliminating concurrent `session_begin` clone races (`R2-H6`).
+    if has_live_procs_for_uid(uid) {
+        state
+            .borrow_mut()
+            .active_mounts
+            .insert(user_name.to_string(), active_mnt);
+        return Err(Error::because(
+            Errno::EBUSY,
+            format!("processes owned by uid {uid} are still running"),
+        ));
+    }
+
+    let extra_nss = collect_extra_nss();
     let sys_ns = vfs.system_namespace();
     let mut all_nss: Vec<Rc<RefCell<MountNamespace>>> = Vec::with_capacity(1 + extra_nss.len());
     all_nss.push(Rc::clone(&sys_ns));
-    for ns in extra_nss {
+    for ns in &extra_nss {
         if !Rc::ptr_eq(ns, &sys_ns) {
             all_nss.push(Rc::clone(ns));
         }
@@ -1937,7 +2285,8 @@ pub async fn deactivate_homed_user_with_namespaces(
         }
     }
 
-    // Non-detached unmount across EVERY namespace, rolling back if any later namespace is busy.
+    // Non-detached unmount across EVERY namespace, rolling back if any later namespace is busy
+    // or if an untracked namespace still holds a reference to `active_mnt.backing`.
     let mut unmounted: Vec<(Rc<RefCell<MountNamespace>>, String, MountFlags, u64)> = Vec::new();
     let mut unmount_err: Option<Errno> = None;
     for (ns, mid, src, fl, lfl) in targets {
@@ -1949,6 +2298,9 @@ pub async fn deactivate_homed_user_with_namespaces(
                 break;
             }
         }
+    }
+    if unmount_err.is_none() && Rc::strong_count(&active_mnt.backing) > 1 {
+        unmount_err = Some(Errno::EBUSY);
     }
     if let Some(e) = unmount_err {
         let mut root_cred = Cred::root();
@@ -1986,16 +2338,22 @@ pub async fn deactivate_homed_user_with_namespaces(
     }
 
     let mapper_name = active_mnt.mapper_name.clone();
-    let _ = active_mnt.fs.close_clean().await;
+    let close_res = active_mnt.fs.close_clean().await;
     // Dropping `active_mnt` drops the final `Rc<MountBacking>`, releasing `DmMountGuard` cleanly.
     drop(active_mnt);
-    if let Some(mname) = mapper_name {
-        let _ = dm_reg.remove_mapping(&Cred::root(), &mname).await;
-    }
+    let mapper_res = if let Some(mname) = mapper_name {
+        dm_reg.remove_mapping(&Cred::root(), &mname).await
+    } else {
+        Ok(())
+    };
 
     state.borrow_mut().registry.unregister(user_name);
     let reg_clone = state.borrow().registry.clone();
-    sync_userdb_projection(vfs, &reg_clone).await?;
+    let userdb_res = sync_userdb_projection(vfs, &reg_clone).await;
+
+    close_res.map_err(Error::from)?;
+    mapper_res.map_err(Error::from)?;
+    userdb_res?;
 
     Ok((
         uid,
@@ -2003,6 +2361,7 @@ pub async fn deactivate_homed_user_with_namespaces(
             user_name: user_name.to_string(),
             deactivated: true,
         },
+        extra_nss,
     ))
 }
 
@@ -2159,19 +2518,40 @@ pub(crate) async fn enroll_homed_signer_checked(
     })
 }
 
-/// Core atomic passphrase rotation (`B2` + `B4`): pre-validates everything upfront (including
-/// caller UID before Argon2id, unchanged non-password metadata for self-service non-root callers,
-/// old passphrase verification, ML-DSA-87 signature, strictly monotonic revision, immutability,
-/// and new Argon2id verifier), writes + durably commits `~/.identity` FIRST on `ActiveHomedMount.fs`,
-/// updates LUKS2 keyslot + token SECOND, and rolls back `~/.identity` + commits on ANY LUKS2 error.
+/// Core crash-safe 3-phase passphrase rotation (`R2-B2`, `R2-H2`, `R2-H7`):
+/// - Strictly admin-only (`caller_uid == 0`).
+/// - Pre-validates old passphrase, ML-DSA-87 signature, monotonic revision, new Argon2id verifier,
+///   and registry immutability BEFORE touching disk.
+/// - Phase 1 (LUKS2): adds a fresh keyslot for `new_passphrase` while keeping the old keyslot
+///   active (`os_luks2::add_passphrase_keyslot_with_limits` over bounded fsyncing header I/O).
+/// - Phase 2: writes + durably commits `~/.identity` on `ActiveHomedMount.fs`.
+///   On failure before commit completes, rolls back `~/.identity` and best-effort kills the added
+///   keyslot. **Once Phase 2 succeeds with a live new keyslot, NEVER rolls back `~/.identity`!**
+/// - Phase 3 (LUKS2): wipes the old keyslot and installs the updated `os.homed.record` token
+///   (`keyslots: []`) atomically (`os_luks2::kill_keyslot_and_put_token` over bounded fsyncing I/O).
 pub async fn passwd_homed_user_core(
     vfs: &Vfs,
     state: &Rc<RefCell<HomedManagerState>>,
     caller_uid: u32,
+    req: HomedPasswdReq,
+) -> Result<(u32, HomedPasswdResp), Error> {
+    let mut committed_uid = None;
+    passwd_homed_user_tracked(vfs, state, caller_uid, req, &mut committed_uid).await
+}
+
+async fn passwd_homed_user_tracked(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    caller_uid: u32,
     mut req: HomedPasswdReq,
+    committed_uid: &mut Option<u32>,
 ) -> Result<(u32, HomedPasswdResp), Error> {
     let old_pw = Zeroizing::new(std::mem::take(&mut req.old_passphrase).into_bytes());
     let new_pw = Zeroizing::new(std::mem::take(&mut req.new_passphrase).into_bytes());
+    // R2-H2: Scope `HOMED_IOC_PASSWD` strictly to `uid == 0` (matching all mutating homed ioctls).
+    if caller_uid != 0 {
+        return Err(Error::from(Errno::EPERM));
+    }
     if !valid_homed_username(&req.user_name) || new_pw.is_empty() {
         return Err(Error::because(
             Errno::EINVAL,
@@ -2185,8 +2565,8 @@ pub async fn passwd_homed_user_core(
         ));
     }
 
-    // 1. Check active user and authorization (`caller_uid`) STRICTLY BEFORE running Argon2id!
-    let (active_uid, existing_rev, existing_record, storage, signers, active_fs) = {
+    // 1. Check active user STRICTLY BEFORE running Argon2id!
+    let (active_uid, existing_rev, storage, signers, active_fs) = {
         let st = state.borrow();
         let Some(u) = st.registry.get_by_name(&req.user_name) else {
             return Err(Error::because(
@@ -2198,9 +2578,6 @@ pub async fn passwd_homed_user_core(
             ));
         };
         let active_uid = u.record().uid;
-        if caller_uid != 0 && caller_uid != active_uid {
-            return Err(Error::from(Errno::EPERM));
-        }
         let Some(mnt) = st.active_mounts.get(&req.user_name) else {
             return Err(Error::because(
                 Errno::ENOENT,
@@ -2210,21 +2587,11 @@ pub async fn passwd_homed_user_core(
         (
             active_uid,
             u.record().revision,
-            u.record().clone(),
             u.record().storage.clone(),
             st.signers.clone(),
             mnt.fs.clone(),
         )
     };
-
-    // Non-root self-service `PASSWD` may only rotate credentials & revision, never metadata!
-    if caller_uid != 0 && !non_password_metadata_unchanged(&existing_record, &req.signed_record.record)
-    {
-        return Err(Error::because(
-            Errno::EPERM,
-            "non-root self-service passwd cannot modify non-password identity metadata",
-        ));
-    }
 
     // 2. Verify old passphrase against active record via Argon2id PHC.
     let old_ok = state
@@ -2262,48 +2629,77 @@ pub async fn passwd_homed_user_core(
     preview.update_active(req.signed_record.clone())?;
     let tok_val = encode_homed_luks_token(&req.signed_record)?;
 
-    // 4. Snapshot existing `~/.identity` bytes directly on `ActiveHomedMount.fs`, write new
-    //    `~/.identity`, and durably `commit()` FIRST (`identity.revision >= token.revision` is
-    //    crash-safe against anti-rollback!).
+    // Snapshot existing `~/.identity` bytes directly on `ActiveHomedMount.fs` before Phase 1.
     let old_id_bytes = active_fs.read_identity_raw().await?;
-    active_fs.write_identity(&req.signed_record).await?;
-    if let Err(e) = active_fs.commit().await {
-        let _ = active_fs.write_identity_raw(&old_id_bytes).await;
-        let _ = active_fs.commit().await;
-        return Err(Error::from(e));
-    }
 
-    // 5. Atomically update LUKS2 keyslot + token SECOND; roll back `~/.identity` + commit on error!
-    match storage {
+    // Phase 1 (LUKS2): Add new keyslot while keeping old keyslot active!
+    let luks_phase1: Option<(FileRef, String, String)> = match &storage {
         HomedStorage::Luks2 { .. } => {
             let img = canonical_home_image_path(&req.user_name);
-            let luks_res: Result<(), Error> = async {
-                reject_symlink_chain(vfs, &img, true)
-                    .await
-                    .map_err(Error::from)?;
-                let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
-                    .await
-                    .map_err(Error::from)?;
-                let res = change_luks2_passphrase_and_token_on_file(
-                    &file,
-                    &old_pw,
-                    &new_pw,
-                    &KdfParams::default(),
-                    HOMED_LUKS_TOKEN_ID,
-                    tok_val,
-                )
-                .await;
-                let _ = file.close().await;
-                res
-            }
-            .await;
-            if let Err(err) = luks_res {
-                let _ = active_fs.write_identity_raw(&old_id_bytes).await;
-                let _ = active_fs.commit().await;
-                return Err(err);
+            reject_symlink_chain(vfs, &img, true)
+                .await
+                .map_err(Error::from)?;
+            let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
+                .await
+                .map_err(Error::from)?;
+            match add_luks2_passphrase_keyslot_on_file(&file, &old_pw, &new_pw, &KdfParams::default())
+                .await
+            {
+                Ok((old_slot_id, new_slot_id)) => Some((file, old_slot_id, new_slot_id)),
+                Err(err) => {
+                    let _ = file.close().await;
+                    return Err(err);
+                }
             }
         }
-        HomedStorage::CowfsCloud { .. } => {
+        HomedStorage::CowfsCloud { .. } => None,
+    };
+
+    // Phase 2: Write + durably commit `~/.identity` on `ActiveHomedMount.fs`.
+    // If Phase 2 fails before commit completes, roll back `~/.identity` + commit and best-effort
+    // remove the unused new keyslot. Once Phase 2 succeeds, NEVER roll back `~/.identity`!
+    let phase2_res: Result<(), Error> = async {
+        active_fs.write_identity(&req.signed_record).await?;
+        active_fs.commit().await.map_err(Error::from)
+    }
+    .await;
+    if let Err(err) = phase2_res {
+        let rb_ok = active_fs.write_identity_raw(&old_id_bytes).await.is_ok()
+            && active_fs.commit().await.is_ok();
+        if let Some((file, _old_slot_id, new_slot_id)) = luks_phase1 {
+            if rb_ok {
+                let _ = kill_luks2_keyslot_and_put_token_on_file(&file, &new_slot_id, None, None)
+                    .await;
+            }
+            let _ = file.close().await;
+        }
+        return Err(err);
+    }
+
+    // Phase 2 succeeded durably with a live new keyslot (or cloud volume).
+    // Commit in-memory registry and mark `committed_uid` IMMEDIATELY so callers ALWAYS revoke
+    // `sudo_timestamps` and refresh local account caches even if Phase 3 or userdb projection
+    // subsequently fails (`R2-B2` + `R2-H7`)!
+    *committed_uid = Some(active_uid);
+    let rev = req.signed_record.record.revision;
+    state.borrow_mut().registry = preview;
+
+    // Phase 3: Wipe old LUKS2 keyslot + write updated `os.homed` token (`keyslots: []`), OR
+    // persist updated secret-free cloud metadata (`/var/lib/os/homed-cloud/<user>.record.json`).
+    match luks_phase1 {
+        Some((file, old_slot_id, _new_slot_id)) => {
+            let phase3_res = kill_luks2_keyslot_and_put_token_on_file(
+                &file,
+                &old_slot_id,
+                Some(HOMED_LUKS_TOKEN_ID),
+                Some(tok_val),
+            )
+            .await;
+            let _ = file.close().await;
+            phase3_res?;
+        }
+        None => {
+            persist_cloud_public_record(vfs, &req.signed_record).await?;
             state.borrow_mut().cloud_public_records.insert(
                 req.user_name.clone(),
                 req.signed_record.without_privileged(),
@@ -2311,8 +2707,6 @@ pub async fn passwd_homed_user_core(
         }
     }
 
-    let rev = req.signed_record.record.revision;
-    state.borrow_mut().registry = preview;
     let reg_clone = state.borrow().registry.clone();
     sync_userdb_projection(vfs, &reg_clone).await?;
 
@@ -2325,13 +2719,27 @@ pub async fn passwd_homed_user_core(
     ))
 }
 
-/// Core atomic metadata update (`B2`): rejects inactive LUKS2 users with `EBUSY`, pre-validates
-/// everything upfront, writes + durably commits `~/.identity` FIRST on `ActiveHomedMount.fs`,
-/// updates LUKS2 header token SECOND, and rolls back `~/.identity` + commits on ANY LUKS2 error.
+/// Core atomic metadata update (`R2-B2`, `R2-H7`, `R2-H11`):
+/// - Rejects inactive LUKS2/cloud users with `EBUSY`.
+/// - Strictly rejects ANY update carrying a changed `privileged_hash_sha384` or non-matching
+///   `privileged.hashed_password` (`Errno::EPERM`) since `UPDATE` never rotates LUKS2 keyslots!
+/// - Writes + durably commits `~/.identity` FIRST on `ActiveHomedMount.fs`, updates the LUKS2
+///   header token via bounded fsyncing header I/O (or persists cloud metadata) SECOND, and rolls
+///   back `~/.identity` + commits on ANY LUKS2 error.
 pub async fn update_homed_user_core(
     vfs: &Vfs,
     state: &Rc<RefCell<HomedManagerState>>,
     req: HomedUpdateReq,
+) -> Result<HomedUpdateResp, Error> {
+    let mut committed_uid = None;
+    update_homed_user_tracked(vfs, state, req, &mut committed_uid).await
+}
+
+async fn update_homed_user_tracked(
+    vfs: &Vfs,
+    state: &Rc<RefCell<HomedManagerState>>,
+    req: HomedUpdateReq,
+    committed_uid: &mut Option<u32>,
 ) -> Result<HomedUpdateResp, Error> {
     let signers = state.borrow().signers.clone();
     verify_signed_homed_record(&req.signed_record, &signers, false)?;
@@ -2342,11 +2750,11 @@ pub async fn update_homed_user_core(
         st.registry.get_by_name(&user_name).and_then(|u| {
             st.active_mounts
                 .get(&user_name)
-                .map(|m| (u.record().storage.clone(), m.fs.clone()))
+                .map(|m| (u.record().uid, u.record().storage.clone(), m.fs.clone()))
         })
     };
-    let (storage, active_fs) = match active_info {
-        Some(pair) => pair,
+    let (active_uid, storage, active_fs) = match active_info {
+        Some(triple) => triple,
         None => {
             // Reject updates to inactive LUKS2/cloud homes with `EBUSY` so `~/.identity` and the
             // LUKS2 header token can NEVER diverge into permanent `RollbackRejected` lockout!
@@ -2359,7 +2767,12 @@ pub async fn update_homed_user_core(
             let has_cloud = state
                 .borrow()
                 .cloud_public_records
-                .contains_key(&user_name);
+                .contains_key(&user_name)
+                || load_cloud_public_record(vfs, &signers, &user_name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
             if has_local || has_cloud {
                 return Err(Error::because(
                     Errno::EBUSY,
@@ -2375,12 +2788,34 @@ pub async fn update_homed_user_core(
         }
     };
 
-    // Snapshot existing `~/.identity` directly on `ActiveHomedMount.fs`.
+    // Snapshot existing `~/.identity` directly on `ActiveHomedMount.fs` and strictly forbid ANY
+    // credential verifier or `privileged_hash_sha384` change via `HOMED_IOC_UPDATE` (`R2-B2`)!
     let old_id_bytes = active_fs.read_identity_raw().await?;
+    let old_id = parse_signed_homed_record_strict(&old_id_bytes)?;
     let mut full_identity = req.signed_record.clone();
-    if full_identity.privileged.is_none() {
-        let old_id = parse_signed_homed_record_strict(&old_id_bytes)?;
-        full_identity.privileged = old_id.privileged;
+    if full_identity.record.privileged_hash_sha384 != old_id.record.privileged_hash_sha384 {
+        return Err(Error::because(
+            Errno::EPERM,
+            "HOMED_IOC_UPDATE cannot change privileged_hash_sha384; use HOMED_IOC_PASSWD to rotate credentials",
+        ));
+    }
+    match &full_identity.privileged {
+        None => {
+            full_identity.privileged = old_id.privileged;
+        }
+        Some(new_priv) => {
+            let old_hashes = old_id
+                .privileged
+                .as_ref()
+                .map(|p| p.hashed_password.as_slice())
+                .unwrap_or(&[]);
+            if new_priv.hashed_password.as_slice() != old_hashes {
+                return Err(Error::because(
+                    Errno::EPERM,
+                    "HOMED_IOC_UPDATE cannot modify privileged hashed_password; use HOMED_IOC_PASSWD to rotate credentials",
+                ));
+            }
+        }
     }
     verify_signed_homed_record(&full_identity, &signers, true)?;
 
@@ -2397,7 +2832,7 @@ pub async fn update_homed_user_core(
         return Err(Error::from(e));
     }
 
-    // Update LUKS2 token SECOND; roll back `~/.identity` + commit on ANY failure!
+    // Update LUKS2 token SECOND (or persist cloud public record); roll back `~/.identity` + commit on ANY failure!
     if matches!(storage, HomedStorage::Luks2 { .. }) {
         let img = canonical_home_image_path(&user_name);
         let luks_res: Result<(), Error> = async {
@@ -2418,12 +2853,20 @@ pub async fn update_homed_user_core(
             return Err(err);
         }
     } else {
+        if let Err(err) = persist_cloud_public_record(vfs, &full_identity).await {
+            let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+            let _ = active_fs.commit().await;
+            return Err(err);
+        }
         state
             .borrow_mut()
             .cloud_public_records
             .insert(user_name.clone(), full_identity.without_privileged());
     }
 
+    // Disk commit succeeded; update live registry and mark `committed_uid` BEFORE `sync_userdb_projection`
+    // so `homed_ioctl` ALWAYS revokes sudo timestamps and refreshes caches even on projection error (`R2-H7`)!
+    *committed_uid = Some(active_uid);
     let summary = summary_from_signed(
         &full_identity.record,
         &full_identity.signature,
@@ -2451,6 +2894,19 @@ pub async fn export_homed_user_core(
     reject_symlink_chain(vfs, &dest, true)
         .await
         .map_err(Error::from)?;
+    // R2-L8: Compute temp path and random suffix BEFORE opening `src_fd` so an early CSPRNG
+    // failure can never leak an open INIT file descriptor.
+    let (parent, name) = match dest.rsplit_once('/') {
+        Some(("", n)) => ("/", n),
+        Some((p, n)) => (p, n),
+        None => return Err(Error::from(Errno::EINVAL)),
+    };
+    let rand_suffix = crate::random_hex(8).map_err(Error::from)?;
+    let tmp = if parent == "/" {
+        format!("/.{name}.{rand_suffix}.tmp")
+    } else {
+        format!("{parent}/.{name}.{rand_suffix}.tmp")
+    };
     if state.borrow().active_mounts.contains_key(&req.user_name) {
         commit_all_active_homed(state).await.map_err(Error::from)?;
     }
@@ -2462,22 +2918,6 @@ pub async fn export_homed_user_core(
         .openat(INIT, StartAnchor::Root, &src, abi::O_RDONLY | abi::O_NOFOLLOW, 0)
         .await
         .map_err(Error::from)?;
-    let (parent, name) = match dest.rsplit_once('/') {
-        Some(("", n)) => ("/", n),
-        Some((p, n)) => (p, n),
-        None => {
-            let _ = vfs.close(INIT, src_fd).await;
-            return Err(Error::from(Errno::EINVAL));
-        }
-    };
-    let tmp = if parent == "/" {
-        format!("/.{name}.{}.tmp", crate::random_hex(8).map_err(Error::from)?)
-    } else {
-        format!(
-            "{parent}/.{name}.{}.tmp",
-            crate::random_hex(8).map_err(Error::from)?
-        )
-    };
     let dst_fd = match vfs
         .openat(
             INIT,
@@ -2971,6 +3411,8 @@ impl Kernel {
         request: u32,
         arg: Value,
     ) -> Result<Value, Error> {
+        // R2-M15: Zeroize all secret JSON strings inside `arg` on every return / early `?` exit!
+        let arg = ZeroizingValue(arg);
         let is_mutating = !matches!(request, HOMED_IOC_LIST | HOMED_IOC_INSPECT);
         let mut caller_uid = verify_homed_ctl_fd(vfs, pid, raw_fd, is_mutating).await?;
 
@@ -2998,7 +3440,7 @@ impl Kernel {
 
         match request {
             HOMED_IOC_LIST => {
-                let _req: HomedListReq = parse_strict_ioctl_req(&arg)?;
+                let _req: HomedListReq = parse_strict_ioctl_req(&arg.0)?;
                 let (mut users, signers, reg_clone, cloud_recs) = {
                     let st = homed_state.borrow();
                     (
@@ -3026,12 +3468,21 @@ impl Kernel {
                         ));
                     }
                 }
+                for (user, tok) in scan_inactive_cloud_homes(vfs, &signers, &reg_clone).await {
+                    if !users.iter().any(|u| u.user_name == user) {
+                        users.push(summary_from_signed(
+                            &tok.record,
+                            &tok.signature,
+                            HomedUserState::Inactive,
+                        ));
+                    }
+                }
                 users.sort_by(|a, b| a.uid.cmp(&b.uid).then_with(|| a.user_name.cmp(&b.user_name)));
                 Ok(serde_json::to_value(HomedListResp { users })
                     .map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_INSPECT => {
-                let req: HomedInspectReq = parse_strict_ioctl_req(&arg)?;
+                let req: HomedInspectReq = parse_strict_ioctl_req(&arg.0)?;
                 if !valid_homed_username(&req.user_name) {
                     return Err(Error::because(Errno::EINVAL, "invalid username"));
                 }
@@ -3095,12 +3546,17 @@ impl Kernel {
                     })
                     .map_err(|_| Error::from(Errno::EIO));
                 }
-                if let Some(tok) = homed_state
+                let signers = homed_state.borrow().signers.clone();
+                let cached_cloud = homed_state
                     .borrow()
                     .cloud_public_records
                     .get(&req.user_name)
-                    .cloned()
-                {
+                    .cloned();
+                let cloud_tok = match cached_cloud {
+                    Some(tok) => Some(tok),
+                    None => load_cloud_public_record(vfs, &signers, &req.user_name).await?,
+                };
+                if let Some(tok) = cloud_tok {
                     return serde_json::to_value(HomedInspectResp {
                         record: tok.record,
                         signature: tok.signature,
@@ -3119,7 +3575,7 @@ impl Kernel {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let mut req: HomedCreateReq = parse_strict_ioctl_req(&arg)?;
+                let mut req: HomedCreateReq = parse_strict_ioctl_req(&arg.0)?;
                 let passphrase_opt = req
                     .passphrase
                     .take()
@@ -3217,6 +3673,9 @@ impl Kernel {
                         .map_err(Error::from)?;
                         write_identity_in_fs(&fs, &req.signed_record).await?;
                         fs.close_clean().await.map_err(Error::from)?;
+                        // R2-H11: Durably persist secret-free public signed record so the cloud
+                        // home remains discoverable & activatable across runtime restarts!
+                        persist_cloud_public_record(vfs, &req.signed_record).await?;
                         homed_state.borrow_mut().cloud_public_records.insert(
                             req.signed_record.record.user_name.clone(),
                             req.signed_record.without_privileged(),
@@ -3253,7 +3712,7 @@ impl Kernel {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let mut req: HomedActivateReq = parse_strict_ioctl_req(&arg)?;
+                let mut req: HomedActivateReq = parse_strict_ioctl_req(&arg.0)?;
                 let pw = req
                     .passphrase
                     .take()
@@ -3277,32 +3736,25 @@ impl Kernel {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let req: HomedDeactivateReq = parse_strict_ioctl_req(&arg)?;
-                let target_uid = homed_state
-                    .borrow()
-                    .registry
-                    .get_by_name(&req.user_name)
-                    .map(|u| u.record().uid);
-                let has_live = target_uid.is_some_and(|u| {
-                    let st = self.state.borrow();
-                    st.account.uid == u
-                        || st.table.all_pids().into_iter().any(|p| {
-                            st.table.proc(p).is_some_and(|pr| {
-                                pr.cred.identity.id == u && pr.state != abi::ProcState::Zombie
-                            })
-                        })
-                });
-                let extra_nss = self.collect_extra_namespaces(vfs);
-                let (uid, resp) = Box::pin(deactivate_homed_user_with_namespaces(
+                let req: HomedDeactivateReq = parse_strict_ioctl_req(&arg.0)?;
+                let (uid, resp, affected_nss) = Box::pin(deactivate_homed_user_dynamic(
                     vfs,
                     &dm_reg,
                     &homed_state,
-                    &extra_nss,
+                    || self.collect_extra_namespaces(vfs),
+                    |u| {
+                        let st = self.state.borrow();
+                        st.account.uid == u
+                            || st.table.all_pids().into_iter().any(|p| {
+                                st.table.proc(p).is_some_and(|pr| {
+                                    pr.cred.identity.id == u && pr.state != abi::ProcState::Zombie
+                                })
+                            })
+                    },
                     &req.user_name,
-                    has_live,
                 ))
                 .await?;
-                self.notify_namespaces_changed(vfs, &extra_nss);
+                self.notify_namespaces_changed(vfs, &affected_nss);
                 self.state
                     .borrow_mut()
                     .sudo_timestamps
@@ -3311,30 +3763,51 @@ impl Kernel {
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_PASSWD => {
-                let req: HomedPasswdReq = parse_strict_ioctl_req(&arg)?;
-                let (active_uid, resp) =
-                    passwd_homed_user_core(vfs, &homed_state, caller_uid, req).await?;
-                self.state
-                    .borrow_mut()
-                    .sudo_timestamps
-                    .retain(|&(u, _), _| u != active_uid);
-                self.refresh_local_account_caches(vfs).await;
+                if caller_uid != 0 {
+                    return Err(Error::from(Errno::EPERM));
+                }
+                let req: HomedPasswdReq = parse_strict_ioctl_req(&arg.0)?;
+                let mut committed_uid = None;
+                let res =
+                    passwd_homed_user_tracked(vfs, &homed_state, caller_uid, req, &mut committed_uid)
+                        .await;
+                // R2-H7: Once disk commit succeeded, ALWAYS revoke `sudo_timestamps` and refresh
+                // local account caches BEFORE propagating any Phase 3 or userdb projection error!
+                if let Some(u) = committed_uid {
+                    self.state
+                        .borrow_mut()
+                        .sudo_timestamps
+                        .retain(|&(ts_uid, _), _| ts_uid != u);
+                    self.refresh_local_account_caches(vfs).await;
+                }
+                let (_active_uid, resp) = res?;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_UPDATE => {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let req: HomedUpdateReq = parse_strict_ioctl_req(&arg)?;
-                let resp = update_homed_user_core(vfs, &homed_state, req).await?;
-                self.refresh_local_account_caches(vfs).await;
+                let req: HomedUpdateReq = parse_strict_ioctl_req(&arg.0)?;
+                let mut committed_uid = None;
+                let res =
+                    update_homed_user_tracked(vfs, &homed_state, req, &mut committed_uid).await;
+                // R2-H7: Once disk commit succeeded, ALWAYS revoke `sudo_timestamps` and refresh
+                // local account caches BEFORE propagating any userdb projection error!
+                if let Some(u) = committed_uid {
+                    self.state
+                        .borrow_mut()
+                        .sudo_timestamps
+                        .retain(|&(ts_uid, _), _| ts_uid != u);
+                    self.refresh_local_account_caches(vfs).await;
+                }
+                let resp = res?;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_REMOVE => {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let req: HomedRemoveReq = parse_strict_ioctl_req(&arg)?;
+                let req: HomedRemoveReq = parse_strict_ioctl_req(&arg.0)?;
                 if !valid_homed_username(&req.user_name) {
                     return Err(Error::because(Errno::EINVAL, "invalid username"));
                 }
@@ -3344,19 +3817,41 @@ impl Kernel {
                         format!("deactivate homed user '{}' before removing", req.user_name),
                     ));
                 }
-                let had_cloud = homed_state
-                    .borrow_mut()
-                    .cloud_public_records
-                    .remove(&req.user_name)
-                    .is_some();
+                // R2-H11: Validate paths and existence BEFORE erasing in-memory state or storage!
                 let img = canonical_home_image_path(&req.user_name);
                 reject_symlink_chain(vfs, &img, true)
                     .await
                     .map_err(Error::from)?;
+                let cloud_rec_path = canonical_cloud_record_path(&req.user_name);
+                reject_symlink_chain(vfs, &cloud_rec_path, true)
+                    .await
+                    .map_err(Error::from)?;
+
                 let has_local = vfs
                     .statat(INIT, StartAnchor::Root, &img, false)
                     .await
                     .is_ok();
+                let has_cloud_disk = vfs
+                    .statat(INIT, StartAnchor::Root, &cloud_rec_path, false)
+                    .await
+                    .is_ok();
+                let cloud_rec_mem = homed_state
+                    .borrow()
+                    .cloud_public_records
+                    .get(&req.user_name)
+                    .cloned();
+                let cloud_rec = match cloud_rec_mem {
+                    Some(r) => Some(r),
+                    None if has_cloud_disk => {
+                        let signers = homed_state.borrow().signers.clone();
+                        load_cloud_public_record(vfs, &signers, &req.user_name)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => None,
+                };
+                let had_cloud = cloud_rec.is_some() || has_cloud_disk;
                 if !had_cloud && !has_local {
                     return Err(Error::because(
                         Errno::ENOENT,
@@ -3372,6 +3867,31 @@ impl Kernel {
                     let _ = vfs.unlinkat(INIT, StartAnchor::Root, &mp, true).await;
                     removed_storage = true;
                 }
+                if req.purge_storage
+                    && let Some(ref rec) = cloud_rec
+                    && let HomedStorage::CowfsCloud { volume_id, .. } = &rec.record.storage
+                    && let Some(ref store) = cloud_store
+                {
+                    match store.delete_volume(&VolumeId(volume_id.clone())).await {
+                        Ok(()) | Err(Errno::ENOENT) => {
+                            removed_storage = true;
+                        }
+                        Err(e) => return Err(Error::from(e)),
+                    }
+                }
+                if has_cloud_disk {
+                    match vfs
+                        .unlinkat(INIT, StartAnchor::Root, &cloud_rec_path, false)
+                        .await
+                    {
+                        Ok(()) | Err(Errno::ENOENT) => {}
+                        Err(e) => return Err(Error::from(e)),
+                    }
+                }
+                homed_state
+                    .borrow_mut()
+                    .cloud_public_records
+                    .remove(&req.user_name);
                 Ok(serde_json::to_value(HomedRemoveResp {
                     user_name: req.user_name,
                     removed_storage,
@@ -3382,7 +3902,7 @@ impl Kernel {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let req: HomedExportReq = parse_strict_ioctl_req(&arg)?;
+                let req: HomedExportReq = parse_strict_ioctl_req(&arg.0)?;
                 let resp = export_homed_user_core(vfs, &homed_state, req).await?;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
@@ -3390,7 +3910,7 @@ impl Kernel {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let req: HomedImportReq = parse_strict_ioctl_req(&arg)?;
+                let req: HomedImportReq = parse_strict_ioctl_req(&arg.0)?;
                 let activate = req.activate;
                 let extra_nss = self.collect_extra_namespaces(vfs);
                 let resp = import_homed_user_core(
@@ -3412,7 +3932,7 @@ impl Kernel {
                 if caller_uid != 0 {
                     return Err(Error::from(Errno::EPERM));
                 }
-                let req: HomedEnrollSignerReq = parse_strict_ioctl_req(&arg)?;
+                let req: HomedEnrollSignerReq = parse_strict_ioctl_req(&arg.0)?;
                 let resp = enroll_homed_signer_checked(
                     vfs,
                     &homed_state,
@@ -3436,4 +3956,528 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod r3_unit_tests {
+    use super::*;
+    use abi::homed::{
+        HOMED_RECORD_VERSION, HOMED_UID_MIN, HomedPrivileged, HomedRecord, HomedSignature,
+        HomedStorage,
+    };
+
+    // Deterministic FIPS 204 ML-DSA-87 signatures (seed `[0x44u8; 32]`) over
+    // `os.homed.user-record.v1` transcripts for `cloudalice` rev 1 (`old-pw`), rev 2 (`new-pw`),
+    // and rev 3 (`Cloud Alice Updated`, `new-pw`).
+    const CLOUD_ALICE_R1_SIG_B64: &str = "AEI99reXcWAVYIMfqLTpj-6ma0IKoLR1zTuOp54dUi4Vlw_VP-OK06fXIOeAneVT75t1gPRKWwuIDeXF1x2JwgUo3E6-yZPMFwKOfLGaSuU6B6Qucn51M5gTFNYz1YquqqPAGb-cXZs9CmYehFJl2arxvJKMwrnQZYi7DxtOBOgCf5b6wM96jRkCdjc6jJZ3STF7wDpjSW722jdisrgxCvOtUczy3fjnpRitlVzhiUwq4xJvoCvjF4Dw55w06ZBPX6rJnW_9TCkPgF-6UADDhC2JCj384CjXwQ9kexuPGQJv_XqgDU6qM5TFxq3E6hK3r2cxX1_gGU_k5UONqhMsTWWmBnJw6PX13xmrXggBKQWNIbZS32Qwm7FmXxBOWQe9_X2EQ02zYYfkAiIOc30uSagboySv2vaDLnZv5cDvXEuXRMbg9GQq5p2IOfb2pfybIbaMy_WlluOVdNhKO8xW8LYs0q6TzWiKfIsvGQWXV_oq6CKsg4QMThDmfE67x9v8Dpd9A3bg974b9CHUCAZ_Va_tY-46Zo9xJOa4ujLzdkSRqzlotrClv81CnkbHUE_oyLZUzEGzadhQf5dzTxqWV0EoUbUqq10AbJVXCNzookB2YqGybyBxkJnWnkGOC1OSxBjefBjokpGRbMBPM3jxMi6PAXw57wnjvcMbqcl06PUv7zgnHN7CTOIL8cAiSaHBJuuEmNUSFKOQuaSBRwAkXoX70mj9GUc4HITxQj6aTBAvDhFD8bEVYPYaV0_y81o8MV52QHfzEzK8p8C_-257Tew-BKKhZNhN5bEcWi59HvKogehtT2X5Rq76FPcIazjJ0p9av_ivUuuGi7DycRnkX713ZakChI-zGeFpy8BNCg5crLOBJw89P0HmWGcYWYzxQ02AuipIYH506JSwvoIVj3B70aLW3E5D4A9dEjuud4mY3Fxeo74R9090aZrkyLPSNYb_6x7N73x-hlPR5cMk4YoE6FCBKVaNzpV6cVgCF5IpO9nBo3s2rxetnpzS91HOhThNc3-DW3M-26hz5Pu46BAFNr_zj3ltBQEmiB_Wx9CV_vosPou5bH_uj2_ski95CpbOH3xs2ESadF__3nyMj16VLrJpjf7ScNH1yfpJvMOoMX5yQYsWoQIjKlI-CHMkBIhV00SwJqN0zpZfyvvJGBwiQzL_ntmHnhrvRNVVBSGDDdGqPjQfxauUZ6bHV3qBNFEWeiF-RIHfSUyYxItbecb9hYBg58k7x0XirB81TUAg6djdoWR5XSuyTV7QkLaISSjljYXvPA5WZ6gVkSsST8U7X2TYlOBYft4RQEAo5wEg6G8aeUuVOT2tWNscmIP7GMIqR4pv0JG06UNTUIyK7KFSOh9uh1_RaxC7cgJx5djT8WZRsnkG6WAqOjO-lUDJMxIsLeKuPQXN73KM1Q1k3VzGagKhUDOElwJqqfviBnAsMz3l1WAOl6D0NcvhlUf-SKs32ubxPPdnabCTJxpQuSI0kAl_lrjx9EauhdndmM07fB50xjzIHN2f34v7KBg3JLmpzvAxaleZCZ1UnR7NSD4DcuEDSv9ZHkgzsU_EwsKSMlQfFIFse1MRuDwpRNvUPA0Pys8ULRsyNHO-RQ7P8td-7JbYHiAQSjBNKRDdSSH80lDi2L3ZFeNB-dKVVjNFS07w3cluMjMOmZ-k2gO5F335ORDjID7xyEaqqVTN1Kg0kJTeha72j3RadjXzizqsBggbpRtdiG_q48a3kQgJAUNZLXkMznaKXHjcNLwljv4b0T3XY92DA2Y-IJs42M8oGQcQ0H6OcA7Int7Sm07d2gmwb7QCTRd18hMuDw0pq2beOar6buwztiifFTRQKB4r_quFqI_6oLi7W9Y06LIzkoNIAr9Jf_0y6fJ3IVAzyxQ2XzRcScXnhuChFEdCWGGqjBkE1uacAD7uRL4b3Kq5feKxssJW1nwWso88-APMzlY8AQcdvAtxy8_wbQS0HU5dNZCwn1mJSRe8ZPjeA0vXu_8HgQYNWYyEWeh3N56q2JFhGISG-j494JeqE8X7cHlALi8eFNe3rzZXU-J2Ze3eld4NUfCisfpqn0Omowx2WL-g1M-xEAfoOcL7S5XBgHIeHtVaImfVHtdZhdjx1PMqIbYkzueo2WLm-sDktgZw2TnSmY5dKXChKeEh2hQCbvTpIEAMDdIp-r8kx2rq8TA6QZqzpEKsMFEZ8Wp_gUnIuc-C1Ndm_luIO1z4ZEpDk_peuMjj-mT6iKzBGg8tEWUdG7wxk3Si9y2XweQOE4xJb8T-hQ2pGzW8rux1ktObyNN-xTj2hZKLMIAPsbmTgZLVfjiBuwtv1Z7LLIsnOfilvNdJbgwrtWVDd62BK6mCmt9FBbi7RLTfvioq7jiz4mfeaWH1-_GRTjGOCAmPinRASKwuZqs2rCeJEuRO9hWc5msvWURQ3Ty-28i4SCbMqH2Z8OS6UBLb_bZ4m-jphTOFlEXrUAuCvUqHxWVSJ_NpuXfzB85hHY85Ob7KGbfHBY2NXBMCf753H9dh6-UuwLnpKsmJOjXPCTPcBK3qpZ-aYw7o0fOH1rmV2O_0p0m1re0SPI0m49_kFxU09kcsnIgKViHy_acgz0prlAJXosi2SQ1XX2cXRU9DQ9dLfrdgdP0qcALdUvhh4Mff5tOfHvbwfF0bwOkvnTeNl1Ev4vyTsUlJSHVn8PykkrEN29VMG7k9c6l4IisbkpqQUD6ybJrTmscDa8giveYhp9R9uWuroQqPhZKHbK99bLswES9CyHGV-yxC_oq2MZOk1WcUxvfwaRBZ9ptLX9JoveOe7AFfUpdj97SFzez1V3iwlBvGNIMW0cq55RtkKsc5uZQgMcrhmU6dVBOLYVZMJJtz-RQW6vh6A5lEzqAzPMONWiAMtmHEac_OBAku53_5W48XTdcGuDAi0bmSSjFjdZO1cBEzLvsjnTDILaqlRcDobOluVZmkxtkQ6ZiNaFssTKW8ARmy2vRyD8WWGyDtAs4HidXySUtwww4B4oznQwYWSSmzJgTcYzOfKcSG79dqMFqW2wtVxd0ZBPu4JVGHNqzUtR-YuAMx2xkJfP-hEvL__gSCDzUkIFybJccTihzev9wozjfb9V4Pl32ARy8wr9QkUhM7ebJ8bvVhlNYoGh3yH_u7knXze5w9qNpKaPNm89oMXB_EwTt9udTQ88fKoxkQt2SCthZWxvGrLup2jJ_1PcJ164Pw3CIyAKmW_cc5UFbYQdVbG7dmgrsA10GbWxS-u4k5VXN7dOFPCs03qdW8Gj9iiR5N5XYMP9adHn1DD5kWoSZ0uDwGwwlVLo1SUjYCRRiruHQewIJHe6120HvwcvxtTaMsWqVR0KuH52jGpbB9FMdiyJCFMw-w0cCu35VtDCbqt60cxuK4wfl8SI5U8SDiuGapthqTZH1SxJNg1dwafncdr26aVlJTg734nxrU84birNSHbxQpHRXoMU0PmY1IvdEiTot7KamYf_yQrFGKf-T-aq7cjkZiyrkmMSlNiK9-bSd5pkwc4pLfErtH9EHDYOu8KBacIEKYlk4xYCYfD_BZe7ClsDjF82mcW0uAnTdEHjT8siGGVIe4mvBisoZNGcoKJmZGrj861eBcht9sFoHQGGCvrBSryyw76Yqu8K9NanPPTss4tXKJ3JH10OyLscwUJ00oEWfBiFdatBMUFJsEtsWgtZy1AaWOLn9kmuC-XeFN6cr1QfP5gFEiJDX0Rl2WWv-gQvnDo1oA17qQ_ePey3voH2xA1r_YVBAMs7fAHi18WoVZph-LxRmzHOUu3dSn8oPU9FvL2WhC-Uq05nPTfNL41HoZk8XUuNxb3piUpFdw0RlOf2liXq7PNEBZ21MG4z__jtYImjYBiMFKKpepV47dz4UcBwPlifkKGYj9dlNEWBWuJGFnr7aldFLlIlPUANBmEmPxSyaCHbmhTt2QSLcSwGWNSwcehUvRi3fE4sX2pjRFd1RgAbPZw6BUbzLHKDOb2oDjR-kaNyv15_xPZWJbD7JhHpn3-lf3hFDB4S59ofe9qjztabkKNNArOJY14o42-LOW9ZpbCAA3gcR8iSyGWJZEgpvaxya4RUwAcnC5wb-5aq0NPb_q6lZJAFoZ7OTQfumQ5LUOIs81SCqYvBFpSwhVOI6xfkiNBmYtVzfdl9oePB9abrPN1vMb0QHQiagx6cAKFibRgyak5rzm1u4U452tikMVls-irtcV7R8ug80yULq5cydFpoEBlQGOJF7gL_Obaft9Fm2toTjfYKQXMCAMUq9XGE7_ODVrSBo4frf-SH7A5fQWlEYIXhtEjPfr4dL3-LzH3FeBOlSOkzgAV7gQ3Y37DVugtvlL7_R87zLLorug-Fyfz-MUv1ExJiyotQlHp1b411tbsB2mm3gKhRwjbKk0XmaYOi0jJ2gIrExaD4Pm4N051_Czsb6Twyv3B_RcyUKAKLBFZu8fLgzA2Ewd_asxxyGHzK7gKLqhUDvN1WNpUN8g-JNICIkn4DnhqgYL1C9gGArGcJ89IYGeF8h38GZzjhSS8nhR_dAPWLAysubWKslRv0xmOhaI4ebn69QdpAybDwmxJVxj8qrdZphpimHalj-mRqALndey643S6VAXoiBzEOjh7fJzMHhLAUfBmvS071EGMkP2OOOCW9omacmioL9hKxf1g8WHpB_llkNn5SQEhGmWph8F0E4TsqSNCgfylVxkCHAR-NPb0DY3Mai8sODkaoQ-lKVUfYwofdPc8dsMiuMrC5Fuw9_dTs3EcBKmrhqVk7HJVirY6f3dak1wyixKJbINpAKf7HYST-zdridkrAkmnXsRCWtp8RblVM6fP4DgpK9BdYYBCrEwZEot9DTkRoSM5BIoak7PN7-10zS_g1hHIwwNfW5o9Z9aBoJFlPAQWOnV-do_pKndbQ0eDYvQ3DffVdBXZ9sk2-4jOH0gv3f42wyitfHlb6kzQHV_9uqVJvWmYM5OcoeFhihVWK3tSgu1Ikswn_KJC1Re5MrtzJo1lpzzCdVyC86Ncue58ob_51U0okTSons2u3QYKV4wW8kRDB1UuCMHl88dQoFKoc5_YeUdx2P0wp5p2hdy8_7gAkiGNbeSkugC9UOod6reEDJEIYaBJhVIs2XPynq10KqZDKA9XW0xxiI97sdtscu8e8quBUR9TLX8xAkjfBmNVJo4Cc3Q6PIZ13zT37toHrg6x2tLXYB9dodNT8l164DikZi-ALQMyBtQwd3uFWOZEWtx6j4xTLPI1zgzIr8r7oFLf2Kl08TyX4LiEeNfK2stjoVMsoRKGBfzjE0-7XZefDTTNAfIlTGnXkNdLkK2Znw6_PkbK9t1DNcpYzZ-WG8LX9VgBP1NpBVdkcIfLz3Wdu0c3qMjUW3quxy-CvICfCvyZWR4IEwJYKerU5vVF9i8ygiXCogJK8nDRrnbOqg0Fv0n1hKlfhI_Ts7vD0VLUU283UAmxNSuiH0-AqIzn7JiECqnTd5Gje1alDztzG3EzJB-qb_0lZiacuq4vnpzHpbs4fLFjoMsp821M8kT3bYE1ocuH7dIlb8BygbtcY1qunK4JKZG0yD9cCPMUfPOsL7kXQ74o_w077PJnz01QO0mRTb7hlEmrBkpmIkqW6J4EvXXjmPRPoeBgEbzGKBvsuvfKBUSzKTpVIHc0Y0KpNSIVTQ9KBTTSgVx2nd-_91ZNOK1QTOdvjFpNVOKwK0GilNZB7P-5VvL-xsIe8fjV-iHgXrMQ-4sCvp4MpgUn59ewwi3YFCDkZCKNIfpC8s4Zv4ga3qKt_Nkoj3eP5qTVWfOUd8gYF_UcNdeNboCDsroej83g1YIiEkCuYRlvAh1CsaqroM-p-v_TVZFGSBeSs0y4cGbbjA-6T4lp5D8Oomnbhr2y1cEHvKvoZAytGJ7x11c7U6ZcFFIyMPnouCoAVUEWKeb0tW5LrQ0EZ-ItUOlseAvno2CWwUquuWRvO_INYsBl5UopeXZR7-IMfJRocvIlvIX9vTRSKNQgJeez-7Cas8Co-Uqt0NO9SB8wwFWlZLIQaKBCA4E6kX-U2FsL5MbFoc7zpYUL3_r7_r_GR4qXoWbqQADCw0QFj5wlay7y9Pt9Dt49iZzg4qe1BcsSIMwjay-5ugIOHYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHDh0gJiowMw";
+    const CLOUD_ALICE_R2_SIG_B64: &str = "NuGAswbKWJM302KL0iThc300K2OU-N1GGk-bTrizO1DHM0f_dO12_6SYt8vTVnMZjPBaf5aj2yk5Pn8ZZv7538Ki9Z4y7Td8jk8ON5xSHLiweLmjrujrTUUOeq-DFe8uuhPvZYW62ef4wsDq4jiz_w8Vd4U9fIFMFULuA79TmIu0MLb8D0YoBIhwE8Ls2XeROcc8tlrvbu0x_wdnwUrhGh-Xv4Obh2bn_yc6b8TdSa3jxu-SOU1q3JOBhsW9Hvk9flMCoBrPE3BnVY1lORYTQK_5DrPQXgfQojfb-enl4w_Or9WZAwa_CFF0o2HRS-NsrXi4dkMTyrDFrxSiWU8S6KdEuBMSK6d9iCPcmAskPVigTXTUVDgXGVSBgQHuQr_3K1L7CMH4gGXg_00oUIyZM8NfS1qyjyDoF3D4ZdU9tMuKaZxH6nqlpvuPwxjcqFz4rTTiyouYTSnb1r65jMM0h-BN0VzDcjPgO5FFEP_zC8CWc2bwxfT_xgbdQacJvv9FHFCqYSEt-5DrzEOgi-rGTpbc8JVXYVCUmc_bYOoaqdSroojZkQR86RLj9OtXss3KE3EniDrx3G3aefjQwxk0GNjOfDQSdfW1aZBHUaR2gEeeHCuV6TeHxfJpu4luwkG-1cUdQB98-uxVs94QRjINqcWE6vpnPPBY9VC4m5ymrPhz17bZFNEzweyrM6taYPA0y0vA9Zp0Ie57V9TOqop5pl1fmvbrVj8waaXyWW8QP6w1xRH8WNAnCuidTXEgLV2-JFnWkhYYQDmGDgBr7CEFGZN52FxUVyaZpZcJ-zclUTANI7yxZtQdyy4yRMeD8vSfZlrtwvAdpTHjjbGtCSL8lKjuN9ddwi_C28caOHQ1XXlqTJTUb6AxoJUWFNTjkZUZrKaom5OYEj4pP4XwFtYg2TMQXJAm2ZgmlVTBIJ9nGT-MuaqbAyxARpkgN2_w6enUdehOKbJUkxlTaHfKW3ktfT3JUV236DQZMquMTcrbJDzcN_Tx22oavRJJ38uGUHGhXAGKgjwIYHudEA8C1q1UV3NTB7WR5iB0zmSUrQUOcQPmR9YxMc4WT5EW4MTLObVVnW7IDbXwTtuOkBUxqs3jhZlSm4z9sEOZmiVft02Z-_CHdnf_4epdy1y1PjDFpyzbroCoI8n0yAJYh5ZQu8Yh2kyVDcuI9YY1Fi7OGh4kEp9mXQpTRdNvG1fXFQLWuI4uG9zY7obZr-JGP66-K8-h1lUTjtuZxbqRWI3ncdlSDWvOAIVxdageaX6X9pRFK1DzqWnOi2MAK6HsiKt5QVS1D8eCwM7uRfqOXk1JmvcntC__rrjA7Bq-o88E3U8hck-Clmejy7BhWz_eDwsQtWsDfXA_wbLNY4esE5Drnrrp3DLLJpn6NPqSIpRnJMDaEExJguNaKfYZNOsAUP_hJYaYNq9Uy1fz4Um0A2Uczx-fVGNrvmQKDmwNT_kh43UQobtm8-GIiP_4GCLe3VKQUE2OSACCQgRGOeiCtsB-fqLX66Y7MPfOaQ-ceYnwn4w3CKyzdud3n-VyUBtBIj_UodVsv4ywsOJxEXMx5oA-IO83U4DvGj9NPck0aXFDUThLTQDBdXv6uyVZa2AY0cn3xwdSw5fA5vK2ANm0U5KbQwjae3chuJktKn9yQOySwFJmRHKyjrvJj81GdkDVmcMZky6U5KlaEraeW0JqDZscuSOYgtM5oYie1kbzEg-pU6etwXSuf2qGnUCYsc60zRCwU5iuSKwVroZnxZ5uteFEBnvLPC4eyv5f-Zn597mwVH8fJp7dsc4tnROCa0ZgNZkpBpbj7HIGveM-3ZAhdj91UWDmicKkx4JajW6K4Cqiyu9zA9ys6aGcwT2zVso-YA03THBI8g886U3v4cuuOQRPtoA_r0WC9pPG7wTKKshAabIhtqGJPltm66U5DwNVceai_bXGHCQ0K460GMuWkXTmr1GPVsjdQu1NgnBSyx78Vp5Jzz1tqEWcqEWcfhnvcrOJoAPsGHD4Yoskbtyo7kcJeJ11nUH9v4GdIyelHawp3u4i4BnGQWihsAFUOwY-VbPvYmWwPGJp5uodhkX7pjLSow52V3gEIJ72Aw80At8oRYdjDTF6JmIRXI_rU5hy2ZFV0-DpLMe1F6xv0P4MKZbIlCa2NI8DyFoIb8e4a4lyEXewDf1aFeYZCOaojq2KWVwVB4sxWn8lPD2igVNztq_yP8DS3-s9twSHkbF2eW6eXXy0z1WSryR9bZ5Iz9D4vhl9UW8d9qF-z_QvSMQnTI_GgYti2VAfYcOeAjWwpDIKe2KkAw6qOcK1Uy99ssMuGaqv8_Cp6M3OVMafTEWAzNbO6QN7wh955QKAQp6V4vp7YznxuQ0goZ3GGzR3_QsYyjkj7kay-3F1anGXpTDtc6gyBx9aHoiJrHo9M6Of-fFEUnHM2Hb2LhZGUf_6uv8Vkj4w41EaSLO24nUcI0IoKOrfOELBBeGEpGwNOZji0Ec5keNsPUqD_ZDc0XPxIjTqNw6p3PaV_0zDgDFw5sLId1iR06160UCvgTSPLVFUoxFjsUwPjT1F3usbKL4FQfjj7N9Hfuc1y31PqIvbn7nzWlKT6lKoKJTSeYFCoMm9QErto8El0hWA0-3_erQi9Tb8hZNC27etIYZgbd961FC0HydICZyqvaBU_8xioU0j_kWxmwbLpugbqpkLxKtxD3oE7b4s_9LHy7_Tt88oUfu7SWEmkX41a4Toc7ZhIw4e1x7EbioAnbtk87mgOX1EDGz_QqspM3RUVHx_EsrPuB9gBF0mXGTUVcA402pz-RSItxjpk1Qd1W2iTfGoKvYMat2ETwnrHVrupXw8tCi_SqK84d_YQllgwVouQIJe-GulJ-L3QWNxViKitGTK4k5fKROiUCNz0FlyyrW36ZtfblbpIjflgqePB9yWjdP73MdRxXdlNrdH2SgbWjCz9TmcfMJvfzkTIo9L1XOnJvV5B4_75Pflyo9d3dG7C_vtd_UfH37hlt7SiMjL81CsNeWQqSF2kwwFRlom7o0RyknB9fFvmDZeIvu8E0mV2isl3aF1Tz41NjKT298ts0tOkWJ5SW9uExhyW6lYHL6QsS5v5djP-1wT2CouaKHKA0Tv0VEw-pDLhmxRm4arejr4GHFNN5K21SHK2Mf1GLWHpRqBvEKD1k66NjG6ia0l4uBw3u7tEGkaOm8zXRFv5f8S8B0YzbLifentcfi2OSq0AGodocMlYrfnQ2mkjpe45nCr2skmurAlJkDhvQ-o8v1MOgBYOYoucJyXT9G1PElJ1IeIGPvXGReiRa5MVsU8Atnx7ctpnSoMJAyWEEy1_qBEnGWs5El39VRKEhV-aurcQQcvm1ZdyjbPmETQywdlNbJ9oHMBnHWRkTbhiLNJ7pohS5POs816BqPE5kWCXqehTvsbjKOGBWImpSIqEPfiPa8GNhD23RF6u1d-hlKVjR4wnesMd9xLHuB7mJDFlFVoJVCqhdqOsxxOhe_WEh1a64Me7IuDC-icBAtoUw5w9WU0PUd1BgLzfGLwGyzxSeFd8soAWZE30XKz5Kfo1xkFCSB8RM-t9I_ndYj5Y5rVCxo4nI3jzs7nZeEhbU0wUlhTT--uY0geB7u0KjvtFzQRb5mynaSjlK5TOCTTjTzvJcmtX_OMX_iOEd8M3WUz_Xpv2b0RjMWKWxK9kRJ7I_6QTCGYMVNfAscjpyDb9JGJG_QqH3yuuVOAehmUFvaRr0krELp3YpCX_8QmDucbWuaFEAvXgN7_w5WFv9kiFxvZpIdd1DJ7kl8-EYih3al15LvDkiyKC0-f3axeXl7InHZOv6um77NvyqvqAt68Burd5GmlgnwStwTwA5ofE5rk9WEHrGkMQuspZuomfvq0W3eki69Uto3xEGbJns-tH-xMRE0rd-WDbfRTLQeKNqeFz7El55E2FnHnnVAeo40YuN6L469yyHB-1wbr3BO-sTl9fp_IJOeRS3qF9XXCt-fXxfYoEbHwNCEZu-jB08N-8T5nWiJHOfr8Wju9D1I1xANfuGiwwjssbVVHGGbTahCDkI4hdSNTzyTRrCizx_URCQZf9mBYEO-AMxK5itBQwZrqntM7F9OaHsutSw6WBrWcESgVN2n4SQr-Au_OOOR_khg_U1V4fU4wySuTeExAQBGLBRBqhdCerBa9jLhpQB-c1l-2JlY0amhqic5ChlsnXUKTIuG7eM8MU6mxBXhpmrx0LgWKGLCtMHHBQu64MkgwdHu8VtN91V3-6_iDkwobci3LIKFQTt7dt3Bi1wWrMGnshKcjoy6up3aAhs8wyqhPxehwgiKZd6sOBDAN8wnK0Jwu2LNDcKbsl5i5DtYkiENVy5SSF8D8Hwkw3zmI0d5sq_BwG8JcDdGC5VIpIV5MPJa1oYbRXZw8pZmcxvclfIAAw7OQS5Oi3NYmgrEX1VX0IVH10kBVssXH2yCzfAMB6FWhGhwJ_ZmLJxhQRUgg5X9CWME9we0Ur28wCLdYJV-ZbZEmcDepGEl2RC1EIFT6m0cbblCvGoJ1dOrlBdKMZE7drVS1H-p0Lo6nYO5ryqXdhMq1AcHp_bit5lOIYBOe91J02Lqad4J6BnDq6ndt1xwke207hKCGRsLnzVQzEYb53L8sDhghAHmKAqjwUMojt9Ep9PhoBtPmWYZPI-U2Fe-prxVMTXKT2Hee247hZakpP95MIMzvUiiP5PQnz4a1vLjOgSUqMt0KHC2rIMiow8nE-Y3gHvOH71PJ8vu68RId0FyJCbgK-2LzDzdpMNzyrfpPCDKQmqG6zQJyzB0vnlnaObNlu9oU73ocyWa5ef3WeMdm9PShmvOYVjMLX0qA8pEQcCKr_Jg44S1AwOJMIbwz78KKnmRx5yMyWVFxN8IIbGHafnZVxQGL55ASfFx45zhEg8IjObiG120K93BydHuOEleNkDRfvlJa9nafu3fXhJxnTiIYblKMTQEtrcYmSP3Q-QzUAUkN9vwo7EH2x7AMUyiop7hYYH_mp90Ll4cU0Br8pRZTZTv8is6Zw1kqacd_uXtwClTD3NUJb0Ym8qSkVSCJYOhM0_57vVZt-9YokCM1AVrSmpqMMhkgz9pGPKdM148H5K2ObGmuBempHdfj1EE22wgDvxAapKLynbgUfyDs2F1DVRth_3WBsFM3ZIxJb_XOaYbiy0HxScrvQjwrXwSUcGIc_m-dMiYH_JJdDN1euyuxnK30qzb54SAtqqh45O6nbt9nM7jLmlLx1s4zSVqrVLXjNBwm9U8-F5U8penksDYBfKcd7JSQ0a-c4dBBKXyCtAkrnUA1FdjZTVpCcIRdCDrRaIh_yTcBHt5DmGSYPLpWjhEmZ8qxrxyWvOToSCprpx2SwPP610fmJDsy03sBmfazpZgrUSmvpXqowOsIEm4-1wqHKNcNZtf1-mKLo6AQTgnV9MoWFs1eQf4_AM4fJVxeJ_qrmkevgINaQcVmjU2lVvJ97lOMXPYzg32u4CxXX2nUSTf3lWWa-VW1AN1pZFwgIefpVonTs8nW76seSbMkqvk2EJzGMrVGOWkSVComfOf3cFCc_9kuyxIkUKgAEUk2q35EMFMcXYeG_svIfQDgBiUpiGg0uNfdn786cYzkTd-SAfEBsp7mlO2wSIbd6cbxD645_kbhR967jFeUleajpt9dR1LPApsupoa0Tj3n1DNbTF2FnRR75q2XUiqAkm_D51z4MXh_OiHrDNceNwiZKEJMPi3ecvUu6Ot1d384T2q3g4Cc3DKXUn4hTBhpOoVqlE87UeDZX5LucLaLdB2U_oYP9wDy18JygjVeRnQR8n1IdZJG9GsTJwOaah8Zpd77KyqwWGyqjrIPBHnHa7k2wyT2zRjtEv7Qxnn01GXXAKzHlw9XeSqMK6V2abJLCe1mW6jIoi_GuQ8wYDEA3vnwd4oL9kGf990TYEEzLhzIu3CPJrb-GUZNPXz8Aotb7wjW5aL1uETdUwuWINfz0Vfe4qt6-t6-PO9JqvL3IksTnPELfXErH-EQTSmcv_h2qhVRcazJ3V5fH9LPZ95rC5sqYlzuS4yJlx3oQgVcYQQRIioxQVaF6u8FFRlzdpzX9QEvYJvl5x1Uc4ucub_b4wovNVRVcnuLl8bl8EZgaW2t1e7_WGFnkAAAAAAAAAAAAAAAAAAAAAACDBQaIy83Ow";
+    const CLOUD_ALICE_R3_SIG_B64: &str = "BVYyMr4bBhrTUTMNdcjzakYFfr_oIb3od1XuOdN0JTOg0X4OSgnY5kg5iUjtTSIyt8WB9MJRmEHgYCY6gpTz_YUTn7ZHsEq-zcTGgNlwA78drBnRJCsrVEfFQUR9pjeaQ7AuTkVgHODvmIMvAFBbBSG3kt9DbtNP8Vf0nht6QmNF1Jdqk2FM2RAGkw1UEZrIPVc5RKbmdF8Ze3tD6K_Olzh41G5KQipMpjCyQ9sPBWOHTPGd5gpFhKxh3gnUehEch17qjYlvFumylV4Cz-eHwy5fw4JkxLteLaZQY18d1EY3iASBMkXZgW6t3Rhx0se-MzJZLtjuLR5gLSlCJYuLseZCsJ-YWVDbnsLBdu79g-Vq7LcLEb-yxSL598LaZq_0Y-r-279bhyVVCQ7dzam8HixVLrq43KM2MkMhex8DbHUhMiC8IvAD1a1NFiDdhj8knVkMeaM8_0Gjbp7q7snkvOW21Bpe81ZtU27wHG51u6zYBVmP-01o39BRVgJv0eSmve7KXVFD9DvOEnn52mWfFn1iAna2U-BLz5GXnlQebyLl1sI7MwYVwg2yVMnQgrUDnIake4JiLtsWZD-Ic_aIXVkRP3ncsN5tnv9AoHWt2vZerJDxxLKUCsEv9P9Cq6wnLH25r04P2oxfLQSI_VqPcSdaEzDztQZo2SZW-Kx2JliO3c739wClNIFNBU4DAoecXEe5fy0DXzHBlUE1YCY9t7WSvMiUjZi3c4kz6fUCdwFVqgVWQNU19KzOcg8Qc8kgMn7TiuuU17zrfIJgsFDaJZLd4xXDU3GZYTCxCyx5GQ4rHo_xpfLqoO8DcHnIQ43L9mFk2P0Ylhkx9UZ808CkAlF32qS851w_5x8P7DHf1WE-V4irysPO0_HO_eQrABiNVhwJcvMcLCXf3i0r3_0FigFkeTK-A1ZZZITigJlMAQTGC1DLVNX5gJTCmovM4VzyFZ712A-Qelal3DSfE1dckOIpcj8gQdCFLE5kjSH54570H47Ttlt-cxnfGY3As59zJTpRUquMXDpR5m9dKNkbvZBj6BgWPpAFgnluvo5blie8NES9c-tX7bSo2x_UabDhk3cLpinyrJpyPmNnmr0skaFYPlatAbspE7sbWaDBSKDWuSPtGhqHLoJU8umuf-YjC7INDV69Dor22nvl5SyqzKF8V34vZlJ0nKb0joTrvG3G7QzONO3q9HRIBUhddPnU-4EjxeYEDJrnE0aw9kHqTKchVFoPwRwMBz5QDRzDnHUKks37FjhyvqBVj4-q-F1wxb4gqDRv5OTihM0-c1fanLaLx695eo_tLK_k5A72VRvB1Q9vlHwQKdwF81Rr7Dp9jZyS_ubZQfz5WE8Ca1VkTaCbwkB_zCs0WnhTAlPulMBmgpx2BHSmVSHQ2hxMgToQaNSKO4jX40n6WvlTp-fK7ukHt59WVd4H2X_rEh39FbiKTyfZLS27T2so3b4t0IhoClHEKPWGlmUi5AxzO-osRkD-lB9V3z19KJrV92ZqVXzRYnbdmKzW9wukZwH8TBIU0A5e1SaV17UEHm9UVXYiMLEjNjm-oVJiLRmcHaTn57_I3U4eXNdtXYSuOEnAMa1pfjqvvzbvPLi1LbyYHdrpfTOz9QIKpk4qf6tAwke3g4xYEOy5UUt99WxLLGLLiZ1d6nuH216jfnEREcvwBn3yrXFzptHViEu8KWFEnW_OjGJ1gs10IjAM67biC91IF49_gruUK4iQg9ebcF40eIbq7-HD_FGAsRuHE2mKeNOsQ_C4Ouzxj3lSil-yaXomrfQNMfU2jtVcUFvo19xwqy6ZYesGNgYKDMwgVd3jgPLfy_lyDI3j_8cg-mbqgvgeWIGVF7WXGGtgnHRct0gwgYs9a40Iv7kUdKK0RPWq3MFEaTJywJ5vn87wjorfqmAJu6rn_y1LuAxoanGUz4C1gNwEyCVW3iV21KI9E2tetU1ap3WVM5cjCYfJy1rCnjq-Csh0A1oaUSBE0yOfrpJ2PEYNsGtIRdwSNgrwvMs0PrNXWqi5V7YMExAKuqV7n-eMVShDJXry0Pj_KczHAgZ7CjV2MrZDOPsc9LRwvlDUtCJBrmDjF4CmZ3ctYVN-jI2PCdct3IxOEZBv9JqUiVbLx6YFPNHZTj_O_oxlAtiSj9b1tzrIkhkisKZRcUKhl-gROK1HBcYpzr-FfI3fgiU1VjZxlTDWBJKIcEwU3PKqaTf0i4ph_jGsUPfhT7BJacisknXbpVQZKMPLotQQiD-xwmiaAasyz9OAnkwtjNkGRTniVdgUdlBmXGQGstA5hH_3TUcWKp3XuvHyLpr91lgbTJd2IJ8uMV4nBcHSvyVh4-D-EVu8uCiTFlFI8RuAIcGsDPQDwFGVCZwSL7Nv_Y4abVxof5rDabUCxeBM0K0FNuQTEcvOTFn6MplAyMLOyl1E4eW-AnCGSogUXk-wwfLhB67L1iapwZamYB-rwXduWQOnEaBAmTYCwbjidAnuf4r9BOZmla0W-xcIHTP4qVC-c7nEt_pWQNZ2tZJUV9zEZ7cyJZERdeyJI9xKhwu7Wxp6GZ4xYzQ_KgHlgBRd3cGd7Eo1rhWi_KreG72lz0jORi3Po0566kxmPki1m6FA3OWwiHN5SpLX397i2AzMiXC-5iAAaXN2R_K0_PDPxvO8ZIjV0yRUM-m5ewG8Hp1q5K2Mxf5ZyNiBbdCKwzUhxCgwjdaO1vXc65XG9rYDAs9VhbW3lSWy8UsRt_x5c7HSasmUbCPujASKkS-koex5dku4Rn1Nn3K77rPa--3PvnQIv2Wfp5Zad7RsghyDHtfepP0zcUPa-tV1LD8nEvZsKRQwmlhfGlMfR38f_pvwDOkVppPl3t3BBHDWza2-acxMFRyAXfzZdXnH6LpJgSeR_wBhUaDoDElbBeH9FAEufdKz2pjBJMwiazQvUM5bR14nWgmPTev-tVqqJHrk6SSkaeUnantr0E2IJtVpu0k4BiwvacDcwBFJ2GoLIDibVG5PQyEnVoawLspRz-3kQEZ49ziD1isqN1_YlYF7OfScnTwRUbrAZ2VWwTWpYRUzj-9c6ZrWA2QfQVKbKH07LP9yAw8lwRi6_IYElB4SWjPSPFCdXcMpbx8Wj_b5mjQsyIs2Nh2HD5AVdSHGtlSYagA4hWY7UrNDgBKcQ5n3uqcRrak3kF7BIJ6m4FEcmpjxCx1-J-jnNJvww6-w4E0Z0pgaOrAB1ciR3Byq8r5TTWFQisWrx-iu1T6AYrCWJVTOB89RP8ZeQImufVFDBDdEZ3rwQANSGERW0ZjZFjSVL0KczpNepNZrFI0N0C19OOY7JSmax3oDuXKTW1fu3Zgc4OKsd1pqsxKXMJNdYOc8rNjHeS0vOZQszp5W-mwstdWJXDnPOOcavz7Zu-OdvhKVxSFS0qspgKpQNtKSOSlHv51bAiQVJlEIfWzvq6o_WhajwbslP8_lt_xUYdMLMIx8PnOuZ1Cj8-J4vkQMILZf8CLloaASNLxHd8ZP8UCUm2kUGvjqqiqbVUO6sGU-PH5UXIjswQBIS3jN2a5R6v09BaWcINi6jFtC5bQvCUETaug_zaMMMaGIm9RoOoZ_SN6BdvAl5aU4cdl0xUqcUyrXzOnxUO6HpJLXkoxvpQR82DnL_FQxqs_piVVp2cJRgyryDB5CyHXJo1IESXZNF9qrI3nTNfhYGySA45GE6KC8jnSaIwhfvpL-rfx1l8PosPRz-E4X0x75NQgg13NVrVB8zUASH3ycLsWx0VbE1SNOdioQlCInLx6Q8jyzfwk07htn_rN1k3zsizp5SytoUunE-SpR0MH0wySPvruarlROapdGju-iUlnZjvRy5HeFHJpnb0cZhqfjflXMdozFkk8F88FIY3XbyC4EUP3NcJaKBpt7n6wux4Sf7yVfg7lFC__VN9aXVppES4amFZFtlw5O8LzxpLbqDpqvOUuaBHo2yCG3S_fYmwXJfDUxaF0su-1852RiK30BbYupV1kfDAT1tALsF9yX4KS5ow5iaZODdpuhZ_eKJvyfGDb1SfGqCkWnCiPz75jLGe8YcSWBUB-KvQ2iBGriGMD67y1OV7L08RLDhTxufhQaF2f30mz0xsW0YRWGuLkf_337QncdigWjkJVQ0xllRmshGe1pxzaq1eYx2RaWN6PIEZnf0ryg8ns0po2oecVQ--jOJUuL0XVPuPnzEXTHCuMtMkYRZpRIHzuvZcIRC_M2yuN3KYmE2rAriTC8NO0Gu7TYbK7X6RXBPLzrUS_MsFKs98VsggsbvDfWmsrI3eTJ1NhqywuAOveJjlB8vugORE058LRRR0PNZeObS0Y-Sqa_YqfM0Px0GThotCvlmBMgS4Pcxw7j6oUefXUg4jpwpHmPP3TJCgEZ4hIHb_apJw9G3JgRUfTWKzpEQgJzRoKh_jiZEzIKUwupdaSF5-I7AHBtC074y3VKpsXV0grBnf87MZmCPIePGnsv-UlsF47GD_C5FRPQNyPxMQJ3r4FQDTXSuUsmcTvLVHciG4qbyZ0577wxiZicJW1HTFt6r77wG3gVEIG4gb3gvg_Plomgq-r97QXOH0NU-508zRK5BwQNgkcm6Z7Cve78imiTR9VnGIcpaAioUi2PXnm3WD3bOGxSiguh4OzHbXWo6e09GNErFQCPnri9cR-23ztYLtNaXkd6zBdrNgigR95z9BGA_4d1cKBwWqdjnMZBHhMf09TPGuMhQNsGSq4Qrlfj7MHe_TkKtRPUig3rA5u2dNwahHwapZ22YyZM-wH2EAFdRt7pjV8SXdcgOqI6CDCbKw8hBAuGNBkY7rjKjBOHAMa6m4pAbvNv6h-dC1gfaBQhha7UiX-hoI5FRL1U2fmboU2vVOvh4Ct5_hThoUYTYXEUysNItNYau2XyKuYmvWvTwLaDjbUa9lEHF_WrMLxpNOPjKWRIF8A0sOebsYZqq6-yHpLf3GYlmg4TDHHhkBtpHI4jZ9_FdQQBDcxL5fxqBngYcg50tl36JwtMTGqV-slMtscmqfg6xQrr_Xxni729W-o21sei9OAanCe1950VvRaPbkarmCIK93m4y5BD5Qebu2_buegL1bdIipXhr6bjSoBHd9spzMNERNB4VBiZA5xY1wX2X4tnxgPFFsIMpFeK_XgEsJ7aBhBRvMgfgrLkkaGg8ElInIIc6CLn4bRrizGQD4FLIB0kuP54n9LAqmjlPQ2WS27_u6xzA5t_WxLPrItuFLGbhSnWUvaGOwKCF3pqP0B-9tJhVBarVmZBx-eGkiaA-u3B577p-SldzIgdCiXp6Z-m3eN-_S54mJCUEeARMwHx27sxJU9DtVbLWyty_CgsuYOqOHgCdcaWPku6kDhs9dO4NtvKBhAkRqueh9y3tqIx7lt_GnJ4gwhJCMqyAemeyqP4L57s4qIb-d8atSvGX9eGIlwYsPL1RNFt_cC5vqHsx1rxB6NYI4aeXilfeZkKHsWuO-tbBvjpQhYgOHZOoQhLtpUPN-6j23K3tQOvRSbETcc6Ii2nuj0vJxJp6a2A_an_xfJzCk88-0jvDM3F14Z7y1X79L9uPNSAqfsy7unukdg5ZcoptYIYRZdOXTKmlVc2lMdjYHvqek7Qr90R325ysupxpGJQ40K4-YSSD1aL9F8Qt4bHzk-3i6JFVnkZ8qhB-5D9DN8eo7INAsgkpn47hZxAD9JNTl4aXTAEDPC8XXx8e0lkDzGC20b73JN1U_NqbDS20CKkold2dc4nlHzC5QmlIdAfl7vU--z_M5IqVeq8ziHd1ZT7AMJyto6ZB10erynnJhVChOa8LsdbIJ5yOYWj_pkwUXXGmpVIioLD0WgGO5dpBUL6C2x_XRX30VN5YHjwrtBp-NUXslZpEwg5vOiakZkU_-RCgZhp19o8VAP5HyFhszhdq5lfhEx1AZDVruGaXuPsEy--bgLs-FicbhDnon-17BgpztAeDv-hyI2xLzIHhaLetr9o0nYUL5L11Ycr7O9g1bCFVJ96NjwPiIiwamksfHceChDt7ifnMpSIehgl1Ldkyh2rreJBLWhMlY-us3qR5L_7LD3w92weQUhOl8_jBAoLSldzjauxysvm9wUgQEJlhYvoChAqT7vyGRxNUJah6wRemr4FIzVWepy_wdX-EC9OpazZ6wAAAAAAAAAAAAAAAAAHFBwiKS03Pg";
+
+    fn make_cloud_alice_record(
+        key_id: &str,
+        rev: u64,
+        real_name: &str,
+        password: &str,
+        sig_b64: &str,
+        include_privileged: bool,
+    ) -> SignedHomedRecord {
+        let phc = kernel::accounts::hash_password(password, [0x33u8; 16]);
+        let priv_sec = HomedPrivileged {
+            hashed_password: vec![phc],
+        };
+        let priv_hash = image::digest(&abi::homed::encode_homed_privileged(&priv_sec).unwrap());
+        let record = HomedRecord {
+            format: HOMED_RECORD_FORMAT.to_string(),
+            version: HOMED_RECORD_VERSION,
+            user_name: "cloudalice".to_string(),
+            uid: HOMED_UID_MIN,
+            gid: HOMED_UID_MIN,
+            real_name: real_name.to_string(),
+            home_directory: "/home/cloudalice".to_string(),
+            shell: "/bin/sh".to_string(),
+            member_of: vec!["wheel".to_string()],
+            environment: Vec::new(),
+            quota_bytes: None,
+            storage: HomedStorage::CowfsCloud {
+                volume_id: "home:cloudalice".to_string(),
+                tenant: Some("tenant-test".to_string()),
+            },
+            pqc_pubkey_b64: None,
+            privileged_hash_sha384: priv_hash,
+            revision: rev,
+            last_change_usec: 1_735_000_000_000_000 + rev,
+        };
+        SignedHomedRecord {
+            record,
+            signature: HomedSignature {
+                alg: HOMED_SIG_ALG_ML_DSA_87.to_string(),
+                signer_key_id: key_id.to_string(),
+                sig_b64: sig_b64.to_string(),
+            },
+            privileged: include_privileged.then_some(priv_sec),
+        }
+    }
+
+    fn make_test_signer(seed: &[u8; image::ML_DSA_87_SEED_LEN]) -> (String, Vec<u8>) {
+        let pk = image::mldsa87_public_key_from_seed(seed);
+        let key_id = image::key_id_hex(HOMED_SIG_ALG_ML_DSA_87, &pk);
+        let signer = HomedSignerKey {
+            key_id: key_id.clone(),
+            alg: HOMED_SIG_ALG_ML_DSA_87.to_string(),
+            public_key_b64: image::b64url_encode(&pk),
+            label: Some("r3-test-signer".to_string()),
+            revoked: false,
+        };
+        (key_id, serde_json::to_vec(&signer).unwrap())
+    }
+
+    #[test]
+    fn r2_b2_flush_ordered_luks2_io_enforces_bounds_and_flush_barriers() {
+        let mut io = FlushOrderedLuks2Io::new(vec![0u8; 128], 64).unwrap();
+        io.seek(SeekFrom::Start(0)).unwrap();
+        io.write_all(b"hdr0-data").unwrap();
+        io.flush().unwrap();
+        io.seek(SeekFrom::Start(32)).unwrap();
+        io.write_all(b"hdr1-data").unwrap();
+        io.flush().unwrap();
+        assert_eq!(io.batch_count(), 2);
+
+        // Attempting to write past `max_write_offset` (`64`, e.g. into `>= data_offset`) fails closed!
+        io.seek(SeekFrom::Start(60)).unwrap();
+        let err = io.write_all(b"overflow!").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn r2_m15_zeroizing_value_clears_nested_strings() {
+        let mut val = json!({
+            "user_name": "alice",
+            "old_passphrase": "secret-old-password",
+            "nested": ["secret-new-password", {"k": "inner-secret"}]
+        });
+        zeroize_json_value(&mut val);
+        assert_eq!(val, Value::Null);
+    }
+
+    #[test]
+    fn r2_h11_cloud_public_record_persists_across_restart_and_remove_validates_paths_first() {
+        let kernel = Kernel::new("boot-r2-h11", "inst-r2-h11").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let seed = [0x44u8; image::ML_DSA_87_SEED_LEN];
+        let (key_id, signer_json) = make_test_signer(&seed);
+        let signed = make_cloud_alice_record(
+            &key_id,
+            1,
+            "Cloud Alice",
+            "old-pw",
+            CLOUD_ALICE_R1_SIG_B64,
+            true,
+        );
+
+        vfs::now_or_never(async {
+            for d in ["/var", "/var/lib", "/var/lib/os", "/home"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            {
+                let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+                homed_state
+                    .borrow_mut()
+                    .load_pinned_signers(None, &[signer_json], &[])
+                    .unwrap();
+            }
+
+            // Persist secret-free cloud metadata to `/var/lib/os/homed-cloud/cloudalice.record.json`.
+            persist_cloud_public_record(&vfs, &signed).await.unwrap();
+            let rec_path = canonical_cloud_record_path("cloudalice");
+            let (raw, st) = read_file_capped_nofollow(&vfs, &rec_path, MAX_HOMED_RECORD_JSON_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(st.mode & 0o777, 0o644);
+            let raw_text = String::from_utf8(raw).unwrap();
+            assert!(
+                !raw_text.contains("$argon2id$"),
+                "persisted record must be secret-free"
+            );
+
+            // Simulate runtime restart: in-memory `cloud_public_records` is completely empty!
+            let signers = kernel.vfs_rt.borrow().homed_state.borrow().signers.clone();
+            let loaded = load_cloud_public_record(&vfs, &signers, "cloudalice")
+                .await
+                .unwrap()
+                .expect("cloud record must be rediscovered from disk after restart");
+            assert_eq!(loaded.record.user_name, "cloudalice");
+            assert_eq!(loaded.record.uid, HOMED_UID_MIN);
+            assert!(loaded.privileged.is_none());
+
+            let scanned = scan_inactive_cloud_homes(
+                &vfs,
+                &signers,
+                &kernel.vfs_rt.borrow().homed_state.borrow().registry,
+            )
+            .await;
+            assert_eq!(scanned.len(), 1);
+            assert_eq!(scanned[0].0, "cloudalice");
+
+            // Populate in-memory map AND inject a symlink at `/home/cloudalice.home`: `HOMED_IOC_REMOVE`
+            // MUST fail with `ELOOP` BEFORE erasing `cloud_public_records`!
+            kernel
+                .vfs_rt
+                .borrow()
+                .homed_state
+                .borrow_mut()
+                .cloud_public_records
+                .insert("cloudalice".to_string(), signed.without_privileged());
+            vfs.symlinkat(
+                INIT,
+                "/etc/passwd",
+                StartAnchor::Root,
+                "/home/cloudalice.home",
+            )
+            .await
+            .unwrap();
+            let ctl_fd = vfs
+                .openat(INIT, StartAnchor::Root, HOMED_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let rm_err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_REMOVE,
+                    json!({ "user_name": "cloudalice", "purge_storage": false }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(rm_err.errno, Errno::ELOOP);
+            assert!(
+                kernel
+                    .vfs_rt
+                    .borrow()
+                    .homed_state
+                    .borrow()
+                    .cloud_public_records
+                    .contains_key("cloudalice"),
+                "R2-H11: failed path check on REMOVE must NOT erase in-memory cloud record"
+            );
+
+            // Clean up symlink; valid `HOMED_IOC_REMOVE` now removes both disk metadata & map entry!
+            vfs.unlinkat(INIT, StartAnchor::Root, "/home/cloudalice.home", false)
+                .await
+                .unwrap();
+            kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_REMOVE,
+                    json!({ "user_name": "cloudalice", "purge_storage": false }),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !kernel
+                    .vfs_rt
+                    .borrow()
+                    .homed_state
+                    .borrow()
+                    .cloud_public_records
+                    .contains_key("cloudalice")
+            );
+            assert_eq!(
+                vfs.statat(INIT, StartAnchor::Root, &rec_path, false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            let _ = vfs.close(INIT, ctl_fd).await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_h7_passwd_and_update_revoke_sudo_timestamps_even_when_userdb_projection_fails() {
+        let kernel = Kernel::new("boot-r2-h7", "inst-r2-h7").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let seed = [0x44u8; image::ML_DSA_87_SEED_LEN];
+        let (key_id, signer_json) = make_test_signer(&seed);
+        let r1 = make_cloud_alice_record(
+            &key_id,
+            1,
+            "Cloud Alice",
+            "old-pw",
+            CLOUD_ALICE_R1_SIG_B64,
+            true,
+        );
+        let r2 = make_cloud_alice_record(
+            &key_id,
+            2,
+            "Cloud Alice",
+            "new-pw",
+            CLOUD_ALICE_R2_SIG_B64,
+            true,
+        );
+        let r3 = make_cloud_alice_record(
+            &key_id,
+            3,
+            "Cloud Alice Updated",
+            "new-pw",
+            CLOUD_ALICE_R3_SIG_B64,
+            false,
+        );
+
+        vfs::now_or_never(async {
+            for d in ["/var", "/var/lib", "/var/lib/os", "/home", "/run", "/run/systemd"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            // Block `/run/systemd/userdb` with a regular file so `sync_userdb_projection` fails with `ENOTDIR`!
+            let blocker = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    HOMED_USERDB_DIR,
+                    abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            let _ = vfs.close(INIT, blocker).await;
+
+            // Install an active in-memory home mount (`ActiveHomedFs::Mem`) with `~/.identity` at r1.
+            let mem_home = Rc::new(vfs::memfs::MemFs::new(
+                abi::fs::FsId("mem-h7".into()),
+                77,
+                HOMED_UID_MIN,
+                HOMED_UID_MIN,
+                0o700,
+                Box::new(|| (1, 0)),
+            ));
+            write_identity_in_fs(&*mem_home, &r1).await.unwrap();
+            let backing = Rc::new(MountBacking::new(
+                Rc::clone(&mem_home) as Rc<dyn Filesystem>,
+                FsType::TmpFs,
+            ));
+            {
+                let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+                let mut st = homed_state.borrow_mut();
+                st.load_pinned_signers(None, &[signer_json], &[]).unwrap();
+                st.registry
+                    .register_active(r1.clone(), &[], &[], "/home/cloudalice")
+                    .unwrap();
+                st.active_mounts.insert(
+                    "cloudalice".to_string(),
+                    ActiveHomedMount {
+                        mount_point: "/home/cloudalice".to_string(),
+                        mount_id: MountId(999),
+                        backing,
+                        mapper_name: None,
+                        fs: ActiveHomedFs::Mem { fs: mem_home },
+                    },
+                );
+            }
+
+            // 1. PASSWD: Plant an active sudo timestamp for `HOMED_UID_MIN`!
+            kernel
+                .state
+                .borrow_mut()
+                .sudo_timestamps
+                .insert((HOMED_UID_MIN, 0), u64::MAX);
+
+            let ctl_fd = vfs
+                .openat(INIT, StartAnchor::Root, HOMED_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_PASSWD,
+                    serde_json::to_value(HomedPasswdReq {
+                        user_name: "cloudalice".to_string(),
+                        old_passphrase: "old-pw".to_string(),
+                        new_passphrase: "new-pw".to_string(),
+                        signed_record: r2,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("blocked userdb dir must return ENOTDIR");
+            assert_eq!(err.errno, Errno::ENOTDIR);
+
+            // R2-H7: Disk commit succeeded, so `sudo_timestamps` MUST ALREADY be revoked and
+            // `registry` MUST reflect the rotated credential even though projection errored!
+            assert!(
+                !kernel
+                    .state
+                    .borrow()
+                    .sudo_timestamps
+                    .keys()
+                    .any(|(u, _)| *u == HOMED_UID_MIN),
+                "R2-H7: PASSWD must revoke sudo_timestamps BEFORE propagating userdb projection error"
+            );
+            assert_eq!(
+                kernel
+                    .vfs_rt
+                    .borrow()
+                    .homed_state
+                    .borrow()
+                    .registry
+                    .authenticate_password("cloudalice", b"new-pw"),
+                Ok(true)
+            );
+
+            // 2. UPDATE: Re-plant sudo timestamp, run metadata update rev 3 -> userdb projection
+            //    still fails with `ENOTDIR`, yet sudo timestamp MUST ALREADY be revoked and
+            //    `registry` MUST reflect `real_name == "Cloud Alice Updated"`!
+            kernel
+                .state
+                .borrow_mut()
+                .sudo_timestamps
+                .insert((HOMED_UID_MIN, 1), u64::MAX);
+            let upd_err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_UPDATE,
+                    serde_json::to_value(HomedUpdateReq { signed_record: r3 }).unwrap(),
+                )
+                .await
+                .expect_err("blocked userdb dir must return ENOTDIR on UPDATE");
+            assert_eq!(upd_err.errno, Errno::ENOTDIR);
+            assert!(
+                !kernel
+                    .state
+                    .borrow()
+                    .sudo_timestamps
+                    .keys()
+                    .any(|(u, _)| *u == HOMED_UID_MIN),
+                "R2-H7: UPDATE must revoke sudo_timestamps BEFORE propagating userdb projection error"
+            );
+            assert_eq!(
+                kernel
+                    .vfs_rt
+                    .borrow()
+                    .homed_state
+                    .borrow()
+                    .registry
+                    .get_by_name("cloudalice")
+                    .unwrap()
+                    .record()
+                    .real_name,
+                "Cloud Alice Updated"
+            );
+            let _ = vfs.close(INIT, ctl_fd).await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_h6_deactivate_rechecks_namespaces_after_commit_and_rejects_lingering_backing_ref() {
+        let kernel = Kernel::new("boot-r2-h6-homed", "inst-r2-h6-homed").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let dm_reg = Arc::clone(&kernel.vfs_rt.borrow().dm_reg);
+        let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+        let seed = [0x44u8; image::ML_DSA_87_SEED_LEN];
+        let (key_id, _signer_json) = make_test_signer(&seed);
+        let r1 = make_cloud_alice_record(
+            &key_id,
+            1,
+            "Cloud Alice",
+            "old-pw",
+            CLOUD_ALICE_R1_SIG_B64,
+            true,
+        );
+
+        vfs::now_or_never(async {
+            for d in ["/home", "/home/cloudalice", "/run", "/run/systemd"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            let mem_home = Rc::new(vfs::memfs::MemFs::new(
+                abi::fs::FsId("mem-h6".into()),
+                88,
+                HOMED_UID_MIN,
+                HOMED_UID_MIN,
+                0o700,
+                Box::new(|| (1, 0)),
+            ));
+            let backing = Rc::new(MountBacking::new(
+                Rc::clone(&mem_home) as Rc<dyn Filesystem>,
+                FsType::TmpFs,
+            ));
+            let sys_ns = vfs.system_namespace();
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let sys_mid = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&backing),
+                    None,
+                    "mem-h6",
+                    "/home/cloudalice",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            // Clone an untracked session namespace inheriting `/home/cloudalice` (simulating a
+            // concurrent `session_begin` cloning `sys_ns` across the deactivation await!).
+            let (cloned_ns, _) = vfs.clone_namespace(&sys_ns);
+            {
+                let mut st = homed_state.borrow_mut();
+                st.registry
+                    .register_active(r1, &[], &[], "/home/cloudalice")
+                    .unwrap();
+                st.active_mounts.insert(
+                    "cloudalice".to_string(),
+                    ActiveHomedMount {
+                        mount_point: "/home/cloudalice".to_string(),
+                        mount_id: sys_mid,
+                        backing: Rc::clone(&backing),
+                        mapper_name: None,
+                        fs: ActiveHomedFs::Mem { fs: mem_home },
+                    },
+                );
+            }
+            drop(backing);
+
+            // 1. If `collect_extra_nss` omits `cloned_ns`, `Rc::strong_count > 1` catches the
+            //    lingering mount BEFORE `close_clean()`, rolls back `sys_ns`, and returns `EBUSY`!
+            let err = match deactivate_homed_user_dynamic(
+                &vfs,
+                &dm_reg,
+                &homed_state,
+                Vec::new,
+                |_| false,
+                "cloudalice",
+            )
+            .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("lingering untracked namespace mount must fail with EBUSY"),
+            };
+            assert_eq!(err.errno, Errno::EBUSY);
+            assert!(homed_state.borrow().active_mounts.contains_key("cloudalice"));
+
+            // 2. When `collect_extra_nss` returns `cloned_ns`, BOTH `sys_ns` and `cloned_ns` are
+            //    unmounted atomically and deactivation succeeds cleanly!
+            let (uid, resp, _) = deactivate_homed_user_dynamic(
+                &vfs,
+                &dm_reg,
+                &homed_state,
+                || vec![Rc::clone(&cloned_ns)],
+                |_| false,
+                "cloudalice",
+            )
+            .await
+            .unwrap();
+            assert_eq!(uid, HOMED_UID_MIN);
+            assert!(resp.deactivated);
+            assert!(!homed_state.borrow().active_mounts.contains_key("cloudalice"));
+        })
+        .unwrap();
+    }
 }

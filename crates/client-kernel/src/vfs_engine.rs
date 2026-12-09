@@ -204,14 +204,22 @@ pub(crate) fn json_to_js(val: &Value) -> Result<JsValue, JsValue> {
 }
 
 fn js_now_timespec() -> (u64, u32) {
-    let ms = js_sys::Date::now();
-    if !ms.is_finite() || ms <= 0.0 {
-        return (0, 0);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ts = crate::cowfs_bridge::now_timespec();
+        (ts.sec, ts.nsec)
     }
-    let whole_ms = ms.trunc() as u64;
-    let sub_ns = ((ms.fract() * 1_000_000.0).round() as u64).min(999_999);
-    let total_ns = whole_ms.saturating_mul(1_000_000).saturating_add(sub_ns);
-    (total_ns / 1_000_000_000, (total_ns % 1_000_000_000) as u32)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ms = js_sys::Date::now();
+        if !ms.is_finite() || ms <= 0.0 {
+            return (0, 0);
+        }
+        let whole_ms = ms.trunc() as u64;
+        let sub_ns = ((ms.fract() * 1_000_000.0).round() as u64).min(999_999);
+        let total_ns = whole_ms.saturating_mul(1_000_000).saturating_add(sub_ns);
+        (total_ns / 1_000_000_000, (total_ns % 1_000_000_000) as u32)
+    }
 }
 
 fn parse_anchor(anchor_kfd: i32) -> vfs::Result<StartAnchor> {
@@ -257,6 +265,11 @@ fn parse_mount_flags_js(val: &JsValue) -> Result<u64, JsValue> {
 }
 
 fn emit_mounts_changed(session_id: &str, generation: u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (session_id, generation);
+    }
+    #[cfg(target_arch = "wasm32")]
     if let Ok((global, cb)) = installed("onKernelMountsChanged") {
         let payload = js_sys::Object::new();
         let _ = js_sys::Reflect::set(
@@ -4698,25 +4711,21 @@ impl Kernel {
         Ok(())
     }
 
-    /// Derive or resume a private `MountNamespace` for login session `session_id`.
-    pub async fn session_begin(
+    pub(crate) async fn session_begin_core(
         &self,
         session_id: String,
         uid: u32,
         gid: u32,
         groups: Vec<u32>,
-    ) -> Result<JsValue, JsValue> {
+    ) -> Result<(u64, u64), Errno> {
         if session_id.trim().is_empty() {
-            return Err(vfs_js_err(Errno::EINVAL, "session_id is required"));
+            return Err(Errno::EINVAL);
         }
         let existing_ns = {
             let mut rt = self.vfs_rt.borrow_mut();
             let ns_opt = if let Some(existing) = rt.sessions.get_mut(&session_id) {
                 if existing.uid != uid {
-                    return Err(vfs_js_err(
-                        Errno::EACCES,
-                        "session_id is already bound to a different uid",
-                    ));
+                    return Err(Errno::EACCES);
                 }
                 existing.gid = gid;
                 existing.groups = groups.iter().copied().collect();
@@ -4738,7 +4747,7 @@ impl Kernel {
             let vfs = self.vfs_rt.borrow().vfs.clone();
             Self::ensure_user_runtime_dir(&vfs, uid, gid).await;
             let _ = self.ensure_cloud_fs_mounted_on(&existing_mnt_ns).await;
-            return json_to_js(&json!({ "nsId": ns_id, "generation": generation }));
+            return Ok((ns_id, generation));
         }
 
         let (vfs, tmp_ids) = {
@@ -4797,8 +4806,7 @@ impl Kernel {
                 mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
                 None,
             )
-            .await
-            .map_err(map_errno)?;
+            .await?;
         }
 
         let _ = self.ensure_cloud_fs_mounted_on(&sess_ns).await;
@@ -4809,7 +4817,7 @@ impl Kernel {
         let mut group_set: BTreeSet<u32> = groups.into_iter().collect();
         group_set.insert(gid);
         if self.vfs_rt.borrow().guest_page.is_some() {
-            self.session_end(String::new()).await?;
+            self.session_end_core(String::new()).await;
         }
         {
             let mut rt = self.vfs_rt.borrow_mut();
@@ -4839,15 +4847,10 @@ impl Kernel {
         // Re-check in case `cloud_sign_in` finished while awaiting `session_end` above.
         let _ = self.ensure_cloud_fs_mounted_on(&sess_ns).await;
         emit_mounts_changed(&session_id, 1);
-        json_to_js(&json!({ "nsId": ns_id, "generation": 1u64 }))
+        Ok((ns_id, 1u64))
     }
 
-    pub fn set_active_session(&self, session_id: Option<String>) {
-        self.vfs_rt.borrow_mut().active_session_id = session_id.filter(|s| !s.is_empty());
-    }
-
-    /// Tear down login session `session_id` and detach all its user mounts cleanly.
-    pub async fn session_end(&self, session_id: String) -> Result<(), JsValue> {
+    pub(crate) async fn session_end_core(&self, session_id: String) {
         let vfs = self.vfs_rt.borrow().vfs.clone();
         let removed = {
             let mut rt = self.vfs_rt.borrow_mut();
@@ -4872,7 +4875,7 @@ impl Kernel {
             let _ = file.close().await;
         }
         let Some(mut sess) = removed.0 else {
-            return Ok(());
+            return;
         };
         if let Some(pid) = sess.page_proxy {
             let _ = self.exit(pid, 0, None, "mount-page").await;
@@ -4911,6 +4914,36 @@ impl Kernel {
         }
         drain_releases(&vfs);
         emit_mounts_changed(&session_id, 0);
+    }
+
+    /// Derive or resume a private `MountNamespace` for login session `session_id`.
+    pub async fn session_begin(
+        &self,
+        session_id: String,
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+    ) -> Result<JsValue, JsValue> {
+        let (ns_id, generation) = self
+            .session_begin_core(session_id, uid, gid, groups)
+            .await
+            .map_err(|e| match e {
+                Errno::EINVAL => vfs_js_err(Errno::EINVAL, "session_id is required"),
+                Errno::EACCES => {
+                    vfs_js_err(Errno::EACCES, "session_id is already bound to a different uid")
+                }
+                other => map_errno(other),
+            })?;
+        json_to_js(&json!({ "nsId": ns_id, "generation": generation }))
+    }
+
+    pub fn set_active_session(&self, session_id: Option<String>) {
+        self.vfs_rt.borrow_mut().active_session_id = session_id.filter(|s| !s.is_empty());
+    }
+
+    /// Tear down login session `session_id` and detach all its user mounts cleanly.
+    pub async fn session_end(&self, session_id: String) -> Result<(), JsValue> {
+        self.session_end_core(session_id).await;
         Ok(())
     }
 
@@ -7563,13 +7596,15 @@ impl Kernel {
         })
         .await
         .map_err(map_errno)?;
-        // `WEB-R3-P1-02`: transition `boot_stage` from `Stage1` -> `Stage2` strictly when PID 1
-        // completes the real `switch_root` root pivot (`MS_MOVE` onto `"/"`).
+        // `WEB-R3-P1-02` + `R2-H4`: transition `boot_stage` from `Stage1` -> `Stage2` strictly
+        // AFTER PID 1 completes the real `switch_root` root pivot (`MS_MOVE` onto `"/"`) AND any
+        // mandatory Stage 2 extension auto-merge succeeds!
+        let mut publish_stage2 = false;
         let mut trigger_stage2_ext_merge = false;
         if move_onto_root {
-            let mut rt = self.vfs_rt.borrow_mut();
+            let rt = self.vfs_rt.borrow();
             if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
-                rt.boot_stage = crate::boot_stage::BootStage::Stage2;
+                publish_stage2 = true;
                 let root_id = rt.vfs.system_namespace().borrow().root_mount_id();
                 let var_mounted = rt
                     .vfs
@@ -7582,7 +7617,7 @@ impl Kernel {
                             p.parent_pin.id() == root_id && p.mp_name.as_deref() == Some("var")
                         })
                     });
-                if var_mounted && !rt.ext_state.borrow().stage2_merged {
+                if var_mounted && !rt.ext_state.borrow().stage2_auto_merge_complete() {
                     trigger_stage2_ext_merge = true;
                 }
             }
@@ -7590,7 +7625,12 @@ impl Kernel {
             && remount_target.is_none()
             && target_is_var
             && self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage2
-            && !self.vfs_rt.borrow().ext_state.borrow().stage2_merged
+            && !self
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow()
+                .stage2_auto_merge_complete()
         {
             trigger_stage2_ext_merge = true;
         }
@@ -7604,10 +7644,13 @@ impl Kernel {
                 .boot_trust
                 .clone()
                 .or_else(crate::current_boot_trust);
-            // Phase 4 R2 (`H3`): Propagate mandatory `os.sysext=` / `os.confext=` selector errors fail-closed!
-            let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions(
+            let extra_nss = self.collect_extra_namespaces(&vfs_ref);
+            // Phase 4 R2/R3 (`H3`/`R2-H4`): Propagate mandatory `os.sysext=` / `os.confext=`
+            // selector errors fail-closed BEFORE publishing `BootStage::Stage2`!
+            let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions_in_namespaces(
                 &vfs_ref,
                 &ext_state,
+                &extra_nss,
                 boot_trust,
                 crate::now_secs(),
             )
@@ -7615,6 +7658,13 @@ impl Kernel {
             .map_err(|e| map_errno(e.errno))?;
             if !ext_warnings.is_empty() {
                 self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
+            }
+            self.notify_namespaces_changed(&vfs_ref, &extra_nss);
+        }
+        if publish_stage2 {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
+                rt.boot_stage = crate::boot_stage::BootStage::Stage2;
             }
         }
         if let Some(ref target) = remount_target {

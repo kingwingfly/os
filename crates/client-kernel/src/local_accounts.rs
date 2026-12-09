@@ -1418,22 +1418,16 @@ fn authenticate_desktop(
             .map(|_| ())
             .map_err(|_| denied());
     }
-    if same_uid && password.is_empty() && row.password_hash.is_empty() {
-        let aging = row.aging();
-        let today = now / 86_400;
-        if (now == 0 && aging.has_day_based_expiry())
-            || aging.is_account_expired(today)
-            || aging.is_password_expired(today)
-        {
-            return Err(denied());
+    // R2-M14: Never accept an empty password for non-root static accounts (even on `same_uid`
+    // unlock); require an explicit active password hash in `/etc/shadow`.
+    if row.locked || row.password_hash.is_empty() {
+        if !same_uid {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!("Set an active password with passwd {user}."),
+            ));
         }
-        return Ok(());
-    }
-    if !same_uid && (row.locked || row.password_hash.is_empty()) {
-        return Err(Error::because(
-            Errno::EACCES,
-            format!("Set an active password with passwd {user}."),
-        ));
+        return Err(denied());
     }
     LocalAccountStore::new()
         .authenticate_at(snap, user, password, now)
@@ -4662,12 +4656,19 @@ mod tests {
             )
             .await
             .unwrap();
-            local_unlock_verify_vfs(&vfs, 1000, "user", "")
-                .await
-                .unwrap();
-            local_switch_desktop_user_on(&host, &vfs, "user", "")
-                .await
-                .unwrap();
+            // R2-M14: Non-root static accounts with empty shadow hashes MUST NOT unlock or switch
+            // with an empty password (even on `same_uid`).
+            assert_eq!(
+                local_unlock_verify_vfs(&vfs, 1000, "user", "").await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                local_switch_desktop_user_on(&host, &vfs, "user", "")
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
             assert_eq!(
                 local_unlock_verify_vfs(&vfs, 1000, "user", "wrong").await,
                 Err(Errno::EACCES)

@@ -1576,14 +1576,18 @@ pub async fn discover_esp_homed_signer_pins_with_bytes_fs<F: Filesystem + ?Sized
 
 /// Read optional root-only Stage 0 ESP `/boot/publisher-pins.json` directly from the opened ESP,
 /// enforcing regular root-owned file (`uid == 0`, no group/world write `(mode & 0o022) == 0`,
-/// no symlinks) and returning `(pins, Some(sha384))` when present (`H5`).
+/// no symlinks) and returning `(pins, EspPinBootState::Present(sha384))` when present or
+/// `(Vec::new(), EspPinBootState::Absent)` on `ENOENT` (`R2-H3`).
 pub async fn read_esp_publisher_pins_with_digest_fs<F: Filesystem + ?Sized>(
     esp: &F,
-) -> vfs::Result<(Vec<image::PublisherPin>, Option<String>)> {
+) -> vfs::Result<(Vec<image::PublisherPin>, crate::ext_bridge::EspPinBootState)> {
+    use sha2::{Digest as _, Sha384};
     let cred = Cred::root();
     let entry = match esp.lookup(&cred, &esp.root(), "publisher-pins.json").await {
         Ok(e) => e,
-        Err(Errno::ENOENT) => return Ok((Vec::new(), None)),
+        Err(Errno::ENOENT) => {
+            return Ok((Vec::new(), crate::ext_bridge::EspPinBootState::Absent));
+        }
         Err(e) => return Err(e),
     };
     if entry.metadata.file_type == abi::fs::FileType::Symlink {
@@ -1604,9 +1608,9 @@ pub async fn read_esp_publisher_pins_with_digest_fs<F: Filesystem + ?Sized>(
         crate::ext_bridge::MAX_EXT_META_BYTES,
     )
     .await?;
-    let sha384 = image::digest(&raw);
+    let sha384: [u8; 48] = Sha384::digest(&raw).into();
     let pins = image::PublisherPin::parse_list(&raw).map_err(|_| Errno::EINVAL)?;
-    Ok((pins, Some(sha384)))
+    Ok((pins, crate::ext_bridge::EspPinBootState::Present(sha384)))
 }
 
 /// Read optional root-only Stage 0 ESP `/boot/publisher-pins.json` directly from the opened ESP.

@@ -1302,7 +1302,7 @@ struct PreparedEspPlan<H: HeadStore + 'static, P: PackStore + 'static> {
     extra_fs: Rc<MemFs>,
     esp_homed_keys: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
     esp_publisher_pins: Vec<image::PublisherPin>,
-    esp_publisher_pins_sha384: Option<String>,
+    esp_publisher_pins_state: crate::ext_bridge::EspPinBootState,
     effective_cmdline: String,
     oneshot_used: bool,
     version: String,
@@ -2488,7 +2488,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             };
         let homed_signer_pins: Vec<abi::boot::ExtraSidecarEntry> =
             esp_homed_keys.iter().map(|(pin, _)| pin.clone()).collect();
-        let (esp_publisher_pins, esp_publisher_pins_sha384) =
+        let (esp_publisher_pins, esp_publisher_pins_state) =
             match crate::linux_boot::read_esp_publisher_pins_with_digest_fs(&*esp.fs).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -2705,7 +2705,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             extra_fs,
             esp_homed_keys,
             esp_publisher_pins,
-            esp_publisher_pins_sha384,
+            esp_publisher_pins_state,
             effective_cmdline,
             oneshot_used: esp_state.oneshot_used,
             version,
@@ -2714,6 +2714,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             target_subvol,
             target_ro,
         };
+
+        // R2-B5: Enforce `Vfs` volatile-overlay allowance strictly from `LockedBootPolicy.volatile_mode`.
+        self.vfs
+            .set_volatile_overlay_allowed(esp_plan.locked_policy.volatile_mode);
 
         match resolved_root {
             RootSpec::Ephemeral => {
@@ -2984,30 +2988,52 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 };
 
                 // Phase 4 (#135) Greenfield cutover: reject any existing local root lacking the
-                // `"amutable-v1"` layout stamp + canonical `/etc` digest without mutating it!
+                // `"amutable-v1"` layout stamp + canonical `/etc` digest without mutating it, while
+                // keeping transient I/O errors strictly as `RecoveryReason::IoError` (`R2-B4`).
                 if !opened.newly_created
-                    && let Err(found_layout) =
+                    && let Err(layout_err) =
                         crate::cowfs_bridge::verify_amutable_root_layout(&opened.fs).await
                 {
                     let vol_id = opened.volume_uuid.clone();
                     let _ = opened.fs.close_clean().await;
                     drop(esp_plan.esp_dirty_guard);
                     let _ = esp_plan.esp.fs.close_clean().await;
-                    let msg = crate::cowfs_bridge::format_legacy_etc_message(
-                        &vol_id,
-                        found_layout.as_deref(),
-                    );
-                    return Ok(self
-                        .enter_recovery(
-                            RecoveryReason::AmutableLegacyEtcResetRequired {
-                                found_layout,
-                                expected_layout: abi::volume::AMUTABLE_LAYOUT_V1.to_string(),
-                            },
-                            Some(vol_id),
-                            Vec::new(),
-                            msg,
-                        )
-                        .await);
+                    return match layout_err {
+                        crate::cowfs_bridge::AmutableRootLayoutError::LegacyLayout(found_layout) => {
+                            let msg = crate::cowfs_bridge::format_legacy_etc_message(
+                                &vol_id,
+                                found_layout.as_deref(),
+                            );
+                            Ok(self
+                                .enter_recovery(
+                                    RecoveryReason::AmutableLegacyEtcResetRequired {
+                                        found_layout,
+                                        expected_layout: abi::volume::AMUTABLE_LAYOUT_V1
+                                            .to_string(),
+                                    },
+                                    Some(vol_id),
+                                    Vec::new(),
+                                    msg,
+                                )
+                                .await)
+                        }
+                        crate::cowfs_bridge::AmutableRootLayoutError::IoError { errno, detail } => {
+                            let msg = format!(
+                                "Failed to verify os-cowfs root layout for '{vol_id}': {detail}"
+                            );
+                            Ok(self
+                                .enter_recovery(
+                                    RecoveryReason::IoError {
+                                        errno: errno_name(errno),
+                                        detail,
+                                    },
+                                    Some(vol_id),
+                                    Vec::new(),
+                                    msg,
+                                )
+                                .await)
+                        }
+                    };
                 }
                 if let Some(ref report) = opened.fsck_report {
                     let report_bytes =
@@ -3178,17 +3204,22 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 .await?;
         if host_os_release.is_none()
             && (!plan.locked_policy.confext_selectors.is_empty()
+                || !plan.locked_policy.sysext_selectors.is_empty()
                 || !plan.locked_policy.extra_sidecars.is_empty())
         {
             return Err(abi::Error::because(
                 Errno::ENOENT,
-                "immutable host /etc/os-release missing; cannot verify early confexts or selectors",
+                "immutable host /etc/os-release missing; cannot verify early confexts or mandatory selectors",
             ));
         }
         let base_etc_layer =
-            crate::ext_bridge::lookup_base_dir_layer(Rc::clone(&root_fs), "etc").await;
+            crate::ext_bridge::lookup_base_dir_layer(Rc::clone(&root_fs), "etc")
+                .await
+                .map_err(|e| abi::Error::because(e, "lookup base /etc layer"))?;
         let base_opt_layer =
-            crate::ext_bridge::lookup_base_dir_layer(Rc::clone(&root_fs), "opt").await;
+            crate::ext_bridge::lookup_base_dir_layer(Rc::clone(&root_fs), "opt")
+                .await
+                .map_err(|e| abi::Error::because(e, "lookup base /opt layer"))?;
         let base_publisher_pins = match &base_etc_layer {
             Some(etc_layer) => crate::ext_bridge::read_base_publisher_pins(
                 &*etc_layer.fs,
@@ -3239,6 +3270,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // 4. Configure `ExtManagerState` and mount `/sysroot/etc` `OverlayFs` (`[early_confexts..., base_etc]`).
         let volatile = plan.locked_policy.volatile_mode;
+        self.vfs.set_volatile_overlay_allowed(volatile);
         {
             let mut ext = self.ext_state.borrow_mut();
             ext.configure_boot(
@@ -3249,7 +3281,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 boot_trust,
                 base_publisher_pins,
             );
-            ext.set_esp_publisher_pins_sha384(plan.esp_publisher_pins_sha384.clone());
+            ext.set_esp_publisher_pins_state(plan.esp_publisher_pins_state);
             if let Some(ref etc_l) = base_etc_layer {
                 ext.set_base_layer("/etc", etc_l.clone());
             }
@@ -3929,21 +3961,35 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 .await);
         }
 
-        if let Err(found_layout) =
+        // R2-B4: NEVER authorize `AmutableLegacyEtcResetRequired` when booting a snapshot!
+        // Deleting `volume_uuid` would destroy the healthy live parent root volume.
+        if let Err(layout_err) =
             crate::cowfs_bridge::verify_amutable_root_layout(&snap_fs).await
         {
             let _ = snap_fs.close_clean().await;
             drop(plan.esp_dirty_guard);
             let _ = plan.esp.fs.close_clean().await;
-            let msg = crate::cowfs_bridge::format_legacy_etc_message(
-                volume_uuid,
-                found_layout.as_deref(),
-            );
+            let (errno_str, detail, msg) = match layout_err {
+                crate::cowfs_bridge::AmutableRootLayoutError::LegacyLayout(found_layout) => {
+                    let detail = format!(
+                        "snapshot '{snapshot_name}' of volume '{volume_uuid}' is incompatible with '{}' layout (found {:?}); live parent root volume preserved",
+                        abi::volume::AMUTABLE_LAYOUT_V1,
+                        found_layout
+                    );
+                    ("EINVAL".to_string(), detail.clone(), detail)
+                }
+                crate::cowfs_bridge::AmutableRootLayoutError::IoError { errno, detail } => {
+                    let msg = format!(
+                        "failed to verify snapshot '{snapshot_name}' layout: {detail}"
+                    );
+                    (errno_name(errno), detail, msg)
+                }
+            };
             return Ok(self
                 .enter_recovery(
-                    RecoveryReason::AmutableLegacyEtcResetRequired {
-                        found_layout,
-                        expected_layout: abi::volume::AMUTABLE_LAYOUT_V1.to_string(),
+                    RecoveryReason::IoError {
+                        errno: errno_str,
+                        detail,
                     },
                     Some(volume_uuid.to_string()),
                     vec![snapshot_name.to_string()],
@@ -5047,18 +5093,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         if rec.volume_uuid.as_deref() != Some(volume_uuid) {
             return Err(Errno::EPERM);
         }
-        match self
+        // R2-M12: Repair the ESP BLS default entry BEFORE deleting the legacy root volume,
+        // propagating ESP repair errors cleanly and matching exact `root=` option tokens so
+        // unrelated boot options are preserved verbatim.
+        let esp_exists = match self
             .head_store
-            .delete_volume(&VolumeId(volume_uuid.to_string()))
+            .read_head(&VolumeId(abi::boot::ESP_VOLUME_ID.to_string()))
             .await
         {
-            Ok(()) | Err(Errno::ENOENT) => {}
+            Ok(_) => true,
+            Err(Errno::ENOENT) => false,
             Err(e) => return Err(e),
-        }
-        // Reset default ESP BLS entry back to `UUID=auto` if it pointed to the deleted legacy root.
-        if let Ok(version) =
-            abi::boot::boot_version_for_generation(self.boot_profile.generation.as_deref())
-            && let Ok(esp) = crate::linux_boot::open_or_create_esp_with_seed(
+        };
+        if esp_exists {
+            let version =
+                abi::boot::boot_version_for_generation(self.boot_profile.generation.as_deref())
+                    .map_err(|_| Errno::EINVAL)?;
+            let esp = crate::linux_boot::open_or_create_esp_with_seed(
                 Rc::clone(&self.head_store),
                 Rc::clone(&self.pack_store),
                 None,
@@ -5067,21 +5118,42 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .with_arena(ArenaConfig::fixed_32mib()),
                 self.release.esp_seed_artifacts(),
             )
-            .await
-        {
-            if !esp.read_only
-                && let Ok(esp_state) =
-                    crate::linux_boot::read_esp_boot_state(&esp.fs, None, false).await
-                && let Some(def) = esp_state
+            .await?;
+            let repair_res: vfs::Result<()> = async {
+                let esp_state = crate::linux_boot::read_esp_boot_state(&esp.fs, None, false)
+                    .await
+                    .map_err(|e| e.errno)?;
+                if let Some(def) = esp_state
                     .entries
                     .iter()
                     .find(|e| e.id == abi::boot::BOOT_DEFAULT_ENTRY_ID)
-                && def.options.iter().any(|o| o.contains(volume_uuid))
-            {
-                let fresh_entry = abi::boot::default_local_bls_entry(None, &version);
-                let _ = crate::linux_boot::save_esp_entry(&esp.fs, &fresh_entry, true).await;
+                    && let Some(repaired_options) =
+                        crate::cowfs_bridge::rewrite_bls_root_options_for_deleted_uuid(
+                            &def.options,
+                            volume_uuid,
+                        )
+                {
+                    if esp.read_only {
+                        return Err(Errno::EROFS);
+                    }
+                    let mut repaired = def.clone();
+                    repaired.options = repaired_options;
+                    crate::linux_boot::save_esp_entry(&esp.fs, &repaired, true).await?;
+                }
+                Ok(())
             }
-            let _ = esp.fs.close_clean().await;
+            .await;
+            let close_res = esp.fs.close_clean().await;
+            repair_res?;
+            close_res?;
+        }
+        match self
+            .head_store
+            .delete_volume(&VolumeId(volume_uuid.to_string()))
+            .await
+        {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(e) => return Err(e),
         }
         let writer_mode = match self.boot_profile.root {
             RootSpec::CowFs { writer_mode, .. } => writer_mode,

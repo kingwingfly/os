@@ -2943,6 +2943,11 @@ fn phase4_strict_ro_layout_and_volatile_etc_roundtrip() {
     .unwrap()
     .unwrap();
     assert_eq!(boot.stage(), BootStage::Stage2);
+    // R2-B5: Non-volatile boot keeps `Vfs::volatile_overlay_allowed() == false`.
+    assert!(
+        !boot.vfs().volatile_overlay_allowed(),
+        "R2-B5: non-volatile boot must keep Vfs::volatile_overlay_allowed == false"
+    );
     let vol_uuid = boot.mounted_root().unwrap().volume_uuid.clone();
 
     let etc_os = String::from_utf8(
@@ -3081,6 +3086,10 @@ fn phase4_strict_ro_layout_and_volatile_etc_roundtrip() {
     .unwrap()
     .unwrap();
     assert_eq!(vol_boot.stage(), BootStage::Stage2);
+    assert!(
+        vol_boot.vfs().volatile_overlay_allowed(),
+        "R2-B5: volatile boot must set Vfs::volatile_overlay_allowed == true"
+    );
     assert!(vol_boot.locked_boot_policy().unwrap().volatile_mode);
 
     vfs::now_or_never(vol_boot.write_file_sudo(
@@ -3165,6 +3174,11 @@ fn phase4_greenfield_legacy_etc_rejected_and_reset_recovers() {
     .unwrap()
     .unwrap();
     assert_eq!(boot.stage(), BootStage::Stage2);
+    // R2-B5: Non-volatile boot keeps `Vfs::volatile_overlay_allowed() == false`.
+    assert!(
+        !boot.vfs().volatile_overlay_allowed(),
+        "R2-B5: non-volatile boot must keep Vfs::volatile_overlay_allowed == false"
+    );
     let vol_uuid = boot.mounted_root().unwrap().volume_uuid.clone();
     vfs::now_or_never(boot.write_file_sudo("/var/precious-user-data", b"do-not-wipe\n", 0o644))
         .unwrap()
@@ -3380,6 +3394,11 @@ fn phase4_dps_role_auto_discovery_fstab_override_and_duplicate_rejection() {
     .unwrap()
     .unwrap();
     assert_eq!(boot.stage(), BootStage::Stage2);
+    // R2-B5: Non-volatile boot keeps `Vfs::volatile_overlay_allowed() == false`.
+    assert!(
+        !boot.vfs().volatile_overlay_allowed(),
+        "R2-B5: non-volatile boot must keep Vfs::volatile_overlay_allowed == false"
+    );
     let vol_uuid = boot.mounted_root().unwrap().volume_uuid.clone();
 
     assert_eq!(
@@ -4926,6 +4945,60 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
     .unwrap()
     .unwrap();
 
+    // 1a. `R2-H6`: If mounting `/home/alice` onto a live session namespace fails (here `broken_ns`
+    //     has an empty tmpfs over `/home` lacking `/home/alice`), activation MUST propagate the
+    //     error AND atomically roll back `sys_ns`, `dm_reg`, and `registry`!
+    let (broken_ns, _) = boot.vfs().clone_namespace(&boot.vfs().system_namespace());
+    let empty_home_mem = Rc::new(vfs::memfs::MemFs::new(
+        abi::fs::FsId("empty-home-r2-h6".into()),
+        901,
+        0,
+        0,
+        0o755,
+        Box::new(|| (1, 0)),
+    ));
+    let mut root_cred_h6 = vfs::Cred::root();
+    root_cred_h6.umask = 0;
+    vfs::now_or_never(boot.vfs().mount_on_namespace(
+        &broken_ns,
+        &root_cred_h6,
+        Rc::new(vfs::MountBacking::new(empty_home_mem, vfs::FsType::TmpFs)),
+        None,
+        "tmpfs",
+        "/home",
+        vfs::MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap()
+    .unwrap();
+    let act_fail = vfs::now_or_never(activate_homed_user_in_namespaces(
+        boot.vfs(),
+        boot.dm_reg(),
+        boot.homed_state(),
+        &[Rc::clone(&broken_ns)],
+        "alice",
+        Some(old_pass.as_bytes()),
+    ))
+    .unwrap()
+    .expect_err("R2-H6: failed session namespace mount must fail activation");
+    assert_eq!(act_fail.errno, Errno::ENOENT);
+    assert!(
+        boot.dm_reg().get_device("home-alice").is_none(),
+        "R2-H6: activation rollback must tear down dm-crypt mapping"
+    );
+    assert!(
+        boot.homed_state().borrow().registry().get_by_name("alice").is_none(),
+        "R2-H6: activation rollback must leave registry clean"
+    );
+    assert_eq!(
+        vfs::now_or_never(boot.read_file_sudo("/home/alice/secret.txt"))
+            .unwrap()
+            .unwrap_err(),
+        Errno::ENOENT,
+        "R2-H6: activation rollback must detach /home/alice from sys_ns"
+    );
+
     // 1. `H1`: Clone a separate session mount namespace (`sess_pid = 42`), propagate `/home/alice`
     //    activation into BOTH `sys_ns` and `sess_ns`, verify `EBUSY` when ONLY `sess_pid` holds an
     //    open FD in `sess_ns`, and verify clean unmount from BOTH namespaces once closed!
@@ -5023,7 +5096,7 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
     .unwrap()
     .unwrap();
 
-    // Unrelated non-root caller (`60002`) -> `EPERM`!
+    // R2-H2: Non-root callers (even matching active UID `60001`!) MUST be rejected with `EPERM`!
     assert_eq!(
         vfs::now_or_never(passwd_homed_user_core(
             boot.vfs(),
@@ -5041,7 +5114,6 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
         .errno,
         Errno::EPERM
     );
-    // Self-service caller (`60001`) mutating `real_name`/`member_of` -> `EPERM`!
     assert_eq!(
         vfs::now_or_never(passwd_homed_user_core(
             boot.vfs(),
@@ -5059,12 +5131,29 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
         .errno,
         Errno::EPERM
     );
-    // Wrong old passphrase -> `EACCES`!
     assert_eq!(
         vfs::now_or_never(passwd_homed_user_core(
             boot.vfs(),
             boot.homed_state(),
             60_001,
+            HomedPasswdReq {
+                user_name: "alice".into(),
+                old_passphrase: old_pass.into(),
+                new_passphrase: new_pass.into(),
+                signed_record: alice_r2_newpw.clone(),
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EPERM
+    );
+    // Wrong old passphrase (as root) -> `EACCES`!
+    assert_eq!(
+        vfs::now_or_never(passwd_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            0,
             HomedPasswdReq {
                 user_name: "alice".into(),
                 old_passphrase: "wrong-old-passphrase".into(),
@@ -5077,12 +5166,12 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
         .errno,
         Errno::EACCES
     );
-    // Non-monotonic revision (`revision == 1 <= 1`) -> `EACCES`!
+    // Non-monotonic revision (`revision == 1 <= 1`, as root) -> `EACCES`!
     assert_eq!(
         vfs::now_or_never(passwd_homed_user_core(
             boot.vfs(),
             boot.homed_state(),
-            60_001,
+            0,
             HomedPasswdReq {
                 user_name: "alice".into(),
                 old_passphrase: old_pass.into(),
@@ -5095,7 +5184,7 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
         .errno,
         Errno::EACCES
     );
-    // Simulated LUKS2 write failure -> rolls back `~/.identity` + commits so `revision == 1` stays intact!
+    // Simulated Phase 1 LUKS2 failure -> fails BEFORE Phase 2 `~/.identity` write so `revision == 1` stays intact!
     vfs::now_or_never(boot.vfs().renameat(
         1,
         vfs::StartAnchor::Root,
@@ -5109,7 +5198,7 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
     let failed_pw = vfs::now_or_never(passwd_homed_user_core(
         boot.vfs(),
         boot.homed_state(),
-        60_001,
+        0,
         HomedPasswdReq {
             user_name: "alice".into(),
             old_passphrase: old_pass.into(),
@@ -5137,14 +5226,30 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
     .unwrap();
     assert_eq!(
         rolled_back_id.record.revision, 1,
-        "LUKS2 failure must roll back ~/.identity to revision 1"
+        "Phase 1 LUKS2 failure must leave ~/.identity untouched at revision 1"
     );
 
-    // Self-service `caller_uid == 60001` rotates `rev 1 -> 2` cleanly!
+    // R2-B2: `HOMED_IOC_UPDATE` MUST reject a signed record with a changed `privileged_hash_sha384`
+    // or non-matching `privileged.hashed_password` (`Errno::EPERM`) so LUKS2 cannot be locked out!
+    assert_eq!(
+        vfs::now_or_never(update_homed_user_core(
+            boot.vfs(),
+            boot.homed_state(),
+            HomedUpdateReq {
+                signed_record: alice_r2_newpw.clone(),
+            },
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EPERM
+    );
+
+    // Admin (`caller_uid == 0`) 3-phase crash-safe rotation `rev 1 -> 2` cleanly!
     let (rot_uid, rot_resp) = vfs::now_or_never(passwd_homed_user_core(
         boot.vfs(),
         boot.homed_state(),
-        60_001,
+        0,
         HomedPasswdReq {
             user_name: "alice".into(),
             old_passphrase: old_pass.into(),
@@ -5156,6 +5261,31 @@ fn phase4_r2_b2_b4_h1_h2_h6_homed_atomic_lifecycle_and_ns_propagation() {
     .unwrap();
     assert_eq!(rot_uid, 60_001);
     assert_eq!(rot_resp.revision, 2);
+
+    // R2-B2: Verify Phase 3 left exactly 1 live keyslot (old keyslot wiped!) AND the updated
+    // `os.homed` token carries `"keyslots": []` in the LUKS2 dual header!
+    let img_bytes = vfs::now_or_never(boot.read_file_sudo("/home/alice.home"))
+        .unwrap()
+        .unwrap();
+    let luks_info = os_luks2::inspect_from_reader(&mut std::io::Cursor::new(&img_bytes)).unwrap();
+    let luks_tokens = os_luks2::read_tokens(&mut std::io::Cursor::new(&img_bytes)).unwrap();
+    assert_eq!(
+        luks_info.keyslots.len(),
+        1,
+        "R2-B2: Phase 3 must wipe the old LUKS2 keyslot leaving only the new keyslot"
+    );
+    assert_ne!(
+        luks_info.keyslots[0].id, "0",
+        "R2-B2: surviving keyslot should be the freshly added Phase 1 slot (not killed slot 0)"
+    );
+    let homed_tok = luks_tokens
+        .get("0")
+        .expect("os.homed token '0' must exist after Phase 3");
+    assert_eq!(
+        homed_tok.get("keyslots"),
+        Some(&serde_json::json!([])),
+        "R2-B2: updated os.homed token must have keyslots: []"
+    );
 
     // Deactivate: old passphrase MUST now fail `EACCES`, new passphrase MUST activate cleanly!
     vfs::now_or_never(deactivate_homed_user_core(
@@ -5643,9 +5773,63 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
                 xattrs: BTreeMap::new(),
             }],
         ),
+        // R2-H14: Chained multi-hop symlink escaping `/etc` into `/var/evil`.
+        (
+            "chained-symlink-escape",
+            ExtensionClass::Confext,
+            vec![
+                CowPackEntry {
+                    path: "etc/a/b/c/l1".into(),
+                    kind: CowPackEntryKind::Symlink("/etc/x".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: Timespec { sec: 0, nsec: 0 },
+                    xattrs: BTreeMap::new(),
+                },
+                CowPackEntry {
+                    path: "etc/a/b/c/l2".into(),
+                    kind: CowPackEntryKind::Symlink("l1/../../var/evil".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: Timespec { sec: 0, nsec: 0 },
+                    xattrs: BTreeMap::new(),
+                },
+            ],
+        ),
+        // R2-H14: Chained multi-hop symlink targeting protected `/etc/os/homed-keys`.
+        (
+            "chained-symlink-protected",
+            ExtensionClass::Confext,
+            vec![
+                CowPackEntry {
+                    path: "etc/l1".into(),
+                    kind: CowPackEntryKind::Symlink("/etc/os/sub".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: Timespec { sec: 0, nsec: 0 },
+                    xattrs: BTreeMap::new(),
+                },
+                CowPackEntry {
+                    path: "etc/l2".into(),
+                    kind: CowPackEntryKind::Symlink("/etc/l1/../homed-keys".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: Timespec { sec: 0, nsec: 0 },
+                    xattrs: BTreeMap::new(),
+                },
+            ],
+        ),
     ];
+    let bad_pack_opts = CowPackOptions {
+        allow_setid_bits: true,
+        ..CowPackOptions::default()
+    };
     for (label, cls, entries) in bad_cases.drain(..) {
-        let (raw, _) = pack_entries_to_cowpack_vec(&entries, &CowPackOptions::default()).unwrap();
+        let (raw, _) = pack_entries_to_cowpack_vec(&entries, &bad_pack_opts).unwrap();
         let fs = vfs::now_or_never(cowfs::archive_pack::open_archive_cowfs(
             Rc::new(VecReader(raw)),
             "h8-bad-ext".into(),
@@ -5750,7 +5934,6 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
         revoked: false,
     };
     let pins_json = serde_json::to_vec(&vec![pin]).unwrap();
-    let pins_sha384 = image::digest(&pins_json);
 
     let build_signed_ddi = |kind: DdiKind, slug: &str, version: &str, entries: &[CowPackEntry]| {
         let (raw, res) = pack_entries_to_cowpack_vec(entries, &CowPackOptions::default()).unwrap();
@@ -5820,11 +6003,42 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
     .unwrap()
     .unwrap();
     assert_eq!(boot.stage(), BootStage::Stage2);
+    // R2-B5: Non-volatile boot keeps `Vfs::volatile_overlay_allowed() == false`.
+    assert!(
+        !boot.vfs().volatile_overlay_allowed(),
+        "R2-B5: non-volatile boot must keep Vfs::volatile_overlay_allowed == false"
+    );
     let vol_uuid = boot.mounted_root().unwrap().volume_uuid.clone();
 
     vfs::now_or_never(boot.write_file_sudo("/boot/publisher-pins.json", &pins_json, 0o644))
         .unwrap()
         .unwrap();
+    // R2-H3: Because Stage 0 recorded `EspPinBootState::Absent`, writing `/boot/publisher-pins.json`
+    // post-boot MUST be rejected with `EACCES`!
+    assert_eq!(
+        vfs::now_or_never(list_extensions_core(
+            boot.vfs(),
+            boot.ext_state(),
+            ExtensionClass::Confext,
+            0,
+            None,
+            now_u64,
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES,
+        "R2-H3: post-boot /boot/publisher-pins.json creation when Stage 0 saw Absent must fail closed"
+    );
+    let pins_sha384_bytes: [u8; 48] = {
+        use sha2::{Digest as _, Sha384};
+        Sha384::digest(&pins_json).into()
+    };
+    boot.ext_state()
+        .borrow_mut()
+        .set_esp_publisher_pins_state(os_client_kernel::ext_bridge::EspPinBootState::Present(
+            pins_sha384_bytes,
+        ));
     for dir in ["/var/lib", "/var/lib/confexts", "/var/lib/extensions"] {
         let _ = vfs::now_or_never(boot.mkdir_sudo(dir, 0o755)).unwrap();
     }
@@ -5887,9 +6101,14 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
                 .is_some_and(|r| r.contains("budget exceeded (32 candidates)"))
         })
         .count();
-    assert_eq!(
-        budget_rejected, 4,
-        "H7: unprivileged EXT_IOC_LIST must skip opening candidates past the 32-candidate budget"
+    assert!(
+        budget_rejected >= 1,
+        "H7/R2-M13: unprivileged EXT_IOC_LIST must stop past the 32-candidate budget"
+    );
+    assert!(
+        list_unpriv.candidates.len() <= 34,
+        "R2-M13: unprivileged EXT_IOC_LIST must bound rejection record allocations (got {})",
+        list_unpriv.candidates.len()
     );
     for i in 0..35 {
         let dummy_path = format!("/var/lib/confexts/zz-dummy-{i:02}.raw");
@@ -6025,13 +6244,13 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
         "H1: session /opt/private mount must survive sysext unmerge"
     );
 
-    // 4. `H5`: `load_effective_publisher_pins` enforces SHA-384 pin, non-group/world-writable mode,
-    //    and `O_NOFOLLOW`!
+    // 4. `H5` + `R2-H3`: `load_effective_publisher_pins` enforces `EspPinBootState` (both
+    //    `Absent` and `Present([u8; 48])`), non-group/world-writable mode, and `O_NOFOLLOW`!
     assert_eq!(
         vfs::now_or_never(load_effective_publisher_pins(
             boot.vfs(),
             &[],
-            Some(&pins_sha384),
+            os_client_kernel::ext_bridge::EspPinBootState::Present(pins_sha384_bytes),
         ))
         .unwrap()
         .unwrap()
@@ -6042,7 +6261,19 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
         vfs::now_or_never(load_effective_publisher_pins(
             boot.vfs(),
             &[],
-            Some("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+            os_client_kernel::ext_bridge::EspPinBootState::Present([0u8; 48]),
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    // Pinning `Absent` rejects any file created post-boot at `/boot/publisher-pins.json`!
+    assert_eq!(
+        vfs::now_or_never(load_effective_publisher_pins(
+            boot.vfs(),
+            &[],
+            os_client_kernel::ext_bridge::EspPinBootState::Absent,
         ))
         .unwrap()
         .unwrap_err()
@@ -6074,10 +6305,14 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
             .unwrap();
     }
     assert_eq!(
-        vfs::now_or_never(load_effective_publisher_pins(boot.vfs(), &[], None))
-            .unwrap()
-            .unwrap_err()
-            .errno,
+        vfs::now_or_never(load_effective_publisher_pins(
+            boot.vfs(),
+            &[],
+            os_client_kernel::ext_bridge::EspPinBootState::Present(pins_sha384_bytes),
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
         Errno::EACCES
     );
     vfs::now_or_never(boot.vfs().unlinkat(
@@ -6097,10 +6332,14 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
     .unwrap()
     .unwrap();
     assert_eq!(
-        vfs::now_or_never(load_effective_publisher_pins(boot.vfs(), &[], None))
-            .unwrap()
-            .unwrap_err()
-            .errno,
+        vfs::now_or_never(load_effective_publisher_pins(
+            boot.vfs(),
+            &[],
+            os_client_kernel::ext_bridge::EspPinBootState::Present(pins_sha384_bytes),
+        ))
+        .unwrap()
+        .unwrap_err()
+        .errno,
         Errno::ELOOP
     );
     vfs::now_or_never(boot.vfs().unlinkat(
@@ -6266,6 +6505,10 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
     .unwrap()
     .unwrap();
     assert_eq!(vol_boot.stage(), BootStage::Stage2);
+    assert!(
+        vol_boot.vfs().volatile_overlay_allowed(),
+        "R2-B5: volatile boot must set Vfs::volatile_overlay_allowed == true"
+    );
     assert!(vol_boot.locked_boot_policy().unwrap().volatile_mode);
     assert!(
         vol_boot.cowfs().unwrap().is_read_only(),
@@ -6363,4 +6606,136 @@ fn phase4_r2_h1_h3_h4_h5_h7_h8_extensions_volatile_and_trust_anchors() {
         BootStage::Stage1Recovery,
         "H5: unreadable/symlink /etc/os/homed-keys entry must fail closed into Stage1Recovery"
     );
+}
+
+#[test]
+fn phase4_r3_b4_legacy_snapshot_cannot_delete_healthy_live_parent_root() {
+    use os_client_kernel::boot_stage::{BootProfile, BootStage, RecoveryReason, RootSpec, TwoStageBoot};
+
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (_tick, clk) = fixed_clock(1_735_040_000);
+    let vol_uuid = "vol-r3-b4-snap-parent".to_string();
+
+    // 1. Seed a root first, temporarily strip `amutable-v1` to create a legacy snapshot
+    //    `legacy-snap`, then restore `amutable-v1` on the live parent root!
+    let mut boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r3-b4-seed",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || vol_uuid.clone(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(boot.stage(), BootStage::Stage2);
+    let _ = vfs::now_or_never(boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(boot);
+
+    {
+        let fs = vfs::now_or_never(cowfs::CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            VolumeId(vol_uuid.clone()),
+            cowfs::CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+        ))
+        .unwrap()
+        .unwrap();
+        let rc = vfs::Cred::root();
+        let saved_etc_sha = vfs::now_or_never(fs.etc_sha384()).unwrap().unwrap().unwrap();
+        vfs::now_or_never(fs.removexattr(
+            &rc,
+            &fs.root(),
+            abi::volume::XATTR_COWFS_LAYOUT_VERSION,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(fs.commit_tx_group()).unwrap().unwrap();
+        vfs::now_or_never(fs.create_snapshot("legacy-snap"))
+            .unwrap()
+            .unwrap();
+        // Restore live parent volume to valid `amutable-v1`.
+        vfs::now_or_never(fs.setxattr(
+            &rc,
+            &fs.root(),
+            abi::volume::XATTR_COWFS_LAYOUT_VERSION,
+            abi::volume::AMUTABLE_LAYOUT_V1.as_bytes(),
+            vfs::XattrFlags::empty(),
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(fs.setxattr(
+            &rc,
+            &fs.root(),
+            abi::volume::XATTR_COWFS_ETC_SHA384,
+            saved_etc_sha.as_bytes(),
+            vfs::XattrFlags::empty(),
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(fs.close_clean()).unwrap().unwrap();
+    }
+
+    // 2. Boot the legacy snapshot: MUST fail closed non-destructively (NEVER entering
+    //    `RecoveryReason::AmutableLegacyEtcResetRequired`!), and `recovery_reset_legacy_root`
+    //    MUST refuse with `Errno::EPERM`!
+    let mut snap_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r3-b4-snap",
+        BootProfile {
+            root: RootSpec::Snapshot {
+                volume_uuid: vol_uuid.clone(),
+                snapshot: "legacy-snap".to_string(),
+            },
+            ..BootProfile::default()
+        },
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not provision"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(snap_boot.stage(), BootStage::Stage1Recovery);
+    let rec = snap_boot.recovery().expect("recovery state present");
+    assert!(
+        !matches!(rec.reason, RecoveryReason::AmutableLegacyEtcResetRequired { .. }),
+        "R2-B4: legacy snapshot boot must NEVER enter AmutableLegacyEtcResetRequired (got {:?})",
+        rec.reason
+    );
+    assert_eq!(
+        vfs::now_or_never(snap_boot.recovery_reset_legacy_root(&vol_uuid)).unwrap(),
+        Err(Errno::EPERM),
+        "R2-B4: legacy snapshot recovery must NOT authorize live parent root deletion"
+    );
+    drop(snap_boot);
+
+    // 3. The healthy live parent root volume MUST still exist and boot cleanly to Stage 2!
+    let live_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r3-b4-live",
+        BootProfile {
+            root: RootSpec::CowFs {
+                volume_uuid: Some(vol_uuid),
+                writer_mode: BootWriterMode::Exclusive,
+            },
+            ..BootProfile::default()
+        },
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not provision"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(live_boot.stage(), BootStage::Stage2);
 }

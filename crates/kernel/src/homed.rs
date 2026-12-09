@@ -644,6 +644,10 @@ pub struct HomedRegistry {
     users: BTreeMap<String, ActiveHomedUser>,
     uid_index: BTreeMap<u32, String>,
     gid_index: BTreeMap<u32, String>,
+    /// Non-reserved static `/etc/group` `(group_name -> gid)` mappings captured on activation so
+    /// [`Self::render_userdb_group`] preserves static supplementary group memberships (`wheel`,
+    /// etc.) for named `id <user>` / `groups <user>` / `newgrp` queries (`R2-M30`).
+    static_groups: BTreeMap<String, u32>,
 }
 
 impl HomedRegistry {
@@ -768,6 +772,11 @@ impl HomedRegistry {
         self.uid_index.insert(uid, name.clone());
         self.gid_index.insert(gid, name.clone());
         self.users.insert(name, entry);
+        for g in static_group {
+            if abi::homed::valid_homed_group_name(&g.name) {
+                self.static_groups.insert(g.name.clone(), g.gid);
+            }
+        }
         Ok(())
     }
 
@@ -963,36 +972,48 @@ impl HomedRegistry {
 
     /// Render the dynamic public `group(5)` table for `/run/systemd/userdb/group`.
     ///
-    /// Emits each active user's private primary group (`60001..=60513`), sorted deterministically
-    /// by `(gid, user_name)`, listing any other active users referencing it in `member_of` in
-    /// sorted deduplicated order. The password field is unconditionally `"x"` (zero secrets).
-    /// Directly compatible with `os_core::userdb::merge_group`.
+    /// Emits:
+    /// 1. Each active user's private primary group (`60001..=60513`), listing any other active
+    ///    users referencing it in `member_of`, AND
+    /// 2. Any non-reserved static `/etc/group` entry (e.g. `wheel`, gid `10`) referenced in an
+    ///    active user's `member_of` (`R2-M30`), so named `id <user>` / `groups <user>` / `newgrp`
+    ///    preserve static supplementary group memberships on strictly read-only `/etc`.
+    ///
+    /// Sorted deterministically by `(gid, group_name)`. The password field is unconditionally
+    /// `"x"` (zero secrets).
     pub fn render_userdb_group(&self) -> String {
-        let mut users: Vec<&ActiveHomedUser> = self.users.values().collect();
-        users.sort_by(|a, b| {
-            a.record
-                .gid
-                .cmp(&b.record.gid)
-                .then_with(|| a.record.user_name.cmp(&b.record.user_name))
-        });
-        let mut out = String::new();
+        let users: Vec<&ActiveHomedUser> = self.users.values().collect();
+        let mut rows: Vec<(u32, &str, Vec<&str>)> = Vec::new();
         for user in &users {
-            let group_name = &user.record.user_name;
+            let group_name = user.record.user_name.as_str();
             let mut members = BTreeSet::new();
             for other in &users {
-                if other.record.user_name != *group_name
+                if other.record.user_name != group_name
                     && other.record.member_of.iter().any(|g| g == group_name)
                 {
                     members.insert(other.record.user_name.as_str());
                 }
             }
-            let joined: Vec<&str> = members.into_iter().collect();
-            out.push_str(&format!(
-                "{}:x:{}:{}\n",
-                group_name,
-                user.record.gid,
-                joined.join(",")
-            ));
+            rows.push((user.record.gid, group_name, members.into_iter().collect()));
+        }
+        for (gname, &gid) in &self.static_groups {
+            if self.users.contains_key(gname) || !abi::homed::valid_homed_group_name(gname) {
+                continue;
+            }
+            let mut members = BTreeSet::new();
+            for user in &users {
+                if user.record.member_of.iter().any(|g| g == gname) {
+                    members.insert(user.record.user_name.as_str());
+                }
+            }
+            if !members.is_empty() {
+                rows.push((gid, gname.as_str(), members.into_iter().collect()));
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let mut out = String::new();
+        for (gid, group_name, members) in rows {
+            out.push_str(&format!("{}:x:{}:{}\n", group_name, gid, members.join(",")));
         }
         out
     }
@@ -1647,7 +1668,10 @@ mod tests {
             dyn_passwd,
             "alice:x:60001:60001:User alice:/home/alice:/bin/sh\nbob:x:60513:60513:User bob:/home/bob:/bin/sh\n"
         );
-        assert_eq!(dyn_group, "alice:x:60001:bob\nbob:x:60513:\n");
+        assert_eq!(
+            dyn_group,
+            "wheel:x:10:alice\nalice:x:60001:bob\nbob:x:60513:\n"
+        );
 
         let merged_pw = os_core::userdb::merge_passwd(DEFAULT_PASSWD, &dyn_passwd);
         assert!(merged_pw.contains("root:x:0:0:root:/root:/bin/sh\n"));
@@ -1686,5 +1710,57 @@ mod tests {
             parse_signed_homed_record_strict(&oversized),
             Err(HomedError::InvalidRecord(_))
         ));
+    }
+
+    #[test]
+    fn render_userdb_group_preserves_static_supplementary_groups_r2_m30() {
+        let (seed, _pk, kid) = keypair_from_seed(0x91);
+        let static_passwd = parse_passwd(DEFAULT_PASSWD).unwrap();
+        let static_group = parse_group(DEFAULT_GROUP).unwrap();
+
+        let mut reg = HomedRegistry::new();
+        let mut alice = make_signed_user(
+            &seed,
+            &kid,
+            "alice",
+            HOMED_UID_MIN,
+            1,
+            &[("alice-pw", 0x41)],
+        );
+        alice.record.member_of = vec!["wheel".into()];
+        let alice = sign_record(&seed, &kid, alice.record, alice.privileged);
+
+        let mut bob = make_signed_user(
+            &seed,
+            &kid,
+            "bob",
+            HOMED_UID_MIN + 1,
+            1,
+            &[("bob-pw", 0x42)],
+        );
+        bob.record.member_of = vec!["wheel".into(), "alice".into()];
+        let bob = sign_record(&seed, &kid, bob.record, bob.privileged);
+
+        reg.register_active(alice.clone(), &static_passwd, &static_group, "/home/alice")
+            .unwrap();
+        reg.register_active(bob, &static_passwd, &static_group, "/home/bob")
+            .unwrap();
+
+        // Static supplementary `wheel` (gid 10) is emitted sorted ahead of 60001..=60513 private
+        // groups, listing both `alice` and `bob` in sorted order!
+        let dyn_group = reg.render_userdb_group();
+        assert_eq!(
+            dyn_group,
+            "wheel:x:10:alice,bob\nalice:x:60001:bob\nbob:x:60002:\n"
+        );
+
+        // Removing `wheel` via `update_active` and unregistering `bob` drops the `wheel` row.
+        reg.unregister("bob").unwrap();
+        let mut alice_no_wheel = alice.record.clone();
+        alice_no_wheel.revision = 2;
+        alice_no_wheel.member_of.clear();
+        reg.update_active(sign_record(&seed, &kid, alice_no_wheel, None))
+            .unwrap();
+        assert_eq!(reg.render_userdb_group(), "alice:x:60001:\n");
     }
 }

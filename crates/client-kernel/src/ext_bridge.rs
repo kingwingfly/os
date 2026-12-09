@@ -29,11 +29,12 @@ use crate::{INIT, Kernel};
 use abi::boot::{ExtSelector, compare_vpick_version, valid_ext_selector_slug};
 use abi::contract::{mount_flags, umount_flags};
 use abi::ext_ctl::{
-    ActiveExtInfo, EXT_CTL_DEVICE, EXT_IOC_LIST, EXT_IOC_MERGE, EXT_IOC_REFRESH, EXT_IOC_STATUS,
-    EXT_IOC_UNMERGE, ExtCandidateInfo, ExtListReq, ExtListResp, ExtMergeReq, ExtMergeResp,
-    ExtRefreshReq, ExtRefreshResp, ExtStatusReq, ExtStatusResp, ExtUnmergeReq, ExtUnmergeResp,
-    ExtensionClass, ExtensionRelease, ExtensionScope, MAX_OS_RELEASE_BYTES, OsRelease,
-    parse_vpick_filename,
+    ActiveExtInfo, EXT_CTL_DEVICE, EXT_IOC_LIST, EXT_IOC_MERGE, EXT_IOC_REFRESH,
+    EXT_IOC_STAGE2_AUTO_MERGE, EXT_IOC_STATUS, EXT_IOC_UNMERGE, ExtCandidateInfo, ExtListReq,
+    ExtListResp, ExtMergeReq, ExtMergeResp, ExtRefreshReq, ExtRefreshResp,
+    ExtStage2AutoMergeReq, ExtStage2AutoMergeResp, ExtStatusReq, ExtStatusResp, ExtUnmergeReq,
+    ExtUnmergeResp, ExtensionClass, ExtensionRelease, ExtensionScope, MAX_OS_RELEASE_BYTES,
+    OsRelease, parse_vpick_filename,
 };
 use abi::fs::{FileType, FsId, OpenOptions, SetAttr};
 use abi::{Errno, Error, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -43,6 +44,7 @@ use cowtree::archive::ArchiveReader;
 use futures_util::lock::Mutex;
 use image::{DdiKind, PublisherPin, Trust};
 use serde_json::Value;
+use sha2::{Digest as _, Sha384};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -66,12 +68,30 @@ const MAX_EXT_WALK_DEPTH: usize = 64;
 const MAX_EXT_WALK_ENTRIES: usize = image::ENTRIES_MAX;
 /// Maximum candidate files scanned in one search directory.
 const MAX_EXT_DIR_ENTRIES: usize = 512;
-/// Candidate count ceiling for unprivileged (`uid != 0`) `EXT_IOC_LIST` requests (`H7`).
+/// Candidate count ceiling for unprivileged (`uid != 0`) `EXT_IOC_LIST` requests (`H7` + `R2-M13`).
 const UNPRIV_LIST_MAX_CANDIDATES: usize = 32;
+/// Total directory entries scanned across search dirs & `.v/` subdirs for unprivileged `EXT_IOC_LIST` (`R2-M13`).
+const UNPRIV_LIST_MAX_SCAN_ENTRIES: usize = 128;
+/// Maximum rejection records allocated for unprivileged `EXT_IOC_LIST` (`R2-M13`).
+const UNPRIV_LIST_MAX_REJECTIONS: usize = 32;
+/// Total directory entries scanned across search dirs & `.v/` subdirs for root callers (`R2-M13`).
+const ROOT_MAX_SCAN_ENTRIES: usize = MAX_EXT_DIR_ENTRIES * 4;
+/// Maximum rejection records allocated for root callers (`R2-M13`).
+const ROOT_MAX_REJECTIONS: usize = MAX_EXT_DIR_ENTRIES;
 /// Cumulative archive byte budget for unprivileged (`uid != 0`) `EXT_IOC_LIST` requests (`H7`).
 const UNPRIV_LIST_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum cumulative archive bytes for root `discover_and_verify_extensions` scan.
 const MAX_EXT_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Boot-pinned state of Stage 0 ESP `/boot/publisher-pins.json` (`R2-H3`).
+///
+/// Pinning **absence** as well as a present SHA-384 digest prevents post-boot creation of
+/// `/boot/publisher-pins.json` on a writable ESP from injecting untrusted publisher pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EspPinBootState {
+    Absent,
+    Present([u8; 48]),
+}
 /// Build an empty, schema-valid v4 `Trust` bundle (zero trusted root/release/homed keys,
 /// `epoch: 1`) so offline/local boots without a cloud trust bundle still pass `Trust::validate()`
 /// when verifying local publisher-pinned extensions while continuing to fail closed on official DDIs.
@@ -174,14 +194,16 @@ pub struct ExtManagerState {
     pub(crate) active_confext: Vec<VerifiedExtLayer>,
     pub(crate) sysext_merged: bool,
     pub(crate) confext_merged: bool,
-    /// Set once Stage 2 system-scope extension auto-merge (or explicit `merge`/`refresh`/`unmerge`) has run.
-    pub(crate) stage2_merged: bool,
+    /// Per-class Stage 2 auto-merge completion flags (`R2-H4`) so a failed mandatory `Sysext`
+    /// is never skipped on retry after `Confext` succeeded.
+    pub(crate) stage2_confext_merged: bool,
+    pub(crate) stage2_sysext_merged: bool,
     /// Kernel-pinned `Trust` bundle loaded at boot (fallback if `current_boot_trust` is None).
     pub(crate) boot_trust: Option<Trust>,
     /// Verified publisher pins read strictly from immutable base `/etc/os-trust/publisher-pins.json`.
     pub(crate) base_publisher_pins: Vec<PublisherPin>,
-    /// Optional Stage 0/1 SHA-384 digest pin of `/boot/publisher-pins.json` when present at boot (`H5`).
-    pub(crate) esp_publisher_pins_sha384: Option<String>,
+    /// Stage 0/1 boot-pinned state of ESP `/boot/publisher-pins.json` (`R2-H3`: pins absence too!).
+    pub(crate) esp_publisher_pins_state: EspPinBootState,
     /// Boot-locked selectors from `LockedBootPolicy`.
     pub(crate) boot_sysext_selectors: Vec<String>,
     pub(crate) boot_confext_selectors: Vec<String>,
@@ -208,10 +230,11 @@ impl ExtManagerState {
             active_confext: Vec::new(),
             sysext_merged: false,
             confext_merged: false,
-            stage2_merged: false,
+            stage2_confext_merged: false,
+            stage2_sysext_merged: false,
             boot_trust: None,
             base_publisher_pins: Vec::new(),
-            esp_publisher_pins_sha384: None,
+            esp_publisher_pins_state: EspPinBootState::Absent,
             boot_sysext_selectors: Vec::new(),
             boot_confext_selectors: Vec::new(),
             op_lock: Rc::new(Mutex::new(())),
@@ -230,8 +253,30 @@ impl ExtManagerState {
         self.base_publisher_pins = pins;
     }
 
-    pub fn set_esp_publisher_pins_sha384(&mut self, sha384: Option<String>) {
-        self.esp_publisher_pins_sha384 = sha384;
+    pub fn set_esp_publisher_pins_state(&mut self, state: EspPinBootState) {
+        self.esp_publisher_pins_state = state;
+    }
+
+    pub fn esp_publisher_pins_state(&self) -> EspPinBootState {
+        self.esp_publisher_pins_state
+    }
+
+    pub fn stage2_auto_merge_complete(&self) -> bool {
+        self.stage2_confext_merged && self.stage2_sysext_merged
+    }
+
+    pub fn is_stage2_merged(&self, class: ExtensionClass) -> bool {
+        match class {
+            ExtensionClass::Confext => self.stage2_confext_merged,
+            ExtensionClass::Sysext => self.stage2_sysext_merged,
+        }
+    }
+
+    pub(crate) fn mark_stage2_merged(&mut self, class: ExtensionClass) {
+        match class {
+            ExtensionClass::Confext => self.stage2_confext_merged = true,
+            ExtensionClass::Sysext => self.stage2_sysext_merged = true,
+        }
     }
 
     pub fn configure_boot(
@@ -572,6 +617,7 @@ pub async fn validate_extension_tree<F: Filesystem + ?Sized>(
     let cred = Cred::root();
     let mut visited_entries = 0usize;
     let mut found_hierarchies = BTreeSet::new();
+    let mut symlinks: Vec<(String, String)> = Vec::new();
     let mut stack: Vec<(Handle, String, usize)> = vec![(fs.root(), "/".to_string(), 0)];
     let mut seen_dirs: BTreeSet<u64> = BTreeSet::new();
     seen_dirs.insert(fs.root().node.ino);
@@ -665,6 +711,7 @@ pub async fn validate_extension_tree<F: Filesystem + ?Sized>(
                         .read_link(&cred, &entry.handle)
                         .await
                         .map_err(|e| format!("read_link {child_path}: {e:?}"))?;
+                    symlinks.push((child_path.clone(), target.clone()));
                     symlink_target = Some(target);
                 }
                 FileType::CharDevice => {
@@ -713,6 +760,14 @@ pub async fn validate_extension_tree<F: Filesystem + ?Sized>(
             }
         }
     }
+
+    // R2-H14: Audit full multi-hop symlink graph across the entire extension tree so chained
+    // intermediate symlinks can never escape the extension roots or target protected paths.
+    image::audit_extension_tree_symlinks(
+        ddi_kind,
+        symlinks.iter().map(|(p, t)| (p.as_str(), t.as_str())),
+    )
+    .map_err(|e| format!("forbidden symlink chain in {class}: {e}"))?;
 
     if found_hierarchies.is_empty() {
         return Err(format!(
@@ -1216,17 +1271,18 @@ struct DiscoveredRawCandidate {
 /// Strictly load effective publisher pins from immutable base `/etc/os-trust/publisher-pins.json`
 /// plus optional root-only ESP `/boot/publisher-pins.json`, opened ONCE with `O_NOFOLLOW`
 /// (checking `fstat` regular file, `uid == 0`, no group/world write `(mode & 0o022) == 0`, bounded
-/// size) and verifying exact SHA-384 digest when pinned at Stage 0/1 boot (`H5`).
+/// size) and enforcing Stage 0/1 [`EspPinBootState`] (`R2-H3`: pins BOTH absence and exact SHA-384
+/// digest so post-boot creation on a writable ESP is strictly rejected!).
 pub async fn load_effective_publisher_pins(
     vfs: &Vfs,
     base_pins: &[PublisherPin],
-    locked_esp_sha384: Option<&str>,
+    esp_pin_state: EspPinBootState,
 ) -> Result<Vec<PublisherPin>, Error> {
     let mut pins = base_pins.to_vec();
     match reject_symlink_ancestors_vfs(vfs, ESP_PUBLISHER_PINS_PATH).await {
         Ok(()) => {}
         Err(Errno::ENOENT) => {
-            if locked_esp_sha384.is_some() {
+            if matches!(esp_pin_state, EspPinBootState::Present(_)) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "boot-pinned /boot/publisher-pins.json is missing",
@@ -1248,7 +1304,7 @@ pub async fn load_effective_publisher_pins(
     {
         Ok(fd) => fd,
         Err(Errno::ENOENT) => {
-            if locked_esp_sha384.is_some() {
+            if matches!(esp_pin_state, EspPinBootState::Present(_)) {
                 return Err(Error::because(
                     Errno::EACCES,
                     "boot-pinned /boot/publisher-pins.json is missing",
@@ -1257,6 +1313,16 @@ pub async fn load_effective_publisher_pins(
             return Ok(pins);
         }
         Err(e) => return Err(Error::because(e, "open /boot/publisher-pins.json failed")),
+    };
+    let expected_sha = match esp_pin_state {
+        EspPinBootState::Absent => {
+            let _ = vfs.close(INIT, fd).await;
+            return Err(Error::because(
+                Errno::EACCES,
+                "/boot/publisher-pins.json was absent at Stage 0 boot and cannot be added post-boot",
+            ));
+        }
+        EspPinBootState::Present(digest) => digest,
     };
     let read_res: Result<Vec<u8>, Error> = async {
         let st = vfs.fstat(INIT, fd).await.map_err(Error::from)?;
@@ -1300,16 +1366,12 @@ pub async fn load_effective_publisher_pins(
     .await;
     let _ = vfs.close(INIT, fd).await;
     let bytes = read_res?;
-    if let Some(expected_sha) = locked_esp_sha384 {
-        let actual_sha = image::digest(&bytes);
-        if actual_sha != expected_sha {
-            return Err(Error::because(
-                Errno::EACCES,
-                format!(
-                    "/boot/publisher-pins.json SHA-384 mismatch (expected {expected_sha}, got {actual_sha})"
-                ),
-            ));
-        }
+    let actual_sha: [u8; 48] = Sha384::digest(&bytes).into();
+    if actual_sha != expected_sha {
+        return Err(Error::because(
+            Errno::EACCES,
+            "/boot/publisher-pins.json SHA-384 mismatch against Stage 0 boot pin",
+        ));
     }
     let esp_pins = PublisherPin::parse_list(&bytes)
         .map_err(|e| Error::because(Errno::EINVAL, format!("invalid /boot/publisher-pins.json: {e}")))?;
@@ -1350,6 +1412,8 @@ pub async fn discover_and_verify_extensions(
         true,
         MAX_EXT_DIR_ENTRIES,
         MAX_EXT_SCAN_BYTES,
+        ROOT_MAX_SCAN_ENTRIES,
+        ROOT_MAX_REJECTIONS,
     )
     .await
 }
@@ -1367,14 +1431,32 @@ async fn discover_and_verify_extensions_bounded(
     retain_pins: bool,
     max_candidates: usize,
     max_total_bytes: u64,
+    max_scan_entries: usize,
+    max_rejections: usize,
 ) -> (BTreeMap<String, Vec<VerifiedExtLayer>>, Vec<ExtCandidateInfo>) {
     let mut verified_by_name: BTreeMap<String, Vec<VerifiedExtLayer>> = BTreeMap::new();
     let mut all_candidates: Vec<ExtCandidateInfo> = Vec::new();
     let mut claimed_dir_for_name: BTreeMap<String, String> = BTreeMap::new();
     let mut processed_candidates = 0usize;
     let mut cumulative_bytes = 0u64;
+    let mut scanned_entries = 0usize;
+    let mut rejection_count = 0usize;
+    let mut budget_truncated = false;
+
+    let push_rejection = |all_candidates: &mut Vec<ExtCandidateInfo>,
+                          rejection_count: &mut usize,
+                          info: ExtCandidateInfo| {
+        if *rejection_count < max_rejections {
+            *rejection_count += 1;
+            all_candidates.push(info);
+        }
+    };
 
     for &search_dir in class.search_dirs() {
+        if scanned_entries >= max_scan_entries || processed_candidates >= max_candidates {
+            budget_truncated = true;
+            break;
+        }
         if reject_symlink_ancestors_vfs(vfs, search_dir).await.is_err() {
             continue;
         }
@@ -1396,10 +1478,18 @@ async fn discover_and_verify_extensions_bounded(
             .unwrap_or_default();
         let _ = vfs.close(INIT, dir_fd).await;
         dir_entries.sort_by(|a, b| a.name.cmp(&b.name));
-        dir_entries.truncate(MAX_EXT_DIR_ENTRIES);
+        let dir_budget = max_scan_entries.saturating_sub(scanned_entries);
+        if dir_entries.len() > dir_budget {
+            budget_truncated = true;
+        }
+        dir_entries.truncate(dir_budget.min(MAX_EXT_DIR_ENTRIES));
 
         let mut dir_raws: Vec<DiscoveredRawCandidate> = Vec::new();
         for de in dir_entries {
+            if scanned_entries >= max_scan_entries {
+                budget_truncated = true;
+                break;
+            }
             if de.name == "." || de.name == ".." || de.name.starts_with('.') {
                 continue;
             }
@@ -1409,25 +1499,30 @@ async fn discover_and_verify_extensions_bounded(
             {
                 continue;
             }
+            scanned_entries += 1;
             let entry_path = format!("{search_dir}/{}", de.name);
             let Ok(st) = vfs.statat(INIT, StartAnchor::Root, &entry_path, false).await else {
                 continue;
             };
             if st.kind() == S_IFLNK {
-                all_candidates.push(ExtCandidateInfo {
-                    name: de.name.clone(),
-                    version: None,
-                    path: entry_path,
-                    source_dir: search_dir.to_string(),
-                    selected: false,
-                    merged: false,
-                    verified: false,
-                    rejection_reason: Some("symlink rejected (ELOOP)".into()),
-                    scope: Vec::new(),
-                    reload_manager: false,
-                    root_digest_sha384: None,
-                    publisher: None,
-                });
+                push_rejection(
+                    &mut all_candidates,
+                    &mut rejection_count,
+                    ExtCandidateInfo {
+                        name: de.name.clone(),
+                        version: None,
+                        path: entry_path,
+                        source_dir: search_dir.to_string(),
+                        selected: false,
+                        merged: false,
+                        verified: false,
+                        rejection_reason: Some("symlink rejected (ELOOP)".into()),
+                        scope: Vec::new(),
+                        reload_manager: false,
+                        root_digest_sha384: None,
+                        publisher: None,
+                    },
+                );
                 continue;
             }
 
@@ -1453,18 +1548,54 @@ async fn discover_and_verify_extensions_bounded(
                     .unwrap_or_default();
                 let _ = vfs.close(INIT, vfd).await;
                 sub_entries.sort_by(|a, b| a.name.cmp(&b.name));
-                sub_entries.truncate(MAX_EXT_DIR_ENTRIES);
+                let sub_budget = max_scan_entries.saturating_sub(scanned_entries);
+                if sub_entries.len() > sub_budget {
+                    budget_truncated = true;
+                }
+                sub_entries.truncate(sub_budget.min(MAX_EXT_DIR_ENTRIES));
                 for sub in sub_entries {
+                    if scanned_entries >= max_scan_entries {
+                        budget_truncated = true;
+                        break;
+                    }
                     if sub.name == "." || sub.name == ".." || sub.name.starts_with('.') {
                         continue;
                     }
                     if !sub.name.ends_with(".raw") {
                         continue;
                     }
+                    scanned_entries += 1;
                     let sub_path = format!("{entry_path}/{}", sub.name);
                     match vfs.statat(INIT, StartAnchor::Root, &sub_path, false).await {
                         Ok(sst) if sst.kind() == S_IFLNK => {
-                            all_candidates.push(ExtCandidateInfo {
+                            push_rejection(
+                                &mut all_candidates,
+                                &mut rejection_count,
+                                ExtCandidateInfo {
+                                    name: vname.to_string(),
+                                    version: None,
+                                    path: sub_path,
+                                    source_dir: search_dir.to_string(),
+                                    selected: false,
+                                    merged: false,
+                                    verified: false,
+                                    rejection_reason: Some("symlink rejected (ELOOP)".into()),
+                                    scope: Vec::new(),
+                                    reload_manager: false,
+                                    root_digest_sha384: None,
+                                    publisher: None,
+                                },
+                            );
+                            continue;
+                        }
+                        Ok(sst) if sst.kind() == S_IFREG => {}
+                        _ => continue,
+                    }
+                    let Some(ver) = parse_vpick_filename(&sub.name, vname) else {
+                        push_rejection(
+                            &mut all_candidates,
+                            &mut rejection_count,
+                            ExtCandidateInfo {
                                 name: vname.to_string(),
                                 version: None,
                                 path: sub_path,
@@ -1472,35 +1603,16 @@ async fn discover_and_verify_extensions_bounded(
                                 selected: false,
                                 merged: false,
                                 verified: false,
-                                rejection_reason: Some("symlink rejected (ELOOP)".into()),
+                                rejection_reason: Some(format!(
+                                    "invalid vpick filename '{}' in {}.v",
+                                    sub.name, vname
+                                )),
                                 scope: Vec::new(),
                                 reload_manager: false,
                                 root_digest_sha384: None,
                                 publisher: None,
-                            });
-                            continue;
-                        }
-                        Ok(sst) if sst.kind() == S_IFREG => {}
-                        _ => continue,
-                    }
-                    let Some(ver) = parse_vpick_filename(&sub.name, vname) else {
-                        all_candidates.push(ExtCandidateInfo {
-                            name: vname.to_string(),
-                            version: None,
-                            path: sub_path,
-                            source_dir: search_dir.to_string(),
-                            selected: false,
-                            merged: false,
-                            verified: false,
-                            rejection_reason: Some(format!(
-                                "invalid vpick filename '{}' in {}.v",
-                                sub.name, vname
-                            )),
-                            scope: Vec::new(),
-                            reload_manager: false,
-                            root_digest_sha384: None,
-                            publisher: None,
-                        });
+                            },
+                        );
                         continue;
                     };
                     let base_no_ext = sub_path.strip_suffix(".raw").expect(".raw").to_string();
@@ -1522,20 +1634,24 @@ async fn discover_and_verify_extensions_bounded(
                     stem
                 };
                 let Some(ver) = parse_vpick_filename(&de.name, name) else {
-                    all_candidates.push(ExtCandidateInfo {
-                        name: name.to_string(),
-                        version: None,
-                        path: entry_path,
-                        source_dir: search_dir.to_string(),
-                        selected: false,
-                        merged: false,
-                        verified: false,
-                        rejection_reason: Some(format!("invalid extension filename '{}'", de.name)),
-                        scope: Vec::new(),
-                        reload_manager: false,
-                        root_digest_sha384: None,
-                        publisher: None,
-                    });
+                    push_rejection(
+                        &mut all_candidates,
+                        &mut rejection_count,
+                        ExtCandidateInfo {
+                            name: name.to_string(),
+                            version: None,
+                            path: entry_path,
+                            source_dir: search_dir.to_string(),
+                            selected: false,
+                            merged: false,
+                            verified: false,
+                            rejection_reason: Some(format!("invalid extension filename '{}'", de.name)),
+                            scope: Vec::new(),
+                            reload_manager: false,
+                            root_digest_sha384: None,
+                            publisher: None,
+                        },
+                    );
                     continue;
                 };
                 let base_no_ext = entry_path.strip_suffix(".raw").expect(".raw").to_string();
@@ -1554,43 +1670,52 @@ async fn discover_and_verify_extensions_bounded(
         let mut names_in_this_dir = BTreeSet::new();
         for raw in dir_raws {
             if let Some(winner_dir) = claimed_dir_for_name.get(&raw.name) {
-                all_candidates.push(ExtCandidateInfo {
-                    name: raw.name,
-                    version: (!raw.filename_version.is_empty()).then_some(raw.filename_version),
-                    path: raw.path,
-                    source_dir: raw.source_dir,
-                    selected: false,
-                    merged: false,
-                    verified: false,
-                    rejection_reason: Some(format!(
-                        "shadowed by higher-priority directory '{winner_dir}'"
-                    )),
-                    scope: Vec::new(),
-                    reload_manager: false,
-                    root_digest_sha384: None,
-                    publisher: None,
-                });
+                push_rejection(
+                    &mut all_candidates,
+                    &mut rejection_count,
+                    ExtCandidateInfo {
+                        name: raw.name,
+                        version: (!raw.filename_version.is_empty()).then_some(raw.filename_version),
+                        path: raw.path,
+                        source_dir: raw.source_dir,
+                        selected: false,
+                        merged: false,
+                        verified: false,
+                        rejection_reason: Some(format!(
+                            "shadowed by higher-priority directory '{winner_dir}'"
+                        )),
+                        scope: Vec::new(),
+                        reload_manager: false,
+                        root_digest_sha384: None,
+                        publisher: None,
+                    },
+                );
                 continue;
             }
             if processed_candidates >= max_candidates {
+                budget_truncated = true;
                 let is_merged = currently_merged_paths.contains(&raw.path);
-                all_candidates.push(ExtCandidateInfo {
-                    name: raw.name,
-                    version: (!raw.filename_version.is_empty()).then_some(raw.filename_version),
-                    path: raw.path,
-                    source_dir: raw.source_dir,
-                    selected: false,
-                    merged: is_merged,
-                    verified: false,
-                    rejection_reason: Some(format!(
-                        "extension inspection budget exceeded ({max_candidates} candidates)"
-                    )),
-                    scope: Vec::new(),
-                    reload_manager: false,
-                    root_digest_sha384: None,
-                    publisher: None,
-                });
-                continue;
+                push_rejection(
+                    &mut all_candidates,
+                    &mut rejection_count,
+                    ExtCandidateInfo {
+                        name: raw.name,
+                        version: (!raw.filename_version.is_empty()).then_some(raw.filename_version),
+                        path: raw.path,
+                        source_dir: raw.source_dir,
+                        selected: false,
+                        merged: is_merged,
+                        verified: false,
+                        rejection_reason: Some(format!(
+                            "extension inspection budget exceeded ({max_candidates} candidates)"
+                        )),
+                        scope: Vec::new(),
+                        reload_manager: false,
+                        root_digest_sha384: None,
+                        publisher: None,
+                    },
+                );
+                break;
             }
             processed_candidates += 1;
             let is_merged = currently_merged_paths.contains(&raw.path);
@@ -1698,26 +1823,49 @@ async fn discover_and_verify_extensions_bounded(
                     all_candidates.push(cand);
                 }
                 Err(reason) => {
-                    all_candidates.push(ExtCandidateInfo {
-                        name: raw.name,
-                        version: (!raw.filename_version.is_empty()).then_some(raw.filename_version),
-                        path: raw.path,
-                        source_dir: raw.source_dir,
-                        selected: false,
-                        merged: is_merged,
-                        verified: false,
-                        rejection_reason: Some(reason),
-                        scope: Vec::new(),
-                        reload_manager: false,
-                        root_digest_sha384: None,
-                        publisher: None,
-                    });
+                    push_rejection(
+                        &mut all_candidates,
+                        &mut rejection_count,
+                        ExtCandidateInfo {
+                            name: raw.name,
+                            version: (!raw.filename_version.is_empty()).then_some(raw.filename_version),
+                            path: raw.path,
+                            source_dir: raw.source_dir,
+                            selected: false,
+                            merged: is_merged,
+                            verified: false,
+                            rejection_reason: Some(reason),
+                            scope: Vec::new(),
+                            reload_manager: false,
+                            root_digest_sha384: None,
+                            publisher: None,
+                        },
+                    );
                 }
             }
         }
         for name in names_in_this_dir {
             claimed_dir_for_name.insert(name, search_dir.to_string());
         }
+    }
+
+    if budget_truncated && rejection_count < max_rejections {
+        all_candidates.push(ExtCandidateInfo {
+            name: "<truncated>".to_string(),
+            version: None,
+            path: String::new(),
+            source_dir: String::new(),
+            selected: false,
+            merged: false,
+            verified: false,
+            rejection_reason: Some(format!(
+                "extension discovery truncated at budget (entries={max_scan_entries}, candidates={max_candidates})"
+            )),
+            scope: Vec::new(),
+            reload_manager: false,
+            root_digest_sha384: None,
+            publisher: None,
+        });
     }
 
     (verified_by_name, all_candidates)
@@ -1833,7 +1981,8 @@ async fn move_mount_in_namespace(
 }
 
 /// Propagate an overlay swap on `hierarchy` (`/etc`, `/usr`, or `/opt`) into one cloned session
-/// namespace (`H1`), preserving any session-private `/opt/private` mount via `move_mount`.
+/// namespace (`R2-H6`), preserving any session-private `/opt/private` mount via `move_mount`,
+/// propagating errors, and restoring the prior overlay + `/opt/private` cleanly on failure.
 async fn propagate_overlay_swap_to_namespace(
     vfs: &Vfs,
     sns: &Rc<RefCell<MountNamespace>>,
@@ -1842,32 +1991,53 @@ async fn propagate_overlay_swap_to_namespace(
     old_backing: Option<&Rc<MountBacking>>,
     new_mount: Option<&(Rc<MountBacking>, MountFlags, u64)>,
     hold_path: &str,
-) {
-    let old_id_in_ns = old_backing.and_then(|ob| {
+) -> Result<(), Error> {
+    let old_entry_meta = old_backing.and_then(|ob| {
         sns.borrow()
             .mounts()
             .iter()
             .rev()
-            .find_map(|(&id, m)| Rc::ptr_eq(&m.slot.backing, ob).then_some(id))
+            .find_map(|(&id, m)| {
+                Rc::ptr_eq(&m.slot.backing, ob).then(|| {
+                    (
+                        id,
+                        m.source.clone(),
+                        m.slot.effective_flags(),
+                        m.slot.locked_flags(),
+                    )
+                })
+            })
     });
 
     let mut moved_priv_id: Option<MountId> = None;
     if hierarchy == "/opt"
         && let Some(priv_id) = find_mount_id_at_path(sns, root_cred, "/opt/private").await
-        && ensure_hold_dir(vfs, hold_path).await.is_ok()
-        && move_mount_in_namespace(sns, root_cred, priv_id, hold_path)
-            .await
-            .is_ok()
     {
+        ensure_hold_dir(vfs, hold_path).await.map_err(Error::from)?;
+        move_mount_in_namespace(sns, root_cred, priv_id, hold_path)
+            .await
+            .map_err(Error::from)?;
         moved_priv_id = Some(priv_id);
     }
 
-    if let Some(oid) = old_id_in_ns {
-        let _ = sns.borrow_mut().detach_subtree(oid);
+    let mut detached_old = false;
+    if let Some((oid, _, _, _)) = &old_entry_meta {
+        let detach_res = sns.borrow_mut().detach_subtree(*oid);
+        if let Err(e) = detach_res
+            && e != Errno::EINVAL
+            && e != Errno::ENOENT
+        {
+            if let Some(priv_id) = moved_priv_id {
+                let _ = move_mount_in_namespace(sns, root_cred, priv_id, "/opt/private").await;
+            }
+            return Err(Error::from(e));
+        }
+        detached_old = true;
     }
 
+    let mut new_id_in_ns: Option<MountId> = None;
     if let Some((backing, flags, locked_flags)) = new_mount {
-        let _ = vfs
+        match vfs
             .mount_on_namespace(
                 sns,
                 root_cred,
@@ -1879,12 +2049,68 @@ async fn propagate_overlay_swap_to_namespace(
                 *locked_flags,
                 None,
             )
-            .await;
+            .await
+        {
+            Ok(id) => new_id_in_ns = Some(id),
+            Err(e) => {
+                // Restore prior overlay and `/opt/private` cleanly on failure.
+                if detached_old
+                    && let (Some(ob), Some((_, src, fl, lfl))) = (old_backing, &old_entry_meta)
+                {
+                    let _ = vfs
+                        .mount_on_namespace(
+                            sns,
+                            root_cred,
+                            Rc::clone(ob),
+                            None,
+                            src,
+                            hierarchy,
+                            *fl,
+                            *lfl,
+                            None,
+                        )
+                        .await;
+                }
+                if let Some(priv_id) = moved_priv_id {
+                    let _ = move_mount_in_namespace(sns, root_cred, priv_id, "/opt/private").await;
+                }
+                return Err(Error::from(e));
+            }
+        }
     }
 
-    if let Some(priv_id) = moved_priv_id {
+    if let Some(priv_id) = moved_priv_id
+        && let Err(restore_err) =
+            move_mount_in_namespace(sns, root_cred, priv_id, "/opt/private").await
+    {
+        if let Some(nid) = new_id_in_ns {
+            let _ = sns.borrow_mut().detach_subtree(nid);
+        }
+        if detached_old
+            && let (Some(ob), Some((_, src, fl, lfl))) = (old_backing, &old_entry_meta)
+        {
+            let _ = vfs
+                .mount_on_namespace(
+                    sns,
+                    root_cred,
+                    Rc::clone(ob),
+                    None,
+                    src,
+                    hierarchy,
+                    *fl,
+                    *lfl,
+                    None,
+                )
+                .await;
+        }
         let _ = move_mount_in_namespace(sns, root_cred, priv_id, "/opt/private").await;
+        return Err(Error::because(
+            restore_err,
+            "failed to restore /opt/private in session namespace after /opt overlay swap",
+        ));
     }
+
+    Ok(())
 }
 
 /// Atomically swap the `OverlayFs` mount on `hierarchy` (`/etc`, `/usr`, or `/opt`) across
@@ -2090,10 +2316,12 @@ async fn atomic_swap_hierarchy_overlay(
         }
     }
 
-    if mount_res.is_ok() {
+    let mut final_res = mount_res;
+    if final_res.is_ok() {
+        let mut applied_nss: Vec<Rc<RefCell<MountNamespace>>> = Vec::new();
         for sns in extra_nss {
             if !Rc::ptr_eq(sns, &sys_ns) {
-                propagate_overlay_swap_to_namespace(
+                if let Err(err) = propagate_overlay_swap_to_namespace(
                     vfs,
                     sns,
                     &root_cred,
@@ -2102,7 +2330,98 @@ async fn atomic_swap_hierarchy_overlay(
                     new_mount.as_ref(),
                     hold_path,
                 )
-                .await;
+                .await
+                {
+                    // R2-H6: Roll back every already-propagated session namespace AND `sys_ns`
+                    // (preserving `/opt/private`) so session & system views never diverge!
+                    let rb_spec = old_backing.as_ref().map(|b| {
+                        let (f, l) = hierarchy_overlay_flags(hierarchy, b.ceiling_rdonly);
+                        (Rc::clone(b), f, l)
+                    });
+                    let new_backing_ref = new_mount.as_ref().map(|(b, _, _)| b);
+                    for prev_ns in applied_nss.into_iter().rev() {
+                        let _ = propagate_overlay_swap_to_namespace(
+                            vfs,
+                            &prev_ns,
+                            &root_cred,
+                            hierarchy,
+                            new_backing_ref,
+                            rb_spec.as_ref(),
+                            hold_path,
+                        )
+                        .await;
+                    }
+                    // Roll back `sys_ns` cleanly (moving `/opt/private` out and back if `/opt`).
+                    let mut rb_moved_priv = false;
+                    if hierarchy == "/opt"
+                        && let (Ok(opt_st), Ok(priv_st)) = (
+                            vfs.statat(INIT, StartAnchor::Root, "/opt", false).await,
+                            vfs.statat(INIT, StartAnchor::Root, "/opt/private", false)
+                                .await,
+                        )
+                        && priv_st.kind() == S_IFDIR
+                        && priv_st.dev != opt_st.dev
+                        && ensure_hold_dir(vfs, hold_path).await.is_ok()
+                        && vfs
+                            .mount(
+                                INIT,
+                                "/opt/private",
+                                hold_path,
+                                None,
+                                mount_flags::MS_MOVE,
+                                None,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        rb_moved_priv = true;
+                    }
+                    if let Some(nid) = installed_new_id {
+                        let _ = vfs
+                            .umount2_expected(INIT, hierarchy, umount_flags::MNT_DETACH, Some(nid))
+                            .await;
+                    }
+                    if let Some((rb_b, rb_f, rb_l)) = rb_spec {
+                        if let Ok(rb_id) = vfs
+                            .mount_on_namespace(
+                                &sys_ns,
+                                &root_cred,
+                                Rc::clone(&rb_b),
+                                None,
+                                "overlay",
+                                hierarchy,
+                                rb_f,
+                                rb_l,
+                                None,
+                            )
+                            .await
+                        {
+                            let mut st = state.borrow_mut();
+                            st.overlay_mount_ids.insert(hierarchy.to_string(), rb_id);
+                            st.overlay_backings
+                                .insert(hierarchy.to_string(), rb_b);
+                        }
+                    } else {
+                        let mut st = state.borrow_mut();
+                        st.overlay_mount_ids.remove(hierarchy);
+                        st.overlay_backings.remove(hierarchy);
+                    }
+                    if rb_moved_priv {
+                        let _ = vfs
+                            .mount(
+                                INIT,
+                                hold_path,
+                                "/opt/private",
+                                None,
+                                mount_flags::MS_MOVE,
+                                None,
+                            )
+                            .await;
+                    }
+                    final_res = Err(err);
+                    break;
+                }
+                applied_nss.push(Rc::clone(sns));
             }
         }
     }
@@ -2113,7 +2432,7 @@ async fn atomic_swap_hierarchy_overlay(
             .await;
     }
 
-    mount_res
+    final_res
 }
 
 async fn apply_extension_layers(
@@ -2275,7 +2594,7 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
             format!("{class} extensions are already merged (use refresh to atomically swap)"),
         ));
     }
-    let (host_os_release, trust, base_pins, esp_sha384, default_selectors, merged_paths) = {
+    let (host_os_release, trust, base_pins, esp_pin_state, default_selectors, merged_paths) = {
         let st = state.borrow();
         let os_rel = st.host_os_release.clone().ok_or_else(|| {
             Error::because(
@@ -2289,7 +2608,7 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
             .or(fallback_trust)
             .unwrap_or_else(empty_v4_trust);
         let pins = st.base_publisher_pins.clone();
-        let esp_sha = st.esp_publisher_pins_sha384.clone();
+        let esp_state = st.esp_publisher_pins_state;
         let sels = match class {
             ExtensionClass::Sysext => st.boot_sysext_selectors.clone(),
             ExtensionClass::Confext => st.boot_confext_selectors.clone(),
@@ -2299,12 +2618,11 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
             .iter()
             .map(|l| l.info.path.clone())
             .collect();
-        (os_rel, trust, pins, esp_sha, sels, merged_paths)
+        (os_rel, trust, pins, esp_state, sels, merged_paths)
     };
     let effective_tokens = selector_override.unwrap_or(default_selectors);
     let selectors = parse_selector_list(&effective_tokens)?;
-    let publisher_pins =
-        load_effective_publisher_pins(vfs, &base_pins, esp_sha384.as_deref()).await?;
+    let publisher_pins = load_effective_publisher_pins(vfs, &base_pins, esp_pin_state).await?;
 
     let (verified_by_name, all_candidates) = Box::pin(discover_and_verify_extensions_bounded(
         vfs,
@@ -2318,6 +2636,8 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
         true,
         MAX_EXT_DIR_ENTRIES,
         MAX_EXT_SCAN_BYTES,
+        ROOT_MAX_SCAN_ENTRIES,
+        ROOT_MAX_REJECTIONS,
     ))
     .await;
 
@@ -2356,7 +2676,7 @@ pub async fn merge_or_refresh_extensions_in_namespaces(
     ))
     .await?;
     if scope == ExtensionScope::System {
-        state.borrow_mut().stage2_merged = true;
+        state.borrow_mut().mark_stage2_merged(class);
     }
     Ok((active_infos, rejected, reload_manager))
 }
@@ -2385,7 +2705,7 @@ pub async fn unmerge_extensions_in_namespaces(
         )
     };
     apply_extension_layers(vfs, state, extra_nss, class, Vec::new(), false).await?;
-    state.borrow_mut().stage2_merged = true;
+    state.borrow_mut().mark_stage2_merged(class);
     Ok(ExtUnmergeResp {
         class,
         unmerged,
@@ -2393,9 +2713,9 @@ pub async fn unmerge_extensions_in_namespaces(
     })
 }
 
-/// Core `EXT_IOC_LIST` helper (`H7`): uses `empty_v4_trust()` fallback so offline publisher-pinned
-/// extensions verify, closes raw pins immediately (`retain_pins = false`), and caps unprivileged
-/// candidate/byte budgets.
+/// Core `EXT_IOC_LIST` helper (`H7` + `R2-M13`): uses `empty_v4_trust()` fallback so offline
+/// publisher-pinned extensions verify, closes raw pins immediately (`retain_pins = false`), and
+/// caps unprivileged directory scans, rejection allocations, and candidate/byte budgets.
 pub async fn list_extensions_core(
     vfs: &Vfs,
     state: &Rc<RefCell<ExtManagerState>>,
@@ -2404,7 +2724,7 @@ pub async fn list_extensions_core(
     fallback_trust: Option<Trust>,
     now: u64,
 ) -> Result<ExtListResp, Error> {
-    let (host_os_release, trust, base_pins, esp_sha384, default_selectors, merged_paths) = {
+    let (host_os_release, trust, base_pins, esp_pin_state, default_selectors, merged_paths) = {
         let st = state.borrow();
         let os_rel = st.host_os_release.clone().ok_or_else(|| {
             Error::because(
@@ -2430,17 +2750,26 @@ pub async fn list_extensions_core(
             os_rel,
             trust,
             st.base_publisher_pins.clone(),
-            st.esp_publisher_pins_sha384.clone(),
+            st.esp_publisher_pins_state,
             sels,
             merged_paths,
         )
     };
-    let publisher_pins =
-        load_effective_publisher_pins(vfs, &base_pins, esp_sha384.as_deref()).await?;
-    let (max_cands, max_bytes) = if caller_uid == 0 {
-        (MAX_EXT_DIR_ENTRIES, MAX_EXT_SCAN_BYTES)
+    let publisher_pins = load_effective_publisher_pins(vfs, &base_pins, esp_pin_state).await?;
+    let (max_cands, max_bytes, max_scan_entries, max_rejections) = if caller_uid == 0 {
+        (
+            MAX_EXT_DIR_ENTRIES,
+            MAX_EXT_SCAN_BYTES,
+            ROOT_MAX_SCAN_ENTRIES,
+            ROOT_MAX_REJECTIONS,
+        )
     } else {
-        (UNPRIV_LIST_MAX_CANDIDATES, UNPRIV_LIST_MAX_BYTES)
+        (
+            UNPRIV_LIST_MAX_CANDIDATES,
+            UNPRIV_LIST_MAX_BYTES,
+            UNPRIV_LIST_MAX_SCAN_ENTRIES,
+            UNPRIV_LIST_MAX_REJECTIONS,
+        )
     };
     let (verified_by_name, mut candidates) = discover_and_verify_extensions_bounded(
         vfs,
@@ -2454,6 +2783,8 @@ pub async fn list_extensions_core(
         false,
         max_cands,
         max_bytes,
+        max_scan_entries,
+        max_rejections,
     )
     .await;
     if let Ok(selectors) = parse_selector_list(&default_selectors)
@@ -2469,34 +2800,57 @@ pub async fn list_extensions_core(
     Ok(ExtListResp { class, candidates })
 }
 
-/// Auto-merge Stage 2 `confext` and `sysext` once `/var` is mounted.
-/// If explicit `os.sysext=` / `os.confext=` selectors require a missing/invalid extension, fails
-/// closed (`Err`); otherwise merges all valid verified extensions and returns warning strings for
-/// rejected candidates.
+/// Auto-merge Stage 2 `confext` and `sysext` once `/var` is mounted (`R2-B3` + `R2-H4`).
+///
+/// - Tracks `stage2_confext_merged` and `stage2_sysext_merged` separately so a failed mandatory
+///   `Sysext` is never skipped on retry after `Confext` succeeded.
+/// - Fails closed when immutable `host_os_release` is missing and mandatory selectors exist.
 pub async fn auto_merge_stage2_extensions(
     vfs: &Vfs,
     state: &Rc<RefCell<ExtManagerState>>,
     fallback_trust: Option<Trust>,
     now: u64,
 ) -> Result<Vec<String>, Error> {
+    auto_merge_stage2_extensions_in_namespaces(vfs, state, &[], fallback_trust, now).await
+}
+
+pub async fn auto_merge_stage2_extensions_in_namespaces(
+    vfs: &Vfs,
+    state: &Rc<RefCell<ExtManagerState>>,
+    extra_nss: &[Rc<RefCell<MountNamespace>>],
+    fallback_trust: Option<Trust>,
+    now: u64,
+) -> Result<Vec<String>, Error> {
     let mut warnings = Vec::new();
     for class in [ExtensionClass::Confext, ExtensionClass::Sysext] {
-        // Keep any existing early-boot confexts unless new Stage 2 confexts refresh `/etc`.
-        let has_selectors = {
+        if state.borrow().is_stage2_merged(class) {
+            continue;
+        }
+        let (has_selectors, has_host_release) = {
             let st = state.borrow();
-            match class {
+            let has_sel = match class {
                 ExtensionClass::Sysext => !st.boot_sysext_selectors.is_empty(),
                 ExtensionClass::Confext => !st.boot_confext_selectors.is_empty(),
-            }
+            };
+            (has_sel, st.host_os_release.is_some())
         };
-        let has_host_release = state.borrow().host_os_release.is_some();
         if !has_host_release {
+            if has_selectors {
+                return Err(Error::because(
+                    Errno::ENOENT,
+                    format!(
+                        "immutable host os-release missing; cannot satisfy mandatory {class} selectors"
+                    ),
+                ));
+            }
+            state.borrow_mut().mark_stage2_merged(class);
             continue;
         }
         let early_count = state.borrow().active_for(class).len();
-        let res = Box::pin(merge_or_refresh_extensions_core(
+        let res = Box::pin(merge_or_refresh_extensions_in_namespaces(
             vfs,
             state,
+            extra_nss,
             class,
             ExtensionScope::System,
             None,
@@ -2521,38 +2875,43 @@ pub async fn auto_merge_stage2_extensions(
                 }
             }
             Err(e) if has_selectors => return Err(e),
-            Err(e) => warnings.push(format!("stage2 {class} auto-merge skipped: {e}")),
+            Err(e) => {
+                state.borrow_mut().mark_stage2_merged(class);
+                warnings.push(format!("stage2 {class} auto-merge skipped: {e}"));
+            }
         }
     }
     Ok(warnings)
 }
 
 /// Capture an `OverlayLayer` for `sub_dir` (`"etc"`, `"opt"`, `"usr"`) directly from an underlying
-/// `Filesystem` handle rooted at `root_handle`.
+/// `Filesystem` handle rooted at `root_handle`, failing closed on any non-`ENOENT` lookup error or
+/// symlink (`R2-H3`) so baked `/etc/os/homed-keys` revocations can never be silently dropped.
 pub async fn lookup_base_dir_layer_at(
     fs: Rc<dyn Filesystem>,
     root_handle: &Handle,
     sub_dir: &str,
-) -> Option<OverlayLayer> {
+) -> vfs::Result<Option<OverlayLayer>> {
     let cred = Cred::root();
-    let entry = fs.lookup(&cred, root_handle, sub_dir).await.ok()?;
-    if entry.metadata.file_type == FileType::Dir {
-        Some(OverlayLayer {
+    match fs.lookup(&cred, root_handle, sub_dir).await {
+        Ok(entry) if entry.metadata.file_type == FileType::Dir => Ok(Some(OverlayLayer {
             fs,
             root: entry.handle,
             label: format!("base:/{sub_dir}"),
-        })
-    } else {
-        None
+        })),
+        Ok(entry) if entry.metadata.file_type == FileType::Symlink => Err(Errno::ELOOP),
+        Ok(_) => Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 /// Capture an `OverlayLayer` for `sub_dir` (`"etc"`, `"opt"`, `"usr"`) directly from an underlying
-/// `Filesystem` handle (e.g. root `CowFs` or `ImageFs`).
+/// `Filesystem` handle (e.g. root `CowFs` or `ImageFs`), failing closed on non-`ENOENT` errors.
 pub async fn lookup_base_dir_layer(
     fs: Rc<dyn Filesystem>,
     sub_dir: &str,
-) -> Option<OverlayLayer> {
+) -> vfs::Result<Option<OverlayLayer>> {
     let root = fs.root();
     lookup_base_dir_layer_at(fs, &root, sub_dir).await
 }
@@ -2577,7 +2936,12 @@ pub(crate) async fn seal_dir_mode(mem: &MemFs, handle: &Handle, mode: u16) {
 pub(crate) fn is_ext_ioctl(request: u32) -> bool {
     matches!(
         request,
-        EXT_IOC_STATUS | EXT_IOC_LIST | EXT_IOC_MERGE | EXT_IOC_UNMERGE | EXT_IOC_REFRESH
+        EXT_IOC_STATUS
+            | EXT_IOC_LIST
+            | EXT_IOC_MERGE
+            | EXT_IOC_UNMERGE
+            | EXT_IOC_REFRESH
+            | EXT_IOC_STAGE2_AUTO_MERGE
     )
 }
 
@@ -2640,7 +3004,10 @@ impl Kernel {
         request: u32,
         arg: Value,
     ) -> Result<Value, Error> {
-        let is_mutating = matches!(request, EXT_IOC_MERGE | EXT_IOC_UNMERGE | EXT_IOC_REFRESH);
+        let is_mutating = matches!(
+            request,
+            EXT_IOC_MERGE | EXT_IOC_UNMERGE | EXT_IOC_REFRESH | EXT_IOC_STAGE2_AUTO_MERGE
+        );
         let serialize_op = is_mutating || request == EXT_IOC_LIST;
         let mut caller_uid = verify_ext_ctl_fd(vfs, pid, raw_fd, is_mutating).await?;
 
@@ -2760,7 +3127,444 @@ impl Kernel {
                 })
                 .map_err(|_| Error::from(Errno::EIO))?)
             }
+            EXT_IOC_STAGE2_AUTO_MERGE => {
+                let _req: ExtStage2AutoMergeReq = parse_strict_ext_req(&arg)?;
+                if ext_state.borrow().stage2_auto_merge_complete() {
+                    return serde_json::to_value(ExtStage2AutoMergeResp { merged: true })
+                        .map_err(|_| Error::from(Errno::EIO));
+                }
+                let extra_nss = self.collect_extra_namespaces(vfs);
+                let warnings = Box::pin(auto_merge_stage2_extensions_in_namespaces(
+                    vfs,
+                    &ext_state,
+                    &extra_nss,
+                    fallback_trust,
+                    now,
+                ))
+                .await?;
+                if !warnings.is_empty() {
+                    self.vfs_rt.borrow_mut().banners.extend(warnings);
+                }
+                self.notify_namespaces_changed(vfs, &extra_nss);
+                Ok(serde_json::to_value(ExtStage2AutoMergeResp { merged: true })
+                    .map_err(|_| Error::from(Errno::EIO))?)
+            }
             _ => Err(Error::from(Errno::ENOTTY)),
         }
+    }
+}
+
+#[cfg(test)]
+mod r3_unit_tests {
+    use super::*;
+    use abi::ext_ctl::{EXT_IOC_STAGE2_AUTO_MERGE, ExtStage2AutoMergeResp};
+
+    #[test]
+    fn r2_h3_lookup_base_dir_layer_at_fails_closed_on_symlink_and_non_dir() {
+        let mem = Rc::new(MemFs::new(
+            FsId("r2-h3-base".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1, 0)),
+        ));
+        let cred = Cred::root();
+        vfs::now_or_never(async {
+            mem.mkdir(&cred, &mem.root(), "etc", 0o755).await.unwrap();
+            mem.symlink(&cred, &mem.root(), "sym", "/etc")
+                .await
+                .unwrap();
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true);
+            let (_, fh) = mem.create(&cred, &mem.root(), "reg", 0o644, &opts).await.unwrap();
+            mem.release(&fh).await.unwrap();
+
+            let fs_dyn: Rc<dyn Filesystem> = mem.clone();
+            assert!(
+                lookup_base_dir_layer(Rc::clone(&fs_dyn), "etc")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                lookup_base_dir_layer(Rc::clone(&fs_dyn), "missing")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                lookup_base_dir_layer(Rc::clone(&fs_dyn), "sym")
+                    .await
+                    .err(),
+                Some(Errno::ELOOP)
+            );
+            assert_eq!(
+                lookup_base_dir_layer(Rc::clone(&fs_dyn), "reg")
+                    .await
+                    .err(),
+                Some(Errno::ENOTDIR)
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_h4_stage2_auto_merge_tracks_classes_separately_and_fails_closed_without_os_release() {
+        let kernel = Kernel::new("boot-r2-h4", "inst-r2-h4").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::new(RefCell::new(ExtManagerState::new()));
+        vfs::now_or_never(async {
+            // 1. Missing immutable `host_os_release` with mandatory selector MUST fail closed (`ENOENT`)!
+            ext_state.borrow_mut().boot_sysext_selectors = vec!["required-ext".to_string()];
+            let err = auto_merge_stage2_extensions(&vfs, &ext_state, None, 100)
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::ENOENT);
+            assert!(!ext_state.borrow().stage2_sysext_merged);
+            assert!(!ext_state.borrow().stage2_auto_merge_complete());
+
+            // 2. With `host_os_release` present, Confext (optional) succeeds while mandatory Sysext
+            //    fails: `stage2_confext_merged == true`, `stage2_sysext_merged == false`, and a
+            //    retry MUST NOT skip `Sysext`!
+            let os_rel = OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap();
+            ext_state.borrow_mut().host_os_release = Some(os_rel);
+            let err2 = auto_merge_stage2_extensions(&vfs, &ext_state, None, 100)
+                .await
+                .unwrap_err();
+            assert_eq!(err2.errno, Errno::ENOENT);
+            assert!(ext_state.borrow().stage2_confext_merged);
+            assert!(!ext_state.borrow().stage2_sysext_merged);
+            assert!(!ext_state.borrow().stage2_auto_merge_complete());
+
+            // Retrying MUST still fail because `Sysext` was NOT marked complete!
+            let err3 = auto_merge_stage2_extensions(&vfs, &ext_state, None, 100)
+                .await
+                .unwrap_err();
+            assert_eq!(err3.errno, Errno::ENOENT);
+            assert!(!ext_state.borrow().stage2_auto_merge_complete());
+
+            // Clearing the unsatisfied selector lets retry finish `Sysext` and complete Stage 2.
+            ext_state.borrow_mut().boot_sysext_selectors.clear();
+            auto_merge_stage2_extensions(&vfs, &ext_state, None, 100)
+                .await
+                .unwrap();
+            assert!(ext_state.borrow().stage2_auto_merge_complete());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_b3_ext_ioc_stage2_auto_merge_enforces_root_rw_and_is_idempotent() {
+        let kernel = Kernel::new("boot-r2-b3", "inst-r2-b3").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        vfs::now_or_never(async {
+            // Prepare minimal `/etc` + immutable `host_os_release` in kernel's `ext_state`.
+            let os_rel = OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap();
+            kernel.vfs_rt.borrow().ext_state.borrow_mut().host_os_release = Some(os_rel);
+
+            // Spawn unprivileged process (uid 60001) with `/dev/ext-ctl` opened O_RDONLY.
+            let unpriv_pid = 42u32;
+            let unpriv_cred = Cred::new(os_core::permissions::Identity {
+                id: 60_001,
+                group: 60_001,
+                groups: [60_001].into_iter().collect(),
+            });
+            vfs.spawn_process(unpriv_pid, INIT, unpriv_cred, None, None, None)
+                .unwrap();
+
+            // Root `O_RDONLY` fd -> `EBADF`!
+            let ro_fd = vfs
+                .openat(INIT, StartAnchor::Root, EXT_CTL_DEVICE, abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .ext_ioctl(&vfs, INIT, ro_fd, EXT_IOC_STAGE2_AUTO_MERGE, Value::Null)
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EBADF
+            );
+            let _ = vfs.close(INIT, ro_fd).await;
+
+            // Unprivileged caller on `O_RDONLY` fd -> `EBADF` (and cannot even open O_RDWR since 0644).
+            assert_eq!(
+                vfs.openat(unpriv_pid, StartAnchor::Root, EXT_CTL_DEVICE, abi::O_RDWR, 0)
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES
+            );
+            let unpriv_ro = vfs
+                .openat(unpriv_pid, StartAnchor::Root, EXT_CTL_DEVICE, abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .ext_ioctl(
+                        &vfs,
+                        unpriv_pid,
+                        unpriv_ro,
+                        EXT_IOC_STAGE2_AUTO_MERGE,
+                        Value::Null
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EBADF
+            );
+            let _ = vfs.close(unpriv_pid, unpriv_ro).await;
+
+            // Root `O_RDWR` succeeds and marks both Stage 2 classes complete.
+            let rw_fd = vfs
+                .openat(INIT, StartAnchor::Root, EXT_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let val = kernel
+                .ext_ioctl(&vfs, INIT, rw_fd, EXT_IOC_STAGE2_AUTO_MERGE, Value::Null)
+                .await
+                .unwrap();
+            let resp: ExtStage2AutoMergeResp = serde_json::from_value(val).unwrap();
+            assert!(resp.merged);
+            assert!(
+                kernel
+                    .vfs_rt
+                    .borrow()
+                    .ext_state
+                    .borrow()
+                    .stage2_auto_merge_complete()
+            );
+
+            // Second call is idempotent `Ok(ExtStage2AutoMergeResp { merged: true })`!
+            let val2 = kernel
+                .ext_ioctl(&vfs, INIT, rw_fd, EXT_IOC_STAGE2_AUTO_MERGE, Value::Null)
+                .await
+                .unwrap();
+            let resp2: ExtStage2AutoMergeResp = serde_json::from_value(val2).unwrap();
+            assert!(resp2.merged);
+            let _ = vfs.close(INIT, rw_fd).await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_h6_propagate_overlay_swap_propagates_error_and_restores_prior_overlay() {
+        let kernel = Kernel::new("boot-r2-h6-ext", "inst-r2-h6-ext").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        vfs::now_or_never(async {
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/opt", 0o755).await;
+            let _ = vfs
+                .mkdirat(INIT, StartAnchor::Root, "/opt/private", 0o700)
+                .await;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/run", 0o755).await;
+
+            // Clone a session namespace that has `/opt` mounted to `old_backing` AND a private
+            // `/opt/private` mount, then attempt to mount a new overlay at a non-existent path
+            // `/nonexistent-hierarchy` -> MUST return `Err` AND preserve `old_backing`!
+            let sys_ns = vfs.system_namespace();
+            let (sess_ns, _) = vfs.clone_namespace(&sys_ns);
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+
+            let old_mem = Rc::new(MemFs::new(
+                FsId("old-opt".into()),
+                10,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            old_mem
+                .mkdir(&root_cred, &old_mem.root(), "private", 0o700)
+                .await
+                .unwrap();
+            let old_backing = Rc::new(MountBacking::new(old_mem, FsType::TmpFs));
+            vfs.mount_on_namespace(
+                &sess_ns,
+                &root_cred,
+                Rc::clone(&old_backing),
+                None,
+                "overlay",
+                "/opt",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // New backing that LACKS `/opt/private` directory -> moving `/opt/private` back fails,
+            // forcing `propagate_overlay_swap_to_namespace` to roll back to `old_backing` AND restore
+            // `/opt/private`!
+            let priv_mem = Rc::new(MemFs::new(
+                FsId("priv-opt".into()),
+                11,
+                0,
+                0,
+                0o700,
+                Box::new(|| (1, 0)),
+            ));
+            let priv_backing = Rc::new(MountBacking::new(priv_mem, FsType::TmpFs));
+            vfs.mount_on_namespace(
+                &sess_ns,
+                &root_cred,
+                Rc::clone(&priv_backing),
+                None,
+                "tmpfs",
+                "/opt/private",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let bad_new_mem = Rc::new(MemFs::new(
+                FsId("bad-new-opt".into()),
+                12,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let bad_new_backing = Rc::new(MountBacking::new(bad_new_mem, FsType::TmpFs));
+
+            let err = propagate_overlay_swap_to_namespace(
+                &vfs,
+                &sess_ns,
+                &root_cred,
+                "/opt",
+                Some(&old_backing),
+                Some(&(Rc::clone(&bad_new_backing), MountFlags::default(), 0)),
+                "/run/.ext-opt-private-hold",
+            )
+            .await
+            .expect_err("missing /opt/private in new overlay must fail and roll back");
+            assert_eq!(err.errno, Errno::ENOENT);
+
+            // Prior overlay AND `/opt/private` must both be restored in `sess_ns`!
+            let has_old = sess_ns
+                .borrow()
+                .mounts()
+                .values()
+                .any(|m| Rc::ptr_eq(&m.slot.backing, &old_backing));
+            let has_bad = sess_ns
+                .borrow()
+                .mounts()
+                .values()
+                .any(|m| Rc::ptr_eq(&m.slot.backing, &bad_new_backing));
+            assert!(has_old, "R2-H6: prior overlay must be restored on failure");
+            assert!(!has_bad, "R2-H6: failed new overlay must be detached on rollback");
+            assert!(
+                find_mount_id_at_path(&sess_ns, &root_cred, "/opt/private")
+                    .await
+                    .is_some(),
+                "R2-H6: /opt/private must be restored cleanly on rollback"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_h3_esp_pin_absence_rejects_post_boot_creation() {
+        let kernel = Kernel::new("boot-r2-h3-abs", "inst-r2-h3-abs").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+
+        vfs::now_or_never(async {
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/boot", 0o755).await;
+            // While `/boot/publisher-pins.json` remains absent, loading succeeds with empty pins.
+            let pins = load_effective_publisher_pins(&vfs, &[], EspPinBootState::Absent)
+                .await
+                .unwrap();
+            assert!(pins.is_empty());
+
+            // Inject `/boot/publisher-pins.json` POST-BOOT: pinned `Absent` MUST fail closed (`EACCES`)!
+            let fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    ESP_PUBLISHER_PINS_PATH,
+                    abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                    0o600,
+                )
+                .await
+                .unwrap();
+            let _ = vfs.write(INIT, fd, b"[]").await.unwrap();
+            let _ = vfs.close(INIT, fd).await;
+
+            let err = load_effective_publisher_pins(&vfs, &[], EspPinBootState::Absent)
+                .await
+                .expect_err("post-boot creation of /boot/publisher-pins.json must be rejected");
+            assert_eq!(err.errno, Errno::EACCES);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_m13_unprivileged_ext_list_bounds_scan_entries_and_rejections() {
+        let kernel = Kernel::new("boot-r2-m13", "inst-r2-m13").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+
+        vfs::now_or_never(async {
+            kernel.vfs_rt.borrow().ext_state.borrow_mut().host_os_release =
+                Some(OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+            for d in ["/var", "/var/lib", "/var/lib/extensions"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            // Populate 140 malformed `.raw` entries (> UNPRIV_LIST_MAX_SCAN_ENTRIES = 128).
+            for i in 0..140u32 {
+                let p = format!("/var/lib/extensions/bad-{i:03}.raw");
+                let fd = vfs
+                    .openat(
+                        INIT,
+                        StartAnchor::Root,
+                        &p,
+                        abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                        0o644,
+                    )
+                    .await
+                    .unwrap();
+                let _ = vfs.write(INIT, fd, b"not-a-valid-cowpack").await.unwrap();
+                let _ = vfs.close(INIT, fd).await;
+            }
+
+            let unpriv_pid = 77u32;
+            let unpriv_cred = Cred::new(os_core::permissions::Identity {
+                id: 60_001,
+                group: 60_001,
+                groups: [60_001].into_iter().collect(),
+            });
+            vfs.spawn_process(unpriv_pid, INIT, unpriv_cred, None, None, None)
+                .unwrap();
+
+            let ro_fd = vfs
+                .openat(unpriv_pid, StartAnchor::Root, EXT_CTL_DEVICE, abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let val = kernel
+                .ext_ioctl(
+                    &vfs,
+                    unpriv_pid,
+                    ro_fd,
+                    EXT_IOC_LIST,
+                    serde_json::to_value(ExtListReq {
+                        class: ExtensionClass::Sysext,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let resp: ExtListResp = serde_json::from_value(val).unwrap();
+            let rejected_count = resp.candidates.iter().filter(|c| !c.verified).count();
+            assert!(
+                rejected_count <= UNPRIV_LIST_MAX_REJECTIONS,
+                "R2-M13: unprivileged rejection list {} exceeded cap {}",
+                rejected_count,
+                UNPRIV_LIST_MAX_REJECTIONS
+            );
+            assert_eq!(rejected_count, UNPRIV_LIST_MAX_REJECTIONS);
+            let _ = vfs.close(unpriv_pid, ro_fd).await;
+        })
+        .unwrap();
     }
 }

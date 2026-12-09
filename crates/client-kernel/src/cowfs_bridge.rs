@@ -2159,26 +2159,96 @@ pub fn format_legacy_etc_message(volume_uuid: &str, found: Option<&str>) -> Stri
     }
 }
 
+/// Classified failure from [`verify_amutable_root_layout`] (`R2-B4`).
+///
+/// Strictly separates genuine legacy mutable `/etc` layout stamps (eligible for user-confirmed
+/// live-root reset) from transient backing I/O errors (which MUST surface as `IoError` and
+/// NEVER authorize destructive root volume deletion).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AmutableRootLayoutError {
+    LegacyLayout(Option<String>),
+    IoError { errno: Errno, detail: String },
+}
+
+/// Rewrite ONLY exact `root=` BLS option tokens targeting `volume_uuid` back to
+/// `root=cowfs:UUID=auto`, preserving every unrelated option verbatim (`R2-M12`).
+///
+/// Returns `Some(updated_options)` iff at least one exact `root=` token matched `volume_uuid`,
+/// or `None` when no `root=` token targeted `volume_uuid` (never matching arbitrary substrings).
+pub fn rewrite_bls_root_options_for_deleted_uuid(
+    options: &[String],
+    volume_uuid: &str,
+) -> Option<Vec<String>> {
+    let target_a = format!("root=cowfs:UUID={volume_uuid}");
+    let target_b = format!("root=UUID={volume_uuid}");
+    let target_c = format!("root=cowfs:{volume_uuid}");
+    let mut changed = false;
+    let mut out = Vec::with_capacity(options.len());
+    for line in options {
+        let mut line_changed = false;
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        let mut rebuilt = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            if tok == target_a || tok == target_b || tok == target_c {
+                rebuilt.push("root=cowfs:UUID=auto");
+                line_changed = true;
+                changed = true;
+            } else {
+                rebuilt.push(tok);
+            }
+        }
+        if line_changed {
+            out.push(rebuilt.join(" "));
+        } else {
+            out.push(line.clone());
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Verify an existing local `CowFs` root volume carries `trusted.cowfs.layout_version == "amutable-v1"`
 /// and a matching `trusted.cowfs.etc_sha384` on `ROOT_INO`. Fails closed on legacy roots without
-/// mutating user data!
+/// mutating user data, and distinguishes backing I/O errors (`IoError`) from genuine legacy stamps
+/// (`LegacyLayout`) so transient read errors can NEVER trigger destructive root reset (`R2-B4`).
 pub async fn verify_amutable_root_layout<H: HeadStore + 'static, P: PackStore + 'static>(
     fs: &CowFs<H, P>,
-) -> std::result::Result<(), Option<String>> {
-    let found = fs.layout_version().await.unwrap_or(None);
+) -> std::result::Result<(), AmutableRootLayoutError> {
+    let found = fs
+        .layout_version()
+        .await
+        .map_err(|errno| AmutableRootLayoutError::IoError {
+            errno,
+            detail: format!("failed to read root layout_version xattr: {errno:?}"),
+        })?;
     if found.as_deref() != Some(abi::volume::AMUTABLE_LAYOUT_V1) {
-        return Err(found);
+        return Err(AmutableRootLayoutError::LegacyLayout(found));
     }
-    let stamped_etc = fs.etc_sha384().await.unwrap_or(None);
+    let stamped_etc = fs
+        .etc_sha384()
+        .await
+        .map_err(|errno| AmutableRootLayoutError::IoError {
+            errno,
+            detail: format!("failed to read root etc_sha384 xattr: {errno:?}"),
+        })?;
     let Some(expected_hex) = stamped_etc else {
-        return Err(Some("amutable-v1:missing-etc-sha384".to_string()));
+        return Err(AmutableRootLayoutError::LegacyLayout(Some(
+            "amutable-v1:missing-etc-sha384".to_string(),
+        )));
     };
     if !abi::boot::is_lower_hex_sha384(&expected_hex) {
-        return Err(Some("amutable-v1:invalid-etc-sha384".to_string()));
+        return Err(AmutableRootLayoutError::LegacyLayout(Some(
+            "amutable-v1:invalid-etc-sha384".to_string(),
+        )));
     }
     match compute_canonical_etc_sha384(fs).await {
         Ok(actual) if actual == expected_hex => Ok(()),
-        _ => Err(Some("amutable-v1:etc-sha384-mismatch".to_string())),
+        Ok(_) => Err(AmutableRootLayoutError::LegacyLayout(Some(
+            "amutable-v1:etc-sha384-mismatch".to_string(),
+        ))),
+        Err(errno) => Err(AmutableRootLayoutError::IoError {
+            errno,
+            detail: format!("failed to compute canonical /etc SHA-384: {errno:?}"),
+        }),
     }
 }
 
@@ -4289,5 +4359,165 @@ mod tests {
         // Verify reap_orphans actually ran AFTER pin verification (if orphan advanced epoch).
         assert!(opened.fs.current_head().epoch >= pre_reap_head.epoch);
         block_on(opened.fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn r2_m12_rewrite_bls_root_options_matches_exact_root_tokens_and_preserves_other_options() {
+        let opts = vec![
+            "root=cowfs:UUID=vol-1 ro os.sysext=foo os.note=vol-1 systemd.volatile=yes".to_string(),
+            "quiet".to_string(),
+        ];
+        let rewritten =
+            rewrite_bls_root_options_for_deleted_uuid(&opts, "vol-1").expect("exact root match");
+        assert_eq!(
+            rewritten,
+            vec![
+                "root=cowfs:UUID=auto ro os.sysext=foo os.note=vol-1 systemd.volatile=yes"
+                    .to_string(),
+                "quiet".to_string(),
+            ]
+        );
+        // Substring of another volume UUID (`vol-10`) or unrelated option must NOT match!
+        let unrelated = vec![
+            "root=cowfs:UUID=vol-10 ro os.note=vol-1".to_string(),
+        ];
+        assert_eq!(
+            rewrite_bls_root_options_for_deleted_uuid(&unrelated, "vol-1"),
+            None
+        );
+        // Also matches `root=UUID=<uuid>` and `root=cowfs:<uuid>` exactly.
+        assert_eq!(
+            rewrite_bls_root_options_for_deleted_uuid(
+                &["root=UUID=abc ro".to_string()],
+                "abc"
+            ),
+            Some(vec!["root=cowfs:UUID=auto ro".to_string()])
+        );
+        assert_eq!(
+            rewrite_bls_root_options_for_deleted_uuid(
+                &["root=cowfs:abc ro".to_string()],
+                "abc"
+            ),
+            Some(vec!["root=cowfs:UUID=auto ro".to_string()])
+        );
+    }
+
+    #[test]
+    fn r2_b4_verify_amutable_root_layout_distinguishes_io_error_from_legacy_layout() {
+        struct ToggleFailPackStore {
+            inner: Rc<TestPackStore>,
+            fail: std::cell::Cell<bool>,
+        }
+        impl PackStore for ToggleFailPackStore {
+            fn write_pack<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+                bytes: &'a [u8],
+            ) -> BoxFuture<'a, PackMeta> {
+                self.inner.write_pack(pack_id, bytes)
+            }
+            fn read_pack_range<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+                offset: u32,
+                len: u32,
+            ) -> BoxFuture<'a, Vec<u8>> {
+                if self.fail.get() {
+                    Box::pin(async { Err(Errno::EIO) })
+                } else {
+                    self.inner.read_pack_range(pack_id, offset, len)
+                }
+            }
+            fn read_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, PackTrailer> {
+                if self.fail.get() {
+                    Box::pin(async { Err(Errno::EIO) })
+                } else {
+                    self.inner.read_pack_trailer(pack_id)
+                }
+            }
+            fn stat_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, Option<u64>> {
+                self.inner.stat_pack(pack_id)
+            }
+            fn list_packs(&self) -> BoxFuture<'_, Vec<PackId>> {
+                self.inner.list_packs()
+            }
+            fn delete_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, ()> {
+                self.inner.delete_pack(pack_id)
+            }
+        }
+
+        let hs = Rc::new(TestHeadStore::new());
+        let inner_ps = Rc::new(TestPackStore::new());
+        let ps = Rc::new(ToggleFailPackStore {
+            inner: Rc::clone(&inner_ps),
+            fail: std::cell::Cell::new(false),
+        });
+        let vol = VolumeId("vol-r2-b4-io".into());
+        block_on(CowFs::format_volume(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            Timespec { sec: 10, nsec: 0 },
+        ))
+        .unwrap();
+        let fs = block_on(CowFs::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(fixed_clock()),
+        ))
+        .unwrap();
+        let rc = Cred::root();
+        let etc_h = block_on(fs.mkdir(&rc, &fs.root(), "etc", 0o755))
+            .unwrap()
+            .handle;
+        let mut opts = vfs::OpenOptions::new();
+        opts.write(true).create(true);
+        let (_, fh) = block_on(fs.create(&rc, &etc_h, "hosts", 0o644, &opts)).unwrap();
+        let big_hosts = vec![b'A'; 8192];
+        block_on(fs.write_at(&fh, &big_hosts, vfs::WriteAt::Offset(0))).unwrap();
+        block_on(fs.release(&fh)).unwrap();
+        let etc_sha = block_on(compute_canonical_etc_sha384(&fs)).unwrap();
+        block_on(fs.setxattr(
+            &rc,
+            &fs.root(),
+            abi::volume::XATTR_COWFS_LAYOUT_VERSION,
+            abi::volume::AMUTABLE_LAYOUT_V1.as_bytes(),
+            vfs::XattrFlags::empty(),
+        ))
+        .unwrap();
+        block_on(fs.setxattr(
+            &rc,
+            &fs.root(),
+            abi::volume::XATTR_COWFS_ETC_SHA384,
+            etc_sha.as_bytes(),
+            vfs::XattrFlags::empty(),
+        ))
+        .unwrap();
+        block_on(fs.close_clean()).unwrap();
+
+        // Re-open fresh with cold cache, then inject backing pack-store `EIO`!
+        let fs_reopened = block_on(CowFs::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            vol,
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_browser(fixed_clock()),
+        ))
+        .unwrap();
+        ps.fail.set(true);
+        let err = block_on(verify_amutable_root_layout(&fs_reopened))
+            .expect_err("injected EIO must fail verification");
+        assert!(
+            matches!(err, AmutableRootLayoutError::IoError { errno: Errno::EIO, .. }),
+            "R2-B4: backing I/O error must classify as IoError, NOT LegacyLayout (got {err:?})"
+        );
+        ps.fail.set(false);
+        assert!(block_on(verify_amutable_root_layout(&fs_reopened)).is_ok());
+        block_on(fs_reopened.close_clean()).unwrap();
     }
 }
