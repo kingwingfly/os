@@ -117,7 +117,7 @@ pub(crate) enum ActiveHomedFs {
     },
     #[allow(dead_code)]
     Mem {
-        fs: Rc<vfs::memfs::MemFs>,
+        fs: Rc<dyn Filesystem>,
     },
 }
 
@@ -209,6 +209,9 @@ pub(crate) async fn commit_all_active_homed(
 pub(crate) struct ActiveHomedMount {
     pub(crate) mount_point: String,
     pub(crate) mount_id: MountId,
+    pub(crate) source_label: String,
+    pub(crate) mflags: MountFlags,
+    pub(crate) locked_flags: u64,
     pub(crate) backing: Rc<MountBacking>,
     pub(crate) mapper_name: Option<String>,
     pub(crate) fs: ActiveHomedFs,
@@ -221,6 +224,16 @@ pub struct HomedManagerState {
     pub(crate) active_mounts: BTreeMap<String, ActiveHomedMount>,
     /// Secret-free public signed records for known `cowfs_cloud` `home:<user>` accounts.
     pub(crate) cloud_public_records: BTreeMap<String, SignedHomedRecord>,
+    /// Users whose home mount was cleanly unmounted & closed, but `dm_reg.remove_mapping` failed
+    /// (e.g. `EBUSY`); retained in `registry` so `HOMED_IOC_DEACTIVATE` can be retried cleanly and
+    /// `HOMED_IOC_REMOVE` stays blocked until the dm-crypt mapping is removed (`R3-H8`).
+    pub(crate) pending_mapper_cleanup: BTreeMap<String, String>,
+    /// Superseded LUKS2 keyslot IDs whose Phase 3 wipe failed (`R3-H2` parity), retried on
+    /// subsequent `HOMED_IOC_PASSWD` or `HOMED_IOC_ACTIVATE`.
+    pub(crate) pending_stale_keyslots: BTreeMap<String, Vec<String>>,
+    /// Monotonic counter bumped whenever `active_mounts` changes so concurrent `session_begin_core`
+    /// reconciles newly activated/deactivated homes (`R3-H7`).
+    pub(crate) mount_gen: u64,
     /// Serializes mutating `/dev/homed-ctl` operations.
     pub(crate) op_lock: Rc<Mutex<()>>,
 }
@@ -238,6 +251,9 @@ impl HomedManagerState {
             registry: HomedRegistry::new(),
             active_mounts: BTreeMap::new(),
             cloud_public_records: BTreeMap::new(),
+            pending_mapper_cleanup: BTreeMap::new(),
+            pending_stale_keyslots: BTreeMap::new(),
+            mount_gen: 0,
             op_lock: Rc::new(Mutex::new(())),
         }
     }
@@ -754,6 +770,8 @@ async fn write_file_atomic_root(
                 },
             )
             .await;
+        // `R3-H9`: durably fsync temp file contents BEFORE closing and renaming!
+        vfs.fsync(INIT, fd).await?;
         Ok(())
     }
     .await;
@@ -781,7 +799,24 @@ async fn write_file_atomic_root(
         let _ = vfs.unlinkat(INIT, StartAnchor::Root, &tmp_path, false).await;
         return Err(e);
     }
+    // `R3-H9`: fsync parent directory so the atomic rename entry is durable!
+    fsync_dir_root(vfs, parent).await?;
     Ok(())
+}
+
+async fn fsync_dir_root(vfs: &Vfs, dir_path: &str) -> vfs::Result<()> {
+    let dir_fd = vfs
+        .openat(
+            INIT,
+            StartAnchor::Root,
+            dir_path,
+            abi::O_RDONLY | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+            0,
+        )
+        .await?;
+    let sync_res = vfs.fsync(INIT, dir_fd).await;
+    let close_res = vfs.close(INIT, dir_fd).await;
+    sync_res.and(close_res)
 }
 
 async fn read_file_capped_nofollow(
@@ -1035,11 +1070,11 @@ impl Seek for FlushOrderedLuks2Io {
     }
 }
 
-async fn write_luks2_token_to_file(
+async fn prepare_luks2_token_io(
     file: &FileRef,
     token_id: &str,
     token_value: Value,
-) -> Result<(), Error> {
+) -> Result<FlushOrderedLuks2Io, Error> {
     let (info, _, _) = read_luks2_info_and_tokens_from_file(file).await?;
     let dual_len = info
         .hdr_size
@@ -1056,7 +1091,58 @@ async fn write_luks2_token_to_file(
         .map_err(Error::from)?;
     let mut io = FlushOrderedLuks2Io::new(dual_bytes, dual_len)?;
     os_luks2::write_token(&mut io, token_id, token_value).map_err(map_luks_err)?;
+    Ok(io)
+}
+
+#[allow(dead_code)]
+async fn write_luks2_token_to_file(
+    file: &FileRef,
+    token_id: &str,
+    token_value: Value,
+) -> Result<(), Error> {
+    let io = prepare_luks2_token_io(file, token_id, token_value).await?;
     io.commit_fsynced(file).await
+}
+
+/// Best-effort prune any previously recorded stale LUKS2 keyslots for `user_name` (`R3-H2` parity),
+/// keeping any slot that still fails so a later rotation/activation can retry.
+async fn prune_pending_stale_keyslots(
+    state: &Rc<RefCell<HomedManagerState>>,
+    file: &FileRef,
+    user_name: &str,
+    keep_slot_id: Option<&str>,
+) {
+    let pending = state
+        .borrow_mut()
+        .pending_stale_keyslots
+        .remove(user_name)
+        .unwrap_or_default();
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    for slot_id in pending {
+        if keep_slot_id == Some(slot_id.as_str()) {
+            continue;
+        }
+        match kill_luks2_keyslot_and_put_token_on_file(file, &slot_id, None, None).await {
+            Ok(()) => {}
+            Err(e) if e.errno == Errno::ENOENT => {}
+            Err(_) => remaining.push(slot_id),
+        }
+    }
+    if !remaining.is_empty() {
+        let mut st = state.borrow_mut();
+        let entry = st
+            .pending_stale_keyslots
+            .entry(user_name.to_string())
+            .or_default();
+        for s in remaining {
+            if !entry.contains(&s) {
+                entry.push(s);
+            }
+        }
+    }
 }
 
 /// Phase 1 of crash-safe 3-phase `HOMED_IOC_PASSWD` (`R2-B2`): add a fresh keyslot for
@@ -1665,8 +1751,44 @@ pub(crate) async fn activate_homed_user_core(
     user_name: &str,
     passphrase_opt: Option<&[u8]>,
 ) -> Result<HomedActivateResp, Error> {
+    let snapshot: Vec<Rc<RefCell<MountNamespace>>> = extra_nss.to_vec();
+    let (resp, _affected) = activate_homed_user_dynamic(
+        vfs,
+        dm_reg,
+        state,
+        cloud_store,
+        || snapshot.clone(),
+        user_name,
+        passphrase_opt,
+    )
+    .await?;
+    Ok(resp)
+}
+
+type SharedNsList = Vec<Rc<RefCell<MountNamespace>>>;
+
+/// Core activation helper (`R3-H7`) that collects live session namespaces STRICTLY AFTER async
+/// KDF unlock, `CowFs::open`, and `~/.identity` verification (never snapshotting before awaits!),
+/// mounts on `sys_ns` and every live session namespace that does not already carry the backing,
+/// and returns `(resp, affected_extra_nss)`.
+#[allow(clippy::too_many_arguments)]
+async fn activate_homed_user_dynamic(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    cloud_store: Option<Rc<crate::cowfs_bridge::JsCowfsStore>>,
+    collect_extra_nss: impl Fn() -> SharedNsList,
+    user_name: &str,
+    passphrase_opt: Option<&[u8]>,
+) -> Result<(HomedActivateResp, SharedNsList), Error> {
     if !valid_homed_username(user_name) {
         return Err(Error::because(Errno::EINVAL, "invalid or reserved username"));
+    }
+    if state.borrow().pending_mapper_cleanup.contains_key(user_name) {
+        return Err(Error::because(
+            Errno::EBUSY,
+            format!("homed user '{user_name}' has a pending dm-crypt mapper cleanup; retry deactivate first"),
+        ));
     }
     if state.borrow().registry.get_by_name(user_name).is_some() {
         return Err(Error::because(
@@ -1825,7 +1947,7 @@ pub(crate) async fn activate_homed_user_core(
         let mut dm_guard_opt: Option<DmMountGuard> = None;
         let mut registered = false;
 
-        let activate_inner: Result<(HomedActivateResp, ActiveHomedMount), Error> = async {
+        let activate_inner: Result<(HomedActivateResp, ActiveHomedMount, SharedNsList), Error> = async {
             let (dm_dev, dm_guard) = dm_reg
                 .acquire_mount(&mapper_name, true)
                 .map_err(Error::from)?;
@@ -1857,12 +1979,16 @@ pub(crate) async fn activate_homed_user_core(
             // open `CowFs` handle STRICTLY BEFORE mounting `/home/<user>` into ANY VFS namespace!
             let identity =
                 verify_identity_in_fs(&*cowfs, &signers, &token, Some(&passphrase)).await?;
+            // `R3-H2` parity: best-effort prune any stale superseded keyslots recorded after an
+            // earlier interrupted Phase 3 password rotation (never killing the unlocked slot).
+            prune_pending_stale_keyslots(state, &backing_file, user_name, None).await;
 
             // Step 6: Verify `/home` and `/home/<user>` via lstat / O_NOFOLLOW (no symlinks!).
             let mp = prepare_home_mountpoint(vfs, user_name).await?;
 
             // Step 7: Mount verified RW `cowfs` (`nosuid,nodev`) onto `sys_ns` and propagate to
-            // all live cloned session namespaces (`H1`), binding `DmMountGuard` to `with_on_release`.
+            // all live cloned session namespaces (`H1` + `R3-H7`), collecting live namespaces
+            // AFTER async KDF/verify/mount so concurrent `session_begin_core` calls are never missed!
             let sys_ns = vfs.system_namespace();
             let mut root_cred = Cred::root();
             root_cred.umask = 0;
@@ -1897,8 +2023,17 @@ pub(crate) async fn activate_homed_user_core(
                 .await
                 .map_err(Error::from)?;
             mounted_in.push((Rc::clone(&sys_ns), mnt_id));
-            for sns in extra_nss {
+            let live_extra_nss = collect_extra_nss();
+            for sns in &live_extra_nss {
                 if Rc::ptr_eq(sns, &sys_ns) {
+                    continue;
+                }
+                let already_present = sns
+                    .borrow()
+                    .mounts()
+                    .values()
+                    .any(|m| Rc::ptr_eq(&m.slot.backing, &backing));
+                if already_present {
                     continue;
                 }
                 let sid = vfs
@@ -1936,6 +2071,9 @@ pub(crate) async fn activate_homed_user_core(
             let active_mnt = ActiveHomedMount {
                 mount_point: mp.clone(),
                 mount_id: mnt_id,
+                source_label: src_label,
+                mflags,
+                locked_flags,
                 backing: backing_opt.take().expect("backing"),
                 mapper_name: Some(mapper_name.clone()),
                 fs: ActiveHomedFs::Luks2 {
@@ -1950,18 +2088,58 @@ pub(crate) async fn activate_homed_user_core(
                     mapper_name: Some(mapper_name.clone()),
                 },
                 active_mnt,
+                live_extra_nss,
             ))
         }
         .await;
 
         let _ = backing_file.close().await;
         match activate_inner {
-            Ok((resp, active_mnt)) => {
-                state
-                    .borrow_mut()
-                    .active_mounts
-                    .insert(user_name.to_string(), active_mnt);
-                Ok(resp)
+            Ok((resp, active_mnt, mut affected_nss)) => {
+                let backing_for_catchup = Rc::clone(&active_mnt.backing);
+                let mp_catchup = active_mnt.mount_point.clone();
+                let src_catchup = active_mnt.source_label.clone();
+                let fl_catchup = active_mnt.mflags;
+                let lfl_catchup = active_mnt.locked_flags;
+                {
+                    let mut st = state.borrow_mut();
+                    st.active_mounts.insert(user_name.to_string(), active_mnt);
+                    st.mount_gen = st.mount_gen.wrapping_add(1);
+                }
+                // `R3-H7`: Catch up any session namespace that registered across `sync_userdb_projection`.
+                let sys_ns = vfs.system_namespace();
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                for sns in collect_extra_nss() {
+                    if Rc::ptr_eq(&sns, &sys_ns) {
+                        continue;
+                    }
+                    let already = sns
+                        .borrow()
+                        .mounts()
+                        .values()
+                        .any(|m| Rc::ptr_eq(&m.slot.backing, &backing_for_catchup));
+                    if !already
+                        && vfs
+                            .mount_on_namespace(
+                                &sns,
+                                &root_cred,
+                                Rc::clone(&backing_for_catchup),
+                                None,
+                                &src_catchup,
+                                &mp_catchup,
+                                fl_catchup,
+                                lfl_catchup,
+                                None,
+                            )
+                            .await
+                            .is_ok()
+                        && !affected_nss.iter().any(|existing| Rc::ptr_eq(existing, &sns))
+                    {
+                        affected_nss.push(sns);
+                    }
+                }
+                Ok((resp, affected_nss))
             }
             Err(err) => {
                 // Full atomic rollback on ANY failure!
@@ -2020,7 +2198,7 @@ pub(crate) async fn activate_homed_user_core(
         let mut mounted_in: Vec<(Rc<RefCell<MountNamespace>>, MountId)> = Vec::new();
         let mut registered = false;
 
-        let res: Result<HomedActivateResp, Error> = async {
+        let res: Result<(HomedActivateResp, SharedNsList), Error> = async {
             // H2: Verify `~/.identity` directly on `CowFs` BEFORE mounting into any namespace!
             let pw_zero = passphrase_opt.map(|p| Zeroizing::new(p.to_vec()));
             let identity = verify_identity_in_fs(
@@ -2061,8 +2239,17 @@ pub(crate) async fn activate_homed_user_core(
                 .await
                 .map_err(Error::from)?;
             mounted_in.push((Rc::clone(&sys_ns), mnt_id));
-            for sns in extra_nss {
+            let mut live_extra_nss = collect_extra_nss();
+            for sns in &live_extra_nss {
                 if Rc::ptr_eq(sns, &sys_ns) {
+                    continue;
+                }
+                let already = sns
+                    .borrow()
+                    .mounts()
+                    .values()
+                    .any(|m| Rc::ptr_eq(&m.slot.backing, &backing));
+                if already {
                     continue;
                 }
                 let sid = vfs
@@ -2093,21 +2280,60 @@ pub(crate) async fn activate_homed_user_core(
             registered = true;
             let reg_clone = state.borrow().registry.clone();
             sync_userdb_projection(vfs, &reg_clone).await?;
-            state.borrow_mut().active_mounts.insert(
-                user_name.to_string(),
-                ActiveHomedMount {
-                    mount_point: mp.clone(),
-                    mount_id: mnt_id,
-                    backing,
+            {
+                let mut st = state.borrow_mut();
+                st.active_mounts.insert(
+                    user_name.to_string(),
+                    ActiveHomedMount {
+                        mount_point: mp.clone(),
+                        mount_id: mnt_id,
+                        source_label: src_label.clone(),
+                        mflags,
+                        locked_flags,
+                        backing: Rc::clone(&backing),
+                        mapper_name: None,
+                        fs: ActiveHomedFs::Cloud { fs: Rc::clone(&fs) },
+                    },
+                );
+                st.mount_gen = st.mount_gen.wrapping_add(1);
+            }
+            for sns in collect_extra_nss() {
+                if Rc::ptr_eq(&sns, &sys_ns) {
+                    continue;
+                }
+                let already = sns
+                    .borrow()
+                    .mounts()
+                    .values()
+                    .any(|m| Rc::ptr_eq(&m.slot.backing, &backing));
+                if !already
+                    && vfs
+                        .mount_on_namespace(
+                            &sns,
+                            &root_cred,
+                            Rc::clone(&backing),
+                            None,
+                            &src_label,
+                            &mp,
+                            mflags,
+                            locked_flags,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                    && !live_extra_nss.iter().any(|e| Rc::ptr_eq(e, &sns))
+                {
+                    live_extra_nss.push(sns);
+                }
+            }
+            Ok((
+                HomedActivateResp {
+                    user: summary,
+                    mount_point: mp,
                     mapper_name: None,
-                    fs: ActiveHomedFs::Cloud { fs: Rc::clone(&fs) },
                 },
-            );
-            Ok(HomedActivateResp {
-                user: summary,
-                mount_point: mp,
-                mapper_name: None,
-            })
+                live_extra_nss,
+            ))
         }
         .await;
         if let Err(err) = res {
@@ -2162,22 +2388,33 @@ pub async fn deactivate_homed_user_with_namespaces(
     has_live_procs_for_uid: bool,
 ) -> Result<(u32, HomedDeactivateResp), Error> {
     let snapshot: Vec<Rc<RefCell<MountNamespace>>> = extra_nss.to_vec();
-    let (uid, resp, _nss) = deactivate_homed_user_dynamic(
+    let mut effects = DeactivateSideEffects::default();
+    let (uid, resp) = deactivate_homed_user_dynamic(
         vfs,
         dm_reg,
         state,
         || snapshot.clone(),
         |_| has_live_procs_for_uid,
         user_name,
+        &mut effects,
     )
     .await?;
     Ok((uid, resp))
 }
 
-/// Core deactivation helper (`R2-H6`) that re-collects live session namespaces and re-checks live
-/// UID processes STRICTLY AFTER `active_mnt.fs.commit().await` (eliminating any `session_begin`
-/// clone race across the commit await), verifies zero lingering `MountBacking` references before
-/// `close_clean()`, and propagates `dm_reg.remove_mapping` errors rather than ignoring them.
+#[derive(Default)]
+struct DeactivateSideEffects {
+    unmounted_uid: Option<u32>,
+    unmounted_nss: Vec<Rc<RefCell<MountNamespace>>>,
+    unregistered_uid: Option<u32>,
+}
+
+/// Core deactivation helper (`R2-H6` + `R3-H8`) that re-collects live session namespaces and
+/// re-checks live UID processes STRICTLY AFTER `active_mnt.fs.commit().await`, runs `close_clean`
+/// and `dm_reg.remove_mapping` BEFORE unregistering from `registry` (retaining trackable state in
+/// `pending_mapper_cleanup` on `EBUSY` mapper failure so deactivation can be retried), and records
+/// every live side-effect into `effects` so callers ALWAYS notify namespaces, revoke sudo
+/// timestamps, and refresh local account caches whenever unmount or unregister occurred.
 async fn deactivate_homed_user_dynamic(
     vfs: &Vfs,
     dm_reg: &Arc<DmCryptRegistry>,
@@ -2185,7 +2422,8 @@ async fn deactivate_homed_user_dynamic(
     collect_extra_nss: impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
     has_live_procs_for_uid: impl Fn(u32) -> bool,
     user_name: &str,
-) -> Result<(u32, HomedDeactivateResp, Vec<Rc<RefCell<MountNamespace>>>), Error> {
+    effects: &mut DeactivateSideEffects,
+) -> Result<(u32, HomedDeactivateResp), Error> {
     if !valid_homed_username(user_name) {
         return Err(Error::because(Errno::EINVAL, "invalid username"));
     }
@@ -2202,6 +2440,36 @@ async fn deactivate_homed_user_dynamic(
             Errno::EBUSY,
             format!("processes owned by uid {uid} are still running"),
         ));
+    }
+
+    // `R3-H8`: Retry branch when a prior deactivation already unmounted `/home/<user>` and closed
+    // CowFS cleanly, but `dm_reg.remove_mapping` failed (e.g. `EBUSY`).
+    let pending_mapper = state
+        .borrow()
+        .pending_mapper_cleanup
+        .get(user_name)
+        .cloned();
+    if let Some(mname) = pending_mapper {
+        match dm_reg.remove_mapping(&Cred::root(), &mname).await {
+            Ok(()) | Err(Errno::ENOENT) => {
+                {
+                    let mut st = state.borrow_mut();
+                    st.pending_mapper_cleanup.remove(user_name);
+                    st.registry.unregister(user_name);
+                }
+                effects.unregistered_uid = Some(uid);
+                let reg_clone = state.borrow().registry.clone();
+                sync_userdb_projection(vfs, &reg_clone).await?;
+                return Ok((
+                    uid,
+                    HomedDeactivateResp {
+                        user_name: user_name.to_string(),
+                        deactivated: true,
+                    },
+                ));
+            }
+            Err(e) => return Err(Error::from(e)),
+        }
     }
 
     let active_mnt = state
@@ -2337,22 +2605,52 @@ async fn deactivate_homed_user_dynamic(
         ));
     }
 
+    // All namespaces unmounted cleanly! Record live side-effects immediately and bump `mount_gen`
+    // so callers ALWAYS notify namespaces, revoke sudo timestamps, and refresh account caches
+    // even if a subsequent step (`close_clean`, `remove_mapping`, or `sync_userdb_projection`) fails!
+    {
+        let mut st = state.borrow_mut();
+        st.mount_gen = st.mount_gen.wrapping_add(1);
+    }
+    effects.unmounted_uid = Some(uid);
+    effects.unmounted_nss = extra_nss;
+
     let mapper_name = active_mnt.mapper_name.clone();
     let close_res = active_mnt.fs.close_clean().await;
     // Dropping `active_mnt` drops the final `Rc<MountBacking>`, releasing `DmMountGuard` cleanly.
     drop(active_mnt);
-    let mapper_res = if let Some(mname) = mapper_name {
-        dm_reg.remove_mapping(&Cred::root(), &mname).await
+    let mapper_res = if let Some(ref mname) = mapper_name {
+        match dm_reg.remove_mapping(&Cred::root(), mname).await {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(e) => Err(e),
+        }
     } else {
         Ok(())
     };
 
-    state.borrow_mut().registry.unregister(user_name);
+    // `R3-H8`: Check `mapper_res` BEFORE unregistering from `registry`! On `EBUSY` (or any mapper
+    // removal error), retain the user in `registry` AND `pending_mapper_cleanup` so the dm-crypt
+    // mapping is NEVER stranded and `HOMED_IOC_DEACTIVATE` can be retried cleanly.
+    if let Err(e) = mapper_res {
+        if let Some(mname) = mapper_name {
+            state
+                .borrow_mut()
+                .pending_mapper_cleanup
+                .insert(user_name.to_string(), mname);
+        }
+        return Err(Error::from(e));
+    }
+
+    {
+        let mut st = state.borrow_mut();
+        st.pending_mapper_cleanup.remove(user_name);
+        st.registry.unregister(user_name);
+    }
+    effects.unregistered_uid = Some(uid);
     let reg_clone = state.borrow().registry.clone();
     let userdb_res = sync_userdb_projection(vfs, &reg_clone).await;
 
     close_res.map_err(Error::from)?;
-    mapper_res.map_err(Error::from)?;
     userdb_res?;
 
     Ok((
@@ -2361,7 +2659,6 @@ async fn deactivate_homed_user_dynamic(
             user_name: user_name.to_string(),
             deactivated: true,
         },
-        extra_nss,
     ))
 }
 
@@ -2656,21 +2953,20 @@ async fn passwd_homed_user_tracked(
     };
 
     // Phase 2: Write + durably commit `~/.identity` on `ActiveHomedMount.fs`.
-    // If Phase 2 fails before commit completes, roll back `~/.identity` + commit and best-effort
-    // remove the unused new keyslot. Once Phase 2 succeeds, NEVER roll back `~/.identity`!
+    // If Phase 2 fails before commit completes, best-effort roll back `~/.identity` AND
+    // UNCONDITIONALLY kill the unaccepted `new_slot_id` (`R3-H2` parity) so no unused keyslot
+    // leaks! Once Phase 2 succeeds, NEVER roll back `~/.identity`!
     let phase2_res: Result<(), Error> = async {
         active_fs.write_identity(&req.signed_record).await?;
         active_fs.commit().await.map_err(Error::from)
     }
     .await;
     if let Err(err) = phase2_res {
-        let rb_ok = active_fs.write_identity_raw(&old_id_bytes).await.is_ok()
-            && active_fs.commit().await.is_ok();
+        let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+        let _ = active_fs.commit().await;
         if let Some((file, _old_slot_id, new_slot_id)) = luks_phase1 {
-            if rb_ok {
-                let _ = kill_luks2_keyslot_and_put_token_on_file(&file, &new_slot_id, None, None)
-                    .await;
-            }
+            let _ =
+                kill_luks2_keyslot_and_put_token_on_file(&file, &new_slot_id, None, None).await;
             let _ = file.close().await;
         }
         return Err(err);
@@ -2686,29 +2982,49 @@ async fn passwd_homed_user_tracked(
 
     // Phase 3: Wipe old LUKS2 keyslot + write updated `os.homed` token (`keyslots: []`), OR
     // persist updated secret-free cloud metadata (`/var/lib/os/homed-cloud/<user>.record.json`).
-    match luks_phase1 {
-        Some((file, old_slot_id, _new_slot_id)) => {
-            let phase3_res = kill_luks2_keyslot_and_put_token_on_file(
+    let phase3_res = match luks_phase1 {
+        Some((file, old_slot_id, new_slot_id)) => {
+            let kill_res = kill_luks2_keyslot_and_put_token_on_file(
                 &file,
                 &old_slot_id,
                 Some(HOMED_LUKS_TOKEN_ID),
                 Some(tok_val),
             )
             .await;
+            if kill_res.is_err() {
+                // `R3-H2` parity: record the superseded slot so a subsequent rotation or
+                // activation prunes it cleanly instead of leaving it active indefinitely.
+                let mut st = state.borrow_mut();
+                let entry = st
+                    .pending_stale_keyslots
+                    .entry(req.user_name.clone())
+                    .or_default();
+                if !entry.contains(&old_slot_id) {
+                    entry.push(old_slot_id);
+                }
+            } else {
+                prune_pending_stale_keyslots(state, &file, &req.user_name, Some(&new_slot_id))
+                    .await;
+            }
             let _ = file.close().await;
-            phase3_res?;
+            kill_res
         }
         None => {
-            persist_cloud_public_record(vfs, &req.signed_record).await?;
-            state.borrow_mut().cloud_public_records.insert(
-                req.user_name.clone(),
-                req.signed_record.without_privileged(),
-            );
+            let persist_res = persist_cloud_public_record(vfs, &req.signed_record).await;
+            if persist_res.is_ok() {
+                state.borrow_mut().cloud_public_records.insert(
+                    req.user_name.clone(),
+                    req.signed_record.without_privileged(),
+                );
+            }
+            persist_res
         }
-    }
+    };
 
     let reg_clone = state.borrow().registry.clone();
-    sync_userdb_projection(vfs, &reg_clone).await?;
+    let userdb_res = sync_userdb_projection(vfs, &reg_clone).await;
+    phase3_res?;
+    userdb_res?;
 
     Ok((
         active_uid,
@@ -2769,9 +3085,7 @@ async fn update_homed_user_tracked(
                 .cloud_public_records
                 .contains_key(&user_name)
                 || load_cloud_public_record(vfs, &signers, &user_name)
-                    .await
-                    .ok()
-                    .flatten()
+                    .await?
                     .is_some();
             if has_local || has_cloud {
                 return Err(Error::because(
@@ -2824,48 +3138,53 @@ async fn update_homed_user_tracked(
     preview.update_active(full_identity.clone())?;
     let tok_val = encode_homed_luks_token(&full_identity)?;
 
-    // Write `~/.identity` directly on `ActiveHomedMount.fs` and durably commit FIRST!
-    active_fs.write_identity(&full_identity).await?;
-    if let Err(e) = active_fs.commit().await {
-        let _ = active_fs.write_identity_raw(&old_id_bytes).await;
-        let _ = active_fs.commit().await;
-        return Err(Error::from(e));
-    }
-
-    // Update LUKS2 token SECOND (or persist cloud public record); roll back `~/.identity` + commit on ANY failure!
-    if matches!(storage, HomedStorage::Luks2 { .. }) {
-        let img = canonical_home_image_path(&user_name);
-        let luks_res: Result<(), Error> = async {
+    // `R3-B2`: For LUKS2 homes, pre-open `<user>.home` and prepare `FlushOrderedLuks2Io`
+    // BEFORE modifying `~/.identity` so pre-write failures (missing/symlink/corrupt header) leave
+    // `~/.identity` untouched!
+    let prepared_luks: Option<(FileRef, FlushOrderedLuks2Io)> =
+        if matches!(storage, HomedStorage::Luks2 { .. }) {
+            let img = canonical_home_image_path(&user_name);
             reject_symlink_chain(vfs, &img, true)
                 .await
                 .map_err(Error::from)?;
             let file = open_file_ref_root(vfs, &img, abi::O_RDWR)
                 .await
                 .map_err(Error::from)?;
-            let res = write_luks2_token_to_file(&file, HOMED_LUKS_TOKEN_ID, tok_val).await;
+            match prepare_luks2_token_io(&file, HOMED_LUKS_TOKEN_ID, tok_val).await {
+                Ok(io) => Some((file, io)),
+                Err(err) => {
+                    let _ = file.close().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+    // Write `~/.identity` (`rev = N+1`) directly on `ActiveHomedMount.fs` and durably commit FIRST!
+    // If `~/.identity` commit fails, roll back `~/.identity` — LUKS2 header has NOT been written yet.
+    let id_commit_res: Result<(), Error> = async {
+        active_fs.write_identity(&full_identity).await?;
+        active_fs.commit().await.map_err(Error::from)
+    }
+    .await;
+    if let Err(e) = id_commit_res {
+        let _ = active_fs.write_identity_raw(&old_id_bytes).await;
+        let _ = active_fs.commit().await;
+        if let Some((file, _io)) = prepared_luks {
             let _ = file.close().await;
-            res
         }
-        .await;
-        if let Err(err) = luks_res {
-            let _ = active_fs.write_identity_raw(&old_id_bytes).await;
-            let _ = active_fs.commit().await;
-            return Err(err);
-        }
-    } else {
-        if let Err(err) = persist_cloud_public_record(vfs, &full_identity).await {
-            let _ = active_fs.write_identity_raw(&old_id_bytes).await;
-            let _ = active_fs.commit().await;
-            return Err(err);
-        }
-        state
-            .borrow_mut()
-            .cloud_public_records
-            .insert(user_name.clone(), full_identity.without_privileged());
+        return Err(e);
     }
 
-    // Disk commit succeeded; update live registry and mark `committed_uid` BEFORE `sync_userdb_projection`
-    // so `homed_ioctl` ALWAYS revokes sudo timestamps and refreshes caches even on projection error (`R2-H7`)!
+    // `R3-B2`: `~/.identity` (`rev = N+1`) is now durably committed on disk! NEVER roll back
+    // `~/.identity` once LUKS2 header write (or cloud metadata persist) begins:
+    // - If Batch 1 failed before landing, `identity.revision (N+1) >= token.revision (N)` remains
+    //   100% activatable with the unchanged passphrase!
+    // - If Batch 1 landed and Batch 2 failed, rolling back `~/.identity` to `N` would cause
+    //   permanent `RollbackRejected` lockout (`identity.revision (N) < token.revision (N+1)`).
+    // Commit live registry + `committed_uid` IMMEDIATELY so `homed_ioctl` ALWAYS revokes
+    // `sudo_timestamps` and refreshes local account caches before returning any error!
     *committed_uid = Some(active_uid);
     let summary = summary_from_signed(
         &full_identity.record,
@@ -2873,8 +3192,29 @@ async fn update_homed_user_tracked(
         HomedUserState::Active,
     );
     state.borrow_mut().registry = preview;
+
+    let persist_res = match prepared_luks {
+        Some((file, io)) => {
+            let res = io.commit_fsynced(&file).await;
+            let _ = file.close().await;
+            res
+        }
+        None => {
+            let res = persist_cloud_public_record(vfs, &full_identity).await;
+            if res.is_ok() {
+                state
+                    .borrow_mut()
+                    .cloud_public_records
+                    .insert(user_name.clone(), full_identity.without_privileged());
+            }
+            res
+        }
+    };
+
     let reg_clone = state.borrow().registry.clone();
-    sync_userdb_projection(vfs, &reg_clone).await?;
+    let userdb_res = sync_userdb_projection(vfs, &reg_clone).await;
+    persist_res?;
+    userdb_res?;
 
     Ok(HomedUpdateResp { user: summary })
 }
@@ -3033,8 +3373,30 @@ pub(crate) async fn import_homed_user_core(
     state: &Rc<RefCell<HomedManagerState>>,
     cloud_store: Option<Rc<crate::cowfs_bridge::JsCowfsStore>>,
     extra_nss: &[Rc<RefCell<MountNamespace>>],
-    mut req: HomedImportReq,
+    req: HomedImportReq,
 ) -> Result<HomedImportResp, Error> {
+    let snapshot: Vec<Rc<RefCell<MountNamespace>>> = extra_nss.to_vec();
+    let (resp, _affected) = import_homed_user_dynamic(
+        vfs,
+        dm_reg,
+        state,
+        cloud_store,
+        || snapshot.clone(),
+        req,
+    )
+    .await?;
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_homed_user_dynamic(
+    vfs: &Vfs,
+    dm_reg: &Arc<DmCryptRegistry>,
+    state: &Rc<RefCell<HomedManagerState>>,
+    cloud_store: Option<Rc<crate::cowfs_bridge::JsCowfsStore>>,
+    collect_extra_nss: impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    mut req: HomedImportReq,
+) -> Result<(HomedImportResp, Vec<Rc<RefCell<MountNamespace>>>), Error> {
     let pw = req
         .passphrase
         .take()
@@ -3261,22 +3623,25 @@ pub(crate) async fn import_homed_user_core(
     }
 
     let user_name = token.record.user_name.clone();
-    let summary = if req.activate {
-        let resp = activate_homed_user_core(
+    let (summary, affected_nss) = if req.activate {
+        let (resp, affected) = activate_homed_user_dynamic(
             vfs,
             dm_reg,
             state,
             cloud_store,
-            extra_nss,
+            collect_extra_nss,
             &user_name,
             pw.as_deref().map(Vec::as_slice),
         )
         .await?;
-        resp.user
+        (resp.user, affected)
     } else {
-        summary_from_signed(&token.record, &token.signature, HomedUserState::Inactive)
+        (
+            summary_from_signed(&token.record, &token.signature, HomedUserState::Inactive),
+            Vec::new(),
+        )
     };
-    Ok(HomedImportResp { user: summary })
+    Ok((HomedImportResp { user: summary }, affected_nss))
 }
 
 async fn scan_inactive_local_homes(
@@ -3583,6 +3948,19 @@ impl Kernel {
                 let signers = homed_state.borrow().signers.clone();
                 verify_signed_homed_record(&req.signed_record, &signers, true)?;
                 let (static_passwd, static_group) = read_static_etc_tables(vfs).await?;
+                if homed_state
+                    .borrow()
+                    .pending_mapper_cleanup
+                    .contains_key(&req.signed_record.record.user_name)
+                {
+                    return Err(Error::because(
+                        Errno::EBUSY,
+                        format!(
+                            "homed user '{}' has a pending dm-crypt mapper cleanup; retry deactivate first",
+                            req.signed_record.record.user_name
+                        ),
+                    ));
+                }
                 homed_state.borrow().registry.check_no_collisions(
                     &req.signed_record.record,
                     &static_passwd,
@@ -3658,24 +4036,39 @@ impl Kernel {
                         )
                         .await
                         .map_err(Error::from)?;
-                        let cfg = CowFsConfig::local_browser(Rc::new(
-                            crate::cowfs_bridge::now_timespec,
-                        ))
-                        .with_arena(ArenaConfig::fixed_32mib());
-                        let fs = CowFs::open(
-                            Rc::clone(store),
-                            Rc::clone(store),
-                            vol_id,
-                            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-                            cfg,
-                        )
-                        .await
-                        .map_err(Error::from)?;
-                        write_identity_in_fs(&fs, &req.signed_record).await?;
-                        fs.close_clean().await.map_err(Error::from)?;
-                        // R2-H11: Durably persist secret-free public signed record so the cloud
-                        // home remains discoverable & activatable across runtime restarts!
-                        persist_cloud_public_record(vfs, &req.signed_record).await?;
+                        // `R3-H9`: If opening, writing `~/.identity`, closing, or durably
+                        // persisting the secret-free public record fails AFTER volume creation,
+                        // attempt compensating `delete_volume` cleanup before returning the error!
+                        let setup_res: Result<(), Error> = async {
+                            let cfg = CowFsConfig::local_browser(Rc::new(
+                                crate::cowfs_bridge::now_timespec,
+                            ))
+                            .with_arena(ArenaConfig::fixed_32mib());
+                            let fs = CowFs::open(
+                                Rc::clone(store),
+                                Rc::clone(store),
+                                vol_id.clone(),
+                                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                                cfg,
+                            )
+                            .await
+                            .map_err(Error::from)?;
+                            if let Err(e) = write_identity_in_fs(&fs, &req.signed_record).await {
+                                let _ = fs.close_clean().await;
+                                return Err(e);
+                            }
+                            fs.close_clean().await.map_err(Error::from)?;
+                            // R2-H11 + R3-H9: Durably persist secret-free public signed record
+                            // (file + parent dir fsynced) so the cloud home remains discoverable
+                            // & activatable across runtime restarts!
+                            persist_cloud_public_record(vfs, &req.signed_record).await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(err) = setup_res {
+                            let _ = store.delete_volume(&vol_id).await;
+                            return Err(err);
+                        }
                         homed_state.borrow_mut().cloud_public_records.insert(
                             req.signed_record.record.user_name.clone(),
                             req.signed_record.without_privileged(),
@@ -3684,18 +4077,17 @@ impl Kernel {
                 }
 
                 let summary = if req.activate {
-                    let extra_nss = self.collect_extra_namespaces(vfs);
-                    let resp = Box::pin(activate_homed_user_core(
+                    let (resp, affected_nss) = Box::pin(activate_homed_user_dynamic(
                         vfs,
                         &dm_reg,
                         &homed_state,
                         cloud_store,
-                        &extra_nss,
+                        || self.collect_extra_namespaces(vfs),
                         &req.signed_record.record.user_name,
                         passphrase_opt.as_deref().map(Vec::as_slice),
                     ))
                     .await?;
-                    self.notify_namespaces_changed(vfs, &extra_nss);
+                    self.notify_namespaces_changed(vfs, &affected_nss);
                     self.refresh_local_account_caches(vfs).await;
                     resp.user
                 } else {
@@ -3717,18 +4109,17 @@ impl Kernel {
                     .passphrase
                     .take()
                     .map(|p| Zeroizing::new(p.into_bytes()));
-                let extra_nss = self.collect_extra_namespaces(vfs);
-                let resp = Box::pin(activate_homed_user_core(
+                let (resp, affected_nss) = Box::pin(activate_homed_user_dynamic(
                     vfs,
                     &dm_reg,
                     &homed_state,
                     cloud_store,
-                    &extra_nss,
+                    || self.collect_extra_namespaces(vfs),
                     &req.user_name,
                     pw.as_deref().map(Vec::as_slice),
                 ))
                 .await?;
-                self.notify_namespaces_changed(vfs, &extra_nss);
+                self.notify_namespaces_changed(vfs, &affected_nss);
                 self.refresh_local_account_caches(vfs).await;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
@@ -3737,7 +4128,8 @@ impl Kernel {
                     return Err(Error::from(Errno::EPERM));
                 }
                 let req: HomedDeactivateReq = parse_strict_ioctl_req(&arg.0)?;
-                let (uid, resp, affected_nss) = Box::pin(deactivate_homed_user_dynamic(
+                let mut effects = DeactivateSideEffects::default();
+                let res = Box::pin(deactivate_homed_user_dynamic(
                     vfs,
                     &dm_reg,
                     &homed_state,
@@ -3752,14 +4144,23 @@ impl Kernel {
                             })
                     },
                     &req.user_name,
+                    &mut effects,
                 ))
-                .await?;
-                self.notify_namespaces_changed(vfs, &affected_nss);
-                self.state
-                    .borrow_mut()
-                    .sudo_timestamps
-                    .retain(|&(u, _), _| u != uid);
-                self.refresh_local_account_caches(vfs).await;
+                .await;
+                // `R3-H8`: ALWAYS notify namespaces, revoke sudo timestamps, and refresh local
+                // account caches whenever unmount or unregister occurred — even if `close_clean`,
+                // `remove_mapping`, or `sync_userdb_projection` subsequently failed!
+                if effects.unmounted_uid.is_some() || !effects.unmounted_nss.is_empty() {
+                    self.notify_namespaces_changed(vfs, &effects.unmounted_nss);
+                }
+                if let Some(u) = effects.unregistered_uid.or(effects.unmounted_uid) {
+                    self.state
+                        .borrow_mut()
+                        .sudo_timestamps
+                        .retain(|&(ts_uid, _), _| ts_uid != u);
+                    self.refresh_local_account_caches(vfs).await;
+                }
+                let (_uid, resp) = res?;
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
             }
             HOMED_IOC_PASSWD => {
@@ -3811,13 +4212,19 @@ impl Kernel {
                 if !valid_homed_username(&req.user_name) {
                     return Err(Error::because(Errno::EINVAL, "invalid username"));
                 }
-                if homed_state.borrow().registry.get_by_name(&req.user_name).is_some() {
+                if homed_state.borrow().registry.get_by_name(&req.user_name).is_some()
+                    || homed_state
+                        .borrow()
+                        .pending_mapper_cleanup
+                        .contains_key(&req.user_name)
+                {
                     return Err(Error::because(
                         Errno::EBUSY,
                         format!("deactivate homed user '{}' before removing", req.user_name),
                     ));
                 }
-                // R2-H11: Validate paths and existence BEFORE erasing in-memory state or storage!
+                // R2-H11 + R3-H9: Validate paths and existence BEFORE erasing in-memory state or
+                // storage, distinguishing `ENOENT` from read/verification errors!
                 let img = canonical_home_image_path(&req.user_name);
                 reject_symlink_chain(vfs, &img, true)
                     .await
@@ -3827,14 +4234,17 @@ impl Kernel {
                     .await
                     .map_err(Error::from)?;
 
-                let has_local = vfs
-                    .statat(INIT, StartAnchor::Root, &img, false)
-                    .await
-                    .is_ok();
-                let has_cloud_disk = vfs
-                    .statat(INIT, StartAnchor::Root, &cloud_rec_path, false)
-                    .await
-                    .is_ok();
+                let has_local = match vfs.statat(INIT, StartAnchor::Root, &img, false).await {
+                    Ok(_) => true,
+                    Err(Errno::ENOENT) => false,
+                    Err(e) => return Err(Error::from(e)),
+                };
+                let has_cloud_disk =
+                    match vfs.statat(INIT, StartAnchor::Root, &cloud_rec_path, false).await {
+                        Ok(_) => true,
+                        Err(Errno::ENOENT) => false,
+                        Err(e) => return Err(Error::from(e)),
+                    };
                 let cloud_rec_mem = homed_state
                     .borrow()
                     .cloud_public_records
@@ -3844,10 +4254,8 @@ impl Kernel {
                     Some(r) => Some(r),
                     None if has_cloud_disk => {
                         let signers = homed_state.borrow().signers.clone();
-                        load_cloud_public_record(vfs, &signers, &req.user_name)
-                            .await
-                            .ok()
-                            .flatten()
+                        // `R3-H9`: NEVER swallow read/parse/signature verification errors into `None`!
+                        load_cloud_public_record(vfs, &signers, &req.user_name).await?
                     }
                     None => None,
                 };
@@ -3858,7 +4266,42 @@ impl Kernel {
                         format!("homed user '{}' not found", req.user_name),
                     ));
                 }
+                // `R3-H9`: If `purge_storage` is requested for a cloud home, validate cloud volume
+                // metadata + cloud store availability BEFORE unlinking ANY local image or cloud
+                // public record!
+                let cloud_purge_vol_id = if req.purge_storage && had_cloud {
+                    let Some(ref rec) = cloud_rec else {
+                        return Err(Error::because(
+                            Errno::EIO,
+                            "cannot purge cloud homed volume: verified public record missing",
+                        ));
+                    };
+                    let HomedStorage::CowfsCloud { volume_id, .. } = &rec.record.storage else {
+                        return Err(Error::because(
+                            Errno::EINVAL,
+                            "cloud homed record does not declare cowfs_cloud storage",
+                        ));
+                    };
+                    if cloud_store.is_none() {
+                        return Err(Error::because(
+                            Errno::ENODEV,
+                            "cloud os-cowfs store unavailable; refusing to unlink cloud home record without purging volume",
+                        ));
+                    }
+                    Some(volume_id.clone())
+                } else {
+                    None
+                };
+
                 let mut removed_storage = false;
+                if let (Some(volume_id), Some(store)) = (cloud_purge_vol_id, &cloud_store) {
+                    match store.delete_volume(&VolumeId(volume_id)).await {
+                        Ok(()) | Err(Errno::ENOENT) => {
+                            removed_storage = true;
+                        }
+                        Err(e) => return Err(Error::from(e)),
+                    }
+                }
                 if req.purge_storage && has_local {
                     vfs.unlinkat(INIT, StartAnchor::Root, &img, false)
                         .await
@@ -3867,24 +4310,15 @@ impl Kernel {
                     let _ = vfs.unlinkat(INIT, StartAnchor::Root, &mp, true).await;
                     removed_storage = true;
                 }
-                if req.purge_storage
-                    && let Some(ref rec) = cloud_rec
-                    && let HomedStorage::CowfsCloud { volume_id, .. } = &rec.record.storage
-                    && let Some(ref store) = cloud_store
-                {
-                    match store.delete_volume(&VolumeId(volume_id.clone())).await {
-                        Ok(()) | Err(Errno::ENOENT) => {
-                            removed_storage = true;
-                        }
-                        Err(e) => return Err(Error::from(e)),
-                    }
-                }
                 if has_cloud_disk {
                     match vfs
                         .unlinkat(INIT, StartAnchor::Root, &cloud_rec_path, false)
                         .await
                     {
-                        Ok(()) | Err(Errno::ENOENT) => {}
+                        Ok(()) => {
+                            let _ = fsync_dir_root(vfs, HOMED_CLOUD_RECORDS_DIR).await;
+                        }
+                        Err(Errno::ENOENT) => {}
                         Err(e) => return Err(Error::from(e)),
                     }
                 }
@@ -3912,18 +4346,17 @@ impl Kernel {
                 }
                 let req: HomedImportReq = parse_strict_ioctl_req(&arg.0)?;
                 let activate = req.activate;
-                let extra_nss = self.collect_extra_namespaces(vfs);
-                let resp = import_homed_user_core(
+                let (resp, affected_nss) = import_homed_user_dynamic(
                     vfs,
                     &dm_reg,
                     &homed_state,
                     cloud_store,
-                    &extra_nss,
+                    || self.collect_extra_namespaces(vfs),
                     req,
                 )
                 .await?;
                 if activate {
-                    self.notify_namespaces_changed(vfs, &extra_nss);
+                    self.notify_namespaces_changed(vfs, &affected_nss);
                     self.refresh_local_account_caches(vfs).await;
                 }
                 Ok(serde_json::to_value(resp).map_err(|_| Error::from(Errno::EIO))?)
@@ -3957,6 +4390,11 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/common/homed_vectors.rs"]
+mod homed_vectors;
 
 #[cfg(test)]
 mod r3_unit_tests {
@@ -4269,6 +4707,9 @@ mod r3_unit_tests {
                     ActiveHomedMount {
                         mount_point: "/home/cloudalice".to_string(),
                         mount_id: MountId(999),
+                        source_label: "mem-h7".to_string(),
+                        mflags: MountFlags::default(),
+                        locked_flags: 0,
                         backing,
                         mapper_name: None,
                         fs: ActiveHomedFs::Mem { fs: mem_home },
@@ -4436,6 +4877,9 @@ mod r3_unit_tests {
                     ActiveHomedMount {
                         mount_point: "/home/cloudalice".to_string(),
                         mount_id: sys_mid,
+                        source_label: "mem-h6".to_string(),
+                        mflags: MountFlags::default(),
+                        locked_flags: 0,
                         backing: Rc::clone(&backing),
                         mapper_name: None,
                         fs: ActiveHomedFs::Mem { fs: mem_home },
@@ -4446,6 +4890,7 @@ mod r3_unit_tests {
 
             // 1. If `collect_extra_nss` omits `cloned_ns`, `Rc::strong_count > 1` catches the
             //    lingering mount BEFORE `close_clean()`, rolls back `sys_ns`, and returns `EBUSY`!
+            let mut effects1 = DeactivateSideEffects::default();
             let err = match deactivate_homed_user_dynamic(
                 &vfs,
                 &dm_reg,
@@ -4453,6 +4898,7 @@ mod r3_unit_tests {
                 Vec::new,
                 |_| false,
                 "cloudalice",
+                &mut effects1,
             )
             .await
             {
@@ -4464,19 +4910,984 @@ mod r3_unit_tests {
 
             // 2. When `collect_extra_nss` returns `cloned_ns`, BOTH `sys_ns` and `cloned_ns` are
             //    unmounted atomically and deactivation succeeds cleanly!
-            let (uid, resp, _) = deactivate_homed_user_dynamic(
+            let mut effects2 = DeactivateSideEffects::default();
+            let (uid, resp) = deactivate_homed_user_dynamic(
                 &vfs,
                 &dm_reg,
                 &homed_state,
                 || vec![Rc::clone(&cloned_ns)],
                 |_| false,
                 "cloudalice",
+                &mut effects2,
             )
             .await
             .unwrap();
             assert_eq!(uid, HOMED_UID_MIN);
             assert!(resp.deactivated);
             assert!(!homed_state.borrow().active_mounts.contains_key("cloudalice"));
+        })
+        .unwrap();
+    }
+
+    /// Test-only `Filesystem` wrapper over `MemFs` that delegates all ops, optionally failing
+    /// `write_at` with `Errno::EIO` once `fail_writes_after` hits `Some(0)` (optionally scoped to
+    /// offsets `< max_fault_offset` so LUKS2 header writes can be faulted independently of CowFS
+    /// payload writes!).
+    struct FaultInjectMemFs {
+        inner: Rc<vfs::memfs::MemFs>,
+        fail_writes_after: Rc<RefCell<Option<usize>>>,
+        max_fault_offset: Rc<RefCell<Option<u64>>>,
+        on_write_arm: Option<Rc<RefCell<Option<usize>>>>,
+    }
+
+    impl vfs::Filesystem for FaultInjectMemFs {
+        fn id(&self) -> &abi::fs::FsId {
+            self.inner.id()
+        }
+        fn capabilities(&self) -> abi::contract::FsCapabilities {
+            self.inner.capabilities()
+        }
+        fn root(&self) -> abi::fs::Handle {
+            self.inner.root()
+        }
+        fn lookup<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+        ) -> vfs::BoxFuture<'a, abi::fs::Entry> {
+            self.inner.lookup(cred, parent, name)
+        }
+        fn parent<'a>(
+            &'a self,
+            cred: &'a Cred,
+            dir: &'a abi::fs::Handle,
+        ) -> vfs::BoxFuture<'a, Option<(abi::fs::Entry, String)>> {
+            self.inner.parent(cred, dir)
+        }
+        fn metadata<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+        ) -> vfs::BoxFuture<'a, abi::fs::Metadata> {
+            self.inner.metadata(cred, h)
+        }
+        fn setattr<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+            attr: &'a vfs::SetAttr,
+        ) -> vfs::BoxFuture<'a, abi::fs::Metadata> {
+            self.inner.setattr(cred, h, attr)
+        }
+        fn read_dir<'a>(
+            &'a self,
+            cred: &'a Cred,
+            dir: &'a abi::fs::Handle,
+        ) -> vfs::BoxFuture<'a, Vec<vfs::DirEntry>> {
+            self.inner.read_dir(cred, dir)
+        }
+        fn read_link<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+        ) -> vfs::BoxFuture<'a, String> {
+            self.inner.read_link(cred, h)
+        }
+        fn create<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+            mode: u16,
+            opts: &'a vfs::OpenOptions,
+        ) -> vfs::BoxFuture<'a, (abi::fs::Entry, vfs::OpenRef)> {
+            self.inner.create(cred, parent, name, mode, opts)
+        }
+        fn mkdir<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+            mode: u16,
+        ) -> vfs::BoxFuture<'a, abi::fs::Entry> {
+            self.inner.mkdir(cred, parent, name, mode)
+        }
+        fn mknod<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+            mode: u16,
+            rdev: &'a str,
+        ) -> vfs::BoxFuture<'a, abi::fs::Entry> {
+            self.inner.mknod(cred, parent, name, mode, rdev)
+        }
+        fn symlink<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+            target: &'a str,
+        ) -> vfs::BoxFuture<'a, abi::fs::Entry> {
+            self.inner.symlink(cred, parent, name, target)
+        }
+        fn link<'a>(
+            &'a self,
+            cred: &'a Cred,
+            target: &'a abi::fs::Handle,
+            dir: &'a abi::fs::Handle,
+            name: &'a str,
+        ) -> vfs::BoxFuture<'a, abi::fs::Entry> {
+            self.inner.link(cred, target, dir, name)
+        }
+        fn unlink<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.unlink(cred, parent, name)
+        }
+        fn rmdir<'a>(
+            &'a self,
+            cred: &'a Cred,
+            parent: &'a abi::fs::Handle,
+            name: &'a str,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.rmdir(cred, parent, name)
+        }
+        fn rename<'a>(
+            &'a self,
+            cred: &'a Cred,
+            old_p: &'a abi::fs::Handle,
+            old_n: &'a str,
+            new_p: &'a abi::fs::Handle,
+            new_n: &'a str,
+            flags: abi::fs::RenameFlags,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.rename(cred, old_p, old_n, new_p, new_n, flags)
+        }
+        fn getxattr<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+            name: &'a str,
+        ) -> vfs::BoxFuture<'a, Vec<u8>> {
+            self.inner.getxattr(cred, h, name)
+        }
+        fn setxattr<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+            name: &'a str,
+            value: &'a [u8],
+            flags: vfs::XattrFlags,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.setxattr(cred, h, name, value, flags)
+        }
+        fn listxattr<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+        ) -> vfs::BoxFuture<'a, Vec<String>> {
+            self.inner.listxattr(cred, h)
+        }
+        fn removexattr<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+            name: &'a str,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.removexattr(cred, h, name)
+        }
+        fn statfs<'a>(&'a self, cred: &'a Cred) -> vfs::BoxFuture<'a, vfs::StatFs> {
+            self.inner.statfs(cred)
+        }
+        fn open<'a>(
+            &'a self,
+            cred: &'a Cred,
+            h: &'a abi::fs::Handle,
+            opts: &'a vfs::OpenOptions,
+        ) -> vfs::BoxFuture<'a, vfs::OpenRef> {
+            self.inner.open(cred, h, opts)
+        }
+        fn open_metadata<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+        ) -> vfs::BoxFuture<'a, abi::fs::Metadata> {
+            self.inner.open_metadata(open)
+        }
+        fn read_at<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+            buf: &'a mut [u8],
+            off: u64,
+        ) -> vfs::BoxFuture<'a, usize> {
+            self.inner.read_at(open, buf, off)
+        }
+        fn write_at<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+            buf: &'a [u8],
+            at: vfs::WriteAt,
+        ) -> vfs::BoxFuture<'a, vfs::Written> {
+            let matches_off = match (*self.max_fault_offset.borrow(), at) {
+                (Some(limit), vfs::WriteAt::Offset(off)) => off < limit,
+                (Some(_), _) => false,
+                (None, _) => true,
+            };
+            if matches_off {
+                let mut rem = self.fail_writes_after.borrow_mut();
+                if let Some(left) = rem.as_mut() {
+                    if *left == 0 {
+                        return Box::pin(async { Err(Errno::EIO) });
+                    }
+                    *left -= 1;
+                }
+            }
+            if let Some(ref arm) = self.on_write_arm {
+                *arm.borrow_mut() = Some(0);
+            }
+            self.inner.write_at(open, buf, at)
+        }
+        fn set_len<'a>(&'a self, open: &'a vfs::OpenRef, size: u64) -> vfs::BoxFuture<'a, ()> {
+            self.inner.set_len(open, size)
+        }
+        fn sync_all<'a>(&'a self, open: &'a vfs::OpenRef) -> vfs::BoxFuture<'a, ()> {
+            self.inner.sync_all(open)
+        }
+        fn release<'a>(&'a self, open: &'a vfs::OpenRef) -> vfs::BoxFuture<'a, ()> {
+            self.inner.release(open)
+        }
+        fn walk<'a>(
+            &'a self,
+            cred: &'a Cred,
+            start: &'a abi::fs::Handle,
+            names: &'a [String],
+        ) -> vfs::BoxFuture<'a, vfs::Walked> {
+            self.inner.walk(cred, start, names)
+        }
+        fn lock<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+            family: vfs::LockFamily,
+            kind: vfs::LockKind,
+            range: vfs::LockRange,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.lock(open, family, kind, range)
+        }
+        fn try_lock<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+            family: vfs::LockFamily,
+            kind: vfs::LockKind,
+            range: vfs::LockRange,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.try_lock(open, family, kind, range)
+        }
+        fn unlock<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+            family: vfs::LockFamily,
+            range: vfs::LockRange,
+        ) -> vfs::BoxFuture<'a, ()> {
+            self.inner.unlock(open, family, range)
+        }
+        fn test_lock<'a>(
+            &'a self,
+            open: &'a vfs::OpenRef,
+            kind: vfs::LockKind,
+            range: vfs::LockRange,
+        ) -> vfs::BoxFuture<'a, Option<vfs::Conflict>> {
+            self.inner.test_lock(open, kind, range)
+        }
+    }
+
+    const ALICE_LUKS_UUID: &str = "11111111-2222-3333-4444-555555555555";
+    const ALICE_OLD_PASS: &str = "alice-luks2-passphrase-123";
+    const ALICE_NEW_PASS: &str = "alice-rotated-passphrase-456";
+
+    fn make_alice_luks_vector_records() -> (
+        Vec<u8>,
+        SignedHomedRecord,
+        SignedHomedRecord,
+        SignedHomedRecord,
+    ) {
+        let seed = [0x11u8; image::ML_DSA_87_SEED_LEN];
+        let (key_id, signer_json) = make_test_signer(&seed);
+        let old_priv = HomedPrivileged {
+            hashed_password: vec![kernel::accounts::hash_password(ALICE_OLD_PASS, [0xAAu8; 16])],
+        };
+        let new_priv = HomedPrivileged {
+            hashed_password: vec![kernel::accounts::hash_password(ALICE_NEW_PASS, [0xBBu8; 16])],
+        };
+        let old_sha = image::digest(&abi::homed::encode_homed_privileged(&old_priv).unwrap());
+        let new_sha = image::digest(&abi::homed::encode_homed_privileged(&new_priv).unwrap());
+        let mk_rec = |rev: u64, ts: u64, real_name: &str, sha: &str| HomedRecord {
+            format: HOMED_RECORD_FORMAT.to_string(),
+            version: HOMED_RECORD_VERSION,
+            user_name: "alice".to_string(),
+            uid: 60_001,
+            gid: 60_001,
+            real_name: real_name.to_string(),
+            home_directory: "/home/alice".to_string(),
+            shell: "/bin/sh".to_string(),
+            member_of: vec!["wheel".to_string()],
+            environment: Vec::new(),
+            quota_bytes: None,
+            storage: HomedStorage::Luks2 {
+                image_path: "/home/alice.home".to_string(),
+                luks_uuid: ALICE_LUKS_UUID.to_string(),
+                luks_cipher: abi::homed::HOMED_LUKS_CIPHER.to_string(),
+                luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+            },
+            pqc_pubkey_b64: None,
+            privileged_hash_sha384: sha.to_string(),
+            revision: rev,
+            last_change_usec: ts,
+        };
+        let mk_signed = |record: HomedRecord, sig_b64: &str, priv_opt: Option<HomedPrivileged>| {
+            SignedHomedRecord {
+                record,
+                signature: HomedSignature {
+                    alg: HOMED_SIG_ALG_ML_DSA_87.to_string(),
+                    signer_key_id: key_id.clone(),
+                    sig_b64: sig_b64.to_string(),
+                },
+                privileged: priv_opt,
+            }
+        };
+        let r1 = mk_signed(
+            mk_rec(1, 1_735_000_000_000_000, "Alice Homed", &old_sha),
+            homed_vectors::ALICE_REV1_SIG_B64,
+            Some(old_priv.clone()),
+        );
+        let r2_same_pw = mk_signed(
+            mk_rec(2, 1_735_000_001_000_000, "Alice Homed", &old_sha),
+            homed_vectors::ALICE_REV2_SIG_B64,
+            Some(old_priv),
+        );
+        let r2_new_pw = mk_signed(
+            mk_rec(2, 1_735_000_002_000_000, "Alice Homed", &new_sha),
+            homed_vectors::ALICE_REV2_NEWPW_SIG_B64,
+            Some(new_priv),
+        );
+        (signer_json, r1, r2_same_pw, r2_new_pw)
+    }
+
+    #[test]
+    fn r4_b2_luks2_update_never_rolls_back_identity_after_commit_and_revokes_sudo() {
+        let kernel = Kernel::new("boot-r4-b2", "inst-r4-b2").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let dm_reg = Arc::clone(&kernel.vfs_rt.borrow().dm_reg);
+        let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+        let (signer_json, rec_v1, rec_v2, _) = make_alice_luks_vector_records();
+
+        vfs::now_or_never(async {
+            for d in ["/etc", "/home", "/run", "/run/systemd"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            write_file_atomic_root(&vfs, "/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644, false)
+                .await
+                .unwrap();
+            write_file_atomic_root(&vfs, "/etc/group", b"root:x:0:\nwheel:x:10:\n", 0o644, false)
+                .await
+                .unwrap();
+
+            // Mount a fault-injecting `MemFs` at `/home` so we can fail LUKS2 Batch 2 header write
+            // (`off < data_offset`) AFTER CowFS `~/.identity` commit succeeds (`off >= data_offset`)!
+            let fail_after = Rc::new(RefCell::new(None));
+            let max_fault_off = Rc::new(RefCell::new(None));
+            let home_mem = Rc::new(vfs::memfs::MemFs::new(
+                abi::fs::FsId("r4-b2-home".into()),
+                71,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let home_fault_fs = Rc::new(FaultInjectMemFs {
+                inner: Rc::clone(&home_mem),
+                fail_writes_after: Rc::clone(&fail_after),
+                max_fault_offset: Rc::clone(&max_fault_off),
+                on_write_arm: None,
+            });
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(home_fault_fs, FsType::TmpFs)),
+                None,
+                "fault-home",
+                "/home",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            homed_state
+                .borrow_mut()
+                .load_pinned_signers(None, &[signer_json], &[])
+                .unwrap();
+
+            // Create and activate LUKS2 home `alice` at rev 1.
+            create_luks2_home_image(
+                &vfs,
+                &dm_reg,
+                &rec_v1,
+                ALICE_OLD_PASS.as_bytes(),
+                ALICE_LUKS_UUID,
+                MIN_HOMED_IMAGE_BYTES,
+            )
+            .await
+            .unwrap();
+            activate_homed_user_core(
+                &vfs,
+                &dm_reg,
+                &homed_state,
+                None,
+                &[],
+                "alice",
+                Some(ALICE_OLD_PASS.as_bytes()),
+            )
+            .await
+            .unwrap();
+
+            // Plant sudo timestamp and inject a LUKS2 header-area write fault AFTER Batch 1
+            // (primary header at offset 0 succeeds; secondary header at offset `hdr_size` fails `EIO`,
+            // while CowFS `~/.identity` commit at `>= data_offset` succeeds cleanly!).
+            let img_for_off = open_file_ref_root(&vfs, "/home/alice.home", abi::O_RDONLY)
+                .await
+                .unwrap();
+            let (luks_info, _, _) = read_luks2_info_and_tokens_from_file(&img_for_off)
+                .await
+                .unwrap();
+            let _ = img_for_off.close().await;
+            kernel
+                .state
+                .borrow_mut()
+                .sudo_timestamps
+                .insert((60_001, 0), u64::MAX);
+            *max_fault_off.borrow_mut() = Some(luks_info.data_offset);
+            *fail_after.borrow_mut() = Some(1);
+
+            let ctl_fd = vfs
+                .openat(INIT, StartAnchor::Root, HOMED_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_UPDATE,
+                    serde_json::to_value(HomedUpdateReq {
+                        signed_record: rec_v2,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("R3-B2: injected LUKS2 Batch 2 write failure must surface error");
+            assert_eq!(err.errno, Errno::EIO);
+            *fail_after.borrow_mut() = None;
+
+            // 1. Live registry & sudo timestamps MUST reflect the committed rev 2 identity!
+            assert_eq!(
+                homed_state
+                    .borrow()
+                    .registry
+                    .get_by_name("alice")
+                    .unwrap()
+                    .record()
+                    .revision,
+                2,
+                "R3-B2: registry must retain committed rev 2 after LUKS2 write failure"
+            );
+            assert!(
+                !kernel
+                    .state
+                    .borrow()
+                    .sudo_timestamps
+                    .keys()
+                    .any(|(u, _)| *u == 60_001),
+                "R3-B2: sudo_timestamps must be revoked even when LUKS2 token write fails"
+            );
+
+            // 2. `~/.identity` MUST NOT have been rolled back — deactivate & re-activate MUST
+            //    succeed cleanly with NO `RollbackRejected` lockout!
+            let _ = vfs.close(INIT, ctl_fd).await;
+            deactivate_homed_user_core(&vfs, &dm_reg, &homed_state, "alice", false)
+                .await
+                .unwrap();
+            let act = activate_homed_user_core(
+                &vfs,
+                &dm_reg,
+                &homed_state,
+                None,
+                &[],
+                "alice",
+                Some(ALICE_OLD_PASS.as_bytes()),
+            )
+            .await
+            .expect("R3-B2: re-activation must succeed without RollbackRejected lockout");
+            assert_eq!(act.user.revision, 2);
+            deactivate_homed_user_core(&vfs, &dm_reg, &homed_state, "alice", false)
+                .await
+                .unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r4_h2_passwd_phase2_fail_kills_new_slot_and_phase3_fail_prunes_stale_slot() {
+        let kernel = Kernel::new("boot-r4-h2", "inst-r4-h2").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let dm_reg = Arc::clone(&kernel.vfs_rt.borrow().dm_reg);
+        let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+        let (signer_json, rec_v1, _, rec_v2) = make_alice_luks_vector_records();
+
+        vfs::now_or_never(async {
+            for d in ["/etc", "/home", "/run", "/run/systemd"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            write_file_atomic_root(&vfs, "/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644, false)
+                .await
+                .unwrap();
+            write_file_atomic_root(&vfs, "/etc/group", b"root:x:0:\nwheel:x:10:\n", 0o644, false)
+                .await
+                .unwrap();
+
+            let fail_after = Rc::new(RefCell::new(None));
+            let max_fault_off = Rc::new(RefCell::new(None));
+            let home_mem = Rc::new(vfs::memfs::MemFs::new(
+                abi::fs::FsId("r4-h2-home".into()),
+                72,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let home_fault_fs = Rc::new(FaultInjectMemFs {
+                inner: Rc::clone(&home_mem),
+                fail_writes_after: Rc::clone(&fail_after),
+                max_fault_offset: Rc::clone(&max_fault_off),
+                on_write_arm: None,
+            });
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(home_fault_fs, FsType::TmpFs)),
+                None,
+                "fault-home-h2",
+                "/home",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            homed_state
+                .borrow_mut()
+                .load_pinned_signers(None, &[signer_json], &[])
+                .unwrap();
+            create_luks2_home_image(
+                &vfs,
+                &dm_reg,
+                &rec_v1,
+                ALICE_OLD_PASS.as_bytes(),
+                ALICE_LUKS_UUID,
+                MIN_HOMED_IMAGE_BYTES,
+            )
+            .await
+            .unwrap();
+
+            // 1. Phase 2 failure test: back `alice` with a `FaultInjectMemFs` that fails all
+            //    writes with `EIO` AFTER seeding `.identity` rev 1 so BOTH Phase 2 `write_identity`
+            //    AND rollback `write_identity_raw` fail (`rb_ok == false`)!
+            //    `R3-H2` MUST STILL kill `new_slot_id` unconditionally so ONLY 1 keyslot remains!
+            let id_fail_after = Rc::new(RefCell::new(None));
+            let bad_mem_inner = Rc::new(vfs::memfs::MemFs::new(
+                abi::fs::FsId("r4-h2-bad-mem".into()),
+                73,
+                60_001,
+                60_001,
+                0o700,
+                Box::new(|| (1, 0)),
+            ));
+            write_identity_in_fs(&*bad_mem_inner, &rec_v1)
+                .await
+                .unwrap();
+            *id_fail_after.borrow_mut() = Some(0);
+            let bad_mem: Rc<dyn Filesystem> = Rc::new(FaultInjectMemFs {
+                inner: Rc::clone(&bad_mem_inner),
+                fail_writes_after: Rc::clone(&id_fail_after),
+                max_fault_offset: Rc::new(RefCell::new(None)),
+                on_write_arm: Some(Rc::clone(&fail_after)),
+            });
+            let bad_backing = Rc::new(MountBacking::new(Rc::clone(&bad_mem), FsType::TmpFs));
+            {
+                let mut st = homed_state.borrow_mut();
+                st.registry
+                    .register_active(rec_v1.clone(), &[], &[], "/home/alice")
+                    .unwrap();
+                st.active_mounts.insert(
+                    "alice".to_string(),
+                    ActiveHomedMount {
+                        mount_point: "/home/alice".to_string(),
+                        mount_id: MountId(800),
+                        source_label: "mem".to_string(),
+                        mflags: MountFlags::default(),
+                        locked_flags: 0,
+                        backing: bad_backing,
+                        mapper_name: None,
+                        fs: ActiveHomedFs::Mem {
+                            fs: Rc::clone(&bad_mem),
+                        },
+                    },
+                );
+            }
+
+            let mut committed = None;
+            let p2_err = passwd_homed_user_tracked(
+                &vfs,
+                &homed_state,
+                0,
+                HomedPasswdReq {
+                    user_name: "alice".to_string(),
+                    old_passphrase: ALICE_OLD_PASS.to_string(),
+                    new_passphrase: ALICE_NEW_PASS.to_string(),
+                    signed_record: rec_v2.clone(),
+                },
+                &mut committed,
+            )
+            .await
+            .expect_err("Phase 2 write_identity must fail EIO on fault-injected active_fs");
+            assert!(committed.is_none());
+            assert_eq!(p2_err.errno, Errno::EIO);
+
+            // Inspect the LUKS2 image directly: `ALICE_NEW_PASS` MUST NOT unlock (new_slot_id
+            // was killed!) and `ALICE_OLD_PASS` MUST STILL unlock!
+            let img_file = open_file_ref_root(&vfs, "/home/alice.home", abi::O_RDWR)
+                .await
+                .unwrap();
+            let sz = img_file.metadata().await.unwrap().size;
+            assert!(
+                crate::linux_boot::stream_open_luks2(&img_file, sz, ALICE_NEW_PASS.as_bytes())
+                    .await
+                    .is_err(),
+                "R3-H2: unaccepted new_slot_id MUST be killed immediately on Phase 2 failure"
+            );
+            assert!(
+                crate::linux_boot::stream_open_luks2(&img_file, sz, ALICE_OLD_PASS.as_bytes())
+                    .await
+                    .is_ok(),
+                "R3-H2: original keyslot must remain intact after Phase 2 rollback"
+            );
+            let _ = img_file.close().await;
+
+            // 2. Phase 3 failure test: re-enable writes on `bad_mem` so Phase 2 succeeds; its
+            //    `on_write_arm` callback deterministically arms `fail_after = Some(0)` on
+            //    `home_fault_fs` right during Phase 2 so Phase 3 `kill_keyslot` fails `EIO`,
+            //    recording `old_slot_id` in `pending_stale_keyslots`.
+            //    Then clear fault & prune stale keyslot -> `ALICE_OLD_PASS` is wiped cleanly!
+            *id_fail_after.borrow_mut() = None;
+            *fail_after.borrow_mut() = None;
+            let mut committed3 = None;
+            let p3_err = passwd_homed_user_tracked(
+                &vfs,
+                &homed_state,
+                0,
+                HomedPasswdReq {
+                    user_name: "alice".to_string(),
+                    old_passphrase: ALICE_OLD_PASS.to_string(),
+                    new_passphrase: ALICE_NEW_PASS.to_string(),
+                    signed_record: rec_v2,
+                },
+                &mut committed3,
+            )
+            .await
+            .expect_err("Phase 3 kill_keyslot must fail on injected EIO");
+            assert_eq!(p3_err.errno, Errno::EIO);
+            assert_eq!(committed3, Some(60_001));
+            assert!(
+                !homed_state
+                    .borrow()
+                    .pending_stale_keyslots
+                    .get("alice")
+                    .is_none_or(Vec::is_empty),
+                "R3-H2: failed Phase 3 must track superseded keyslot in pending_stale_keyslots"
+            );
+            *fail_after.borrow_mut() = None;
+
+            let img_file2 = open_file_ref_root(&vfs, "/home/alice.home", abi::O_RDWR)
+                .await
+                .unwrap();
+            prune_pending_stale_keyslots(&homed_state, &img_file2, "alice", None).await;
+            assert!(
+                homed_state.borrow().pending_stale_keyslots.is_empty(),
+                "R3-H2: stale keyslot must be drained once pruned"
+            );
+            assert!(
+                crate::linux_boot::stream_open_luks2(&img_file2, sz, ALICE_OLD_PASS.as_bytes())
+                    .await
+                    .is_err(),
+                "R3-H2: superseded old_slot_id must be wiped after prune"
+            );
+            assert!(
+                crate::linux_boot::stream_open_luks2(&img_file2, sz, ALICE_NEW_PASS.as_bytes())
+                    .await
+                    .is_ok(),
+                "R3-H2: rotated new_slot_id must remain valid"
+            );
+            let _ = img_file2.close().await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r4_h8_deactivate_busy_mapper_stays_trackable_and_userdb_fail_runs_side_effects() {
+        let kernel = Kernel::new("boot-r4-h8", "inst-r4-h8").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let dm_reg = Arc::clone(&kernel.vfs_rt.borrow().dm_reg);
+        let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+        let (signer_json, rec, _, _) = make_alice_luks_vector_records();
+
+        vfs::now_or_never(async {
+            for d in ["/etc", "/home", "/run", "/run/systemd"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            write_file_atomic_root(&vfs, "/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644, false)
+                .await
+                .unwrap();
+            write_file_atomic_root(&vfs, "/etc/group", b"root:x:0:\nwheel:x:10:\n", 0o644, false)
+                .await
+                .unwrap();
+            homed_state
+                .borrow_mut()
+                .load_pinned_signers(None, &[signer_json], &[])
+                .unwrap();
+            create_luks2_home_image(
+                &vfs,
+                &dm_reg,
+                &rec,
+                ALICE_OLD_PASS.as_bytes(),
+                ALICE_LUKS_UUID,
+                MIN_HOMED_IMAGE_BYTES,
+            )
+            .await
+            .unwrap();
+            activate_homed_user_core(
+                &vfs,
+                &dm_reg,
+                &homed_state,
+                None,
+                &[],
+                "alice",
+                Some(ALICE_OLD_PASS.as_bytes()),
+            )
+            .await
+            .unwrap();
+
+            // Hold an extra `acquire_mount` guard on `home-alice` so `dm_reg.remove_mapping`
+            // fails with `EBUSY`!
+            let (_extra_dev, extra_guard) = dm_reg.acquire_mount("home-alice", false).unwrap();
+            kernel
+                .state
+                .borrow_mut()
+                .sudo_timestamps
+                .insert((60_001, 0), u64::MAX);
+
+            let ctl_fd = vfs
+                .openat(INIT, StartAnchor::Root, HOMED_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let busy_err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_DEACTIVATE,
+                    serde_json::to_value(HomedDeactivateReq {
+                        user_name: "alice".to_string(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("R3-H8: busy dm-crypt mapper must fail EBUSY");
+            assert_eq!(busy_err.errno, Errno::EBUSY);
+            // User MUST stay registered + tracked in `pending_mapper_cleanup`, sudo revoked,
+            // and `HOMED_IOC_REMOVE` MUST stay blocked (`EBUSY`)!
+            assert!(homed_state.borrow().registry.get_by_name("alice").is_some());
+            assert!(homed_state.borrow().pending_mapper_cleanup.contains_key("alice"));
+            assert!(
+                !kernel
+                    .state
+                    .borrow()
+                    .sudo_timestamps
+                    .keys()
+                    .any(|(u, _)| *u == 60_001),
+                "R3-H8: sudo_timestamps must be revoked even when mapper removal fails EBUSY"
+            );
+            let rm_err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_REMOVE,
+                    serde_json::to_value(HomedRemoveReq {
+                        user_name: "alice".to_string(),
+                        purge_storage: true,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("R3-H8: REMOVE must fail EBUSY while pending mapper cleanup exists");
+            assert_eq!(rm_err.errno, Errno::EBUSY);
+
+            // Release the extra mapper holder -> retry `HOMED_IOC_DEACTIVATE` MUST succeed!
+            drop(extra_guard);
+            // Also block `/run/systemd/userdb` with a regular file to verify userdb failure STILL
+            // unregisters + revokes sudo timestamps!
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, HOMED_USERDB_PASSWD, false).await;
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, HOMED_USERDB_GROUP, false).await;
+            let _ = vfs.unlinkat(INIT, StartAnchor::Root, HOMED_USERDB_DIR, true).await;
+            write_file_atomic_root(&vfs, HOMED_USERDB_DIR, b"block", 0o644, false)
+                .await
+                .unwrap();
+            kernel
+                .state
+                .borrow_mut()
+                .sudo_timestamps
+                .insert((60_001, 1), u64::MAX);
+
+            let userdb_err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_DEACTIVATE,
+                    serde_json::to_value(HomedDeactivateReq {
+                        user_name: "alice".to_string(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("blocked userdb dir must surface ENOTDIR");
+            assert_eq!(userdb_err.errno, Errno::ENOTDIR);
+            assert!(
+                dm_reg.get_device("home-alice").is_none(),
+                "R3-H8: retry deactivation must remove dm-crypt mapping"
+            );
+            assert!(
+                homed_state.borrow().registry.get_by_name("alice").is_none(),
+                "R3-H8: user must be unregistered once mapper removal succeeds"
+            );
+            assert!(homed_state.borrow().pending_mapper_cleanup.is_empty());
+            assert!(
+                !kernel
+                    .state
+                    .borrow()
+                    .sudo_timestamps
+                    .keys()
+                    .any(|(u, _)| *u == 60_001),
+                "R3-H8: sudo_timestamps must be revoked even when sync_userdb_projection fails"
+            );
+            let _ = vfs.close(INIT, ctl_fd).await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r4_h9_cloud_remove_preserves_record_on_offline_or_corrupt_record() {
+        let kernel = Kernel::new("boot-r4-h9", "inst-r4-h9").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+        let seed = [0x44u8; image::ML_DSA_87_SEED_LEN];
+        let (key_id, signer_json) = make_test_signer(&seed);
+        let r1 = make_cloud_alice_record(
+            &key_id,
+            1,
+            "Cloud Alice",
+            "old-pw",
+            CLOUD_ALICE_R1_SIG_B64,
+            false,
+        );
+
+        vfs::now_or_never(async {
+            for d in ["/home", "/var", "/var/lib", "/var/lib/os"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            homed_state
+                .borrow_mut()
+                .load_pinned_signers(None, &[signer_json], &[])
+                .unwrap();
+
+            // 1. Offline (`cloud_store == None`): persist signed public record, then call
+            //    `HOMED_IOC_REMOVE { purge_storage: true }` -> MUST fail `ENODEV` and NOT unlink
+            //    `/var/lib/os/homed-cloud/cloudalice.record.json`!
+            persist_cloud_public_record(&vfs, &r1).await.unwrap();
+            let rec_path = canonical_cloud_record_path("cloudalice");
+            let ctl_fd = vfs
+                .openat(INIT, StartAnchor::Root, HOMED_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_REMOVE,
+                    serde_json::to_value(HomedRemoveReq {
+                        user_name: "cloudalice".to_string(),
+                        purge_storage: true,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("R3-H9: offline cloud purge must fail ENODEV");
+            assert_eq!(err.errno, Errno::ENODEV);
+            assert!(
+                vfs.statat(INIT, StartAnchor::Root, &rec_path, false)
+                    .await
+                    .is_ok(),
+                "R3-H9: cloud public record must NOT be unlinked when volume deletion cannot run"
+            );
+
+            // 2. Corrupt/tampered record on disk -> `HOMED_IOC_REMOVE` MUST propagate error
+            //    (NOT swallow read/verify errors into `None`!) and NOT unlink the file!
+            let bad_path = canonical_cloud_record_path("badcloud");
+            write_file_atomic_root(&vfs, &bad_path, b"{corrupt json", 0o644, false)
+                .await
+                .unwrap();
+            let corrupt_err = kernel
+                .homed_ioctl(
+                    &vfs,
+                    INIT,
+                    ctl_fd,
+                    HOMED_IOC_REMOVE,
+                    serde_json::to_value(HomedRemoveReq {
+                        user_name: "badcloud".to_string(),
+                        purge_storage: true,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .expect_err("R3-H9: corrupt cloud record must propagate parse/verify error");
+            assert_ne!(corrupt_err.errno, Errno::ENOENT);
+            assert!(
+                vfs.statat(INIT, StartAnchor::Root, &bad_path, false)
+                    .await
+                    .is_ok(),
+                "R3-H9: corrupt cloud record must NOT be unlinked when verification fails"
+            );
+            let _ = vfs.close(INIT, ctl_fd).await;
         })
         .unwrap();
     }

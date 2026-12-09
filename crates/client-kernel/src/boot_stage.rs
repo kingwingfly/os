@@ -3291,18 +3291,26 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         }
 
         if let Some(base_etc) = base_etc_layer {
-            let mut lowers: Vec<vfs::overlayfs::OverlayLayer> = Vec::new();
+            let mut ext_lowers: Vec<vfs::overlayfs::OverlayLayer> = Vec::new();
             for layer in &early_confexts {
                 if let Ok(e) = layer.fs.lookup(&root_cred, &layer.fs.root(), "etc").await
                     && e.metadata.file_type == abi::fs::FileType::Dir
                 {
-                    lowers.push(vfs::overlayfs::OverlayLayer {
+                    ext_lowers.push(vfs::overlayfs::OverlayLayer {
                         fs: Rc::clone(&layer.fs),
                         root: e.handle,
                         label: format!("confext:{}", layer.info.name),
                     });
                 }
             }
+            if !ext_lowers.is_empty() {
+                crate::ext_bridge::audit_composed_extension_symlinks(
+                    abi::ext_ctl::ExtensionClass::Confext,
+                    &[("/etc", &ext_lowers, Some(&base_etc))],
+                )
+                .await?;
+            }
+            let mut lowers = ext_lowers;
             lowers.push(base_etc);
             let volatile_upper = if volatile {
                 let u = crate::ext_bridge::make_ephemeral_volatile_upper(

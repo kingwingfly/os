@@ -3096,8 +3096,34 @@ impl Kernel {
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
 
-        // 1. Carry verified RO `/.extra` into `/sysroot/.extra` (fail closed if pinned sidecars
-        //    exist and `/sysroot/.extra` is absent or not a real directory, `L5`).
+        // 1. Carry verified RO `/.extra` into Stage 1 `/.extra` AND `/sysroot/.extra` (fail closed
+        //    if pinned sidecars exist and `/sysroot/.extra` is absent or not a real directory, `L5`).
+        //    Mounting `extra_fs` at Stage 1 `/.extra` ensures packaged `/init` (`early_init`'s
+        //    `MS_BIND /.extra -> /sysroot/.extra`) never bind-mounts `stage1_root` into
+        //    `/sysroot/.extra` (which would pin `stage1_fs_weak` forever after `switch_root`).
+        if vfs
+            .statat(INIT, StartAnchor::Root, "/.extra", false)
+            .await
+            .is_ok_and(|st| st.kind() == S_IFDIR)
+        {
+            let stage1_extra_already = {
+                let ns_ref = sys_ns.borrow();
+                let root_id = ns_ref.root_mount_id();
+                ns_ref.mounts().values().any(|m| {
+                    m.slot.backing.fs.id().0 == "tmpfs:extra"
+                        && m.parent.as_ref().is_some_and(|p| {
+                            p.parent_pin.id() == root_id && p.mp_name.as_deref() == Some(".extra")
+                        })
+                })
+            };
+            if !stage1_extra_already {
+                let stage1_extra_id =
+                    crate::linux_boot::mount_extra_ro_tmpfs(vfs, Rc::clone(extra_fs), "/.extra")
+                        .await
+                        .map_err(|e| Error::because(e, "mount /.extra"))?;
+                attempt.record_mount(stage1_extra_id);
+            }
+        }
         match vfs
             .statat(INIT, StartAnchor::Root, "/sysroot/.extra", false)
             .await
@@ -3235,18 +3261,26 @@ impl Kernel {
         }
 
         if let Some(base_etc) = base_etc_layer {
-            let mut lowers: Vec<vfs::overlayfs::OverlayLayer> = Vec::new();
+            let mut ext_lowers: Vec<vfs::overlayfs::OverlayLayer> = Vec::new();
             for layer in &early_confexts {
                 if let Ok(e) = layer.fs.lookup(&root_cred, &layer.fs.root(), "etc").await
                     && e.metadata.file_type == abi::fs::FileType::Dir
                 {
-                    lowers.push(vfs::overlayfs::OverlayLayer {
+                    ext_lowers.push(vfs::overlayfs::OverlayLayer {
                         fs: Rc::clone(&layer.fs),
                         root: e.handle,
                         label: format!("confext:{}", layer.info.name),
                     });
                 }
             }
+            if !ext_lowers.is_empty() {
+                crate::ext_bridge::audit_composed_extension_symlinks(
+                    abi::ext_ctl::ExtensionClass::Confext,
+                    &[("/etc", &ext_lowers, Some(&base_etc))],
+                )
+                .await?;
+            }
+            let mut lowers = ext_lowers;
             lowers.push(base_etc);
             let volatile_upper = if volatile {
                 let u = crate::ext_bridge::make_ephemeral_volatile_upper(
@@ -7870,16 +7904,34 @@ impl Kernel {
                                     )
                                     .await?,
                                 );
+                                if mounted_root_is_cloud
+                                    && !self.boot_cloud_session_is_current(boot_cloud_gen)
+                                {
+                                    return Err(Errno::ESTALE.into());
+                                }
                                 // Phase 4 (#135): Auto-merge Stage 2 `confext` & `sysext` once
-                                // `/var` and `/etc/fstab` mounts are live!
+                                // `/var` and `/etc/fstab` mounts are live! Track any newly created
+                                // overlay `MountId`s in `tracked_mounts` so pre-promotion rollback
+                                // unwinds them cleanly on failure.
                                 let ext_state = Rc::clone(&self.vfs_rt.borrow().ext_state);
-                                let ext_warnings = crate::ext_bridge::auto_merge_stage2_extensions(
+                                let pre_overlay_ids = ext_state.borrow().overlay_mount_ids.clone();
+                                let ext_res = crate::ext_bridge::auto_merge_stage2_extensions(
                                     &vfs,
                                     &ext_state,
                                     security.trust.clone(),
                                     now_secs(),
                                 )
-                                .await?;
+                                .await;
+                                {
+                                    let st = ext_state.borrow();
+                                    let mut tm = tracked_mounts.borrow_mut();
+                                    for (hier, &id) in &st.overlay_mount_ids {
+                                        if pre_overlay_ids.get(hier) != Some(&id) {
+                                            tm.record(hier.clone(), vec![id]);
+                                        }
+                                    }
+                                }
+                                let ext_warnings = ext_res?;
                                 banners.extend(ext_warnings);
                                 if mounted_root_is_cloud
                                     && !self.boot_cloud_session_is_current(boot_cloud_gen)
@@ -10927,6 +10979,7 @@ impl Kernel {
             rt.boot_stage = BootStage::Stage2;
             rt.recovery = None;
         }
+        let _ = vfs.releases().flush().await;
         Ok(self.standalone_status_json().to_string())
     }
 
