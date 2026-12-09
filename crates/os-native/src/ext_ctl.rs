@@ -21,7 +21,7 @@ use os_cowfs::{
 };
 use os_image::{DdiKind, PublisherPin, Trust, is_forbidden_extension_entry};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use vfs::file::FileRef;
 use vfs::fs::memfs::MemFs;
@@ -171,8 +171,13 @@ pub struct NativeExtController {
     pub confext_merged: bool,
     /// Set `true` ONLY after Stage 2 `EXT_IOC_STAGE2_AUTO_MERGE` completes cleanly (`R2-B3`).
     pub stage2_auto_merge_done: bool,
+    /// Mandatory `os.confext=` extensions that were verified and applied strictly as
+    /// `ExtensionScope::Initrd`-only confexts during Stage 1 (`name -> verified_version`, `R3-H5`).
+    pub stage1_satisfied_initrd_confexts: BTreeMap<String, String>,
     pub overlay_mounts: BTreeMap<String, TrackedOverlayMount>,
     pub early_confext_mount_ids: Vec<(String, MountId)>,
+    #[cfg(test)]
+    pub(crate) fail_opt_private_restore_detach: Option<Errno>,
 }
 
 #[derive(Debug)]
@@ -829,7 +834,477 @@ pub async fn audit_extension_archive(
     Ok((ext_rel, hierarchies))
 }
 
+/// Returns `true` when `norm_target` is `/var` or a Stage 2 extension discovery subtree under
+/// `/var` whose mount must complete before `EXT_IOC_STAGE2_AUTO_MERGE` runs (`R3-H4`).
+fn is_var_extension_mount_target(norm_target: &str) -> bool {
+    matches!(
+        norm_target,
+        "/var" | "/var/lib" | "/var/lib/extensions" | "/var/lib/confexts"
+    )
+}
+
+/// Inspect `/etc/fstab` against the live system mount namespace (`/proc/1/mountinfo` equivalent)
+/// and return any active (non-`noauto`, non-swap/ignore) `/var` (or `/var/lib{,/extensions,/confexts}`)
+/// fstab mount targets that are NOT yet mounted (`(target, is_netdev)`, `R3-H4`).
+async fn pending_var_fstab_mounts(vfs: &Vfs) -> Result<Vec<(String, bool)>, abi::Error> {
+    let fstab_raw = match crate::accounts::read_vfs_file_as_root(vfs, abi::boot::FSTAB_PATH).await {
+        Ok(b) => b,
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(abi::Error::from(e)),
+    };
+    let fstab_text = std::str::from_utf8(&fstab_raw)
+        .map_err(|_| abi::Error::because(Errno::EINVAL, "/etc/fstab is not valid UTF-8"))?;
+    let sys_ns = vfs.system_namespace();
+    let root_anchor = sys_ns.borrow().root_anchor();
+    let mountinfo = vfs::format_mountinfo(&Cred::root(), &sys_ns, &root_anchor, true).await;
+    let mut mounted: BTreeSet<String> = BTreeSet::new();
+    for line in mountinfo.lines() {
+        let pre = line.split_once(" - ").map_or(line, |(p, _)| p);
+        let cols: Vec<&str> = pre.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let target = abi::mount_ctl::unescape_mountinfo(cols[4]);
+            if let Some(norm) = crate::kernel_actor::normalize_fstab_mount_path(&target) {
+                mounted.insert(norm);
+            }
+        }
+    }
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    for entry in abi::boot::parse_fstab(fstab_text) {
+        if entry.is_swap_or_ignore() {
+            continue;
+        }
+        let opts = entry.parsed_options();
+        if opts.noauto {
+            continue;
+        }
+        let Some(norm) = crate::kernel_actor::normalize_fstab_mount_path(&entry.file) else {
+            continue;
+        };
+        if is_var_extension_mount_target(&norm) && !mounted.contains(&norm) {
+            pending.push((norm, opts.netdev));
+        }
+    }
+    Ok(pending)
+}
+
+fn path_in_ddi_extension_roots(path: &str, ddi_kind: DdiKind) -> bool {
+    match ddi_kind {
+        DdiKind::Sysext => {
+            path == "/usr"
+                || path.starts_with("/usr/")
+                || path == "/opt"
+                || path.starts_with("/opt/")
+        }
+        DdiKind::Confext => path == "/etc" || path.starts_with("/etc/"),
+        _ => false,
+    }
+}
+
+fn parent_path_str(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &path[..idx],
+    }
+}
+
 impl NativeExtController {
+    /// Record verified Stage 1 early confexts and track which initrd-only confexts were satisfied
+    /// in Stage 1 so Stage 2 `ExtensionScope::System` enforcement does not fail `ENOENT` on them
+    /// (`R3-H5`).
+    pub fn record_stage1_early_confexts(&mut self, active_infos: Vec<ActiveExtInfo>) {
+        self.stage1_satisfied_initrd_confexts.clear();
+        for info in &active_infos {
+            if info.scope.contains(&ExtensionScope::Initrd)
+                && !info.scope.contains(&ExtensionScope::System)
+            {
+                self.stage1_satisfied_initrd_confexts
+                    .insert(info.name.clone(), info.version.clone());
+            }
+        }
+        self.confext_merged = !active_infos.is_empty();
+        self.active_confext = active_infos;
+    }
+
+    /// Audit the composed symlink graph across ALL selected extension layers (highest precedence
+    /// first, respecting overlay precedence, opaque directories, and whiteouts) PLUS the
+    /// underlying base layers (`/etc` for `Confext`; `/usr` + `/opt` for `Sysext`) before overlay
+    /// assembly (`R3-H10`), validating cross-layer and base-layer chained symlinks via
+    /// [`os_image::audit_extension_tree_symlinks`] and full composed expansion.
+    pub async fn audit_composed_symlinks(
+        &self,
+        class: ExtensionClass,
+        ext_layers: &[Rc<dyn Filesystem>],
+    ) -> Result<(), abi::Error> {
+        if ext_layers.is_empty() {
+            return Ok(());
+        }
+        let ddi_kind = match class {
+            ExtensionClass::Sysext => DdiKind::Sysext,
+            ExtensionClass::Confext => DdiKind::Confext,
+        };
+        let cred = Cred::root();
+        let max_entries = MAX_EXT_TREE_ENTRIES.saturating_mul(4);
+        let mut visited: usize = 0;
+        let mut seen_dirs: BTreeSet<(usize, u64)> = BTreeSet::new();
+        // `link_path -> (target, is_from_extension)` for every visible symlink in the composed view.
+        let mut composed_symlinks: BTreeMap<String, (String, bool)> = BTreeMap::new();
+
+        type ComposedDirLayer = (usize, Rc<dyn Filesystem>, Handle, bool);
+        for &hierarchy in class.hierarchies() {
+            let h_name = hierarchy.trim_start_matches('/');
+            let mut root_layers: Vec<ComposedDirLayer> = Vec::new();
+            for (idx, ext_fs) in ext_layers.iter().enumerate() {
+                if let Ok(ent) = ext_fs.lookup(&cred, &ext_fs.root(), h_name).await
+                    && ent.metadata.file_type == FileType::Dir
+                {
+                    root_layers.push((idx, Rc::clone(ext_fs), ent.handle, true));
+                }
+            }
+            let base_opt = match hierarchy {
+                "/usr" => self.base_usr.as_ref(),
+                "/opt" => self.base_opt.as_ref(),
+                "/etc" => self.base_etc.as_ref(),
+                _ => None,
+            };
+            if let Some(base) = base_opt {
+                root_layers.push((
+                    ext_layers.len(),
+                    Rc::clone(&base.fs),
+                    base.root.clone(),
+                    false,
+                ));
+            }
+            if root_layers.is_empty() {
+                continue;
+            }
+
+            let mut stack: Vec<(String, Vec<ComposedDirLayer>, usize)> =
+                vec![(hierarchy.to_string(), root_layers, 0)];
+
+            while let Some((dir_path, active_layers, depth)) = stack.pop() {
+                if depth > MAX_EXT_TREE_DEPTH {
+                    return Err(abi::Error::because(
+                        Errno::EACCES,
+                        "composed extension directory depth exceeds safety cap",
+                    ));
+                }
+                struct EffectiveDirLayer {
+                    layer_id: usize,
+                    fs: Rc<dyn Filesystem>,
+                    handle: Handle,
+                    is_ext: bool,
+                    entries: BTreeSet<String>,
+                    whiteouts: BTreeSet<String>,
+                }
+                let mut effective: Vec<EffectiveDirLayer> = Vec::new();
+                let mut child_names: BTreeSet<String> = BTreeSet::new();
+
+                for (layer_id, fs, dir_h, is_ext) in active_layers {
+                    if !seen_dirs.insert((layer_id, dir_h.node.ino)) {
+                        continue;
+                    }
+                    let opaque_xattr = match fs
+                        .getxattr(&cred, &dir_h, OVERLAY_OPAQUE_XATTR)
+                        .await
+                    {
+                        Ok(val) => val == b"y",
+                        Err(Errno::ENODATA | Errno::EOPNOTSUPP | Errno::ENOSYS) => false,
+                        Err(e) => {
+                            return Err(abi::Error::because(
+                                e,
+                                format!("composed symlink audit getxattr {dir_path}: {e:?}"),
+                            ));
+                        }
+                    };
+                    let raw_entries = fs.read_dir(&cred, &dir_h).await.map_err(|e| {
+                        abi::Error::because(
+                            e,
+                            format!("composed symlink audit readdir {dir_path}: {e:?}"),
+                        )
+                    })?;
+                    let mut entries = BTreeSet::new();
+                    let mut whiteouts = BTreeSet::new();
+                    let mut opaque_file = false;
+                    for de in raw_entries {
+                        if de.name == "." || de.name == ".." {
+                            continue;
+                        }
+                        if de.name == ".wh..wh..opq" {
+                            opaque_file = true;
+                            continue;
+                        }
+                        if let Some(target_name) = de.name.strip_prefix(".wh.") {
+                            if !target_name.is_empty() && !target_name.starts_with(".wh.") {
+                                whiteouts.insert(target_name.to_string());
+                            }
+                            continue;
+                        }
+                        child_names.insert(de.name.clone());
+                        entries.insert(de.name);
+                    }
+                    effective.push(EffectiveDirLayer {
+                        layer_id,
+                        fs,
+                        handle: dir_h,
+                        is_ext,
+                        entries,
+                        whiteouts,
+                    });
+                    if opaque_xattr || opaque_file {
+                        break;
+                    }
+                }
+
+                for child_name in child_names {
+                    visited += 1;
+                    if visited > max_entries {
+                        return Err(abi::Error::because(
+                            Errno::EACCES,
+                            "composed extension entry count exceeds safety cap",
+                        ));
+                    }
+                    let child_path = format!("{dir_path}/{child_name}");
+                    let mut child_dir_layers: Vec<(usize, Rc<dyn Filesystem>, Handle, bool)> =
+                        Vec::new();
+
+                    for layer in &effective {
+                        if layer.whiteouts.contains(&child_name) {
+                            break;
+                        }
+                        if !layer.entries.contains(&child_name) {
+                            continue;
+                        }
+                        let ent = layer
+                            .fs
+                            .lookup(&cred, &layer.handle, &child_name)
+                            .await
+                            .map_err(|e| {
+                                abi::Error::because(
+                                    e,
+                                    format!("composed symlink audit lookup {child_path}: {e:?}"),
+                                )
+                            })?;
+                        match ent.metadata.file_type {
+                            FileType::CharDevice
+                                if ent.metadata.rdev.as_deref() == Some("0:0") =>
+                            {
+                                break;
+                            }
+                            FileType::Dir => {
+                                child_dir_layers.push((
+                                    layer.layer_id,
+                                    Rc::clone(&layer.fs),
+                                    ent.handle,
+                                    layer.is_ext,
+                                ));
+                            }
+                            _ if !child_dir_layers.is_empty() => {
+                                // Higher layer already has a directory at `child_path`, shadowing
+                                // this lower non-directory entry.
+                                break;
+                            }
+                            FileType::Symlink => {
+                                let target = layer
+                                    .fs
+                                    .read_link(&cred, &ent.handle)
+                                    .await
+                                    .map_err(|e| {
+                                        abi::Error::because(
+                                            e,
+                                            format!(
+                                                "composed symlink audit readlink {child_path}: {e:?}"
+                                            ),
+                                        )
+                                    })?;
+                                composed_symlinks.insert(child_path.clone(), (target, layer.is_ext));
+                                break;
+                            }
+                            _ => {
+                                // Winning non-symlink file shadows any lower symlink or dir.
+                                break;
+                            }
+                        }
+                    }
+
+                    if !child_dir_layers.is_empty() {
+                        stack.push((child_path, child_dir_layers, depth + 1));
+                    }
+                }
+            }
+        }
+
+        if !composed_symlinks.values().any(|(_, is_ext)| *is_ext) {
+            return Ok(());
+        }
+
+        // 1. Validate the composed graph of ALL extension-contributed symlinks plus every
+        //    policy-clean base symlink via `os_image::audit_extension_tree_symlinks`.
+        let policy_clean_iter = composed_symlinks.iter().filter_map(|(p, (t, is_ext))| {
+            if *is_ext || !os_image::is_forbidden_extension_symlink(p, t, ddi_kind) {
+                Some((p.as_str(), t.as_str()))
+            } else {
+                None
+            }
+        });
+        os_image::audit_extension_tree_symlinks(ddi_kind, policy_clean_iter)
+            .map_err(|e| abi::Error::because(Errno::EACCES, e.to_string()))?;
+
+        // 2. Also expand every extension-contributed symlink (and any base symlink chain that
+        //    traverses an extension symlink) through the COMPLETE composed map — including
+        //    immutable OS base symlinks like `/usr/lib64 -> lib` or `/etc/mtab -> /proc/self/mounts`
+        //    — so an extension symlink can never chain through a base symlink to escape allowed
+        //    roots or reach a protected path!
+        for (link_path, (_, is_ext)) in &composed_symlinks {
+            if *is_ext {
+                let mut anc = parent_path_str(link_path);
+                while anc != "/" {
+                    if composed_symlinks.contains_key(anc) {
+                        return Err(abi::Error::because(
+                            Errno::EACCES,
+                            format!(
+                                "composed {class} symlink '{link_path}' lies beneath symlink ancestor '{anc}'"
+                            ),
+                        ));
+                    }
+                    anc = parent_path_str(anc);
+                }
+            }
+        }
+
+        for (link_path, (_, start_is_ext)) in &composed_symlinks {
+            let mut todo: VecDeque<String> = link_path[1..]
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let mut parts: Vec<String> = Vec::new();
+            let mut hops: usize = 0;
+            let mut touched_ext = *start_is_ext;
+            let mut skipped_pure_base = false;
+
+            while let Some(seg) = todo.pop_front() {
+                match seg.as_str() {
+                    "" | "." => continue,
+                    ".." => {
+                        if parts.is_empty() {
+                            if touched_ext {
+                                return Err(abi::Error::because(
+                                    Errno::EACCES,
+                                    format!(
+                                        "composed {class} symlink '{link_path}' escapes filesystem root"
+                                    ),
+                                ));
+                            }
+                            skipped_pure_base = true;
+                            break;
+                        }
+                        if touched_ext
+                            && !path_in_ddi_extension_roots(&format!("/{}", parts[0]), ddi_kind)
+                        {
+                            return Err(abi::Error::because(
+                                Errno::EACCES,
+                                format!(
+                                    "composed {class} symlink '{link_path}' traverses outside {class} roots"
+                                ),
+                            ));
+                        }
+                        parts.pop();
+                        continue;
+                    }
+                    name => {
+                        if name.len() > abi::NAME_MAX || name.contains('\0') {
+                            if touched_ext {
+                                return Err(abi::Error::because(
+                                    Errno::EACCES,
+                                    format!(
+                                        "composed {class} symlink '{link_path}' contains invalid component"
+                                    ),
+                                ));
+                            }
+                            skipped_pure_base = true;
+                            break;
+                        }
+                        parts.push(name.to_string());
+                    }
+                }
+
+                let current = format!("/{}", parts.join("/"));
+                if let Some((target, hit_is_ext)) = composed_symlinks.get(current.as_str()) {
+                    if *hit_is_ext {
+                        touched_ext = true;
+                    }
+                    hops += 1;
+                    if hops > 40 {
+                        if touched_ext {
+                            return Err(abi::Error::because(
+                                Errno::EACCES,
+                                format!(
+                                    "composed {class} symlink '{link_path}' exceeds maximum hop depth (loop)"
+                                ),
+                            ));
+                        }
+                        skipped_pure_base = true;
+                        break;
+                    }
+                    if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+                        if touched_ext {
+                            return Err(abi::Error::because(
+                                Errno::EACCES,
+                                format!(
+                                    "composed {class} symlink '{link_path}' expands invalid target"
+                                ),
+                            ));
+                        }
+                        skipped_pure_base = true;
+                        break;
+                    }
+                    parts.pop();
+                    if target.starts_with('/') {
+                        parts.clear();
+                    }
+                    for tseg in target.split('/').rev() {
+                        todo.push_front(tseg.to_string());
+                    }
+                } else if !todo.is_empty()
+                    && touched_ext
+                    && (!path_in_ddi_extension_roots(&format!("/{}", parts[0]), ddi_kind)
+                        || os_image::protected(&current)
+                        || os_image::is_forbidden_extension_path(&current, ddi_kind))
+                {
+                    return Err(abi::Error::because(
+                        Errno::EACCES,
+                        format!(
+                            "composed {class} symlink '{link_path}' traverses forbidden intermediate path '{current}'"
+                        ),
+                    ));
+                }
+            }
+
+            if skipped_pure_base || !touched_ext {
+                continue;
+            }
+            let resolved = if parts.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", parts.join("/"))
+            };
+            if resolved == "/"
+                || os_image::is_protected_ancestor(&resolved)
+                || os_image::is_forbidden_extension_path(&resolved, ddi_kind)
+                || is_forbidden_symlink_target_defense(link_path, &resolved)
+            {
+                return Err(abi::Error::because(
+                    Errno::EACCES,
+                    format!(
+                        "composed {class} symlink '{link_path}' physically resolves to forbidden target '{resolved}'"
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Register a live Stage 1 or Stage 2 `OverlayFs` mount (e.g. `/etc` or `/opt`) so
     /// `systemd-confext` / `systemd-sysext` merge, refresh, and unmerge swap cleanly without
     /// stacking overlays (`H21`).
@@ -1579,6 +2054,7 @@ impl NativeExtController {
                         Rc::clone(&clock),
                         now_secs,
                         false,
+                        false,
                     )
                     .await?;
                 // Drop archive handles immediately so `_raw_pin` / `FileRef`s are released cleanly (`H7`).
@@ -1602,6 +2078,7 @@ impl NativeExtController {
                         format!("{} already merged; use refresh", req.class),
                     ));
                 }
+                let allow_stage1_satisfied_initrd = req.selector.is_none();
                 let effective_sel = req.selector.as_deref().unwrap_or(match req.class {
                     ExtensionClass::Sysext => policy_sysext_selectors,
                     ExtensionClass::Confext => policy_confext_selectors,
@@ -1616,6 +2093,7 @@ impl NativeExtController {
                         volatile_mode,
                         now_secs,
                         false,
+                        allow_stage1_satisfied_initrd,
                     )
                     .await?;
                 let resp = ExtMergeResp {
@@ -1640,6 +2118,7 @@ impl NativeExtController {
             EXT_IOC_REFRESH => {
                 let req: ExtRefreshReq = os_image::parse(&arg_bytes)
                     .map_err(|e| abi::Error::because(Errno::EINVAL, e.to_string()))?;
+                let allow_stage1_satisfied_initrd = req.selector.is_none();
                 let effective_sel = req.selector.as_deref().unwrap_or(match req.class {
                     ExtensionClass::Sysext => policy_sysext_selectors,
                     ExtensionClass::Confext => policy_confext_selectors,
@@ -1654,6 +2133,7 @@ impl NativeExtController {
                         volatile_mode,
                         now_secs,
                         true,
+                        allow_stage1_satisfied_initrd,
                     )
                     .await?;
                 let resp = ExtRefreshResp {
@@ -1670,6 +2150,30 @@ impl NativeExtController {
                 if self.stage2_auto_merge_done {
                     let resp = ExtStage2AutoMergeResp { merged: false };
                     return serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO));
+                }
+                // `R3-H4`: Do NOT run Stage 2 auto-merge (or lock `stage2_auto_merge_done = true`)
+                // while an active `/etc/fstab` `/var` (or `/var/lib{,/extensions,/confexts}`) mount
+                // — local or `_netdev` — is still unmounted! Preserves Stage 1 early confexts and
+                // lets Stage 2 auto-merge run as soon as `/var` actually mounts.
+                let pending_var = pending_var_fstab_mounts(vfs).await?;
+                if !pending_var.is_empty() {
+                    let summary: Vec<String> = pending_var
+                        .iter()
+                        .map(|(t, netdev)| {
+                            if *netdev {
+                                format!("{t} (_netdev)")
+                            } else {
+                                format!("{t} (local)")
+                            }
+                        })
+                        .collect();
+                    return Err(abi::Error::because(
+                        Errno::EAGAIN,
+                        format!(
+                            "deferred Stage 2 extension auto-merge: waiting for /etc/fstab mount(s): {}",
+                            summary.join(", ")
+                        ),
+                    ));
                 }
                 self.auto_merge_stage2(
                     vfs,
@@ -1743,6 +2247,7 @@ impl NativeExtController {
                     volatile_mode,
                     now_secs,
                     true,
+                    true,
                 )
                 .await;
             match res {
@@ -1768,6 +2273,7 @@ impl NativeExtController {
         clock: Rc<dyn Fn() -> abi::fs::Timespec>,
         now_secs: u64,
         enforce_required_selectors: bool,
+        allow_stage1_satisfied_initrd: bool,
     ) -> Result<(Vec<ExtCandidateInfo>, Vec<VerifiedExtCandidate>), abi::Error> {
         let parsed_selectors = parse_selector_list(raw_selectors)?;
         let disable_all = parsed_selectors
@@ -2071,13 +2577,26 @@ impl NativeExtController {
             }
         }
 
-        // Enforce explicit `Include` and `PinVersion` selectors fail-closed on merge/refresh (`M19`/`R2-M23`).
+        // Enforce explicit `Include` and `PinVersion` selectors fail-closed on merge/refresh (`M19`/`R2-M23`),
+        // honoring initrd-only `os.confext=` selectors that were already verified and applied in
+        // Stage 1 so Stage 2 `ExtensionScope::System` enforcement does not fail `ENOENT` on them (`R3-H5`).
         if enforce_required_selectors && !disable_all {
             for req_name in &explicit_includes {
+                let satisfied_in_stage1_initrd = allow_stage1_satisfied_initrd
+                    && class == ExtensionClass::Confext
+                    && scope == ExtensionScope::System
+                    && self
+                        .stage1_satisfied_initrd_confexts
+                        .contains_key(req_name);
                 if let Some(pin_ver) = pinned_versions.get(req_name) {
                     let matched = selected_verified
                         .get(req_name)
-                        .is_some_and(|c| c.version == *pin_ver);
+                        .is_some_and(|c| c.version == *pin_ver)
+                        || (satisfied_in_stage1_initrd
+                            && self
+                                .stage1_satisfied_initrd_confexts
+                                .get(req_name)
+                                .is_some_and(|v| v == pin_ver));
                     if !matched {
                         return Err(abi::Error::because(
                             Errno::EACCES,
@@ -2086,7 +2605,7 @@ impl NativeExtController {
                             ),
                         ));
                     }
-                } else if !selected_verified.contains_key(req_name) {
+                } else if !selected_verified.contains_key(req_name) && !satisfied_in_stage1_initrd {
                     return Err(abi::Error::because(
                         Errno::ENOENT,
                         format!(
@@ -2286,6 +2805,9 @@ impl NativeExtController {
             Err(e) => Err(e.clone()),
         };
 
+        let mut pre_rollback_errors: Vec<String> = Vec::new();
+        let mut new_mount_still_attached = false;
+
         if final_res.is_ok() && moved_opt_private {
             if let Err(move_err) = vfs
                 .mount(
@@ -2298,13 +2820,36 @@ impl NativeExtController {
                 )
                 .await
             {
-                // Roll back the new `/opt` overlay so `/opt/private` is NEVER buried or stranded!
+                // `R3-M4`: Roll back the new `/opt` overlay so `/opt/private` is NEVER buried or
+                // stranded, checking detach errors explicitly so a failed detach neither drops
+                // tracking of the still-attached mount nor stacks `prev` on top of it!
                 if let Ok(Some(new_id)) = new_id_res {
-                    let _ = vfs
-                        .umount2_expected(1, hierarchy, MNT_DETACH, Some(new_id))
-                        .await;
+                    let detach_res: Result<(), Errno> = {
+                        #[cfg(test)]
+                        if let Some(errno) = self.fail_opt_private_restore_detach.take() {
+                            Err(errno)
+                        } else {
+                            vfs.umount2_expected(1, hierarchy, MNT_DETACH, Some(new_id))
+                                .await
+                        }
+                        #[cfg(not(test))]
+                        vfs.umount2_expected(1, hierarchy, MNT_DETACH, Some(new_id))
+                            .await
+                    };
+                    match detach_res {
+                        Ok(()) | Err(Errno::EINVAL | Errno::ENOENT) => {
+                            self.overlay_mounts.remove(hierarchy);
+                        }
+                        Err(detach_err) => {
+                            new_mount_still_attached = true;
+                            pre_rollback_errors.push(format!(
+                                "detach failed new {hierarchy} overlay mount {new_id:?}: {detach_err:?}"
+                            ));
+                        }
+                    }
+                } else {
+                    self.overlay_mounts.remove(hierarchy);
                 }
-                self.overlay_mounts.remove(hierarchy);
                 final_res = Err(abi::Error::because(
                     move_err,
                     "failed to restore /opt/private after /opt overlay swap",
@@ -2318,8 +2863,10 @@ impl NativeExtController {
         }
 
         if let Err(err) = final_res {
-            let mut rollback_errors = Vec::new();
-            if let Some(ref prev) = old {
+            let mut rollback_errors = pre_rollback_errors;
+            if !new_mount_still_attached
+                && let Some(ref prev) = old
+            {
                 match vfs
                     .mount_on_namespace(
                         &sys_ns,
@@ -2407,6 +2954,7 @@ impl NativeExtController {
         volatile_mode: bool,
         now_secs: u64,
         _is_refresh: bool,
+        allow_stage1_satisfied_initrd: bool,
     ) -> Result<(Vec<ActiveExtInfo>, Vec<ExtCandidateInfo>, bool), abi::Error> {
         let host_os = self
             .load_immutable_host_os_release()
@@ -2433,6 +2981,7 @@ impl NativeExtController {
                 clock,
                 now_secs,
                 true,
+                allow_stage1_satisfied_initrd,
             )
             .await?;
 
@@ -2444,6 +2993,16 @@ impl NativeExtController {
                 "extension stack exceeds MAX_OVERLAY_LOWERS",
             ));
         }
+
+        // `R3-H10`: Validate the composed symlink graph across ALL selected extension layers
+        // (respecting precedence, opaque dirs, and whiteouts) PLUS the underlying base layers
+        // BEFORE building or mutating any live overlay mount!
+        let selected_ext_layers: Vec<Rc<dyn Filesystem>> = selected
+            .iter()
+            .map(|c| Rc::clone(&c.archive_fs))
+            .collect();
+        self.audit_composed_symlinks(class, &selected_ext_layers)
+            .await?;
 
         // Fail closed in volatile mode if the volatile `/etc` upper directory is missing (`H20`).
         let volatile_etc_upper = if class == ExtensionClass::Confext && volatile_mode {
@@ -3744,6 +4303,1006 @@ mod tests {
             assert!(
                 !ctl.overlay_mounts.contains_key("/opt"),
                 "failed restore must not retain stale detached MountId"
+            );
+        }));
+    }
+
+    fn build_signed_test_ddi(
+        kind: DdiKind,
+        slug: &str,
+        version: &str,
+        entries: &[os_cowfs::CowPackEntry],
+        now_u64: u64,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use os_cowfs::{CowPackOptions, pack_entries_to_cowpack_vec};
+        use os_image::{CatalogDdiManifestV4, CatalogScope};
+
+        let mldsa_seed = [0x82u8; 32];
+        let slh_sk: [u8; os_image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN] = os_image::unhex::<128>(
+            "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f\
+             61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d\
+             6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970b\
+             a60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b",
+        )
+        .expect("valid test SLH-DSA secret key");
+        let mldsa_pk = os_image::mldsa87_public_key_from_seed(&mldsa_seed);
+        let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+        let pub_key_id = "r3-ext-pub-k1".to_string();
+        let pin = PublisherPin {
+            key_id: pub_key_id.clone(),
+            mldsa_87_pk_b64: os_image::b64url_encode(&mldsa_pk),
+            slh_dsa_sha2_256s_pk_b64: os_image::b64url_encode(&slh_pk),
+            scope: CatalogScope::Private,
+            publisher: "r3-ext-pub".into(),
+            revoked: false,
+        };
+        let pins_json = serde_json::to_vec(&vec![pin]).unwrap();
+        let (raw, res) = pack_entries_to_cowpack_vec(entries, &CowPackOptions::default()).unwrap();
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: os_image::CATALOG_DDI_VERSION,
+            publisher: "r3-ext-pub".into(),
+            scope: CatalogScope::Private,
+            kind,
+            slug: slug.into(),
+            version: version.into(),
+            publisher_key_id: pub_key_id,
+            key_epoch: 1,
+            root_digest_sha384: res.root_digest.to_hex(),
+            encryption_mode: None,
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(raw.len() as u64),
+            created_at: Some(now_u64),
+        };
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let sig = os_image::sign_catalog_ddi_v4(&manifest_json, &mldsa_seed, &slh_sk).unwrap();
+        let sig_json = serde_json::to_vec(&sig).unwrap();
+        (raw, manifest_json, sig_json, pins_json)
+    }
+
+    fn mk_pack_file(path: &str, mode: u16, content: &[u8]) -> os_cowfs::CowPackEntry {
+        os_cowfs::CowPackEntry {
+            path: path.to_string(),
+            kind: os_cowfs::CowPackEntryKind::File(content.to_vec()),
+            mode,
+            uid: 0,
+            gid: 0,
+            mtime: abi::fs::Timespec { sec: 0, nsec: 0 },
+            xattrs: BTreeMap::new(),
+        }
+    }
+
+    fn mk_pack_symlink(path: &str, target: &str) -> os_cowfs::CowPackEntry {
+        os_cowfs::CowPackEntry {
+            path: path.to_string(),
+            kind: os_cowfs::CowPackEntryKind::Symlink(target.to_string()),
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+            mtime: abi::fs::Timespec { sec: 0, nsec: 0 },
+            xattrs: BTreeMap::new(),
+        }
+    }
+
+    async fn write_root_mem_file(mem: &MemFs, dir: &Handle, name: &str, mode: u16, data: &[u8]) {
+        let mut cred = Cred::root();
+        cred.umask = 0;
+        let mut wo = OpenOptions::new();
+        wo.write(true).create_new(true);
+        let (_, oh) = mem.create(&cred, dir, name, mode, &wo).await.unwrap();
+        mem.write_at(&oh, data, WriteAt::Offset(0)).await.unwrap();
+        mem.release(&oh).await.unwrap();
+    }
+
+    #[test]
+    fn r3_h4_ext_ctl_does_not_lock_stage2_auto_merge_while_var_fstab_pending() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let now_u64 = 1_700_000_000u64;
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (var_raw, var_man, var_sig, pins_json) = build_signed_test_ddi(
+                DdiKind::Sysext,
+                "20-netvar-tool",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/usr/lib/extension-release.d/extension-release.20-netvar-tool",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_file("/usr/bin/netvar-hello", 0o755, b"#!/bin/sh\necho hi\n"),
+                ],
+                now_u64,
+            );
+
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-h4-root".into()),
+                968,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut cred = Cred::root();
+            cred.umask = 0;
+            for d in ["etc", "usr", "opt", "var", "run", "dev"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&cred, &root_mem.root(), "etc").await.unwrap().handle;
+            let trust_h = root_mem.mkdir(&cred, &etc_h, "os-trust", 0o755).await.unwrap().handle;
+            write_root_mem_file(
+                &root_mem,
+                &etc_h,
+                "os-release",
+                0o444,
+                UNIFIED_HOST_OS_RELEASE.as_bytes(),
+            )
+            .await;
+            write_root_mem_file(&root_mem, &trust_h, "publisher-pins.json", 0o444, &pins_json)
+                .await;
+            // `/etc/fstab` declares `/var` as a `_netdev` mount not yet mounted!
+            write_root_mem_file(
+                &root_mem,
+                &etc_h,
+                "fstab",
+                0o644,
+                b"remote:/var /var cloud _netdev,defaults 0 0\n",
+            )
+            .await;
+            let dev_h = root_mem.lookup(&cred, &root_mem.root(), "dev").await.unwrap().handle;
+            root_mem
+                .mknod(&cred, &dev_h, "ext-ctl", (abi::S_IFCHR | 0o600) as u16, EXT_CTL_RDEV)
+                .await
+                .unwrap();
+
+            let vfs = Vfs::boot(
+                "ext-r3-h4",
+                Rc::new(MountBacking::new(
+                    Rc::clone(&root_mem) as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+
+            let mut ctl = NativeExtController::default();
+            ctl.ensure_base_layers_captured(&vfs).await.unwrap();
+            ctl.record_stage1_early_confexts(vec![ActiveExtInfo {
+                name: "10-early".into(),
+                version: "1.0.0".into(),
+                path: "/.extra/confext/10-early_1.0.0.raw".into(),
+                source_dir: "/.extra/confext".into(),
+                hierarchies: vec!["/etc".into()],
+                scope: vec![ExtensionScope::Initrd],
+                reload_manager: false,
+                root_digest_sha384: "00".repeat(48),
+                publisher: "r3-ext-pub".into(),
+            }]);
+
+            let fd = vfs
+                .openat(1, StartAnchor::Root, "/dev/ext-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            // 1. Before `_netdev` `/var` mounts: MUST return `EAGAIN`, MUST NOT lock
+            //    `stage2_auto_merge_done = true`, and MUST NOT wipe Stage 1 early confext state!
+            let err = ctl
+                .handle_ioctl(
+                    &vfs,
+                    1,
+                    fd,
+                    EXT_IOC_STAGE2_AUTO_MERGE,
+                    serde_json::json!({}),
+                    None,
+                    Rc::clone(&clk),
+                    false,
+                    &[],
+                    &[],
+                    now_u64,
+                )
+                .await
+                .expect_err("Stage 2 auto-merge must defer while _netdev /var is unmounted");
+            assert_eq!(err.errno, Errno::EAGAIN);
+            assert!(!ctl.stage2_auto_merge_done);
+            assert!(
+                ctl.confext_merged && ctl.active_confext.len() == 1,
+                "deferred Stage 2 auto-merge must preserve Stage 1 early confexts"
+            );
+
+            // 2. Mount `/var` carrying `/var/lib/extensions/20-netvar-tool`!
+            let var_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-h4-var".into()),
+                969,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let lib_h = var_mem.mkdir(&cred, &var_mem.root(), "lib", 0o755).await.unwrap().handle;
+            let ext_h = var_mem
+                .mkdir(&cred, &lib_h, "extensions", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            write_root_mem_file(&var_mem, &ext_h, "20-netvar-tool_1.0.0.raw", 0o644, &var_raw).await;
+            write_root_mem_file(
+                &var_mem,
+                &ext_h,
+                "20-netvar-tool_1.0.0.manifest.json",
+                0o644,
+                &var_man,
+            )
+            .await;
+            write_root_mem_file(&var_mem, &ext_h, "20-netvar-tool_1.0.0.sig.json", 0o644, &var_sig)
+                .await;
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &cred,
+                Rc::new(MountBacking::new(var_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+                "remote:/var",
+                "/var",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 3. Now `EXT_IOC_STAGE2_AUTO_MERGE` succeeds, discovers `/var` sysext, and locks done!
+            let resp = ctl
+                .handle_ioctl(
+                    &vfs,
+                    1,
+                    fd,
+                    EXT_IOC_STAGE2_AUTO_MERGE,
+                    serde_json::json!({}),
+                    None,
+                    Rc::clone(&clk),
+                    false,
+                    &[],
+                    &[],
+                    now_u64,
+                )
+                .await
+                .expect("Stage 2 auto-merge must succeed once /var is mounted");
+            assert_eq!(resp, serde_json::json!({ "merged": true }));
+            assert!(ctl.stage2_auto_merge_done);
+            assert_eq!(ctl.active_sysext.len(), 1);
+            assert_eq!(ctl.active_sysext[0].name, "20-netvar-tool");
+            assert!(
+                vfs.statat(1, StartAnchor::Root, "/usr/bin/netvar-hello", false)
+                    .await
+                    .is_ok()
+            );
+            vfs.close(1, fd).await.unwrap();
+        }));
+    }
+
+    #[test]
+    fn r3_h5_mandatory_initrd_only_confext_selector_succeeds_in_stage2() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let now_u64 = 1_700_000_000u64;
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (early_raw, early_man, early_sig, pins_json) = build_signed_test_ddi(
+                DdiKind::Confext,
+                "10-early-initrd",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/etc/extension-release.d/extension-release.10-early-initrd",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=initrd\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_file("/etc/early-only.conf", 0o644, b"early=1\n"),
+                ],
+                now_u64,
+            );
+            let (sys_raw, sys_man, sys_sig, _) = build_signed_test_ddi(
+                DdiKind::Confext,
+                "20-sys-cfg",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/etc/extension-release.d/extension-release.20-sys-cfg",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_file("/etc/sys-cfg.conf", 0o644, b"sys=1\n"),
+                ],
+                now_u64,
+            );
+            let (extra_raw, extra_man, extra_sig, _) = build_signed_test_ddi(
+                DdiKind::Confext,
+                "99-unselected",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/etc/extension-release.d/extension-release.99-unselected",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_file("/etc/unselected.conf", 0o644, b"no=1\n"),
+                ],
+                now_u64,
+            );
+
+            let host_os = test_host_os();
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            // 1. Stage 1 verifies initrd-only mandatory confext `10-early-initrd@1.0.0`.
+            let extra_fs = MemFs::new(
+                FsId("mem:r3-h5-extra".into()),
+                970,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            );
+            let cdir = extra_fs
+                .mkdir(&cred, &extra_fs.root(), "confext", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            write_root_mem_file(&extra_fs, &cdir, "10-early-initrd_1.0.0.raw", 0o644, &early_raw)
+                .await;
+            write_root_mem_file(
+                &extra_fs,
+                &cdir,
+                "10-early-initrd_1.0.0.manifest.json",
+                0o644,
+                &early_man,
+            )
+            .await;
+            write_root_mem_file(
+                &extra_fs,
+                &cdir,
+                "10-early-initrd_1.0.0.sig.json",
+                0o644,
+                &early_sig,
+            )
+            .await;
+
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-h5-root".into()),
+                971,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["etc", "usr", "opt", "var"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&cred, &root_mem.root(), "etc").await.unwrap().handle;
+            let trust_h = root_mem.mkdir(&cred, &etc_h, "os-trust", 0o755).await.unwrap().handle;
+            write_root_mem_file(
+                &root_mem,
+                &etc_h,
+                "os-release",
+                0o444,
+                UNIFIED_HOST_OS_RELEASE.as_bytes(),
+            )
+            .await;
+            write_root_mem_file(&root_mem, &trust_h, "publisher-pins.json", 0o444, &pins_json)
+                .await;
+
+            let var_h = root_mem.lookup(&cred, &root_mem.root(), "var").await.unwrap().handle;
+            let lib_h = root_mem.mkdir(&cred, &var_h, "lib", 0o755).await.unwrap().handle;
+            let conf_h = root_mem
+                .mkdir(&cred, &lib_h, "confexts", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            for (n, raw, man, sig) in [
+                ("20-sys-cfg_1.0.0", &sys_raw, &sys_man, &sys_sig),
+                ("99-unselected_1.0.0", &extra_raw, &extra_man, &extra_sig),
+            ] {
+                write_root_mem_file(&root_mem, &conf_h, &format!("{n}.raw"), 0o644, raw).await;
+                write_root_mem_file(&root_mem, &conf_h, &format!("{n}.manifest.json"), 0o644, man)
+                    .await;
+                write_root_mem_file(&root_mem, &conf_h, &format!("{n}.sig.json"), 0o644, sig)
+                    .await;
+            }
+
+            let vfs = Vfs::boot(
+                "ext-r3-h5",
+                Rc::new(MountBacking::new(
+                    Rc::clone(&root_mem) as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+
+            let mut ctl = NativeExtController::default();
+            ctl.ensure_base_layers_captured(&vfs).await.unwrap();
+            let pins = ctl.load_trusted_publisher_pins().await.unwrap();
+            let policy_sels = vec!["10-early-initrd@1.0.0".to_string(), "20-sys-cfg".to_string()];
+            let (verified_early, _) = ctl
+                .verify_early_extra_confexts(
+                    &extra_fs,
+                    &host_os,
+                    None,
+                    &pins,
+                    &policy_sels,
+                    Rc::clone(&clk),
+                    now_u64,
+                )
+                .await
+                .expect("Stage 1 must verify initrd-only confext");
+            assert_eq!(verified_early.len(), 1);
+            ctl.record_stage1_early_confexts(
+                verified_early.into_iter().map(|v| v.info).collect(),
+            );
+            assert_eq!(
+                ctl.stage1_satisfied_initrd_confexts.get("10-early-initrd").map(String::as_str),
+                Some("1.0.0")
+            );
+
+            // 2. Stage 2 `auto_merge_stage2` with mandatory `10-early-initrd@1.0.0` + `20-sys-cfg`
+            //    MUST SUCCEED (NOT fail `ENOENT` on initrd-only `10-early-initrd`!), merge
+            //    `20-sys-cfg`, and NOT merge unselected `99-unselected`!
+            ctl.auto_merge_stage2(
+                &vfs,
+                None,
+                Rc::clone(&clk),
+                false,
+                &[],
+                &policy_sels,
+                now_u64,
+            )
+            .await
+            .expect("R3-H5: Stage 2 must not fail ENOENT on Stage-1-satisfied initrd-only confext");
+            assert_eq!(ctl.active_confext.len(), 1);
+            assert_eq!(ctl.active_confext[0].name, "20-sys-cfg");
+            assert!(
+                vfs.statat(1, StartAnchor::Root, "/etc/sys-cfg.conf", false)
+                    .await
+                    .is_ok()
+            );
+            assert_eq!(
+                vfs.statat(1, StartAnchor::Root, "/etc/unselected.conf", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+
+            // 3. A still-missing Stage 2 system selector MUST still fail closed (`ENOENT`), and a
+            //    mismatched pin version for the initrd-only selector MUST fail closed (`EACCES`)!
+            assert_eq!(
+                ctl.auto_merge_stage2(
+                    &vfs,
+                    None,
+                    Rc::clone(&clk),
+                    false,
+                    &[],
+                    &["10-early-initrd".into(), "missing-sys".into()],
+                    now_u64,
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::ENOENT
+            );
+            assert_eq!(
+                ctl.auto_merge_stage2(
+                    &vfs,
+                    None,
+                    Rc::clone(&clk),
+                    false,
+                    &[],
+                    &["10-early-initrd@9.9.9".into()],
+                    now_u64,
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EACCES
+            );
+        }));
+    }
+
+    #[test]
+    fn r3_h10_composed_cross_layer_and_base_symlink_chains_rejected() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            // Helper to create a clean confext MemFs with extension-release.<name>.
+            async fn mk_confext(name: &str) -> (Rc<MemFs>, Handle) {
+                let fs = Rc::new(MemFs::new(
+                    FsId(format!("mem:r3-h10-{name}")),
+                    972,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                let mut c = Cred::root();
+                c.umask = 0;
+                let etc = fs.mkdir(&c, &fs.root(), "etc", 0o755).await.unwrap().handle;
+                let erd = fs
+                    .mkdir(&c, &etc, "extension-release.d", 0o755)
+                    .await
+                    .unwrap()
+                    .handle;
+                write_root_mem_file(
+                    &fs,
+                    &erd,
+                    &format!("extension-release.{name}"),
+                    0o644,
+                    b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                )
+                .await;
+                (fs, etc)
+            }
+
+            let host_os = test_host_os();
+
+            // 1. Cross-extension chain escaping `/etc` into `/var/evil`:
+            //    - `10-base` has `/etc/a/b/l1 -> /etc/x` (passes single-archive audit!)
+            //    - `90-override` has `/etc/a/b/l2 -> l1/../../var/evil` (passes single-archive audit!)
+            let (ext_low, etc_low) = mk_confext("10-base").await;
+            let a_low = ext_low.mkdir(&cred, &etc_low, "a", 0o755).await.unwrap().handle;
+            let b_low = ext_low.mkdir(&cred, &a_low, "b", 0o755).await.unwrap().handle;
+            ext_low.symlink(&cred, &b_low, "l1", "/etc/x").await.unwrap();
+            audit_extension_archive(
+                ext_low.as_ref(),
+                ExtensionClass::Confext,
+                "10-base",
+                &host_os,
+                ExtensionScope::System,
+            )
+            .await
+            .expect("10-base passes single-archive audit");
+
+            let (ext_hi, etc_hi) = mk_confext("90-override").await;
+            let a_hi = ext_hi.mkdir(&cred, &etc_hi, "a", 0o755).await.unwrap().handle;
+            let b_hi = ext_hi.mkdir(&cred, &a_hi, "b", 0o755).await.unwrap().handle;
+            ext_hi
+                .symlink(&cred, &b_hi, "l2", "l1/../../var/evil")
+                .await
+                .unwrap();
+            audit_extension_archive(
+                ext_hi.as_ref(),
+                ExtensionClass::Confext,
+                "90-override",
+                &host_os,
+                ExtensionScope::System,
+            )
+            .await
+            .expect("90-override passes single-archive audit");
+
+            let ctl = NativeExtController::default();
+            let err = ctl
+                .audit_composed_symlinks(
+                    ExtensionClass::Confext,
+                    &[
+                        Rc::clone(&ext_hi) as Rc<dyn Filesystem>,
+                        Rc::clone(&ext_low) as Rc<dyn Filesystem>,
+                    ],
+                )
+                .await
+                .expect_err("R3-H10: cross-extension escape chain must be rejected");
+            assert_eq!(err.errno, Errno::EACCES);
+
+            // 2. Cross-extension chain reaching protected `/etc/os/homed-keys`:
+            let (ext_p1, etc_p1) = mk_confext("10-prot").await;
+            ext_p1.symlink(&cred, &etc_p1, "l1", "/etc/os/sub").await.unwrap();
+            let (ext_p2, etc_p2) = mk_confext("90-prot").await;
+            ext_p2
+                .symlink(&cred, &etc_p2, "l2", "l1/../homed-keys")
+                .await
+                .unwrap();
+            assert_eq!(
+                ctl.audit_composed_symlinks(
+                    ExtensionClass::Confext,
+                    &[
+                        Rc::clone(&ext_p2) as Rc<dyn Filesystem>,
+                        Rc::clone(&ext_p1) as Rc<dyn Filesystem>,
+                    ],
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EACCES
+            );
+
+            // 3. Whiteout in higher layer (`90-prot`) removing lower symlink `/etc/l1` breaks the
+            //    chain so `/etc/l2 -> l1/../homed-keys` resolves harmlessly to `/etc/homed-keys`!
+            ext_p2
+                .mknod(&cred, &etc_p2, "l1", abi::S_IFCHR as u16, "0:0")
+                .await
+                .unwrap();
+            ctl.audit_composed_symlinks(
+                ExtensionClass::Confext,
+                &[
+                    Rc::clone(&ext_p2) as Rc<dyn Filesystem>,
+                    Rc::clone(&ext_p1) as Rc<dyn Filesystem>,
+                ],
+            )
+            .await
+            .expect("whiteout removing lower symlink must be respected by composed audit");
+
+            // 4. Base-layer symlink chained with extension symlink:
+            //    Base `/usr` has legitimate `/usr/lib64 -> lib` (must NOT break benign sysext!),
+            //    while malicious sysext `/usr/bin/bad -> /usr/lib64/os-release` MUST be rejected!
+            let base_usr_fs = Rc::new(MemFs::new(
+                FsId("mem:r3-h10-base-usr".into()),
+                973,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let base_usr_h = base_usr_fs
+                .mkdir(&cred, &base_usr_fs.root(), "usr", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            base_usr_fs
+                .mkdir(&cred, &base_usr_h, "lib", 0o755)
+                .await
+                .unwrap();
+            base_usr_fs
+                .symlink(&cred, &base_usr_h, "lib64", "lib")
+                .await
+                .unwrap();
+            let base_etc_fs = Rc::new(MemFs::new(
+                FsId("mem:r3-h10-base-etc".into()),
+                974,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let base_etc_h = base_etc_fs
+                .mkdir(&cred, &base_etc_fs.root(), "etc", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            base_etc_fs
+                .symlink(&cred, &base_etc_h, "mtab", "/proc/self/mounts")
+                .await
+                .unwrap();
+
+            let ctl_base = NativeExtController {
+                base_usr: Some(OverlayLayer {
+                    fs: base_usr_fs as Rc<dyn Filesystem>,
+                    root: base_usr_h,
+                    label: "base:/usr".into(),
+                }),
+                base_etc: Some(OverlayLayer {
+                    fs: base_etc_fs as Rc<dyn Filesystem>,
+                    root: base_etc_h,
+                    label: "base:/etc".into(),
+                }),
+                ..NativeExtController::default()
+            };
+
+            let (good_sys, good_bin) = build_base_sysext_memfs("good").await;
+            good_sys
+                .symlink(&cred, &good_bin, "tool", "/usr/bin/coreutils")
+                .await
+                .unwrap();
+            ctl_base
+                .audit_composed_symlinks(
+                    ExtensionClass::Sysext,
+                    &[good_sys as Rc<dyn Filesystem>],
+                )
+                .await
+                .expect("benign sysext must pass even with base /usr/lib64 -> lib");
+
+            let (bad_sys, bad_bin) = build_base_sysext_memfs("bad").await;
+            bad_sys
+                .symlink(&cred, &bad_bin, "steal", "/usr/lib64/os-release")
+                .await
+                .unwrap();
+            audit_extension_archive(
+                bad_sys.as_ref(),
+                ExtensionClass::Sysext,
+                "bad",
+                &host_os,
+                ExtensionScope::System,
+            )
+            .await
+            .expect("single-archive audit alone cannot see base /usr/lib64");
+            assert_eq!(
+                ctl_base
+                    .audit_composed_symlinks(
+                        ExtensionClass::Sysext,
+                        &[bad_sys as Rc<dyn Filesystem>],
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES,
+                "R3-H10: sysext chaining through base /usr/lib64 -> lib to /usr/lib/os-release must fail"
+            );
+
+            let (bad_conf, bad_etc) = mk_confext("bad-mtab").await;
+            bad_conf
+                .symlink(&cred, &bad_etc, "sneaky", "/etc/mtab")
+                .await
+                .unwrap();
+            assert_eq!(
+                ctl_base
+                    .audit_composed_symlinks(
+                        ExtensionClass::Confext,
+                        &[bad_conf as Rc<dyn Filesystem>],
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES,
+                "R3-H10: confext chaining through base /etc/mtab -> /proc/self/mounts must fail"
+            );
+
+            // End-to-end `apply_merge_or_refresh` rejects composed cross-layer symlinks via signed archives!
+            let now_u64 = 1_700_000_000u64;
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (raw1, man1, sig1, pins_json) = build_signed_test_ddi(
+                DdiKind::Confext,
+                "10-chain-a",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/etc/extension-release.d/extension-release.10-chain-a",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_symlink("/etc/l1", "/etc/os/sub"),
+                ],
+                now_u64,
+            );
+            let (raw2, man2, sig2, _) = build_signed_test_ddi(
+                DdiKind::Confext,
+                "90-chain-b",
+                "1.0.0",
+                &[
+                    mk_pack_file(
+                        "/etc/extension-release.d/extension-release.90-chain-b",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_pack_symlink("/etc/l2", "l1/../homed-keys"),
+                ],
+                now_u64,
+            );
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-h10-e2e".into()),
+                975,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["etc", "usr", "opt", "var"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&cred, &root_mem.root(), "etc").await.unwrap().handle;
+            let trust_h = root_mem.mkdir(&cred, &etc_h, "os-trust", 0o755).await.unwrap().handle;
+            write_root_mem_file(
+                &root_mem,
+                &etc_h,
+                "os-release",
+                0o444,
+                UNIFIED_HOST_OS_RELEASE.as_bytes(),
+            )
+            .await;
+            write_root_mem_file(&root_mem, &trust_h, "publisher-pins.json", 0o444, &pins_json)
+                .await;
+            let var_h = root_mem.lookup(&cred, &root_mem.root(), "var").await.unwrap().handle;
+            let lib_h = root_mem.mkdir(&cred, &var_h, "lib", 0o755).await.unwrap().handle;
+            let conf_h = root_mem
+                .mkdir(&cred, &lib_h, "confexts", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            for (n, raw, man, sig) in [
+                ("10-chain-a_1.0.0", &raw1, &man1, &sig1),
+                ("90-chain-b_1.0.0", &raw2, &man2, &sig2),
+            ] {
+                write_root_mem_file(&root_mem, &conf_h, &format!("{n}.raw"), 0o644, raw).await;
+                write_root_mem_file(&root_mem, &conf_h, &format!("{n}.manifest.json"), 0o644, man)
+                    .await;
+                write_root_mem_file(&root_mem, &conf_h, &format!("{n}.sig.json"), 0o644, sig)
+                    .await;
+            }
+            let vfs = Vfs::boot(
+                "ext-r3-h10-e2e",
+                Rc::new(MountBacking::new(
+                    Rc::clone(&root_mem) as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+            let mut ctl_e2e = NativeExtController::default();
+            ctl_e2e.ensure_base_layers_captured(&vfs).await.unwrap();
+            let err = ctl_e2e
+                .apply_merge_or_refresh(
+                    &vfs,
+                    ExtensionClass::Confext,
+                    None,
+                    &[],
+                    clk,
+                    false,
+                    now_u64,
+                    false,
+                    true,
+                )
+                .await
+                .expect_err("apply_merge_or_refresh must reject composed cross-layer symlink chain");
+            assert_eq!(err.errno, Errno::EACCES);
+            assert!(!ctl_e2e.confext_merged);
+        }));
+    }
+
+    #[test]
+    fn r3_m4_opt_private_restore_detach_failure_surfaces_rollback_error_and_keeps_tracking() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m4-root".into()),
+                976,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut cred = Cred::root();
+            cred.umask = 0;
+            for d in ["opt", "run"] {
+                root_mem
+                    .mkdir(&cred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let opt_h = root_mem.lookup(&cred, &root_mem.root(), "opt").await.unwrap().handle;
+            root_mem.mkdir(&cred, &opt_h, "private", 0o755).await.unwrap();
+
+            let vfs = Vfs::boot(
+                "ext-r3-m4",
+                Rc::new(MountBacking::new(
+                    Rc::clone(&root_mem) as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (1, 0)))),
+            )
+            .await
+            .unwrap();
+
+            let mut ctl = NativeExtController::default();
+            ctl.ensure_base_layers_captured(&vfs).await.unwrap();
+
+            // Mount initial `/opt` overlay and a `/opt/private` tmpfs child mount.
+            let base_opt = ctl.base_opt.clone().unwrap();
+            let (b_old, f_old, l_old) = ctl
+                .build_hierarchy_overlay("/opt", Vec::new(), base_opt, None)
+                .unwrap();
+            ctl.atomic_swap_hierarchy_overlay(&vfs, "/opt", Some((b_old, f_old, l_old)))
+                .await
+                .unwrap();
+            let old_mid = ctl.overlay_mounts["/opt"].mount_id;
+
+            let priv_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m4-priv".into()),
+                977,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &cred,
+                Rc::new(MountBacking::new(priv_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+                "tmpfs",
+                "/opt/private",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // Build a replacement `/opt` overlay whose base lacks `private/` so restoring
+            // `/opt/private` fails with ENOENT, AND inject detach failure (`EBUSY`) on the new `/opt`!
+            let no_priv_fs = Rc::new(MemFs::new(
+                FsId("mem:r3-m4-no-priv".into()),
+                978,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let no_priv_opt = no_priv_fs
+                .mkdir(&cred, &no_priv_fs.root(), "opt", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let (b_new, f_new, l_new) = ctl
+                .build_hierarchy_overlay(
+                    "/opt",
+                    Vec::new(),
+                    OverlayLayer {
+                        fs: no_priv_fs as Rc<dyn Filesystem>,
+                        root: no_priv_opt,
+                        label: "no-priv:/opt".into(),
+                    },
+                    None,
+                )
+                .unwrap();
+            ctl.fail_opt_private_restore_detach = Some(Errno::EBUSY);
+            let fail = ctl
+                .atomic_swap_hierarchy_overlay(&vfs, "/opt", Some((b_new, f_new, l_new)))
+                .await
+                .err()
+                .expect("failed /opt/private restore with detach failure must return SwapFailure");
+            assert!(
+                fail.rollback_errors
+                    .iter()
+                    .any(|e| e.contains("detach failed new /opt")),
+                "detach rollback failure must be recorded explicitly: {:?}",
+                fail.rollback_errors
+            );
+            let tracked = ctl
+                .overlay_mounts
+                .get("/opt")
+                .expect("tracking for still-attached new /opt mount must NOT be dropped");
+            assert_ne!(
+                tracked.mount_id, old_mid,
+                "must keep tracking the actually-attached new mount without over-stacking prev"
             );
         }));
     }

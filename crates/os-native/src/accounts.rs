@@ -12,6 +12,7 @@ use vfs::{SetAttr, StartAnchor, Vfs};
 
 const MAX_ACCOUNT_FILE_BYTES: usize = 16 * 1024 * 1024;
 const INIT_PID: u32 = 1;
+const HOSTNAME_PATH: &str = "/etc/hostname";
 
 enum FsMutation {
     WriteFile {
@@ -276,7 +277,15 @@ impl VfsAccountFs {
         let mut stats = HashMap::new();
         let mut parent_devs = HashMap::new();
 
-        for &path in &[PASSWD_PATH, GROUP_PATH, SHADOW_PATH, SUDOERS_PATH] {
+        // `R3-M20`: Include `/etc/hostname` so host-qualified `/etc/sudoers` grants and denies
+        // evaluate against the real host name instead of treating hostname as unknown.
+        for &path in &[
+            PASSWD_PATH,
+            GROUP_PATH,
+            SHADOW_PATH,
+            SUDOERS_PATH,
+            HOSTNAME_PATH,
+        ] {
             match read_vfs_file_as_root(vfs, path).await {
                 Ok(bytes) => {
                     existing.insert(path.to_string());

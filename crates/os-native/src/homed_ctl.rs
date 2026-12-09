@@ -28,7 +28,7 @@ use os_cowfs::{
 };
 use os_kernel::accounts::{GroupEntry, PasswdEntry, parse_group, parse_passwd};
 use os_luks2::header::{
-    BinaryHeader, LUKS2_BIN_HDR_LEN, LoadedHeaders, load_headers,
+    BinaryHeader, LUKS2_BIN_HDR_LEN, LoadedHeaders, Luks2Metadata, load_headers,
 };
 use os_luks2::kdf::{KdfLimits, KdfParams};
 use os_luks2::{
@@ -36,7 +36,7 @@ use os_luks2::{
     kill_keyslot_and_put_token, open_from_reader, write_token,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -108,6 +108,18 @@ pub struct NativeHomedController {
     pub registry: HomedRegistry,
     pub active_mounts: BTreeMap<String, ActiveHomedMount>,
     pub esp_fs: Option<crate::kernel_actor::NativeCowFs>,
+    /// Superseded/unaccepted LUKS2 keyslot IDs left behind by an interrupted `HOMED_IOC_PASSWD`
+    /// Phase 3 (or double-fault Phase 2 cleanup), surfaced cleanly and pruned on the next
+    /// `HOMED_IOC_PASSWD` or `HOMED_IOC_ACTIVATE` (`R3-H2`).
+    pub stale_keyslots: BTreeMap<String, BTreeSet<String>>,
+    #[cfg(test)]
+    pub(crate) fail_passwd_phase2: Option<Errno>,
+    #[cfg(test)]
+    pub(crate) fail_passwd_phase3: Option<Errno>,
+    #[cfg(test)]
+    pub(crate) fail_userdb_group_rename: Option<Errno>,
+    #[cfg(test)]
+    pub(crate) fail_userdb_rollback_rename: Option<Errno>,
 }
 
 /// Guard zeroizing sensitive string fields inside a `serde_json::Value` on `Drop`.
@@ -342,19 +354,139 @@ async fn ensure_dir_0755_root_no_symlink(vfs: &Vfs, path: &str) -> Result<(), ab
     Ok(())
 }
 
-/// Staged two-file projection for `/run/systemd/userdb/{passwd,group}` (`R2-M19`): writes and
-/// fsyncs BOTH temp files before touching either live file, and atomically rolls back `passwd`
-/// if publishing `group` fails so mixed generations are never left behind.
+/// Pre-staged rollback state for `/run/systemd/userdb/{passwd,group}` (`R3-M5`), enabling
+/// zero-allocation single-`renameat` rollback of both files if a later step (such as non-lazy
+/// home unmount) fails after userdb publication.
+struct UserdbRollback {
+    passwd_rb_tmp: Option<String>,
+    group_rb_tmp: Option<String>,
+}
+
+impl UserdbRollback {
+    async fn discard(self, vfs: &Vfs) {
+        if let Some(p) = self.passwd_rb_tmp {
+            let _ = vfs.unlinkat(1, StartAnchor::Root, &p, false).await;
+        }
+        if let Some(g) = self.group_rb_tmp {
+            let _ = vfs.unlinkat(1, StartAnchor::Root, &g, false).await;
+        }
+    }
+
+    async fn rollback(
+        self,
+        vfs: &Vfs,
+        #[cfg(test)] inject_fail: Option<Errno>,
+    ) -> Result<(), String> {
+        let mut errs = Vec::new();
+        let rb_passwd_res: Result<(), Errno> = {
+            #[cfg(test)]
+            if let Some(errno) = inject_fail {
+                Err(errno)
+            } else {
+                match self.passwd_rb_tmp {
+                    Some(ref p) => {
+                        vfs.renameat(
+                            1,
+                            StartAnchor::Root,
+                            p,
+                            StartAnchor::Root,
+                            HOMED_USERDB_PASSWD,
+                            RenameFlags::empty(),
+                        )
+                        .await
+                    }
+                    None => match vfs
+                        .unlinkat(1, StartAnchor::Root, HOMED_USERDB_PASSWD, false)
+                        .await
+                    {
+                        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                        Err(e) => Err(e),
+                    },
+                }
+            }
+            #[cfg(not(test))]
+            match self.passwd_rb_tmp {
+                Some(ref p) => {
+                    vfs.renameat(
+                        1,
+                        StartAnchor::Root,
+                        p,
+                        StartAnchor::Root,
+                        HOMED_USERDB_PASSWD,
+                        RenameFlags::empty(),
+                    )
+                    .await
+                }
+                None => match vfs
+                    .unlinkat(1, StartAnchor::Root, HOMED_USERDB_PASSWD, false)
+                    .await
+                {
+                    Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                    Err(e) => Err(e),
+                },
+            }
+        };
+        if let Err(e) = rb_passwd_res {
+            if let Some(ref p) = self.passwd_rb_tmp {
+                let _ = vfs.unlinkat(1, StartAnchor::Root, p, false).await;
+            }
+            errs.push(format!("restore {HOMED_USERDB_PASSWD}: {e:?}"));
+        }
+        let rb_group_res: Result<(), Errno> = match self.group_rb_tmp {
+            Some(ref g) => {
+                vfs.renameat(
+                    1,
+                    StartAnchor::Root,
+                    g,
+                    StartAnchor::Root,
+                    HOMED_USERDB_GROUP,
+                    RenameFlags::empty(),
+                )
+                .await
+            }
+            None => match vfs
+                .unlinkat(1, StartAnchor::Root, HOMED_USERDB_GROUP, false)
+                .await
+            {
+                Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = rb_group_res {
+            if let Some(ref g) = self.group_rb_tmp {
+                let _ = vfs.unlinkat(1, StartAnchor::Root, g, false).await;
+            }
+            errs.push(format!("restore {HOMED_USERDB_GROUP}: {e:?}"));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+}
+
+/// Staged two-file projection for `/run/systemd/userdb/{passwd,group}` (`R2-M19` / `R3-M5`):
+/// writes and fsyncs BOTH replacement temp files AND pre-staged rollback copies before touching
+/// either live file, so second-rename rollback (and post-publish unmount-failure rollback) uses
+/// single in-directory `renameat` with zero new file writes and explicitly surfaces any failure.
 struct StagedUserdbProjection {
     passwd_tmp: String,
     group_tmp: String,
-    prev_passwd: Option<Vec<u8>>,
+    passwd_rb_tmp: Option<String>,
+    group_rb_tmp: Option<String>,
 }
 
 impl StagedUserdbProjection {
     async fn stage(vfs: &Vfs, registry: &HomedRegistry) -> Result<Self, abi::Error> {
         ensure_dir_0755_root_no_symlink(vfs, HOMED_USERDB_DIR).await?;
         let prev_passwd = match crate::accounts::read_vfs_file_as_root(vfs, HOMED_USERDB_PASSWD).await
+        {
+            Ok(bytes) => Some(bytes),
+            Err(Errno::ENOENT) => None,
+            Err(e) => return Err(abi::Error::from(e)),
+        };
+        let prev_group = match crate::accounts::read_vfs_file_as_root(vfs, HOMED_USERDB_GROUP).await
         {
             Ok(bytes) => Some(bytes),
             Err(Errno::ENOENT) => None,
@@ -380,19 +512,60 @@ impl StagedUserdbProjection {
                 return Err(e);
             }
         };
+        let passwd_rb_tmp = match prev_passwd {
+            Some(ref prev) => {
+                match stage_temp_root_file(vfs, HOMED_USERDB_DIR, "passwd-rb", prev, 0o644).await {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        let _ = vfs.unlinkat(1, StartAnchor::Root, &passwd_tmp, false).await;
+                        let _ = vfs.unlinkat(1, StartAnchor::Root, &group_tmp, false).await;
+                        return Err(e);
+                    }
+                }
+            }
+            None => None,
+        };
+        let group_rb_tmp = match prev_group {
+            Some(ref prev) => {
+                match stage_temp_root_file(vfs, HOMED_USERDB_DIR, "group-rb", prev, 0o644).await {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        let _ = vfs.unlinkat(1, StartAnchor::Root, &passwd_tmp, false).await;
+                        let _ = vfs.unlinkat(1, StartAnchor::Root, &group_tmp, false).await;
+                        if let Some(ref rb) = passwd_rb_tmp {
+                            let _ = vfs.unlinkat(1, StartAnchor::Root, rb, false).await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            None => None,
+        };
         Ok(Self {
             passwd_tmp,
             group_tmp,
-            prev_passwd,
+            passwd_rb_tmp,
+            group_rb_tmp,
         })
     }
 
     async fn cleanup(self, vfs: &Vfs) {
         let _ = vfs.unlinkat(1, StartAnchor::Root, &self.passwd_tmp, false).await;
         let _ = vfs.unlinkat(1, StartAnchor::Root, &self.group_tmp, false).await;
+        if let Some(p) = self.passwd_rb_tmp {
+            let _ = vfs.unlinkat(1, StartAnchor::Root, &p, false).await;
+        }
+        if let Some(g) = self.group_rb_tmp {
+            let _ = vfs.unlinkat(1, StartAnchor::Root, &g, false).await;
+        }
     }
 
-    async fn commit(self, vfs: &Vfs) -> Result<(), abi::Error> {
+    async fn commit_reversible_inner(
+        self,
+        vfs: &Vfs,
+        #[cfg(test)] inject_group_fail: Option<Errno>,
+        #[cfg(test)] inject_rb_fail: Option<Errno>,
+    ) -> Result<UserdbRollback, abi::Error> {
         if let Err(e) = vfs
             .renameat(
                 1,
@@ -407,8 +580,23 @@ impl StagedUserdbProjection {
             self.cleanup(vfs).await;
             return Err(abi::Error::from(e));
         }
-        if let Err(e) = vfs
-            .renameat(
+        let group_rename_res = {
+            #[cfg(test)]
+            if let Some(errno) = inject_group_fail {
+                Err(errno)
+            } else {
+                vfs.renameat(
+                    1,
+                    StartAnchor::Root,
+                    &self.group_tmp,
+                    StartAnchor::Root,
+                    HOMED_USERDB_GROUP,
+                    RenameFlags::empty(),
+                )
+                .await
+            }
+            #[cfg(not(test))]
+            vfs.renameat(
                 1,
                 StartAnchor::Root,
                 &self.group_tmp,
@@ -417,35 +605,85 @@ impl StagedUserdbProjection {
                 RenameFlags::empty(),
             )
             .await
-        {
+        };
+        if let Err(e) = group_rename_res {
             let _ = vfs.unlinkat(1, StartAnchor::Root, &self.group_tmp, false).await;
-            let rb_res: Result<(), abi::Error> = match self.prev_passwd {
-                Some(ref prev) => {
-                    write_atomic_root_file(
-                        vfs,
-                        HOMED_USERDB_DIR,
-                        "passwd-rb",
-                        HOMED_USERDB_PASSWD,
-                        prev,
-                        0o644,
-                    )
-                    .await
+            if let Some(ref g) = self.group_rb_tmp {
+                let _ = vfs.unlinkat(1, StartAnchor::Root, g, false).await;
+            }
+            let rb_res: Result<(), Errno> = {
+                #[cfg(test)]
+                if let Some(errno) = inject_rb_fail {
+                    Err(errno)
+                } else {
+                    match self.passwd_rb_tmp {
+                        Some(ref rb) => {
+                            vfs.renameat(
+                                1,
+                                StartAnchor::Root,
+                                rb,
+                                StartAnchor::Root,
+                                HOMED_USERDB_PASSWD,
+                                RenameFlags::empty(),
+                            )
+                            .await
+                        }
+                        None => match vfs
+                            .unlinkat(1, StartAnchor::Root, HOMED_USERDB_PASSWD, false)
+                            .await
+                        {
+                            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                            Err(err) => Err(err),
+                        },
+                    }
                 }
-                None => vfs
-                    .unlinkat(1, StartAnchor::Root, HOMED_USERDB_PASSWD, false)
-                    .await
-                    .map_err(abi::Error::from),
+                #[cfg(not(test))]
+                match self.passwd_rb_tmp {
+                    Some(ref rb) => {
+                        vfs.renameat(
+                            1,
+                            StartAnchor::Root,
+                            rb,
+                            StartAnchor::Root,
+                            HOMED_USERDB_PASSWD,
+                            RenameFlags::empty(),
+                        )
+                        .await
+                    }
+                    None => match vfs
+                        .unlinkat(1, StartAnchor::Root, HOMED_USERDB_PASSWD, false)
+                        .await
+                    {
+                        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                        Err(err) => Err(err),
+                    },
+                }
             };
             if let Err(rb_err) = rb_res {
+                if let Some(ref rb) = self.passwd_rb_tmp {
+                    let _ = vfs.unlinkat(1, StartAnchor::Root, rb, false).await;
+                }
                 return Err(abi::Error::because(
                     e,
                     format!(
-                        "publish {HOMED_USERDB_GROUP} failed ({e:?}); rollback of {HOMED_USERDB_PASSWD} also failed ({rb_err})"
+                        "publish {HOMED_USERDB_GROUP} failed ({e:?}); rollback of {HOMED_USERDB_PASSWD} also failed ({rb_err:?})"
                     ),
                 ));
             }
             return Err(abi::Error::from(e));
         }
+        Ok(UserdbRollback {
+            passwd_rb_tmp: self.passwd_rb_tmp,
+            group_rb_tmp: self.group_rb_tmp,
+        })
+    }
+
+    async fn commit(self, vfs: &Vfs) -> Result<(), abi::Error> {
+        #[cfg(test)]
+        let rb = self.commit_reversible_inner(vfs, None, None).await?;
+        #[cfg(not(test))]
+        let rb = self.commit_reversible_inner(vfs).await?;
+        rb.discard(vfs).await;
         Ok(())
     }
 }
@@ -884,6 +1122,83 @@ impl Seek for BoundedLuksIo {
         self.pos = next as u64;
         Ok(self.pos)
     }
+}
+
+/// Count active `"luks2"` keyslots bound to the primary crypt segment digest (`R3-H2`).
+fn primary_digest_luks2_keyslot_count(meta: &Luks2Metadata) -> usize {
+    let Some(primary_seg) = meta.segments.keys().next().map(String::as_str) else {
+        return 0;
+    };
+    let mut slots: BTreeSet<&str> = BTreeSet::new();
+    for dig in meta.digests.values() {
+        if dig.segments.iter().any(|s| s == primary_seg) {
+            for ks_id in &dig.keyslots {
+                if meta
+                    .keyslots
+                    .get(ks_id)
+                    .is_some_and(|ks| ks.slot_type == "luks2")
+                {
+                    slots.insert(ks_id.as_str());
+                }
+            }
+        }
+    }
+    slots.len()
+}
+
+/// Collect all `"luks2"` keyslot IDs bound to the same primary segment digest as `keep_slot_id`
+/// other than `keep_slot_id` itself (`R3-H2`).
+fn primary_digest_superseded_keyslots(meta: &Luks2Metadata, keep_slot_id: &str) -> Vec<String> {
+    let Some(primary_seg) = meta.segments.keys().next().map(String::as_str) else {
+        return Vec::new();
+    };
+    let mut superseded: BTreeSet<String> = BTreeSet::new();
+    for dig in meta.digests.values() {
+        if dig.segments.iter().any(|s| s == primary_seg)
+            && dig.keyslots.iter().any(|k| k == keep_slot_id)
+        {
+            for ks_id in &dig.keyslots {
+                if ks_id != keep_slot_id
+                    && meta
+                        .keyslots
+                        .get(ks_id)
+                        .is_some_and(|ks| ks.slot_type == "luks2")
+                {
+                    superseded.insert(ks_id.clone());
+                }
+            }
+        }
+    }
+    superseded.into_iter().collect()
+}
+
+/// Prune all superseded `"luks2"` keyslots on the same primary digest as `keep_slot_id` strictly
+/// within `0..geom.data_offset`, optionally updating `os.homed` token `"0"` atomically on the
+/// final kill commit (`R3-H2`).
+async fn prune_superseded_keyslots_on_fd(
+    vfs: &Vfs,
+    fd: u32,
+    geom: &LuksGeometry,
+    io: &mut BoundedLuksIo,
+    keep_slot_id: &str,
+    mut updated_token: Option<Value>,
+) -> Result<Vec<String>, abi::Error> {
+    let loaded = load_headers(io).map_err(map_luks_err)?;
+    let superseded = primary_digest_superseded_keyslots(&loaded.active.metadata, keep_slot_id);
+    let last_idx = superseded.len().saturating_sub(1);
+    for (idx, stale_id) in superseded.iter().enumerate() {
+        let (tid, tval) = if idx == last_idx {
+            match updated_token.take() {
+                Some(v) => (Some("0"), Some(v)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        kill_keyslot_and_put_token(io, stale_id, tid, tval).map_err(map_luks_err)?;
+        io.commit_to_fd(vfs, fd, geom.data_offset).await?;
+    }
+    Ok(superseded)
 }
 
 async fn write_identity_raw_in_cowfs(cowfs: &DmCowFs, bytes: &[u8]) -> Result<(), abi::Error> {
@@ -1785,6 +2100,9 @@ impl NativeHomedController {
             .map_err(abi::Error::from)?;
 
         type ActivatePrep = (
+            LuksGeometry,
+            LoadedHeaders,
+            Vec<u8>,
             SignedHomedRecord,
             os_luks2::UnlockedVolume,
             vfs::file::FileRef,
@@ -1847,15 +2165,31 @@ impl NativeHomedController {
                 ));
             }
             let backing_file = vfs.get_file(1, fd).map_err(abi::Error::from)?;
-            Ok((token, unlocked, backing_file, static_pw, static_gr))
+            Ok((
+                geom,
+                loaded,
+                keyslot_win,
+                token,
+                unlocked,
+                backing_file,
+                static_pw,
+                static_gr,
+            ))
         }
         .await;
-        let _ = vfs.close(1, fd).await;
-        let (token, unlocked, backing_file, static_pw, static_gr) = prep_res?;
+        let (geom, loaded, keyslot_win, token, unlocked, backing_file, static_pw, static_gr) =
+            match prep_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = vfs.close(1, fd).await;
+                    return Err(e);
+                }
+            };
+        let active_slot_id = unlocked.keyslot_id.clone();
 
         let mapper_name = format!("home-{}", req.user_name);
         let rcred = Cred::root();
-        dm_reg
+        if let Err(e) = dm_reg
             .create_mapping_from_unlocked(
                 &rcred,
                 backing_file,
@@ -1865,7 +2199,11 @@ impl NativeHomedController {
                 false,
             )
             .await
-            .map_err(abi::Error::from)?;
+            .map_err(abi::Error::from)
+        {
+            let _ = vfs.close(1, fd).await;
+            return Err(e);
+        }
 
         // Open `CowFs` and fully verify `~/.identity` directly via the `CowFs` handle BEFORE
         // attaching `/home/<user>` into the VFS mount namespace (`H6` / `B2`).
@@ -1910,10 +2248,52 @@ impl NativeHomedController {
         let (cowfs, identity) = match opened_res {
             Ok(pair) => pair,
             Err(e) => {
+                let _ = vfs.close(1, fd).await;
                 let _ = dm_reg.remove_mapping(&rcred, &mapper_name).await;
                 return Err(e);
             }
         };
+
+        // `R3-H2`: ONLY AFTER `~/.identity` AND `verify_password_matches_privileged` confirm
+        // `passphrase` is the authentic current credential, prune any superseded extra LUKS2
+        // keyslots on the same primary digest (e.g. left by an interrupted `HOMED_IOC_PASSWD`
+        // Phase 3) and heal a stale LUKS2 token revision strictly within `0..geom.data_offset`.
+        let superseded = primary_digest_superseded_keyslots(&loaded.active.metadata, &active_slot_id);
+        if !superseded.is_empty() {
+            let mut prune_io = BoundedLuksIo::new(keyslot_win);
+            let updated_token = if identity.record.revision > token.record.revision {
+                encode_luks2_homed_token(&identity.without_privileged()).ok()
+            } else {
+                None
+            };
+            match prune_superseded_keyslots_on_fd(
+                vfs,
+                fd,
+                &geom,
+                &mut prune_io,
+                &active_slot_id,
+                updated_token,
+            )
+            .await
+            {
+                Ok(_) => {
+                    self.stale_keyslots.remove(&req.user_name);
+                }
+                Err(prune_err) => {
+                    eprintln!(
+                        "os-native: homed activate failed to prune superseded LUKS2 keyslots {:?} for '{}': {prune_err}",
+                        superseded, req.user_name
+                    );
+                    let entry = self.stale_keyslots.entry(req.user_name.clone()).or_default();
+                    for ks in superseded {
+                        entry.insert(ks);
+                    }
+                }
+            }
+        } else {
+            self.stale_keyslots.remove(&req.user_name);
+        }
+        let _ = vfs.close(1, fd).await;
 
         let (user, mount_point) = self
             .mount_and_register_active(
@@ -1965,40 +2345,83 @@ impl NativeHomedController {
         let Some(mount_info) = self.active_mounts.get(user_name) else {
             return Err(abi::Error::new(Errno::ENOENT));
         };
-        // Stage replacement `/run/systemd/userdb/{passwd,group}` BEFORE unmounting so I/O or
-        // space failures abort cleanly without leaving a deactivated user in stale userdb (`R2-M19`).
-        let mut next_registry = self.registry.clone();
-        next_registry.unregister(user_name);
-        let staged = StagedUserdbProjection::stage(vfs, &next_registry).await?;
-        if let Err(e) = mount_info
+        // Flush dirty CowFs data first while the mount and userdb remain intact.
+        mount_info
             .cowfs
             .commit_tx_group()
             .await
-            .map_err(abi::Error::from)
-        {
-            staged.cleanup(vfs).await;
-            return Err(e);
-        }
+            .map_err(abi::Error::from)?;
+        // `R3-M5`: Stage AND publish replacement `/run/systemd/userdb/{passwd,group}` (with
+        // pre-staged rollback copies) BEFORE unmounting/closing/unregistering, so userdb publish
+        // failure never leaves a deactivated user stranded in stale userdb, and an `EBUSY` unmount
+        // cleanly rolls back userdb via pre-staged zero-allocation `renameat` (surfacing any
+        // rollback failure explicitly).
+        let mut next_registry = self.registry.clone();
+        next_registry.unregister(user_name);
+        let staged = StagedUserdbProjection::stage(vfs, &next_registry).await?;
+        #[cfg(test)]
+        let userdb_rb = staged
+            .commit_reversible_inner(
+                vfs,
+                self.fail_userdb_group_rename.take(),
+                self.fail_userdb_rollback_rename.take(),
+            )
+            .await?;
+        #[cfg(not(test))]
+        let userdb_rb = staged.commit_reversible_inner(vfs).await?;
         // Non-lazy unmount fails closed with EBUSY if any open file descriptor remains!
         if let Err(e) = vfs
             .umount2_expected(1, &mount_info.mount_path, 0, Some(mount_info.mount_id))
             .await
-            .map_err(abi::Error::from)
         {
-            staged.cleanup(vfs).await;
-            return Err(e);
+            #[cfg(test)]
+            let rb_res = userdb_rb
+                .rollback(vfs, self.fail_userdb_rollback_rename.take())
+                .await;
+            #[cfg(not(test))]
+            let rb_res = userdb_rb.rollback(vfs).await;
+            if let Err(rb_err) = rb_res {
+                return Err(abi::Error::because(
+                    e,
+                    format!(
+                        "unmount {} failed ({e:?}); userdb rollback also failed ({rb_err})",
+                        mount_info.mount_path
+                    ),
+                ));
+            }
+            return Err(abi::Error::from(e));
         }
+        userdb_rb.discard(vfs).await;
         let mount_info = self.active_mounts.remove(user_name).unwrap();
-        let _ = mount_info.cowfs.close_clean().await;
-        let rcred = Cred::root();
-        let _ = dm_reg.remove_mapping(&rcred, &mount_info.mapper_name).await;
         self.registry = next_registry;
         revoke_sudo_for_uid(uid);
-        staged.commit(vfs).await?;
-        Ok(HomedDeactivateResp {
-            user_name: user_name.to_string(),
-            deactivated: true,
-        })
+        let close_res = mount_info.cowfs.close_clean().await;
+        let rcred = Cred::root();
+        let remove_res = dm_reg.remove_mapping(&rcred, &mount_info.mapper_name).await;
+        match (close_res, remove_res) {
+            (Ok(()), Ok(())) => Ok(HomedDeactivateResp {
+                user_name: user_name.to_string(),
+                deactivated: true,
+            }),
+            (Err(ce), Ok(())) => Err(abi::Error::because(
+                ce,
+                format!("homed close_clean failed after unmount: {ce:?}"),
+            )),
+            (Ok(()), Err(re)) => Err(abi::Error::because(
+                re,
+                format!(
+                    "homed dm-crypt remove_mapping '{}' failed after unmount: {re:?}",
+                    mount_info.mapper_name
+                ),
+            )),
+            (Err(ce), Err(re)) => Err(abi::Error::because(
+                ce,
+                format!(
+                    "homed close_clean ({ce:?}) and dm-crypt remove_mapping '{}' ({re:?}) failed after unmount",
+                    mount_info.mapper_name
+                ),
+            )),
+        }
     }
 
     async fn op_passwd<R>(
@@ -2121,16 +2544,21 @@ impl NativeHomedController {
             .await
             .map_err(abi::Error::from)?;
 
-        // Crash-safe 3-phase password rotation (`R2-B2` / `B3`) over `BoundedLuksIo` strictly
-        // within `0..data_offset`:
-        //   Phase 1: `add_passphrase_keyslot_with_limits` (adds `new_pw` keyslot while KEEPING
-        //            `old_pw` active!) and commit LUKS2 batches with fsync.
+        // Crash-safe 3-phase password rotation (`R2-B2` / `R3-H2` / `B3`) over `BoundedLuksIo`
+        // strictly within `0..data_offset`:
+        //   Pre-prune: If any superseded extra keyslots linger on the primary digest (e.g. from a
+        //              prior interrupted Phase 3), unlock with `old_pw` (already verified against
+        //              active registry) and prune every other slot on the same primary digest so
+        //              superseded credentials cannot linger or exhaust the 8-slot KDF budget.
+        //   Phase 1: `add_passphrase_keyslot_with_limits` (adds `new_slot_id` while KEEPING
+        //            `old_slot_id` active!) and commit LUKS2 batches with fsync.
         //   Phase 2: Write + durably commit encrypted `~/.identity` (`new_pw`, `rev = R + 1`).
-        //            NEVER roll back `~/.identity` once Phase 2 succeeds — BOTH LUKS2 (`new_slot`)
-        //            and `~/.identity` already accept `new_pw`!
-        //   Phase 3: `kill_keyslot_and_put_token` (wipe `old_slot` + write updated `os.homed`
-        //            token with `keyslots: []`) and commit LUKS2 batches with fsync.
-        let phase1_res: Result<(LuksGeometry, BoundedLuksIo, String), abi::Error> = async {
+        //            If Phase 2 fails, IMMEDIATELY kill `new_slot_id` so no unaccepted keyslot
+        //            remains live on disk. NEVER roll back `~/.identity` once Phase 2 succeeds!
+        //   Phase 3: `kill_keyslot_and_put_token` (wipe `old_slot_id` + write updated `os.homed`
+        //            token with `keyslots: []`) and commit LUKS2 batches with fsync. On failure,
+        //            record/surface `old_slot_id` as stale pending cleanup on next passwd/activate.
+        let phase1_res: Result<(LuksGeometry, BoundedLuksIo, String, String, bool), abi::Error> = async {
             let st = vfs.fstat(1, fd).await.map_err(abi::Error::from)?;
             if !st.is_file() || st.uid != 0 {
                 return Err(abi::Error::because(
@@ -2162,7 +2590,22 @@ impl NativeHomedController {
             let header_and_keyslots =
                 read_range_from_fd(vfs, fd, 0, geom.data_offset as usize).await?;
             let mut io = BoundedLuksIo::new(header_and_keyslots);
-            let (old_slot_id, _new_slot_id) = add_passphrase_keyslot_with_limits(
+            let mut pruned_stale = false;
+            if primary_digest_luks2_keyslot_count(&loaded.active.metadata) > 1 {
+                let unlocked = open_from_reader(&mut io, &old_pw, &KdfLimits::default())
+                    .map_err(map_luks_err)?;
+                let pruned = prune_superseded_keyslots_on_fd(
+                    vfs,
+                    fd,
+                    &geom,
+                    &mut io,
+                    &unlocked.keyslot_id,
+                    None,
+                )
+                .await?;
+                pruned_stale = !pruned.is_empty();
+            }
+            let (old_slot_id, new_slot_id) = add_passphrase_keyslot_with_limits(
                 &mut io,
                 &old_pw,
                 &new_pw,
@@ -2175,30 +2618,77 @@ impl NativeHomedController {
             )
             .map_err(map_luks_err)?;
             io.commit_to_fd(vfs, fd, geom.data_offset).await?;
-            Ok((geom, io, old_slot_id))
+            Ok((geom, io, old_slot_id, new_slot_id, pruned_stale))
         }
         .await;
 
-        let (geom, mut bounded_io, old_slot_id) = match phase1_res {
-            Ok(triple) => triple,
+        let (geom, mut bounded_io, old_slot_id, new_slot_id, pruned_stale) = match phase1_res {
+            Ok(tuple) => tuple,
             Err(e) => {
                 let _ = vfs.close(1, fd).await;
                 zeroize_signed_record_secrets(&mut req.signed_record);
                 return Err(e);
             }
         };
+        if pruned_stale {
+            self.stale_keyslots.remove(&req.user_name);
+        }
 
         // Phase 2: Write + durably commit `~/.identity` (`new_pw`, `rev = R + 1`).
-        if let Err(e) = write_identity_in_cowfs(&cowfs, &req.signed_record).await {
+        // If Phase 2 fails after Phase 1 added `new_slot_id`, immediately kill `new_slot_id` so
+        // no unaccepted keyslot remains live on disk (`R3-H2`).
+        let phase2_res: Result<(), abi::Error> = {
+            #[cfg(test)]
+            if let Some(errno) = self.fail_passwd_phase2.take() {
+                Err(abi::Error::because(
+                    errno,
+                    "injected Phase 2 identity commit failure",
+                ))
+            } else {
+                write_identity_in_cowfs(&cowfs, &req.signed_record).await
+            }
+            #[cfg(not(test))]
+            write_identity_in_cowfs(&cowfs, &req.signed_record).await
+        };
+        if let Err(e) = phase2_res {
+            let cleanup_res: Result<(), abi::Error> = async {
+                kill_keyslot_and_put_token(&mut bounded_io, &new_slot_id, None, None)
+                    .map_err(map_luks_err)?;
+                bounded_io.commit_to_fd(vfs, fd, geom.data_offset).await
+            }
+            .await;
             let _ = vfs.close(1, fd).await;
             zeroize_signed_record_secrets(&mut req.signed_record);
+            if let Err(cleanup_err) = cleanup_res {
+                self.stale_keyslots
+                    .entry(req.user_name.clone())
+                    .or_default()
+                    .insert(new_slot_id.clone());
+                eprintln!(
+                    "os-native: homed passwd Phase 2 failed ({e}); cleanup of keyslot '{new_slot_id}' failed ({cleanup_err})"
+                );
+                return Err(abi::Error::because(
+                    e.errno,
+                    format!(
+                        "{e}; cleanup of unaccepted LUKS2 keyslot '{new_slot_id}' also failed: {cleanup_err}"
+                    ),
+                ));
+            }
             return Err(e);
         }
 
         // Phase 3: Wipe `old_slot_id` and write updated `os.homed` token (`keyslots: []`).
         // NEVER roll back `~/.identity` if Phase 3 fails (`R2-B2`): `new_pw` is ALREADY live in
-        // both LUKS2 (Phase 1) and `~/.identity` (Phase 2)!
+        // both LUKS2 (Phase 1) and `~/.identity` (Phase 2)! Record and surface `old_slot_id` so
+        // it is pruned on the next `HOMED_IOC_PASSWD` or `HOMED_IOC_ACTIVATE` (`R3-H2`).
         let phase3_res: Result<(), abi::Error> = async {
+            #[cfg(test)]
+            if let Some(errno) = self.fail_passwd_phase3.take() {
+                return Err(abi::Error::because(
+                    errno,
+                    "injected Phase 3 LUKS2 kill/token failure",
+                ));
+            }
             kill_keyslot_and_put_token(&mut bounded_io, &old_slot_id, Some("0"), Some(token_val))
                 .map_err(map_luks_err)?;
             bounded_io.commit_to_fd(vfs, fd, geom.data_offset).await
@@ -2207,13 +2697,26 @@ impl NativeHomedController {
         let _ = vfs.close(1, fd).await;
 
         if let Err(luks_err) = phase3_res {
+            self.stale_keyslots
+                .entry(req.user_name.clone())
+                .or_default()
+                .insert(old_slot_id.clone());
             let _ = self.registry.update_active(req.signed_record.clone());
             revoke_sudo_for_uid(active_uid);
             let _ = project_userdb_atomic(vfs, &self.registry).await;
             zeroize_signed_record_secrets(&mut req.signed_record);
-            return Err(luks_err);
+            eprintln!(
+                "os-native: homed passwd Phase 3 failed after ~/.identity committed; stale LUKS2 keyslot '{old_slot_id}' remains pending cleanup: {luks_err}"
+            );
+            return Err(abi::Error::because(
+                luks_err.errno,
+                format!(
+                    "LUKS2 Phase 3 failed after ~/.identity committed (stale keyslot '{old_slot_id}' pending cleanup on next passwd/activate): {luks_err}"
+                ),
+            ));
         }
 
+        self.stale_keyslots.remove(&req.user_name);
         let rev = req.signed_record.record.revision;
         self.registry
             .update_active(req.signed_record.clone())
@@ -2443,19 +2946,31 @@ impl NativeHomedController {
                 "cannot remove active homed user; deactivate first",
             ));
         }
+        verify_home_dir_root_owned_no_symlinks(vfs).await?;
         let image_path = format!("/home/{}.home", req.user_name);
+        // `R3-M12`: Verify `/home/<name>.home` actually exists as a regular file BEFORE removing
+        // anything so an absent `.home` image ALWAYS fails `ENOENT` and never deletes an unrelated
+        // empty `/home/<name>` directory!
+        let st = vfs
+            .statat(1, StartAnchor::Root, &image_path, false)
+            .await
+            .map_err(abi::Error::from)?;
+        if !st.is_file() {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!("{image_path} must be a regular file"),
+            ));
+        }
         let mut removed_storage = false;
         if req.purge_storage {
-            match vfs.unlinkat(1, StartAnchor::Root, &image_path, false).await {
-                Ok(()) => removed_storage = true,
-                Err(Errno::ENOENT) => {}
-                Err(e) => return Err(abi::Error::from(e)),
-            }
+            vfs.unlinkat(1, StartAnchor::Root, &image_path, false)
+                .await
+                .map_err(abi::Error::from)?;
+            removed_storage = true;
             let mount_dir = format!("/home/{}", req.user_name);
             let _ = vfs.unlinkat(1, StartAnchor::Root, &mount_dir, true).await;
-        } else if let Err(e) = vfs.statat(1, StartAnchor::Root, &image_path, false).await {
-            return Err(abi::Error::from(e));
         }
+        self.stale_keyslots.remove(&req.user_name);
         Ok(HomedRemoveResp {
             user_name: req.user_name,
             removed_storage,
@@ -3652,7 +4167,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut io = BoundedLuksIo::new(hdr_win);
-            let (old_slot, _new_slot) = add_passphrase_keyslot_with_limits(
+            let (_old_slot, _new_slot) = add_passphrase_keyslot_with_limits(
                 &mut io,
                 pw1.as_bytes(),
                 pw2.as_bytes(),
@@ -3667,7 +4182,8 @@ mod tests {
             io.commit_to_fd(&vfs, fd, geom.data_offset).await.unwrap();
             let _ = vfs.close(1, fd).await;
 
-            // Crash after Phase 1: deactivate & re-activate with `pw1` MUST succeed (no lockout!).
+            // Crash after Phase 1: deactivate & re-activate with `pw1` MUST succeed (no lockout!),
+            // and `R3-H2` activation pruning automatically removes the unaccepted Phase 1 slot!
             ctl.op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
                 .await
                 .unwrap();
@@ -3683,14 +4199,45 @@ mod tests {
             .await
             .expect("crash after Phase 1 must remain unlockable with old passphrase");
 
-            // Now run Phase 2 (write+commit `~/.identity` with `pw2`, `rev = 2`) and simulate crash BEFORE Phase 3!
+            // Now run Phase 1 + Phase 2 (write+commit `~/.identity` with `pw2`, `rev = 2`) and
+            // simulate crash BEFORE Phase 3!
+            let fd = vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/home/alice.home",
+                    abi::O_RDWR | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let hdr_win2 = read_range_from_fd(&vfs, fd, 0, geom.data_offset as usize)
+                .await
+                .unwrap();
+            let mut io2 = BoundedLuksIo::new(hdr_win2);
+            let (_old_slot2, _new_slot2) = add_passphrase_keyslot_with_limits(
+                &mut io2,
+                pw1.as_bytes(),
+                pw2.as_bytes(),
+                &KdfParams::Argon2id {
+                    time: 1,
+                    memory_kib: 47_104,
+                    cpus: 1,
+                },
+                &KdfLimits::default(),
+            )
+            .unwrap();
+            io2.commit_to_fd(&vfs, fd, geom.data_offset).await.unwrap();
+            let _ = vfs.close(1, fd).await;
+
             let cowfs = Rc::clone(&ctl.active_mounts["alice"].cowfs);
             write_identity_in_cowfs(&cowfs, &signed2).await.unwrap();
             ctl.op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
                 .await
                 .unwrap();
-            // Crash after Phase 2 (BEFORE Phase 3!): `pw2` MUST unlock LUKS2 (from Phase 1) AND
-            // pass `~/.identity` verification (`identity.rev 2 >= token.rev 1`), zero lockout!
+            // Crash after Phase 2 (BEFORE Phase 3!): `pw2` MUST unlock LUKS2 (from Phase 1),
+            // pass `~/.identity` verification (`identity.rev 2 >= token.rev 1`), AND automatically
+            // prune the superseded `pw1` slot + heal token `"0"` (`R3-H2`), zero lockout!
             ctl.op_activate(
                 &vfs,
                 &dm_reg,
@@ -3702,22 +4249,6 @@ mod tests {
             )
             .await
             .expect("crash after Phase 2 must remain unlockable with new passphrase");
-
-            // Complete Phase 3 (kill `old_slot` + write `os.homed` token with `keyslots: []`).
-            let fd = vfs
-                .openat(
-                    1,
-                    StartAnchor::Root,
-                    "/home/alice.home",
-                    abi::O_RDWR | abi::O_NOFOLLOW,
-                    0,
-                )
-                .await
-                .unwrap();
-            let tok_val = encode_luks2_homed_token(&signed2.without_privileged()).unwrap();
-            kill_keyslot_and_put_token(&mut io, &old_slot, Some("0"), Some(tok_val)).unwrap();
-            io.commit_to_fd(&vfs, fd, geom.data_offset).await.unwrap();
-            let _ = vfs.close(1, fd).await;
 
             // 3. Full end-to-end `HOMED_IOC_PASSWD` (`pw2` -> `pw3`, `rev = 3`) via `op_passwd`:
             let pw3 = "final-password-3";
@@ -3812,6 +4343,392 @@ mod tests {
                 .errno,
                 Errno::EINVAL
             );
+        }));
+    }
+
+    #[test]
+    fn r3_h2_passwd_phase2_cleanup_and_phase3_stale_slot_pruning() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let vfs = boot_test_vfs().await;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (sk, signer) = make_test_signing_key(0x63);
+            let mut ctl = NativeHomedController::default();
+            ctl.signers.add_signer_key(&signer).unwrap();
+
+            let uuid = "33333333-4444-4555-8666-777777777777";
+            let pw1 = "r3-h2-pass-1";
+            let phc1 = make_test_phc(pw1, [0x11u8; 16]);
+            let (rec1, priv1) =
+                make_test_user_record("alice", 60001, 1, "Alice One", uuid, phc1);
+            let signed1 = sign_test_record(&sk, &signer.key_id, rec1, Some(priv1));
+            ctl.op_create(
+                &vfs,
+                &dm_reg,
+                HomedCreateReq {
+                    signed_record: signed1,
+                    passphrase: Some(pw1.into()),
+                    image_size_bytes: Some(HOMED_MIN_IMAGE_BYTES),
+                    activate: true,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("create + activate alice");
+
+            // Helper to inspect on-disk LUKS2 header + attempt raw passphrase unlock.
+            async fn inspect_luks(vfs: &Vfs) -> (LoadedHeaders, Vec<u8>) {
+                let fd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/home/alice.home",
+                        abi::O_RDONLY | abi::O_NOFOLLOW,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let st = vfs.fstat(1, fd).await.unwrap();
+                let (geom, _, loaded) = probe_luks_dual_headers_from_fd(vfs, fd, st.size)
+                    .await
+                    .unwrap();
+                let win = read_range_from_fd(vfs, fd, 0, geom.data_offset as usize)
+                    .await
+                    .unwrap();
+                let _ = vfs.close(1, fd).await;
+                (loaded, win)
+            }
+
+            // 1. Fault-injected Phase 2 failure: `new_slot_id` MUST be cleaned up immediately so
+            //    NO unaccepted keyslot remains live on disk!
+            let pw2 = "r3-h2-pass-2";
+            let phc2 = make_test_phc(pw2, [0x22u8; 16]);
+            let (rec2, priv2) =
+                make_test_user_record("alice", 60001, 2, "Alice Two", uuid, phc2.clone());
+            let signed2 = sign_test_record(&sk, &signer.key_id, rec2.clone(), Some(priv2.clone()));
+            ctl.fail_passwd_phase2 = Some(Errno::ENOSPC);
+            let err_p2 = ctl
+                .op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw1.into(),
+                        new_passphrase: pw2.into(),
+                        signed_record: signed2.clone(),
+                    },
+                    |_| {},
+                )
+                .await
+                .expect_err("injected Phase 2 failure must return Err");
+            assert_eq!(err_p2.errno, Errno::ENOSPC);
+            let (loaded_p2, win_p2) = inspect_luks(&vfs).await;
+            assert_eq!(
+                loaded_p2.active.metadata.keyslots.len(),
+                1,
+                "Phase 2 cleanup must leave only the original keyslot"
+            );
+            assert!(
+                open_from_reader(&mut Cursor::new(win_p2.as_slice()), pw2.as_bytes(), &KdfLimits::default())
+                    .is_err(),
+                "unaccepted pw2 keyslot must be killed on Phase 2 failure"
+            );
+            assert!(
+                open_from_reader(&mut Cursor::new(win_p2.as_slice()), pw1.as_bytes(), &KdfLimits::default())
+                    .is_ok(),
+                "original pw1 keyslot must remain intact on Phase 2 failure"
+            );
+
+            // 2. Fault-injected Phase 3 failure: `~/.identity` + live registry commit `pw2`, while
+            //    `old_slot_id` is recorded/surfaced as stale AND pruned on subsequent `ACTIVATE`!
+            ctl.fail_passwd_phase3 = Some(Errno::EIO);
+            let err_p3 = ctl
+                .op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw1.into(),
+                        new_passphrase: pw2.into(),
+                        signed_record: signed2,
+                    },
+                    |_| {},
+                )
+                .await
+                .expect_err("injected Phase 3 failure must return Err");
+            assert_eq!(err_p3.errno, Errno::EIO);
+            assert!(
+                err_p3.to_string().contains("stale keyslot"),
+                "Phase 3 error must surface stale keyslot: {err_p3}"
+            );
+            assert!(
+                !ctl.stale_keyslots.get("alice").is_none_or(BTreeSet::is_empty),
+                "stale keyslot must be recorded on Phase 3 failure"
+            );
+            let (loaded_p3, win_p3) = inspect_luks(&vfs).await;
+            assert_eq!(loaded_p3.active.metadata.keyslots.len(), 2);
+            assert!(
+                open_from_reader(&mut Cursor::new(win_p3.as_slice()), pw1.as_bytes(), &KdfLimits::default())
+                    .is_ok()
+            );
+
+            // Deactivate; attempting ACTIVATE with superseded `pw1` MUST fail `EACCES` and MUST
+            // NOT touch `pw2`'s valid slot; then ACTIVATE with valid `pw2` MUST prune `pw1` AND
+            // heal LUKS2 token revision to 2!
+            ctl.op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(
+                ctl.op_activate(
+                    &vfs,
+                    &dm_reg,
+                    HomedActivateReq {
+                        user_name: "alice".into(),
+                        passphrase: Some(pw1.into()),
+                    },
+                    Rc::clone(&clk),
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EACCES,
+                "superseded pw1 must fail ~/.identity verification"
+            );
+            ctl.op_activate(
+                &vfs,
+                &dm_reg,
+                HomedActivateReq {
+                    user_name: "alice".into(),
+                    passphrase: Some(pw2.into()),
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("valid current pw2 must activate and prune stale slot");
+            assert!(
+                !ctl.stale_keyslots.contains_key("alice"),
+                "stale_keyslots must be cleared after ACTIVATE pruning"
+            );
+            let (loaded_healed, win_healed) = inspect_luks(&vfs).await;
+            assert_eq!(
+                loaded_healed.active.metadata.keyslots.len(),
+                1,
+                "ACTIVATE must prune superseded slot so only 1 keyslot remains"
+            );
+            assert!(
+                open_from_reader(&mut Cursor::new(win_healed.as_slice()), pw1.as_bytes(), &KdfLimits::default())
+                    .is_err(),
+                "pruned pw1 must no longer unlock raw LUKS2 container"
+            );
+            let tok_healed = decode_luks2_homed_token(&loaded_healed.active.metadata.tokens).unwrap();
+            assert_eq!(tok_healed.record.revision, 2);
+
+            // 3. Second Phase 3 failure followed immediately by subsequent `HOMED_IOC_PASSWD`
+            //    (without deactivating) MUST pre-prune stale slot and finish with 1 live keyslot!
+            let pw3 = "r3-h2-pass-3";
+            let phc3 = make_test_phc(pw3, [0x33u8; 16]);
+            let (rec3, priv3) =
+                make_test_user_record("alice", 60001, 3, "Alice Three", uuid, phc3);
+            let signed3 = sign_test_record(&sk, &signer.key_id, rec3, Some(priv3));
+            ctl.fail_passwd_phase3 = Some(Errno::EIO);
+            assert_eq!(
+                ctl.op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw2.into(),
+                        new_passphrase: pw3.into(),
+                        signed_record: signed3,
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EIO
+            );
+            assert_eq!(inspect_luks(&vfs).await.0.active.metadata.keyslots.len(), 2);
+
+            let pw4 = "r3-h2-pass-4";
+            let phc4 = make_test_phc(pw4, [0x44u8; 16]);
+            let (rec4, priv4) =
+                make_test_user_record("alice", 60001, 4, "Alice Four", uuid, phc4);
+            let signed4 = sign_test_record(&sk, &signer.key_id, rec4, Some(priv4));
+            let resp4 = ctl
+                .op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw3.into(),
+                        new_passphrase: pw4.into(),
+                        signed_record: signed4,
+                    },
+                    |_| {},
+                )
+                .await
+                .expect("subsequent op_passwd must pre-prune stale slot and rotate cleanly");
+            assert_eq!(resp4.revision, 4);
+            assert!(!ctl.stale_keyslots.contains_key("alice"));
+            let (loaded_final, win_final) = inspect_luks(&vfs).await;
+            assert_eq!(loaded_final.active.metadata.keyslots.len(), 1);
+            for old in [pw1, pw2, pw3] {
+                assert!(
+                    open_from_reader(&mut Cursor::new(win_final.as_slice()), old.as_bytes(), &KdfLimits::default())
+                        .is_err(),
+                    "superseded password '{old}' must no longer unlock LUKS2"
+                );
+            }
+            assert!(
+                open_from_reader(&mut Cursor::new(win_final.as_slice()), pw4.as_bytes(), &KdfLimits::default())
+                    .is_ok()
+            );
+        }));
+    }
+
+    #[test]
+    fn r3_m5_and_r3_m12_deactivate_userdb_rollback_and_remove_absent_image() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let vfs = boot_test_vfs().await;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (sk, signer) = make_test_signing_key(0x64);
+            let mut ctl = NativeHomedController::default();
+            ctl.signers.add_signer_key(&signer).unwrap();
+
+            // 1. R3-M12: Empty `/home/bob` without `/home/bob.home` MUST fail `ENOENT` and leave
+            //    `/home/bob` untouched!
+            vfs.mkdirat(1, StartAnchor::Root, "/home/bob", 0o700)
+                .await
+                .unwrap();
+            let rm_err = ctl
+                .op_remove(
+                    &vfs,
+                    HomedRemoveReq {
+                        user_name: "bob".into(),
+                        purge_storage: true,
+                    },
+                )
+                .await
+                .expect_err("absent .home image must return ENOENT");
+            assert_eq!(rm_err.errno, Errno::ENOENT);
+            assert!(
+                vfs.statat(1, StartAnchor::Root, "/home/bob", false)
+                    .await
+                    .is_ok(),
+                "R3-M12: empty /home/bob dir must NOT be removed when bob.home is absent"
+            );
+
+            // 2. R3-M5: Create + activate `alice`, then inject userdb publish & rollback faults
+            //    during deactivation!
+            let uuid = "44444444-5555-4666-8777-888888888888";
+            let pw1 = "r3-m5-pass-1";
+            let phc1 = make_test_phc(pw1, [0x55u8; 16]);
+            let (rec1, priv1) =
+                make_test_user_record("alice", 60001, 1, "Alice M5", uuid, phc1);
+            let signed1 = sign_test_record(&sk, &signer.key_id, rec1, Some(priv1));
+            ctl.op_create(
+                &vfs,
+                &dm_reg,
+                HomedCreateReq {
+                    signed_record: signed1,
+                    passphrase: Some(pw1.into()),
+                    image_size_bytes: Some(HOMED_MIN_IMAGE_BYTES),
+                    activate: true,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .unwrap();
+
+            // 2a. Second rename (`group`) fails -> `passwd` rolled back via pre-staged temp file,
+            //     home stays mounted, user stays registered!
+            ctl.fail_userdb_group_rename = Some(Errno::EIO);
+            let err1 = ctl
+                .op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .expect_err("userdb group rename failure must abort deactivate");
+            assert_eq!(err1.errno, Errno::EIO);
+            assert!(ctl.registry.get_by_name("alice").is_some());
+            assert!(ctl.active_mounts.contains_key("alice"));
+            let pw_after_rb = crate::accounts::read_vfs_file_as_root(&vfs, HOMED_USERDB_PASSWD)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&pw_after_rb).contains("alice:x:60001:"),
+                "passwd must be restored on group rename failure"
+            );
+
+            // 2b. Double fault (group rename AND rollback rename both fail) surfaces explicit
+            //     combined rollback error while keeping user active for clean retry!
+            ctl.fail_userdb_group_rename = Some(Errno::EIO);
+            ctl.fail_userdb_rollback_rename = Some(Errno::ENOSPC);
+            let err2 = ctl
+                .op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .expect_err("double fault must surface rollback error");
+            assert!(
+                err2.to_string().contains("rollback of") && err2.to_string().contains("ENOSPC"),
+                "combined rollback error must be surfaced: {err2}"
+            );
+            assert!(ctl.registry.get_by_name("alice").is_some());
+
+            // Restore userdb to active state before testing EBUSY unmount rollback.
+            project_userdb_atomic(&vfs, &ctl.registry).await.unwrap();
+
+            // 2c. Open FD inside `/home/alice` forces `EBUSY` on non-lazy unmount AFTER userdb
+            //     publication -> userdb MUST roll back to still contain `alice`!
+            let held_fd = vfs
+                .openat(1, StartAnchor::Root, "/home/alice/.identity", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let err3 = ctl
+                .op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .expect_err("open FD in /home/alice must fail unmount EBUSY");
+            assert_eq!(err3.errno, Errno::EBUSY);
+            assert!(ctl.registry.get_by_name("alice").is_some());
+            let pw_busy = crate::accounts::read_vfs_file_as_root(&vfs, HOMED_USERDB_PASSWD)
+                .await
+                .unwrap();
+            let gr_busy = crate::accounts::read_vfs_file_as_root(&vfs, HOMED_USERDB_GROUP)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&pw_busy).contains("alice:x:60001:"));
+            assert!(String::from_utf8_lossy(&gr_busy).contains("alice:x:60001:"));
+
+            // Close held FD -> retry deactivate succeeds cleanly and removes `alice` from userdb!
+            vfs.close(1, held_fd).await.unwrap();
+            ctl.op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .expect("deactivate must succeed after closing open FD");
+            let pw_done = crate::accounts::read_vfs_file_as_root(&vfs, HOMED_USERDB_PASSWD)
+                .await
+                .unwrap();
+            let gr_done = crate::accounts::read_vfs_file_as_root(&vfs, HOMED_USERDB_GROUP)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&pw_done).contains("alice:"));
+            assert!(!String::from_utf8_lossy(&gr_done).contains("alice:"));
         }));
     }
 }

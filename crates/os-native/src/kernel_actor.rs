@@ -1419,6 +1419,63 @@ pub(crate) async fn verify_amutable_root_layout<
         .map_err(|(_errno, msg)| msg)
 }
 
+/// Wrap a mounted `dm-crypt` `CowFs` in a [`MountBacking`] tracked by `dm_mounts` so
+/// periodic flushes and shutdown commit it while mounted, AND drop the strong `Rc<DmCowFs>`
+/// handle from `dm_mounts` immediately when the mount is released on unmount (`R3-M8`).
+fn build_dm_cowfs_mount_backing<G: 'static>(
+    dm_mounts: &Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
+    fs: crate::homed_ctl::DmCowFs,
+    ro: bool,
+    dm_guard: G,
+) -> Rc<MountBacking> {
+    let fs_weak = Rc::downgrade(&fs);
+    let dm_mounts_release = Rc::clone(dm_mounts);
+    dm_mounts.borrow_mut().push(Rc::clone(&fs));
+    Rc::new(
+        MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
+            .with_ceilings(ro, false)
+            .with_on_release(move || {
+                let removed: Vec<_> = {
+                    let mut list = dm_mounts_release.borrow_mut();
+                    let mut dropped = Vec::new();
+                    let mut i = 0;
+                    while i < list.len() {
+                        if Rc::as_ptr(&list[i]) == fs_weak.as_ptr() {
+                            dropped.push(list.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    dropped
+                };
+                drop(removed);
+                drop(dm_guard);
+            }),
+    )
+}
+
+/// Normalize an absolute `/etc/fstab` mountpoint target (`//mnt/`, `/mnt/.` -> `/mnt`), returning
+/// `None` for non-absolute or traversal (`..`) paths.
+pub(crate) fn normalize_fstab_mount_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
 /// Discover DPS volume roles (`trusted.cowfs.role`: `var`, `home`, `usr`) across all formatted
 /// non-ESP, non-root `CowFs` volumes in `head_store`, ignoring any role explicitly overridden in
 /// `/etc/fstab` or `/etc/crypttab` and failing closed on ambiguous duplicate roles (`#135`).
@@ -3581,13 +3638,9 @@ impl KernelActor {
                                     drop(dm_guard);
                                     return Err(errno);
                                 }
-                                dm_mounts_m.borrow_mut().push(Rc::clone(&fs));
                                 let root = fs.root();
-                                let backing = Rc::new(
-                                    MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
-                                        .with_ceilings(ro, false)
-                                        .with_on_release(move || drop(dm_guard)),
-                                );
+                                let backing =
+                                    build_dm_cowfs_mount_backing(&dm_mounts_m, fs, ro, dm_guard);
                                 return Ok(MountedFs {
                                     backing,
                                     root,
@@ -5480,7 +5533,10 @@ impl KernelActor {
         // 2. Discover DPS volume roles (`var`, `home`, `usr`) not overridden by `/etc/fstab`
         //    (fail closed on ambiguous duplicate roles OR non-`ENOENT` `/etc/fstab` read/UTF-8
         //    errors, and NEVER infer roles from `/etc/crypttab` mapper names, `R2-M17`!).
+        //    Also record whether `/etc/fstab` explicitly defines an active `/mnt` mount so we
+        //    do NOT preempt it with an auto-mounted `tmpfs` (`R3-M19`).
         let mut overridden_roles = BTreeSet::new();
+        let mut fstab_overrides_mnt = false;
         match read_vfs_file_as_root(&self.vfs, "/etc/fstab").await {
             Ok(fstab_raw) => {
                 let fstab_str = std::str::from_utf8(&fstab_raw).map_err(|_| {
@@ -5491,8 +5547,10 @@ impl KernelActor {
                     if entry.is_swap_or_ignore() {
                         continue;
                     }
-                    let norm = entry.file.trim().trim_end_matches('/');
-                    match norm {
+                    let Some(norm) = normalize_fstab_mount_path(&entry.file) else {
+                        continue;
+                    };
+                    match norm.as_str() {
                         "/var" => {
                             overridden_roles.insert(abi::volume::VolumeRole::Var);
                         }
@@ -5501,6 +5559,9 @@ impl KernelActor {
                         }
                         "/usr" => {
                             overridden_roles.insert(abi::volume::VolumeRole::Usr);
+                        }
+                        "/mnt" if !entry.parsed_options().noauto => {
+                            fstab_overrides_mnt = true;
                         }
                         _ => {}
                     }
@@ -5920,11 +5981,12 @@ impl KernelActor {
 
         // Mount writable `/mnt` `tmpfs` (`0755 root:root`, `MS_NOSUID | MS_NODEV`) pre-creating
         // `local`, `shared`, `public`, and `sysroots` so submounts succeed on strictly RO `/`
-        // (`R2-B3`).
-        if let Ok(mnt_st) = self
-            .vfs
-            .statat(1, StartAnchor::Root, "/mnt", false)
-            .await
+        // (`R2-B3`), EXCEPT when `/etc/fstab` explicitly defines an active `/mnt` mount (`R3-M19`).
+        if !fstab_overrides_mnt
+            && let Ok(mnt_st) = self
+                .vfs
+                .statat(1, StartAnchor::Root, "/mnt", false)
+                .await
             && mnt_st.dev == root_dev
         {
             let mnt_mem = make_tmpfs("tmpfs:stage2-mnt", 9106, 0o755);
@@ -6181,12 +6243,68 @@ impl KernelActor {
         Ok(())
     }
 
+    /// Roll back ALL Stage 1 early confext `/run` mounts, mountpoint directories, lowers file,
+    /// and cached `/sysroot` base handles (`base_etc`, `base_opt`, `host_os_release`) so failed
+    /// Stage 1 `/sysroot` acquisition never leaks stale mounts or handles onto a retry (`R3-M18`).
+    async fn rollback_stage1_early_confexts(&mut self, extra_dirs: &[String]) {
+        let mounted = std::mem::take(&mut self.ext.early_confext_mount_ids);
+        for (mnt_path, mid) in mounted.into_iter().rev() {
+            let _ = self.vfs.umount2_expected(1, &mnt_path, 2, Some(mid)).await;
+            let _ = self
+                .vfs
+                .unlinkat(1, StartAnchor::Root, &mnt_path, true)
+                .await;
+        }
+        for dir in extra_dirs.iter().rev() {
+            let _ = self.vfs.unlinkat(1, StartAnchor::Root, dir, true).await;
+        }
+        let _ = self
+            .vfs
+            .unlinkat(
+                1,
+                StartAnchor::Root,
+                crate::ext_ctl::EARLY_CONFEXT_LOWERS_PATH,
+                false,
+            )
+            .await;
+        let _ = self
+            .vfs
+            .unlinkat(
+                1,
+                StartAnchor::Root,
+                crate::ext_ctl::EARLY_CONFEXT_MOUNT_DIR,
+                true,
+            )
+            .await;
+        self.ext.base_etc = None;
+        self.ext.base_opt = None;
+        self.ext.host_os_release = None;
+        self.ext.active_confext.clear();
+        self.ext.confext_merged = false;
+        self.ext.stage1_satisfied_initrd_confexts.clear();
+    }
+
     /// Capture raw immutable `/sysroot/etc` & `/sysroot/opt` base layers BEFORE `early_init`
     /// overlays `/sysroot/etc`, dual-verify Stage 1 `/.extra/confext/*` under `ExtensionScope::Initrd`,
     /// mount verified early confexts strictly RO under `/run/os/early-confexts/<name>`, and write
     /// `/run/os/early-confext-lowers` so `early_init` merges them onto `/sysroot/etc` BEFORE
     /// `/sysroot/etc/crypttab` + encrypted `/var` bring-up (`B8` / `M23`).
     pub(crate) async fn prepare_stage1_sysroot_early_confexts(&mut self) -> vfs::Result<()> {
+        let mut created_dirs: Vec<String> = Vec::new();
+        let res = self
+            .prepare_stage1_sysroot_early_confexts_inner(&mut created_dirs)
+            .await;
+        if let Err(e) = res {
+            self.rollback_stage1_early_confexts(&created_dirs).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn prepare_stage1_sysroot_early_confexts_inner(
+        &mut self,
+        created_dirs: &mut Vec<String>,
+    ) -> vfs::Result<()> {
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
 
@@ -6330,6 +6448,22 @@ impl KernelActor {
         if verified.is_empty() {
             return Ok(());
         }
+        // `R3-H10`: Validate the composed symlink graph across ALL selected Stage 1 early
+        // confexts PLUS immutable base `/etc` before mounting them into `/run/os/early-confexts`.
+        let early_ext_layers: Vec<Rc<dyn Filesystem>> = verified
+            .iter()
+            .map(|l| Rc::clone(&l.archive_fs))
+            .collect();
+        self.ext
+            .audit_composed_symlinks(
+                abi::ext_ctl::ExtensionClass::Confext,
+                &early_ext_layers,
+            )
+            .await
+            .map_err(|e| {
+                eprintln!("os-native: Stage 1 composed confext symlink audit failed: {e}");
+                e.errno
+            })?;
 
         let sys_ns = self.vfs.system_namespace();
         let _ = self.vfs.mkdirat(1, StartAnchor::Root, "/run/os", 0o755).await;
@@ -6360,7 +6494,8 @@ impl KernelActor {
                 .mkdirat(1, StartAnchor::Root, &mnt_path, 0o700)
                 .await
             {
-                Ok(_) | Err(Errno::EEXIST) => {}
+                Ok(_) => created_dirs.push(mnt_path.clone()),
+                Err(Errno::EEXIST) => {}
                 Err(e) => return Err(e),
             }
             let backing = Rc::new(
@@ -6403,8 +6538,7 @@ impl KernelActor {
             0o444,
         )
         .await?;
-        self.ext.active_confext = active_infos;
-        self.ext.confext_merged = true;
+        self.ext.record_stage1_early_confexts(active_infos);
         Ok(())
     }
 
@@ -6442,6 +6576,17 @@ impl KernelActor {
             return Err(Errno::EINVAL);
         }
 
+        let bottom_lower_path = *lower_paths.last().ok_or(Errno::EINVAL)?;
+        // `R3-B1`: Enforce bottom-most lowerdir identity for Stage 1 `/sysroot/etc` overlay mounts
+        // so `locked_base_paths` always resolve from the genuine underlying `/sysroot/etc` dir.
+        let bottom_canon = self
+            .vfs
+            .resolve_canonical_mount_target(1, bottom_lower_path)
+            .await?;
+        if bottom_canon != "/sysroot/etc" {
+            return Err(Errno::EPERM);
+        }
+
         let mut layers: Vec<vfs::OverlayLayer> = Vec::with_capacity(lower_paths.len());
         for lp in lower_paths {
             if lp == "/sysroot/etc"
@@ -6467,6 +6612,34 @@ impl KernelActor {
             });
             let _ = self.vfs.close(1, fd).await;
             layers.push(layer_res?);
+        }
+        if let Some(bottom_layer) = layers.last() {
+            if let Some(ref base_etc) = self.ext.base_etc {
+                if bottom_layer.fs.id() != base_etc.fs.id()
+                    || bottom_layer.root.node != base_etc.root.node
+                {
+                    return Err(Errno::EPERM);
+                }
+            } else {
+                let target_fd = self
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/sysroot/etc",
+                        abi::O_PATH | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+                        0,
+                    )
+                    .await?;
+                let matches = self.vfs.get_file(1, target_fd).map(|tf| {
+                    bottom_layer.fs.id() == tf.fs().id()
+                        && bottom_layer.root.node == tf.handle().node
+                });
+                let _ = self.vfs.close(1, target_fd).await;
+                if !matches? {
+                    return Err(Errno::EPERM);
+                }
+            }
         }
 
         let locked_base_paths = vfs::default_locked_base_paths_for_target("/etc");
@@ -6592,6 +6765,71 @@ impl KernelActor {
         Ok(())
     }
 
+    /// Enforce protected-ancestor bottom-lower identity policy (`R3-B1`) on fresh `-t overlay`
+    /// mounts whenever `target_shadows_locked_base_path(canon)` is true: the bottom-most `lowerdir`
+    /// MUST match the canonical underlying target directory both by canonical path and by
+    /// `(fs.id(), node)` so `OverlayFs` `locked_base_paths` cannot be forged from a caller layer.
+    async fn verify_overlay_bottom_lower_matches_target(
+        &self,
+        pid: u32,
+        target: &str,
+        canon: &str,
+        data: Option<&str>,
+    ) -> vfs::Result<()> {
+        let raw_data = data.ok_or(Errno::EINVAL)?;
+        let opts = vfs::fs::overlayfs::parse_overlay_mount_options(raw_data)?;
+        let bottom_lower = opts.lowerdirs.last().ok_or(Errno::EINVAL)?;
+        let bottom_canon = self
+            .vfs
+            .resolve_canonical_mount_target(pid, bottom_lower)
+            .await?;
+        if bottom_canon != canon {
+            return Err(Errno::EPERM);
+        }
+        let target_fd = self
+            .vfs
+            .openat(
+                pid,
+                StartAnchor::AtFdCwd,
+                target,
+                abi::O_PATH | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+                0,
+            )
+            .await?;
+        let bottom_fd = match self
+            .vfs
+            .openat(
+                pid,
+                StartAnchor::Root,
+                bottom_lower,
+                abi::O_PATH | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+                0,
+            )
+            .await
+        {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = self.vfs.close(pid, target_fd).await;
+                return Err(e);
+            }
+        };
+        let same_dir = match (
+            self.vfs.get_file(pid, target_fd),
+            self.vfs.get_file(pid, bottom_fd),
+        ) {
+            (Ok(tf), Ok(bf)) => {
+                Ok(tf.fs().id() == bf.fs().id() && tf.handle().node == bf.handle().node)
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        };
+        let _ = self.vfs.close(pid, target_fd).await;
+        let _ = self.vfs.close(pid, bottom_fd).await;
+        if !same_dir? {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
     /// Shared checked mount implementation invoked by BOTH `KernelCmd::Mount` (Wasm `host_mount`
     /// used by packaged `early_init.wasm` and `switch_root`) AND RPC `Call::Mount` (`#134` R4-H17
     /// / R5-H12 / R6-B1). Binds `os.cowfs.root.sha384` head-pin verification strictly to Stage 1
@@ -6656,6 +6894,10 @@ impl KernelActor {
                     if has_upperdir && !self.boot_volatile_mode {
                         return Err(Errno::EROFS);
                     }
+                    if vfs::target_shadows_locked_base_path(canon) {
+                        self.verify_overlay_bottom_lower_matches_target(pid, target, canon, data)
+                            .await?;
+                    }
                 } else if vfs::target_shadows_locked_base_path(canon) {
                     return Err(Errno::EPERM);
                 }
@@ -6670,6 +6912,10 @@ impl KernelActor {
                     }
                     if has_upperdir && !self.boot_volatile_mode {
                         return Err(Errno::EROFS);
+                    }
+                    if vfs::target_shadows_locked_base_path(canon) {
+                        self.verify_overlay_bottom_lower_matches_target(pid, target, canon, data)
+                            .await?;
                     }
                 } else if !is_stage1_move
                     && !matches!(canon.as_str(), "/sysroot" | "/sysroot/usr" | "/usr")
@@ -6726,6 +6972,9 @@ impl KernelActor {
                 Err(e) => Err(e),
             };
             if let Err(e) = stage1_res {
+                // `R3-M18`: Clean up any Stage 1 `/run` early-confext mounts and cached base
+                // handles (e.g. if `commit_acquire` failed after early confexts mounted).
+                self.rollback_stage1_early_confexts(&[]).await;
                 let detached = {
                     let mut ns_mut = proc_ns.borrow_mut();
                     if ns_mut.contains_mount(mount_id) {
@@ -16930,6 +17179,814 @@ mod phase4_r2_tests {
                 .expect("R2-M16: volatile boot must NOT unlink or commit loader/oneshot");
             assert_eq!(String::from_utf8_lossy(&still_present).trim(), "os-vol.conf");
             res_vol.esp.close_clean().await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_b1_fresh_overlay_on_protected_ancestor_rejects_foreign_bottom_lower() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r3-b1-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let stage1_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-b1-stage1".into()),
+                750,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            for d in ["sysroot", "tmp"] {
+                stage1_mem
+                    .mkdir(&rcred, &stage1_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let s1_tmp = stage1_mem
+                .lookup(&rcred, &stage1_mem.root(), "tmp")
+                .await
+                .unwrap()
+                .handle;
+            stage1_mem
+                .mkdir(&rcred, &s1_tmp, "fake_etc", 0o755)
+                .await
+                .unwrap();
+
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-b1-root".into()),
+                751,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["etc", "usr", "opt", "tmp", "mnt"] {
+                root_mem
+                    .mkdir(&rcred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&rcred, &root_mem.root(), "etc").await.unwrap().handle;
+            let os_h = root_mem.mkdir(&rcred, &etc_h, "os", 0o755).await.unwrap().handle;
+            root_mem.mkdir(&rcred, &os_h, "homed-keys", 0o755).await.unwrap();
+            root_mem.mkdir(&rcred, &etc_h, "os-trust", 0o755).await.unwrap();
+            let usr_h = root_mem.lookup(&rcred, &root_mem.root(), "usr").await.unwrap().handle;
+            root_mem.mkdir(&rcred, &usr_h, "lib", 0o755).await.unwrap();
+            let mut wo = abi::fs::OpenOptions::new();
+            wo.write(true).create_new(true);
+            let (_, oh) = root_mem.create(&rcred, &etc_h, "os-release", 0o444, &wo).await.unwrap();
+            root_mem
+                .write_at(
+                    &oh,
+                    crate::ext_ctl::UNIFIED_HOST_OS_RELEASE.as_bytes(),
+                    abi::fs::WriteAt::Offset(0),
+                )
+                .await
+                .unwrap();
+            root_mem.release(&oh).await.unwrap();
+            let tmp_h = root_mem.lookup(&rcred, &root_mem.root(), "tmp").await.unwrap().handle;
+            let fake_etc = root_mem
+                .mkdir(&rcred, &tmp_h, "fake_etc", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            let (_, foh) = root_mem
+                .create(&rcred, &fake_etc, "os-release", 0o644, &wo)
+                .await
+                .unwrap();
+            root_mem
+                .write_at(&foh, b"ID=forged\n", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            root_mem.release(&foh).await.unwrap();
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(stage1_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+            )
+            .await;
+            actor.boot_volatile_mode = false;
+            actor.vfs.set_volatile_overlay_allowed(false);
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(root_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                    None,
+                    "sysroot",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // 1. Stage 1 `/sysroot/etc` overlay with foreign bottom lower MUST fail `EPERM`!
+            assert_eq!(
+                actor
+                    .mount_checked(
+                        1,
+                        "overlay",
+                        "/sysroot/etc",
+                        Some("overlay"),
+                        0,
+                        Some("lowerdir=/tmp/fake_etc"),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EPERM,
+                "Stage 1 /sysroot/etc overlay with foreign bottom lower must fail EPERM"
+            );
+
+            // Switch to Stage 2 root.
+            actor.vfs.chdir(1, "/sysroot").await.unwrap();
+            actor
+                .mount_checked(1, ".", "/", None, mount_flags::MS_MOVE, None)
+                .await
+                .unwrap();
+            actor.vfs.chroot(1, ".").await.unwrap();
+            actor.vfs.chdir(1, "/").await.unwrap();
+
+            // 2. Stage 2 `mount -t overlay -o lowerdir=/tmp/fake_etc /etc` MUST fail `EPERM`!
+            for (target, opts) in [
+                ("/etc", "lowerdir=/tmp/fake_etc"),
+                ("//etc/.", "lowerdir=/tmp/fake_etc"),
+                ("/etc", "lowerdir=/etc:/tmp/fake_etc"),
+                ("/etc/os", "lowerdir=/tmp/fake_etc"),
+                ("/usr", "lowerdir=/tmp/fake_etc"),
+                ("/usr/lib", "lowerdir=/tmp/fake_etc"),
+            ] {
+                assert_eq!(
+                    actor
+                        .mount_checked(1, "overlay", target, Some("overlay"), 0, Some(opts))
+                        .await
+                        .unwrap_err(),
+                    Errno::EPERM,
+                    "R3-B1: overlay mount on {target} with {opts} must fail EPERM"
+                );
+            }
+
+            // 3. Relative `.` from `cwd=/etc` with foreign bottom lower MUST also fail `EPERM`!
+            actor.vfs.chdir(1, "/etc").await.unwrap();
+            assert_eq!(
+                actor
+                    .mount_checked(
+                        1,
+                        "overlay",
+                        ".",
+                        Some("overlay"),
+                        0,
+                        Some("lowerdir=/tmp/fake_etc"),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EPERM
+            );
+            actor.vfs.chdir(1, "/").await.unwrap();
+
+            // 4. Genuine `/etc/os-release` remains untouched!
+            let os_rel = read_vfs_file_as_root(&actor.vfs, "/etc/os-release")
+                .await
+                .unwrap();
+            assert_eq!(os_rel, crate::ext_ctl::UNIFIED_HOST_OS_RELEASE.as_bytes());
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_m8_dm_cowfs_handle_dropped_from_dm_cowfs_mounts_on_unmount() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r3-m8-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m8-root".into()),
+                752,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            for d in ["mnt", "img"] {
+                root_mem
+                    .mkdir(&rcred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let mnt_h = root_mem.lookup(&rcred, &root_mem.root(), "mnt").await.unwrap().handle;
+            root_mem.mkdir(&rcred, &mnt_h, "enc", 0o755).await.unwrap();
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(root_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+            )
+            .await;
+
+            // Create a 4 MiB LUKS2 backing file, unlock via `DmCryptRegistry`, format CowFs inside.
+            let img_len = crate::homed_ctl::HOMED_MIN_IMAGE_BYTES;
+            let mut raw = vec![0u8; img_len as usize];
+            {
+                let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                os_luks2::format_to_writer(
+                    &mut cur,
+                    b"r3-m8-pass",
+                    &os_luks2::FormatOptions {
+                        data_offset: Some(1024 * 1024),
+                        hdr_size: Some(65_536),
+                        kdf: os_luks2::kdf::KdfParams::Argon2id {
+                            time: 1,
+                            memory_kib: 47_104,
+                            cpus: 1,
+                        },
+                        ..os_luks2::FormatOptions::default()
+                    },
+                )
+                .unwrap();
+            }
+            write_file_on_vfs(&actor.vfs, "/img/enc.luks", &raw, 0o600)
+                .await
+                .unwrap();
+            let fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/img/enc.luks", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let backing_file = actor.vfs.get_file(1, fd).unwrap();
+            let unlocked = os_luks2::open_from_reader(
+                &mut std::io::Cursor::new(raw.as_slice()),
+                b"r3-m8-pass",
+                &os_luks2::kdf::KdfLimits::default(),
+            )
+            .unwrap();
+            actor.vfs.close(1, fd).await.unwrap();
+
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            dm_reg
+                .create_mapping_from_unlocked(
+                    &rcred,
+                    backing_file,
+                    "r3-m8-vol".into(),
+                    "/img/enc.luks".into(),
+                    unlocked,
+                    false,
+                )
+                .await
+                .unwrap();
+            let (dm_dev, dm_guard) = dm_reg.acquire_mount("r3-m8-vol", true).unwrap();
+            let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+            let store = os_cowfs::format_block_store(blk, VolumeId("vol-r3-m8".into()))
+                .await
+                .unwrap();
+            let vid = store.volume_id();
+            CowFs::format_volume(
+                &store,
+                &store,
+                vid.clone(),
+                0,
+                0,
+                0o755,
+                Timespec {
+                    sec: 1_700_000_000,
+                    nsec: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let dm_fs: crate::homed_ctl::DmCowFs = Rc::new(
+                CowFs::open(
+                    Rc::new(store.clone()),
+                    Rc::new(store),
+                    vid,
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                )
+                .await
+                .unwrap(),
+            );
+            let weak_fs = Rc::downgrade(&dm_fs);
+            let backing = build_dm_cowfs_mount_backing(&actor.dm_cowfs_mounts, dm_fs, false, dm_guard);
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    backing,
+                    None,
+                    "/dev/mapper/r3-m8-vol",
+                    "/mnt/enc",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(actor.dm_cowfs_mounts.borrow().len(), 1);
+            assert!(weak_fs.upgrade().is_some());
+
+            // Unmount `/mnt/enc` -> strong handle MUST be dropped immediately from `dm_cowfs_mounts`!
+            actor.vfs.umount2(1, "/mnt/enc", 0).await.unwrap();
+            assert!(
+                actor.dm_cowfs_mounts.borrow().is_empty(),
+                "R3-M8: dm_cowfs_mounts must drop strong Rc<DmCowFs> on unmount"
+            );
+            assert!(
+                weak_fs.upgrade().is_none(),
+                "R3-M8: unmounted DmCowFs must not be retained alive by dm_cowfs_mounts"
+            );
+            // `dm_guard` was released on unmount, so removing the dm-crypt mapping succeeds immediately!
+            dm_reg.remove_mapping(&rcred, "r3-m8-vol").await.unwrap();
+            assert!(actor.close_all_cowfs_clean().await.unwrap());
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_m18_failed_stage1_early_confext_prep_cleans_up_run_mounts_and_cached_bases() {
+        use os_cowfs::{CowPackEntry, CowPackEntryKind, CowPackOptions, pack_entries_to_cowpack_vec};
+        use os_image::{CatalogDdiManifestV4, CatalogScope, DdiKind, PublisherPin};
+
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r3-m18-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mldsa_seed = [0x93u8; 32];
+            let slh_sk: [u8; os_image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN] = os_image::unhex::<128>(
+                "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f\
+                 61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d\
+                 6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970b\
+                 a60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b",
+            )
+            .unwrap();
+            let mldsa_pk = os_image::mldsa87_public_key_from_seed(&mldsa_seed);
+            let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+            let now_u64 = now_secs();
+            let pin = PublisherPin {
+                key_id: "r3-m18-k1".into(),
+                mldsa_87_pk_b64: os_image::b64url_encode(&mldsa_pk),
+                slh_dsa_sha2_256s_pk_b64: os_image::b64url_encode(&slh_pk),
+                scope: CatalogScope::Private,
+                publisher: "r3-m18-pub".into(),
+                revoked: false,
+            };
+            let pins_json = serde_json::to_vec(&vec![pin]).unwrap();
+            let mk_file = |path: &str, mode: u16, content: &[u8]| CowPackEntry {
+                path: path.to_string(),
+                kind: CowPackEntryKind::File(content.to_vec()),
+                mode,
+                uid: 0,
+                gid: 0,
+                mtime: Timespec { sec: 0, nsec: 0 },
+                xattrs: BTreeMap::new(),
+            };
+            let (raw, res) = pack_entries_to_cowpack_vec(
+                &[
+                    mk_file(
+                        "/etc/extension-release.d/extension-release.10-early-m18",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=initrd\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_file("/etc/early-m18.conf", 0o644, b"ok=1\n"),
+                ],
+                &CowPackOptions::default(),
+            )
+            .unwrap();
+            let manifest = CatalogDdiManifestV4 {
+                schema_version: os_image::CATALOG_DDI_VERSION,
+                publisher: "r3-m18-pub".into(),
+                scope: CatalogScope::Private,
+                kind: DdiKind::Confext,
+                slug: "10-early-m18".into(),
+                version: "1.0.0".into(),
+                publisher_key_id: "r3-m18-k1".into(),
+                key_epoch: 1,
+                root_digest_sha384: res.root_digest.to_hex(),
+                encryption_mode: None,
+                oci_ref: None,
+                volume_id: None,
+                tenant: None,
+                description: None,
+                architecture: Some("wasm32".into()),
+                size_bytes: Some(raw.len() as u64),
+                created_at: Some(now_u64),
+            };
+            let man_json = serde_json::to_vec(&manifest).unwrap();
+            let sig_json = serde_json::to_vec(
+                &os_image::sign_catalog_ddi_v4(&man_json, &mldsa_seed, &slh_sk).unwrap(),
+            )
+            .unwrap();
+
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            let mut wo = abi::fs::OpenOptions::new();
+            wo.write(true).create_new(true);
+
+            let stage1_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m18-stage1".into()),
+                753,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["sysroot", "run"] {
+                stage1_mem
+                    .mkdir(&rcred, &stage1_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let run_h = stage1_mem.lookup(&rcred, &stage1_mem.root(), "run").await.unwrap().handle;
+            let run_os = stage1_mem.mkdir(&rcred, &run_h, "os", 0o755).await.unwrap().handle;
+            // Obstruct `/run/os/early-confext-lowers` with a DIRECTORY so writing the lowers file
+            // fails AFTER the early confext is mounted into `/run/os/early-confexts/10-early-m18`
+            // and `base_etc`/`base_opt`/`host_os_release` are cached!
+            stage1_mem
+                .mkdir(&rcred, &run_os, "early-confext-lowers", 0o755)
+                .await
+                .unwrap();
+
+            let sysroot_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m18-sysroot".into()),
+                754,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let etc_h = sysroot_mem.mkdir(&rcred, &sysroot_mem.root(), "etc", 0o755).await.unwrap().handle;
+            sysroot_mem.mkdir(&rcred, &sysroot_mem.root(), "opt", 0o755).await.unwrap();
+            let trust_h = sysroot_mem.mkdir(&rcred, &etc_h, "os-trust", 0o755).await.unwrap().handle;
+            let (_, oh) = sysroot_mem.create(&rcred, &etc_h, "os-release", 0o444, &wo).await.unwrap();
+            sysroot_mem
+                .write_at(&oh, crate::ext_ctl::UNIFIED_HOST_OS_RELEASE.as_bytes(), abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            sysroot_mem.release(&oh).await.unwrap();
+            let (_, ph) = sysroot_mem.create(&rcred, &trust_h, "publisher-pins.json", 0o444, &wo).await.unwrap();
+            sysroot_mem.write_at(&ph, &pins_json, abi::fs::WriteAt::Offset(0)).await.unwrap();
+            sysroot_mem.release(&ph).await.unwrap();
+
+            let extra_fs = Rc::new(MemFs::new(
+                FsId("mem:r3-m18-extra".into()),
+                755,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let cdir = extra_fs.mkdir(&rcred, &extra_fs.root(), "confext", 0o755).await.unwrap().handle;
+            for (n, b) in [
+                ("10-early-m18_1.0.0.raw", &raw),
+                ("10-early-m18_1.0.0.manifest.json", &man_json),
+                ("10-early-m18_1.0.0.sig.json", &sig_json),
+            ] {
+                let (_, eh) = extra_fs.create(&rcred, &cdir, n, 0o644, &wo).await.unwrap();
+                extra_fs.write_at(&eh, b, abi::fs::WriteAt::Offset(0)).await.unwrap();
+                extra_fs.release(&eh).await.unwrap();
+            }
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(stage1_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+            )
+            .await;
+            actor.stage1_extra_fs = Some(extra_fs);
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(sysroot_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                    None,
+                    "sysroot",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // 1. Failing Stage 1 prep MUST clean up `/run` per-extension mounts AND cached base handles!
+            actor
+                .prepare_stage1_sysroot_early_confexts()
+                .await
+                .expect_err("obstructed early-confext-lowers must fail Stage 1 prep");
+            assert!(
+                actor.ext.early_confext_mount_ids.is_empty(),
+                "R3-M18: /run per-extension mount tracking must be cleaned up on failure"
+            );
+            assert!(
+                actor.ext.base_etc.is_none()
+                    && actor.ext.base_opt.is_none()
+                    && actor.ext.host_os_release.is_none(),
+                "R3-M18: cached base handles and host_os_release must be cleared on failure"
+            );
+            assert!(
+                actor.ext.stage1_satisfied_initrd_confexts.is_empty() && !actor.ext.confext_merged
+            );
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(
+                        1,
+                        StartAnchor::Root,
+                        "/run/os/early-confexts/10-early-m18",
+                        false,
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT,
+                "R3-M18: per-extension mountpoint dir must be unmounted and removed on failure"
+            );
+
+            // 2. Remove obstruction and retry -> succeeds cleanly with zero stale mounts!
+            actor
+                .vfs
+                .unlinkat(1, StartAnchor::Root, "/run/os/early-confext-lowers", true)
+                .await
+                .unwrap();
+            actor
+                .prepare_stage1_sysroot_early_confexts()
+                .await
+                .expect("retry after cleaning up obstruction must succeed cleanly");
+            assert_eq!(actor.ext.early_confext_mount_ids.len(), 1);
+            assert!(actor.ext.base_etc.is_some());
+            assert_eq!(
+                actor
+                    .ext
+                    .stage1_satisfied_initrd_confexts
+                    .get("10-early-m18")
+                    .map(String::as_str),
+                Some("1.0.0")
+            );
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_m19_stage2_skips_mnt_tmpfs_when_fstab_defines_mnt() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r3-m19-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            let mut wo = abi::fs::OpenOptions::new();
+            wo.write(true).create_new(true);
+
+            // Boot with `/etc/fstab` explicitly defining an active `/mnt` mount!
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m19-root".into()),
+                756,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            for d in ["etc", "usr", "opt", "var", "mnt", "run", "tmp"] {
+                root_mem
+                    .mkdir(&rcred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let etc_h = root_mem.lookup(&rcred, &root_mem.root(), "etc").await.unwrap().handle;
+            let (_, fh) = root_mem.create(&rcred, &etc_h, "fstab", 0o644, &wo).await.unwrap();
+            root_mem
+                .write_at(&fh, b"/dev/vd1 /mnt cowfs defaults 0 0\n", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            root_mem.release(&fh).await.unwrap();
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(root_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+            )
+            .await;
+            let root_dev = actor.vfs.statat(1, StartAnchor::Root, "/", false).await.unwrap().dev;
+            actor.apply_stage2_amutable_layout().await.unwrap();
+            let mnt_st = actor.vfs.statat(1, StartAnchor::Root, "/mnt", false).await.unwrap();
+            assert_eq!(
+                mnt_st.dev, root_dev,
+                "R3-M19: Stage 2 must NOT auto-mount tmpfs on /mnt when /etc/fstab defines /mnt"
+            );
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_m20_sudoers_account_snapshot_includes_etc_hostname() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r3-m20-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r3-m20-sudo".into()),
+                757,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            for d in ["etc", "home", "root"] {
+                root_mem
+                    .mkdir(&rcred, &root_mem.root(), d, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(root_mem as Rc<dyn Filesystem>, FsType::TmpFs)),
+                None,
+            )
+            .await;
+
+            // Seed `/etc/hostname` = `workstation.internal` and host-qualified `/etc/sudoers`:
+            // - `alice` is granted on `workstation` AND denied on foreign `otherhost` (previously
+            //   BOTH broke when `/etc/hostname` was omitted from `VfsAccountFs`!).
+            // - `bob` is granted ONLY on foreign `otherhost` (must remain denied on `workstation`!).
+            write_file_on_vfs(
+                &actor.vfs,
+                "/etc/passwd",
+                os_kernel::accounts::DEFAULT_PASSWD.as_bytes(),
+                0o644,
+            )
+            .await
+            .unwrap();
+            write_file_on_vfs(
+                &actor.vfs,
+                "/etc/group",
+                os_kernel::accounts::DEFAULT_GROUP.as_bytes(),
+                0o644,
+            )
+            .await
+            .unwrap();
+            write_file_on_vfs(
+                &actor.vfs,
+                "/etc/shadow",
+                os_kernel::accounts::DEFAULT_SHADOW.as_bytes(),
+                0o600,
+            )
+            .await
+            .unwrap();
+            write_file_on_vfs(&actor.vfs, "/etc/hostname", b"workstation.internal\n", 0o644)
+                .await
+                .unwrap();
+            let sudoers = "root ALL=(ALL:ALL) ALL\nalice workstation=(ALL:ALL) ALL\nalice otherhost=(ALL:ALL) !ALL\nbob otherhost=(ALL:ALL) ALL\n";
+            write_file_on_vfs(&actor.vfs, "/etc/sudoers", sudoers.as_bytes(), 0o440)
+                .await
+                .unwrap();
+
+            // Verify `VfsAccountFs::load` snapshots `/etc/hostname`.
+            let snap = VfsAccountFs::load(&actor.vfs, &[]).await.unwrap();
+            assert_eq!(
+                os_kernel::accounts::AccountFs::read_file(&snap, "/etc/hostname").unwrap(),
+                b"workstation.internal\n"
+            );
+
+            let (sk, signer) = make_homed_signer(0x75, false);
+            let pw_alice = "alice-host-pass";
+            let pw_bob = "bob-host-pass";
+            let (rec_a, priv_a) = make_alice_record(
+                1,
+                "Alice Host Allowed",
+                60001,
+                vec![],
+                "/bin/sh",
+                make_argon2id_phc(pw_alice, [0x75u8; 16]),
+            );
+            let signed_a = sign_homed_record(&sk, &signer.key_id, rec_a, Some(priv_a));
+            let priv_b = abi::homed::HomedPrivileged {
+                hashed_password: vec![make_argon2id_phc(pw_bob, [0x76u8; 16])],
+            };
+            let rec_b = abi::homed::HomedRecord {
+                format: abi::homed::HOMED_RECORD_FORMAT.into(),
+                version: abi::homed::HOMED_RECORD_VERSION,
+                user_name: "bob".into(),
+                uid: 60002,
+                gid: 60002,
+                real_name: "Bob Foreign Host".into(),
+                home_directory: "/home/bob".into(),
+                shell: "/bin/sh".into(),
+                member_of: vec![],
+                environment: Vec::new(),
+                storage: abi::homed::HomedStorage::Luks2 {
+                    image_path: "/home/bob.home".into(),
+                    luks_uuid: "bbbbbbbb-cccc-4ddd-8eee-fffffffffff2".into(),
+                    luks_cipher: abi::homed::HOMED_LUKS_CIPHER.into(),
+                    luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                },
+                quota_bytes: None,
+                pqc_pubkey_b64: None,
+                revision: 1,
+                last_change_usec: 1_700_000_000_000_000,
+                privileged_hash_sha384: crate::homed_seam::compute_privileged_hash_sha384(&priv_b)
+                    .unwrap(),
+            };
+            let signed_b = sign_homed_record(&sk, &signer.key_id, rec_b, Some(priv_b));
+            let static_pw = os_kernel::accounts::parse_passwd(os_kernel::accounts::DEFAULT_PASSWD).unwrap();
+            let static_gr = os_kernel::accounts::parse_group(os_kernel::accounts::DEFAULT_GROUP).unwrap();
+            actor
+                .homed
+                .registry
+                .register_active(signed_a, &static_pw, &static_gr, "/home/alice")
+                .unwrap();
+            actor
+                .homed
+                .registry
+                .register_active(signed_b, &static_pw, &static_gr, "/home/bob")
+                .unwrap();
+
+            for (uid, name) in [(60001u32, "alice"), (60002u32, "bob")] {
+                let id = Identity {
+                    id: uid,
+                    group: uid,
+                    groups: BTreeSet::from([uid]),
+                };
+                let mut spec = SpawnSpec::new(
+                    name,
+                    LocalCred::local_only(id.clone(), 0o022),
+                    HOST_LABEL,
+                );
+                spec.ppid = Some(1);
+                let pid = actor
+                    .proc_table
+                    .borrow_mut()
+                    .spawn(spec, now_secs())
+                    .unwrap()
+                    .pid;
+                actor.vfs.fork_process(1, pid, 0).unwrap();
+                actor
+                    .vfs
+                    .set_cred(
+                        pid,
+                        Cred {
+                            identity: id,
+                            umask: 0o022,
+                            token: None,
+                        },
+                    )
+                    .unwrap();
+                let creds = actor.eval_getcreds(pid).await.unwrap();
+                if uid == 60001 {
+                    assert!(
+                        creds.can_sudo,
+                        "R3-M20: alice granted on workstation (and denied only on otherhost) must have can_sudo=true"
+                    );
+                } else {
+                    assert!(
+                        !creds.can_sudo,
+                        "R3-M20: bob granted only on otherhost must have can_sudo=false on workstation"
+                    );
+                }
+            }
         }));
         let _ = fs::remove_dir_all(&dir);
     }

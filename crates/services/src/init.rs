@@ -443,6 +443,170 @@ mod helpers {
         Ok(())
     }
 
+    /// Decision for Stage 2 automatic extension merge right after `mount_system_fstab(false)`
+    /// (`R3-H4`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Stage2AutoMergeDecision {
+        /// `/var` (and any extension submounts) is mounted or not configured as a separate fstab
+        /// mount — invoke `EXT_IOC_STAGE2_AUTO_MERGE` immediately.
+        RunNow,
+        /// `/var` (or `/var/lib{,/extensions,/confexts}`) is configured as a `_netdev` mount in
+        /// `/etc/fstab` and not yet mounted — defer until `mount_system_fstab(true)` succeeds.
+        DeferUntilNetdev,
+        /// `/etc/fstab` failed to load/validate OR a local `/var` (or `/var/lib{,/extensions,/confexts}`)
+        /// mount failed — do NOT invoke `EXT_IOC_STAGE2_AUTO_MERGE` against an unmounted `/var`.
+        BlockedByVarMountFailure,
+    }
+
+    fn is_var_extension_mount_target(norm_target: &str) -> bool {
+        matches!(
+            norm_target,
+            "/var" | "/var/lib" | "/var/lib/extensions" | "/var/lib/confexts"
+        )
+    }
+
+    fn parse_mountinfo_targets(mountinfo_text: &str) -> std::collections::BTreeSet<String> {
+        let mut mounted = std::collections::BTreeSet::new();
+        for line in mountinfo_text.lines() {
+            let pre = line.split_once(" - ").map_or(line, |(p, _)| p);
+            let cols: Vec<&str> = pre.split_whitespace().collect();
+            if cols.len() >= 5 {
+                let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
+                if let Ok(norm) = normalize_fstab_target(&t) {
+                    mounted.insert(norm);
+                }
+            }
+        }
+        mounted
+    }
+
+    /// Inspect `local_fstab_res`, `/etc/fstab` (`None` if unreadable), and post-local
+    /// `/proc/self/mountinfo` to decide whether Stage 2 extension auto-merge should run now,
+    /// defer until `_netdev` `/var` mounts, or stay blocked on a failed `/var` mount (`R3-H4`).
+    pub fn decide_stage2_auto_merge_after_local_fstab(
+        fstab_text: Option<&str>,
+        mountinfo_after_local: &str,
+        local_fstab_res: &Result<(), Vec<String>>,
+    ) -> Stage2AutoMergeDecision {
+        let Some(fstab) = fstab_text else {
+            return Stage2AutoMergeDecision::BlockedByVarMountFailure;
+        };
+        let mounted = parse_mountinfo_targets(mountinfo_after_local);
+        if let Err(errs) = local_fstab_res {
+            for err in errs {
+                let target_prefix = err.split_once(": ").map_or(err.as_str(), |(p, _)| p).trim();
+                if !target_prefix.starts_with('/') {
+                    // Unreadable `/etc/fstab`, invalid boot policy, or crypttab status failure.
+                    return Stage2AutoMergeDecision::BlockedByVarMountFailure;
+                }
+                if let Ok(norm) = normalize_fstab_target(target_prefix)
+                    && is_var_extension_mount_target(&norm)
+                {
+                    return Stage2AutoMergeDecision::BlockedByVarMountFailure;
+                }
+            }
+        }
+
+        let mut has_pending_netdev_var = false;
+        for entry in abi::boot::parse_fstab(fstab) {
+            if entry.is_swap_or_ignore() {
+                continue;
+            }
+            let opts = entry.parsed_options();
+            if opts.noauto {
+                continue;
+            }
+            let Ok(norm) = normalize_fstab_target(&entry.file) else {
+                continue;
+            };
+            if is_var_extension_mount_target(&norm) && !mounted.contains(&norm) {
+                if opts.netdev {
+                    has_pending_netdev_var = true;
+                } else {
+                    // Local `/var` (even with `nofail`) is not mounted — do NOT run Stage 2 merge!
+                    return Stage2AutoMergeDecision::BlockedByVarMountFailure;
+                }
+            }
+        }
+
+        if has_pending_netdev_var {
+            Stage2AutoMergeDecision::DeferUntilNetdev
+        } else {
+            Stage2AutoMergeDecision::RunNow
+        }
+    }
+
+    /// Execute the post-local-fstab Stage 2 extension auto-merge policy (`R3-H4`).
+    /// Returns `(merge_result, deferred_until_netdev)`.
+    pub fn run_stage2_auto_merge_after_local_fstab<F>(
+        fstab_text: Option<&str>,
+        mountinfo_after_local: &str,
+        local_fstab_res: &Result<(), Vec<String>>,
+        batch: F,
+    ) -> (Result<(), String>, bool)
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        match decide_stage2_auto_merge_after_local_fstab(
+            fstab_text,
+            mountinfo_after_local,
+            local_fstab_res,
+        ) {
+            Stage2AutoMergeDecision::RunNow => (trigger_stage2_ext_auto_merge_with(batch), false),
+            Stage2AutoMergeDecision::DeferUntilNetdev => (Ok(()), true),
+            Stage2AutoMergeDecision::BlockedByVarMountFailure => (
+                Err(
+                    "Stage 2 extension auto-merge blocked: /var mount failed during local fstab"
+                        .to_string(),
+                ),
+                false,
+            ),
+        }
+    }
+
+    /// Execute deferred Stage 2 extension auto-merge right after `mount_system_fstab(true)`
+    /// mounts `_netdev` `/var` (`R3-H4`). Never invokes `EXT_IOC_STAGE2_AUTO_MERGE` if `_netdev`
+    /// fstab failed or `/var` (or `/var/lib{,/extensions,/confexts}`) is still unmounted.
+    pub fn run_stage2_auto_merge_after_netdev_fstab<F>(
+        fstab_text: Option<&str>,
+        mountinfo_after_netdev: &str,
+        netdev_fstab_res: &Result<(), Vec<String>>,
+        batch: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        if netdev_fstab_res.is_err() {
+            return Err(
+                "Stage 2 extension auto-merge blocked: _netdev fstab mount failed".to_string(),
+            );
+        }
+        let Some(fstab) = fstab_text else {
+            return Err(
+                "Stage 2 extension auto-merge blocked: /etc/fstab unreadable".to_string(),
+            );
+        };
+        let mounted = parse_mountinfo_targets(mountinfo_after_netdev);
+        for entry in abi::boot::parse_fstab(fstab) {
+            if entry.is_swap_or_ignore() {
+                continue;
+            }
+            let opts = entry.parsed_options();
+            if opts.noauto {
+                continue;
+            }
+            let Ok(norm) = normalize_fstab_target(&entry.file) else {
+                continue;
+            };
+            if is_var_extension_mount_target(&norm) && !mounted.contains(&norm) {
+                return Err(format!(
+                    "Stage 2 extension auto-merge blocked: deferred fstab mount '{norm}' is still not mounted"
+                ));
+            }
+        }
+        trigger_stage2_ext_auto_merge_with(batch)
+    }
+
     pub fn read_enabled_overrides(path: &Path) -> Result<BTreeMap<String, bool>, String> {
         match read_bytes_bounded(path, MAX_INIT_CONFIG_BYTES, true) {
             Ok(raw) => {
@@ -1819,8 +1983,8 @@ mod runtime {
         ensure_enabled_parent_dir, ensure_user_mode_runtime_dir, exportd_identity,
         format_shutdown_record, host_lstat_is_symlink, load_and_apply_fstab_with_policy,
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
-        read_enabled_overrides, read_to_string_bounded, setup_service_cgroup,
-        trigger_stage2_ext_auto_merge_with, unmount_shutdown_targets,
+        read_enabled_overrides, read_to_string_bounded, run_stage2_auto_merge_after_local_fstab,
+        run_stage2_auto_merge_after_netdev_fstab, setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -2083,13 +2247,31 @@ mod runtime {
         Ok(())
     }
 
+    struct RuntimeScope<'a> {
+        is_system: bool,
+        user_home: Option<&'a str>,
+        stage2_ext_deferred: bool,
+    }
+
+    fn read_fstab_for_stage2_check() -> Option<String> {
+        match read_to_string_bounded(Path::new(abi::boot::FSTAB_PATH), MAX_INIT_CONFIG_BYTES) {
+            Ok(text) => Some(text),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+            {
+                Some(String::new())
+            }
+            Err(_) => None,
+        }
+    }
+
     fn execute_actions(
         actions: Vec<ManagerAction>,
         manager: &mut ServiceManager,
         failed: &mut FailedUnits,
         live: &mut BTreeMap<String, LiveUnit>,
-        is_system: bool,
-        user_home: Option<&str>,
+        scope: &mut RuntimeScope<'_>,
         now_ms: u64,
     ) -> bool {
         let mut should_exit = false;
@@ -2116,7 +2298,7 @@ mod runtime {
                     // Finding #17: Before PID 1 spawns `user-session@<uid>.service`, create and
                     // verify the UID-owned `0700` `/run/user/<uid>` directory so the per-user
                     // manager can bind its sockets cleanly after dropping privileges.
-                    if is_system
+                    if scope.is_system
                         && unit.starts_with("user-session@")
                         && let Some(ref user_spec) = spec.grant.user
                     {
@@ -2146,7 +2328,7 @@ mod runtime {
                         let mut ops = OsRuntimeOps;
                         match setup_service_cgroup(
                             &mut ops,
-                            is_system,
+                            scope.is_system,
                             manager.manager_uid(),
                             &unit,
                             limits,
@@ -2163,7 +2345,7 @@ mod runtime {
 
                     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
                     env_map.insert("PATH".into(), "/usr/bin:/bin:/sbin".into());
-                    if let Some(home) = user_home
+                    if let Some(home) = scope.user_home
                         && !home.is_empty()
                     {
                         env_map.insert("HOME".into(), home.into());
@@ -2280,22 +2462,14 @@ mod runtime {
                 ManagerAction::ExecStop { unit, spec, pid } => {
                     let Some(argv) = spec.exec_stop.clone() else {
                         let follow = manager.on_exec_stop_finished(&unit, -1, now_ms);
-                        if execute_actions(
-                            follow,
-                            manager,
-                            failed,
-                            live,
-                            is_system,
-                            user_home,
-                            now_ms,
-                        ) {
+                        if execute_actions(follow, manager, failed, live, scope, now_ms) {
                             should_exit = true;
                         }
                         continue;
                     };
                     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
                     env_map.insert("PATH".into(), "/usr/bin:/bin:/sbin".into());
-                    if let Some(home) = user_home
+                    if let Some(home) = scope.user_home
                         && !home.is_empty()
                     {
                         env_map.insert("HOME".into(), home.into());
@@ -2355,15 +2529,7 @@ mod runtime {
                         Err(err) => {
                             eprintln!("init: {unit}: exec_stop spawn failed: {err}");
                             let follow = manager.on_exec_stop_finished(&unit, -1, now_ms);
-                            if execute_actions(
-                                follow,
-                                manager,
-                                failed,
-                                live,
-                                is_system,
-                                user_home,
-                                now_ms,
-                            ) {
+                            if execute_actions(follow, manager, failed, live, scope, now_ms) {
                                 should_exit = true;
                             }
                         }
@@ -2380,7 +2546,8 @@ mod runtime {
                     )
                     .map_err(|e| e.to_string());
                     if res.is_ok() && unit == "cloud.mount" {
-                        if let Err(errs) = mount_system_fstab(true) {
+                        let netdev_res = mount_system_fstab(true);
+                        if let Err(errs) = netdev_res {
                             let summary = format!(
                                 "mandatory _netdev fstab mount failed: {}",
                                 errs.join("; ")
@@ -2389,10 +2556,39 @@ mod runtime {
                                 "netdev-fstab.mount",
                                 summary.clone(),
                             );
-                            if is_system {
+                            if scope.is_system {
                                 let _ = fs::remove_file("/run/os/boot-healthy");
                             }
                             res = Err(summary);
+                        } else if scope.stage2_ext_deferred {
+                            // `R3-H4`: Trigger deferred Stage 2 extension auto-merge right after
+                            // `_netdev` `/var` finishes mounting in `mount_system_fstab(true)`.
+                            let fstab_opt = read_fstab_for_stage2_check();
+                            let mountinfo = read_to_string_bounded(
+                                Path::new("/proc/self/mountinfo"),
+                                MAX_MOUNTINFO_BYTES,
+                            )
+                            .unwrap_or_default();
+                            match run_stage2_auto_merge_after_netdev_fstab(
+                                fstab_opt.as_deref(),
+                                &mountinfo,
+                                &Ok(()),
+                                os_posix::batch,
+                            ) {
+                                Ok(()) => {
+                                    scope.stage2_ext_deferred = false;
+                                }
+                                Err(err) => {
+                                    failed.record_mandatory_boot_failure(
+                                        "stage2-extensions.service",
+                                        err.clone(),
+                                    );
+                                    if scope.is_system {
+                                        let _ = fs::remove_file("/run/os/boot-healthy");
+                                    }
+                                    res = Err(err);
+                                }
+                            }
                         }
                     }
                     let _ = manager.on_mount_result(&unit, res, now_ms);
@@ -2422,13 +2618,13 @@ mod runtime {
                     }
                 }
                 ManagerAction::MarkBootHealthy => {
-                    if is_system && failed.permits_boot_health(manager) {
+                    if scope.is_system && failed.permits_boot_health(manager) {
                         ensure_dir_mode("/run/os", 0o755);
                         let _ = fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n");
                     }
                 }
                 ManagerAction::CloseCleanRoot { reboot } => {
-                    if is_system {
+                    if scope.is_system {
                         let errors = unmount_shutdown_targets(SHUTDOWN_UNMOUNT_TARGETS, |target| {
                             os_posix::umount2(
                                 std::path::Path::new(target),
@@ -2455,15 +2651,15 @@ mod runtime {
         mut failed: FailedUnits,
         control_sock: UnixListener,
         notify_sock: UnixDatagram,
-        is_system: bool,
-        user_home: Option<&str>,
+        mut scope: RuntimeScope<'_>,
     ) -> Result<(), String> {
         let mut live: BTreeMap<String, LiveUnit> = BTreeMap::new();
         let mut clients = Vec::new();
-        let enabled_path = if is_system {
+        let enabled_path = if scope.is_system {
             Some(std::path::PathBuf::from(SYSTEM_ENABLED_PATH))
         } else {
-            user_home
+            scope
+                .user_home
                 .filter(|h| !h.is_empty())
                 .map(|h| Path::new(h).join(".config/os/units/.enabled.json"))
         };
@@ -2486,8 +2682,7 @@ mod runtime {
                     &mut manager,
                     &mut failed,
                     &mut live,
-                    is_system,
-                    user_home,
+                    &mut scope,
                     now,
                 ) {
                     return Ok(());
@@ -2509,7 +2704,8 @@ mod runtime {
                                  status: u32,
                                  manager: &mut ServiceManager,
                                  failed: &mut FailedUnits,
-                                 live: &mut BTreeMap<String, LiveUnit>|
+                                 live: &mut BTreeMap<String, LiveUnit>,
+                                 scope: &mut RuntimeScope<'_>|
              -> bool {
                 let exit_code = if status & 0x7f == 0 {
                     ((status >> 8) & 0xff) as i32
@@ -2558,7 +2754,7 @@ mod runtime {
                     }
                     manager.on_exited(reaped_pid, exit_code, now_ms())
                 };
-                execute_actions(actions, manager, failed, live, is_system, user_home, now_ms())
+                execute_actions(actions, manager, failed, live, scope, now_ms())
             };
             if got_sigchld || due_followup {
                 loop {
@@ -2567,7 +2763,14 @@ mod runtime {
                     let pid = unsafe { waitpid2(-1, &mut status, 1) };
                     match pid {
                         1.. => {
-                            if handle_reaped(pid as u32, status, &mut manager, &mut failed, &mut live) {
+                            if handle_reaped(
+                                pid as u32,
+                                status,
+                                &mut manager,
+                                &mut failed,
+                                &mut live,
+                                &mut scope,
+                            ) {
                                 return Ok(());
                             }
                         }
@@ -2591,7 +2794,14 @@ mod runtime {
                     // SAFETY: status points to a live u32; specific managed PID + WNOHANG.
                     let pid = unsafe { waitpid2(target_pid as i32, &mut status, 1) };
                     if pid > 0
-                        && handle_reaped(pid as u32, status, &mut manager, &mut failed, &mut live)
+                        && handle_reaped(
+                            pid as u32,
+                            status,
+                            &mut manager,
+                            &mut failed,
+                            &mut live,
+                            &mut scope,
+                        )
                     {
                         return Ok(());
                     }
@@ -2650,8 +2860,7 @@ mod runtime {
                 &mut manager,
                 &mut failed,
                 &mut live,
-                is_system,
-                user_home,
+                &mut scope,
                 now_ms(),
             ) {
                 return Ok(());
@@ -2706,8 +2915,7 @@ mod runtime {
                         &mut manager,
                         &mut failed,
                         &mut live,
-                        is_system,
-                        user_home,
+                        &mut scope,
                         now_ms(),
                     );
                 }
@@ -2849,7 +3057,17 @@ mod runtime {
             failed.boot_target(&mut manager, "mountd.service")?;
             failed.boot_target(&mut manager, "exportd.service")?;
             let _ = notify_socket_ready(Some(&format!("user manager ready (uid {})", creds.uid)));
-            return run_manager_loop(manager, failed, control_sock, notify_sock, false, Some(&creds.home));
+            return run_manager_loop(
+                manager,
+                failed,
+                control_sock,
+                notify_sock,
+                RuntimeScope {
+                    is_system: false,
+                    user_home: Some(&creds.home),
+                    stage2_ext_deferred: false,
+                },
+            );
         }
 
         // System PID 1 mode.
@@ -2886,10 +3104,20 @@ mod runtime {
         // Distinguish ENOENT from unreadable `/etc/fstab` and record mandatory failures to block
         // `MarkBootHealthy` (`/run/os/boot-healthy`).
         let local_fstab_res = mount_system_fstab(false);
-        // `R2-B3`: Trigger Stage 2 automatic extension merge (`EXT_IOC_STAGE2_AUTO_MERGE`) ONLY
-        // AFTER `mount_system_fstab(false)` completes so `/var` (from `/etc/fstab` or DPS) is
-        // mounted and Stage 1 early confext `/etc/fstab` has already been read!
-        let stage2_ext_res = trigger_stage2_ext_auto_merge_with(os_posix::batch);
+        // `R2-B3` / `R3-H4`: Trigger Stage 2 automatic extension merge (`EXT_IOC_STAGE2_AUTO_MERGE`)
+        // ONLY AFTER `/var` is actually mounted! If `/var` failed in `local_fstab_res` (do NOT wipe
+        // early confexts or lock `stage2_auto_merge_done = true`) or is deferred as `_netdev` (wait
+        // until `mount_system_fstab(true)` mounts `/var`), hold off cleanly!
+        let fstab_opt = read_fstab_for_stage2_check();
+        let mountinfo_after_local =
+            read_to_string_bounded(Path::new("/proc/self/mountinfo"), MAX_MOUNTINFO_BYTES)
+                .unwrap_or_default();
+        let (stage2_ext_res, stage2_ext_deferred) = run_stage2_auto_merge_after_local_fstab(
+            fstab_opt.as_deref(),
+            &mountinfo_after_local,
+            &local_fstab_res,
+            os_posix::batch,
+        );
         let _ = ensure_enabled_parent_dir(Path::new(SYSTEM_ENABLED_DIR), true);
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
@@ -2919,7 +3147,17 @@ mod runtime {
         }
         let mut manager = ServiceManager::new_system(graph).map_err(|e| e.to_string())?;
         failed.boot_target(&mut manager, "multi-user.target")?;
-        run_manager_loop(manager, failed, control_sock, notify_sock, true, None)
+        run_manager_loop(
+            manager,
+            failed,
+            control_sock,
+            notify_sock,
+            RuntimeScope {
+                is_system: true,
+                user_home: None,
+                stage2_ext_deferred,
+            },
+        )
     }
 }
 
@@ -4401,5 +4639,134 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             assert!(err.contains("symlink") || err.contains("regular file"), "err={err}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_h4_stage2_auto_merge_respects_local_var_failure_and_netdev_deferral() {
+        use abi::Call;
+        use serde_json::json;
+
+        let ok_stat = serde_json::to_value(abi::Stat {
+            mode: abi::S_IFCHR | 0o600,
+            rdev: Some("ext-ctl".into()),
+            ..abi::Stat::default()
+        })
+        .unwrap();
+        let mountinfo_root_only = "10 1 0:1 / / ro - cowfs /dev/vd0 ro\n";
+        let mountinfo_with_var =
+            "10 1 0:1 / / ro - cowfs /dev/vd0 ro\n11 10 0:2 / /var rw - cowfs /dev/mapper/var_enc rw\n";
+
+        // 1. Local `/var` failed in `local_fstab_res`: MUST NOT invoke `EXT_IOC_STAGE2_AUTO_MERGE`!
+        let local_var_fstab = "/dev/mapper/var_enc /var cowfs defaults 0 0\n";
+        let mut called = 0usize;
+        let (res, deferred) = run_stage2_auto_merge_after_local_fstab(
+            Some(local_var_fstab),
+            mountinfo_root_only,
+            &Err(vec!["/var: mount failed".to_string()]),
+            |_| {
+                called += 1;
+                panic!("EXT_IOC_STAGE2_AUTO_MERGE must NOT run when /var failed to mount");
+            },
+        );
+        assert!(res.is_err());
+        assert!(!deferred);
+        assert_eq!(called, 0);
+
+        // 2. Local `/var` marked `nofail` still failed to mount (absent from mountinfo): blocked!
+        let nofail_var_fstab = "/dev/mapper/var_enc /var cowfs defaults,nofail 0 0\n";
+        let (res, deferred) = run_stage2_auto_merge_after_local_fstab(
+            Some(nofail_var_fstab),
+            mountinfo_root_only,
+            &Ok(()),
+            |_| {
+                called += 1;
+                panic!("EXT_IOC_STAGE2_AUTO_MERGE must NOT run while local /var is unmounted");
+            },
+        );
+        assert!(res.is_err());
+        assert!(!deferred);
+        assert_eq!(called, 0);
+
+        // 3. `_netdev` `/var`: local fstab succeeds without mounting `/var` -> defer cleanly!
+        let netdev_var_fstab = "remote:/var /var cloud _netdev,defaults 0 0\n";
+        let (res, deferred) = run_stage2_auto_merge_after_local_fstab(
+            Some(netdev_var_fstab),
+            mountinfo_root_only,
+            &Ok(()),
+            |_| {
+                called += 1;
+                panic!("EXT_IOC_STAGE2_AUTO_MERGE must defer while _netdev /var is pending");
+            },
+        );
+        assert!(res.is_ok(), "deferral must not fail local boot: {res:?}");
+        assert!(deferred);
+        assert_eq!(called, 0);
+
+        // 4. `_netdev` fstab failed -> STILL must NOT invoke `EXT_IOC_STAGE2_AUTO_MERGE`!
+        let err = run_stage2_auto_merge_after_netdev_fstab(
+            Some(netdev_var_fstab),
+            mountinfo_root_only,
+            &Err(vec!["/var: network timeout".to_string()]),
+            |_| {
+                called += 1;
+                panic!("EXT_IOC_STAGE2_AUTO_MERGE must NOT run when _netdev /var failed");
+            },
+        )
+        .expect_err("failed _netdev fstab must block deferred merge");
+        assert!(err.contains("_netdev"), "err={err}");
+        assert_eq!(called, 0);
+
+        // 5. `_netdev` fstab succeeded AND `/var` IS mounted -> triggers `EXT_IOC_STAGE2_AUTO_MERGE`!
+        let mut saw_ioctl = false;
+        run_stage2_auto_merge_after_netdev_fstab(
+            Some(netdev_var_fstab),
+            mountinfo_with_var,
+            &Ok(()),
+            |batch| match &batch[0] {
+                Call::Open { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(json!({ "fd": 21, "stat": ok_stat }))],
+                }),
+                Call::Ioctl { request, .. } => {
+                    assert_eq!(*request, abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE);
+                    saw_ioctl = true;
+                    Ok(abi::Results {
+                        results: vec![abi::Return::Ok(json!({ "merged": true }))],
+                    })
+                }
+                Call::Close { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(serde_json::Value::Null)],
+                }),
+                other => panic!("unexpected call {other:?}"),
+            },
+        )
+        .expect("deferred Stage 2 auto-merge must run once _netdev /var mounts");
+        assert!(saw_ioctl);
+
+        // 6. Local `/var` mounted cleanly -> runs immediately after `mount_system_fstab(false)`!
+        let mut saw_local_ioctl = false;
+        let (res, deferred) = run_stage2_auto_merge_after_local_fstab(
+            Some(local_var_fstab),
+            mountinfo_with_var,
+            &Ok(()),
+            |batch| match &batch[0] {
+                Call::Open { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(json!({ "fd": 22, "stat": ok_stat }))],
+                }),
+                Call::Ioctl { request, .. } => {
+                    assert_eq!(*request, abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE);
+                    saw_local_ioctl = true;
+                    Ok(abi::Results {
+                        results: vec![abi::Return::Ok(json!({ "merged": true }))],
+                    })
+                }
+                Call::Close { .. } => Ok(abi::Results {
+                    results: vec![abi::Return::Ok(serde_json::Value::Null)],
+                }),
+                other => panic!("unexpected call {other:?}"),
+            },
+        );
+        assert!(res.is_ok(), "local /var auto-merge must succeed: {res:?}");
+        assert!(!deferred);
+        assert!(saw_local_ioctl);
     }
 }
