@@ -1411,6 +1411,93 @@ pub async fn delete_local_var_cowfs_volumes<H: HeadStore + 'static, P: PackStore
     Ok(deleted)
 }
 
+/// Reset the `@var` subvolume on any unmounted local `os-cowfs` root volume in `head_store`
+/// (e.g. during Stage 0 `stage0_factory_reset` before the root volume is mounted), recreating a
+/// clean blank `@var` with standard FHS directories while strictly preserving `/`, `/etc`,
+/// `etc_sha384`, `@home`, `@root`, and the ESP volume.
+pub async fn reset_local_root_var_subvols<H: HeadStore + 'static, P: PackStore + 'static>(
+    head_store: Rc<H>,
+    pack_store: Rc<P>,
+    active_root_uuid: Option<&str>,
+    clock: cowfs::CowFsClock,
+) -> Result<Vec<String>, Error> {
+    let heads = head_store.list_volumes().await.map_err(Error::from)?;
+    let mut to_reset = Vec::new();
+    for head in heads {
+        let vid = head.volume.0.as_str();
+        if vid == ESP_VOLUME_ID || active_root_uuid == Some(vid) {
+            continue;
+        }
+        let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+            .with_arena(ArenaConfig::fixed_32mib())
+            .with_defer_orphan_reap(true);
+        let Ok(fs) = CowFs::open(
+            Rc::clone(&head_store),
+            Rc::clone(&pack_store),
+            head.volume.clone(),
+            CowFsOpenMode::ReadOnly,
+            cfg,
+        )
+        .await
+        else {
+            continue;
+        };
+        let has_var = fs.has_subvol("@var");
+        let _ = fs.close_clean().await;
+        if has_var {
+            to_reset.push(head.volume);
+        }
+    }
+    let mut reset = Vec::new();
+    for vol in to_reset {
+        let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+            .with_arena(ArenaConfig::fixed_32mib());
+        let fs = Rc::new(
+            CowFs::open(
+                Rc::clone(&head_store),
+                Rc::clone(&pack_store),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                cfg,
+            )
+            .await
+            .map_err(Error::from)?,
+        );
+        let op_res: vfs::Result<()> = async {
+            if fs.has_subvol("@var") {
+                fs.delete_subvol("@var").await?;
+            }
+            crate::cowfs_bridge::ensure_amutable_subvols(&fs).await?;
+            fs.commit_tx_group().await?;
+            Ok(())
+        }
+        .await;
+        let close_res = fs.close_clean().await;
+        op_res.map_err(Error::from)?;
+        close_res.map_err(Error::from)?;
+        reset.push(vol.0);
+    }
+    Ok(reset)
+}
+
+async fn unlink_esp_credstore_host_key<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+) {
+    if esp.is_read_only() || esp.is_closed() {
+        return;
+    }
+    let root_cred = Cred::root();
+    if let Ok(os_dir) = esp.lookup(&root_cred, &esp.root(), "os").await
+        && let Ok(cs_dir) = esp.lookup(&root_cred, &os_dir.handle, "credstore").await
+        && esp
+            .unlink(&root_cred, &cs_dir.handle, "host.mlkem1024.key")
+            .await
+            .is_ok()
+    {
+        let _ = esp.commit_tx_group().await;
+    }
+}
+
 // ============================================================================
 // Stage 2 PID 1 `systemd-soft-reboot` Helpers
 // ============================================================================
@@ -3253,7 +3340,10 @@ impl Kernel {
             let _ = fs.close_clean().await;
         }
 
-        // 4. Delete local `os-cowfs` `var` / `FactoryReset=yes` volumes & snapshots from store.
+        // 4. Delete local `os-cowfs` `var` / `FactoryReset=yes` volumes & snapshots from store,
+        //    and reset `@var` subvolumes on any unmounted local root volumes (Stage 0 factory
+        //    reset runs before `root_cowfs` is mounted, so `@var` lives inside the closed local
+        //    `amutable-v1` root volume!).
         let mut cowfs_var_shredded = false;
         let clock: cowfs::CowFsClock = Rc::new(now_timespec);
         if let Some(ref js_store) = store_opt {
@@ -3267,6 +3357,16 @@ impl Kernel {
             if !deleted.is_empty() {
                 cowfs_var_shredded = true;
             }
+            let reset_subvols = reset_local_root_var_subvols(
+                Rc::clone(js_store),
+                Rc::clone(js_store),
+                active_root_uuid.as_deref(),
+                Rc::clone(&clock),
+            )
+            .await?;
+            if !reset_subvols.is_empty() {
+                cowfs_var_shredded = true;
+            }
         }
 
         // 5. If local root `CowFs` has a `@var` subvolume, delete & recreate a blank `@var`!
@@ -3276,7 +3376,7 @@ impl Kernel {
             && root_fs.list_subvols().iter().any(|(name, _)| name == "@var")
         {
             let _ = root_fs.delete_subvol("@var").await;
-            let _ = root_fs.create_subvol("@var", 0o755).await;
+            let _ = crate::cowfs_bridge::ensure_amutable_subvols(root_fs).await;
             let _ = root_fs.commit_tx_group().await;
             cowfs_var_shredded = true;
         }
@@ -3286,18 +3386,56 @@ impl Kernel {
         shred_and_wipe_dir_contents(&vfs, "/var", 0).await;
         // Also unlink early-boot host credstore private key on writable ESP if present, NEVER
         // touching `/boot/os-security-state.json` or `/boot/loader/boot-state.json`!
-        if let Some(ref esp) = esp_cowfs
-            && !esp_ro
-            && !esp.is_read_only()
-        {
-            let root_cred = Cred::root();
-            if let Ok(os_dir) = esp.lookup(&root_cred, &esp.root(), "os").await
-                && let Ok(cs_dir) = esp.lookup(&root_cred, &os_dir.handle, "credstore").await
+        if let Some(ref esp) = esp_cowfs {
+            if !esp_ro {
+                unlink_esp_credstore_host_key(esp).await;
+            }
+        } else if let Some(ref js_store) = store_opt {
+            let ro_cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                .with_arena(ArenaConfig::fixed_32mib())
+                .with_defer_orphan_reap(true);
+            let has_esp_key = if let Ok(ro_esp) = CowFs::open(
+                Rc::clone(js_store),
+                Rc::clone(js_store),
+                cowtree::VolumeId(ESP_VOLUME_ID.to_string()),
+                CowFsOpenMode::ReadOnly,
+                ro_cfg,
+            )
+            .await
             {
-                let _ = esp
-                    .unlink(&root_cred, &cs_dir.handle, "host.mlkem1024.key")
-                    .await;
-                let _ = esp.commit_tx_group().await;
+                let root_cred = Cred::root();
+                let found = matches!(
+                    ro_esp.lookup(&root_cred, &ro_esp.root(), "os").await,
+                    Ok(os_dir)
+                        if matches!(
+                            ro_esp.lookup(&root_cred, &os_dir.handle, "credstore").await,
+                            Ok(cs_dir)
+                                if ro_esp
+                                    .lookup(&root_cred, &cs_dir.handle, "host.mlkem1024.key")
+                                    .await
+                                    .is_ok()
+                        )
+                );
+                let _ = ro_esp.close_clean().await;
+                found
+            } else {
+                false
+            };
+            if has_esp_key {
+                let rw_cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                    .with_arena(ArenaConfig::fixed_32mib());
+                if let Ok(rw_esp) = CowFs::open(
+                    Rc::clone(js_store),
+                    Rc::clone(js_store),
+                    cowtree::VolumeId(ESP_VOLUME_ID.to_string()),
+                    CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                    rw_cfg,
+                )
+                .await
+                {
+                    unlink_esp_credstore_host_key(&rw_esp).await;
+                    let _ = rw_esp.close_clean().await;
+                }
             }
         }
 
@@ -6833,6 +6971,540 @@ mod tests {
             vfs.close(INIT, ctl_fd).await.unwrap();
             let _ = vfs.umount2(INIT, "/var", umount_flags::MNT_DETACH).await;
             let _ = dm_reg.remove_mapping(&rcred, "var").await;
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn boot_ctl_nextroot_session_ns_bridge_soft_reboot_check_remount_and_umount() {
+        let kernel = Kernel::new("boot-p5-r4-bridge", "inst-p5-r4-bridge").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let empty_refs: [Option<u32>; 0] = [];
+        let live_uki_sha = "11".repeat(48);
+        let live_initrd_sha = "22".repeat(48);
+
+        {
+            let mut rt = kernel.vfs_rt.borrow_mut();
+            rt.boot_stage = crate::boot_stage::BootStage::Stage2;
+            rt.boot_ctl.boot_state.next_attempt_id = 6;
+            let policy = test_locked_policy(
+                "local:os-v1.conf",
+                &live_uki_sha,
+                Some(&live_initrd_sha),
+                5,
+            );
+            rt.boot_policy.lock(policy).unwrap();
+        }
+
+        now_or_never(async {
+            let sys_ns = vfs.system_namespace();
+            let (sess_ns, _) = vfs.clone_namespace(&sys_ns);
+            assert_ne!(
+                sess_ns.borrow().id(),
+                sys_ns.borrow().id(),
+                "session namespace must be distinct from system namespace"
+            );
+
+            // Spawn a root (`uid == 0`) process and a non-root (`uid == 1000`) process inside
+            // the private cloned session namespace (`sess_ns`), mirroring desktop shells and
+            // `window.os.exec(..., { sudo: true })`.
+            let root_pid = 42u32;
+            let user_pid = 43u32;
+            vfs.spawn_process(
+                root_pid,
+                INIT,
+                Cred::root(),
+                Some(Rc::clone(&sess_ns)),
+                None,
+                None,
+            )
+            .unwrap();
+            let user_cred = Cred {
+                identity: vfs::Identity {
+                    id: 1000,
+                    group: 1000,
+                    groups: std::collections::BTreeSet::from([1000]),
+                },
+                umask: 0o022,
+                token: None,
+            };
+            vfs.spawn_process(
+                user_pid,
+                INIT,
+                user_cred,
+                Some(Rc::clone(&sess_ns)),
+                None,
+                None,
+            )
+            .unwrap();
+
+            // 1. Root process in `sess_ns` creates `/run/nextroot`.
+            vfs.mkdirat(root_pid, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, 0o755)
+                .await
+                .unwrap();
+
+            // 2. Non-root (`uid == 1000`) MUST NOT mount onto `/run/nextroot` (`EPERM`).
+            let unpriv_mnt = kernel
+                .sys_mount_core(
+                    user_pid,
+                    Some("tmpfs".into()),
+                    SOFT_REBOOT_NEXTROOT_PATH.into(),
+                    Some("tmpfs".into()),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(unpriv_mnt, Errno::EPERM);
+
+            // 3. Root in `sess_ns` mounts `tmpfs` on `/run/nextroot` via `sys_mount_core`.
+            kernel
+                .sys_mount_core(
+                    root_pid,
+                    Some("tmpfs-nextroot".into()),
+                    SOFT_REBOOT_NEXTROOT_PATH.into(),
+                    Some("tmpfs".into()),
+                    mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Verify BOTH `sess_ns` and `sys_ns` share the EXACT same `MountBacking`, `MountFlags`,
+            // and `source` label, and `INIT` sees `/run/nextroot` on a distinct device from `/run`!
+            let run_stat = vfs
+                .statat(INIT, StartAnchor::Root, "/run", false)
+                .await
+                .unwrap();
+            let sys_nr_stat = vfs
+                .statat(INIT, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, false)
+                .await
+                .unwrap();
+            let sess_nr_stat = vfs
+                .statat(root_pid, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, false)
+                .await
+                .unwrap();
+            assert_ne!(sys_nr_stat.dev, run_stat.dev);
+            assert_eq!(sys_nr_stat.dev, sess_nr_stat.dev);
+
+            {
+                let WalkResult::Found { pin: sys_pin, .. } = vfs
+                    .resolve_open(
+                        INIT,
+                        StartAnchor::Root,
+                        SOFT_REBOOT_NEXTROOT_PATH,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected /run/nextroot in sys_ns");
+                };
+                let WalkResult::Found { pin: sess_pin, .. } = vfs
+                    .resolve_open(
+                        root_pid,
+                        StartAnchor::Root,
+                        SOFT_REBOOT_NEXTROOT_PATH,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected /run/nextroot in sess_ns");
+                };
+                assert!(
+                    Rc::ptr_eq(sys_pin.backing(), sess_pin.backing()),
+                    "sess_ns and sys_ns /run/nextroot MUST share exact same MountBacking"
+                );
+                assert_eq!(sys_pin.flags(), sess_pin.flags());
+                let sys_src = sys_ns
+                    .borrow()
+                    .entry(sys_pin.id())
+                    .map(|e| e.source.clone());
+                let sess_src = sess_ns
+                    .borrow()
+                    .entry(sess_pin.id())
+                    .map(|e| e.source.clone());
+                assert_eq!(sys_src.as_deref(), Some("tmpfs-nextroot"));
+                assert_eq!(sess_src.as_deref(), Some("tmpfs-nextroot"));
+            }
+
+            // 4. Write preserved mountpoint directories, `/run/nextroot/usr/bin/init` (`\0asm`),
+            //    and a mismatched `/run/nextroot/usr/lib/os-kernel.json` FROM `root_pid` (`sess_ns`).
+            for dir in SOFT_REBOOT_PRESERVE_MOUNTS
+                .iter()
+                .copied()
+                .chain(["/usr", "/usr/bin", "/usr/lib"])
+            {
+                let p = format!("{SOFT_REBOOT_NEXTROOT_PATH}{dir}");
+                vfs.mkdirat(root_pid, StartAnchor::Root, &p, 0o755)
+                    .await
+                    .unwrap();
+            }
+            let init_fd = vfs
+                .openat(
+                    root_pid,
+                    StartAnchor::Root,
+                    "/run/nextroot/usr/bin/init",
+                    abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
+                    0o755,
+                )
+                .await
+                .unwrap();
+            vfs.write(root_pid, init_fd, WASM_STUB).await.unwrap();
+            vfs.close(root_pid, init_fd).await.unwrap();
+
+            let bad_desc = abi::boot::default_uki_descriptor(
+                "9.9-mismatch",
+                &"0".repeat(96),
+                EMPTY_SHA384,
+                None,
+                None,
+            );
+            let bad_desc_bytes = serde_json::to_vec(&bad_desc).unwrap();
+            let kdesc_fd = vfs
+                .openat(
+                    root_pid,
+                    StartAnchor::Root,
+                    "/run/nextroot/usr/lib/os-kernel.json",
+                    abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            vfs.write(root_pid, kdesc_fd, &bad_desc_bytes).await.unwrap();
+            vfs.close(root_pid, kdesc_fd).await.unwrap();
+
+            // 5. `BOOT_IOC_SOFT_REBOOT_CHECK` observes the distinct mounted `/run/nextroot` and
+            //    fails fast with `eligible == false, kernel_match == false` (NOT missing mount!),
+            //    and `BOOT_IOC_SOFT_REBOOT_PREPARE` fails closed with `Errno::EXDEV`!
+            let ctl_fd = vfs
+                .openat(root_pid, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let chk_val = kernel
+                .eval_ioctl(
+                    &vfs,
+                    root_pid,
+                    false,
+                    ctl_fd,
+                    BOOT_IOC_SOFT_REBOOT_CHECK,
+                    json!({}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap();
+            let chk: BootSoftRebootCheckResp = serde_json::from_value(chk_val).unwrap();
+            assert!(!chk.eligible);
+            assert!(
+                !chk.kernel_match,
+                "expected kernel_match == false, got {chk:?}"
+            );
+            let reason = chk.reason.as_deref().unwrap_or("");
+            assert!(
+                !reason.contains("distinct mounted filesystem"),
+                "must reach os-kernel.json check rather than failing mount check: {reason:?}"
+            );
+
+            let prep_err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    root_pid,
+                    false,
+                    ctl_fd,
+                    BOOT_IOC_SOFT_REBOOT_PREPARE,
+                    json!({ "use_existing_nextroot": true }),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(prep_err.errno, Errno::EXDEV);
+            vfs.close(root_pid, ctl_fd).await.unwrap();
+
+            // 6. Symmetric `MS_REMOUNT` on both namespaces + atomic `sys_ns` rollback on `EBUSY`.
+            let hold_fd = vfs
+                .openat(
+                    root_pid,
+                    StartAnchor::Root,
+                    "/run/nextroot/hold.txt",
+                    abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                    0o600,
+                )
+                .await
+                .unwrap();
+            let busy_remount = kernel
+                .sys_mount_core(
+                    root_pid,
+                    None,
+                    SOFT_REBOOT_NEXTROOT_PATH.into(),
+                    None,
+                    mount_flags::MS_REMOUNT | mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(busy_remount, Errno::EBUSY);
+            {
+                let WalkResult::Found { pin: sys_pin, .. } = vfs
+                    .resolve_open(
+                        INIT,
+                        StartAnchor::Root,
+                        SOFT_REBOOT_NEXTROOT_PATH,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected /run/nextroot in sys_ns");
+                };
+                assert!(
+                    !sys_pin.effective_rdonly(),
+                    "failed MS_REMOUNT on sess_ns must roll back sys_ns flags to rw"
+                );
+            }
+            vfs.close(root_pid, hold_fd).await.unwrap();
+
+            kernel
+                .sys_mount_core(
+                    root_pid,
+                    None,
+                    SOFT_REBOOT_NEXTROOT_PATH.into(),
+                    None,
+                    mount_flags::MS_REMOUNT | mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let WalkResult::Found { pin: sys_pin, .. } = vfs
+                    .resolve_open(
+                        INIT,
+                        StartAnchor::Root,
+                        SOFT_REBOOT_NEXTROOT_PATH,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected /run/nextroot in sys_ns");
+                };
+                let WalkResult::Found { pin: sess_pin, .. } = vfs
+                    .resolve_open(
+                        root_pid,
+                        StartAnchor::Root,
+                        SOFT_REBOOT_NEXTROOT_PATH,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected /run/nextroot in sess_ns");
+                };
+                assert!(sys_pin.effective_rdonly());
+                assert!(sess_pin.effective_rdonly());
+            }
+            kernel
+                .sys_mount_core(
+                    root_pid,
+                    None,
+                    SOFT_REBOOT_NEXTROOT_PATH.into(),
+                    None,
+                    mount_flags::MS_REMOUNT | mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // 7. Nested `/run/nextroot/sub` bridge mount & unmount.
+            vfs.mkdirat(root_pid, StartAnchor::Root, "/run/nextroot/sub", 0o755)
+                .await
+                .unwrap();
+            kernel
+                .sys_mount_core(
+                    root_pid,
+                    Some("tmpfs-sub".into()),
+                    "/run/nextroot/sub".into(),
+                    Some("tmpfs".into()),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let sub_sys_stat = vfs
+                .statat(INIT, StartAnchor::Root, "/run/nextroot/sub", false)
+                .await
+                .unwrap();
+            assert_ne!(sub_sys_stat.dev, sys_nr_stat.dev);
+            // Non-root MUST NOT umount `/run/nextroot/sub` or `/run/nextroot` (`EPERM`).
+            assert_eq!(
+                kernel
+                    .sys_umount_core(user_pid, "/run/nextroot/sub".into(), 0)
+                    .await
+                    .unwrap_err(),
+                Errno::EPERM
+            );
+            assert_eq!(
+                kernel
+                    .sys_umount_core(user_pid, SOFT_REBOOT_NEXTROOT_PATH.into(), 0)
+                    .await
+                    .unwrap_err(),
+                Errno::EPERM
+            );
+            // Unmount `/run/nextroot/sub` cleanly from BOTH namespaces.
+            kernel
+                .sys_umount_core(root_pid, "/run/nextroot/sub".into(), 0)
+                .await
+                .unwrap();
+            let sub_sys_after = vfs
+                .statat(INIT, StartAnchor::Root, "/run/nextroot/sub", false)
+                .await
+                .unwrap();
+            assert_eq!(sub_sys_after.dev, sys_nr_stat.dev);
+            vfs.unlinkat(root_pid, StartAnchor::Root, "/run/nextroot/sub", true)
+                .await
+                .unwrap();
+
+            // 8. Root `umount /run/nextroot` unmounts from BOTH `sess_ns` and `sys_ns` so
+            //    `rmdir /run/nextroot` leaves `sys_ns` completely clean!
+            kernel
+                .sys_umount_core(root_pid, SOFT_REBOOT_NEXTROOT_PATH.into(), 0)
+                .await
+                .unwrap();
+            let sys_after_umount = vfs
+                .statat(INIT, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, false)
+                .await
+                .unwrap();
+            let sess_after_umount = vfs
+                .statat(root_pid, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, false)
+                .await
+                .unwrap();
+            assert_eq!(sys_after_umount.dev, run_stat.dev);
+            assert_eq!(sess_after_umount.dev, run_stat.dev);
+
+            vfs.unlinkat(root_pid, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                vfs.statat(INIT, StartAnchor::Root, SOFT_REBOOT_NEXTROOT_PATH, false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn boot_ctl_reset_local_root_var_subvols_purges_var_preserving_amutable_etc() {
+        now_or_never(async {
+            let head_store = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack_store = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let clock: cowfs::CowFsClock = Rc::new(now_timespec);
+            let vol_id = cowtree::VolumeId("os-root-stage0-reset-test".to_string());
+
+            // 1. Provision an `amutable-v1` root volume with `@var` and write a sentinel inside `@var`.
+            {
+                CowFs::format_volume(
+                    &*head_store,
+                    &*pack_store,
+                    vol_id.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now_timespec(),
+                )
+                .await
+                .unwrap();
+                let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                    .with_arena(ArenaConfig::fixed_32mib());
+                let fs = Rc::new(
+                    CowFs::open(
+                        Rc::clone(&head_store),
+                        Rc::clone(&pack_store),
+                        vol_id.clone(),
+                        CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                        cfg,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                crate::local_accounts::seed_fresh_cowfs_root(&*fs)
+                    .await
+                    .unwrap();
+                crate::cowfs_bridge::stamp_amutable_root_layout(&fs)
+                    .await
+                    .unwrap();
+                crate::cowfs_bridge::ensure_amutable_subvols(&fs)
+                    .await
+                    .unwrap();
+
+                let var_view = fs.open_subvol_view("@var").unwrap();
+                let cred = Cred::root();
+                let mut opts = OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                let (_, open) = var_view
+                    .create(&cred, &var_view.root(), "p5-reset-sentinel", 0o600, &opts)
+                    .await
+                    .unwrap();
+                var_view
+                    .write_at(&open, b"secret-var-data", WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                var_view.release(&open).await.unwrap();
+                drop(var_view);
+
+                fs.commit_tx_group().await.unwrap();
+                fs.close_clean().await.unwrap();
+            }
+
+            // 2. Simulate Stage 0 factory reset (`active_root_uuid = None`)!
+            let reset_vols = reset_local_root_var_subvols(
+                Rc::clone(&head_store),
+                Rc::clone(&pack_store),
+                None,
+                Rc::clone(&clock),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reset_vols, vec!["os-root-stage0-reset-test".to_string()]);
+
+            // 3. Re-open the root volume: `amutable-v1` `/etc` digest is 100% intact, `@var`
+            //    exists with clean FHS subdirs, and `p5-reset-sentinel` is GONE!
+            {
+                let cfg = CowFsConfig::local_browser(Rc::clone(&clock))
+                    .with_arena(ArenaConfig::fixed_32mib());
+                let fs = Rc::new(
+                    CowFs::open(
+                        Rc::clone(&head_store),
+                        Rc::clone(&pack_store),
+                        vol_id,
+                        CowFsOpenMode::ReadOnly,
+                        cfg,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                crate::cowfs_bridge::verify_amutable_root_layout(&fs)
+                    .await
+                    .expect("amutable-v1 /etc digest must survive @var factory reset");
+                assert!(fs.has_subvol("@var"));
+                let var_view = fs.open_subvol_view("@var").unwrap();
+                let cred = Cred::root();
+                assert_eq!(
+                    var_view
+                        .lookup(&cred, &var_view.root(), "p5-reset-sentinel")
+                        .await
+                        .unwrap_err(),
+                    Errno::ENOENT,
+                    "sentinel inside @var must not survive Stage 0 factory reset"
+                );
+                var_view
+                    .lookup(&cred, &var_view.root(), "lib")
+                    .await
+                    .expect("fresh blank @var must seed standard FHS /lib dir");
+                drop(var_view);
+                fs.close_clean().await.unwrap();
+            }
         })
         .expect("future ready");
     }

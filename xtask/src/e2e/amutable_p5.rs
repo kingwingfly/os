@@ -208,9 +208,13 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         sudo.clone(),
     )?;
 
-    // Verify read-only runtime mirrors exist.
+    // Verify read-only runtime mirrors exist and snapshot security-state floor for Step 6.
     exec_cmd_ok(page, &["cat", "/run/os/boot-attempt.json"], ExecOpts::default())?;
-    exec_cmd_ok(page, &["cat", "/run/os/security-state.json"], ExecOpts::default())?;
+    let pre_sec_raw =
+        exec_cmd_ok(page, &["cat", "/run/os/security-state.json"], ExecOpts::default())?.stdout;
+    let pre_sec = parse_json(&pre_sec_raw, "pre-reset /run/os/security-state.json")?;
+    let pre_min_release_seq = pre_sec["min_release_seq"].as_u64().unwrap_or(0);
+    let pre_trust_epoch = pre_sec["trust_epoch"].as_u64().unwrap_or(0);
 
     // -----------------------------------------------------------------------
     // 2. PQC-sealed `systemd-creds` (ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM):
@@ -492,19 +496,40 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         format!("staged BLS entry must use valid cowfs:UUID root target: {staged_bls:?}"),
     )?;
 
-    // Vacuum retains active + >=1 blessed fallback >= min_release_seq even with --keep 0.
-    let vac_raw = exec_cmd_ok(
+    // Vacuum retains active + >=1 blessed fallback >= min_release_seq even with --keep 0
+    // (dry-run verifies --keep=0 retention invariant without pruning the newly staged
+    // unblessed `p5os-4.0.conf` entry before Step 6 inspects it in Stage 0; real `--keep=1`
+    // then runs live vacuum while keeping both `os-local.conf` and `p5os-4.0.conf`).
+    let vac0_raw = exec_cmd_ok(
         page,
-        &["updatectl", "vacuum", "--keep=0", "--json=short"],
+        &["updatectl", "vacuum", "--keep=0", "--dry-run", "--json=short"],
         sudo.clone(),
     )?
     .stdout;
-    let vac_doc = parse_json(&vac_raw, "updatectl vacuum")?;
+    let vac0_doc = parse_json(&vac0_raw, "updatectl vacuum --keep=0 --dry-run")?;
     ensure(
-        vac_doc["protected_entries"]
+        vac0_doc["protected_entries"]
             .as_array()
             .is_some_and(|a| !a.is_empty()),
-        format!("vacuum must retain active/fallback entries: {vac_doc}"),
+        format!("vacuum --keep=0 must retain active/fallback entries: {vac0_doc}"),
+    )?;
+    let vac1_raw = exec_cmd_ok(
+        page,
+        &["updatectl", "vacuum", "--keep=1", "--json=short"],
+        sudo.clone(),
+    )?
+    .stdout;
+    let vac1_doc = parse_json(&vac1_raw, "updatectl vacuum --keep=1")?;
+    ensure(
+        vac1_doc["protected_entries"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 2),
+        format!("vacuum --keep=1 must retain active + staged entry: {vac1_doc}"),
+    )?;
+    exec_cmd_ok(
+        page,
+        &["test", "-f", "/boot/loader/entries/p5os-4.0.conf"],
+        ExecOpts::default(),
     )?;
 
     // When running against live Wrangler Worker, authenticate as root first and verify
@@ -558,7 +583,7 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         None,
     ))
     .map_err(|e| fail(format!("serialize mismatch kernel descriptor: {e}")))?;
-    exec_sh(
+    let stage_nr = exec_sh(
         page,
         "mkdir -p /run/nextroot && \
          mount -t tmpfs tmpfs /run/nextroot && \
@@ -566,6 +591,11 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
                   /run/nextroot/boot /run/nextroot/var /run/nextroot/home /run/nextroot/tmp \
                   /run/nextroot/usr/bin /run/nextroot/usr/lib",
         sudo.clone(),
+    )?;
+    ensure_eq(
+        stage_nr.status,
+        0,
+        &format!("stage /run/nextroot tmpfs mount failed: stderr={:?}", stage_nr.stderr),
     )?;
     page_put(
         page,
@@ -584,9 +614,18 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         true,
     )?;
     let mismatch_res = exec_cmd(page, &["systemctl", "soft-reboot"], sudo.clone())?;
-    let _ = exec_sh(page, "umount /run/nextroot && rmdir /run/nextroot", sudo.clone());
+    let cleanup_nr = exec_sh(page, "umount /run/nextroot && rmdir /run/nextroot", sudo.clone())?;
+    ensure_eq(
+        cleanup_nr.status,
+        0,
+        &format!(
+            "cleanup umount/rmdir /run/nextroot failed: stderr={:?}",
+            cleanup_nr.stderr
+        ),
+    )?;
     ensure(
         mismatch_res.status != 0
+            && !mismatch_res.stderr.contains("distinct mounted filesystem")
             && (mismatch_res.stderr.contains("EXDEV")
                 || mismatch_res.stderr.contains("kernel_match=false")
                 || mismatch_res.stderr.contains("mismatch")),
@@ -620,8 +659,19 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
     //    execute reset -> verify /var sentinel is purged while security state survives!
     // -----------------------------------------------------------------------
     let sentinel_path = format!("/var/p5-reset-sentinel-{}", unique_suffix());
-    exec_sh(page, &format!("printf 'secret-var-data' > '{sentinel_path}'"), sudo.clone())?;
+    let seed_sentinel = exec_sh(
+        page,
+        &format!("printf 'secret-var-data' > '{sentinel_path}' && test -f '{sentinel_path}'"),
+        sudo.clone(),
+    )?;
+    ensure_eq(
+        seed_sentinel.status,
+        0,
+        &format!("seed /var sentinel failed: stderr={:?}", seed_sentinel.stderr),
+    )?;
 
+    // Cleanly commit & close ESP, `/var` (`@var`), and root CowFS before navigating to Stage 0.
+    page.evaluate_async("window.os.closeCleanRoot()")?;
     page.navigate(&format!("{url}/?boot_menu=1"))?;
     wait_visible(page, "[data-stage0-factory-reset]")?;
     wait_visible(page, "[data-stage0-attempt-status]")?;
@@ -685,6 +735,27 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
     ensure(
         sentinel_check.status != 0,
         format!("local /var sentinel '{sentinel_path}' must not survive cryptographic factory reset"),
+    )?;
+    let cred_check = exec_cmd(
+        page,
+        &["test", "-e", "/var/lib/credstore.encrypted/p5-cred.service.api-key.cred"],
+        sudo.clone(),
+    )?;
+    ensure(
+        cred_check.status != 0,
+        "sealed credential under /var/lib/credstore.encrypted must not survive factory reset",
+    )?;
+
+    let post_sec_raw =
+        exec_cmd_ok(page, &["cat", "/run/os/security-state.json"], ExecOpts::default())?.stdout;
+    let post_sec = parse_json(&post_sec_raw, "post-reset /run/os/security-state.json")?;
+    let post_min_release_seq = post_sec["min_release_seq"].as_u64().unwrap_or(0);
+    let post_trust_epoch = post_sec["trust_epoch"].as_u64().unwrap_or(0);
+    ensure(
+        post_min_release_seq >= pre_min_release_seq && post_trust_epoch >= pre_trust_epoch,
+        format!(
+            "out-of-/var security-state must survive factory reset monotonically: before=({pre_min_release_seq},{pre_trust_epoch}) after=({post_min_release_seq},{post_trust_epoch})"
+        ),
     )?;
 
     let post_reset_status_raw =
