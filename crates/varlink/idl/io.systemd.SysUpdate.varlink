@@ -1,0 +1,69 @@
+# Quarry-style atomic A/B pull updater with dual PQC (ML-DSA-87 + SLH-DSA-SHA2-256s)
+# verification and offline metadata TTL enforcement (/run/systemd/io.systemd.SysUpdate).
+interface io.systemd.SysUpdate
+
+# Post-update reboot handoff mode.
+type RebootMode (none, soft_reboot, reboot)
+
+# Single updateable A/B component or DDI entry.
+type UpdateComponent (
+  name: string,
+  installed_version: ?string,
+  available_version: ?string,
+  release_seq: int,
+  verified: bool,
+  active: bool
+)
+
+# Result of checking an update feed with strict metadata freshness enforcement.
+type UpdateCheckResult (
+  source: string,
+  update_available: bool,
+  current_version: ?string,
+  target_version: ?string,
+  target_release_seq: int,
+  metadata_expires_at: int
+)
+
+# Result of staging and applying an A/B update.
+type UpdateApplyResult (
+  updated: bool,
+  staged_entry: ?string,
+  release_seq: int,
+  tries_registered: int,
+  pcrlock_updated: bool,
+  reboot_mode: RebootMode
+)
+
+# Summary of pruned and retained A/B slots after vacuum.
+type VacuumResult (
+  removed_entries: []string,
+  retained_entries: []string,
+  reclaimed_bytes: int
+)
+
+# List installed and available A/B update components plus cache freshness status.
+method List(source: ?string) -> (components: []UpdateComponent, cache_fresh: bool)
+
+# Check for newer verified updates; fails closed on expired or stale metadata.
+method Check(source: ?string) -> (result: UpdateCheckResult)
+
+# Verify dual PQC signatures, stage into an A/B vpick slot, and register boot tries.
+method Update(source: ?string, entry: ?string, reboot_mode: ?RebootMode) -> (
+  result: UpdateApplyResult
+)
+
+# Prune old or bad A/B slots while retaining active and blessed fallback entries.
+method Vacuum(keep: ?int) -> (result: VacuumResult)
+
+# Offline or feed metadata cache has expired (freeze-attack protection).
+error MetadataExpired (expires_at: int)
+
+# Dual PQC signature verification failed.
+error VerificationFailed (message: string)
+
+# Candidate update violated min_release_seq anti-rollback floor.
+error RollbackRejected (candidate_seq: int, min_release_seq: int)
+
+# Generic systemd control-plane error.
+error Error (code: string, message: string)
