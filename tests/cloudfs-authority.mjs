@@ -29,6 +29,14 @@ const TEST_BROWSER_PLACEMENT = JSON.stringify({
 function makeWorkerConfig(name, { adminPassword = randomUUID(), extraExports = {}, extraEnv = {}, assetsHandler } = {}) {
   const machineImport = extraExports.Machine ? ', Machine as M' : '';
   const machineExport = extraExports.Machine ? 'export { M as Machine };' : '';
+  const storageImport = extraExports.StorageVolume ? ', StorageVolume as StorageService' : '';
+  const storageExport = extraExports.StorageVolume ? `
+                export class StorageVolume extends DurableObject {
+                  constructor(ctx, env) { super(ctx, env); this.service = new StorageService(ctx, env); }
+                  fetch(request) { return this.service.fetch(request); }
+                  alarm() { return this.service.alarm(); }
+                  async triggerAlarm() { await this.service.alarm(); }
+                }` : '';
   return {
     port: 0,
     unsafeInspectDurableObjects: true,
@@ -45,9 +53,10 @@ function makeWorkerConfig(name, { adminPassword = randomUUID(), extraExports = {
               type: 'esm',
               contents: `
                 import { DurableObject } from 'cloudflare:workers';
-                import { OsAuthority as Service${machineImport} } from './index.js';
+                import { OsAuthority as Service${machineImport}${storageImport} } from './index.js';
                 export { default } from './index.js';
                 ${machineExport}
+                ${storageExport}
                 export class OsAuthority extends DurableObject {
                   constructor(ctx, env) { super(ctx, env); this.service = new Service(ctx, env); }
                   fetch(request) { return this.service.fetch(request); }
@@ -71,6 +80,7 @@ function makeWorkerConfig(name, { adminPassword = randomUUID(), extraExports = {
           SESSION_SECRET: { type: 'text', value: randomUUID() },
           REGISTRATION_MODE: { type: 'text', value: 'open' },
           MAX_ORGS_PER_USER: { type: 'text', value: '16' },
+          OFFLINE_METADATA_TTL_SECS: { type: 'text', value: '86400' },
           ASSETS: {
             type: 'fetcher',
             handler: assetsHandler || (() => new Response('{}', { headers: { 'Content-Type': 'application/json' } })),
@@ -1091,4 +1101,257 @@ test('R9-R1 / R8-H1: POST /api/cloud/catalog/verify-backing pre-body HTTP gate a
     });
     assert.equal(res.status, 403, `R9-R1 (${label}) must fail pre-body with 403 before JSON parse: ${res.text}`);
   }
+});
+
+test('Phase 5 (#136): POST /api/volumes/factory-reset purges wraps, keyrings, snapshots, and pins atomically', async t => {
+  const workerName = 'p5-factory-reset-test';
+  const mf = new Miniflare(makeWorkerConfig(workerName, {
+    extraExports: {
+      Machine: { type: 'durable-object', storage: 'sqlite' },
+      StorageVolume: { type: 'durable-object', storage: 'sqlite' },
+    },
+    extraEnv: {
+      MACHINE: { type: 'durable-object', worker: workerName, exportName: 'Machine' },
+      STORAGE: { type: 'durable-object', worker: workerName, exportName: 'StorageVolume' },
+    },
+  }));
+  t.after(() => mf.dispose());
+
+  const authorityNs = await mf.getDurableObjectNamespace('AUTHORITY');
+  const authority = authorityNs.get(authorityNs.idFromName('filesystem'));
+  await authority.fetch('https://authority/api/sys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '22' },
+    body: '{"calls":["getcreds"]}',
+  });
+  const authSql = await mf.unsafeGetDurableObjectStorage(workerName, 'OsAuthority', { name: 'filesystem' });
+  const now = Math.floor(Date.now() / 1000);
+  const expires = now + 600;
+  const sessionToken = randomBytes(32).toString('hex');
+  const sessionKey = createHash('sha384').update(sessionToken).digest('base64url');
+  await authSql.exec(
+    'INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, ?)',
+    sessionKey, 0, expires, expires,
+  );
+  const cookie = `os_session=${sessionToken}`;
+  const instId = `inst-p5-reset-${randomUUID()}`;
+  const hostProof = randomBytes(32).toString('hex');
+  const attachRes = await mf.dispatchFetch(`${ORIGIN}/api/service-auth`, {
+    method: 'POST',
+    headers: { Origin: ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      attach_instance: { instance: { instance: instId, host: 'p5-reset' }, host_proof: hostProof },
+    }),
+  });
+  assert.equal(attachRes.status, 200, await attachRes.text());
+
+  const token = randomBytes(32).toString('hex');
+  const tokenHash = createHash('sha384').update(token).digest('base64url');
+  const placement = JSON.stringify({
+    kind: 'browser',
+    instance_id: instId,
+    cgroup: '/',
+    scope: { cloud_fs: true, volumes: true, volume_ids: [], volumes_ro: false },
+    pin_provenance_v2: true,
+  });
+  await authSql.exec(
+    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
+    tokenHash, `session.${sessionKey}`, 0, 0, 0, '[0]', 18, now, `session.${sessionKey}`, expires, placement,
+  );
+
+  const volId = 'vol-var-reset';
+  const authHeaders = {
+    'X-Process-Token': token,
+    'X-OS-Instance': instId,
+  };
+
+  // Bootstrap StorageVolume DO via FormatVersion RPC and discover exact tenant ID.
+  const fmtRes = await edgePostJson(
+    mf,
+    '/api/volumes/rpc',
+    { version: 2, volume: volId, call: { op: 'format_version' } },
+    authHeaders,
+  );
+  assert.equal(fmtRes.status, 200, JSON.stringify(fmtRes));
+  const tenant = fmtRes.body?.version?.tenant;
+  assert.equal(typeof tenant, 'string');
+  assert.ok(tenant.length > 0);
+
+  // Seed encrypted volume head, wraps, keyring, snapshots, pins, receipt, and pack owner.
+  const storageSql = await mf.unsafeGetDurableObjectStorage(workerName, 'StorageVolume', {
+    name: `tenant:${tenant}`,
+  });
+  const rootHex = '11'.repeat(48);
+  const linHex = '22'.repeat(16);
+  const packHex = '33'.repeat(48);
+  const kid1 = 'a'.repeat(96);
+  const kid2 = 'b'.repeat(96);
+  const granterKid = 'c'.repeat(96);
+  await storageSql.exec(
+    'INSERT INTO volumes(volume,format_version,incarnation,fence,epoch,root,parent_volume,ephemeral,modified,updated_at) VALUES(?,2,1,1,1,?,NULL,0,1,?)',
+    volId, rootHex, now,
+  );
+  await storageSql.exec(
+    "INSERT INTO volume_encryption(volume_id,mode,origin_lineage_id,key_epoch,min_write_epoch,rekey_required,ancestor_lineages_json,wraps_initialized,active_wrap_lineage,active_wrap_epoch) VALUES(?,'encrypted',?,1,1,0,'[]',1,?,1)",
+    volId, linHex, linHex,
+  );
+  await storageSql.exec(
+    'INSERT INTO volume_dek_wraps(volume_id,origin_lineage_id,key_epoch,recipient_kid_hex,granter_kid_hex,wrap_json,pending_rotation_handoff) VALUES(?,?,1,?,?,?,0)',
+    volId, linHex, kid1, granterKid, '{}',
+  );
+  await storageSql.exec(
+    'INSERT INTO volume_dek_wraps(volume_id,origin_lineage_id,key_epoch,recipient_kid_hex,granter_kid_hex,wrap_json,pending_rotation_handoff) VALUES(?,?,1,?,?,?,0)',
+    volId, linHex, kid2, granterKid, '{}',
+  );
+  await storageSql.exec(
+    'INSERT INTO volume_keyrings(volume_id,origin_lineage_id,key_epoch,sealed_keyring) VALUES(?,?,1,?)',
+    volId, linHex, 'AAAA',
+  );
+  await storageSql.exec(
+    "INSERT INTO volume_dek_request_receipts(request_id,volume_id,volume_incarnation,origin_lineage_id,key_epoch,recipient_kid_hex,granter_kid_hex,dek_commit_b64,wrap_sha384_hex,status,attempt_seq,installed_at) VALUES('req-p5',?,1,?,1,?,?,?,'','installed',1,?)",
+    volId, linHex, kid2, granterKid, 'commit', now,
+  );
+  await storageSql.exec(
+    "INSERT INTO snapshots(volume,name,root,epoch,created_at) VALUES(?,'snap-a',?,1,?)",
+    volId, rootHex, now,
+  );
+  await storageSql.exec(
+    "INSERT INTO snapshots(volume,name,root,epoch,created_at) VALUES(?,'snap-b',?,1,?)",
+    volId, rootHex, now,
+  );
+  await storageSql.exec(
+    "INSERT INTO ro_pins(pin_id,volume,owner,root,expires) VALUES('pin-1',?,'reader',?,?)",
+    volId, rootHex, now + 120,
+  );
+  await storageSql.exec(
+    'INSERT INTO grace_pins(volume,root,expires) VALUES(?,?,?)',
+    volId, rootHex, now + 600,
+  );
+  await storageSql.exec(
+    "INSERT INTO packs(pack_id,size,entry_count,status,etag,created_at,retain_until,owner_volume) VALUES(?,64,1,'sealed','e',?,0,?)",
+    packHex, now, volId,
+  );
+
+  // Wrong confirmation string MUST fail closed with 400 (EINVAL).
+  const badConfirm = await edgePostRaw(
+    mf,
+    '/api/volumes/factory-reset',
+    JSON.stringify({ volume_id: volId, confirm: 'NOPE', force_evict_readers: true }),
+    authHeaders,
+  );
+  assert.equal(badConfirm.status, 400, badConfirm.text);
+
+  // Active reader pin without force_evict_readers MUST fail with 409 (EBUSY).
+  const busyRes = await edgePostRaw(
+    mf,
+    '/api/volumes/factory-reset',
+    JSON.stringify({ volume_id: volId, confirm: 'FACTORY-RESET', force_evict_readers: false }),
+    authHeaders,
+  );
+  assert.equal(busyRes.status, 409, busyRes.text);
+
+  // Valid factory-reset purges all wraps, keyrings, snapshots, pins, receipts, and clears pack ownership!
+  const resetRes = await edgePostJson(
+    mf,
+    '/api/volumes/factory-reset',
+    { volume_id: volId, tenant, confirm: 'FACTORY-RESET', force_evict_readers: true },
+    authHeaders,
+  );
+  assert.equal(resetRes.status, 200, JSON.stringify(resetRes));
+  assert.equal(resetRes.body.ok, true);
+  assert.equal(resetRes.body.tenant, tenant);
+  assert.equal(resetRes.body.volume_id, volId);
+  assert.equal(resetRes.body.purged_wraps, 2);
+  assert.equal(resetRes.body.purged_snapshots, 2);
+  assert.equal(resetRes.body.purged_keyrings, 1);
+  assert.ok(Number.isInteger(resetRes.body.new_incarnation) && resetRes.body.new_incarnation >= 2);
+  assert.equal(resetRes.body.new_origin_lineage_id, null);
+
+  for (const [table, col] of [
+    ['volume_dek_wraps', 'volume_id'],
+    ['volume_keyrings', 'volume_id'],
+    ['volume_dek_request_receipts', 'volume_id'],
+    ['volume_encryption', 'volume_id'],
+    ['snapshots', 'volume'],
+    ['ro_pins', 'volume'],
+    ['grace_pins', 'volume'],
+    ['volumes', 'volume'],
+  ]) {
+    const cnt = (await storageSql.exec(`SELECT count(*) AS n FROM ${table} WHERE ${col} = ?`, volId))[0].n;
+    assert.equal(cnt, 0, `expected 0 remaining rows in ${table} after factory-reset`);
+  }
+  const ownerRow = (await storageSql.exec('SELECT owner_volume FROM packs WHERE pack_id = ?', packHex))[0];
+  assert.equal(ownerRow.owner_volume, '');
+});
+
+test('Phase 5 (#136): GET /api/cloud/catalog returns feed envelope with OFFLINE_METADATA_TTL_SECS and fails closed (503) on invalid TTL', async t => {
+  const mf = new Miniflare(makeWorkerConfig('p5-catalog-feed-ok', {
+    extraExports: { Machine: { type: 'durable-object', storage: 'sqlite' } },
+    extraEnv: {
+      MACHINE: { type: 'durable-object', worker: 'p5-catalog-feed-ok', exportName: 'Machine' },
+      OFFLINE_METADATA_TTL_SECS: { type: 'text', value: '7200' },
+    },
+  }));
+  t.after(() => mf.dispose());
+
+  const authorityNs = await mf.getDurableObjectNamespace('AUTHORITY');
+  const authority = authorityNs.get(authorityNs.idFromName('filesystem'));
+  await authority.fetch('https://authority/api/sys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '22' },
+    body: '{"calls":["getcreds"]}',
+  });
+  const sql = await mf.unsafeGetDurableObjectStorage('p5-catalog-feed-ok', 'OsAuthority', { name: 'filesystem' });
+  const now = Math.floor(Date.now() / 1000);
+  await seedNamedCloudfsClaim(sql);
+  const cred = await mintServiceCred(mf, sql, 0, now + 600);
+  const headers = {
+    'X-Process-Token': cred.token,
+    'X-OS-Instance': cred.instanceId,
+  };
+
+  const catRes = await mf.dispatchFetch(`${ORIGIN}/api/cloud/catalog`, { headers });
+  assert.equal(catRes.status, 200);
+  const catBody = await catRes.json();
+  assert.ok(Array.isArray(catBody.items));
+  assert.equal(catBody.feed.schema_version, 1);
+  assert.equal(catBody.feed.metadata_ttl_secs, 7200);
+  assert.equal(catBody.feed.expires_at, catBody.feed.generated_at + 7200);
+  assert.equal(catBody.feed.min_release_seq, 0);
+  assert.equal(catBody.feed.trust_epoch, 0);
+  assert.equal(catBody.feed.trust_sha384, null);
+
+  const orgCatRes = await mf.dispatchFetch(`${ORIGIN}/api/cloud/orgs/${TEST_ORG_SLUG}/catalog`, { headers });
+  assert.equal(orgCatRes.status, 200);
+  const orgCatBody = await orgCatRes.json();
+  assert.ok(Array.isArray(orgCatBody.items));
+  assert.equal(orgCatBody.feed.schema_version, 1);
+  assert.equal(orgCatBody.feed.metadata_ttl_secs, 7200);
+
+  // Invalid OFFLINE_METADATA_TTL_SECS=0 MUST fail closed with HTTP 503!
+  const mfBad = new Miniflare(makeWorkerConfig('p5-catalog-feed-bad-ttl', {
+    extraExports: { Machine: { type: 'durable-object', storage: 'sqlite' } },
+    extraEnv: {
+      MACHINE: { type: 'durable-object', worker: 'p5-catalog-feed-bad-ttl', exportName: 'Machine' },
+      OFFLINE_METADATA_TTL_SECS: { type: 'text', value: '0' },
+    },
+  }));
+  t.after(() => mfBad.dispose());
+
+  const badNs = await mfBad.getDurableObjectNamespace('AUTHORITY');
+  const badAuth = badNs.get(badNs.idFromName('filesystem'));
+  await badAuth.fetch('https://authority/api/sys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '22' },
+    body: '{"calls":["getcreds"]}',
+  });
+  const badSql = await mfBad.unsafeGetDurableObjectStorage('p5-catalog-feed-bad-ttl', 'OsAuthority', { name: 'filesystem' });
+  const badCred = await mintServiceCred(mfBad, badSql, 0, now + 600);
+  const badRes = await mfBad.dispatchFetch(`${ORIGIN}/api/cloud/catalog`, {
+    headers: {
+      'X-Process-Token': badCred.token,
+      'X-OS-Instance': badCred.instanceId,
+    },
+  });
+  assert.equal(badRes.status, 503, await badRes.text());
 });

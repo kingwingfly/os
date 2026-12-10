@@ -32,6 +32,15 @@ fn internal(
     body: Option<String>,
     volume_override: Option<&str>,
 ) -> VResult<Request> {
+    internal_with_tenant(req, url, body, volume_override, None)
+}
+fn internal_with_tenant(
+    req: &Request,
+    url: &str,
+    body: Option<String>,
+    volume_override: Option<&str>,
+    tenant_override: Option<&str>,
+) -> VResult<Request> {
     let headers = Headers::new();
     for name in [
         "Cookie",
@@ -47,6 +56,9 @@ fn internal(
     }
     if let Some(vol) = volume_override {
         headers.set("X-OS-Volume", vol).map_err(io)?;
+    }
+    if let Some(tenant) = tenant_override {
+        headers.set("X-OS-Tenant", tenant).map_err(io)?;
     }
     headers
         .set("Content-Type", "application/json")
@@ -121,10 +133,26 @@ async fn verify_route(
     volume_override: Option<&str>,
     include_iam_kids: bool,
 ) -> std::result::Result<Grant, RouteErr> {
-    verify_volume_inner(req, env, volume_override, false, include_iam_kids)
-        .await
-        .map(|vg| vg.grant)
-        .map_err(RouteErr::from)
+    verify_route_with_tenant(req, env, volume_override, None, include_iam_kids).await
+}
+async fn verify_route_with_tenant(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    tenant_override: Option<&str>,
+    include_iam_kids: bool,
+) -> std::result::Result<Grant, RouteErr> {
+    verify_volume_inner_with_tenant(
+        req,
+        env,
+        volume_override,
+        tenant_override,
+        false,
+        include_iam_kids,
+    )
+    .await
+    .map(|vg| vg.grant)
+    .map_err(RouteErr::from)
 }
 pub(crate) async fn verify_for_storage_revalidate(
     req: &Request,
@@ -150,11 +178,30 @@ async fn verify_volume_inner(
     no_drain: bool,
     include_iam_kids: bool,
 ) -> std::result::Result<VerifiedVolumeGrant, RevalidateErr> {
-    let mut sub = internal(
+    verify_volume_inner_with_tenant(
+        req,
+        env,
+        volume_override,
+        None,
+        no_drain,
+        include_iam_kids,
+    )
+    .await
+}
+async fn verify_volume_inner_with_tenant(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    tenant_override: Option<&str>,
+    no_drain: bool,
+    include_iam_kids: bool,
+) -> std::result::Result<VerifiedVolumeGrant, RevalidateErr> {
+    let mut sub = internal_with_tenant(
         req,
         "https://authority/internal/service-auth/verify-volume",
         None,
         volume_override,
+        tenant_override,
     )
     .map_err(RevalidateErr::Errno)?;
     if no_drain {
@@ -236,16 +283,27 @@ async fn storage(
     v: &VolumeId,
     action: Action,
 ) -> VolResult<Response> {
+    storage_with_tenant(req, env, g, v, None, action).await
+}
+async fn storage_with_tenant(
+    req: &Request,
+    env: &Env,
+    g: &Grant,
+    v: &VolumeId,
+    tenant_override: Option<&str>,
+    action: Action,
+) -> VolResult<Response> {
     let cmd = Command {
         grant: g.clone(),
         volume: v.clone(),
         action,
     };
-    let sub = internal(
+    let sub = internal_with_tenant(
         req,
         "https://storage/internal/volume",
         Some(serde_json::to_string(&cmd).map_err(|_| Errno::EINVAL)?),
         Some(&v.0),
+        tenant_override,
     )?;
     let mut r = env
         .durable_object("STORAGE")
@@ -681,6 +739,145 @@ async fn forward_dek_request(mut req: Request, env: &Env) -> Result<Response> {
         .fetch_with_request(sub)
         .await
 }
+/// HTTP JSON request body for `POST /api/volumes/factory-reset` (Phase 5 `#136`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FactoryResetHttpReq {
+    pub volume_id: VolumeId,
+    pub confirm: String,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub expected: Option<cowtree::VolumeHead>,
+    #[serde(default)]
+    pub force_evict_readers: bool,
+    #[serde(default)]
+    pub new_head: Option<cowtree::VolumeHead>,
+    #[serde(default)]
+    pub new_nodes: Vec<(CasDigest, Vec<u8>)>,
+    #[serde(default)]
+    pub encryption_mode: Option<cowtree::VolumeEncryptionMode>,
+    #[serde(default)]
+    pub initial_epoch: Option<w::KeyEpochUpdate>,
+}
+
+/// HTTP JSON response body for `POST /api/volumes/factory-reset` (Phase 5 `#136`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FactoryResetHttpResp {
+    pub ok: bool,
+    pub tenant: String,
+    pub volume_id: String,
+    pub purged_wraps: u64,
+    pub purged_snapshots: u64,
+    pub purged_keyrings: u64,
+    pub new_incarnation: u64,
+    pub new_origin_lineage_id: Option<LineageId>,
+}
+
+pub(crate) fn parse_factory_reset_http_req(
+    bytes: &[u8],
+    header_volume: Option<&str>,
+    header_tenant: Option<&str>,
+) -> VResult<FactoryResetHttpReq> {
+    let req: FactoryResetHttpReq = serde_json::from_slice(bytes).map_err(|_| Errno::EINVAL)?;
+    if req.confirm != abi::boot_ctl::FACTORY_RESET_CONFIRM {
+        return Err(Errno::EINVAL);
+    }
+    if !abi::auth_v2::valid_id(&req.volume_id.0) {
+        return Err(Errno::EINVAL);
+    }
+    if let Some(hv) = header_volume.filter(|s| !s.is_empty())
+        && hv != req.volume_id.0
+    {
+        return Err(Errno::EINVAL);
+    }
+    if let Some(ref t) = req.tenant {
+        if t.is_empty() || t.len() > 64 || !abi::auth_v2::valid_id(t) {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(ht) = header_tenant.filter(|s| !s.is_empty())
+            && ht != t
+        {
+            return Err(Errno::EINVAL);
+        }
+    }
+    Ok(req)
+}
+
+async fn factory_reset_route(
+    req: &mut Request,
+    env: &Env,
+) -> std::result::Result<Response, RouteErr> {
+    if header(req, "X-Process-Token")?.is_none_or(|t| t.is_empty()) {
+        return Err(Errno::EACCES.into());
+    }
+    if header(req, "Content-Length")?
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| n > w::CONTROL_BODY_MAX)
+    {
+        return Err(Errno::EFBIG.into());
+    }
+    let mut stream = req.stream().map_err(|_| Errno::EINVAL)?;
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(io)?;
+        if buf.len() + chunk.len() > w::CONTROL_BODY_MAX {
+            return Err(Errno::EFBIG.into());
+        }
+        buf.extend(chunk);
+    }
+    let hdr_vol = header(req, "X-OS-Volume")?;
+    let hdr_tenant = header(req, "X-OS-Tenant")?;
+    let body = parse_factory_reset_http_req(&buf, hdr_vol.as_deref(), hdr_tenant.as_deref())?;
+    let needs_iam_kids = body.initial_epoch.is_some();
+    let tenant_override = body.tenant.as_deref();
+    let grant = verify_route_with_tenant(
+        req,
+        env,
+        Some(&body.volume_id.0),
+        tenant_override,
+        needs_iam_kids,
+    )
+    .await?;
+    if let Some(expected_tenant) = tenant_override
+        && grant.tenant != expected_tenant
+    {
+        return Err(Errno::EACCES.into());
+    }
+    let volume_id = body.volume_id;
+    let action = Action::Rpc(w::Operation::FactoryResetVolume {
+        expected: body.expected,
+        force_evict_readers: body.force_evict_readers,
+        new_head: body.new_head,
+        new_nodes: body.new_nodes,
+        encryption_mode: body.encryption_mode,
+        initial_epoch: body.initial_epoch,
+    });
+    if !grant.permits(&volume_id, &action) {
+        return Err(Errno::EACCES.into());
+    }
+    let mut resp =
+        storage_with_tenant(req, env, &grant, &volume_id, tenant_override, action).await?;
+    if resp.status_code() == 409 {
+        return Ok(resp);
+    }
+    let rpc_reply: w::Response = resp.json().await.map_err(|e| VolErr::new(io(e)))?;
+    let w::Response::FactoryReset(res) = rpc_reply else {
+        return Err(Errno::EIO.into());
+    };
+    let out = FactoryResetHttpResp {
+        ok: true,
+        tenant: grant.tenant,
+        volume_id: volume_id.0,
+        purged_wraps: res.purged_wraps,
+        purged_snapshots: res.purged_snapshots,
+        purged_keyrings: res.purged_keyrings,
+        new_incarnation: res.new_incarnation,
+        new_origin_lineage_id: res.new_origin_lineage_id,
+    };
+    Ok(Response::from_json(&out).map_err(|e| VolErr::new(io(e)))?)
+}
+
 async fn route(req: &mut Request, env: &Env) -> std::result::Result<Response, RouteErr> {
     let path = req.path();
     if path == "/api/volumes/members-keys" {
@@ -688,6 +885,12 @@ async fn route(req: &mut Request, env: &Env) -> std::result::Result<Response, Ro
             return Err(Errno::EINVAL.into());
         }
         return members_keys(req, env).await;
+    }
+    if path == "/api/volumes/factory-reset" {
+        if req.method() != Method::Post {
+            return Err(Errno::EINVAL.into());
+        }
+        return factory_reset_route(req, env).await;
     }
     if path == "/api/volumes/rpc" && req.method() == Method::Post {
         if header(req, "X-Process-Token")?.is_none_or(|t| t.is_empty()) {
@@ -721,6 +924,10 @@ async fn route(req: &mut Request, env: &Env) -> std::result::Result<Response, Ro
                     ..
                 }
                 | w::Operation::ReformatVolume {
+                    initial_epoch: Some(_),
+                    ..
+                }
+                | w::Operation::FactoryResetVolume {
                     initial_epoch: Some(_),
                     ..
                 }
@@ -1411,5 +1618,101 @@ mod tests {
             r_out.members.is_empty(),
             "revoking last holder must never reopen caller-only genesis"
         );
+    }
+
+    #[test]
+    fn phase5_factory_reset_http_req_validation_and_resp_schema() {
+        let min_ok = parse_factory_reset_http_req(
+            br#"{"volume_id":"vol-var-1","confirm":"FACTORY-RESET"}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(min_ok.volume_id.0, "vol-var-1");
+        assert_eq!(min_ok.tenant, None);
+        assert!(!min_ok.force_evict_readers);
+        assert!(min_ok.new_head.is_none());
+        assert!(min_ok.new_nodes.is_empty());
+        assert!(min_ok.initial_epoch.is_none());
+
+        let full_ok = parse_factory_reset_http_req(
+            br#"{"volume_id":"vol-var-1","tenant":"u1000","confirm":"FACTORY-RESET","force_evict_readers":true}"#,
+            Some("vol-var-1"),
+            Some("u1000"),
+        )
+        .unwrap();
+        assert_eq!(full_ok.tenant.as_deref(), Some("u1000"));
+        assert!(full_ok.force_evict_readers);
+
+        // Wrong or missing confirm rejected (`EINVAL`).
+        for bad in [
+            br#"{"volume_id":"vol-var-1","confirm":"factory-reset"}"#.as_slice(),
+            br#"{"volume_id":"vol-var-1","confirm":""}"#.as_slice(),
+            br#"{"volume_id":"vol-var-1"}"#.as_slice(),
+            br#"{"volume_id":"vol-var-1","confirm":"FACTORY-RESET","unknown":1}"#.as_slice(),
+            br#"{"volume_id":"../escape","confirm":"FACTORY-RESET"}"#.as_slice(),
+        ] {
+            assert_eq!(
+                parse_factory_reset_http_req(bad, None, None).unwrap_err(),
+                Errno::EINVAL
+            );
+        }
+        // Conflicting header volume or tenant rejected (`EINVAL`).
+        assert_eq!(
+            parse_factory_reset_http_req(
+                br#"{"volume_id":"vol-var-1","confirm":"FACTORY-RESET"}"#,
+                Some("vol-other"),
+                None,
+            )
+            .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            parse_factory_reset_http_req(
+                br#"{"volume_id":"vol-var-1","tenant":"u1000","confirm":"FACTORY-RESET"}"#,
+                None,
+                Some("org-other"),
+            )
+            .unwrap_err(),
+            Errno::EINVAL
+        );
+
+        let lin = lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let resp_json = serde_json::to_value(FactoryResetHttpResp {
+            ok: true,
+            tenant: "u1000".into(),
+            volume_id: "vol-var-1".into(),
+            purged_wraps: 3,
+            purged_snapshots: 2,
+            purged_keyrings: 1,
+            new_incarnation: 5,
+            new_origin_lineage_id: Some(lin),
+        })
+        .unwrap();
+        assert_eq!(
+            resp_json,
+            serde_json::json!({
+                "ok": true,
+                "tenant": "u1000",
+                "volume_id": "vol-var-1",
+                "purged_wraps": 3,
+                "purged_snapshots": 2,
+                "purged_keyrings": 1,
+                "new_incarnation": 5,
+                "new_origin_lineage_id": "0102030405060708090a0b0c0d0e0f10",
+            })
+        );
+        let resp_none = serde_json::to_value(FactoryResetHttpResp {
+            ok: true,
+            tenant: "u1000".into(),
+            volume_id: "vol-var-1".into(),
+            purged_wraps: 1,
+            purged_snapshots: 0,
+            purged_keyrings: 0,
+            new_incarnation: 6,
+            new_origin_lineage_id: None,
+        })
+        .unwrap();
+        assert!(resp_none["new_origin_lineage_id"].is_null());
     }
 }

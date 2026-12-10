@@ -11,6 +11,8 @@ preview_urls = false
 REGISTRATION_MODE = "open"
 # Maximum non-personal organizations a single user may own (defaults to 16; invalid values fail closed).
 MAX_ORGS_PER_USER = "16"
+# Offline catalog metadata freshness TTL in seconds (bounded 60..=2592000; default 86400; invalid fails closed with 503).
+OFFLINE_METADATA_TTL_SECS = "86400"
 
 [[durable_objects.bindings]]
 name = "MOUNTS"

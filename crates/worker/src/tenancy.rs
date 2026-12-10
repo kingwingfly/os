@@ -10662,6 +10662,7 @@ mod security_tests {
                 architecture: None,
                 size_bytes: None,
                 created_at: None,
+                release_seq: None,
             };
             let manifest_json = serde_json::to_string(&manifest).unwrap();
             let transcript = catalog::catalog_ddi_v4_transcript(&manifest, manifest_json.as_bytes());
