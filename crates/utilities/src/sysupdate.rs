@@ -333,17 +333,24 @@ pub struct MetadataFreshness {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulledDdi {
+    pub bytes: Vec<u8>,
+    pub authenticated_source_root_hex: Option<String>,
+}
+
 pub trait SysupdateBackend: BootCtlBackend {
     fn cloud_get(&mut self, path: &str) -> Result<CloudApiIoctlResp, String>;
     fn download_live_ddi(
         &mut self,
         manifest: &CatalogDdiManifestV4,
         item: &FeedItem,
-    ) -> Result<Vec<u8>, String>;
+    ) -> Result<PulledDdi, String>;
     fn materialize_rootfs_volume(
         &mut self,
         volume_id: &str,
         manifest: &CatalogDdiManifestV4,
+        expected_archive_root_hex: &str,
         raw_bytes: &[u8],
     ) -> Result<(), String>;
     fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String>;
@@ -434,7 +441,7 @@ impl OsSysupdateBackend {
     fn pull_cowpack_from_mounted_cowfs(
         source: &str,
         mount_opts: &str,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, String), String> {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).map_err(|e| format!("getrandom pull nonce: {e}"))?;
         let tag: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -459,7 +466,7 @@ impl OsSysupdateBackend {
             format!("mount -t cowfs '{source}' ({mount_opts}): {e}")
         })?;
 
-        let export_res = (|| -> Result<Vec<u8>, String> {
+        let export_res = (|| -> Result<(Vec<u8>, String), String> {
             let mnt_fd = Self::open_fd(
                 &mnt_dir.to_string_lossy(),
                 abi::O_RDONLY | abi::O_DIRECTORY,
@@ -491,9 +498,16 @@ impl OsSysupdateBackend {
             Self::close_fd(out_fd);
             Self::close_fd(mnt_fd);
             let val = ioctl_res.map_err(|e| format!("COWFS_IOC_SEND --archive '{source}': {e}"))?;
-            let _resp: CowfsSendResp = serde_json::from_value(val)
+            let resp: CowfsSendResp = serde_json::from_value(val)
                 .map_err(|e| format!("invalid COWFS_IOC_SEND reply: {e}"))?;
-            fs::read(&out_file).map_err(|e| format!("read pulled archive {}: {e}", out_file.display()))
+            if resp.root.is_empty() {
+                return Err(format!(
+                    "COWFS_IOC_SEND --archive '{source}' returned empty root digest"
+                ));
+            }
+            let bytes = fs::read(&out_file)
+                .map_err(|e| format!("read pulled archive {}: {e}", out_file.display()))?;
+            Ok((bytes, resp.root))
         })();
 
         let _ = os_posix::umount(&mnt_dir);
@@ -578,7 +592,7 @@ impl SysupdateBackend for OsSysupdateBackend {
         &mut self,
         manifest: &CatalogDdiManifestV4,
         item: &FeedItem,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<PulledDdi, String> {
         let is_public = manifest.scope == CatalogScope::OfficialPublic;
         let tenant = manifest.tenant.as_deref().or(item.tenant.as_deref());
         let volume_id = manifest.volume_id.as_deref().or(item.volume_id.as_deref());
@@ -601,7 +615,12 @@ impl SysupdateBackend for OsSysupdateBackend {
                 opts.push_str(",public_unencrypted");
             }
             match Self::pull_cowpack_from_mounted_cowfs(&source, &opts) {
-                Ok(bytes) => return Ok(bytes),
+                Ok((bytes, resp_root)) => {
+                    return Ok(PulledDdi {
+                        bytes,
+                        authenticated_source_root_hex: Some(resp_root),
+                    });
+                }
                 Err(vol_err) => {
                     if let Some(oref) = oci_ref {
                         let oci_source = if oref.starts_with("oci:") {
@@ -617,6 +636,10 @@ impl SysupdateBackend for OsSysupdateBackend {
                             oci_opts.push_str(&format!(",tenant={t}"));
                         }
                         return Self::pull_cowpack_from_mounted_cowfs(&oci_source, &oci_opts)
+                            .map(|(bytes, resp_root)| PulledDdi {
+                                bytes,
+                                authenticated_source_root_hex: Some(resp_root),
+                            })
                             .map_err(|oci_err| {
                                 format!(
                                     "live DDI download failed via volume ({vol_err}) and oci_ref ({oci_err})"
@@ -644,6 +667,10 @@ impl SysupdateBackend for OsSysupdateBackend {
                 oci_opts.push_str(&format!(",tenant={t}"));
             }
             return Self::pull_cowpack_from_mounted_cowfs(&oci_source, &oci_opts)
+                .map(|(bytes, resp_root)| PulledDdi {
+                    bytes,
+                    authenticated_source_root_hex: Some(resp_root),
+                })
                 .map_err(|e| format!("live DDI OCI download failed: {e}"));
         }
 
@@ -657,15 +684,30 @@ impl SysupdateBackend for OsSysupdateBackend {
         &mut self,
         volume_id: &str,
         manifest: &CatalogDdiManifestV4,
+        expected_archive_root_hex: &str,
         raw_bytes: &[u8],
     ) -> Result<(), String> {
+        if manifest.scope == CatalogScope::OfficialPublic
+            && !expected_archive_root_hex.eq_ignore_ascii_case(&manifest.root_digest_sha384)
+        {
+            return Err(format!(
+                "official_public rootfs volume '{volume_id}' archive root '{expected_archive_root_hex}' disagrees with signed manifest '{}'",
+                manifest.root_digest_sha384
+            ));
+        }
         let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
-        let stream_bytes = futures::executor::block_on(async {
+        let (stream_bytes, archive_root_hex) = futures::executor::block_on(async {
             let (head_store, pack_store) =
                 ArchiveHeadStore::open(reader, volume_id.to_owned())
                     .await
                     .map_err(|e| format!("open verified archive for materialization: {e:?}"))?;
             let head = head_store.synthetic_head();
+            let archive_root_hex = cowfs::digest_to_hex(&head.root);
+            if !archive_root_hex.eq_ignore_ascii_case(expected_archive_root_hex) {
+                return Err(format!(
+                    "archive root '{archive_root_hex}' disagrees with verified archive root '{expected_archive_root_hex}'"
+                ));
+            }
             let vol = head_store.volume().clone();
             let mut sink = VecSink::default();
             send_snapshot(
@@ -680,7 +722,7 @@ impl SysupdateBackend for OsSysupdateBackend {
             )
             .await
             .map_err(|e| format!("encode cowfs receive stream: {e:?}"))?;
-            Ok::<Vec<u8>, String>(sink.0)
+            Ok::<(Vec<u8>, String), String>((sink.0, archive_root_hex))
         })?;
 
         let mut nonce = [0u8; 8];
@@ -725,10 +767,10 @@ impl SysupdateBackend for OsSysupdateBackend {
         let _ = fs::remove_file(&stream_path);
 
         let resp = recv_res?;
-        if resp.root != manifest.root_digest_sha384 {
+        if !resp.root.eq_ignore_ascii_case(&archive_root_hex) {
             return Err(format!(
-                "materialized rootfs volume '{volume_id}' Merkle root '{}' disagrees with signed manifest '{}'",
-                resp.root, manifest.root_digest_sha384
+                "materialized rootfs volume '{volume_id}' Merkle root '{}' disagrees with verified archive root '{archive_root_hex}'",
+                resp.root
             ));
         }
         Ok(())
@@ -1607,7 +1649,7 @@ fn resolve_item_raw_bytes(
     default_filename: &str,
     transfer_dir: Option<&Path>,
     backend: &mut impl SysupdateBackend,
-) -> Result<Vec<u8>, String> {
+) -> Result<PulledDdi, String> {
     if let Some(rel) = item.raw_file.as_deref() {
         validate_safe_rel_path(rel, "raw archive")?;
     }
@@ -1620,16 +1662,24 @@ fn resolve_item_raw_bytes(
                 "archive_b64 for {default_filename} exceeds maximum size ({MAX_ARCHIVE_B64_DECODED_BYTES} bytes)"
             ));
         }
-        return BASE64_STD
+        let bytes = BASE64_STD
             .decode(b64.as_bytes())
             .or_else(|_| URL_SAFE_NO_PAD.decode(b64.as_bytes()))
-            .map_err(|e| format!("decode archive_b64 for {default_filename}: {e}"));
+            .map_err(|e| format!("decode archive_b64 for {default_filename}: {e}"))?;
+        return Ok(PulledDdi {
+            bytes,
+            authenticated_source_root_hex: None,
+        });
     }
     if let Some(dir) = transfer_dir {
         let rel = item.raw_file.as_deref().unwrap_or(default_filename);
         validate_safe_rel_path(rel, "raw archive")?;
         let path = dir.join(rel);
-        return fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()));
+        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        return Ok(PulledDdi {
+            bytes,
+            authenticated_source_root_hex: None,
+        });
     }
     backend.download_live_ddi(manifest, item)
 }
@@ -1651,6 +1701,7 @@ struct VerifiedCandidate {
     sig_bytes: Vec<u8>,
     delegation_bytes: Option<Vec<u8>>,
     raw_bytes: Vec<u8>,
+    verified_archive_root_hex: String,
     verified_kernel: Option<VerifiedKernelPayload>,
     verified_initramfs: Option<VerifiedInitramfsPayload>,
 }
@@ -2096,24 +2147,51 @@ fn verify_candidate_item(
         }
     };
 
-    // Verify OSCOWA2 raw archive Merkle root SHA-384 == manifest.root_digest_sha384!
-    let raw_bytes =
+    // ALWAYS verify the OSCOWA2 raw archive Merkle tree integrity first, then bind its root
+    // (or for Wave E encrypted org/private live pulls, the COWFS_IOC_SEND-authenticated encrypted
+    // COWE source root) strictly to signed `manifest.root_digest_sha384`.
+    let pulled =
         resolve_item_raw_bytes(item, &manifest, &format!("{stem}.raw"), transfer_dir, backend)?;
+    let raw_bytes = pulled.bytes;
     let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.clone())));
     let fsck = futures::executor::block_on(verify_archive_file(reader, &stem))
         .map_err(|e| format!("{stem}: OSCOWA2 archive verification error ({e:?})"))?;
-    if !fsck.ok {
+    if !fsck.ok || fsck.root.is_empty() {
         return Err(format!(
             "{stem}: OSCOWA2 archive integrity check failed: {}",
             fsck.errors.join("; ")
         ));
     }
-    if fsck.root != manifest.root_digest_sha384 {
-        return Err(format!(
-            "{stem}: archive root SHA-384 '{}' disagrees with signed manifest '{}'",
-            fsck.root, manifest.root_digest_sha384
-        ));
+    match (
+        &manifest.scope,
+        pulled.authenticated_source_root_hex.as_deref(),
+    ) {
+        (CatalogScope::Org | CatalogScope::Private, Some(src_root)) => {
+            if !src_root.eq_ignore_ascii_case(&manifest.root_digest_sha384) {
+                return Err(format!(
+                    "{stem}: authenticated encrypted source root SHA-384 '{src_root}' disagrees with signed manifest '{}'",
+                    manifest.root_digest_sha384
+                ));
+            }
+        }
+        (_, src_root_opt) => {
+            if !fsck.root.eq_ignore_ascii_case(&manifest.root_digest_sha384) {
+                return Err(format!(
+                    "{stem}: archive root SHA-384 '{}' disagrees with signed manifest '{}'",
+                    fsck.root, manifest.root_digest_sha384
+                ));
+            }
+            if let Some(src_root) = src_root_opt
+                && !src_root.eq_ignore_ascii_case(&manifest.root_digest_sha384)
+            {
+                return Err(format!(
+                    "{stem}: authenticated source root SHA-384 '{src_root}' disagrees with signed manifest '{}'",
+                    manifest.root_digest_sha384
+                ));
+            }
+        }
     }
+    let verified_archive_root_hex = fsck.root;
 
     // B2: When optional kernel_json / kernel_file is present, enforce path safety AND verify
     // its mandatory dual PQC signature (`os.kernel.v4`) BEFORE staging to `/boot/`!
@@ -2256,6 +2334,7 @@ fn verify_candidate_item(
         sig_bytes,
         delegation_bytes,
         raw_bytes,
+        verified_archive_root_hex,
         verified_kernel,
         verified_initramfs,
     })
@@ -2471,7 +2550,12 @@ fn stage_bls_entry_and_register_tries(
     if !opts.dry_run {
         // Materialize verified rootfs DDI into real local `os-cowfs` slot volume BEFORE flipping
         // `/boot/loader/loader.conf` default so boot never points at an absent volume!
-        backend.materialize_rootfs_volume(&slot_vol_id, &cand.manifest, &cand.raw_bytes)?;
+        backend.materialize_rootfs_volume(
+            &slot_vol_id,
+            &cand.manifest,
+            &cand.verified_archive_root_hex,
+            &cand.raw_bytes,
+        )?;
 
         if let Some(KernelWritePlan {
             uki_abs,
@@ -3172,7 +3256,7 @@ mod tests {
         reboot_triggered: bool,
         refreshed: Vec<ExtensionClass>,
         cloud_responses: BTreeMap<String, CloudApiIoctlResp>,
-        live_downloads: BTreeMap<String, Vec<u8>>,
+        live_downloads: BTreeMap<String, PulledDdi>,
         materialized_volumes: Vec<(String, String)>,
     }
 
@@ -3275,7 +3359,7 @@ mod tests {
             &mut self,
             manifest: &CatalogDdiManifestV4,
             _item: &FeedItem,
-        ) -> Result<Vec<u8>, String> {
+        ) -> Result<PulledDdi, String> {
             let key = format!("{}_{}", manifest.slug, manifest.version);
             self.live_downloads
                 .get(&key)
@@ -3285,11 +3369,12 @@ mod tests {
         fn materialize_rootfs_volume(
             &mut self,
             volume_id: &str,
-            manifest: &CatalogDdiManifestV4,
+            _manifest: &CatalogDdiManifestV4,
+            expected_archive_root_hex: &str,
             _raw_bytes: &[u8],
         ) -> Result<(), String> {
             self.materialized_volumes
-                .push((volume_id.to_owned(), manifest.root_digest_sha384.clone()));
+                .push((volume_id.to_owned(), expected_archive_root_hex.to_owned()));
             Ok(())
         }
         fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String> {
@@ -3899,7 +3984,7 @@ mod tests {
                 "tenant": "org-official",
                 "volume_id": "vol-off-base-ext",
                 "oci_ref": "official/base-ext@sha256:1111111111111111111111111111111111111111111111111111111111111111",
-                "root_digest_sha384": off_root,
+                "root_digest_sha384": off_root.clone(),
                 "manifest_json": off_manifest_str,
                 "manifest_sha384": os_sha256::sha384_hex(off_manifest_str.as_bytes()),
                 "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&off_dsa),
@@ -3969,7 +4054,7 @@ mod tests {
                 "tenant": "org-acme",
                 "volume_id": "vol-acme-cfg",
                 "oci_ref": "acme/acme-cfg@sha256:2222222222222222222222222222222222222222222222222222222222222222",
-                "root_digest_sha384": org_root,
+                "root_digest_sha384": org_root.clone(),
                 "manifest_json": org_manifest_str,
                 "manifest_sha384": os_sha256::sha384_hex(org_manifest_str.as_bytes()),
                 "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&org_dsa),
@@ -4019,8 +4104,20 @@ mod tests {
             "/api/cloud/trust/publisher-pins?scope_org=acme".into(),
             CloudApiIoctlResp { status: 200, body: org_pins_body },
         );
-        backend.live_downloads.insert("base-ext_3.0".into(), off_raw);
-        backend.live_downloads.insert("acme-cfg_1.2".into(), org_raw);
+        backend.live_downloads.insert(
+            "base-ext_3.0".into(),
+            PulledDdi {
+                bytes: off_raw,
+                authenticated_source_root_hex: Some(off_root),
+            },
+        );
+        backend.live_downloads.insert(
+            "acme-cfg_1.2".into(),
+            PulledDdi {
+                bytes: org_raw,
+                authenticated_source_root_hex: Some(org_root),
+            },
+        );
 
         // Live `--source official` succeeds with zero `--transfer-dir`!
         let (out1, err1, code1) = run_with(
@@ -4783,6 +4880,485 @@ mod tests {
         );
         assert_eq!(code_rev_slh, 1);
         assert!(err_rev_slh.unwrap().contains("cold-root key"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_b1_wave_e_encrypted_org_live_pull_binds_authenticated_cowe_root_while_official_public_requires_archive_root() {
+        let root = temp_dir("r2-b1-wave-e");
+        let esp = root.join("boot");
+        let exts = root.join("extensions");
+        let confs = root.join("confexts");
+        let machs = root.join("machines");
+        let cache_dir = root.join("cache");
+        let xfer = root.join("transfer");
+        let trust_file = root.join("os.trust.json");
+        let pin_file = root.join("pins.json");
+        fs::create_dir_all(&xfer).unwrap();
+
+        let cold_root = PublisherKeyBundle::generate().unwrap();
+        let official_delegate = PublisherKeyBundle::generate().unwrap();
+        let org_bundle = PublisherKeyBundle::generate().unwrap();
+        let org_pk = org_bundle.public_keys();
+
+        let trust_raw = make_trust_json(&cold_root, &cold_root, 1, 1, &[]);
+        fs::write(&trust_file, &trust_raw).unwrap();
+        let del = make_signed_delegation(&cold_root, &official_delegate, "del-r2b1", "off-del-r2b1");
+        let del_str = serde_json::to_string(&del).unwrap();
+
+        let org_pins_json = json!({
+            "pins": [{
+                "publisher_key_id": "acme-wave-e-key",
+                "scope_org_id": "org:acme",
+                "subject_org_id": "org:acme",
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&org_pk.ml_dsa_87_pk),
+                "dsa_kid_hex": org_pk.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&org_pk.slh_dsa_sha2_256s_pk),
+                "slh_kid_hex": org_pk.slh_kid_hex,
+            }]
+        });
+        fs::write(&pin_file, serde_json::to_vec(&org_pins_json).unwrap()).unwrap();
+
+        // Build plaintext OSCOWA2 archives whose plaintext roots differ from the signed encrypted
+        // COWE tree root digests pinned in the Wave E org manifests.
+        let (org_ext_raw, org_ext_plain_root) = make_test_cowpack("acme-enc-ext", "2.1", 9);
+        let org_ext_cowe_root = os_sha256::sha384_hex(b"wave-e-cowe-encrypted-root-ext-2.1");
+        assert_ne!(org_ext_cowe_root, org_ext_plain_root);
+
+        let (org_rootfs_raw, org_rootfs_plain_root) = make_test_cowpack("acme-os", "6.0", 10);
+        let org_rootfs_cowe_root = os_sha256::sha384_hex(b"wave-e-cowe-encrypted-root-rootfs-6.0");
+        assert_ne!(org_rootfs_cowe_root, org_rootfs_plain_root);
+
+        let make_signed_org_item = |kind: DdiKind,
+                                    slug: &str,
+                                    version: &str,
+                                    cowe_root: &str,
+                                    raw_len: usize,
+                                    release_seq: u64|
+         -> (Value, Vec<u8>, DualSignatureV4) {
+            let manifest = CatalogDdiManifestV4 {
+                schema_version: CATALOG_DDI_VERSION,
+                publisher: "org:acme".into(),
+                scope: CatalogScope::Org,
+                kind,
+                slug: slug.into(),
+                version: version.into(),
+                publisher_key_id: "acme-wave-e-key".into(),
+                key_epoch: 1,
+                root_digest_sha384: cowe_root.to_owned(),
+                encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+                oci_ref: None,
+                volume_id: Some(format!("vol-{slug}")),
+                tenant: Some("org-acme".into()),
+                description: Some("Wave E encrypted org DDI".into()),
+                architecture: Some("wasm32".into()),
+                size_bytes: Some(raw_len as u64),
+                created_at: Some(1_700_000_000),
+                release_seq: Some(release_seq),
+            };
+            let manifest_str = serde_json::to_string(&manifest).unwrap();
+            let transcript = catalog_ddi_v4_transcript(&manifest, manifest_str.as_bytes()).unwrap();
+            let (dsa, slh) = sign_dual_with_publisher_bundle_ctx(
+                &org_bundle,
+                &transcript,
+                SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+            )
+            .unwrap();
+            let sig = build_dual_sig_from_b64_fields(
+                &URL_SAFE_NO_PAD.encode(&dsa),
+                &URL_SAFE_NO_PAD.encode(&slh),
+                &org_pk.dsa_kid_hex,
+                &org_pk.slh_kid_hex,
+            );
+            let item_json = json!({
+                "id": format!("ddi:acme:{slug}:{version}"),
+                "slug": slug,
+                "version": version,
+                "kind": kind.as_str(),
+                "scope": "org",
+                "publisher": "org:acme",
+                "publisher_org_id": "org:acme",
+                "publisher_key_id": "acme-wave-e-key",
+                "key_epoch": 1,
+                "tenant": "org-acme",
+                "volume_id": format!("vol-{slug}"),
+                "root_digest_sha384": cowe_root,
+                "manifest_json": manifest_str,
+                "manifest_sha384": os_sha256::sha384_hex(manifest_str.as_bytes()),
+                "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&dsa),
+                "slh_sig_b64": URL_SAFE_NO_PAD.encode(&slh),
+                "encryption_mode": ENCRYPTION_MODE_ENCRYPTED,
+                "release_seq": release_seq
+            });
+            (item_json, manifest_str.into_bytes(), sig)
+        };
+
+        let (org_ext_item, org_ext_mbytes, org_ext_sig) = make_signed_org_item(
+            DdiKind::Sysext,
+            "acme-enc-ext",
+            "2.1",
+            &org_ext_cowe_root,
+            org_ext_raw.len(),
+            9,
+        );
+        let (org_rootfs_item, _, _) = make_signed_org_item(
+            DdiKind::Rootfs,
+            "acme-os",
+            "6.0",
+            &org_rootfs_cowe_root,
+            org_rootfs_raw.len(),
+            10,
+        );
+
+        let org_feed = json!({
+            "items": [org_ext_item.clone(), org_rootfs_item],
+            "feed": {
+                "schema_version": 1,
+                "generated_at": 1_700_000_000u64,
+                "expires_at": 1_700_003_600u64,
+                "metadata_ttl_secs": 3600u64,
+                "min_release_seq": 1u64
+            }
+        });
+
+        let mut backend = MockSysupdateBackend::default();
+        backend.security_state.trust_epoch = 1;
+        backend.security_state.committed_trust_sha384 = Some(os_sha256::sha384_hex(&trust_raw));
+        backend.cloud_responses.insert(
+            "/api/cloud/orgs/acme/catalog".into(),
+            CloudApiIoctlResp {
+                status: 200,
+                body: org_feed,
+            },
+        );
+        backend.cloud_responses.insert(
+            "/api/cloud/trust/publisher-pins?scope_org=acme".into(),
+            CloudApiIoctlResp {
+                status: 200,
+                body: org_pins_json,
+            },
+        );
+
+        // (b) Wave E encrypted Org live pull with mismatched `authenticated_source_root_hex` -> FAILS CLOSED!
+        backend.live_downloads.insert(
+            "acme-enc-ext_2.1".into(),
+            PulledDdi {
+                bytes: org_ext_raw.clone(),
+                authenticated_source_root_hex: Some(os_sha256::sha384_hex(b"wrong-cowe-root")),
+            },
+        );
+        backend.live_downloads.insert(
+            "acme-os_6.0".into(),
+            PulledDdi {
+                bytes: org_rootfs_raw.clone(),
+                authenticated_source_root_hex: Some(org_rootfs_cowe_root.clone()),
+            },
+        );
+        let (_, mismatch_err, mismatch_code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "org:acme",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(mismatch_code, 1, "mismatched authenticated_source_root_hex must fail closed");
+        assert!(
+            mismatch_err
+                .unwrap()
+                .contains("authenticated encrypted source root SHA-384")
+        );
+        assert!(!exts.join("acme-enc-ext.v/acme-enc-ext_2.1.raw").exists());
+
+        // Also fail closed if the archive bytes themselves are corrupted even when
+        // `authenticated_source_root_hex == manifest.root_digest_sha384`!
+        let mut corrupt_raw = org_ext_raw.clone();
+        let mid = corrupt_raw.len() / 2;
+        corrupt_raw[mid] ^= 0xFF;
+        backend.live_downloads.insert(
+            "acme-enc-ext_2.1".into(),
+            PulledDdi {
+                bytes: corrupt_raw,
+                authenticated_source_root_hex: Some(org_ext_cowe_root.clone()),
+            },
+        );
+        let (_, corrupt_err, corrupt_code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "org:acme",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(corrupt_code, 1, "corrupt OSCOWA2 archive must always fail closed");
+        assert!(corrupt_err.unwrap().contains("OSCOWA2 archive"));
+
+        // Local `--transfer-dir` pull (`authenticated_source_root_hex: None`) MUST still reject
+        // mismatched `archive_root != manifest.root_digest_sha384` for Org scope!
+        fs::write(xfer.join("acme-enc-ext_2.1.raw"), &org_ext_raw).unwrap();
+        fs::write(xfer.join("acme-enc-ext_2.1.manifest.json"), &org_ext_mbytes).unwrap();
+        fs::write(
+            xfer.join("acme-enc-ext_2.1.sig.json"),
+            serde_json::to_vec(&org_ext_sig).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            xfer.join("feed.json"),
+            serde_json::to_vec_pretty(&json!({
+                "items": [{
+                    "slug": "acme-enc-ext",
+                    "version": "2.1",
+                    "kind": "sysext",
+                    "scope": "org",
+                    "publisher": "org:acme",
+                    "publisher_org_id": "org:acme",
+                    "root_digest_sha384": org_ext_cowe_root,
+                    "release_seq": 9
+                }],
+                "feed": {
+                    "schema_version": 1,
+                    "generated_at": 1_700_000_000u64,
+                    "expires_at": 1_700_003_600u64,
+                    "metadata_ttl_secs": 3600u64,
+                    "min_release_seq": 1u64
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, xfer_err, xfer_code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                xfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(xfer_code, 1, "transfer-dir Org pull without live source root must require archive_root == manifest.root_digest_sha384");
+        assert!(xfer_err.unwrap().contains("archive root SHA-384"));
+
+        // (a) Wave E encrypted Org live pull with matching `authenticated_source_root_hex`
+        //     (case-insensitive hex check) and distinct valid plaintext OSCOWA2 root -> PASSES!
+        backend.live_downloads.insert(
+            "acme-enc-ext_2.1".into(),
+            PulledDdi {
+                bytes: org_ext_raw,
+                authenticated_source_root_hex: Some(org_ext_cowe_root.to_ascii_uppercase()),
+            },
+        );
+        let (ok_out, ok_err, ok_code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "org:acme",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((ok_err, ok_code), (None, 0));
+        assert!(ok_out.unwrap().contains("acme-enc-ext"));
+        assert!(exts.join("acme-enc-ext.v/acme-enc-ext_2.1.raw").is_file());
+        assert!(machs.join("acme-os.v/acme-os_6.0.raw").is_file());
+        assert!(esp.join("loader/entries/acme-os-6.0.conf").is_file());
+        assert_eq!(
+            backend.materialized_volumes,
+            vec![("sysupdate-acme-os-6.0".to_owned(), org_rootfs_plain_root)]
+        );
+
+        // (c) `OfficialPublic` pull STILL strictly requires `archive_root == manifest.root_digest_sha384`
+        //     (AND if `authenticated_source_root_hex` is `Some`, it must ALSO match!).
+        let (off_raw_good, off_root_good) = make_test_cowpack("off-pkg", "1.0", 7);
+        let (off_raw_other, off_root_other) = make_test_cowpack("off-pkg", "1.0-alt", 7);
+        assert_ne!(off_root_good, off_root_other);
+        let off_manifest = CatalogDdiManifestV4 {
+            schema_version: CATALOG_DDI_VERSION,
+            publisher: OFFICIAL_PUBLISHER.into(),
+            scope: CatalogScope::OfficialPublic,
+            kind: DdiKind::Sysext,
+            slug: "off-pkg".into(),
+            version: "1.0".into(),
+            publisher_key_id: "off-del-r2b1".into(),
+            key_epoch: 1,
+            root_digest_sha384: off_root_good.clone(),
+            encryption_mode: Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into()),
+            oci_ref: None,
+            volume_id: Some("vol-off-pkg".into()),
+            tenant: Some("org-official".into()),
+            description: Some("Official public DDI".into()),
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(off_raw_good.len() as u64),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(7),
+        };
+        let off_manifest_str = serde_json::to_string(&off_manifest).unwrap();
+        let off_transcript =
+            catalog_ddi_v4_transcript(&off_manifest, off_manifest_str.as_bytes()).unwrap();
+        let (off_dsa, off_slh) = sign_dual_with_publisher_bundle_ctx(
+            &official_delegate,
+            &off_transcript,
+            SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .unwrap();
+        backend.cloud_responses.insert(
+            "/api/cloud/catalog?scope=official_public".into(),
+            CloudApiIoctlResp {
+                status: 200,
+                body: json!({
+                    "items": [{
+                        "id": "ddi:official_public:off-pkg:1.0",
+                        "slug": "off-pkg",
+                        "version": "1.0",
+                        "kind": "sysext",
+                        "scope": "official_public",
+                        "publisher": OFFICIAL_PUBLISHER,
+                        "publisher_org_id": OFFICIAL_PUBLISHER_ORG_ID,
+                        "publisher_key_id": "off-del-r2b1",
+                        "key_epoch": 1,
+                        "tenant": "org-official",
+                        "volume_id": "vol-off-pkg",
+                        "root_digest_sha384": off_root_good.clone(),
+                        "manifest_json": off_manifest_str,
+                        "manifest_sha384": os_sha256::sha384_hex(off_manifest_str.as_bytes()),
+                        "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&off_dsa),
+                        "slh_sig_b64": URL_SAFE_NO_PAD.encode(&off_slh),
+                        "delegation_id": "del-r2b1",
+                        "delegation_json": del_str,
+                        "encryption_mode": ENCRYPTION_MODE_PUBLIC_UNENCRYPTED,
+                        "release_seq": 7
+                    }],
+                    "feed": {
+                        "schema_version": 1,
+                        "generated_at": 1_700_000_000u64,
+                        "expires_at": 1_700_003_600u64,
+                        "metadata_ttl_secs": 3600u64,
+                        "min_release_seq": 1u64
+                    }
+                }),
+            },
+        );
+
+        // c1: Distinct archive root MUST fail even if `authenticated_source_root_hex` matches manifest!
+        backend.live_downloads.insert(
+            "off-pkg_1.0".into(),
+            PulledDdi {
+                bytes: off_raw_other,
+                authenticated_source_root_hex: Some(off_root_good.clone()),
+            },
+        );
+        let (_, off_err1, off_code1) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "official",
+                "--trust",
+                trust_file.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(off_code1, 1, "OfficialPublic must reject archive_root != manifest.root_digest_sha384");
+        assert!(off_err1.unwrap().contains("archive root SHA-384"));
+
+        // c2: Matching archive root with mismatched `authenticated_source_root_hex` MUST fail!
+        backend.live_downloads.insert(
+            "off-pkg_1.0".into(),
+            PulledDdi {
+                bytes: off_raw_good.clone(),
+                authenticated_source_root_hex: Some(off_root_other),
+            },
+        );
+        let (_, off_err2, off_code2) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "official",
+                "--trust",
+                trust_file.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(off_code2, 1, "OfficialPublic must also reject mismatched authenticated_source_root_hex");
+        assert!(off_err2.unwrap().contains("authenticated source root SHA-384"));
+
+        // c3: Matching archive root AND matching `authenticated_source_root_hex` -> PASSES!
+        backend.live_downloads.insert(
+            "off-pkg_1.0".into(),
+            PulledDdi {
+                bytes: off_raw_good,
+                authenticated_source_root_hex: Some(off_root_good),
+            },
+        );
+        let (_, off_err3, off_code3) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "official",
+                "--trust",
+                trust_file.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((off_err3, off_code3), (None, 0));
+        assert!(exts.join("off-pkg.v/off-pkg_1.0.raw").is_file());
 
         let _ = fs::remove_dir_all(&root);
     }
