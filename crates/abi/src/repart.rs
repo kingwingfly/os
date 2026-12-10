@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Declarative `/usr/lib/repart.d/*.conf` partition/volume schema, parser, UEFI Discoverable
-//! Partitions Specification (DPS) Type GUIDs, and Phase-5 `Encrypt=tpm2` diagnostic gate
-//! (Phase 5 #136).
+//! Partitions Specification (DPS) Type GUIDs, and Phase-6 runtime-probed `Encrypt=tpm2` support
+//! (Phase 5 #136 / Phase 6 #137).
 
 use crate::volume::VolumeRole;
 use crate::{Errno, Error};
@@ -33,8 +33,9 @@ pub const XATTR_REPART_FACTORY_RESET: &str = "trusted.repart.factory_reset";
 /// Extended attribute storing logical target size in bytes on `os-cowfs` `ROOT_INO`.
 pub const XATTR_REPART_SIZE_BYTES: &str = "trusted.repart.size_bytes";
 
-/// Exact Phase 5 diagnostic returned when `Encrypt=tpm2` (or `tpm2+*`) is requested.
-pub const TPM2_UNSUPPORTED_DIAGNOSTIC: &str = "Encrypt=tpm2 is not yet supported in Phase 5; TPM2 hardware sealing arrives in Phase 6 (use Encrypt=key-file or Encrypt=pqc)";
+/// Diagnostic returned when `Encrypt=tpm2` (or `tpm2+*`) is requested on a host where runtime
+/// `/dev/tpm-ctl` probing reports `has_tpm2 == false`.
+pub const TPM2_UNSUPPORTED_DIAGNOSTIC: &str = "Encrypt=tpm2 requires an active TPM2 device (/dev/tpm-ctl has_tpm2=true); no TPM2 hardware is available on this host (use Encrypt=key-file or Encrypt=pqc)";
 
 /// UAPI / UEFI Discoverable Partitions Specification Type GUIDs (canonical lowercase RFC 4122).
 pub const DPS_GUID_ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
@@ -293,17 +294,27 @@ impl RepartEncryptMode {
         }
     }
 
-    /// Validate that this encryption mode is supported in Phase 5.
+    /// Validate static encryption mode support.
     ///
-    /// Explicitly rejects [`Self::Tpm2`] with [`Errno::EOPNOTSUPP`] and
-    /// [`TPM2_UNSUPPORTED_DIAGNOSTIC`].
+    /// As of Phase 6 (#137), [`Self::Tpm2`] is statically valid; runtime `/dev/tpm-ctl` probing
+    /// decides hardware availability via [`Self::ensure_supported_with_tpm2`].
     pub fn ensure_supported(self) -> Result<(), Error> {
         match self {
-            Self::Tpm2 => Err(Error::because(
+            Self::Off | Self::KeyFile | Self::Pqc | Self::Tpm2 => Ok(()),
+        }
+    }
+
+    /// Enforce runtime encryption support given whether `/dev/tpm-ctl` reports an active TPM2.
+    ///
+    /// Rejects [`Self::Tpm2`] with [`Errno::EOPNOTSUPP`] and [`TPM2_UNSUPPORTED_DIAGNOSTIC`]
+    /// whenever `has_tpm2` is `false`.
+    pub fn ensure_supported_with_tpm2(self, has_tpm2: bool) -> Result<(), Error> {
+        match self {
+            Self::Tpm2 if !has_tpm2 => Err(Error::because(
                 Errno::EOPNOTSUPP,
                 TPM2_UNSUPPORTED_DIAGNOSTIC,
             )),
-            Self::Off | Self::KeyFile | Self::Pqc => Ok(()),
+            Self::Off | Self::KeyFile | Self::Pqc | Self::Tpm2 => Ok(()),
         }
     }
 }
@@ -314,10 +325,18 @@ impl fmt::Display for RepartEncryptMode {
     }
 }
 
-/// Standalone explicit Phase-5 helper rejecting [`RepartEncryptMode::Tpm2`] with
-/// [`Errno::EOPNOTSUPP`] and [`TPM2_UNSUPPORTED_DIAGNOSTIC`].
+/// Validate static encryption mode support (Phase 6 accepts [`RepartEncryptMode::Tpm2`];
+/// runtime `/dev/tpm-ctl` availability is gated by [`check_repart_encrypt_supported_with_tpm2`]).
 pub fn check_repart_encrypt_supported(mode: RepartEncryptMode) -> Result<(), Error> {
     mode.ensure_supported()
+}
+
+/// Enforce runtime encryption mode support based on the `/dev/tpm-ctl` `has_tpm2` probe.
+pub fn check_repart_encrypt_supported_with_tpm2(
+    mode: RepartEncryptMode,
+    has_tpm2: bool,
+) -> Result<(), Error> {
+    mode.ensure_supported_with_tpm2(has_tpm2)
 }
 
 /// Filesystem format accepted by `Format=` in `repart.d/*.conf`.
@@ -430,9 +449,8 @@ pub struct RepartDefinition {
 impl RepartDefinition {
     /// Validate structural invariants of this definition (ranges, label, UUID, CopyFiles).
     ///
-    /// Note: [`RepartEncryptMode::Tpm2`] is allowed structurally so diagnostics can inspect it;
-    /// callers executing provisioning MUST call [`Self::ensure_supported`] (which fails closed
-    /// with `Errno::EOPNOTSUPP` and [`TPM2_UNSUPPORTED_DIAGNOSTIC`]).
+    /// [`RepartEncryptMode::Tpm2`] is structurally valid; callers executing provisioning probe
+    /// `/dev/tpm-ctl` at runtime and enforce availability via [`Self::ensure_supported_with_tpm2`].
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref name) = self.filename
             && (!name.ends_with(".conf")
@@ -483,9 +501,14 @@ impl RepartDefinition {
         Ok(())
     }
 
-    /// Enforce Phase-5 support policy (explicitly rejects `Encrypt=tpm2` with `EOPNOTSUPP`).
+    /// Validate static support policy (`Encrypt=tpm2` is statically accepted in Phase 6).
     pub fn ensure_supported(&self) -> Result<(), Error> {
         self.encrypt.ensure_supported()
+    }
+
+    /// Enforce runtime support policy given whether `/dev/tpm-ctl` reports `has_tpm2`.
+    pub fn ensure_supported_with_tpm2(&self, has_tpm2: bool) -> Result<(), Error> {
+        self.encrypt.ensure_supported_with_tpm2(has_tpm2)
     }
 }
 
@@ -837,28 +860,38 @@ FactoryReset=yes
     }
 
     #[test]
-    fn tpm2_encrypt_mode_parses_and_fails_with_exact_phase6_diagnostic() {
+    fn tpm2_encrypt_mode_passes_static_validation_and_gates_on_runtime_tpm2() {
         for raw_enc in ["tpm2", "tpm2+key-file", "TPM2"] {
             let conf = format!("[Partition]\nType=var\nEncrypt={raw_enc}\n");
             let def = parse_repart_conf(Some("30-tpm.conf"), &conf).unwrap();
             assert_eq!(def.encrypt, RepartEncryptMode::Tpm2);
 
-            let err = def.ensure_supported().unwrap_err();
+            // Phase 6 removes unconditional static Phase-5 rejection of Encrypt=tpm2.
+            def.validate().unwrap();
+            def.ensure_supported().unwrap();
+            check_repart_encrypt_supported(RepartEncryptMode::Tpm2).unwrap();
+
+            // Runtime probe determines hardware availability.
+            def.ensure_supported_with_tpm2(true).unwrap();
+            check_repart_encrypt_supported_with_tpm2(RepartEncryptMode::Tpm2, true).unwrap();
+
+            let err = def.ensure_supported_with_tpm2(false).unwrap_err();
             assert_eq!(err.errno, Errno::EOPNOTSUPP);
+            assert_eq!(err.detail.as_deref(), Some(TPM2_UNSUPPORTED_DIAGNOSTIC));
             assert_eq!(
-                err.detail.as_deref(),
-                Some(
-                    "Encrypt=tpm2 is not yet supported in Phase 5; TPM2 hardware sealing arrives in Phase 6 (use Encrypt=key-file or Encrypt=pqc)"
-                )
-            );
-            assert_eq!(
-                check_repart_encrypt_supported(RepartEncryptMode::Tpm2),
+                check_repart_encrypt_supported_with_tpm2(RepartEncryptMode::Tpm2, false),
                 Err(err)
             );
         }
-        assert!(check_repart_encrypt_supported(RepartEncryptMode::Off).is_ok());
-        assert!(check_repart_encrypt_supported(RepartEncryptMode::KeyFile).is_ok());
-        assert!(check_repart_encrypt_supported(RepartEncryptMode::Pqc).is_ok());
+        for mode in [
+            RepartEncryptMode::Off,
+            RepartEncryptMode::KeyFile,
+            RepartEncryptMode::Pqc,
+        ] {
+            assert!(check_repart_encrypt_supported(mode).is_ok());
+            assert!(check_repart_encrypt_supported_with_tpm2(mode, false).is_ok());
+            assert!(check_repart_encrypt_supported_with_tpm2(mode, true).is_ok());
+        }
     }
 
     #[test]

@@ -52,6 +52,17 @@ mod helpers {
     /// Targets unmounted by PID 1 during `CloseCleanRoot`.
     pub const SHUTDOWN_UNMOUNT_TARGETS: &[&str] = &["/mnt/cloud", "/tmp", "/usr"];
 
+    /// Runtime directories created early in Stage 2 PID 1 boot (`0o755`, owned by `root:root`).
+    pub const STAGE2_EARLY_RUN_DIRS: &[(&str, u16)] = &[
+        ("/run", 0o755),
+        ("/run/init", 0o755),
+        ("/run/os", 0o755),
+        ("/run/user", 0o755),
+        ("/run/systemd", 0o755),
+        ("/run/log", 0o755),
+        ("/run/log/systemd", 0o755),
+    ];
+
     #[derive(Clone, Default)]
     struct FailedUnit {
         message: String,
@@ -1722,6 +1733,7 @@ mod helpers {
             Start { unit }
             | Stop { unit }
             | Restart { unit }
+            | Reload { unit }
             | Enable { unit }
             | Disable { unit }
             | Status { unit: Some(unit) } => Some(unit),
@@ -2974,7 +2986,8 @@ mod runtime {
     use crate::helpers::{
         ACCEPTS_PER_TICK, BootHealthGate, CgroupOps, ControlClient, DirStat, FailedUnits,
         MAX_INIT_CONFIG_BYTES, MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH,
-        SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
+        SHUTDOWN_UNMOUNT_TARGETS, STAGE2_EARLY_RUN_DIRS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH,
+        UserRuntimeDirOps,
         admit_control, apply_enabled_overrides_map, bless_boot_good_with, build_graph,
         build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
         ensure_user_mode_runtime_dir, execute_soft_reboot_cutover_with, exportd_identity,
@@ -4239,10 +4252,9 @@ mod runtime {
                 return Err("requires PID 1 boot capability".into());
             }
         }
-        ensure_dir_mode("/run", 0o755);
-        ensure_dir_mode("/run/init", 0o755);
-        ensure_dir_mode("/run/os", 0o755);
-        ensure_dir_mode("/run/user", 0o755);
+        for &(dir, mode) in STAGE2_EARLY_RUN_DIRS {
+            ensure_dir_mode(dir, mode);
+        }
         let mut dirs = OsRuntimeOps;
         let passwd = os_services::userdb::read_merged_passwd().map_err(|e| e.to_string())?;
         let (uid, gid) = exportd_identity(&passwd)?;
@@ -7075,5 +7087,65 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             resolve_service_uid_gid(passwd, group, Some("alice"), Some("appgrp")).unwrap(),
             (1000, 2000)
         );
+    }
+
+    #[test]
+    fn stage2_early_run_dirs_include_systemd_and_dispatch_reload_checks_failed_and_authz() {
+        assert!(STAGE2_EARLY_RUN_DIRS.contains(&("/run/systemd", 0o755)));
+        assert!(STAGE2_EARLY_RUN_DIRS.contains(&("/run/log/systemd", 0o755)));
+
+        let graph = os_services::graph::default_boot_graph(0).unwrap();
+        let mut manager = os_services::manager::ServiceManager::new_system(graph).unwrap();
+        let mut failed = FailedUnits::default();
+        failed.record_mandatory_boot_failure("broken.service", "bad override".into());
+
+        let non_root = os_services::control::PeerCred {
+            pid: 90,
+            uid: 1000,
+            gid: 1000,
+        };
+        let root = os_services::control::PeerCred {
+            pid: 1,
+            uid: 0,
+            gid: 0,
+        };
+
+        let (resp, actions) = dispatch_control(
+            &mut manager,
+            &failed,
+            None,
+            non_root,
+            os_services::control::ControlRequest::Reload {
+                unit: "netd.service".into(),
+            },
+            100,
+        );
+        assert!(matches!(
+            resp,
+            os_services::control::ControlResponse::Error {
+                errno: Errno::EPERM,
+                ..
+            }
+        ));
+        assert!(actions.is_empty());
+
+        let (resp, actions) = dispatch_control(
+            &mut manager,
+            &failed,
+            None,
+            root,
+            os_services::control::ControlRequest::Reload {
+                unit: "broken.service".into(),
+            },
+            100,
+        );
+        assert!(matches!(
+            resp,
+            os_services::control::ControlResponse::Error {
+                errno: Errno::EINVAL,
+                ..
+            }
+        ));
+        assert!(actions.is_empty());
     }
 }
