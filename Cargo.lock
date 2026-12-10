@@ -3529,6 +3529,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-tpm2"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hmac",
+ "os-abi",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "os-ui"
 version = "0.1.0"
 dependencies = [
@@ -3580,6 +3597,18 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "os-varlink"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ml-dsa",
+ "os-abi",
+ "os-cloud-iam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
