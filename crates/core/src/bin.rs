@@ -141,6 +141,8 @@ const WRITING: &[&str] = &[
     "updatectl",
     "systemd-sysupdate",
     "homectl",
+    "systemd-cryptenroll",
+    "varlinkctl",
 ];
 
 /// The utility of coreutils named `name`.
@@ -226,6 +228,9 @@ pub const UTILITIES: &[&str] = &[
     "updatectl",
     "systemd-sysupdate",
     "homectl",
+    "systemd-cryptenroll",
+    "varlinkd",
+    "varlinkctl",
     "open",
     "vim",
     "man",

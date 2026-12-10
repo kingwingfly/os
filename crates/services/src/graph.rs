@@ -1020,7 +1020,7 @@ pub fn default_system_units() -> Vec<UnitSpec> {
             environment: BTreeMap::new(),
             load_credential_encrypted: Vec::new(),
             mount: None,
-            enabled: false,
+            enabled: true,
             grant: CapabilityGrant {
                 mount_namespace: MountNsPolicy::System,
                 devices: Vec::new(),
@@ -1335,14 +1335,14 @@ mod tests {
     }
 
     #[test]
-    fn varlinkd_service_is_registered_disabled_optional_with_zero_cloud_scope() {
+    fn varlinkd_service_is_registered_enabled_optional_with_zero_cloud_scope() {
         let mut sys_graph = default_boot_graph(1000).unwrap();
         let varlinkd = sys_graph
             .unit("varlinkd.service")
             .expect("varlinkd.service registered");
         assert!(
-            !varlinkd.enabled,
-            "varlinkd.service stays disabled in Stage A until /usr/bin/varlinkd lands"
+            varlinkd.enabled,
+            "varlinkd.service is enabled in Phase 6 Stage B now that /usr/bin/varlinkd is wired"
         );
         assert_eq!(varlinkd.failure_policy, FailurePolicy::Optional);
         assert_eq!(varlinkd.readiness, Readiness::NotifySocket);
@@ -1353,11 +1353,11 @@ mod tests {
         assert!(varlinkd.grant.cloud_scope.is_empty());
         assert!(varlinkd.grant.devices.is_empty());
 
-        let multi_before = sys_graph.start_plan_for("multi-user.target").unwrap();
-        assert!(!multi_before.contains(&"varlinkd.service".to_string()));
+        let multi_plan = sys_graph.start_plan_for("multi-user.target").unwrap();
+        assert!(multi_plan.contains(&"varlinkd.service".to_string()));
 
-        sys_graph.set_unit_enabled("varlinkd.service", true).unwrap();
-        let multi_after = sys_graph.start_plan_for("multi-user.target").unwrap();
-        assert!(multi_after.contains(&"varlinkd.service".to_string()));
+        sys_graph.set_unit_enabled("varlinkd.service", false).unwrap();
+        let multi_disabled = sys_graph.start_plan_for("multi-user.target").unwrap();
+        assert!(!multi_disabled.contains(&"varlinkd.service".to_string()));
     }
 }

@@ -9,6 +9,14 @@ use crate::bless_boot::{BootCtlBackend, JsonMode, OsBootCtlBackend, format_boot_
 use crate::service::{self, ServiceCommand};
 use crate::sysext::{ExtCtlBackend, OsExtCtlBackend};
 use crate::systemd_creds::write_file_atomic_mode;
+use crate::tpm_ctl_client::{
+    OsTpmCtlBackend, SoftwareVaultTpmCtlBackend, TpmCtlBackend, encode_hex_lower,
+    extend_pcr_digest, format_tpm_ctl_err, hash_for_bank, query_status_or_software_vault,
+};
+use abi::tpm_ctl::{
+    PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI, PRE_UNLOCK_PCRS, PcrBank, TpmPcrlockUpdateReq,
+    TpmPcrlockUpdateResp, TpmReadPcrsReq, TpmReadPcrsResp, TpmStatusResp,
+};
 use abi::boot::{
     BOOT_DEFAULT_KERNEL_PATH, BlsEntry, BlsEntrySource, WasmKernelDescriptor, compare_vpick_version,
     format_bls_entry, format_loader_conf, parse_bls_entry_with_source, parse_loader_conf,
@@ -356,18 +364,32 @@ pub trait SysupdateBackend: BootCtlBackend {
     fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String>;
     fn trigger_reboot(&mut self) -> Result<(), String>;
     fn trigger_soft_reboot(&mut self) -> Result<(), String>;
+    fn tpm_status(&mut self) -> io::Result<TpmStatusResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.status()
+    }
+    fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.read_pcrs(req)
+    }
+    fn tpm_pcrlock_update(&mut self, req: &TpmPcrlockUpdateReq) -> io::Result<TpmPcrlockUpdateResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.pcrlock_update(req)
+    }
 }
 
-struct OsSysupdateBackend {
+pub(crate) struct OsSysupdateBackend {
     boot: OsBootCtlBackend<'static>,
     ext: OsExtCtlBackend<'static>,
+    tpm: OsTpmCtlBackend<'static>,
 }
 
 impl OsSysupdateBackend {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             boot: OsBootCtlBackend::new(),
             ext: OsExtCtlBackend::new(),
+            tpm: OsTpmCtlBackend::new(),
         }
     }
 
@@ -843,6 +865,18 @@ impl SysupdateBackend for OsSysupdateBackend {
             }
             _ => Ok(()),
         }
+    }
+
+    fn tpm_status(&mut self) -> io::Result<TpmStatusResp> {
+        query_status_or_software_vault(&mut self.tpm)
+    }
+
+    fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
+        self.tpm.read_pcrs(req)
+    }
+
+    fn tpm_pcrlock_update(&mut self, req: &TpmPcrlockUpdateReq) -> io::Result<TpmPcrlockUpdateResp> {
+        self.tpm.pcrlock_update(req)
     }
 }
 
@@ -2464,11 +2498,108 @@ fn resolve_active_verified_kernel_ref(
     (default_linux, Vec::new())
 }
 
-fn stage_bls_entry_and_register_tries(
+fn predict_next_boot_pre_unlock_pcrs(
+    bank: PcrBank,
     cand: &VerifiedCandidate,
+    entry: &BlsEntry,
+    cmdline: &str,
+    live_sec: &SecurityStateRecord,
     opts: &UpdateOptions,
     backend: &mut impl SysupdateBackend,
-) -> Result<(String, String), String> {
+) -> Result<BTreeMap<u8, String>, String> {
+    let zero_reg = || vec![0u8; bank.digest_len()];
+
+    // PCR 11: UKI / kernel + initrd measurement.
+    let pcr11_hex = if cand.verified_kernel.is_some() || cand.verified_initramfs.is_some() {
+        let mut reg = zero_reg();
+        if let Some(ref vk) = cand.verified_kernel {
+            let ev = hash_for_bank(bank, &vk.kernel_bytes);
+            reg = extend_pcr_digest(bank, &reg, &ev);
+        }
+        if let Some(ref vi) = cand.verified_initramfs {
+            let ev = hash_for_bank(bank, &vi.bytes);
+            reg = extend_pcr_digest(bank, &reg, &ev);
+        }
+        encode_hex_lower(&reg)
+    } else if let Ok(live) = backend.tpm_read_pcrs(&TpmReadPcrsReq {
+        pcrs: vec![PCR_UKI],
+        bank: Some(bank),
+    }) && let Some(existing) = live.pcrs.get(&PCR_UKI)
+    {
+        existing.clone()
+    } else {
+        let mut reg = zero_reg();
+        let linux_abs = opts.esp_dir.join(entry.linux.trim_start_matches('/'));
+        let payload = fs::read(&linux_abs)
+            .unwrap_or_else(|_| format!("{}:{}", entry.linux, cand.verified_archive_root_hex).into_bytes());
+        let ev = hash_for_bank(bank, &payload);
+        reg = extend_pcr_digest(bank, &reg, &ev);
+        encode_hex_lower(&reg)
+    };
+
+    // PCR 12: Staged kernel command line + committed trust anchor digest.
+    let pcr12_hex = {
+        let mut reg = zero_reg();
+        let cmd_ev = hash_for_bank(bank, cmdline.as_bytes());
+        reg = extend_pcr_digest(bank, &reg, &cmd_ev);
+        if let Some(ref trust_sha) = live_sec.committed_trust_sha384 {
+            let trust_ev = hash_for_bank(bank, trust_sha.as_bytes());
+            reg = extend_pcr_digest(bank, &reg, &trust_ev);
+        }
+        encode_hex_lower(&reg)
+    };
+
+    // PCR 13: Optional `<entry>.extra.d/` sidecar measurements (or live PCR 13 if unchanged).
+    let extra_dir = opts
+        .esp_dir
+        .join("loader/entries")
+        .join(format!("{}.extra.d", entry.id));
+    let pcr13_hex = if extra_dir.is_dir() {
+        let mut files: Vec<(String, PathBuf)> = fs::read_dir(&extra_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut reg = zero_reg();
+        for (name, path) in files {
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("read extra sidecar {}: {e}", path.display()))?;
+            let mut framed = name.into_bytes();
+            framed.push(0);
+            framed.extend_from_slice(&bytes);
+            let ev = hash_for_bank(bank, &framed);
+            reg = extend_pcr_digest(bank, &reg, &ev);
+        }
+        encode_hex_lower(&reg)
+    } else if let Ok(live) = backend.tpm_read_pcrs(&TpmReadPcrsReq {
+        pcrs: vec![PCR_EXTRA_SIDECARS],
+        bank: Some(bank),
+    }) && let Some(existing) = live.pcrs.get(&PCR_EXTRA_SIDECARS)
+    {
+        existing.clone()
+    } else {
+        let ev = hash_for_bank(bank, b"os:extra-sidecars:empty");
+        let reg = extend_pcr_digest(bank, &zero_reg(), &ev);
+        encode_hex_lower(&reg)
+    };
+
+    let mut expected = BTreeMap::new();
+    expected.insert(PCR_UKI, pcr11_hex);
+    expected.insert(PCR_CMDLINE_TRUST, pcr12_hex);
+    expected.insert(PCR_EXTRA_SIDECARS, pcr13_hex);
+    Ok(expected)
+}
+
+fn stage_bls_entry_and_register_tries(
+    cand: &VerifiedCandidate,
+    live_sec: &SecurityStateRecord,
+    opts: &UpdateOptions,
+    backend: &mut impl SysupdateBackend,
+) -> Result<(String, String, bool), String> {
     let entry_id = format!("{}-{}.conf", cand.manifest.slug, cand.manifest.version);
     if !valid_bls_entry_id(&entry_id) {
         return Err(format!("derived BLS entry ID '{entry_id}' is invalid"));
@@ -2541,12 +2672,13 @@ fn stage_bls_entry_and_register_tries(
         sort_key: Some(cand.manifest.slug.clone()),
         linux: linux_rel,
         initrd: initrd_rels,
-        options: vec![cmdline],
+        options: vec![cmdline.clone()],
         machine_id: None,
         architecture: cand.manifest.architecture.clone(),
     };
     let entry_text = format_bls_entry(&entry);
 
+    let mut pcrlock_updated = false;
     if !opts.dry_run {
         // Materialize verified rootfs DDI into real local `os-cowfs` slot volume BEFORE flipping
         // `/boot/loader/loader.conf` default so boot never points at an absent volume!
@@ -2599,9 +2731,36 @@ fn stage_bls_entry_and_register_tries(
         backend
             .register_tries(&reg_req)
             .map_err(|e| format_boot_ctl_err(&opts.prog, &e))?;
+
+        // Phase 6 (#137): When `/dev/tpm-ctl` reports an active TPM2, pre-authorize the staged
+        // next-boot pre-unlock PCR 11/12/13 digests in `pcrlock` (`PolicyOR`, `prune_others: false`).
+        let tpm_status = backend
+            .tpm_status()
+            .map_err(|e| format_tpm_ctl_err(&opts.prog, &e))?;
+        if tpm_status.has_tpm2 {
+            let bank = tpm_status.active_bank.unwrap_or(PcrBank::Sha384);
+            let expected_pcrs = predict_next_boot_pre_unlock_pcrs(
+                bank,
+                cand,
+                &entry,
+                &cmdline,
+                live_sec,
+                opts,
+                backend,
+            )?;
+            let pcrlock_req = TpmPcrlockUpdateReq {
+                policy_id: qualified_id.clone(),
+                expected_pcrs,
+                prune_others: false,
+            };
+            backend
+                .tpm_pcrlock_update(&pcrlock_req)
+                .map_err(|e| format_tpm_ctl_err(&opts.prog, &e))?;
+            pcrlock_updated = true;
+        }
     }
 
-    Ok((qualified_id, slot_vol_id))
+    Ok((qualified_id, slot_vol_id, pcrlock_updated))
 }
 
 fn scan_installed_vpick(dir: &Path) -> BTreeMap<String, Vec<String>> {
@@ -2768,6 +2927,41 @@ fn run_vacuum(
         }
     }
 
+    // Phase 6 (#137): Once the active slot is blessed (`Good`), prune superseded `pcrlock`
+    // policies (`prune_others: true`) so rolled-back boot entries can no longer unseal TPM2 keys.
+    let mut pcrlock_pruned: Vec<String> = Vec::new();
+    let mut pcrlock_updated = false;
+    if !opts.dry_run
+        && let Some(ref active) = status.active_attempt
+        && active.status == BootAttemptStatus::Good
+    {
+        let tpm_status = match backend.tpm_status() {
+            Ok(s) => s,
+            Err(e) => return (None, Some(format_tpm_ctl_err(&opts.prog, &e)), 1),
+        };
+        if tpm_status.has_tpm2 {
+            let live_pcrs = match backend.tpm_read_pcrs(&TpmReadPcrsReq {
+                pcrs: PRE_UNLOCK_PCRS.to_vec(),
+                bank: tpm_status.active_bank,
+            }) {
+                Ok(p) => p,
+                Err(e) => return (None, Some(format_tpm_ctl_err(&opts.prog, &e)), 1),
+            };
+            let req = TpmPcrlockUpdateReq {
+                policy_id: active.qualified_id.clone(),
+                expected_pcrs: live_pcrs.pcrs,
+                prune_others: true,
+            };
+            match backend.tpm_pcrlock_update(&req) {
+                Ok(resp) => {
+                    pcrlock_pruned = resp.pruned_policies;
+                    pcrlock_updated = true;
+                }
+                Err(e) => return (None, Some(format_tpm_ctl_err(&opts.prog, &e)), 1),
+            }
+        }
+    }
+
     let report = json!({
         "dry_run": opts.dry_run,
         "keep": opts.keep,
@@ -2777,6 +2971,8 @@ fn run_vacuum(
         "protected_entries": protected_qids.into_iter().collect::<Vec<_>>(),
         "pruned_entries": pruned_entries,
         "pruned_files": pruned_files,
+        "pcrlock_updated": pcrlock_updated,
+        "pcrlock_pruned": pcrlock_pruned,
     });
     let out = match opts.json {
         JsonMode::Pretty => serde_json::to_string_pretty(&report).unwrap_or_default(),
@@ -3103,15 +3299,17 @@ pub fn run_with(
                 };
                 let mut registered_qid: Option<String> = None;
                 let mut materialized_vol: Option<String> = None;
+                let mut pcrlock_updated = false;
                 match cand.manifest.kind {
                     DdiKind::Sysext => need_refresh_sysext = true,
                     DdiKind::Confext => need_refresh_confext = true,
                     DdiKind::Rootfs | DdiKind::Boot => {
-                        match stage_bls_entry_and_register_tries(cand, &opts, backend) {
-                            Ok((qid, vol_id)) => {
+                        match stage_bls_entry_and_register_tries(cand, &live_sec, &opts, backend) {
+                            Ok((qid, vol_id, updated_pcrlock)) => {
                                 last_bls_qid = Some(qid.clone());
                                 registered_qid = Some(qid);
                                 materialized_vol = Some(vol_id);
+                                pcrlock_updated = updated_pcrlock;
                             }
                             Err(e) => return (None, Some(format!("{}: {e}", opts.prog)), 1),
                         }
@@ -3127,6 +3325,7 @@ pub fn run_with(
                     "slot_volume_id": materialized_vol,
                     "bls_qualified_id": registered_qid,
                     "tries_registered": registered_qid.as_ref().map(|_| DEFAULT_BOOT_TRIES),
+                    "pcrlock_updated": pcrlock_updated,
                 }));
             }
 
@@ -3258,6 +3457,7 @@ mod tests {
         cloud_responses: BTreeMap<String, CloudApiIoctlResp>,
         live_downloads: BTreeMap<String, PulledDdi>,
         materialized_volumes: Vec<(String, String)>,
+        tpm: Option<crate::tpm_ctl_client::test_support::MockTpmCtlBackend>,
     }
 
     impl Default for MockSysupdateBackend {
@@ -3273,6 +3473,7 @@ mod tests {
                 cloud_responses: BTreeMap::new(),
                 live_downloads: BTreeMap::new(),
                 materialized_volumes: Vec::new(),
+                tpm: None,
             }
         }
     }
@@ -3388,6 +3589,27 @@ mod tests {
         fn trigger_soft_reboot(&mut self) -> Result<(), String> {
             self.soft_reboot_triggered = true;
             Ok(())
+        }
+        fn tpm_status(&mut self) -> io::Result<TpmStatusResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.status(),
+                None => SoftwareVaultTpmCtlBackend.status(),
+            }
+        }
+        fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.read_pcrs(req),
+                None => SoftwareVaultTpmCtlBackend.read_pcrs(req),
+            }
+        }
+        fn tpm_pcrlock_update(
+            &mut self,
+            req: &TpmPcrlockUpdateReq,
+        ) -> io::Result<TpmPcrlockUpdateResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.pcrlock_update(req),
+                None => SoftwareVaultTpmCtlBackend.pcrlock_update(req),
+            }
         }
     }
 
@@ -5359,6 +5581,136 @@ mod tests {
         );
         assert_eq!((off_err3, off_code3), (None, 0));
         assert!(exts.join("off-pkg.v/off-pkg_1.0.raw").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sysupdate_updates_pcrlock_on_tpm2_and_prunes_others_on_blessed_vacuum() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+
+        let root = temp_dir("pcrlock");
+        let xfer = root.join("transfer");
+        let esp = root.join("boot");
+        let machines = root.join("machines");
+        let cache = root.join("cache");
+        fs::create_dir_all(&xfer).unwrap();
+        fs::create_dir_all(esp.join("loader/entries")).unwrap();
+        fs::create_dir_all(&machines).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let bundle = PublisherKeyBundle::generate().unwrap();
+        let pk = bundle.public_keys();
+        let pins = json!({
+            "pins": [{
+                "publisher_key_id": "pub-key-1",
+                "subject_org_id": "org-test",
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                "dsa_kid_hex": pk.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                "slh_kid_hex": pk.slh_kid_hex,
+            }]
+        });
+        let pin_file = root.join("pins.json");
+        fs::write(&pin_file, serde_json::to_vec(&pins).unwrap()).unwrap();
+
+        let item = craft_signed_transfer_item(&xfer, &bundle, "os-core", "2.0.0", DdiKind::Rootfs, 20);
+        let feed = json!({
+            "feed": {
+                "schema_version": 1,
+                "generated_at": 1_700_000_000u64,
+                "metadata_ttl_secs": 3600u64,
+                "min_release_seq": 10u64
+            },
+            "items": [item]
+        });
+        fs::write(xfer.join("feed.json"), serde_json::to_vec(&feed).unwrap()).unwrap();
+
+        let mut backend = MockSysupdateBackend {
+            tpm: Some(MockTpmCtlBackend::hardware_sha384()),
+            ..MockSysupdateBackend::default()
+        };
+        backend.security_state.min_release_seq = 10;
+
+        // 1. `update` stages BLS entry + registers tries + calls `TPM_IOC_PCRLOCK_UPDATE`
+        //    with predicted PCRs 11/12/13 (never PCR 14!) and `prune_others: false`.
+        let (out, err, code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                xfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err, code), (None, 0));
+        let rep: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        assert_eq!(rep["staged"][0]["pcrlock_updated"], true);
+        let tpm_ref = backend.tpm.as_ref().unwrap();
+        assert_eq!(tpm_ref.pcrlock_updates.len(), 1);
+        let upd = &tpm_ref.pcrlock_updates[0];
+        assert_eq!(upd.policy_id, "local:os-core-2.0.0.conf");
+        assert!(!upd.prune_others);
+        assert_eq!(
+            upd.expected_pcrs.keys().copied().collect::<Vec<_>>(),
+            PRE_UNLOCK_PCRS.to_vec()
+        );
+
+        // 2. Once booted and blessed (`Good`), `vacuum` prunes superseded `pcrlock` policies!
+        backend.status_resp.active_attempt = Some(ActiveBootAttempt {
+            attempt_id: 2,
+            qualified_id: "local:os-core-2.0.0.conf".to_owned(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(20),
+            uki_sha384: "a".repeat(96),
+            initrd_sha384: None,
+            started_at_sec: 1_700_000_200,
+            status: BootAttemptStatus::Good,
+            fallback_used: false,
+        });
+        // Seed an older superseded policy so pruning removes it.
+        backend
+            .tpm
+            .as_mut()
+            .unwrap()
+            .pcrlock_policies
+            .insert("local:os-core-1.0.0.conf".to_owned(), BTreeMap::new());
+
+        let (vout, verr, vcode) = run_with(
+            "updatectl",
+            &s(&[
+                "vacuum",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((verr, vcode), (None, 0));
+        let vrep: Value = serde_json::from_str(&vout.unwrap()).unwrap();
+        assert_eq!(vrep["pcrlock_updated"], true);
+        assert!(
+            vrep["pcrlock_pruned"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "local:os-core-1.0.0.conf")
+        );
+        let last_upd = backend.tpm.as_ref().unwrap().pcrlock_updates.last().unwrap();
+        assert!(last_upd.prune_others);
+        assert_eq!(last_upd.policy_id, "local:os-core-2.0.0.conf");
 
         let _ = fs::remove_dir_all(&root);
     }

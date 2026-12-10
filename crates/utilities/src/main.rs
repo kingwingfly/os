@@ -216,6 +216,15 @@ fn main() {
     if args[0] == "homectl" {
         std::process::exit(os_utilities::homectl::run(&args[1..]));
     }
+    if args[0] == "systemd-cryptenroll" {
+        std::process::exit(os_utilities::cryptenroll::run(&args[1..]));
+    }
+    if args[0] == "varlinkd" {
+        std::process::exit(os_utilities::varlinkd::run(&args[1..]));
+    }
+    if args[0] == "varlinkctl" {
+        std::process::exit(os_utilities::varlinkctl::run(&args[1..]));
+    }
     if matches!(
         args[0].as_str(),
         "open" | "vim" | "man" | "present" | "stream" | "upload"
