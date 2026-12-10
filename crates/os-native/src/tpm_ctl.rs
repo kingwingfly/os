@@ -5,22 +5,24 @@
 //! [`abi::tpm_ctl::SoftwareVault`] fallback (Phase 6 #137).
 
 use abi::Errno;
-use abi::boot::ExtraSidecarEntry;
 use abi::ext_ctl::ActiveExtInfo;
 use abi::fs::{Access, SetAttr};
 use abi::tpm_ctl::{
-    AttestationBackend, MAX_TPM_CTL_IOCTL_BYTES, PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI,
-    PRE_UNLOCK_PCRS, PcrBank, STAGE2_EXT_PCR, SoftwareVault, TPM_IOC_EVENT_LOG, TPM_IOC_MEASURE,
-    TPM_IOC_PCRLOCK_UPDATE, TPM_IOC_QUOTE, TPM_IOC_READ_PCRS, TPM_IOC_SEAL, TPM_IOC_STATUS,
-    TPM_IOC_UNSEAL, TPM_MEASURE_LOG_PATH, TpmMeasureReq, TpmMeasureResp, TpmPcrlockUpdateReq,
-    TpmQuoteReq, TpmReadPcrsReq, TpmSealReq, TpmStatusResp, TpmUnsealReq, is_tpm_ctl_ioctl,
-    tpm_ctl_ioctl_mutates,
+    AttestationBackend, MAX_TPM_CTL_IOCTL_BYTES, PRE_UNLOCK_PCRS, STAGE2_EXT_PCR, SoftwareVault,
+    TPM_IOC_EVENT_LOG, TPM_IOC_MEASURE, TPM_IOC_PCRLOCK_UPDATE, TPM_IOC_QUOTE, TPM_IOC_READ_PCRS,
+    TPM_IOC_SEAL, TPM_IOC_STATUS, TPM_IOC_UNSEAL, TPM_MEASURE_LOG_PATH, TpmMeasureReq,
+    TpmMeasureResp, TpmPcrlockUpdateReq, TpmPcrlockUpdateResp, TpmQuoteReq, TpmReadPcrsReq,
+    TpmSealReq, TpmStatusResp, TpmUnsealReq, is_tpm_ctl_ioctl, tpm_ctl_ioctl_mutates,
+};
+pub use abi::tpm_ctl::{
+    PreUnlockExtraSidecar, PreUnlockMeasurementEvent, PreUnlockMeasurementInput,
+    PreUnlockStage1Confext, build_pre_unlock_measurement_events, build_stage1_early_confext_event,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use os_tpm2::{NativeTpm2Backend, hash_for_bank, predict_pcr_extend};
+use os_tpm2::NativeTpm2Backend;
+pub use os_tpm2::predict_pre_unlock_pcrs;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use vfs::{StartAnchor, Vfs};
 use zeroize::Zeroizing;
@@ -34,6 +36,8 @@ pub const DEFAULT_TPM2_DEVICE_SPEC: &str = "auto";
 pub const TPM2_DEVICE_ENV_VAR: &str = "OS_TPM2_DEVICE";
 
 const MAX_DESCRIPTION_BYTES: usize = 1024;
+const DEFAULT_BOOT_PCRLOCK_POLICY_ID: &str = "boot-current";
+const MAX_PCRLOCK_POLICY_ID_BYTES: usize = 128;
 
 /// Resolve the effective `--tpm2-device` specification from CLI flag -> `OS_TPM2_DEVICE` env ->
 /// `"auto"`.
@@ -59,43 +63,8 @@ pub fn probe_runtime_tpm2_available() -> bool {
     os_tpm2::open_device(DEFAULT_TPM2_DEVICE_SPEC, None).is_ok()
 }
 
-/// Deterministic digest descriptor for a Stage 1 early `confext` measured into PCR 13.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Stage1EarlyConfextDigest {
-    pub name: String,
-    pub version: String,
-    pub root_digest_sha384: String,
-}
-
-impl From<&ActiveExtInfo> for Stage1EarlyConfextDigest {
-    fn from(info: &ActiveExtInfo) -> Self {
-        Self {
-            name: info.name.clone(),
-            version: info.version.clone(),
-            root_digest_sha384: info.root_digest_sha384.clone(),
-        }
-    }
-}
-
-/// Complete deterministic inputs measured into pre-unlock PCRs 11, 12, and 13 strictly BEFORE
-/// `early_init` unlocks or mounts `/var`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreUnlockMeasurementInput {
-    /// PCR 11: Stage 0 UKI / kernel SHA-384 digest.
-    pub uki_sha384: String,
-    /// PCR 11: Release manifest identifier.
-    pub release_id: String,
-    /// PCR 11: Verified `initramfs` SHA-384 digest.
-    pub initramfs_sha384: String,
-    /// PCR 12: Locked effective kernel command line (`locked_policy.effective_cmdline`).
-    pub effective_cmdline: String,
-    /// PCR 12: Security anchor digest (`security_state.committed_trust_sha384`).
-    pub committed_trust_sha384: Option<String>,
-    /// PCR 13: `<entry>.extra.d/` sidecars (sorted canonically before extending).
-    pub extra_sidecars: Vec<ExtraSidecarEntry>,
-    /// PCR 13: Optional Stage 1 early `confext` layers (measured strictly before `/var` unlock).
-    pub stage1_early_confexts: Vec<Stage1EarlyConfextDigest>,
-}
+/// Backwards-compatible alias for [`PreUnlockStage1Confext`].
+pub type Stage1EarlyConfextDigest = PreUnlockStage1Confext;
 
 fn sanitize_description(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(MAX_DESCRIPTION_BYTES));
@@ -113,6 +82,24 @@ fn sanitize_description(raw: &str) -> String {
     cleaned
 }
 
+fn sanitize_pcrlock_policy_id(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_PCRLOCK_POLICY_ID_BYTES));
+    for ch in raw.trim().chars() {
+        if ch == '\0' || ch.is_control() {
+            continue;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_PCRLOCK_POLICY_ID_BYTES {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.is_empty() {
+        DEFAULT_BOOT_PCRLOCK_POLICY_ID.to_owned()
+    } else {
+        cleaned
+    }
+}
+
 fn make_measure_req(
     pcr: u8,
     event_type: impl Into<String>,
@@ -128,135 +115,19 @@ fn make_measure_req(
     }
 }
 
-/// Build the single deterministic [`TpmMeasureReq`] for one Stage 1 early `confext` into PCR 13.
-pub fn stage1_early_confext_measure_req(ext: &Stage1EarlyConfextDigest) -> TpmMeasureReq {
-    let payload = format!(
-        "os.measure.v1:pcr13:early-confext:{}:{}:{}",
-        ext.name, ext.version, ext.root_digest_sha384
-    );
-    let desc = format!(
-        "stage1 early confext {}@{} sha384={}",
-        ext.name, ext.version, ext.root_digest_sha384
-    );
-    make_measure_req(
-        PCR_EXTRA_SIDECARS,
-        "stage1-early-confext",
-        &desc,
-        payload.as_bytes(),
-    )
+/// Build the single deterministic [`TpmMeasureReq`] for one Stage 1 early `confext` into PCR 13,
+/// delegating directly to the canonical [`build_stage1_early_confext_event`] in `os-abi`.
+pub fn stage1_early_confext_measure_req(ext: &PreUnlockStage1Confext) -> TpmMeasureReq {
+    build_stage1_early_confext_event(ext).to_measure_req()
 }
 
-/// Build the exact ordered list of pre-unlock [`TpmMeasureReq`] events for PCRs 11, 12, and 13.
+/// Build the exact ordered list of pre-unlock [`TpmMeasureReq`] events for PCRs 11, 12, and 13,
+/// delegating directly to the canonical [`build_pre_unlock_measurement_events`] in `os-abi`.
 pub fn pre_unlock_measurement_events(input: &PreUnlockMeasurementInput) -> Vec<TpmMeasureReq> {
-    let mut events = Vec::new();
-
-    // PCR 11 (`PCR_UKI`): Stage 0 UKI digest, release manifest ID, initramfs_sha384.
-    events.push(make_measure_req(
-        PCR_UKI,
-        "uki",
-        &format!("stage0 uki sha384={}", input.uki_sha384),
-        format!("os.measure.v1:pcr11:uki:{}", input.uki_sha384).as_bytes(),
-    ));
-    events.push(make_measure_req(
-        PCR_UKI,
-        "release-manifest",
-        &format!("release manifest id={}", input.release_id),
-        format!("os.measure.v1:pcr11:release:{}", input.release_id).as_bytes(),
-    ));
-    events.push(make_measure_req(
-        PCR_UKI,
-        "initramfs",
-        &format!("initramfs sha384={}", input.initramfs_sha384),
-        format!("os.measure.v1:pcr11:initramfs:{}", input.initramfs_sha384).as_bytes(),
-    ));
-
-    // PCR 12 (`PCR_CMDLINE_TRUST`): locked effective cmdline + security trust anchor.
-    events.push(make_measure_req(
-        PCR_CMDLINE_TRUST,
-        "cmdline",
-        &format!("effective cmdline={}", input.effective_cmdline),
-        format!("os.measure.v1:pcr12:cmdline:{}", input.effective_cmdline).as_bytes(),
-    ));
-    let anchor = input
-        .committed_trust_sha384
-        .as_deref()
-        .unwrap_or("none");
-    events.push(make_measure_req(
-        PCR_CMDLINE_TRUST,
-        "trust-anchor",
-        &format!("security trust anchor committed_trust_sha384={anchor}"),
-        format!("os.measure.v1:pcr12:trust-anchor:{anchor}").as_bytes(),
-    ));
-
-    // PCR 13 (`PCR_EXTRA_SIDECARS`): sorted `<entry>.extra.d/` sidecar digests + Stage 1 early
-    // confexts.
-    let mut sorted_sidecars = input.extra_sidecars.clone();
-    sorted_sidecars.sort_by(|a, b| {
-        (a.kind.as_str(), a.name.as_str(), a.sha384.as_str())
-            .cmp(&(b.kind.as_str(), b.name.as_str(), b.sha384.as_str()))
-    });
-    if sorted_sidecars.is_empty() {
-        events.push(make_measure_req(
-            PCR_EXTRA_SIDECARS,
-            "extra-sidecars-none",
-            "stage0 extra.d sidecars=none",
-            b"os.measure.v1:pcr13:extra-sidecars:none",
-        ));
-    } else {
-        for sidecar in &sorted_sidecars {
-            let payload = format!(
-                "os.measure.v1:pcr13:extra-sidecar:{}:{}:{}",
-                sidecar.kind, sidecar.name, sidecar.sha384
-            );
-            let desc = format!(
-                "stage0 extra.d sidecar {}/{} sha384={}",
-                sidecar.kind, sidecar.name, sidecar.sha384
-            );
-            events.push(make_measure_req(
-                PCR_EXTRA_SIDECARS,
-                "extra-sidecar",
-                &desc,
-                payload.as_bytes(),
-            ));
-        }
-    }
-
-    let mut sorted_confexts = input.stage1_early_confexts.clone();
-    sorted_confexts.sort();
-    for confext in &sorted_confexts {
-        events.push(stage1_early_confext_measure_req(confext));
-    }
-
-    events
-}
-
-/// Deterministically predict the resulting pre-unlock PCR 11, 12, and 13 hex digests for `bank`
-/// given `input` (for `pcrlock` `PolicyOR` pre-registration across UKI/release upgrades).
-pub fn predict_pre_unlock_pcrs(
-    bank: PcrBank,
-    input: &PreUnlockMeasurementInput,
-) -> Result<BTreeMap<u8, String>, Errno> {
-    let events = pre_unlock_measurement_events(input);
-    let mut by_pcr: BTreeMap<u8, Vec<Vec<u8>>> = BTreeMap::new();
-    for pcr in PRE_UNLOCK_PCRS {
-        by_pcr.insert(pcr, Vec::new());
-    }
-    for ev in events {
-        let raw = STANDARD
-            .decode(ev.data_b64.as_deref().ok_or(Errno::EINVAL)?)
-            .map_err(|_| Errno::EINVAL)?;
-        let digest = hash_for_bank(bank, &raw);
-        by_pcr.entry(ev.pcr).or_default().push(digest);
-    }
-
-    let mut out = BTreeMap::new();
-    for pcr in PRE_UNLOCK_PCRS {
-        let digests = by_pcr.get(&pcr).map(Vec::as_slice).unwrap_or(&[]);
-        let slices: Vec<&[u8]> = digests.iter().map(Vec::as_slice).collect();
-        let predicted = predict_pcr_extend(bank, None, &slices)?;
-        out.insert(pcr, predicted);
-    }
-    Ok(out)
+    build_pre_unlock_measurement_events(input)
+        .into_iter()
+        .map(|ev| ev.to_measure_req())
+        .collect()
 }
 
 /// Build the deterministic [`TpmMeasureReq`] extending PCR 14 (`STAGE2_EXT_PCR`) after a Stage 2
@@ -337,6 +208,7 @@ pub struct NativeTpmCtlController {
     vault: SoftwareVault,
     state_dir: PathBuf,
     device_spec: String,
+    auto_seeded_policy_id: Option<String>,
 }
 
 impl NativeTpmCtlController {
@@ -356,6 +228,7 @@ impl NativeTpmCtlController {
                 vault: SoftwareVault::new(),
                 state_dir,
                 device_spec: trimmed.to_owned(),
+                auto_seeded_policy_id: None,
             });
         }
         if trimmed == DEFAULT_TPM2_DEVICE_SPEC {
@@ -365,6 +238,7 @@ impl NativeTpmCtlController {
                 vault: SoftwareVault::new(),
                 state_dir,
                 device_spec: DEFAULT_TPM2_DEVICE_SPEC.to_owned(),
+                auto_seeded_policy_id: None,
             });
         }
         let backend = os_tpm2::open_device(trimmed, Some(&state_dir))
@@ -374,6 +248,7 @@ impl NativeTpmCtlController {
             vault: SoftwareVault::new(),
             state_dir,
             device_spec: trimmed.to_owned(),
+            auto_seeded_policy_id: None,
         })
     }
 
@@ -388,6 +263,7 @@ impl NativeTpmCtlController {
             vault: SoftwareVault::new(),
             state_dir,
             device_spec: device_spec.into(),
+            auto_seeded_policy_id: None,
         }
     }
 
@@ -398,6 +274,7 @@ impl NativeTpmCtlController {
             vault: SoftwareVault::new(),
             state_dir,
             device_spec: "software-vault".to_owned(),
+            auto_seeded_policy_id: None,
         }
     }
 
@@ -470,6 +347,37 @@ impl NativeTpmCtlController {
         Ok(results)
     }
 
+    /// If a live TPM2 backend is attached and `$STATE/tpm2-pcrlock.json` has zero registered
+    /// policies yet, automatically seed `update_pcrlock` with the active boot's live pre-unlock
+    /// PCR 11–13 values keyed by `policy_id` so fresh TPM2 hosts start with an initialized
+    /// `$STATE/tpm2-pcrlock.json` (`B2`).
+    ///
+    /// Returns `Ok(None)` when running on `SoftwareVault` or when `pcrlock` already contains at
+    /// least one policy (never clobbering existing policies).
+    pub fn seed_pcrlock_if_empty(
+        &mut self,
+        policy_id: &str,
+    ) -> Result<Option<TpmPcrlockUpdateResp>, Errno> {
+        let Some(backend) = self.backend.as_mut() else {
+            return Ok(None);
+        };
+        if !backend.has_tpm2() || !backend.pcrlock_store().is_empty() {
+            return Ok(None);
+        }
+        let live = backend.read_pcrs(&TpmReadPcrsReq {
+            pcrs: PRE_UNLOCK_PCRS.to_vec(),
+            bank: Some(backend.active_bank()),
+        })?;
+        let clean_id = sanitize_pcrlock_policy_id(policy_id);
+        let resp = backend.update_pcrlock(&TpmPcrlockUpdateReq {
+            policy_id: clean_id.clone(),
+            expected_pcrs: live.pcrs,
+            prune_others: false,
+        })?;
+        self.auto_seeded_policy_id = Some(clean_id);
+        Ok(Some(resp))
+    }
+
     /// Measure verified Stage 1 early `confext` layers into PCR 13 (`PCR_EXTRA_SIDECARS`) strictly
     /// BEFORE `/var` unlock.
     pub fn measure_stage1_early_confexts(
@@ -482,13 +390,32 @@ impl NativeTpmCtlController {
         if early_confexts.is_empty() {
             return Ok(Vec::new());
         }
-        let mut digests: Vec<Stage1EarlyConfextDigest> =
-            early_confexts.iter().map(Stage1EarlyConfextDigest::from).collect();
+        let mut digests: Vec<PreUnlockStage1Confext> = early_confexts
+            .iter()
+            .map(PreUnlockStage1Confext::from)
+            .collect();
         digests.sort();
         let mut results = Vec::with_capacity(digests.len());
         for ext in &digests {
             let req = stage1_early_confext_measure_req(ext);
             results.push(backend.measure_event(&req)?);
+        }
+        // If this fresh boot just auto-seeded its single initial pcrlock entry before Stage 1
+        // early confexts were mounted, keep that single entry aligned with the post-early-confext
+        // pre-unlock PCR 13 value (never modifying already-initialized / multi-policy stores).
+        if let Some(ref seeded_id) = self.auto_seeded_policy_id {
+            let ids = backend.pcrlock_store().policy_ids();
+            if ids.len() == 1 && ids[0] == *seeded_id {
+                let live = backend.read_pcrs(&TpmReadPcrsReq {
+                    pcrs: PRE_UNLOCK_PCRS.to_vec(),
+                    bank: Some(backend.active_bank()),
+                })?;
+                backend.update_pcrlock(&TpmPcrlockUpdateReq {
+                    policy_id: seeded_id.clone(),
+                    expected_pcrs: live.pcrs,
+                    prune_others: false,
+                })?;
+            }
         }
         Ok(results)
     }
@@ -647,6 +574,7 @@ impl NativeTpmCtlController {
                     None => self.vault.update_pcrlock(&req),
                 }
                 .map_err(abi::Error::from)?;
+                self.auto_seeded_policy_id = None;
                 serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
             }
             _ => Err(abi::Error::new(Errno::ENOTTY)),
@@ -726,14 +654,19 @@ pub async fn project_tpm2_measure_log(vfs: &Vfs, ndjson: &str) -> vfs::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abi::boot::ExtraSidecarEntry;
     use abi::fs::FsId;
     use abi::tpm_ctl::{
-        SOFTWARE_VAULT_BACKEND, TPM_CTL_DEVICE, TpmEventLogEntry, TpmEventLogResp,
-        TpmPcrlockUpdateResp, TpmQuoteResp, TpmReadPcrsResp, TpmSealResp, TpmUnsealResp,
+        PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI, PcrBank, SOFTWARE_VAULT_BACKEND,
+        TPM_CTL_DEVICE, TpmEventLogEntry, TpmEventLogResp, TpmQuoteResp, TpmReadPcrsResp,
+        TpmSealResp, TpmUnsealResp,
     };
     use os_core::permissions::Identity;
-    use os_tpm2::{PCRLOCK_STATE_FILENAME, SimTpm2Config, SimTpm2Transport};
+    use os_tpm2::{
+        PCRLOCK_STATE_FILENAME, SimTpm2Config, SimTpm2Transport, hash_for_bank, predict_pcr_extend,
+    };
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
     use vfs::devfs::{DefaultDeviceBackend, DevTmpFs};
     use vfs::fs::memfs::MemFs;
@@ -826,7 +759,7 @@ mod tests {
             initramfs_sha384: "11".repeat(48),
             effective_cmdline: "root=cowfs:var-vol os.usr=image:base quiet".to_owned(),
             committed_trust_sha384: Some("aa".repeat(48)),
-            extra_sidecars: sidecars,
+            extra_sidecars: sidecars.iter().map(PreUnlockExtraSidecar::from).collect(),
             stage1_early_confexts: Vec::new(),
         }
     }
@@ -1390,6 +1323,325 @@ mod tests {
 
             vfs.close(1, rw_fd).await.unwrap();
         }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tpm2_pcrlock_upgrade_lifecycle_without_reseal_e2e() {
+        let dir = unique_tmp_dir("pcrlock-upgrade-e2e");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let vfs = build_test_vfs().await;
+
+            // Fresh native TPM2 host with ZERO `$STATE/tpm2-pcrlock.json` policies.
+            let sim = SimTpm2Transport::new(SimTpm2Config {
+                state_file: Some(dir.join("tpm2-sim-state.json")),
+                ..SimTpm2Config::default()
+            })
+            .expect("create SimTpm2Transport");
+            let backend = NativeTpm2Backend::new(sim.into(), Some(&dir))
+                .expect("init NativeTpm2Backend");
+            let mut ctl = NativeTpmCtlController::from_backend(Some(backend), dir.clone(), "sim");
+            assert!(ctl.has_tpm2());
+            assert!(
+                !dir.join(PCRLOCK_STATE_FILENAME).exists(),
+                "fresh host must start without tpm2-pcrlock.json"
+            );
+
+            let rw_fd = vfs
+                .openat(1, StartAnchor::Root, TPM_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            let status0: TpmStatusResp = serde_json::from_value(
+                ctl.handle_ioctl(&vfs, 1, rw_fd, TPM_IOC_STATUS, Value::Null)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(status0.pcrlock_policies.is_empty());
+
+            let sidecars = vec![ExtraSidecarEntry {
+                name: "10-base.confext.raw".into(),
+                kind: "confext".into(),
+                sha384: "33".repeat(48),
+                path: "loader/entries/os-v1.extra.d/10-base.confext.raw".into(),
+            }];
+            let boot_v1 = sample_boot_input(0x11, sidecars.clone());
+            let boot_v2 = sample_boot_input(0x22, sidecars.clone());
+            let boot_v3 = sample_boot_input(0x33, sidecars.clone());
+
+            // (a) Fresh os-native boot v1 (empty pcrlock!) -> measure_pre_unlock ->
+            //     TPM_IOC_SEAL(use_pcrlock=true) MUST succeed with ZERO ENOENT (B2)!
+            ctl.measure_pre_unlock(&boot_v1)
+                .expect("pre-unlock measure boot v1");
+            let var_secret = b"phase6-var-luks2-master-key-no-reseal-needed";
+            let sealed_v1: TpmSealResp = serde_json::from_value(
+                ctl.handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_SEAL,
+                    json!({
+                        "pcrs": [11, 12, 13],
+                        "pre_unlock_only": true,
+                        "purpose": "var-luks2",
+                        "plaintext_b64": STANDARD.encode(var_secret),
+                        "use_pcrlock": true
+                    }),
+                )
+                .await
+                .expect("B2: fresh boot seal(use_pcrlock=true) must succeed without ENOENT"),
+            )
+            .unwrap();
+            assert!(sealed_v1.pcrlock);
+            assert!(
+                dir.join(PCRLOCK_STATE_FILENAME).is_file(),
+                "B2: $STATE/tpm2-pcrlock.json must be initialized on first pcrlock seal"
+            );
+
+            // Sanity-check unseal on v1 right after sealing.
+            let unsealed_v1: TpmUnsealResp = serde_json::from_value(
+                ctl.handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_UNSEAL,
+                    json!({
+                        "blob_b64": sealed_v1.blob_b64,
+                        "pcrs": [11, 12, 13],
+                        "pcrlock": true,
+                        "purpose": "var-luks2"
+                    }),
+                )
+                .await
+                .expect("unseal original v1 blob on boot v1"),
+            )
+            .unwrap();
+            assert!(unsealed_v1.pcrlock_used);
+            assert_eq!(
+                STANDARD.decode(&unsealed_v1.plaintext_b64).unwrap(),
+                var_secret
+            );
+
+            // (b) Predict next boot v2 PCRs via canonical `os_tpm2::predict_pre_unlock_pcrs` AND
+            //     verify exact parity with `build_pre_unlock_measurement_events` -> call
+            //     `TPM_IOC_PCRLOCK_UPDATE(v2)` WITHOUT re-sealing the v1 blob (B3)!
+            let predicted_v2 = os_tpm2::predict_pre_unlock_pcrs(PcrBank::Sha384, &boot_v2)
+                .expect("predict v2 pre-unlock PCRs");
+            let events_v2 = build_pre_unlock_measurement_events(&boot_v2);
+            let mut by_pcr: BTreeMap<u8, Vec<Vec<u8>>> = BTreeMap::new();
+            for pcr in PRE_UNLOCK_PCRS {
+                by_pcr.insert(pcr, Vec::new());
+            }
+            for ev in &events_v2 {
+                by_pcr
+                    .entry(ev.pcr)
+                    .or_default()
+                    .push(hash_for_bank(PcrBank::Sha384, &ev.payload));
+            }
+            for pcr in PRE_UNLOCK_PCRS {
+                let slices: Vec<&[u8]> = by_pcr[&pcr].iter().map(Vec::as_slice).collect();
+                assert_eq!(
+                    predicted_v2[&pcr],
+                    predict_pcr_extend(PcrBank::Sha384, None, &slices).unwrap()
+                );
+            }
+
+            let upd_v2: TpmPcrlockUpdateResp = serde_json::from_value(
+                ctl.handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_PCRLOCK_UPDATE,
+                    json!({
+                        "policy_id": "local:os-v2.conf",
+                        "expected_pcrs": predicted_v2,
+                        "prune_others": false
+                    }),
+                )
+                .await
+                .expect("stage v2 pcrlock policy without re-sealing"),
+            )
+            .unwrap();
+            assert!(upd_v2.active_policies.contains(&"local:os-v2.conf".to_owned()));
+            assert_eq!(upd_v2.active_policies.len(), 2);
+
+            // (c) Simulated reboot into v2 (real `measure_pre_unlock(&boot_v2)`) ->
+            //     `TPM_IOC_UNSEAL` on the ORIGINAL v1 blob MUST SUCCEED without re-sealing!
+            ctl.backend_mut().unwrap().reset_sim_for_reboot().unwrap();
+            ctl.measure_pre_unlock(&boot_v2)
+                .expect("pre-unlock measure boot v2");
+            let unsealed_on_v2: TpmUnsealResp = serde_json::from_value(
+                ctl.handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_UNSEAL,
+                    json!({
+                        "blob_b64": sealed_v1.blob_b64,
+                        "pcrs": [11, 12, 13],
+                        "pcrlock": true,
+                        "purpose": "var-luks2"
+                    }),
+                )
+                .await
+                .expect("B3: original v1 blob MUST unseal cleanly after reboot into predicted v2"),
+            )
+            .unwrap();
+            assert!(unsealed_on_v2.pcrlock_used);
+            assert_eq!(
+                STANDARD.decode(&unsealed_on_v2.plaintext_b64).unwrap(),
+                var_secret
+            );
+
+            // (d) Simulated reboot into unpredicted v3 -> `TPM_IOC_UNSEAL` MUST fail with EACCES!
+            ctl.backend_mut().unwrap().reset_sim_for_reboot().unwrap();
+            ctl.measure_pre_unlock(&boot_v3)
+                .expect("pre-unlock measure boot v3");
+            let err_v3 = ctl
+                .handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_UNSEAL,
+                    json!({
+                        "blob_b64": sealed_v1.blob_b64,
+                        "pcrs": [11, 12, 13],
+                        "pcrlock": true,
+                        "purpose": "var-luks2"
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err_v3.errno,
+                Errno::EACCES,
+                "unpredicted boot v3 MUST fail unseal with EACCES"
+            );
+
+            // (e) Reboot back into blessed v2 -> `TPM_IOC_PCRLOCK_UPDATE(v2, prune_others=true)`
+            //     (v2 still unseals) -> simulated reboot back into pruned v1 MUST fail EACCES!
+            ctl.backend_mut().unwrap().reset_sim_for_reboot().unwrap();
+            ctl.measure_pre_unlock(&boot_v2)
+                .expect("pre-unlock measure blessed boot v2");
+            let prune_resp: TpmPcrlockUpdateResp = serde_json::from_value(
+                ctl.handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_PCRLOCK_UPDATE,
+                    json!({
+                        "policy_id": "local:os-v2.conf",
+                        "expected_pcrs": predicted_v2,
+                        "prune_others": true
+                    }),
+                )
+                .await
+                .expect("prune old v1 policy after blessing v2"),
+            )
+            .unwrap();
+            assert_eq!(prune_resp.active_policies, vec!["local:os-v2.conf"]);
+            assert_eq!(prune_resp.pruned_policies.len(), 1);
+
+            // Blessed v2 still unseals the original v1 blob after pruning v1!
+            let unsealed_v2_post_prune: TpmUnsealResp = serde_json::from_value(
+                ctl.handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_UNSEAL,
+                    json!({
+                        "blob_b64": sealed_v1.blob_b64,
+                        "pcrs": [11, 12, 13],
+                        "pcrlock": true,
+                        "purpose": "var-luks2"
+                    }),
+                )
+                .await
+                .expect("blessed v2 must still unseal after pruning v1"),
+            )
+            .unwrap();
+            assert_eq!(
+                STANDARD.decode(&unsealed_v2_post_prune.plaintext_b64).unwrap(),
+                var_secret
+            );
+
+            // Simulated reboot back into pruned v1 MUST fail closed with EACCES!
+            ctl.backend_mut().unwrap().reset_sim_for_reboot().unwrap();
+            ctl.measure_pre_unlock(&boot_v1)
+                .expect("pre-unlock measure pruned boot v1");
+            let err_v1_pruned = ctl
+                .handle_ioctl(
+                    &vfs,
+                    1,
+                    rw_fd,
+                    TPM_IOC_UNSEAL,
+                    json!({
+                        "blob_b64": sealed_v1.blob_b64,
+                        "pcrs": [11, 12, 13],
+                        "pcrlock": true,
+                        "purpose": "var-luks2"
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err_v1_pruned.errno,
+                Errno::EACCES,
+                "reboot back into pruned v1 MUST fail unseal with EACCES"
+            );
+
+            vfs.close(1, rw_fd).await.unwrap();
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tpm2_boot_seed_pcrlock_if_empty_initializes_fresh_host_only_once() {
+        let dir = unique_tmp_dir("boot-seed-pcrlock");
+
+        // SoftwareVault controller is a clean no-op.
+        let mut sw = NativeTpmCtlController::software_only(dir.clone());
+        assert_eq!(sw.seed_pcrlock_if_empty("local:os-v1.conf").unwrap(), None);
+
+        let sim = SimTpm2Transport::new(SimTpm2Config {
+            state_file: Some(dir.join("tpm2-sim-state.json")),
+            ..SimTpm2Config::default()
+        })
+        .expect("create SimTpm2Transport");
+        let backend = NativeTpm2Backend::new(sim.into(), Some(&dir))
+            .expect("init NativeTpm2Backend");
+        let mut ctl = NativeTpmCtlController::from_backend(Some(backend), dir.clone(), "sim");
+
+        let boot_v1 = sample_boot_input(0x51, Vec::new());
+        ctl.measure_pre_unlock(&boot_v1).unwrap();
+        assert!(!dir.join(PCRLOCK_STATE_FILENAME).exists());
+
+        // Stage 1 boot seeding initializes `$STATE/tpm2-pcrlock.json` under the active entry ID.
+        let seeded = ctl
+            .seed_pcrlock_if_empty("local:os-v1.conf")
+            .expect("seed_pcrlock_if_empty")
+            .expect("fresh TPM2 host must seed initial policy");
+        assert_eq!(seeded.policy_id, "local:os-v1.conf");
+        assert_eq!(seeded.active_policies, vec!["local:os-v1.conf"]);
+        assert!(dir.join(PCRLOCK_STATE_FILENAME).is_file());
+
+        // Subsequent call on non-empty pcrlock MUST be a no-op (never clobbering existing state).
+        assert_eq!(
+            ctl.seed_pcrlock_if_empty("local:should-not-overwrite.conf")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            ctl.status().unwrap().pcrlock_policies,
+            vec!["local:os-v1.conf"]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5298,7 +5298,11 @@ impl KernelActor {
                     .unwrap_or_else(|| release.initramfs_sha384.clone()),
                 effective_cmdline: policy.effective_cmdline.clone(),
                 committed_trust_sha384: boot_ctl.security_state.committed_trust_sha384.clone(),
-                extra_sidecars: policy.extra_sidecars.clone(),
+                extra_sidecars: policy
+                    .extra_sidecars
+                    .iter()
+                    .map(crate::tpm_ctl::PreUnlockExtraSidecar::from)
+                    .collect(),
                 stage1_early_confexts: Vec::new(),
             }
         } else {
@@ -5318,6 +5322,37 @@ impl KernelActor {
                 let _ = mount.close_clean().await;
             }
             return Err(format!("pre-unlock TPM2 measurement failed: {e:?}"));
+        }
+        // B2: On fresh TPM2 hosts with 0 pcrlock policies yet, automatically seed
+        // `$STATE/tpm2-pcrlock.json` with this active boot's live pre-unlock PCR 11–13 values
+        // keyed by the active boot entry ID so sealing commands never fail with ENOENT.
+        if tpm_ctl.has_tpm2() {
+            let active_entry_id = initial_locked_policy
+                .as_ref()
+                .map(|p| p.qualified_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    initial_locked_policy
+                        .as_ref()
+                        .map(|p| p.entry_id.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    boot_ctl
+                        .boot_state
+                        .active_attempt
+                        .as_ref()
+                        .map(|a| a.qualified_id.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("boot-current");
+            if let Err(e) = tpm_ctl.seed_pcrlock_if_empty(active_entry_id) {
+                let mounts = cowfs_mounts.borrow().clone();
+                for mount in mounts {
+                    let _ = mount.close_clean().await;
+                }
+                return Err(format!("seed initial TPM2 pcrlock failed: {e:?}"));
+            }
         }
         if let Err(e) = crate::tpm_ctl::project_tpm2_measure_log(
             &vfs,
@@ -25212,73 +25247,93 @@ mod phase5_native_tests {
 
             let guest_daemon_kc = kernel_client.clone();
             let guest_daemon = tokio::task::spawn_local(async move {
-                let conn_sock = loop {
-                    if let Some((sid, _cred)) = guest_daemon_kc
-                        .call_async(|reply| KernelCmd::SockAccept {
-                            pid: 1,
-                            sock_id: srv_sock,
-                            nonblock_new: true,
-                            reply,
-                        })
-                        .await
-                        .unwrap()
-                    {
-                        break sid;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                let mut boot_svc = os_varlink::VarlinkService::new(ServiceMeta::default());
+                boot_svc.register_builtin_interface("io.systemd.Boot").unwrap();
+                let root = abi::socket::PeerCred {
+                    pid: 1,
+                    uid: 0,
+                    gid: 0,
                 };
-                let mut buf = Vec::new();
-                loop {
-                    match guest_daemon_kc
-                        .call_async(|reply| KernelCmd::SockRecvMsg {
+                // Handle 2 calls on `/run/systemd/io.systemd.Boot`:
+                // 1) `io.systemd.Boot.GetStatus`
+                // 2) `org.varlink.service.GetInterfaceDescription({ "interface": "io.systemd.Boot" })`
+                for expected_method in [
+                    "io.systemd.Boot.GetStatus",
+                    "org.varlink.service.GetInterfaceDescription",
+                ] {
+                    let conn_sock = loop {
+                        if let Some((sid, _cred)) = guest_daemon_kc
+                            .call_async(|reply| KernelCmd::SockAccept {
+                                pid: 1,
+                                sock_id: srv_sock,
+                                nonblock_new: true,
+                                reply,
+                            })
+                            .await
+                            .unwrap()
+                        {
+                            break sid;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    };
+                    let mut buf = Vec::new();
+                    loop {
+                        match guest_daemon_kc
+                            .call_async(|reply| KernelCmd::SockRecvMsg {
+                                pid: 1,
+                                sock_id: conn_sock,
+                                max_bytes: 4096,
+                                max_fds: 0,
+                                flags: 0,
+                                reply,
+                            })
+                            .await
+                        {
+                            Ok(r) if !r.data.is_empty() => {
+                                buf.extend_from_slice(&r.data);
+                                if buf.contains(&0) {
+                                    break;
+                                }
+                            }
+                            Err(Errno::EAGAIN) => {
+                                tokio::time::sleep(Duration::from_millis(2)).await
+                            }
+                            Ok(_) => panic!("unexpected EOF on guest sock recv"),
+                            Err(e) => panic!("unexpected guest sock recv err: {e:?}"),
+                        }
+                    }
+                    let call = decode_call_frame(&buf).unwrap();
+                    assert_eq!(call.method, expected_method);
+                    assert!(call.parameters.get("_auth").is_none());
+                    let resp: VarlinkResponse = if expected_method == "io.systemd.Boot.GetStatus" {
+                        VarlinkResponse::Reply(VarlinkReply::ok(json!({
+                            "active_entry": "guest-kernel-varlinkd",
+                            "soft_reboot_count": 0
+                        })))
+                    } else {
+                        boot_svc.dispatch_local(root, &call, |_| None).into()
+                    };
+                    let reply_wire = resp.encode_frame().unwrap();
+                    guest_daemon_kc
+                        .call_async(|reply| KernelCmd::SockSendMsg {
                             pid: 1,
                             sock_id: conn_sock,
-                            max_bytes: 4096,
-                            max_fds: 0,
+                            data: reply_wire,
+                            fds: Vec::new(),
+                            addr: None,
                             flags: 0,
                             reply,
                         })
                         .await
-                    {
-                        Ok(r) if !r.data.is_empty() => {
-                            buf.extend_from_slice(&r.data);
-                            if buf.contains(&0) {
-                                break;
-                            }
-                        }
-                        Err(Errno::EAGAIN) => tokio::time::sleep(Duration::from_millis(2)).await,
-                        Ok(_) => panic!("unexpected EOF on guest sock recv"),
-                        Err(e) => panic!("unexpected guest sock recv err: {e:?}"),
-                    }
+                        .unwrap();
+                    let _ = guest_daemon_kc
+                        .call_async(|reply| KernelCmd::SockClose {
+                            pid: 1,
+                            sock_id: conn_sock,
+                            reply,
+                        })
+                        .await;
                 }
-                let call = decode_call_frame(&buf).unwrap();
-                assert_eq!(call.method, "io.systemd.Boot.GetStatus");
-                assert!(call.parameters.get("_auth").is_none());
-                let reply_wire = VarlinkResponse::Reply(VarlinkReply::ok(json!({
-                    "active_entry": "guest-kernel-varlinkd",
-                    "soft_reboot_count": 0
-                })))
-                .encode_frame()
-                .unwrap();
-                guest_daemon_kc
-                    .call_async(|reply| KernelCmd::SockSendMsg {
-                        pid: 1,
-                        sock_id: conn_sock,
-                        data: reply_wire,
-                        fds: Vec::new(),
-                        addr: None,
-                        flags: 0,
-                        reply,
-                    })
-                    .await
-                    .unwrap();
-                let _ = guest_daemon_kc
-                    .call_async(|reply| KernelCmd::SockClose {
-                        pid: 1,
-                        sock_id: conn_sock,
-                        reply,
-                    })
-                    .await;
                 let _ = guest_daemon_kc
                     .call_async(|reply| KernelCmd::SockClose {
                         pid: 1,
@@ -25384,21 +25439,66 @@ mod phase5_native_tests {
                 &bundle.ca_cert_pem,
             )
             .unwrap();
+            let guest_auth = RemoteAuthEnvelope {
+                bearer_jwt: jwt,
+                org_id: Some("org:acme".into()),
+                target_host: Some("guest-node".into()),
+            };
             let reply = v_client
-                .call(
-                    "io.systemd.Boot.GetStatus",
-                    json!({}),
-                    RemoteAuthEnvelope {
-                        bearer_jwt: jwt,
-                        org_id: Some("org:acme".into()),
-                        target_host: Some("guest-node".into()),
-                    },
-                )
+                .call("io.systemd.Boot.GetStatus", json!({}), guest_auth.clone())
                 .await
                 .unwrap()
                 .into_result()
                 .unwrap();
             assert_eq!(reply.parameters["active_entry"], "guest-kernel-varlinkd");
+
+            // H3: GuestKernel `org.varlink.service.GetInfo` lists all 8 `io.systemd.*` interfaces,
+            // `GetInterfaceDescription({ "interface": "io.systemd.Boot" })` routes directly to
+            // guest `/run/systemd/io.systemd.Boot`, and unknown interfaces return InterfaceNotFound!
+            let info_reply = v_client
+                .call("org.varlink.service.GetInfo", json!({}), guest_auth.clone())
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let guest_ifaces: Vec<&str> = info_reply.parameters["interfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            for &expected in os_varlink::ALL_SYSTEMD_INTERFACES {
+                assert!(guest_ifaces.contains(&expected));
+            }
+
+            let boot_idl = v_client
+                .call(
+                    "org.varlink.service.GetInterfaceDescription",
+                    json!({ "interface": "io.systemd.Boot" }),
+                    guest_auth.clone(),
+                )
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            assert!(
+                boot_idl.parameters["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("interface io.systemd.Boot")
+            );
+
+            let unknown_iface = v_client
+                .call(
+                    "org.varlink.service.GetInterfaceDescription",
+                    json!({ "interface": "com.evil.Unknown" }),
+                    guest_auth,
+                )
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap_err();
+            assert_eq!(unknown_iface.error, os_varlink::ERR_INTERFACE_NOT_FOUND);
 
             guest_daemon.await.unwrap();
             v_srv.shutdown().await;

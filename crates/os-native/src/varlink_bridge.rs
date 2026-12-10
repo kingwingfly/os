@@ -19,19 +19,21 @@ use os_varlink::authz::{
 };
 use os_varlink::dispatch::{ServiceMeta, VarlinkService};
 use os_varlink::framing::{
-    FrameError, MAX_VARLINK_FRAME_BYTES, RemoteAuthEnvelope, VarlinkCall, VarlinkError,
-    VarlinkResponse, attach_remote_auth, decode_call_frame, decode_response_frame, encode_frame,
-    extract_and_strip_remote_auth, split_qualified_method,
+    FrameError, MAX_BEARER_JWT_BYTES, MAX_VARLINK_FRAME_BYTES, REMOTE_AUTH_PARAM_KEY,
+    RemoteAuthEnvelope, VarlinkCall, VarlinkError, VarlinkResponse, attach_remote_auth,
+    decode_call_frame, decode_response_frame, encode_frame, extract_and_strip_remote_auth,
+    split_qualified_method,
 };
 use os_varlink::idl::{
-    ORG_VARLINK_SERVICE_INTERFACE, valid_interface_name, validated_socket_path_for_interface,
+    ALL_SYSTEMD_INTERFACES, ORG_VARLINK_SERVICE_INTERFACE, valid_interface_name,
+    validated_socket_path_for_interface,
 };
 use rustls::{ClientConfig, ProtocolVersion, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Read as _;
 use std::net::SocketAddr;
@@ -571,32 +573,128 @@ fn builtin_introspection_service(meta: &ServiceMeta) -> VarlinkService {
     svc
 }
 
+fn is_allowed_introspection_interface(iface: &str) -> bool {
+    iface == ORG_VARLINK_SERVICE_INTERFACE || ALL_SYSTEMD_INTERFACES.contains(&iface)
+}
+
+/// Resolve the target Varlink socket interface name for a forwarded call.
+///
+/// - For `org.varlink.service.GetInfo`: routes to `io.systemd.Manager` (whose metadata is merged
+///   with the aggregated list of `org.varlink.service` + all 8 `io.systemd.*` interfaces).
+/// - For `org.varlink.service.GetInterfaceDescription({ interface })`: validates `interface`
+///   against `org.varlink.service` + [`ALL_SYSTEMD_INTERFACES`], returning
+///   `org.varlink.service.InterfaceNotFound` on unknown interfaces and routing to
+///   `io.systemd.Manager` for `org.varlink.service` or `<interface>` for each `io.systemd.*`.
+/// - For any other `org.varlink.service.*` method: returns `org.varlink.service.MethodNotFound`.
+/// - For all other interfaces: validates the reverse-domain interface name and routes to `<iface>`.
+fn resolve_forward_socket_interface<'a>(
+    iface: &'a str,
+    method: &str,
+    params: &'a Value,
+) -> Result<&'a str, VarlinkError> {
+    if iface == ORG_VARLINK_SERVICE_INTERFACE {
+        match method {
+            "GetInfo" => Ok("io.systemd.Manager"),
+            "GetInterfaceDescription" => {
+                let Some(requested) = params
+                    .get("interface")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(VarlinkError::invalid_parameter("interface"));
+                };
+                if !is_allowed_introspection_interface(requested) {
+                    return Err(VarlinkError::interface_not_found(requested));
+                }
+                if requested == ORG_VARLINK_SERVICE_INTERFACE {
+                    Ok("io.systemd.Manager")
+                } else {
+                    Ok(requested)
+                }
+            }
+            _ => Err(VarlinkError::method_not_found(format!(
+                "{ORG_VARLINK_SERVICE_INTERFACE}.{method}"
+            ))),
+        }
+    } else if valid_interface_name(iface) {
+        Ok(iface)
+    } else {
+        Err(VarlinkError::interface_not_found(iface))
+    }
+}
+
+/// Merge `vendor`/`product`/`version`/`url` from a `GetInfo` reply (falling back to
+/// `service_meta`) and ensure the returned `interfaces` array lists `org.varlink.service` plus
+/// all 8 canonical `io.systemd.*` interfaces.
+fn aggregate_get_info_response(
+    resp: VarlinkResponse,
+    service_meta: &ServiceMeta,
+) -> VarlinkResponse {
+    let VarlinkResponse::Reply(reply) = resp else {
+        return resp;
+    };
+    let field_or = |key: &str, fallback: &str| -> String {
+        reply
+            .parameters
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let mut interfaces = BTreeSet::new();
+    interfaces.insert(ORG_VARLINK_SERVICE_INTERFACE.to_owned());
+    for &iface in ALL_SYSTEMD_INTERFACES {
+        interfaces.insert(iface.to_owned());
+    }
+    if let Some(arr) = reply.parameters.get("interfaces").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.as_str()
+                && !name.is_empty()
+                && valid_interface_name(name)
+            {
+                interfaces.insert(name.to_owned());
+            }
+        }
+    }
+    VarlinkResponse::Reply(os_varlink::VarlinkReply::ok(serde_json::json!({
+        "vendor": field_or("vendor", &service_meta.vendor),
+        "product": field_or("product", &service_meta.product),
+        "version": field_or("version", &service_meta.version),
+        "url": field_or("url", &service_meta.url),
+        "interfaces": interfaces.into_iter().collect::<Vec<_>>(),
+    })))
+}
+
 async fn forward_to_guest_kernel_socket(
     kernel: &KernelClient,
     service_meta: &ServiceMeta,
     call: &VarlinkCall,
     io_timeout: Duration,
 ) -> VarlinkResponse {
-    let Some((iface, _method)) = split_qualified_method(&call.method) else {
+    let Some((iface, method)) = split_qualified_method(&call.method) else {
         return VarlinkResponse::Error(VarlinkError::invalid_parameter("method"));
     };
 
-    let sock_path = if iface == ORG_VARLINK_SERVICE_INTERFACE {
-        match validated_socket_path_for_interface("io.systemd.Manager") {
-            Ok(p) => p,
-            Err(_) => return VarlinkResponse::Error(VarlinkError::interface_not_found(iface)),
-        }
-    } else {
-        match validated_socket_path_for_interface(iface) {
-            Ok(p) => p,
-            Err(_) => return VarlinkResponse::Error(VarlinkError::interface_not_found(iface)),
-        }
+    let target_iface = match resolve_forward_socket_interface(iface, method, &call.parameters) {
+        Ok(i) => i,
+        Err(err) => return VarlinkResponse::Error(err),
+    };
+    let sock_path = match validated_socket_path_for_interface(target_iface) {
+        Ok(p) => p,
+        Err(_) => return VarlinkResponse::Error(VarlinkError::interface_not_found(target_iface)),
     };
 
     match roundtrip_guest_unix_socket(kernel, &sock_path, call, io_timeout).await {
-        Ok(resp) => resp,
+        Ok(resp) => {
+            if !call.oneway && iface == ORG_VARLINK_SERVICE_INTERFACE && method == "GetInfo" {
+                aggregate_get_info_response(resp, service_meta)
+            } else {
+                resp
+            }
+        }
         Err(Errno::ENOENT | Errno::ECONNREFUSED) if iface == ORG_VARLINK_SERVICE_INTERFACE => {
-            // Serve canonical built-in introspection metadata if `io.systemd.Manager` socket is
+            // Serve canonical built-in introspection metadata if the target Varlink socket is
             // not yet listening.
             let svc = builtin_introspection_service(service_meta);
             let root = abi::socket::PeerCred {
@@ -727,19 +825,18 @@ async fn forward_to_host_unix_socket(
     call: &VarlinkCall,
     io_timeout: Duration,
 ) -> VarlinkResponse {
-    let Some((iface, _method)) = split_qualified_method(&call.method) else {
+    let Some((iface, method)) = split_qualified_method(&call.method) else {
         return VarlinkResponse::Error(VarlinkError::invalid_parameter("method"));
     };
-    if !valid_interface_name(iface) {
-        return VarlinkResponse::Error(VarlinkError::interface_not_found(iface));
+    let target_iface = match resolve_forward_socket_interface(iface, method, &call.parameters) {
+        Ok(i) => i,
+        Err(err) => return VarlinkResponse::Error(err),
+    };
+    if validated_socket_path_for_interface(target_iface).is_err() {
+        return VarlinkResponse::Error(VarlinkError::interface_not_found(target_iface));
     }
 
-    let sock_name = if iface == ORG_VARLINK_SERVICE_INTERFACE {
-        "io.systemd.Manager"
-    } else {
-        iface
-    };
-    let sock_path = socket_dir.join(sock_name);
+    let sock_path = socket_dir.join(target_iface);
 
     let stream = match tokio::time::timeout(io_timeout, UnixStream::connect(&sock_path)).await {
         Ok(Ok(s)) => s,
@@ -772,22 +869,56 @@ async fn forward_to_host_unix_socket(
         }
     };
 
+    let resp = exchange_on_host_unix_stream(stream, &sock_path, call, io_timeout).await;
+    if !call.oneway && iface == ORG_VARLINK_SERVICE_INTERFACE && method == "GetInfo" {
+        aggregate_get_info_response(resp, service_meta)
+    } else {
+        resp
+    }
+}
+
+async fn exchange_on_host_unix_stream(
+    stream: UnixStream,
+    sock_path: &Path,
+    call: &VarlinkCall,
+    io_timeout: Duration,
+) -> VarlinkResponse {
     let wire = match encode_frame(call) {
         Ok(w) => w,
         Err(e) => return VarlinkResponse::Error(VarlinkError::invalid_parameter(e.to_string())),
     };
 
     let (read_half, mut write_half) = tokio::io::split(stream);
-    if let Err(e) = tokio::time::timeout(io_timeout, async {
+    match tokio::time::timeout(io_timeout, async {
         write_half.write_all(&wire).await?;
         write_half.flush().await
     })
     .await
     {
-        return VarlinkResponse::Error(VarlinkError::systemd_error(
-            "ETIMEDOUT",
-            format!("write to host Varlink socket timed out: {e}"),
-        ));
+        Ok(Ok(())) => {}
+        Ok(Err(io_err)) => {
+            let code = match io_err.kind() {
+                std::io::ErrorKind::BrokenPipe => "EPIPE",
+                std::io::ErrorKind::ConnectionReset => "ECONNRESET",
+                _ => "EIO",
+            };
+            return VarlinkResponse::Error(VarlinkError::systemd_error(
+                code,
+                format!(
+                    "write to host Varlink socket {}: {io_err}",
+                    sock_path.display()
+                ),
+            ));
+        }
+        Err(elapsed) => {
+            return VarlinkResponse::Error(VarlinkError::systemd_error(
+                "ETIMEDOUT",
+                format!(
+                    "write to host Varlink socket {} timed out: {elapsed}",
+                    sock_path.display()
+                ),
+            ));
+        }
     }
     if call.oneway {
         return VarlinkResponse::Reply(os_varlink::VarlinkReply::ok(serde_json::json!({})));
@@ -1053,6 +1184,363 @@ impl NativeVarlinkTlsSession {
             .await
             .map_err(|e| format!("shutdown TLS stream: {e}"))
     }
+}
+
+/// Parsed CLI options for `os-native varlink-call` over Wave F `os_strict` pure-PQC TLS 1.3
+/// (`MLKEM1024 + TLS13_AES_256_GCM_SHA384 + ML_DSA_87`).
+#[derive(Clone, PartialEq)]
+pub struct VarlinkCallCliOptions {
+    pub addr: String,
+    pub ca_cert_path: PathBuf,
+    pub server_name: Option<String>,
+    pub bearer_jwt: String,
+    pub org_id: String,
+    pub target_host: Option<String>,
+    pub method: String,
+    pub parameters: Value,
+    pub io_timeout: Duration,
+    pub compact_json: bool,
+}
+
+impl std::fmt::Debug for VarlinkCallCliOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VarlinkCallCliOptions")
+            .field("addr", &self.addr)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("server_name", &self.server_name)
+            .field("bearer_jwt", &"<redacted>")
+            .field("org_id", &self.org_id)
+            .field("target_host", &self.target_host)
+            .field("method", &self.method)
+            .field("parameters", &self.parameters)
+            .field("io_timeout", &self.io_timeout)
+            .field("compact_json", &self.compact_json)
+            .finish()
+    }
+}
+
+/// Result of executing `os-native varlink-call` over Wave F `os_strict` pure-PQC TLS 1.3.
+#[derive(Clone, Debug)]
+pub struct VarlinkCallCliResult {
+    pub response: VarlinkResponse,
+    pub negotiated_version: Option<ProtocolVersion>,
+    pub negotiated_cipher: Option<rustls::CipherSuite>,
+    pub negotiated_kx: Option<rustls::NamedGroup>,
+}
+
+fn split_varlink_addr(raw: &str) -> Result<(String, u16, Option<SocketAddr>), String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("tls://").unwrap_or(trimmed);
+    if stripped.is_empty()
+        || stripped
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!("invalid --addr '{raw}'"));
+    }
+    if let Ok(sock) = stripped.parse::<SocketAddr>() {
+        if sock.port() == 0 {
+            return Err(format!("invalid --addr '{raw}': port must be non-zero"));
+        }
+        return Ok((sock.ip().to_string(), sock.port(), Some(sock)));
+    }
+    let (host_part, port_part) = stripped
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid --addr '{raw}' (expected <host:port>)"))?;
+    let port = port_part
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port in --addr '{raw}'"))?;
+    if port == 0 {
+        return Err(format!("invalid --addr '{raw}': port must be non-zero"));
+    }
+    let host = if host_part.starts_with('[') || host_part.ends_with(']') {
+        host_part
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| format!("malformed IPv6 host in --addr '{raw}'"))?
+    } else {
+        host_part
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in --addr '{raw}'"));
+    }
+    Ok((host.to_owned(), port, None))
+}
+
+fn take_cli_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<String, String> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_owned());
+    }
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+/// Parse CLI arguments for `os-native varlink-call`:
+///
+/// `--addr <host:port> --ca-cert <pem> [--server-name <name>] --bearer-jwt <jwt>
+/// --org-id <org:slug> [--target-host <host>] <INTERFACE.METHOD> [PARAMETERS_JSON]`
+pub fn parse_varlink_call_cli_args(args: &[String]) -> Result<VarlinkCallCliOptions, String> {
+    let mut addr: Option<String> = None;
+    let mut ca_cert_path: Option<PathBuf> = None;
+    let mut server_name: Option<String> = None;
+    let mut bearer_jwt: Option<String> = None;
+    let mut bearer_jwt_file: Option<PathBuf> = None;
+    let mut org_id: Option<String> = None;
+    let mut target_host: Option<String> = None;
+    let mut io_timeout = DEFAULT_VARLINK_IO_TIMEOUT;
+    let mut compact_json = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            positionals.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            positionals.push(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--addr" => {
+                addr = Some(take_cli_flag_value(args, &mut i, "--addr", inline_val)?);
+            }
+            "--ca-cert" => {
+                ca_cert_path = Some(PathBuf::from(take_cli_flag_value(
+                    args,
+                    &mut i,
+                    "--ca-cert",
+                    inline_val,
+                )?));
+            }
+            "--server-name" => {
+                server_name = Some(take_cli_flag_value(
+                    args,
+                    &mut i,
+                    "--server-name",
+                    inline_val,
+                )?);
+            }
+            "--bearer-jwt" => {
+                bearer_jwt = Some(take_cli_flag_value(
+                    args,
+                    &mut i,
+                    "--bearer-jwt",
+                    inline_val,
+                )?);
+            }
+            "--bearer-jwt-file" => {
+                bearer_jwt_file = Some(PathBuf::from(take_cli_flag_value(
+                    args,
+                    &mut i,
+                    "--bearer-jwt-file",
+                    inline_val,
+                )?));
+            }
+            "--org-id" => {
+                org_id = Some(take_cli_flag_value(args, &mut i, "--org-id", inline_val)?);
+            }
+            "--target-host" => {
+                target_host = Some(take_cli_flag_value(
+                    args,
+                    &mut i,
+                    "--target-host",
+                    inline_val,
+                )?);
+            }
+            "--timeout" => {
+                let raw = take_cli_flag_value(args, &mut i, "--timeout", inline_val)?;
+                let secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout '{raw}'"))?;
+                if secs == 0 {
+                    return Err("invalid --timeout '0' (must be >= 1 second)".into());
+                }
+                io_timeout = Duration::from_secs(secs);
+            }
+            "--compact" | "--short" => {
+                if inline_val.is_some() {
+                    return Err(format!("flag {flag} does not accept a value"));
+                }
+                compact_json = true;
+            }
+            other => return Err(format!("unknown flag for varlink-call: {other}")),
+        }
+        i += 1;
+    }
+
+    let addr = addr.ok_or("missing required --addr <host:port>")?;
+    let (default_host, _port, _parsed_sock) = split_varlink_addr(&addr)?;
+    let effective_sni = server_name.as_deref().unwrap_or(&default_host);
+    parse_server_name(effective_sni)?;
+
+    let ca_cert_path = ca_cert_path.ok_or("missing required --ca-cert <pem>")?;
+    if ca_cert_path.as_os_str().is_empty() {
+        return Err("invalid empty --ca-cert path".into());
+    }
+
+    let bearer_jwt = match (bearer_jwt, bearer_jwt_file) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both --bearer-jwt and --bearer-jwt-file".into());
+        }
+        (Some(raw), None) => raw.trim().to_owned(),
+        (None, Some(path)) => {
+            let bytes = read_regular_file_bounded(&path, MAX_BEARER_JWT_BYTES, "bearer JWT")?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("bearer JWT file {} is not valid UTF-8", path.display()))?;
+            text.trim().to_owned()
+        }
+        (None, None) => return Err("missing required --bearer-jwt <jwt>".into()),
+    };
+    if bearer_jwt.is_empty()
+        || bearer_jwt.len() > MAX_BEARER_JWT_BYTES
+        || bearer_jwt.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("invalid --bearer-jwt (must be non-empty, <= 16 KiB, no control chars)".into());
+    }
+
+    let org_id = org_id
+        .ok_or("missing required --org-id <org:slug>")?
+        .trim()
+        .to_owned();
+    let Some(slug) = org_id.strip_prefix("org:") else {
+        return Err(format!(
+            "invalid --org-id '{org_id}' (expected 'org:<slug>')"
+        ));
+    };
+    if !valid_resource_id_for_org(slug, &org_id) {
+        return Err(format!("invalid --org-id '{org_id}'"));
+    }
+
+    let target_host = match target_host {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(format!("invalid --target-host '{raw}'"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    if positionals.is_empty() {
+        return Err("missing required <INTERFACE.METHOD> positional argument".into());
+    }
+    if positionals.len() > 2 {
+        return Err(format!(
+            "unexpected extra positional argument for varlink-call: '{}'",
+            positionals[2]
+        ));
+    }
+    let method = positionals[0].clone();
+    if split_qualified_method(&method).is_none() {
+        return Err(format!(
+            "invalid <INTERFACE.METHOD> '{method}' (expected <interface>.<Method>)"
+        ));
+    }
+
+    let parameters = match positionals.get(1) {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw)
+                .map_err(|e| format!("invalid PARAMETERS_JSON: {e}"))?;
+            let Some(obj) = parsed.as_object() else {
+                return Err("PARAMETERS_JSON must be a JSON object".into());
+            };
+            if obj.contains_key(REMOTE_AUTH_PARAM_KEY) {
+                return Err(
+                    "PARAMETERS_JSON must not contain reserved '_auth' key; pass --bearer-jwt / --org-id / --target-host"
+                        .into(),
+                );
+            }
+            parsed
+        }
+        None => serde_json::json!({}),
+    };
+
+    Ok(VarlinkCallCliOptions {
+        addr,
+        ca_cert_path,
+        server_name,
+        bearer_jwt,
+        org_id,
+        target_host,
+        method,
+        parameters,
+        io_timeout,
+        compact_json,
+    })
+}
+
+/// Execute a parsed `os-native varlink-call` invocation directly through [`NativeVarlinkTlsClient`]
+/// over Wave F **`os_strict` pure-PQC TLS 1.3** (`MLKEM1024 + TLS13_AES_256_GCM_SHA384 + ML_DSA_87`).
+pub async fn execute_varlink_call(
+    opts: &VarlinkCallCliOptions,
+) -> Result<VarlinkCallCliResult, String> {
+    let (host, port, direct_sock) = split_varlink_addr(&opts.addr)?;
+    let sock_addr = match direct_sock {
+        Some(sa) => sa,
+        None => {
+            let mut addrs = tokio::time::timeout(
+                opts.io_timeout,
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .map_err(|_| format!("resolve '{}' timed out", opts.addr))?
+            .map_err(|e| format!("resolve '{}': {e}", opts.addr))?;
+            addrs
+                .next()
+                .ok_or_else(|| format!("resolve '{}': zero addresses returned", opts.addr))?
+        }
+    };
+
+    let server_name = opts.server_name.as_deref().unwrap_or(&host);
+    let ca_pem =
+        read_regular_file_bounded(&opts.ca_cert_path, MAX_CA_PEM_BYTES, "varlink CA cert")?;
+    let client = NativeVarlinkTlsClient::from_ca_pem(sock_addr, server_name, &ca_pem)?
+        .with_timeout(opts.io_timeout);
+
+    let mut session = client.connect_session().await?;
+    let negotiated_version = session.negotiated_protocol_version();
+    let negotiated_cipher = session.negotiated_cipher_suite();
+    let negotiated_kx = session.negotiated_key_exchange_group();
+
+    let auth = RemoteAuthEnvelope {
+        bearer_jwt: opts.bearer_jwt.clone(),
+        org_id: Some(opts.org_id.clone()),
+        target_host: opts.target_host.clone(),
+    };
+    let response = session
+        .call(opts.method.clone(), opts.parameters.clone(), auth)
+        .await?;
+    let _ = session.close().await;
+
+    Ok(VarlinkCallCliResult {
+        response,
+        negotiated_version,
+        negotiated_cipher,
+        negotiated_kx,
+    })
 }
 
 #[cfg(test)]
@@ -1606,6 +2094,539 @@ mod tests {
         assert_eq!(reply.parameters["soft_reboot_count"], 2);
 
         unix_task.await.unwrap();
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_remote_varlink_host_unix_introspection_aggregates_all_systemd_interfaces_and_routes_descriptions()
+    {
+        use os_varlink::framing::{ERR_INTERFACE_NOT_FOUND, ERR_INVALID_PARAMETER};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-varlink-h3-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = 1_760_000_000u64;
+        let aud = "varlink.h3.test";
+        let bundle = loopback_ml_dsa_87_bundle();
+
+        let sa = TestSaKeypair::from_seed(0x31, "acme", "viewer", "kid-h3-viewer");
+        let mut sa_keys = BTreeMap::new();
+        sa_keys.insert(sa.entry.kid.clone(), sa.entry.clone());
+        let iam_cfg = VarlinkIamConfig {
+            expected_audience: aud.into(),
+            expected_issuer: None,
+            resource_id: "org:acme".into(),
+            host_org_id: "org:acme".into(),
+            host_id: Some("node-h3".into()),
+            resource_kind: None,
+            policy_epoch: 1,
+            sa_keys,
+            bindings: vec![allow_binding("acme", &sa.entry.principal, ROLE_SYSROOT_READER)],
+            deny_policies: Vec::new(),
+            custom_roles: Vec::new(),
+            tag_bindings: Vec::new(),
+        };
+
+        // Mock real `varlinkd` per-socket layout:
+        // - `io.systemd.Manager` ONLY registers `org.varlink.service` + `io.systemd.Manager`
+        //   (with custom vendor/product/version/url metadata).
+        // - `io.systemd.Boot` ONLY registers `org.varlink.service` + `io.systemd.Boot`.
+        let manager_hits = Arc::new(AtomicUsize::new(0));
+        let boot_hits = Arc::new(AtomicUsize::new(0));
+
+        let mgr_listener = UnixListener::bind(dir.join("io.systemd.Manager")).unwrap();
+        let mgr_hits_cl = Arc::clone(&manager_hits);
+        let mgr_task = tokio::spawn(async move {
+            let mut svc = VarlinkService::new(ServiceMeta::new(
+                "os-live-vendor",
+                "os-live-varlinkd",
+                "6.2.0",
+                "https://live.os.local/varlink",
+            ));
+            svc.register_builtin_interface("io.systemd.Manager").unwrap();
+            let root = abi::socket::PeerCred {
+                pid: 1,
+                uid: 0,
+                gid: 0,
+            };
+            // Expect 2 requests: GetInfo + GetInterfaceDescription("org.varlink.service")
+            for _ in 0..2 {
+                let (stream, _) = mgr_listener.accept().await.unwrap();
+                mgr_hits_cl.fetch_add(1, Ordering::SeqCst);
+                let (r, mut w) = tokio::io::split(stream);
+                let mut br = BufReader::new(r);
+                let frame = read_nul_frame_buffered(&mut br, MAX_VARLINK_FRAME_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let call = decode_call_frame(&frame).unwrap();
+                let resp: VarlinkResponse = svc.dispatch_local(root, &call, |_| None).into();
+                w.write_all(&resp.encode_frame().unwrap()).await.unwrap();
+                w.flush().await.unwrap();
+            }
+        });
+
+        let boot_listener = UnixListener::bind(dir.join("io.systemd.Boot")).unwrap();
+        let boot_hits_cl = Arc::clone(&boot_hits);
+        let boot_task = tokio::spawn(async move {
+            let mut svc = VarlinkService::new(ServiceMeta::default());
+            svc.register_builtin_interface("io.systemd.Boot").unwrap();
+            let root = abi::socket::PeerCred {
+                pid: 1,
+                uid: 0,
+                gid: 0,
+            };
+            let (stream, _) = boot_listener.accept().await.unwrap();
+            boot_hits_cl.fetch_add(1, Ordering::SeqCst);
+            let (r, mut w) = tokio::io::split(stream);
+            let mut br = BufReader::new(r);
+            let frame = read_nul_frame_buffered(&mut br, MAX_VARLINK_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            let call = decode_call_frame(&frame).unwrap();
+            assert_eq!(call.method, "org.varlink.service.GetInterfaceDescription");
+            assert_eq!(call.parameters["interface"], "io.systemd.Boot");
+            let resp: VarlinkResponse = svc.dispatch_local(root, &call, |_| None).into();
+            w.write_all(&resp.encode_frame().unwrap()).await.unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let mut srv_cfg = NativeVarlinkTlsServerConfig::os_strict(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            bundle.leaf_chain.clone(),
+            bundle.clone_key(),
+            iam_cfg,
+            VarlinkBridgeTarget::HostUnixDir {
+                socket_dir: dir.clone(),
+                service_meta: ServiceMeta::default(),
+            },
+        )
+        .unwrap();
+        srv_cfg.now_sec_override = Some(Arc::new(move || now));
+        let srv = NativeVarlinkTlsServer::start(srv_cfg).await.unwrap();
+
+        let client = NativeVarlinkTlsClient::from_ca_pem(
+            srv.local_addr(),
+            "localhost",
+            &bundle.ca_cert_pem,
+        )
+        .unwrap();
+        let auth = RemoteAuthEnvelope {
+            bearer_jwt: sa.sign_jwt(&sa_claims(&sa, now, aud)),
+            org_id: Some("org:acme".into()),
+            target_host: Some("node-h3".into()),
+        };
+
+        // 1. Remote `org.varlink.service.GetInfo` merges live Manager metadata AND lists
+        //    `org.varlink.service` + ALL 8 `io.systemd.*` interfaces!
+        let info = client
+            .call("org.varlink.service.GetInfo", json!({}), auth.clone())
+            .await
+            .unwrap()
+            .into_result()
+            .expect("remote GetInfo must succeed");
+        assert_eq!(info.parameters["vendor"], "os-live-vendor");
+        assert_eq!(info.parameters["product"], "os-live-varlinkd");
+        assert_eq!(info.parameters["version"], "6.2.0");
+        assert_eq!(info.parameters["url"], "https://live.os.local/varlink");
+        let ifaces: Vec<&str> = info.parameters["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(ifaces.contains(&ORG_VARLINK_SERVICE_INTERFACE));
+        for &expected in ALL_SYSTEMD_INTERFACES {
+            assert!(
+                ifaces.contains(&expected),
+                "aggregated GetInfo missing {expected}: {ifaces:?}"
+            );
+        }
+
+        // 2. Remote `GetInterfaceDescription({ "interface": "io.systemd.Boot" })` routes directly
+        //    to `<dir>/io.systemd.Boot` and succeeds!
+        let boot_desc = client
+            .call(
+                "org.varlink.service.GetInterfaceDescription",
+                json!({ "interface": "io.systemd.Boot" }),
+                auth.clone(),
+            )
+            .await
+            .unwrap()
+            .into_result()
+            .expect("GetInterfaceDescription(io.systemd.Boot) must succeed");
+        assert!(
+            boot_desc.parameters["description"]
+                .as_str()
+                .unwrap()
+                .contains("interface io.systemd.Boot")
+        );
+
+        // 3. Remote `GetInterfaceDescription({ "interface": "org.varlink.service" })` routes to
+        //    `<dir>/io.systemd.Manager` and succeeds!
+        let svc_desc = client
+            .call(
+                "org.varlink.service.GetInterfaceDescription",
+                json!({ "interface": "org.varlink.service" }),
+                auth.clone(),
+            )
+            .await
+            .unwrap()
+            .into_result()
+            .expect("GetInterfaceDescription(org.varlink.service) must succeed");
+        assert!(
+            svc_desc.parameters["description"]
+                .as_str()
+                .unwrap()
+                .contains("interface org.varlink.service")
+        );
+
+        // 4. Built-in fallback still serves a valid `io.systemd.*` interface whose socket is not
+        //    yet listening (`io.systemd.Repart`).
+        let repart_desc = client
+            .call(
+                "org.varlink.service.GetInterfaceDescription",
+                json!({ "interface": "io.systemd.Repart" }),
+                auth.clone(),
+            )
+            .await
+            .unwrap()
+            .into_result()
+            .expect("GetInterfaceDescription(io.systemd.Repart) fallback must succeed");
+        assert!(
+            repart_desc.parameters["description"]
+                .as_str()
+                .unwrap()
+                .contains("interface io.systemd.Repart")
+        );
+
+        // 5. Unknown interface fails closed with `org.varlink.service.InterfaceNotFound`!
+        let unknown_err = client
+            .call(
+                "org.varlink.service.GetInterfaceDescription",
+                json!({ "interface": "com.evil.Unknown" }),
+                auth.clone(),
+            )
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap_err();
+        assert_eq!(unknown_err.error, ERR_INTERFACE_NOT_FOUND);
+
+        // 6. Missing `interface` parameter fails closed with `org.varlink.service.InvalidParameter`!
+        let missing_err = client
+            .call(
+                "org.varlink.service.GetInterfaceDescription",
+                json!({}),
+                auth,
+            )
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap_err();
+        assert_eq!(missing_err.error, ERR_INVALID_PARAMETER);
+
+        mgr_task.await.unwrap();
+        boot_task.await.unwrap();
+        assert_eq!(manager_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(boot_hits.load(Ordering::SeqCst), 1);
+
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_unix_oneway_write_on_closed_socket_returns_explicit_error() {
+        use os_varlink::framing::ERR_SYSTEMD_ERROR;
+
+        // 1. Deterministic closed peer socket (`UnixStream::pair()` with peer dropped) ->
+        //    `oneway: true` call MUST return an explicit write error (`EPIPE`/`ECONNRESET`),
+        //    NEVER a silent fake `Ok({})`!
+        let (client_end, server_end) = UnixStream::pair().expect("create UnixStream pair");
+        drop(server_end);
+
+        let oneway_call = VarlinkCall {
+            method: "io.systemd.Boot.GetStatus".to_owned(),
+            parameters: json!({}),
+            more: false,
+            oneway: true,
+            upgrade: false,
+        };
+        let resp = exchange_on_host_unix_stream(
+            client_end,
+            Path::new("/run/systemd/io.systemd.Boot"),
+            &oneway_call,
+            Duration::from_secs(5),
+        )
+        .await;
+        let err = resp
+            .into_result()
+            .expect_err("closed-socket oneway write MUST return an explicit error");
+        assert_eq!(err.error, ERR_SYSTEMD_ERROR);
+        assert!(
+            matches!(
+                err.parameters["code"].as_str(),
+                Some("EPIPE" | "ECONNRESET" | "EIO")
+            ),
+            "expected EPIPE/ECONNRESET/EIO error, got: {err:?}"
+        );
+
+        // 2. End-to-end `forward_to_host_unix_socket` against a listener that accepts and
+        //    immediately closes the peer socket with a payload exceeding Unix socket send buffer.
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-varlink-oneway-closed-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("io.systemd.Boot")).unwrap();
+        let acceptor = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+
+        let large_oneway = VarlinkCall {
+            method: "io.systemd.Boot.GetStatus".to_owned(),
+            parameters: json!({ "pad": "x".repeat(2 * 1024 * 1024) }),
+            more: false,
+            oneway: true,
+            upgrade: false,
+        };
+        let fwd_err = forward_to_host_unix_socket(
+            &dir,
+            &ServiceMeta::default(),
+            &large_oneway,
+            Duration::from_secs(5),
+        )
+        .await
+        .into_result()
+        .expect_err("forward_to_host_unix_socket oneway write to closed peer MUST return error");
+        assert_eq!(fwd_err.error, ERR_SYSTEMD_ERROR);
+        assert!(
+            matches!(
+                fwd_err.parameters["code"].as_str(),
+                Some("EPIPE" | "ECONNRESET" | "EIO")
+            ),
+            "expected EPIPE/ECONNRESET/EIO from closed host unix socket, got: {fwd_err:?}"
+        );
+
+        acceptor.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn varlink_call_cli_parsing_and_live_os_strict_tls13_invocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-varlink-call-cli-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = 1_760_000_000u64;
+        let aud = "varlink.cli.test";
+        let bundle = loopback_ml_dsa_87_bundle();
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, &bundle.ca_cert_pem).unwrap();
+
+        let owner_sa = TestSaKeypair::from_seed(0x41, "acme", "owner", "kid-cli-owner");
+        let viewer_sa = TestSaKeypair::from_seed(0x42, "acme", "viewer", "kid-cli-viewer");
+        let owner_jwt = owner_sa.sign_jwt(&sa_claims(&owner_sa, now, aud));
+        let viewer_jwt = viewer_sa.sign_jwt(&sa_claims(&viewer_sa, now, aud));
+
+        let mut sa_keys = BTreeMap::new();
+        sa_keys.insert(owner_sa.entry.kid.clone(), owner_sa.entry.clone());
+        sa_keys.insert(viewer_sa.entry.kid.clone(), viewer_sa.entry.clone());
+
+        let iam_cfg = VarlinkIamConfig {
+            expected_audience: aud.into(),
+            expected_issuer: None,
+            resource_id: "org:acme".into(),
+            host_org_id: "org:acme".into(),
+            host_id: Some("node-cli".into()),
+            resource_kind: None,
+            policy_epoch: 1,
+            sa_keys,
+            bindings: vec![
+                allow_binding("acme", &owner_sa.entry.principal, ROLE_OWNER),
+                allow_binding("acme", &viewer_sa.entry.principal, ROLE_SYSROOT_READER),
+            ],
+            deny_policies: Vec::new(),
+            custom_roles: Vec::new(),
+            tag_bindings: Vec::new(),
+        };
+
+        let mut srv_cfg = NativeVarlinkTlsServerConfig::os_strict(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            bundle.leaf_chain.clone(),
+            bundle.clone_key(),
+            iam_cfg,
+            VarlinkBridgeTarget::Service(build_mock_varlink_service()),
+        )
+        .unwrap();
+        srv_cfg.now_sec_override = Some(Arc::new(move || now));
+        let srv = NativeVarlinkTlsServer::start(srv_cfg).await.unwrap();
+        let addr_str = srv.local_addr().to_string();
+
+        // 1. CLI argument parser validation (missing required flags, bad org-id, non-object JSON,
+        //    reserved `_auth` in PARAMETERS_JSON, redacting JWT in Debug).
+        let base_args = |extra: &[&str]| -> Vec<String> {
+            extra.iter().map(|s| (*s).to_owned()).collect()
+        };
+        assert!(
+            parse_varlink_call_cli_args(&base_args(&["io.systemd.Boot.GetStatus"]))
+                .unwrap_err()
+                .contains("--addr")
+        );
+        assert!(
+            parse_varlink_call_cli_args(&base_args(&[
+                "--addr",
+                &addr_str,
+                "io.systemd.Boot.GetStatus"
+            ]))
+            .unwrap_err()
+            .contains("--ca-cert")
+        );
+        assert!(
+            parse_varlink_call_cli_args(&base_args(&[
+                "--addr",
+                &addr_str,
+                "--ca-cert",
+                ca_path.to_str().unwrap(),
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "invalid-no-prefix",
+                "io.systemd.Boot.GetStatus"
+            ]))
+            .unwrap_err()
+            .contains("--org-id")
+        );
+        assert!(
+            parse_varlink_call_cli_args(&base_args(&[
+                "--addr",
+                &addr_str,
+                "--ca-cert",
+                ca_path.to_str().unwrap(),
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:acme",
+                "io.systemd.Boot.GetStatus",
+                "[1,2,3]"
+            ]))
+            .unwrap_err()
+            .contains("JSON object")
+        );
+        assert!(
+            parse_varlink_call_cli_args(&base_args(&[
+                "--addr",
+                &addr_str,
+                "--ca-cert",
+                ca_path.to_str().unwrap(),
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:acme",
+                "io.systemd.Boot.GetStatus",
+                r#"{"_auth":{"bearer_jwt":"x"}}"#
+            ]))
+            .unwrap_err()
+            .contains("_auth")
+        );
+
+        // 2. Live `os_strict` TLS 1.3 `varlink-call` invocation WITH explicit `--server-name`,
+        //    `--target-host`, and `PARAMETERS_JSON`!
+        let start_opts = parse_varlink_call_cli_args(&base_args(&[
+            "--addr",
+            &addr_str,
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--server-name",
+            "localhost",
+            "--bearer-jwt",
+            &owner_jwt,
+            "--org-id",
+            "org:acme",
+            "--target-host",
+            "node-cli",
+            "io.systemd.Manager.StartUnit",
+            r#"{"unit":"nginx.service"}"#,
+        ]))
+        .expect("parse full varlink-call CLI args");
+        assert!(
+            !format!("{start_opts:?}").contains(&owner_jwt),
+            "Debug formatting must redact bearer_jwt"
+        );
+
+        let start_res = execute_varlink_call(&start_opts)
+            .await
+            .expect("live os_strict TLS 1.3 varlink-call must succeed");
+        assert_eq!(start_res.negotiated_version, Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            start_res.negotiated_cipher,
+            Some(CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert_eq!(start_res.negotiated_kx, Some(NamedGroup::MLKEM1024));
+        let start_reply = start_res
+            .response
+            .into_result()
+            .expect("owner StartUnit must succeed");
+        assert_eq!(start_reply.parameters["unit"], "nginx.service");
+        assert_eq!(start_reply.parameters["active_state"], "active");
+
+        // 3. Live `os_strict` TLS 1.3 `varlink-call` WITHOUT `--server-name` (defaults to IP from
+        //    `--addr`) and WITHOUT `PARAMETERS_JSON` (defaults to `{}`) + `--flag=value` syntax!
+        let status_opts = parse_varlink_call_cli_args(&base_args(&[
+            &format!("--addr=tls://{addr_str}"),
+            &format!("--ca-cert={}", ca_path.display()),
+            &format!("--bearer-jwt={viewer_jwt}"),
+            "--org-id=org:acme",
+            "--target-host=node-cli",
+            "io.systemd.Boot.GetStatus",
+        ]))
+        .expect("parse varlink-call with default server-name and empty params");
+        assert_eq!(status_opts.parameters, json!({}));
+        let status_res = execute_varlink_call(&status_opts)
+            .await
+            .expect("live varlink-call with default IP server-name");
+        assert_eq!(status_res.negotiated_kx, Some(NamedGroup::MLKEM1024));
+        let status_reply = status_res
+            .response
+            .into_result()
+            .expect("viewer Boot.GetStatus must succeed");
+        assert_eq!(status_reply.parameters["active_entry"], "os-v6");
+
+        // 4. Unauthorized viewer calling `io.systemd.Manager.StartUnit` fails with PermissionDenied!
+        let denied_opts = parse_varlink_call_cli_args(&base_args(&[
+            "--addr",
+            &addr_str,
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--server-name",
+            "localhost",
+            "--bearer-jwt",
+            &viewer_jwt,
+            "--org-id",
+            "org:acme",
+            "--target-host",
+            "node-cli",
+            "io.systemd.Manager.StartUnit",
+            r#"{"unit":"nginx.service"}"#,
+        ]))
+        .unwrap();
+        let denied_err = execute_varlink_call(&denied_opts)
+            .await
+            .expect("varlink-call transport succeeds with Varlink error reply")
+            .response
+            .into_result()
+            .unwrap_err();
+        assert_eq!(denied_err.error, ERR_PERMISSION_DENIED);
+
         srv.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

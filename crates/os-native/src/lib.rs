@@ -50,11 +50,15 @@ pub use seat_proto::{
 };
 pub use seat_server::{SeatServerConfig, SeatServerHandle};
 pub use tpm_ctl::{
-    DEFAULT_TPM2_DEVICE_SPEC, NativeTpmCtlController, PreUnlockMeasurementInput,
-    Stage1EarlyConfextDigest, TPM_CTL_RDEV, TPM2_DEVICE_ENV_VAR, predict_pre_unlock_pcrs,
+    DEFAULT_TPM2_DEVICE_SPEC, NativeTpmCtlController, PreUnlockExtraSidecar,
+    PreUnlockMeasurementEvent, PreUnlockMeasurementInput, PreUnlockStage1Confext,
+    Stage1EarlyConfextDigest, TPM_CTL_RDEV, TPM2_DEVICE_ENV_VAR,
+    build_pre_unlock_measurement_events, build_stage1_early_confext_event, predict_pre_unlock_pcrs,
     resolve_tpm2_device_spec,
 };
 pub use varlink_bridge::{
     AsyncVarlinkHandler, NativeVarlinkTlsClient, NativeVarlinkTlsServer,
-    NativeVarlinkTlsServerConfig, NativeVarlinkTlsSession, VarlinkBridgeTarget, VarlinkIamConfig,
+    NativeVarlinkTlsServerConfig, NativeVarlinkTlsSession, VarlinkBridgeTarget,
+    VarlinkCallCliOptions, VarlinkCallCliResult, VarlinkIamConfig, execute_varlink_call,
+    parse_varlink_call_cli_args,
 };

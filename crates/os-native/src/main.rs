@@ -1,4 +1,5 @@
-//! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, and `inspect`.
+//! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, `inspect`, `kubelet`, and
+//! `varlink-call`.
 
 use os_native::attach_cli::{
     SeatConnectOptions, run_attach_cli_with_options, run_exec_cli_with_options,
@@ -12,8 +13,8 @@ use os_native::tls::parse_cli_tls_config;
 use os_native::tpm_ctl::resolve_tpm2_device_spec;
 use os_native::varlink_bridge::{
     DEFAULT_MAX_VARLINK_CONNECTIONS, DEFAULT_VARLINK_IO_TIMEOUT, NativeVarlinkTlsServer,
-    NativeVarlinkTlsServerConfig, VarlinkBridgeTarget, VarlinkIamConfig,
-    load_os_strict_server_config_from_files,
+    NativeVarlinkTlsServerConfig, VarlinkBridgeTarget, VarlinkIamConfig, execute_varlink_call,
+    load_os_strict_server_config_from_files, parse_varlink_call_cli_args,
 };
 use os_native::{
     ControlReply, ControlRequest, NativeBootConfig, NativeOsHost, NativeRootSpec, NativeWriterMode,
@@ -42,7 +43,8 @@ fn usage() -> &'static str {
        os-native kubelet submit --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] --spec <FILE> [--wait] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
        os-native kubelet cancel --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] <WORKLOAD_ID> [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
        os-native kubelet status --state <DIR> [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
-       os-native kubelet revoke-node --url <URL> --cookie <COOKIE> --instance <ID> --host-proof <HEX> --node <NODE_ID> [--enrollment <ID>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n"
+       os-native kubelet revoke-node --url <URL> --cookie <COOKIE> --instance <ID> --host-proof <HEX> --node <NODE_ID> [--enrollment <ID>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
+       os-native varlink-call --addr <host:port> --ca-cert <pem> [--server-name <name>] --bearer-jwt <jwt> --org-id <org:slug> [--target-host <host>] <INTERFACE.METHOD> [PARAMETERS_JSON]\n"
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -101,6 +103,7 @@ async fn async_main(args: Vec<String>) -> i32 {
         "token" => cmd_token(rest).await,
         "inspect" => cmd_inspect(rest).await,
         "kubelet" => cmd_kubelet(rest).await,
+        "varlink-call" => cmd_varlink_call(rest).await,
         other => Err(format!("unknown subcommand '{other}'\n\n{}", usage())),
     };
     match res {
@@ -1270,6 +1273,28 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
     }
 }
 
+async fn cmd_varlink_call(args: &[String]) -> Result<i32, String> {
+    let opts = parse_varlink_call_cli_args(args)?;
+    let result = execute_varlink_call(&opts).await?;
+    match result.response {
+        os_varlink::VarlinkResponse::Reply(reply) => {
+            let rendered = if opts.compact_json {
+                serde_json::to_string(&reply.parameters)
+            } else {
+                serde_json::to_string_pretty(&reply.parameters)
+            }
+            .map_err(|e| format!("format Varlink reply JSON: {e}"))?;
+            println!("{rendered}");
+            Ok(0)
+        }
+        os_varlink::VarlinkResponse::Error(err) => {
+            let params_json =
+                serde_json::to_string(&err.parameters).unwrap_or_else(|_| "{}".to_owned());
+            Err(format!("varlink error {}: {params_json}", err.error))
+        }
+    }
+}
+
 fn write_bootstrap_token(
     store: &os_native::TokenStore,
     path: &std::path::Path,
@@ -1364,4 +1389,43 @@ fn cli_varlink_tls_flags_fail_closed_when_incomplete() {
         resolve_tpm2_device_spec(Some("swtpm:127.0.0.1:2321")),
         "swtpm:127.0.0.1:2321"
     );
+}
+
+#[test]
+fn cli_varlink_call_subcommand_parses_and_rejects_incomplete_flags() {
+    assert!(usage().contains("os-native varlink-call"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let missing_addr: Vec<String> = vec!["io.systemd.Boot.GetStatus".into()];
+    let err1 = rt.block_on(cmd_varlink_call(&missing_addr)).unwrap_err();
+    assert!(err1.contains("--addr"));
+
+    let missing_jwt: Vec<String> = vec![
+        "--addr".into(),
+        "127.0.0.1:8443".into(),
+        "--ca-cert".into(),
+        "/nonexistent/ca.pem".into(),
+        "--org-id".into(),
+        "org:acme".into(),
+        "io.systemd.Boot.GetStatus".into(),
+    ];
+    let err2 = rt.block_on(cmd_varlink_call(&missing_jwt)).unwrap_err();
+    assert!(err2.contains("--bearer-jwt"));
+
+    let bad_method: Vec<String> = vec![
+        "--addr".into(),
+        "127.0.0.1:8443".into(),
+        "--ca-cert".into(),
+        "/nonexistent/ca.pem".into(),
+        "--bearer-jwt".into(),
+        "a.b.c".into(),
+        "--org-id".into(),
+        "org:acme".into(),
+        "NotQualified".into(),
+    ];
+    let err3 = rt.block_on(cmd_varlink_call(&bad_method)).unwrap_err();
+    assert!(err3.contains("INTERFACE.METHOD"));
 }
