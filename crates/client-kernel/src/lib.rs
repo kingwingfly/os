@@ -2380,6 +2380,50 @@ impl Kernel {
         .to_string())
     }
 
+    pub(crate) fn machine_force_kill_for_reboot_core(&self, boot: &str) -> Result<String, Error> {
+        let now = now_secs();
+        let mut state = self.state.borrow_mut();
+        if state.account.uid != 0 {
+            return Err(Error::because(
+                Errno::EPERM,
+                "only root may reboot the instance",
+            ));
+        }
+        if boot.is_empty() || state.init_state.boot != boot {
+            return Err(Error::because(
+                Errno::ESTALE,
+                "machine boot generation has changed",
+            ));
+        }
+        let victims = state.table.live_user_pids();
+        for &vpid in &victims {
+            if let Ok((_, rev)) = state.table.kill_with_revocations(
+                &Identity::root(),
+                None,
+                Target::Pid(vpid),
+                SIGKILL,
+                now,
+            ) {
+                for tok in rev {
+                    state.retire_revoked_remote_token(&tok);
+                }
+            }
+        }
+        Ok(json!({
+            "killed": victims.len(),
+            "pids": victims,
+        })
+        .to_string())
+    }
+
+    /// Synchronously force-kill all live user processes (`SIGKILL`) during pre-reboot teardown
+    /// without mutating `state.boot`, `state.boot_seq`, `state.init_state`, or
+    /// `state.login_session` (`R6-H5`). Called when live writers survive
+    /// `machine_drain_for_reboot`'s grace window BEFORE `close_clean_root()`.
+    pub fn machine_force_kill_for_reboot(&self, boot: &str) -> Result<String, JsValue> {
+        self.machine_force_kill_for_reboot_core(boot).map_err(fail)
+    }
+
     /// Local `MachineInit` state-machine action (`inspect`, `claim`, `renew`, `release`, `reboot`).
     /// Runs 100% locally (ZERO network RPCs; `reboot` revokes remote tokens if any are live).
     pub async fn machine_init_action(
@@ -5872,6 +5916,84 @@ mod tests {
             );
         }
         // Retry authorization MUST still succeed after drain (e.g. if close_clean_root() failed).
+        assert!(kernel.authorize_machine_reboot(&boot_before).is_ok());
+    }
+
+    #[test]
+    fn r7_h5_machine_force_kill_for_reboot_sigkills_live_users_without_rotating_boot() {
+        let kernel = super::Kernel::new("boot-r7-h5", "inst-r7-h5").unwrap();
+        let (pid1, pid2) = {
+            let mut state = kernel.state.borrow_mut();
+            let _ = state.table.boot_init("boot", 100);
+            let cred = super::LocalCred::local_only(
+                os_core::permissions::Identity {
+                    id: 1000,
+                    group: 1000,
+                    groups: [1000].into_iter().collect(),
+                },
+                0o022,
+            );
+            let p1 = state
+                .table
+                .spawn(super::SpawnSpec::new("/usr/bin/sh", cred.clone(), "tab-1"), 101)
+                .unwrap()
+                .pid;
+            let p2 = state
+                .table
+                .spawn(super::SpawnSpec::new("/usr/bin/sh", cred, "tab-1"), 102)
+                .unwrap()
+                .pid;
+            (p1, p2)
+        };
+        let boot_before = kernel.state.borrow().boot.clone();
+        let boot_seq_before = kernel.state.borrow().boot_seq;
+        let login_sid_before = kernel.state.borrow().login_session.id.clone();
+
+        // Non-root must fail EPERM; wrong/empty boot must fail ESTALE.
+        kernel.state.borrow_mut().account.uid = 1000;
+        assert_eq!(
+            kernel
+                .machine_force_kill_for_reboot_core(&boot_before)
+                .unwrap_err()
+                .errno,
+            abi::Errno::EPERM
+        );
+        kernel.state.borrow_mut().account.uid = 0;
+        assert_eq!(
+            kernel
+                .machine_force_kill_for_reboot_core("stale-boot")
+                .unwrap_err()
+                .errno,
+            abi::Errno::ESTALE
+        );
+        assert_eq!(
+            kernel
+                .machine_force_kill_for_reboot_core("")
+                .unwrap_err()
+                .errno,
+            abi::Errno::ESTALE
+        );
+
+        // UID 0 + active boot: SIGKILLs all live user PIDs without mutating boot/init/login state!
+        let killed_str = kernel
+            .machine_force_kill_for_reboot_core(&boot_before)
+            .unwrap();
+        let killed: serde_json::Value = serde_json::from_str(&killed_str).unwrap();
+        assert_eq!(killed["killed"], 2);
+        let pids: Vec<u32> = serde_json::from_value(killed["pids"].clone()).unwrap();
+        assert!(pids.contains(&pid1) && pids.contains(&pid2));
+        assert_eq!(
+            kernel.live_user_pids(),
+            "[]",
+            "R6-H5: SIGKILL must leave zero live user PIDs"
+        );
+        {
+            let state = kernel.state.borrow();
+            assert_eq!(state.boot, boot_before);
+            assert_eq!(state.boot_seq, boot_seq_before);
+            assert_eq!(state.init_state.boot, boot_before);
+            assert_eq!(state.login_session.id, login_sid_before);
+        }
         assert!(kernel.authorize_machine_reboot(&boot_before).is_ok());
     }
 }

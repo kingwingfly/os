@@ -183,6 +183,22 @@ impl VerifiedExtLayer {
             _raw_pin: None,
         }
     }
+
+    pub(crate) fn new_for_test_with_pin(
+        info: ActiveExtInfo,
+        fs: Rc<dyn Filesystem>,
+        raw_pin: FileRef,
+    ) -> Self {
+        Self {
+            info,
+            fs,
+            _raw_pin: Some(raw_pin),
+        }
+    }
+
+    pub(crate) fn raw_pin(&self) -> Option<&FileRef> {
+        self._raw_pin.as_ref()
+    }
 }
 
 /// Kernel runtime state tracking base immutable layers, active extension overlays, and trust pins.
@@ -2122,6 +2138,46 @@ async fn propagate_overlay_swap_to_namespace(
     .await
 }
 
+/// Synchronously verify inside a `MountNamespace` borrow that `mid` is currently attached
+/// directly at top-level `hierarchy` (`"/etc"`, `"/usr"`, or `"/opt"`) — either on `/` or
+/// stacked on a mount at `hierarchy` — and has NOT been concurrently moved elsewhere (`R6-M18`).
+fn is_mount_attached_at_hierarchy(ns: &MountNamespace, mid: MountId, hierarchy: &str) -> bool {
+    let want_name = hierarchy.trim_start_matches('/');
+    if want_name.is_empty() || want_name.contains('/') {
+        return false;
+    }
+    let root_id = ns.root_mount_id();
+    let mut cur = mid;
+    let mut matched_component = false;
+    for _ in 0..128 {
+        if cur == root_id {
+            return matched_component;
+        }
+        let Some(entry) = ns.entry(cur) else {
+            return false;
+        };
+        let Some(att) = entry.parent.as_ref() else {
+            return false;
+        };
+        let parent_root = att.parent_pin.root_node();
+        if att.mp_name.is_none() {
+            if att.mountpoint.node != parent_root {
+                return false;
+            }
+        } else {
+            if matched_component
+                || att.mp_name.as_deref() != Some(want_name)
+                || att.mp_parent_node != Some(parent_root)
+            {
+                return false;
+            }
+            matched_component = true;
+        }
+        cur = att.parent_pin.id();
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn propagate_overlay_swap_to_namespace_checked(
     vfs: &Vfs,
@@ -2178,7 +2234,19 @@ async fn propagate_overlay_swap_to_namespace_checked(
 
     let mut detached_old = false;
     if let Some((oid, _, _, _, _)) = &old_entry_meta {
-        let detach_res = sns.borrow_mut().detach_subtree(*oid);
+        let detach_res: vfs::Result<()> = {
+            let mut ns_mut = sns.borrow_mut();
+            if !ns_mut.contains_mount(*oid) {
+                Err(Errno::ENOENT)
+            } else if !is_mount_attached_at_hierarchy(&ns_mut, *oid, hierarchy) {
+                // `R6-M18`: Re-verify inside the namespace borrow immediately before detaching
+                // that `*oid` is STILL attached at `hierarchy` (closing async TOCTOU if `*oid`
+                // was concurrently `MS_MOVE`d elsewhere across `.await`).
+                Err(Errno::EAGAIN)
+            } else {
+                ns_mut.detach_subtree(*oid).map(|_| ())
+            }
+        };
         if let Err(e) = detach_res
             && e != Errno::EINVAL
             && e != Errno::ENOENT
@@ -2196,7 +2264,9 @@ async fn propagate_overlay_swap_to_namespace_checked(
             }
             return Err(Error::from(e));
         }
-        detached_old = true;
+        if detach_res.is_ok() {
+            detached_old = true;
+        }
     }
 
     let mut new_id_in_ns: Option<MountId> = None;
@@ -3965,14 +4035,27 @@ pub(crate) struct Stage2AutoMergeTx {
     deferred_old_pins: Vec<VerifiedExtLayer>,
 }
 
+fn collect_unreferenced_pins(
+    candidates: impl IntoIterator<Item = VerifiedExtLayer>,
+    keep: &[&[VerifiedExtLayer]],
+) -> Vec<VerifiedExtLayer> {
+    let mut out: Vec<VerifiedExtLayer> = Vec::new();
+    for cand in candidates {
+        let is_kept = keep
+            .iter()
+            .any(|group| group.iter().any(|k| Rc::ptr_eq(&cand.fs, &k.fs)));
+        if !is_kept && !out.iter().any(|e| Rc::ptr_eq(&e.fs, &cand.fs)) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 fn collect_discarded_new_pins(
     current: Vec<VerifiedExtLayer>,
     kept: &[VerifiedExtLayer],
 ) -> Vec<VerifiedExtLayer> {
-    current
-        .into_iter()
-        .filter(|cand| !kept.iter().any(|k| Rc::ptr_eq(&cand.fs, &k.fs)))
-        .collect()
+    collect_unreferenced_pins(current, &[kept])
 }
 
 impl Stage2AutoMergeTx {
@@ -4139,12 +4222,25 @@ impl Stage2AutoMergeTx {
 
         let mut restored_ids = BTreeMap::new();
         let mut restored_backings = BTreeMap::new();
+        let mut retained_post_hiers = BTreeSet::new();
+        let mut restored_pre_hiers = BTreeSet::new();
+        let mut failed_restore_hiers = BTreeSet::new();
         for (hier, old_id) in &self.pre_overlay_mount_ids {
             if sys_ns.borrow().contains_mount(*old_id) {
                 restored_ids.insert(hier.clone(), *old_id);
                 if let Some(b) = self.pre_overlay_backings.get(hier) {
                     restored_backings.insert(hier.clone(), Rc::clone(b));
                 }
+                restored_pre_hiers.insert(hier.clone());
+            } else if let Some(&post_id) = post_ids.get(hier)
+                && post_id != *old_id
+                && sys_ns.borrow().contains_mount(post_id)
+            {
+                restored_ids.insert(hier.clone(), post_id);
+                if let Some(b) = post_backings.get(hier) {
+                    restored_backings.insert(hier.clone(), Rc::clone(b));
+                }
+                retained_post_hiers.insert(hier.clone());
             } else if let (Some(prefix), Some(old_b)) =
                 (cand_visible_prefix.as_deref(), self.pre_overlay_backings.get(hier))
             {
@@ -4164,9 +4260,28 @@ impl Stage2AutoMergeTx {
                     )
                     .await
                 {
-                    restored_ids.insert(hier.clone(), remounted_id);
-                    restored_backings.insert(hier.clone(), Rc::clone(old_b));
+                    if sys_ns.borrow().is_mount_ancestor(cand_id, remounted_id) {
+                        restored_ids.insert(hier.clone(), remounted_id);
+                        restored_backings.insert(hier.clone(), Rc::clone(old_b));
+                        restored_pre_hiers.insert(hier.clone());
+                    } else {
+                        let _ = sys_ns.borrow_mut().detach_subtree(remounted_id);
+                        failed_restore_hiers.insert(hier.clone());
+                    }
+                } else {
+                    failed_restore_hiers.insert(hier.clone());
                 }
+            } else if self.pre_overlay_backings.contains_key(hier) {
+                failed_restore_hiers.insert(hier.clone());
+            }
+        }
+        for (hier, post_id) in post_ids {
+            if !restored_ids.contains_key(&hier) && sys_ns.borrow().contains_mount(post_id) {
+                restored_ids.insert(hier.clone(), post_id);
+                if let Some(b) = post_backings.get(&hier) {
+                    restored_backings.insert(hier.clone(), Rc::clone(b));
+                }
+                retained_post_hiers.insert(hier);
             }
         }
 
@@ -4174,31 +4289,83 @@ impl Stage2AutoMergeTx {
             let mut st = state.borrow_mut();
             st.overlay_mount_ids = restored_ids;
             st.overlay_backings = restored_backings;
-            let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
-            let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
-            st.confext_merged = self.pre_confext_merged;
-            st.sysext_merged = self.pre_sysext_merged;
-            st.stage2_confext_merged = self.pre_stage2_confext_merged;
-            st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+            let mut candidate_discard = self.deferred_old_pins;
+            if retained_post_hiers.contains("/etc") {
+                candidate_discard.extend(self.pre_active_confext);
+            } else if failed_restore_hiers.contains("/etc") {
+                candidate_discard.extend(std::mem::take(&mut st.active_confext));
+                candidate_discard.extend(self.pre_active_confext);
+                st.confext_merged = false;
+                st.stage2_confext_merged = false;
+            } else {
+                let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
+                candidate_discard.extend(old_cfx);
+                st.confext_merged = self.pre_confext_merged;
+                st.stage2_confext_merged = self.pre_stage2_confext_merged;
+            }
+            let sysext_retained_post =
+                retained_post_hiers.contains("/usr") || retained_post_hiers.contains("/opt");
+            let sysext_restored_pre =
+                restored_pre_hiers.contains("/usr") || restored_pre_hiers.contains("/opt");
+            let sysext_failed_restore =
+                failed_restore_hiers.contains("/usr") || failed_restore_hiers.contains("/opt");
+            if sysext_retained_post {
+                if sysext_restored_pre {
+                    for pre_l in self.pre_active_sysext {
+                        if !st.active_sysext.iter().any(|k| Rc::ptr_eq(&k.fs, &pre_l.fs)) {
+                            st.active_sysext.push(pre_l);
+                        }
+                    }
+                } else {
+                    candidate_discard.extend(self.pre_active_sysext);
+                }
+                st.sysext_merged = !st.active_sysext.is_empty();
+            } else if sysext_failed_restore {
+                if sysext_restored_pre {
+                    let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+                    candidate_discard.extend(old_sys);
+                    st.sysext_merged = self.pre_sysext_merged;
+                    st.stage2_sysext_merged = false;
+                } else {
+                    candidate_discard.extend(std::mem::take(&mut st.active_sysext));
+                    candidate_discard.extend(self.pre_active_sysext);
+                    st.sysext_merged = false;
+                    st.stage2_sysext_merged = false;
+                }
+            } else {
+                let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+                candidate_discard.extend(old_sys);
+                st.sysext_merged = self.pre_sysext_merged;
+                st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+            }
             st.mount_gen = st.mount_gen.wrapping_add(1);
-            let mut d = collect_discarded_new_pins(old_cfx, &st.active_confext);
-            d.extend(collect_discarded_new_pins(old_sys, &st.active_sysext));
-            d
+            collect_unreferenced_pins(
+                candidate_discard,
+                &[&st.active_confext, &st.active_sysext],
+            )
         };
-        drop(self.deferred_old_pins);
+        drop(self.pre_overlay_backings);
         close_layer_pins(discarded).await;
     }
 
-    /// Roll back after `pivot_stage1_mounts` failed (`R5-H6`): `pivot_stage1_mounts` has already
-    /// unmounted newly created Stage 2 overlays and restored PID 1 to Stage 1 `/`; re-mount any
-    /// detached Stage 1 `pre_overlay_backings` back onto `{newroot_prefix}{hier}` and restore
-    /// `active_confext`/`active_sysext`/`confext_merged`/`stage2_*_merged` with Stage 1 pins intact!
+    /// Roll back after `pivot_stage1_mounts` failed (`R5-H6` + `R6-H4`): `pivot_stage1_mounts`
+    /// has attempted to unmount newly created Stage 2 overlays and restored PID 1 to Stage 1 `/`.
+    /// - Tracks any blocked-rollback `post_id` overlay that remained mounted, NEVER closing layer
+    ///   pins referenced by a still-mounted Stage 2 overlay and keeping `active_confext`/
+    ///   `active_sysext` accurate for any retained Stage 2 overlay.
+    /// - Before remounting any Stage 1 `pre_overlay_backings` onto `{newroot_prefix}{hier}`,
+    ///   verifies `newroot_prefix` still resolves to `expected_newroot_id` (and verifies the
+    ///   remounted overlay is a descendant of `expected_newroot_id` immediately after mounting),
+    ///   NEVER attaching candidate A's Stage 1 overlay onto a swapped candidate B!
+    /// - Surfaces all blocked-rollback / swapped-newroot / remount errors instead of silently
+    ///   ignoring them and restoring stale `pre_active_*` metadata!
     pub(crate) async fn rollback_after_pivot_failure(
         self,
         vfs: &Vfs,
         state: &Rc<RefCell<ExtManagerState>>,
         newroot_prefix: &str,
-    ) {
+        expected_newroot_id: Option<MountId>,
+    ) -> Result<(), Error> {
         let sys_ns = vfs.system_namespace();
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
@@ -4208,6 +4375,10 @@ impl Stage2AutoMergeTx {
         };
         let mut restored_ids = BTreeMap::new();
         let mut restored_backings = BTreeMap::new();
+        let mut retained_post_hiers = BTreeSet::new();
+        let mut restored_pre_hiers = BTreeSet::new();
+        let mut failed_restore_hiers = BTreeSet::new();
+        let mut rollback_errs: Vec<(Errno, String)> = Vec::new();
 
         for (hier, old_id) in &self.pre_overlay_mount_ids {
             if sys_ns.borrow().contains_mount(*old_id) {
@@ -4215,18 +4386,48 @@ impl Stage2AutoMergeTx {
                 if let Some(b) = self.pre_overlay_backings.get(hier) {
                     restored_backings.insert(hier.clone(), Rc::clone(b));
                 }
+                restored_pre_hiers.insert(hier.clone());
             } else if let Some(&post_id) = post_ids.get(hier)
+                && post_id != *old_id
                 && sys_ns.borrow().contains_mount(post_id)
             {
-                // Blocked rollback left the post overlay mounted; reflect live state accurately.
+                // `R6-H4`: Blocked rollback left the Stage 2 `post_id` overlay mounted; reflect
+                // live state accurately and retain its layer pins open!
                 restored_ids.insert(hier.clone(), post_id);
                 if let Some(b) = post_backings.get(hier) {
                     restored_backings.insert(hier.clone(), Rc::clone(b));
                 }
+                retained_post_hiers.insert(hier.clone());
+                rollback_errs.push((
+                    Errno::EBUSY,
+                    format!(
+                        "blocked rollback retained Stage 2 overlay mount {} at {hier}",
+                        post_id.0
+                    ),
+                ));
             } else if let Some(old_b) = self.pre_overlay_backings.get(hier) {
+                // `R6-H4`: Verify `newroot_prefix` still resolves to `expected_newroot_id` BEFORE
+                // remounting Stage 1 `old_b` so candidate A's overlay is NEVER mounted onto a
+                // swapped candidate B!
+                if let Some(expected_id) = expected_newroot_id {
+                    let current_at_prefix =
+                        find_mount_id_at_path(&sys_ns, &root_cred, newroot_prefix).await;
+                    if current_at_prefix != Some(expected_id) {
+                        failed_restore_hiers.insert(hier.clone());
+                        rollback_errs.push((
+                            Errno::EACCES,
+                            format!(
+                                "refusing to remount Stage 1 {hier} overlay onto {newroot_prefix}: expected newroot mount {}, found {:?}",
+                                expected_id.0,
+                                current_at_prefix.map(|m| m.0)
+                            ),
+                        ));
+                        continue;
+                    }
+                }
                 let target = format!("{newroot_prefix}{hier}");
                 let (flags, locked) = hierarchy_overlay_flags(hier, old_b.ceiling_rdonly);
-                if let Ok(remounted_id) = vfs
+                match vfs
                     .mount_on_namespace(
                         &sys_ns,
                         &root_cred,
@@ -4240,38 +4441,137 @@ impl Stage2AutoMergeTx {
                     )
                     .await
                 {
-                    restored_ids.insert(hier.clone(), remounted_id);
-                    restored_backings.insert(hier.clone(), Rc::clone(old_b));
+                    Ok(remounted_id) => {
+                        let wrong_parent = expected_newroot_id.is_some_and(|expected_id| {
+                            !sys_ns
+                                .borrow()
+                                .is_mount_ancestor(expected_id, remounted_id)
+                        });
+                        if wrong_parent {
+                            let _ = sys_ns.borrow_mut().detach_subtree(remounted_id);
+                            failed_restore_hiers.insert(hier.clone());
+                            rollback_errs.push((
+                                Errno::EACCES,
+                                format!(
+                                    "Stage 1 {hier} overlay remount landed outside expected newroot mount {:?}; detached",
+                                    expected_newroot_id.map(|m| m.0)
+                                ),
+                            ));
+                        } else {
+                            restored_ids.insert(hier.clone(), remounted_id);
+                            restored_backings.insert(hier.clone(), Rc::clone(old_b));
+                            restored_pre_hiers.insert(hier.clone());
+                        }
+                    }
+                    Err(e) => {
+                        failed_restore_hiers.insert(hier.clone());
+                        rollback_errs.push((
+                            e,
+                            format!("failed to remount Stage 1 {hier} overlay at {target}: {e:?}"),
+                        ));
+                    }
                 }
             }
         }
-        // Preserve any blocked-rollback post overlay for hierarchies that had no pre-overlay.
+        // Preserve any blocked-rollback Stage 2 post overlay for hierarchies that had no pre-overlay.
         for (hier, post_id) in post_ids {
             if !restored_ids.contains_key(&hier) && sys_ns.borrow().contains_mount(post_id) {
                 restored_ids.insert(hier.clone(), post_id);
                 if let Some(b) = post_backings.get(&hier) {
-                    restored_backings.insert(hier, Rc::clone(b));
+                    restored_backings.insert(hier.clone(), Rc::clone(b));
                 }
+                retained_post_hiers.insert(hier.clone());
+                rollback_errs.push((
+                    Errno::EBUSY,
+                    format!(
+                        "blocked rollback retained Stage 2 overlay mount {} at {hier}",
+                        post_id.0
+                    ),
+                ));
             }
         }
+
+        let confext_retained_post = retained_post_hiers.contains("/etc");
+        let confext_failed_restore = failed_restore_hiers.contains("/etc");
+        let sysext_retained_post =
+            retained_post_hiers.contains("/usr") || retained_post_hiers.contains("/opt");
+        let sysext_restored_pre =
+            restored_pre_hiers.contains("/usr") || restored_pre_hiers.contains("/opt");
+        let sysext_failed_restore =
+            failed_restore_hiers.contains("/usr") || failed_restore_hiers.contains("/opt");
 
         let discarded = {
             let mut st = state.borrow_mut();
             st.overlay_mount_ids = restored_ids;
             st.overlay_backings = restored_backings;
-            let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
-            let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
-            st.confext_merged = self.pre_confext_merged;
-            st.sysext_merged = self.pre_sysext_merged;
-            st.stage2_confext_merged = self.pre_stage2_confext_merged;
-            st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+
+            let mut candidate_discard = self.deferred_old_pins;
+            if confext_retained_post {
+                // Keep Stage 2 `st.active_confext`, `st.confext_merged`, `st.stage2_confext_merged`
+                // so pins backing the still-mounted Stage 2 `/etc` overlay remain open!
+                candidate_discard.extend(self.pre_active_confext);
+            } else if confext_failed_restore {
+                // Stage 2 `/etc` detached and Stage 1 `/etc` could NOT be remounted: do NOT
+                // restore stale `pre_active_confext` / `pre_confext_merged`!
+                candidate_discard.extend(std::mem::take(&mut st.active_confext));
+                candidate_discard.extend(self.pre_active_confext);
+                st.confext_merged = false;
+                st.stage2_confext_merged = false;
+            } else {
+                let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
+                candidate_discard.extend(old_cfx);
+                st.confext_merged = self.pre_confext_merged;
+                st.stage2_confext_merged = self.pre_stage2_confext_merged;
+            }
+
+            if sysext_retained_post {
+                if sysext_restored_pre {
+                    for pre_l in self.pre_active_sysext {
+                        if !st.active_sysext.iter().any(|k| Rc::ptr_eq(&k.fs, &pre_l.fs)) {
+                            st.active_sysext.push(pre_l);
+                        }
+                    }
+                } else {
+                    candidate_discard.extend(self.pre_active_sysext);
+                }
+                st.sysext_merged = !st.active_sysext.is_empty();
+            } else if sysext_failed_restore {
+                if sysext_restored_pre {
+                    let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+                    candidate_discard.extend(old_sys);
+                    st.sysext_merged = self.pre_sysext_merged;
+                    st.stage2_sysext_merged = false;
+                } else {
+                    candidate_discard.extend(std::mem::take(&mut st.active_sysext));
+                    candidate_discard.extend(self.pre_active_sysext);
+                    st.sysext_merged = false;
+                    st.stage2_sysext_merged = false;
+                }
+            } else {
+                let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+                candidate_discard.extend(old_sys);
+                st.sysext_merged = self.pre_sysext_merged;
+                st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+            }
+
             st.mount_gen = st.mount_gen.wrapping_add(1);
-            let mut d = collect_discarded_new_pins(old_cfx, &st.active_confext);
-            d.extend(collect_discarded_new_pins(old_sys, &st.active_sysext));
-            d
+            collect_unreferenced_pins(
+                candidate_discard,
+                &[&st.active_confext, &st.active_sysext],
+            )
         };
-        drop(self.deferred_old_pins);
+        drop(self.pre_overlay_backings);
         close_layer_pins(discarded).await;
+        if let Some((first_errno, _)) = rollback_errs.first() {
+            let first_errno = *first_errno;
+            let msg = rollback_errs
+                .into_iter()
+                .map(|(_, m)| m)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::because(first_errno, msg));
+        }
+        Ok(())
     }
 }
 
@@ -5964,6 +6264,101 @@ mod r3_unit_tests {
             .await
             .expect_err("R5-M16: extension symlink entering volatile-upper cycle must fail EACCES");
             assert_eq!(err.errno, Errno::EACCES);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r7_m18_is_mount_attached_at_hierarchy_rejects_moved_overlay_before_detach() {
+        let kernel = Kernel::new("boot-r7-m18", "inst-r7-m18").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let sys_ns = vfs.system_namespace();
+        vfs::now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            for dir in ["/etc", "/mnt", "/mnt/relocated", "/mnt/relocated/etc"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, dir, 0o755).await;
+            }
+            let (sess_ns, _) = vfs.clone_namespace(&sys_ns);
+            let etc_fs = Rc::new(MemFs::new(
+                FsId("r7-m18-etc".into()),
+                241,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let ov_backing = build_hierarchy_overlay(
+                "/etc",
+                vec![OverlayLayer {
+                    fs: Rc::clone(&etc_fs) as Rc<dyn Filesystem>,
+                    root: etc_fs.root(),
+                    label: "base:/etc".to_string(),
+                }],
+                None,
+            )
+            .unwrap()
+            .0;
+            let etc_id = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&ov_backing),
+                    None,
+                    "overlay",
+                    "/etc",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                is_mount_attached_at_hierarchy(&sess_ns.borrow(), etc_id, "/etc"),
+                "R6-M18: mount attached directly at /etc must match /etc"
+            );
+            assert!(
+                !is_mount_attached_at_hierarchy(&sess_ns.borrow(), etc_id, "/usr"),
+                "R6-M18: mount at /etc must not match /usr"
+            );
+
+            // Stack a second mount on top of `/etc` -> still attached at `/etc`!
+            let stacked_id = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&ov_backing),
+                    None,
+                    "overlay",
+                    "/etc",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                is_mount_attached_at_hierarchy(&sess_ns.borrow(), stacked_id, "/etc"),
+                "R6-M18: mount stacked on top of /etc must still match /etc"
+            );
+
+            // Move `stacked_id` to `/mnt/relocated/etc` -> MUST NOT match `/etc`!
+            move_mount_in_namespace(&sess_ns, &root_cred, stacked_id, "/mnt/relocated/etc")
+                .await
+                .unwrap();
+            assert!(
+                !is_mount_attached_at_hierarchy(&sess_ns.borrow(), stacked_id, "/etc"),
+                "R6-M18: overlay moved to /mnt/relocated/etc MUST NOT match /etc!"
+            );
+
+            // Also move `etc_id` to `/mnt/relocated` -> MUST NOT match `/etc`!
+            move_mount_in_namespace(&sess_ns, &root_cred, etc_id, "/mnt/relocated")
+                .await
+                .unwrap();
+            assert!(
+                !is_mount_attached_at_hierarchy(&sess_ns.borrow(), etc_id, "/etc"),
+                "R6-M18: overlay moved to /mnt/relocated MUST NOT match /etc!"
+            );
         })
         .unwrap();
     }

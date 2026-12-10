@@ -1604,9 +1604,9 @@ pub(crate) struct ServiceBindSpec {
     pub(crate) read_only: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ServiceGrantSpec {
+pub(crate) struct ServiceGrantSpec {
     #[serde(default)]
     export_impersonate: bool,
     #[serde(default, alias = "mount_namespace")]
@@ -2295,6 +2295,12 @@ pub(crate) struct VfsRuntime {
     /// Per-session async mutexes serializing concurrent `session_begin_core` calls for the same
     /// `session_id` so two in-flight begins can never clobber an existing `SessionVfs` (`R3-M17`).
     pub(crate) session_begin_locks: HashMap<String, Rc<Mutex<()>>>,
+    /// Unpublished in-flight cloned mount namespaces (`R6-H3`, e.g. `session_begin_core` between
+    /// `vfs.clone_namespace(&sys_ns)` and `rt.sessions.insert`, or `proc_apply_service_grant`
+    /// during async bind setup), swept by `collect_extra_namespaces()` so failed homed activation
+    /// rollback NEVER misses an in-flight cloned namespace!
+    pub(crate) pending_session_nss: BTreeMap<u64, Rc<RefCell<MountNamespace>>>,
+    pub(crate) next_pending_session_ns_id: u64,
     pub(crate) shared_user_mounts: BTreeMap<String, SharedUserMount>,
     pub(crate) guest_page: Option<SessionVfs>,
     pub(crate) active_session_id: Option<String>,
@@ -2313,6 +2319,50 @@ pub(crate) struct VfsRuntime {
     pub(crate) gid_names: HashMap<u32, String>,
     next_tmp_id: u64,
     next_scoped_pid: u32,
+}
+
+/// RAII guard registering an unpublished cloned `MountNamespace` in `VfsRuntime::pending_session_nss`
+/// (`R6-H3`) so `collect_extra_namespaces()` sweeps it during async setup/teardown and automatically
+/// removes it on drop or atomic publish.
+pub(crate) struct PendingSessionNsGuard<'a> {
+    vfs_rt: &'a RefCell<VfsRuntime>,
+    token: Option<u64>,
+}
+
+impl<'a> PendingSessionNsGuard<'a> {
+    pub(crate) fn register(
+        vfs_rt: &'a RefCell<VfsRuntime>,
+        ns: &Rc<RefCell<MountNamespace>>,
+    ) -> Self {
+        let mut rt = vfs_rt.borrow_mut();
+        Self::register_locked(vfs_rt, &mut rt, ns)
+    }
+
+    pub(crate) fn register_locked(
+        vfs_rt: &'a RefCell<VfsRuntime>,
+        rt: &mut VfsRuntime,
+        ns: &Rc<RefCell<MountNamespace>>,
+    ) -> Self {
+        rt.next_pending_session_ns_id = rt.next_pending_session_ns_id.wrapping_add(1).max(1);
+        let token = rt.next_pending_session_ns_id;
+        rt.pending_session_nss.insert(token, Rc::clone(ns));
+        Self {
+            vfs_rt,
+            token: Some(token),
+        }
+    }
+
+    pub(crate) fn take_token(&mut self) -> Option<u64> {
+        self.token.take()
+    }
+}
+
+impl Drop for PendingSessionNsGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+            self.vfs_rt.borrow_mut().pending_session_nss.remove(&tok);
+        }
+    }
 }
 
 impl VfsRuntime {
@@ -3666,6 +3716,8 @@ impl VfsRuntime {
             trusted_service_digests: HashMap::new(),
             sessions: HashMap::new(),
             session_begin_locks: HashMap::new(),
+            pending_session_nss: BTreeMap::new(),
+            next_pending_session_ns_id: 0,
             shared_user_mounts: BTreeMap::new(),
             guest_page: None,
             active_session_id: None,
@@ -4307,7 +4359,8 @@ impl Kernel {
                         cred.identity.id,
                         None,
                         sid.as_deref(),
-                    )?
+                    )
+                    .map_err(|e| vfs_js_err(e.errno, e.to_string()))?
                     .0
                 }
                 None => match &sid {
@@ -4442,6 +4495,12 @@ impl Kernel {
                 let id = sess.mnt_ns.borrow().id();
                 if seen.insert(id) {
                     out.push(Rc::clone(&sess.mnt_ns));
+                }
+            }
+            for pending_ns in rt.pending_session_nss.values() {
+                let id = pending_ns.borrow().id();
+                if seen.insert(id) {
+                    out.push(Rc::clone(pending_ns));
                 }
             }
             if let Some(guest) = &rt.guest_page {
@@ -4677,13 +4736,14 @@ impl Kernel {
             rt.usr_fs_id = usr_fs_id;
             rt.usr_blob_paths = usr_blob_paths;
             rt.trusted_service_digests.clear();
-            // LIVE E2E #2: Reset boot-scoped policy, entry, extension, and homed state across
-            // warm reboot (`remountRootForReboot` -> `boot_vfs` -> `boot_cowfs_root`) so
-            // `boot_policy.lock(...)` never hits stale `EPERM` from the prior boot!
+            // LIVE E2E #2 + `R6-H9`: Reset boot-scoped policy, entry, extension, and homed state
+            // across warm reboot (`remountRootForReboot` -> `boot_vfs` -> `boot_cowfs_root`) by
+            // replacing the `Rc` handles themselves so any in-flight prior-boot async ioctl stays
+            // strictly isolated to its orphaned `Rc` and cannot bypass the new boot's `op_lock`!
             rt.boot_policy.reset_for_reboot();
             rt.active_boot_entry = None;
-            *rt.ext_state.borrow_mut() = crate::ext_bridge::ExtManagerState::new();
-            *rt.homed_state.borrow_mut() = crate::homed_bridge::HomedManagerState::new();
+            rt.ext_state = Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new()));
+            rt.homed_state = Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new()));
             rt.active_session_id = None;
             rt.exec_tickets.clear();
             rt.proc_meta.clear();
@@ -4692,6 +4752,7 @@ impl Kernel {
             rt.proc_meta.insert(INIT, init_meta);
             let mut old_sessions: Vec<_> = rt.sessions.drain().collect();
             rt.session_begin_locks.clear();
+            rt.pending_session_nss.clear();
             if let Some(guest) = rt.guest_page.take() {
                 old_sessions.push((String::new(), guest));
             }
@@ -4936,6 +4997,11 @@ impl Kernel {
         Self::ensure_user_runtime_dir(&vfs, uid, gid).await;
         let sys_ns = vfs.system_namespace();
         let (sess_ns, _) = vfs.clone_namespace(&sys_ns);
+        // `R6-H3`: Register `sess_ns` immediately in `pending_session_nss` with an RAII guard so
+        // `collect_extra_namespaces()` (and failed `activate_homed_user_dynamic` rollback) sweeps
+        // it during every async mount/unmount below until `rt.sessions.insert` or error unwind!
+        let mut pending_ns_guard =
+            PendingSessionNsGuard::register(&self.vfs_rt, &sess_ns);
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
 
@@ -5016,6 +5082,9 @@ impl Kernel {
                     prev_groups,
                 );
                 rt.active_session_id = Some(session_id.clone());
+                if let Some(tok) = pending_ns_guard.take_token() {
+                    rt.pending_session_nss.remove(&tok);
+                }
                 (Some(out), prev_active)
             } else {
                 rt.active_session_id = Some(session_id.clone());
@@ -5040,6 +5109,9 @@ impl Kernel {
                         next_page_fd: CLIENT_PAGE_FD_BASE,
                     },
                 );
+                if let Some(tok) = pending_ns_guard.take_token() {
+                    rt.pending_session_nss.remove(&tok);
+                }
                 (None, prev_active)
             }
         };
@@ -5101,8 +5173,12 @@ impl Kernel {
             } else {
                 rt.sessions.remove(&session_id)
             };
-            (removed, streams)
+            let pending_teardown_guard = removed.as_ref().map(|sess| {
+                PendingSessionNsGuard::register_locked(&self.vfs_rt, &mut rt, &sess.mnt_ns)
+            });
+            (removed, streams, pending_teardown_guard)
         };
+        let _pending_teardown_guard = removed.2;
         for file in removed.1 {
             let _ = file.close().await;
         }
@@ -6922,7 +6998,8 @@ impl Kernel {
                     opts.uid,
                     opts.parent_pid,
                     opts.session_id.as_deref(),
-                )?;
+                )
+                .map_err(|e| vfs_js_err(e.errno, e.to_string()))?;
                 (vfs, rc, ns, sid)
             } else if let Some(sid) = &opts.session_id {
                 let sess = rt
@@ -7020,7 +7097,11 @@ impl Kernel {
         json_to_js(&json!({ "pid": opts.pid, "nsId": ns_id }))
     }
 
-    pub(crate) fn proc_authorize_service_grant_core(&self, pid: u32) -> Result<(), Errno> {
+    pub(crate) fn proc_authorize_service_grant_inner(
+        &self,
+        pid: u32,
+        allow_rebind_init: bool,
+    ) -> Result<(), Errno> {
         let rt = self.vfs_rt.borrow();
         let parent = rt.proc_meta.get(&pid).ok_or(Errno::EPERM)?;
         if !parent.supervisor {
@@ -7031,12 +7112,14 @@ impl Kernel {
             .as_ref()
             .is_some_and(|s| !rt.sessions.contains_key(s))
         {
-            // LIVE E2E #4: A persistent `user-session@UID` (`init --user`) keeps its prior
-            // `login_session` across `session_end(old_sid)` until `proc_apply_service_grant`
-            // rebinds it to the user's new active `login_session` (lines 6998-7045). Authorize
-            // strictly when `pid` is a live `init` service supervisor whose UID owns the active,
-            // non-shutting-down `state.login_session` (borrow-only; called under `rt` borrow).
-            let can_rebind_init = parent.unit_image == Some("init")
+            // LIVE E2E #4 + `R6-M17`: A persistent `user-session@UID` (`init --user`) keeps its
+            // prior `login_session` across `session_end(old_sid)` until `proc_apply_service_grant`
+            // rebinds it on a `"session"` grant. Authorize stale `init --user` ONLY when
+            // `allow_rebind_init` is true (pre-fork check / `"session"` grant pre-rebind);
+            // non-`"session"` grants (`""`, `"isolated"`) and post-rebind checks MUST reject stale
+            // `login_session` with `EPERM`!
+            let can_rebind_init = allow_rebind_init
+                && parent.unit_image == Some("init")
                 && self.is_proc_live(pid)
                 && self.kernel_peer_cred(pid).is_ok_and(|peer| {
                     let state = self.state.borrow();
@@ -7054,20 +7137,22 @@ impl Kernel {
         Ok(())
     }
 
+    pub(crate) fn proc_authorize_service_grant_core(&self, pid: u32) -> Result<(), Errno> {
+        self.proc_authorize_service_grant_inner(pid, true)
+    }
+
     pub fn proc_authorize_service_grant(&self, pid: u32) -> Result<(), JsValue> {
         self.proc_authorize_service_grant_core(pid).map_err(map_errno)
     }
 
-    pub async fn proc_apply_service_grant(
+    pub(crate) async fn proc_apply_service_grant_core(
         &self,
         pid: u32,
         parent_pid: u32,
-        grant_json: String,
-    ) -> Result<JsValue, JsValue> {
-        let grant: ServiceGrantSpec = serde_json::from_str(&grant_json)
-            .map_err(|e| vfs_js_err(Errno::EINVAL, e.to_string()))?;
+        grant: ServiceGrantSpec,
+    ) -> Result<u64, abi::Error> {
         if grant.mount_namespace == "session" && self.is_service_image(parent_pid, "init") {
-            let peer = self.kernel_peer_cred(parent_pid).map_err(map_errno)?;
+            let peer = self.kernel_peer_cred(parent_pid).map_err(abi::Error::from)?;
             let session = {
                 let state = self.state.borrow();
                 (state.login_session.uid == peer.uid && state.login_session.shutdown.is_none())
@@ -7080,21 +7165,22 @@ impl Kernel {
                         .borrow()
                         .vfs
                         .process_cred(parent_pid)
-                        .map_err(map_errno)?
+                        .map_err(abi::Error::from)?
                         .identity
                         .groups;
-                    self.session_begin(
+                    self.session_begin_core(
                         sid.clone(),
                         peer.uid,
                         peer.gid,
                         groups.into_iter().collect(),
                     )
-                    .await?;
+                    .await
+                    .map_err(abi::Error::from)?;
                 }
                 let mut rt = self.vfs_rt.borrow_mut();
                 rt.vfs
                     .check_service_child(parent_pid, pid)
-                    .map_err(map_errno)?;
+                    .map_err(abi::Error::from)?;
                 let previous = rt
                     .proc_meta
                     .get(&parent_pid)
@@ -7103,44 +7189,58 @@ impl Kernel {
                 let child = rt
                     .proc_meta
                     .get_mut(&pid)
-                    .ok_or_else(|| map_errno(Errno::ESRCH))?;
+                    .ok_or_else(|| abi::Error::from(Errno::ESRCH))?;
                 if child.login_session != previous {
-                    return Err(map_errno(Errno::EPERM));
+                    return Err(abi::Error::from(Errno::EPERM));
                 }
                 child.login_session = Some(sid.clone());
                 child.login_generation = Some(generation);
                 rt.proc_meta
                     .get_mut(&parent_pid)
-                    .ok_or_else(|| map_errno(Errno::ESRCH))?
+                    .ok_or_else(|| abi::Error::from(Errno::ESRCH))?
                     .login_session = Some(sid);
             }
         }
-        let (vfs, cred, base_ns, resolved_sess, parent_uid) = {
-            let rt = self.vfs_rt.borrow();
-            let parent = rt
-                .proc_meta
-                .get(&parent_pid)
-                .ok_or_else(|| map_errno(Errno::EPERM))?;
-            self.proc_authorize_service_grant(parent_pid)?;
-            if grant.export_impersonate && parent_pid != INIT && parent.unit_image != Some("init") {
-                return Err(map_errno(Errno::EPERM));
+        let (vfs, cred, base_ns, resolved_sess, parent_uid, mut pending_ns_guard) = {
+            // `R6-M17`: Enforce `allow_rebind_init = false` strictly AFTER the `"session"`-only
+            // rebind block above so non-`"session"` grants (`""` or `"isolated"`) from a stale
+            // `user-session@UID` (`init --user`) are ALWAYS rejected with `EPERM`!
+            self.proc_authorize_service_grant_inner(parent_pid, false)
+                .map_err(abi::Error::from)?;
+            let mut rt = self.vfs_rt.borrow_mut();
+            let (parent_uid, parent_unit_image, parent_login_session) = {
+                let parent = rt
+                    .proc_meta
+                    .get(&parent_pid)
+                    .ok_or_else(|| abi::Error::from(Errno::EPERM))?;
+                (
+                    parent.cred.identity.id,
+                    parent.unit_image,
+                    parent.login_session.clone(),
+                )
+            };
+            if grant.export_impersonate && parent_pid != INIT && parent_unit_image != Some("init") {
+                return Err(abi::Error::from(Errno::EPERM));
             }
             rt.vfs
                 .check_service_child(parent_pid, pid)
-                .map_err(map_errno)?;
-            let child = rt
-                .proc_meta
-                .get(&pid)
-                .ok_or_else(|| map_errno(Errno::ESRCH))?;
-            if parent.cred.identity.id != 0
-                && (child.cred.identity.id != parent.cred.identity.id
-                    || child.login_session != parent.login_session
-                    || grant.mount_namespace == "system"
-                    || grant.user.is_some()
-                    || grant.group.is_some())
-            {
-                return Err(map_errno(Errno::EPERM));
-            }
+                .map_err(abi::Error::from)?;
+            let child_cred = {
+                let child = rt
+                    .proc_meta
+                    .get(&pid)
+                    .ok_or_else(|| abi::Error::from(Errno::ESRCH))?;
+                if parent_uid != 0
+                    && (child.cred.identity.id != parent_uid
+                        || child.login_session != parent_login_session
+                        || grant.mount_namespace == "system"
+                        || grant.user.is_some()
+                        || grant.group.is_some())
+                {
+                    return Err(abi::Error::from(Errno::EPERM));
+                }
+                child.cred.clone()
+            };
             for dev in &grant.devices {
                 if dev.is_empty()
                     || dev == "."
@@ -7148,48 +7248,83 @@ impl Kernel {
                     || dev.contains('/')
                     || dev.contains('\0')
                 {
-                    return Err(vfs_js_err(Errno::EINVAL, "invalid device allowlist entry"));
+                    return Err(abi::Error::because(
+                        Errno::EINVAL,
+                        "invalid device allowlist entry",
+                    ));
                 }
             }
             let (ns, session) = resolve_service_namespace_locked(
                 &rt.vfs,
                 &rt.sessions,
                 &grant,
-                child.cred.identity.id,
+                child_cred.identity.id,
                 Some(parent_pid),
-                parent.login_session.as_deref(),
+                parent_login_session.as_deref(),
             )?;
+            // `R6-H3`: Track unpublished cloned `base_ns` while `apply_service_bind` awaits.
+            let pending_guard = if matches!(grant.mount_namespace.as_str(), "isolated" | "session")
+            {
+                Some(PendingSessionNsGuard::register_locked(
+                    &self.vfs_rt,
+                    &mut rt,
+                    &ns,
+                ))
+            } else {
+                None
+            };
             (
                 rt.vfs.clone(),
-                child.cred.clone(),
+                child_cred,
                 ns,
                 session,
-                parent.cred.identity.id,
+                parent_uid,
+                pending_guard,
             )
         };
         for bind in &grant.bind_mounts {
             self.with_proc_scope(pid, apply_service_bind(&vfs, &base_ns, &cred, bind))
                 .await
-                .map_err(map_errno)?;
+                .map_err(abi::Error::from)?;
         }
-        self.proc_authorize_service_grant(parent_pid)?;
+        // `R6-M17`: Re-authorize strictly WITHOUT `can_rebind_init` AND verify `resolved_sess`
+        // is still active in `rt.sessions` and still matches `parent_pid`'s `login_session`!
+        self.proc_authorize_service_grant_inner(parent_pid, false)
+            .map_err(abi::Error::from)?;
         {
             let mut rt = self.vfs_rt.borrow_mut();
+            if let Some(ref sid) = resolved_sess {
+                let sess_still_valid = rt
+                    .sessions
+                    .get(sid)
+                    .is_some_and(|s| grant.mount_namespace != "session" || s.uid == cred.identity.id);
+                let parent_matches = rt
+                    .proc_meta
+                    .get(&parent_pid)
+                    .and_then(|p| p.login_session.as_deref())
+                    == Some(sid.as_str());
+                if !sess_still_valid || !parent_matches {
+                    return Err(abi::Error::from(Errno::EPERM));
+                }
+            }
             let child = rt
                 .proc_meta
                 .get(&pid)
-                .ok_or_else(|| map_errno(Errno::ESRCH))?;
+                .ok_or_else(|| abi::Error::from(Errno::ESRCH))?;
             if child.cred.identity.id != cred.identity.id
                 || child.cred.identity.group != cred.identity.group
                 || child.cred.identity.groups != cred.identity.groups
             {
-                return Err(map_errno(Errno::EPERM));
+                return Err(abi::Error::from(Errno::EPERM));
             }
             vfs.install_service_namespace(parent_pid, pid, Rc::clone(&base_ns))
-                .map_err(map_errno)?;
+                .map_err(abi::Error::from)?;
+            if let Some(tok) = pending_ns_guard.as_mut().and_then(|g| g.take_token()) {
+                rt.pending_session_nss.remove(&tok);
+            }
             rt.proc_meta
                 .get_mut(&pid)
-                .ok_or_else(|| map_errno(Errno::ESRCH))?
+                .ok_or_else(|| abi::Error::from(Errno::ESRCH))?
                 .session_id = resolved_sess;
         }
         // Optional `grant.user` / `grant.group` credential drop: ONLY permitted when parent is
@@ -7201,7 +7336,7 @@ impl Kernel {
                     let acc = self
                         .with_page_scope(false, self.resolve_local_user_account(&vfs, target_user))
                         .await
-                        .map_err(map_errno)?;
+                        .map_err(abi::Error::from)?;
                     (acc.uid, acc.gid, acc.groups)
                 } else {
                     let id = &cred.identity;
@@ -7211,7 +7346,7 @@ impl Kernel {
                 let resolved_gid = self
                     .with_page_scope(false, resolve_local_group_gid(&vfs, target_group))
                     .await
-                    .map_err(map_errno)?;
+                    .map_err(abi::Error::from)?;
                 target_gid = resolved_gid;
                 if grant.user.is_none() {
                     target_groups = vec![resolved_gid];
@@ -7235,8 +7370,7 @@ impl Kernel {
                     .unwrap_or_else(|| "browser".into());
                 let rev = st
                     .table
-                    .set_cred(&host, pid, target_id.clone(), None)
-                    .map_err(|e| map_errno(e.errno))?;
+                    .set_cred(&host, pid, target_id.clone(), None)?;
                 for tok in &rev {
                     st.stripped_control_tokens.remove(tok);
                 }
@@ -7285,7 +7419,7 @@ impl Kernel {
             {
                 rt.proc_meta
                     .get_mut(&pid)
-                    .ok_or_else(|| map_errno(Errno::ESRCH))?
+                    .ok_or_else(|| abi::Error::from(Errno::ESRCH))?
                     .pending_unit = Some(grant.export_impersonate);
             }
         }
@@ -7297,7 +7431,7 @@ impl Kernel {
             // R7-H14 / R7-H15 (#134): Reject malformed inactive `volume_ids` and enforce
             // `RemoteScope::preserves_volume_pin_for_control` against both per-process ceilings
             // and the active cloud session scope before narrowing `allowed_remote_scope`.
-            crate::validate_remote_scope_well_formed(&scope).map_err(|e| map_errno(e.errno))?;
+            crate::validate_remote_scope_well_formed(&scope)?;
             let revoked = {
                 let mut st = self.state.borrow_mut();
                 if let Some(eff_cap) = st.effective_proc_scope_cap(pid) {
@@ -7306,13 +7440,13 @@ impl Kernel {
                         || !eff_cap.contains(&narrowed)
                         || !crate::intersection_preserves_volume_pin(&eff_cap, &scope, &narrowed)
                     {
-                        return Err(map_errno(Errno::EPERM));
+                        return Err(abi::Error::from(Errno::EPERM));
                     }
                 }
                 if let Some(cs) = st.cloud_session.as_ref().filter(|cs| !cs.revoked) {
                     let narrowed = kernel::proc_table::intersect_remote_scope(&cs.scope, &scope);
                     if !crate::intersection_preserves_volume_pin(&cs.scope, &scope, &narrowed) {
-                        return Err(map_errno(Errno::EPERM));
+                        return Err(abi::Error::from(Errno::EPERM));
                     }
                 }
                 let host = st
@@ -7320,10 +7454,7 @@ impl Kernel {
                     .proc(pid)
                     .map(|p| p.owner_host.clone())
                     .unwrap_or_else(|| "browser".into());
-                let rev = st
-                    .table
-                    .set_remote_scope_cap(&host, pid, scope)
-                    .map_err(|e| map_errno(e.errno))?;
+                let rev = st.table.set_remote_scope_cap(&host, pid, scope)?;
                 for tok in &rev {
                     st.stripped_control_tokens.remove(tok);
                 }
@@ -7333,7 +7464,21 @@ impl Kernel {
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
             self.sync_vfs_proc_creds(pid);
         }
-        let ns_id = base_ns.borrow().id().0;
+        Ok(base_ns.borrow().id().0)
+    }
+
+    pub async fn proc_apply_service_grant(
+        &self,
+        pid: u32,
+        parent_pid: u32,
+        grant_json: String,
+    ) -> Result<JsValue, JsValue> {
+        let grant: ServiceGrantSpec = serde_json::from_str(&grant_json)
+            .map_err(|e| vfs_js_err(Errno::EINVAL, e.to_string()))?;
+        let ns_id = self
+            .proc_apply_service_grant_core(pid, parent_pid, grant)
+            .await
+            .map_err(|e| vfs_js_err(e.errno, e.to_string()))?;
         json_to_js(&json!({ "pid": pid, "nsId": ns_id }))
     }
 
@@ -9233,11 +9378,11 @@ fn resolve_service_namespace_locked(
     uid: u32,
     parent_pid: Option<u32>,
     session_id: Option<&str>,
-) -> Result<(Rc<RefCell<MountNamespace>>, Option<String>), JsValue> {
+) -> Result<(Rc<RefCell<MountNamespace>>, Option<String>), abi::Error> {
     match grant.mount_namespace.as_str() {
         "" | "system" => {
             if !grant.bind_mounts.is_empty() {
-                return Err(vfs_js_err(
+                return Err(abi::Error::because(
                     Errno::EINVAL,
                     "bind_mounts require isolated or session mount_namespace",
                 ));
@@ -9247,7 +9392,7 @@ fn resolve_service_namespace_locked(
                 && let Some(ppid) = parent_pid
             {
                 return Ok((
-                    vfs.process_namespace(ppid).map_err(map_errno)?,
+                    vfs.process_namespace(ppid).map_err(abi::Error::from)?,
                     session_id.map(str::to_owned),
                 ));
             }
@@ -9262,22 +9407,23 @@ fn resolve_service_namespace_locked(
         }
         "session" => {
             if uid == 0 {
-                return Err(vfs_js_err(
+                return Err(abi::Error::because(
                     Errno::EPERM,
                     "session mount_namespace is forbidden for root units",
                 ));
             }
-            let sid = session_id.ok_or_else(|| vfs_js_err(Errno::EPERM, "missing user session"))?;
+            let sid =
+                session_id.ok_or_else(|| abi::Error::because(Errno::EPERM, "missing user session"))?;
             let sess = sessions
                 .get(sid)
-                .ok_or_else(|| vfs_js_err(Errno::EPERM, "missing user session"))?;
+                .ok_or_else(|| abi::Error::because(Errno::EPERM, "missing user session"))?;
             if sess.uid != uid {
-                return Err(vfs_js_err(Errno::EPERM, "session uid mismatch"));
+                return Err(abi::Error::because(Errno::EPERM, "session uid mismatch"));
             }
             let (cloned, _) = vfs.clone_namespace(&sess.mnt_ns);
             Ok((cloned, Some(sid.to_string())))
         }
-        _ => Err(vfs_js_err(
+        _ => Err(abi::Error::because(
             Errno::EINVAL,
             "unknown service mount_namespace grant",
         )),
@@ -9837,16 +9983,54 @@ impl Kernel {
             return Ok(());
         }
         let remount_target = (raw_flags & mount_flags::MS_REMOUNT != 0).then(|| target.clone());
-        let move_onto_root =
-            pid == INIT && (raw_flags & mount_flags::MS_MOVE) != 0 && target == "/";
+        let is_move = (raw_flags & mount_flags::MS_MOVE) != 0;
+        let in_stage1 = self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage1
+            && !vfs.system_namespace().borrow().is_root_switched();
+        // `R6-H1`: Resolve `MS_MOVE` target SEMANTICALLY (via `resolve_canonical_mount_target`
+        // AND `(dst_pin.id() == ns_root_id && dst_entry.handle.node == dst_pin.root_node())`) so
+        // non-literal paths like `"/."` or `"//"` NEVER bypass candidate pinning or Stage 2 merge!
+        let move_onto_root = if pid == INIT && is_move {
+            if target == "/" {
+                true
+            } else {
+                let canonical_is_root = self
+                    .with_proc_scope(INIT, vfs.resolve_canonical_mount_target(INIT, &target))
+                    .await
+                    .is_ok_and(|p| p == "/");
+                if canonical_is_root {
+                    true
+                } else {
+                    let ns_root_id = vfs.system_namespace().borrow().root_mount_id();
+                    matches!(
+                        self.with_proc_scope(
+                            INIT,
+                            vfs.resolve_open(
+                                INIT,
+                                StartAnchor::AtFdCwd,
+                                &target,
+                                abi::O_PATH | abi::O_NOFOLLOW,
+                            ),
+                        )
+                        .await,
+                        Ok(vfs::walk::WalkResult::Found { pin, entry, .. })
+                            if pin.id() == ns_root_id && entry.handle.node == pin.root_node()
+                    )
+                }
+            }
+        } else {
+            false
+        };
         let target_is_var = target == "/var";
 
-        // `R3-H6` + `R4-H1` + `R5-H1`: Whenever PID 1 invokes `switch_root`'s `MS_MOVE` onto `"/"`
-        // while still in `Stage1`, ALWAYS resolve and pin `expected_root_move_id = Some(cand_id)`
-        // (NEVER skipping pinning on retry!). If `/var` is mounted on the candidate root and Stage 2
-        // extension auto-merge hasn't completed yet, run it transactionally via `Stage2AutoMergeTx`
-        // BEFORE pivoting `sys_ns`, and unwind candidate overlays + Stage 2 completion flags if
-        // either merge OR `move_mount_root_expected` fails!
+        // `R3-H6` + `R4-H1` + `R5-H1` + `R6-H1`: Whenever PID 1 invokes `switch_root`'s `MS_MOVE`
+        // onto the namespace root while still in `Stage1`, ALWAYS resolve and pin
+        // `expected_root_move_id = Some(cand_id)` AND ALWAYS dispatch through
+        // `vfs.move_mount_root_expected(..., expected_root_move_id)` (NEVER falling through to
+        // generic `vfs.mount` when preflight `resolve_open(&src)` failed or `expected_root_move_id`
+        // is `None`!). If `/var` is mounted on the candidate root and Stage 2 extension auto-merge
+        // hasn't completed yet, run it transactionally via `Stage2AutoMergeTx` BEFORE pivoting
+        // `sys_ns`, and unwind candidate overlays + Stage 2 completion flags if either merge OR
+        // `move_mount_root_expected` fails!
         type PrePivotExtTx = (
             MountId,
             Vfs,
@@ -9856,9 +10040,12 @@ impl Kernel {
         );
         let mut expected_root_move_id: Option<MountId> = None;
         let mut pre_pivot_tx: Option<PrePivotExtTx> = None;
-        let is_stage1_root_pivot = move_onto_root
-            && self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage1
-            && !vfs.system_namespace().borrow().is_root_switched();
+        let is_stage1_root_pivot = move_onto_root && in_stage1;
+        // Dispatch ALL Stage 1 PID 1 `MS_MOVE` calls (including when `move_onto_root` is true and
+        // preflight `resolve_open(&src)` failed, or when `target` mutates concurrently toward `/`)
+        // through `move_mount_root_expected`, where `None` fails closed with `EACCES` on root `/`
+        // and runs non-root `MS_MOVE` normally!
+        let enforce_root_expected_move = pid == INIT && is_move && in_stage1;
         if is_stage1_root_pivot
             && let Ok(vfs::walk::WalkResult::Found { pin, entry, .. }) = self
                 .with_proc_scope(
@@ -9994,17 +10181,26 @@ impl Kernel {
         }
 
         let vfs_for_mount = vfs.clone();
-        // `R5-H3`: Exclude `MS_MOVE` from destructive `/var` rollback unmount (`mount_returning_ids`
-        // on `MS_MOVE` returns the pre-existing moved mount ID!), while still triggering deferred
-        // Stage 2 extension discovery when `/var` arrives after `switch_root`.
-        let is_move = (raw_flags & mount_flags::MS_MOVE) != 0;
-        let triggers_var_stage2 = pid == INIT && remount_target.is_none() && target_is_var;
+        // `R5-H3` + `R6-H2`: Exclude BOTH `MS_MOVE` and propagation-only calls (`MS_PRIVATE` /
+        // `MS_SHARED` / `MS_SLAVE` / `MS_UNBINDABLE` without `MS_BIND | MS_MOVE` and with empty
+        // `fstype`) from destructive `/var` rollback tracking — AND exclude propagation-only calls
+        // from `triggers_var_stage2` so `--make-private /var` NEVER tracks or unmounts live `/var`!
+        let is_propagation = (raw_flags
+            & (mount_flags::MS_PRIVATE
+                | mount_flags::MS_SHARED
+                | mount_flags::MS_SLAVE
+                | mount_flags::MS_UNBINDABLE))
+            != 0
+            && (raw_flags & (mount_flags::MS_BIND | mount_flags::MS_MOVE)) == 0
+            && fstype.as_deref().is_none_or(str::is_empty);
+        let triggers_var_stage2 =
+            pid == INIT && remount_target.is_none() && target_is_var && !is_propagation;
         let track_var_ids = triggers_var_stage2 && !is_move;
         let mount_res: vfs::Result<Vec<MountId>> = self
             .with_proc_scope(pid, async move {
-                if let Some(expected_id) = expected_root_move_id {
+                if enforce_root_expected_move || expected_root_move_id.is_some() {
                     vfs_for_mount
-                        .move_mount_root_expected(pid, &src, &target, raw_flags, Some(expected_id))
+                        .move_mount_root_expected(pid, &src, &target, raw_flags, expected_root_move_id)
                         .await
                         .map(|_| Vec::new())
                 } else if track_var_ids {
@@ -18615,6 +18811,459 @@ mod l25c_ioctl_validation_tests {
                     "R5-M17: failed new session rollback must restore predecessor active_session_id"
                 );
             }
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r7_h1_semantic_root_move_and_failed_preflight_fail_closed() {
+        // Part A: `target == "/."` (non-literal root) MUST resolve semantically as `move_onto_root`
+        // in Stage 1, pin the candidate root, run mandatory pre-pivot Stage 2 auto-merge, and fail
+        // closed (without pivoting `/`) when a mandatory selector is missing!
+        {
+            let kernel = Kernel::new("boot-r7-h1-dot", "inst-r7-h1-dot").unwrap();
+            let vfs = kernel.vfs_rt.borrow().vfs.clone();
+            now_or_never(async {
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+                let cand_fs = Rc::new(MemFs::new(
+                    FsId("mem:r7-h1-cand".into()),
+                    81,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                cand_fs
+                    .mkdir(&root_cred, &cand_fs.root(), "var", 0o755)
+                    .await
+                    .unwrap();
+                vfs.mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(cand_fs, vfs::FsType::TmpFs)),
+                    None,
+                    "cand",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+                let var_fs = Rc::new(MemFs::new(
+                    FsId("mem:r7-h1-var".into()),
+                    82,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                vfs.mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(var_fs, vfs::FsType::TmpFs)),
+                    None,
+                    "var",
+                    "/sysroot/var",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+                {
+                    let ext_rc = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+                    let mut st = ext_rc.borrow_mut();
+                    st.host_os_release =
+                        Some(abi::ext_ctl::OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+                    st.boot_sysext_selectors = vec!["must-exist-r7-h1".to_string()];
+                }
+                kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+
+                let err = kernel
+                    .sys_mount_core(
+                        INIT,
+                        Some("/sysroot".to_string()),
+                        "/.".to_string(),
+                        None,
+                        mount_flags::MS_MOVE,
+                        None,
+                    )
+                    .await
+                    .expect_err("R6-H1: MS_MOVE onto '/.' MUST trigger mandatory pre-pivot merge");
+                assert_eq!(err, Errno::ENOENT);
+                assert!(
+                    !vfs.system_namespace().borrow().is_root_switched(),
+                    "R6-H1: failed MS_MOVE onto '/.' MUST NOT promote candidate root"
+                );
+                assert_eq!(
+                    kernel.vfs_rt.borrow().boot_stage,
+                    crate::boot_stage::BootStage::Stage1
+                );
+            })
+            .expect("future ready");
+        }
+
+        // Part B: Failed preflight lookup (`src` missing / not a mount root -> `expected_root_move_id`
+        // is `None`) MUST STILL dispatch through `move_mount_root_expected(..., None)` and NEVER
+        // promote `/` without a pinned candidate!
+        {
+            let kernel = Kernel::new("boot-r7-h1-none", "inst-r7-h1-none").unwrap();
+            let vfs = kernel.vfs_rt.borrow().vfs.clone();
+            now_or_never(async {
+                kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+                // 1. Missing `src` on literal `"/"`: fails closed, root stays un-switched.
+                let err_missing = kernel
+                    .sys_mount_core(
+                        INIT,
+                        Some("/nonexistent-sysroot".to_string()),
+                        "/".to_string(),
+                        None,
+                        mount_flags::MS_MOVE,
+                        None,
+                    )
+                    .await
+                    .expect_err("R6-H1: missing src must fail");
+                assert_eq!(err_missing, Errno::ENOENT);
+                assert!(!vfs.system_namespace().borrow().is_root_switched());
+
+                // 2. Direct verification that `move_mount_root_expected(..., None)` rejects even a
+                //    valid mounted `/sysroot` onto `"/"` or `"/."` with `EACCES`!
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+                let cand_fs = Rc::new(MemFs::new(
+                    FsId("mem:r7-h1-cand2".into()),
+                    83,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                vfs.mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(cand_fs, vfs::FsType::TmpFs)),
+                    None,
+                    "cand2",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+                let eacces = vfs
+                    .move_mount_root_expected(INIT, "/sysroot", "/.", mount_flags::MS_MOVE, None)
+                    .await
+                    .expect_err("R6-H1: RootOnly(None) MUST fail closed EACCES on '/.'");
+                assert_eq!(eacces, Errno::EACCES);
+                assert!(!vfs.system_namespace().borrow().is_root_switched());
+            })
+            .expect("future ready");
+        }
+    }
+
+    #[test]
+    fn r7_h2_propagation_only_ms_private_on_var_never_unmounts_live_var() {
+        let kernel = Kernel::new("boot-r7-h2", "inst-r7-h2").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+            let stage2 = Rc::new(MemFs::new(
+                FsId("mem:r7-h2-stage2".into()),
+                84,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            stage2
+                .mkdir(&root_cred, &stage2.root(), "var", 0o755)
+                .await
+                .unwrap();
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(stage2, vfs::FsType::TmpFs)),
+                None,
+                "stage2",
+                "/sysroot",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            {
+                let ext_rc = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+                let mut st = ext_rc.borrow_mut();
+                st.host_os_release =
+                    Some(abi::ext_ctl::OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+                st.boot_sysext_selectors = vec!["missing-r7-h2-ext".to_string()];
+            }
+            kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+            vfs.chdir(INIT, "/sysroot").await.unwrap();
+            kernel
+                .sys_mount_core(
+                    INIT,
+                    Some(".".to_string()),
+                    "/".to_string(),
+                    None,
+                    mount_flags::MS_MOVE,
+                    None,
+                )
+                .await
+                .unwrap();
+            vfs.chroot(INIT, ".").await.unwrap();
+            vfs.chdir(INIT, "/").await.unwrap();
+
+            // Pre-existing live `/var` mount (e.g. moved/mounted before deferred Stage 2 completed).
+            let live_var_fs = Rc::new(MemFs::new(
+                FsId("mem:r7-h2-live-var".into()),
+                85,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let live_var_id = vfs
+                .mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(live_var_fs, vfs::FsType::TmpFs)),
+                    None,
+                    "live-var",
+                    "/var",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Propagation-only `MS_PRIVATE` and `MS_PRIVATE | MS_REC` on `/var` MUST succeed,
+            // MUST NOT trigger deferred Stage 2 merge, and MUST NEVER unmount `live_var_id`!
+            for flags in [
+                mount_flags::MS_PRIVATE,
+                mount_flags::MS_PRIVATE | mount_flags::MS_REC,
+            ] {
+                kernel
+                    .sys_mount_core(INIT, None, "/var".to_string(), None, flags, None)
+                    .await
+                    .expect("R6-H2: propagation-only MS_PRIVATE on /var must succeed");
+                assert!(
+                    vfs.system_namespace().borrow().contains_mount(live_var_id),
+                    "R6-H2: propagation-only MS_PRIVATE MUST NEVER unmount live /var!"
+                );
+            }
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r7_h3_pending_session_ns_guard_swept_by_collect_extra_namespaces() {
+        let kernel = Kernel::new("boot-r7-h3", "inst-r7-h3").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            let sys_ns = vfs.system_namespace();
+            let (in_flight_ns, _) = vfs.clone_namespace(&sys_ns);
+            let in_flight_id = in_flight_ns.borrow().id();
+            // Before registration: unpublished clone is NOT in `collect_extra_namespaces`.
+            assert!(
+                !kernel
+                    .collect_extra_namespaces(&vfs)
+                    .iter()
+                    .any(|ns| ns.borrow().id() == in_flight_id)
+            );
+            {
+                let _guard = PendingSessionNsGuard::register(&kernel.vfs_rt, &in_flight_ns);
+                assert!(
+                    kernel
+                        .collect_extra_namespaces(&vfs)
+                        .iter()
+                        .any(|ns| ns.borrow().id() == in_flight_id),
+                    "R6-H3: collect_extra_namespaces MUST include unpublished in-flight session clones!"
+                );
+            }
+            // After RAII guard drop (simulating error unwind): removed automatically!
+            assert!(
+                !kernel
+                    .collect_extra_namespaces(&vfs)
+                    .iter()
+                    .any(|ns| ns.borrow().id() == in_flight_id),
+                "R6-H3: dropping PendingSessionNsGuard must unregister the pending namespace"
+            );
+            assert!(kernel.vfs_rt.borrow().pending_session_nss.is_empty());
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r7_h9_boot_vfs_replaces_ext_and_homed_rc_handles_isolating_prior_boot() {
+        let kernel = Kernel::new("boot-r7-h9", "inst-r7-h9").unwrap();
+        now_or_never(async {
+            let (old_ext_rc, old_homed_rc) = {
+                let rt = kernel.vfs_rt.borrow();
+                (Rc::clone(&rt.ext_state), Rc::clone(&rt.homed_state))
+            };
+            kernel.boot_vfs(None).await.expect("boot_vfs warm reboot");
+
+            let (new_ext_rc, new_homed_rc) = {
+                let rt = kernel.vfs_rt.borrow();
+                (Rc::clone(&rt.ext_state), Rc::clone(&rt.homed_state))
+            };
+            assert!(
+                !Rc::ptr_eq(&old_ext_rc, &new_ext_rc),
+                "R6-H9: boot_vfs MUST allocate a fresh ext_state Rc"
+            );
+            assert!(
+                !Rc::ptr_eq(&old_homed_rc, &new_homed_rc),
+                "R6-H9: boot_vfs MUST allocate a fresh homed_state Rc"
+            );
+
+            // Simulate an orphaned prior-boot async ioctl mutating its old cloned `Rc`s:
+            // post-`boot_vfs` live `rt.ext_state` and `rt.homed_state` MUST remain untouched!
+            old_ext_rc.borrow_mut().stage2_confext_merged = true;
+            old_ext_rc.borrow_mut().mount_gen = 999;
+            old_homed_rc.borrow_mut().mount_gen = 777;
+            assert!(
+                !new_ext_rc.borrow().stage2_confext_merged,
+                "R6-H9: mutating orphaned prior-boot ext_state Rc MUST NOT affect new boot!"
+            );
+            assert_eq!(new_ext_rc.borrow().mount_gen, 0);
+            assert_eq!(new_homed_rc.borrow().mount_gen, 0);
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r7_m17_stale_user_init_rejects_non_session_grants_and_verifies_resolved_session() {
+        let kernel = Kernel::new("boot-r7-m17", "inst-r7-m17").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            for dir in ["/run", "/run/user", "/mnt", "/mnt/local", "/mnt/shared", "/opt", "/opt/private"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, dir, 0o755).await;
+            }
+            let owner_uid = 60_004u32;
+            let owner_gid = 60_004u32;
+            let sid1 = "inst-r7-m17:s1".to_string();
+            kernel
+                .session_begin_core(sid1.clone(), owner_uid, owner_gid, vec![owner_gid])
+                .await
+                .unwrap();
+
+            let (init_pid, child_pid) = {
+                let mut state = kernel.state.borrow_mut();
+                let _ = state.table.boot_init("boot", 100);
+                let cred = crate::LocalCred::local_only(
+                    Identity {
+                        id: owner_uid,
+                        group: owner_gid,
+                        groups: [owner_gid].into_iter().collect(),
+                    },
+                    0o022,
+                );
+                let init_p = state
+                    .table
+                    .spawn(crate::SpawnSpec::new("/usr/bin/init", cred.clone(), "tab"), 101)
+                    .unwrap()
+                    .pid;
+                let child_p = state
+                    .table
+                    .spawn(crate::SpawnSpec::new("/usr/bin/app", cred, "tab"), 102)
+                    .unwrap()
+                    .pid;
+                (init_p, child_p)
+            };
+            let vfs_cred = Cred {
+                identity: Identity {
+                    id: owner_uid,
+                    group: owner_gid,
+                    groups: [owner_gid].into_iter().collect(),
+                },
+                umask: 0o022,
+                token: None,
+            };
+            vfs.spawn_process(
+                init_pid,
+                INIT,
+                vfs_cred.clone(),
+                Some(vfs.system_namespace()),
+                None,
+                None,
+            )
+            .unwrap();
+            vfs.spawn_process(
+                child_pid,
+                init_pid,
+                vfs_cred.clone(),
+                Some(vfs.system_namespace()),
+                None,
+                None,
+            )
+            .unwrap();
+            {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                let mut init_meta =
+                    ProcessVfsMeta::with_cred(Some(sid1.clone()), false, vfs_cred.clone());
+                init_meta.supervisor = true;
+                init_meta.unit_image = Some("init");
+                rt.proc_meta.insert(init_pid, init_meta);
+
+                let child_meta = ProcessVfsMeta::with_cred(Some(sid1.clone()), false, vfs_cred);
+                rt.proc_meta.insert(child_pid, child_meta);
+            }
+
+            // End `sid1` and give `owner_uid` a fresh active `state.login_session` (`sid2`):
+            // `init_pid`'s `login_session` is now stale (`sid1`).
+            kernel.session_end_core(sid1).await;
+            let sid2 = "inst-r7-m17:s2".to_string();
+            {
+                let mut state = kernel.state.borrow_mut();
+                state.login_session =
+                    crate::LoginSession::new(sid2.clone(), owner_uid, 99_999, 110);
+            }
+
+            // 1. Non-`"session"` grants (`""` and `"isolated"`) MUST be rejected `EPERM`!
+            for mns in ["", "isolated"] {
+                let grant = ServiceGrantSpec {
+                    mount_namespace: mns.to_string(),
+                    ..ServiceGrantSpec::default()
+                };
+                let err = kernel
+                    .proc_apply_service_grant_core(child_pid, init_pid, grant)
+                    .await
+                    .expect_err("R6-M17: stale user-session init MUST reject non-session grant");
+                assert_eq!(
+                    err.errno,
+                    Errno::EPERM,
+                    "R6-M17: mount_namespace='{mns}' must fail EPERM on stale init"
+                );
+            }
+
+            // 2. `"session"` grant MUST rebind `init_pid` + `child_pid` to `sid2` and succeed!
+            let sess_grant = ServiceGrantSpec {
+                mount_namespace: "session".to_string(),
+                ..ServiceGrantSpec::default()
+            };
+            kernel
+                .proc_apply_service_grant_core(child_pid, init_pid, sess_grant)
+                .await
+                .expect("R6-M17: session grant must rebind stale user-session init to sid2");
+            assert_eq!(
+                kernel
+                    .vfs_rt
+                    .borrow()
+                    .proc_meta
+                    .get(&child_pid)
+                    .and_then(|m| m.session_id.as_deref()),
+                Some(sid2.as_str())
+            );
         })
         .expect("future ready");
     }

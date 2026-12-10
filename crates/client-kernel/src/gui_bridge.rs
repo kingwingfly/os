@@ -46,26 +46,28 @@ fn is_local_bundle_file(
     match pin.fstype() {
         vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs => true,
         vfs::FsType::Overlay => {
-            // LIVE E2E #1: Allow kernel-managed `/usr`, `/opt`, `/etc` extension/volatile overlays
-            // (which are strictly backed by local `Image`/`Cowfs`/`TmpFs` + optional ephemeral
-            // `TmpFs` volatile upper, NEVER remote `CloudFs`), OR any `OverlayFs` whose file's
-            // unmodified `underlying_lower_origin` resolves to `usr_fs_id` or a local mounted
-            // `Image | TmpFs | Cowfs` (never `Cloud`, `HostFs`, `HelperFs`, `ShareFs`, or `Opfs`).
-            let ov_fs_id = pin.fs().id();
-            if rt
-                .ext_state
-                .borrow()
-                .managed_ext_fs_ids
-                .values()
-                .any(|ids| ids.contains(ov_fs_id))
-            {
-                return true;
-            }
+            // `R6-H8`: NEVER blindly trust `managed_ext_fs_ids` — on CloudFS-root boot, `/etc` and
+            // volatile `/opt` overlays sit over a `CloudFS` base layer! Strictly inspect the file's
+            // unmodified `underlying_lower_origin` and admit ONLY files originating from:
+            //   1. `rt.usr_fs_id` (immutable local `/usr` Image/CowFS),
+            //   2. an active verified local extension layer (`active_sysext` / `active_confext`),
+            //   3. a locally mounted `Image | TmpFs | Cowfs` filesystem in the caller's or system
+            //      mount namespace.
+            // Remote `Cloud`, `HostFs`, `HelperFs`, `ShareFs`, `Opfs`, and copied-up upper files
+            // (where `underlying_lower_origin` returns `None`) are strictly rejected (`EACCES`).
             let Some((origin_fs, _)) = pin.fs().underlying_lower_origin(f.handle().node) else {
                 return false;
             };
             if origin_fs == rt.usr_fs_id {
                 return true;
+            }
+            {
+                let ext = rt.ext_state.borrow();
+                if ext.active_sysext.iter().any(|l| l.fs.id() == &origin_fs)
+                    || ext.active_confext.iter().any(|l| l.fs.id() == &origin_fs)
+                {
+                    return true;
+                }
             }
             let check_ns = |ns: &Rc<RefCell<vfs::MountNamespace>>| {
                 ns.borrow().mounts().values().any(|m| {
@@ -2083,6 +2085,232 @@ mod tests {
                 "READ_BUNDLE on OverlayFs backed by remote CloudFs MUST be rejected with EACCES"
             );
             let _ = vfs.close(crate::INIT, cloud_fd).await;
+            let _ = vfs.close(crate::INIT, display_fd).await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r7_h8_managed_cloudfs_etc_overlay_rejected_while_local_usr_overlay_allowed() {
+        let kernel = Kernel::new("boot-r7-h8", "inst-r7-h8").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let sys_ns = vfs.system_namespace();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            for dir in ["/usr", "/etc", "/mnt", "/mnt/cloud-root"] {
+                let _ = vfs.mkdirat(crate::INIT, vfs::StartAnchor::Root, dir, 0o755).await;
+            }
+            let mut wo = OpenOptions::new();
+            wo.write(true);
+
+            // 1. Local `/usr` ImageFs under a volatile OverlayFs registered in `managed_ext_fs_ids`.
+            let base_usr_id = FsId("image:usr-r7-h8".into());
+            let base_usr = Rc::new(MemFs::new(
+                base_usr_id.clone(),
+                311,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (_, fh) = base_usr
+                .create(&root_cred, &base_usr.root(), "app.html", 0o644, &wo)
+                .await
+                .unwrap();
+            base_usr
+                .write_at(&fh, b"<html>local-usr</html>", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            base_usr.release(&fh).await.unwrap();
+            kernel.vfs_rt.borrow_mut().usr_fs_id = base_usr_id;
+
+            let vol_usr_upper = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "usr-r7-h8",
+                Box::new(|| (1, 0)),
+            )
+            .await
+            .unwrap();
+            let (usr_ov_backing, usr_ov_flags, usr_ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay(
+                    "/usr",
+                    vec![vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                        root: base_usr.root(),
+                        label: "base:/usr".to_string(),
+                    }],
+                    Some(vol_usr_upper),
+                )
+                .unwrap();
+            let usr_ov_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&usr_ov_backing),
+                    None,
+                    "overlay",
+                    "/usr",
+                    usr_ov_flags,
+                    usr_ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .record_overlay_mount("/usr", usr_ov_id, usr_ov_backing);
+
+            // 2. CloudFS-root `/etc` overlay REGISTERED in `ext_state.managed_ext_fs_ids`
+            //    (exact R6-H8 scenario on CloudFS-root boot!).
+            let cloud_root_fs = Rc::new(MemFs::new(
+                FsId("cloud:root-r7-h8".into()),
+                312,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let etc_dir = cloud_root_fs
+                .mkdir(&root_cred, &cloud_root_fs.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            let (_, cfh) = cloud_root_fs
+                .create(&root_cred, &etc_dir.handle, "remote.html", 0o644, &wo)
+                .await
+                .unwrap();
+            cloud_root_fs
+                .write_at(&cfh, b"<html>cloud-etc</html>", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            cloud_root_fs.release(&cfh).await.unwrap();
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(
+                    Rc::clone(&cloud_root_fs) as Rc<dyn Filesystem>,
+                    vfs::FsType::Cloud,
+                )),
+                None,
+                "cloud",
+                "/mnt/cloud-root",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let vol_etc_upper = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "etc-r7-h8",
+                Box::new(|| (1, 0)),
+            )
+            .await
+            .unwrap();
+            let (etc_ov_backing, etc_ov_flags, etc_ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay(
+                    "/etc",
+                    vec![vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&cloud_root_fs) as Rc<dyn Filesystem>,
+                        root: etc_dir.handle,
+                        label: "base:/etc".to_string(),
+                    }],
+                    Some(vol_etc_upper),
+                )
+                .unwrap();
+            let etc_ov_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&etc_ov_backing),
+                    None,
+                    "overlay",
+                    "/etc",
+                    etc_ov_flags,
+                    etc_ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .record_overlay_mount("/etc", etc_ov_id, etc_ov_backing);
+
+            kernel
+                .gui_registry()
+                .grant(crate::INIT, &["display".to_string()]);
+            let display_fd = kernel
+                .with_proc_scope(
+                    crate::INIT,
+                    vfs.openat(
+                        crate::INIT,
+                        vfs::StartAnchor::Root,
+                        "/dev/display",
+                        abi::O_WRONLY,
+                        0,
+                    ),
+                )
+                .await
+                .unwrap();
+
+            // Local `/usr` overlay over ImageFs -> ALLOWED!
+            let usr_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/usr/app.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(usr_fd))
+                    .await
+                    .expect("R6-H8: local /usr overlay over ImageFs must be allowed"),
+                json!(b"<html>local-usr</html>".len())
+            );
+            let _ = vfs.close(crate::INIT, usr_fd).await;
+
+            // Managed CloudFS-backed `/etc` overlay -> REJECTED `EACCES`!
+            let etc_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/etc/remote.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(etc_fd))
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "R6-H8: CloudFS-backed managed /etc overlay MUST be rejected with EACCES!"
+            );
+            assert_eq!(
+                kernel
+                    .gui_ioctl(
+                        &vfs,
+                        crate::INIT,
+                        display_fd,
+                        ioc::READ_BUNDLE,
+                        json!([etc_fd, 0u64]),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "R6-H8: READ_BUNDLE on CloudFS-backed managed /etc overlay MUST be rejected EACCES!"
+            );
+            let _ = vfs.close(crate::INIT, etc_fd).await;
             let _ = vfs.close(crate::INIT, display_fd).await;
         })
         .unwrap();

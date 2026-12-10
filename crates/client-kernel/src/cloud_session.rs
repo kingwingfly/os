@@ -691,8 +691,8 @@ impl Stage1BootAttempt {
             let vfs = {
                 let mut rt = kernel.vfs_rt.borrow_mut();
                 rt.boot_policy.reset_for_reboot();
-                *rt.ext_state.borrow_mut() = crate::ext_bridge::ExtManagerState::new();
-                *rt.homed_state.borrow_mut() = crate::homed_bridge::HomedManagerState::new();
+                rt.ext_state = Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new()));
+                rt.homed_state = Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new()));
                 rt.vfs.clone()
             };
             let _ = vfs

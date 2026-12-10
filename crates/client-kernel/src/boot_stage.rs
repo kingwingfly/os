@@ -4901,9 +4901,19 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         )
         .await;
         if let Err(e) = pivot_res {
-            ext_tx
-                .rollback_after_pivot_failure(&self.vfs, &self.ext_state, clean_newroot)
-                .await;
+            if let Err(rb_err) = ext_tx
+                .rollback_after_pivot_failure(
+                    &self.vfs,
+                    &self.ext_state,
+                    clean_newroot,
+                    expected_newroot_id,
+                )
+                .await
+            {
+                self.banners.push(format!(
+                    "switch_root Stage 2 extension rollback error: {rb_err}"
+                ));
+            }
             let _ = self.vfs.close(1, oldroot_fd).await;
             return Err(e.errno);
         }
@@ -6570,8 +6580,9 @@ mod cgroup_bridge_tests {
                 .expect_err("R5-H6: missing mandatory sysext must abort pivot_stage1_mounts");
             assert_eq!(err.errno, Errno::ENOENT);
             ext_tx
-                .rollback_after_pivot_failure(&vfs, &ext_state, "/sysroot")
-                .await;
+                .rollback_after_pivot_failure(&vfs, &ext_state, "/sysroot", Some(sysroot_id))
+                .await
+                .expect("R5-H6/R6-H4: clean rollback onto verified /sysroot must succeed");
 
             // Verify Stage 1 `/sysroot/etc` confext overlay was RE-MOUNTED cleanly and `ext_state`
             // restored `active_confext`, `confext_merged`, and `stage2_*_merged`!
@@ -6602,6 +6613,327 @@ mod cgroup_bridge_tests {
                     .is_some_and(|b| Rc::ptr_eq(b, &early_ov_backing)),
                 "R5-H6: ext_state.overlay_backings['/etc'] must hold restored Stage 1 backing"
             );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r7_h4_rollback_after_pivot_failure_preserves_blocked_post_pins_and_rejects_swapped_newroot() {
+        let kernel = crate::Kernel::new("boot-r7-h4", "inst-r7-h4").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+        let sys_ns = vfs.system_namespace();
+
+        vfs::now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            for dir in ["/sysroot", "/pins"] {
+                let _ = vfs.mkdirat(1, StartAnchor::Root, dir, 0o755).await;
+            }
+            // Create two real pinned files so we can verify whether `close_layer_pins` closed them!
+            for (path, body) in [
+                ("/pins/stage1.raw", b"stage1-pin".as_slice()),
+                ("/pins/stage2.raw", b"stage2-pin".as_slice()),
+            ] {
+                let fd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        path,
+                        abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                        0o644,
+                    )
+                    .await
+                    .unwrap();
+                vfs.pwrite(1, fd, body, 0).await.unwrap();
+                let _ = vfs.close(1, fd).await;
+            }
+
+            // Candidate A at `/sysroot`.
+            let cand_a = Rc::new(MemFs::new(
+                FsId("mem:r7-h4-cand-a".into()),
+                91,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let etc_a = cand_a
+                .mkdir(&root_cred, &cand_a.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            let cand_a_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::new(MountBacking::new(
+                        Rc::clone(&cand_a) as Rc<dyn Filesystem>,
+                        FsType::TmpFs,
+                    )),
+                    None,
+                    "cand-a",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let s1_cfx_fs = Rc::new(MemFs::new(
+                FsId("mem:r7-h4-s1-cfx".into()),
+                92,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let s2_cfx_fs = Rc::new(MemFs::new(
+                FsId("mem:r7-h4-s2-cfx".into()),
+                93,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut wo = vfs::OpenOptions::new();
+            wo.write(true);
+            let (_, fh) = s1_cfx_fs
+                .create(&root_cred, &s1_cfx_fs.root(), "from-cand-a.conf", 0o644, &wo)
+                .await
+                .unwrap();
+            s1_cfx_fs
+                .write_at(&fh, b"cand-a-only\n", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            s1_cfx_fs.release(&fh).await.unwrap();
+
+            let base_etc_a = vfs::overlayfs::OverlayLayer {
+                fs: Rc::clone(&cand_a) as Rc<dyn Filesystem>,
+                root: etc_a.handle,
+                label: "base:/etc".to_string(),
+            };
+            let (s1_ov_b, s1_ov_f, s1_ov_l) = crate::ext_bridge::build_hierarchy_overlay(
+                "/etc",
+                vec![
+                    vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&s1_cfx_fs) as Rc<dyn Filesystem>,
+                        root: s1_cfx_fs.root(),
+                        label: "confext:s1".to_string(),
+                    },
+                    base_etc_a.clone(),
+                ],
+                None,
+            )
+            .unwrap();
+            let (s2_ov_b, s2_ov_f, s2_ov_l) = crate::ext_bridge::build_hierarchy_overlay(
+                "/etc",
+                vec![
+                    vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&s2_cfx_fs) as Rc<dyn Filesystem>,
+                        root: s2_cfx_fs.root(),
+                        label: "confext:s2".to_string(),
+                    },
+                    base_etc_a,
+                ],
+                None,
+            )
+            .unwrap();
+
+            let mk_info = |name: &str| abi::ext_ctl::ActiveExtInfo {
+                name: name.to_string(),
+                version: "1".to_string(),
+                path: format!("/pins/{name}.raw"),
+                source_dir: "/pins".to_string(),
+                hierarchies: vec!["/etc".to_string()],
+                scope: vec![abi::ext_ctl::ExtensionScope::System],
+                reload_manager: false,
+                root_digest_sha384: "b".repeat(96),
+                publisher: "test".to_string(),
+            };
+
+            // --- Part A: Blocked rollback leaves Stage 2 `post_id` mounted ---
+            // `rollback_after_pivot_failure` MUST NOT close Stage 2's pinned `FileRef` AND MUST
+            // retain Stage 2's `active_confext` + surface `EBUSY`!
+            let s1_pin_fd = vfs
+                .openat(1, StartAnchor::Root, "/pins/stage1.raw", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let s1_pin = vfs.get_file(1, s1_pin_fd).unwrap();
+            let _ = vfs.close(1, s1_pin_fd).await;
+            let s2_pin_fd = vfs
+                .openat(1, StartAnchor::Root, "/pins/stage2.raw", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let s2_pin = vfs.get_file(1, s2_pin_fd).unwrap();
+            let _ = vfs.close(1, s2_pin_fd).await;
+
+            let s1_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&s1_ov_b),
+                    None,
+                    "overlay",
+                    "/sysroot/etc",
+                    s1_ov_f,
+                    s1_ov_l,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let mut st = ext_state.borrow_mut();
+                st.record_overlay_mount("/etc", s1_id, Rc::clone(&s1_ov_b));
+                st.confext_merged = true;
+                st.stage2_confext_merged = false;
+                st.active_confext = vec![crate::ext_bridge::VerifiedExtLayer::new_for_test_with_pin(
+                    mk_info("stage1"),
+                    Rc::clone(&s1_cfx_fs) as Rc<dyn Filesystem>,
+                    s1_pin,
+                )];
+            }
+            let ext_tx_a = crate::ext_bridge::Stage2AutoMergeTx::begin(&ext_state);
+            // Simulate Stage 2 confext replacing `s1_id` with `s2_id`, AND `pivot_stage1_mounts`
+            // hitting `EBUSY` so `s2_id` remains mounted in `sys_ns`!
+            sys_ns.borrow_mut().detach_subtree(s1_id).unwrap();
+            let s2_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&s2_ov_b),
+                    None,
+                    "overlay",
+                    "/sysroot/etc",
+                    s2_ov_f,
+                    s2_ov_l,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let mut st = ext_state.borrow_mut();
+                st.record_overlay_mount("/etc", s2_id, Rc::clone(&s2_ov_b));
+                st.confext_merged = true;
+                st.stage2_confext_merged = true;
+                st.active_confext = vec![crate::ext_bridge::VerifiedExtLayer::new_for_test_with_pin(
+                    mk_info("stage2"),
+                    Rc::clone(&s2_cfx_fs) as Rc<dyn Filesystem>,
+                    s2_pin,
+                )];
+            }
+
+            let err_a = ext_tx_a
+                .rollback_after_pivot_failure(&vfs, &ext_state, "/sysroot", Some(cand_a_id))
+                .await
+                .expect_err("R6-H4: blocked rollback leaving post_id mounted must surface EBUSY");
+            assert_eq!(err_a.errno, Errno::EBUSY);
+            {
+                let st = ext_state.borrow();
+                assert_eq!(st.overlay_mount_ids.get("/etc"), Some(&s2_id));
+                assert_eq!(st.active_confext.len(), 1);
+                assert_eq!(
+                    st.active_confext[0].info.name, "stage2",
+                    "R6-H4: active_confext must reflect retained Stage 2 overlay!"
+                );
+                let live_pin = st.active_confext[0]
+                    .raw_pin()
+                    .expect("Stage 2 pin preserved")
+                    .clone();
+                drop(st);
+                let mut buf = [0u8; 32];
+                let n = live_pin
+                    .read_at(&mut buf, 0)
+                    .await
+                    .expect("R6-H4: retained Stage 2 overlay's raw_pin MUST NOT be closed!");
+                assert_eq!(&buf[..n], b"stage2-pin");
+            }
+            // Clean up `s2_id` for Part B.
+            sys_ns.borrow_mut().detach_subtree(s2_id).unwrap();
+
+            // --- Part B: `/sysroot` swapped from candidate A to candidate B before rollback ---
+            // `rollback_after_pivot_failure` MUST refuse to mount candidate A's Stage 1 `/etc`
+            // onto candidate B, return `EACCES`, and NOT restore stale `pre_active_confext`!
+            let s1_id_b = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&s1_ov_b),
+                    None,
+                    "overlay",
+                    "/sysroot/etc",
+                    s1_ov_f,
+                    s1_ov_l,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let mut st = ext_state.borrow_mut();
+                st.overlay_mount_ids.clear();
+                st.overlay_backings.clear();
+                st.record_overlay_mount("/etc", s1_id_b, Rc::clone(&s1_ov_b));
+                st.confext_merged = true;
+                st.stage2_confext_merged = false;
+                st.active_confext = vec![crate::ext_bridge::VerifiedExtLayer::new_for_test(
+                    mk_info("stage1"),
+                    Rc::clone(&s1_cfx_fs) as Rc<dyn Filesystem>,
+                )];
+            }
+            let ext_tx_b = crate::ext_bridge::Stage2AutoMergeTx::begin(&ext_state);
+            // Stage 2 detached `s1_id_b`, AND `/sysroot` was covered/swapped by candidate B!
+            sys_ns.borrow_mut().detach_subtree(s1_id_b).unwrap();
+            let cand_b = Rc::new(MemFs::new(
+                FsId("mem:r7-h4-cand-b".into()),
+                94,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            cand_b
+                .mkdir(&root_cred, &cand_b.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(MountBacking::new(cand_b, FsType::TmpFs)),
+                None,
+                "cand-b",
+                "/sysroot",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let err_b = ext_tx_b
+                .rollback_after_pivot_failure(&vfs, &ext_state, "/sysroot", Some(cand_a_id))
+                .await
+                .expect_err("R6-H4: swapped /sysroot must fail rollback with EACCES");
+            assert_eq!(err_b.errno, Errno::EACCES);
+            // Candidate B's `/sysroot/etc` MUST NOT contain candidate A's `from-cand-a.conf`!
+            assert!(
+                matches!(
+                    vfs.statat(1, StartAnchor::Root, "/sysroot/etc/from-cand-a.conf", false)
+                        .await,
+                    Err(Errno::ENOENT)
+                ),
+                "R6-H4: candidate A's Stage 1 /etc overlay MUST NEVER mount onto swapped candidate B!"
+            );
+            {
+                let st = ext_state.borrow();
+                assert!(
+                    !st.overlay_mount_ids.contains_key("/etc"),
+                    "R6-H4: failed remount must not record /etc overlay_mount_id"
+                );
+                assert!(
+                    st.active_confext.is_empty() && !st.confext_merged,
+                    "R6-H4: failed remount MUST NOT restore stale pre_active_confext/pre_confext_merged!"
+                );
+            }
         })
         .unwrap();
     }
