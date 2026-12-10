@@ -375,6 +375,16 @@ test('Phase 4 R6 (E2E #7): fullscreen Alt+F4 routes reserved shortcut when focus
   handlers.get('keydown')(mkKey('F4', { altKey: true }));
   assert.equal(prevented, 1);
   assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+
+  // Phase 4 R7 (R6-M23): host modal/greeter/menu controls (`dialog[open]`,
+  // `.greeter-modal-overlay`, `[role="menu"]`) MUST also suppress fullscreen shortcut routing.
+  for (const selector of ['dialog[open]', '.greeter-modal-overlay', '[role="menu"]']) {
+    const modalEl = { tagName: 'BUTTON', closest: sel => sel.includes(selector) ? modalEl : null };
+    document.activeElement = modalEl;
+    handlers.get('keydown')(mkKey('F4', { altKey: true }));
+    assert.equal(prevented, 1, `R6-M23: Alt+F4 inside ${selector} must not preventDefault`);
+    assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }], `R6-M23: Alt+F4 inside ${selector} must not route to fullscreen surface`);
+  }
 });
 test('G-08 a lost GPU context receives a fresh software canvas and stale loss is fenced', async () => {
   const events = [], contexts = [], gpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');

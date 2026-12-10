@@ -564,6 +564,14 @@ fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
         r#"(() => {{
             const surf = document.querySelector({surf});
             if (!surf) return {{ gone: true }};
+            const sr = surf.getBoundingClientRect();
+            const isFs = Boolean(
+                document.fullscreenElement
+                && (document.fullscreenElement === surf || surf.contains(document.fullscreenElement))
+            );
+            const activeInSurf = Boolean(document.activeElement && surf.contains(document.activeElement));
+            const cx = sr.width > 0 ? sr.left + sr.width / 2 : null;
+            const cy = sr.height > 0 ? sr.top + sr.height / 2 : null;
             const btn = document.querySelector({btn});
             const visible = Boolean(btn?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}}));
             if (visible && btn) {{
@@ -572,7 +580,7 @@ fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
                     const x = r.left + r.width / 2;
                     const y = r.top + r.height / 2;
                     const hit = document.elementFromPoint(x, y);
-                    const unobscured = Boolean(hit && (hit === btn || btn.contains(hit) || hit.contains(btn)));
+                    const unobscured = Boolean(hit && (hit === btn || btn.contains(hit)));
                     let raisePoint = null;
                     if (!unobscured) {{
                         const tb = surf.querySelector(':scope > .titlebar');
@@ -589,23 +597,17 @@ fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
                             }}
                         }}
                     }}
-                    return {{ gone: false, visible: true, unobscured, x, y, raisePoint }};
+                    return {{ gone: false, visible: true, unobscured, x, y, raisePoint, isFs, activeInSurf, cx, cy }};
                 }}
             }}
-            const sr = surf.getBoundingClientRect();
-            const isFs = Boolean(
-                document.fullscreenElement
-                && (document.fullscreenElement === surf || surf.contains(document.fullscreenElement))
-            );
-            const activeInSurf = Boolean(document.activeElement && surf.contains(document.activeElement));
             return {{
                 gone: false,
                 visible: false,
                 unobscured: false,
                 isFs,
                 activeInSurf,
-                cx: sr.width > 0 ? sr.left + sr.width / 2 : null,
-                cy: sr.height > 0 ? sr.top + sr.height / 2 : null,
+                cx,
+                cy,
             }};
         }})()"#,
         surf = json!(surface),
@@ -614,6 +616,7 @@ fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
 
     let deadline = Instant::now() + READY;
     let mut attempt: u32 = 0;
+    let mut last_err: Option<String> = None;
     loop {
         if page.evaluate(&is_hidden_js)?.as_bool().unwrap_or(false) {
             return Ok(());
@@ -622,41 +625,58 @@ fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
         if info["gone"].as_bool().unwrap_or(false) {
             return Ok(());
         }
-        if info["visible"].as_bool().unwrap_or(false) {
-            if info["unobscured"].as_bool().unwrap_or(false)
-                && let (Some(x), Some(y)) = (info["x"].as_f64(), info["y"].as_f64())
-            {
-                let _ = page.click_point(x, y);
-            } else if let (Some(rx), Some(ry)) = (
-                info["raisePoint"]["x"].as_f64(),
-                info["raisePoint"]["y"].as_f64(),
-            ) {
-                let _ = page.click_point(rx, ry);
-                thread::sleep(Duration::from_millis(80));
-                let _ = page.click_selector(&close_btn);
+        let visible = info["visible"].as_bool().unwrap_or(false);
+        let unobscured = info["unobscured"].as_bool().unwrap_or(false);
+        let raise_point = match (
+            info["raisePoint"]["x"].as_f64(),
+            info["raisePoint"]["y"].as_f64(),
+        ) {
+            (Some(rx), Some(ry)) => Some((rx, ry)),
+            _ => None,
+        };
+        if visible && unobscured && let (Some(x), Some(y)) = (info["x"].as_f64(), info["y"].as_f64()) {
+            if let Err(err) = page.click_point(x, y) {
+                last_err = Some(format!("click_point({x:.1}, {y:.1}): {err}"));
+            }
+        } else if visible && let Some((rx, ry)) = raise_point {
+            if let Err(err) = page.click_point(rx, ry) {
+                last_err = Some(format!("raise click_point({rx:.1}, {ry:.1}): {err}"));
             } else {
-                let _ = page.click_selector(&close_btn);
+                thread::sleep(Duration::from_millis(80));
+                let click_res = if let (Some(x), Some(y)) = (info["x"].as_f64(), info["y"].as_f64()) {
+                    page.click_point(x, y)
+                } else {
+                    page.click_selector(&close_btn)
+                };
+                if let Err(err) = click_res {
+                    last_err = Some(format!("post-raise close click: {err}"));
+                }
             }
         } else {
-            // Fullscreen or hidden titlebar: attempt Alt+F4 directly first (routed to the
-            // fullscreen surface even if activeElement is BODY); on retry, explicitly focus
-            // the surface before re-sending Alt+F4.
-            if attempt > 0 && !info["activeInSurf"].as_bool().unwrap_or(false) {
-                let _ = page.evaluate(&format!(
+            // Fullscreen, hidden titlebar, or close button obscured with no unobstructed raisePoint:
+            // avoid blindly clicking through an obscuring window; focus the surface and send Alt+F4.
+            if (visible || attempt > 0) && !info["activeInSurf"].as_bool().unwrap_or(false) {
+                if let Err(err) = page.evaluate(&format!(
                     r#"(() => {{
                         const surf = document.querySelector({surf});
                         const target = surf?.querySelector('iframe, canvas') || surf;
                         target?.focus?.();
                     }})()"#,
                     surf = json!(surface),
-                ));
-                if !info["isFs"].as_bool().unwrap_or(false)
+                )) {
+                    last_err = Some(format!("focus surface: {err}"));
+                }
+                if !visible
+                    && !info["isFs"].as_bool().unwrap_or(false)
                     && let (Some(cx), Some(cy)) = (info["cx"].as_f64(), info["cy"].as_f64())
+                    && let Err(err) = page.click_point(cx, cy)
                 {
-                    let _ = page.click_point(cx, cy);
+                    last_err = Some(format!("focus click_point({cx:.1}, {cy:.1}): {err}"));
                 }
             }
-            let _ = page.press_key_chord("F4", "F4", 115, MOD_ALT);
+            if let Err(err) = page.press_key_chord("F4", "F4", 115, MOD_ALT) {
+                last_err = Some(format!("Alt+F4: {err}"));
+            }
         }
 
         let slice_end = (Instant::now() + Duration::from_millis(1500)).min(deadline);
@@ -668,7 +688,10 @@ fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
         }
         attempt = attempt.saturating_add(1);
         if Instant::now() >= deadline {
-            return wait_hidden(page, &surface);
+            return wait_hidden(page, &surface).map_err(|err| match last_err {
+                Some(ref detail) => fail(format!("{err} (last close_surface action error: {detail})")),
+                None => err,
+            });
         }
     }
 }

@@ -834,13 +834,22 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         "sysext-v1",
         "live sysext v1 /usr content",
     )?;
-    exec_cmd_ok(page, &["test", "-x", "/opt/p4tool/hello.sh"], ExecOpts::default())?;
+    // Upstream `uu_test 0.12.0` hardcodes `PathCondition::Executable => false` on
+    // `target_os = "wasi"`, so verify the real POSIX mode via `stat -c %a` and execute
+    // `/opt/p4tool/hello.sh` directly to exercise kernel `X_OK` + `noexec` enforcement.
+    ensure_eq(
+        exec_cmd_ok(page, &["stat", "-c", "%a", "/opt/p4tool/hello.sh"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "755",
+        "live sysext v1 /opt/p4tool/hello.sh executable POSIX mode",
+    )?;
     ensure_eq(
         exec_cmd_ok(page, &["/opt/p4tool/hello.sh"], ExecOpts::default())?
             .stdout
             .trim(),
         "sysext-v1",
-        "live sysext v1 /opt direct executable script execution",
+        "live sysext v1 /opt/p4tool/hello.sh direct executable script execution",
     )?;
     ensure_eq(
         exec_cmd_ok(page, &["cat", "/opt/private/p4-keep.txt"], ExecOpts::default())?
@@ -913,7 +922,13 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         "sysext-v2",
         "live sysext v2 /usr content without reboot",
     )?;
-    exec_cmd_ok(page, &["test", "-x", "/opt/p4tool/hello.sh"], ExecOpts::default())?;
+    ensure_eq(
+        exec_cmd_ok(page, &["stat", "-c", "%a", "/opt/p4tool/hello.sh"], ExecOpts::default())?
+            .stdout
+            .trim(),
+        "755",
+        "live sysext v2 /opt/p4tool/hello.sh executable POSIX mode",
+    )?;
     ensure_eq(
         exec_cmd_ok(page, &["/opt/p4tool/hello.sh"], ExecOpts::default())?
             .stdout

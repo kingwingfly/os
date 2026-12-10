@@ -2013,6 +2013,46 @@ fn mounts_manager_ui(ctx: &SuiteContext<'_>) -> Result<()> {
         &["systemd-confext", "refresh", "--json"],
         ExecOpts { sudo: true, ..ExecOpts::default() },
     )?;
+    // Sections 1-4 mounted browser OPFS (`os-workspace`) under Phase 4 default `root` (uid 0),
+    // persisting OPFS `ROOT_INO` as `0:0 0o700`. Align OPFS root ownership to `owner_user`
+    // (`60004:60004`) during this `root` window so unprivileged `owner_user` can create
+    // `/mnt/local/pub/hello.txt` and `chmod` `/mnt/local/pub` after mounting it via the UI.
+    exec_cmd_ok(
+        page,
+        &["/usr/bin/mount", "-t", "opfs", "-o", "rw", "opfs:root", "/mnt/local/pub-chown"],
+        ExecOpts::default(),
+    )?;
+    exec_cmd_ok(
+        page,
+        &["/usr/bin/chown", "60004:60004", "/mnt/local/pub-chown"],
+        ExecOpts::default(),
+    )?;
+    assert_eq_val(
+        &exec_cmd_ok(
+            page,
+            &["/usr/bin/stat", "-c", "%u:%g", "/mnt/local/pub-chown"],
+            ExecOpts::default(),
+        )?
+        .stdout
+        .trim(),
+        &"60004:60004",
+        "OPFS root ownership aligned for owner_user",
+    )?;
+    let chown_umount_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let res = exec_cmd(page, &["/usr/bin/umount", "/mnt/local/pub-chown"], ExecOpts::default())?;
+        if res.status == 0 {
+            break;
+        }
+        if res.stderr.contains("target is busy") && Instant::now() < chown_umount_deadline {
+            thread::sleep(POLL);
+            continue;
+        }
+        return Err(CdpError::Message(format!(
+            "[\"/usr/bin/umount\", \"/mnt/local/pub-chown\"] exited {}: stdout={:?} stderr={:?}",
+            res.status, res.stdout, res.stderr
+        )));
+    }
     page.evaluate_async(&format!(
         "window.osDesktop.switchLocalUser({}, {})",
         json!(owner_user),

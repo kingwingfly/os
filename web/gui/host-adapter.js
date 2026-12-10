@@ -45,8 +45,8 @@ function rectsOverlap(a, b) {
 }
 const make = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; return el; };
 const controls = [['close', 'Close', '×'], ['minimize', 'Minimize', '−'], ['maximize', 'Maximize', '+']];
-const hostControl = el => el?.closest?.('nav, .picker, .titlebar button, .topbar, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover');
-const modalHostControl = el => el?.closest?.('.picker, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover');
+const hostControl = el => el?.closest?.('nav, .picker, .titlebar button, .topbar, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover, .greeter-modal-overlay, dialog[open], [role="menu"]');
+const modalHostControl = el => el?.closest?.('.picker, .sys-menu-popover, .cc-popover, .nc-popover, .cloud-panel-popover, .greeter-modal-overlay, dialog[open], [role="menu"]');
 const utf8 = new TextEncoder();
 export class HostPresentationAdapter {
   constructor(root, transport) {

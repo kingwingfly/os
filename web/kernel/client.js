@@ -99,6 +99,44 @@ let machineRebootInFlight = false;
 let rootLifecycleInFlight = 0;
 let loginRefreshTail = Promise.resolve();
 let loginRefreshActive = false;
+let loginRefreshPending = 0;
+let pendingWorkspaceShellStop = null;
+let loginRefreshTeardownPromise = null;
+
+async function awaitLoginRefresh() {
+  while (loginRefreshPending > 0 || loginRefreshActive) {
+    await loginRefreshTail;
+  }
+}
+
+async function beforeEndWorkspace(sid) {
+  if (!sid) return;
+  while (loginRefreshTeardownPromise) {
+    await loginRefreshTeardownPromise;
+  }
+  if (loginRefreshActive || loginRefreshPending > 0) return;
+  if (!activeDesktopShell || activeDesktopShell.sid !== sid) return;
+  const stopTarget = activeDesktopShell;
+  const task = (async () => {
+    try {
+      const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+      guiExecutor = executor;
+      await stopDesktopShellForOwner(stopTarget, executor.mountSocketOp);
+      if (activeDesktopShell === stopTarget) activeDesktopShell = null;
+    } catch (err) {
+      console.warn('beforeEndWorkspace desktop-shell stop failed:', err);
+    }
+  })();
+  pendingWorkspaceShellStop = task;
+  try {
+    await task;
+  } finally {
+    if (pendingWorkspaceShellStop === task) pendingWorkspaceShellStop = null;
+  }
+}
+
+self.__osWaitLoginRefresh = awaitLoginRefresh;
+self.__osBeforeEndWorkspace = beforeEndWorkspace;
 let offlineInstaller;
 let bootedOfflineReleaseId = null;
 let bootedOfflinePinned = false;
@@ -906,6 +944,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
           if (pendingPowerAction) {
             const p = pendingPowerAction;
             pendingPowerAction = null;
+            p.releaseLifecycle?.();
             p.resolve({ ok: true, action: 'poweroff', clean: true, closed });
           }
           return;
@@ -922,6 +961,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
           if (pendingPowerAction) {
             const p = pendingPowerAction;
             pendingPowerAction = null;
+            p.releaseLifecycle?.();
             p.resolve({ ok: true, action: 'reboot', clean: true, bootMenu, closed });
             return;
           }
@@ -1027,6 +1067,13 @@ async function launchLocalInit({ stage1 = false } = {}) {
         await abortUnhealthyOfflineBoot();
       }
       if (localInitPromise === runPromise) localInitPromise = null;
+      if (pendingPowerAction && pendingPowerAction.initPromise === runPromise) {
+        const p = pendingPowerAction;
+        pendingPowerAction = null;
+        pendingRebootBootMenu = false;
+        p.releaseLifecycle?.();
+        p.reject({ errno: 'EIO', detail: localInitError || 'PID 1 exited before completing power action.' });
+      }
     }
   })();
   localInitPromise = runPromise;
@@ -2449,7 +2496,8 @@ function boot(bootOverride = null) {
         if (id && id !== lastLogin) {
           const previous = lastLogin;
           lastLogin = id;
-          if (previous) void import(asset('/executor-host.js')).then(executor => {
+          if (previous) void import(asset('/executor-host.js')).then(async executor => {
+            await awaitLoginRefresh();
             if (lastLogin !== previous) return executor.endWorkspace(previous);
           }).catch(() => {});
         }
@@ -2528,6 +2576,7 @@ function rejectPendingPowerAction(err) {
   const p = pendingPowerAction;
   pendingPowerAction = null;
   pendingRebootBootMenu = false;
+  p.releaseLifecycle?.();
   p.reject(err);
 }
 
@@ -3096,8 +3145,13 @@ async function startAndWaitDesktopShell({
           throw err;
         }
       }
-      const shellState = shellStatus?.status === 'unit' ? shellStatus.unit?.state : null;
-      if (shellState !== 'active' && shellState !== 'starting') {
+      const shellUnitInfo = shellStatus?.status === 'unit' ? shellStatus.unit : null;
+      const shellState = shellUnitInfo?.state ?? null;
+      const explicitlyDisabled = shellUnitInfo?.enabled === false;
+      if (explicitlyDisabled && shellState !== 'active' && shellState !== 'starting') {
+        throw { errno: 'EACCES', detail: `${waitUnit} is disabled` };
+      }
+      if (!explicitlyDisabled && shellState !== 'active' && shellState !== 'starting') {
         const explicitResp = await kernel.gui_service_control_rpc(
           false,
           sid,
@@ -3126,7 +3180,7 @@ async function startAndWaitDesktopShell({
   activeDesktopShell = owner;
   return { owner, unit };
 }
-async function ensureSessionDesktopActions(expectedSession = null) {
+async function ensureSessionDesktopActions(expectedSession = null, options = {}) {
   if (!desktopActive) return;
   const initialSession = expectedSession ?? guiSession();
   const epoch = seatEpoch;
@@ -3146,7 +3200,9 @@ async function ensureSessionDesktopActions(expectedSession = null) {
   const starting = { session: initialSession, gen, epoch, promise: null };
   starting.promise = (async () => {
     guiExecutor ??= await import(asset('/executor-host.js'));
-    const workspace = await guiExecutor.currentWorkspace();
+    const workspace = await guiExecutor.currentWorkspace({
+      skipLoginRefreshWait: Boolean(options?.skipLoginRefreshWait),
+    });
     if (!desktopActive || seatEpoch !== epoch || desktopActionsGen !== gen) return;
     const session = guiSession();
     const sid = workspace?.id || login?.current()?.session?.id;
@@ -4666,7 +4722,7 @@ async function guiRequest(type, args) {
     }
   }
   if (type === 'gui_user_settings_read') {
-    if (loginRefreshActive) await loginRefreshTail;
+    await awaitLoginRefresh();
     const workspace = await guiExecutor.currentWorkspace();
     const sid = workspace?.id || login?.current()?.session?.id;
     if (!sid) return null;
@@ -5462,6 +5518,11 @@ async function dispatch(message, host, tab, internal = false) {
     case 'namespace': return kernel.namespace();
     case 'workspace_credentials': return JSON.parse(kernel.workspace_credentials());
     case 'sync_account': {
+      // Phase 4 R7 (R6-M24): Guard account mutation against in-flight machine reboot /
+      // root lifecycle transitions so `machine_init_action(reboot)` never fails EPERM post-close.
+      if (machineRebootInFlight || pendingPowerAction || rootLifecycleInFlight > 0) {
+        throw { errno: 'EBUSY', detail: 'Machine reboot or root lifecycle transition is already in progress.' };
+      }
       let prevUid = null;
       try { prevUid = JSON.parse(kernel.workspace_credentials())?.uid ?? null; } catch {}
       const value = JSON.parse(kernel.sync_account(typeof args === 'string' ? args : JSON.stringify(args)));
@@ -5588,6 +5649,9 @@ async function dispatch(message, host, tab, internal = false) {
       if (!action) throw { errno: 'EINVAL', detail: 'expected action reboot or poweroff' };
       const bootMenu = action === 'reboot' && Boolean(args.bootMenu);
       if (pendingPowerAction) {
+        if (pendingPowerAction.timedOut) {
+          throw { errno: 'EBUSY', detail: `PID 1 ${pendingPowerAction.action} teardown is still in progress after timeout` };
+        }
         if (pendingPowerAction.action !== action) {
           throw { errno: 'EBUSY', detail: `a system ${pendingPowerAction.action} is already in progress` };
         }
@@ -5600,10 +5664,10 @@ async function dispatch(message, host, tab, internal = false) {
       if (machineRebootInFlight || rootLifecycleInFlight > 0) {
         throw { errno: 'EBUSY', detail: 'Machine reboot or root lifecycle transition is already in progress.' };
       }
-      // Phase 4 R6 (R5-M12): Claim `pendingPowerAction` and `rootLifecycleInFlight` synchronously
-      // BEFORE any `await` (including executor import, PID 1 startup wait, and no-PID-1 fallback)
-      // so concurrent `machine_reboot` / `system_power_action` / `close_clean_root` / `boot_cowfs_root`
-      // can never race this power transition.
+      // Phase 4 R6 (R5-M12) + R7 (R6-M25, R6-L8, R6-M26): Claim `pendingPowerAction` and
+      // `rootLifecycleInFlight` synchronously BEFORE any `await`, never create a floating
+      // rejected `.finally()` promise, and keep lifecycle guards held on timeout while PID 1
+      // teardown is still active.
       if (bootMenu) pendingRebootBootMenu = true;
       else if (action === 'poweroff') pendingRebootBootMenu = false;
       let resolveWait, rejectWait, timer = null;
@@ -5615,16 +5679,24 @@ async function dispatch(message, host, tab, internal = false) {
         );
       });
       tracked.catch(() => {});
-      const powerEntry = { action, bootMenu, resolve: resolveWait, reject: rejectWait, promise: tracked };
-      pendingPowerAction = powerEntry;
-      rootLifecycleInFlight++;
       let releasedLifecycle = false;
       const releaseLifecycle = () => {
         if (releasedLifecycle) return;
         releasedLifecycle = true;
         rootLifecycleInFlight--;
       };
-      tracked.finally(releaseLifecycle);
+      const powerEntry = {
+        action,
+        bootMenu,
+        timedOut: false,
+        initPromise: null,
+        resolve: resolveWait,
+        reject: rejectWait,
+        releaseLifecycle,
+        promise: tracked,
+      };
+      pendingPowerAction = powerEntry;
+      rootLifecycleInFlight++;
       try {
         guiExecutor ??= await import(asset('/executor-host.js'));
         if (localInitState === 'starting') {
@@ -5640,10 +5712,21 @@ async function dispatch(message, host, tab, internal = false) {
             releaseLifecycle();
           }
         }
+        if (localInitState === 'starting' && (localInitJob || localInitRunning || localInitPromise)) {
+          throw { errno: 'EBUSY', detail: 'PID 1 is still starting; cannot close root storage while /init is active.' };
+        }
         if (localInitState === 'running' && localInitJob) {
+          powerEntry.initPromise = localInitPromise;
           timer = setTimeout(() => {
             if (pendingPowerAction === powerEntry) {
-              pendingPowerAction = null;
+              const pid1Active = Boolean(localInitRunning || localInitJob || localInitPromise);
+              if (pid1Active) {
+                powerEntry.timedOut = true;
+              } else {
+                pendingPowerAction = null;
+                pendingRebootBootMenu = false;
+                releaseLifecycle();
+              }
               rejectWait({ errno: 'ETIMEDOUT', detail: `timed out waiting for PID 1 ${action}` });
             }
           }, POWER_ACTION_TIMEOUT_MS);
@@ -5678,7 +5761,10 @@ async function dispatch(message, host, tab, internal = false) {
           try {
             return await tracked;
           } finally {
-            releaseLifecycle();
+            if (!powerEntry.timedOut || (!localInitRunning && !localInitJob && !localInitPromise)) {
+              if (pendingPowerAction === powerEntry) pendingPowerAction = null;
+              releaseLifecycle();
+            }
           }
         }
         // Fallback when PID 1 is not running (e.g., Stage 0 / recovery / already stopped): flush & close root directly.
@@ -5711,10 +5797,15 @@ async function dispatch(message, host, tab, internal = false) {
         return result;
       } catch (err) {
         if (timer) clearTimeout(timer);
-        if (pendingPowerAction === powerEntry) pendingPowerAction = null;
-        pendingRebootBootMenu = false;
-        rejectWait(err);
-        releaseLifecycle();
+        const keepLockedForActivePid1 = Boolean(
+          powerEntry.timedOut && (localInitRunning || localInitJob || localInitPromise),
+        );
+        if (!keepLockedForActivePid1) {
+          if (pendingPowerAction === powerEntry) pendingPowerAction = null;
+          pendingRebootBootMenu = false;
+          rejectWait(err);
+          releaseLifecycle();
+        }
         throw err;
       }
     }
@@ -6974,29 +7065,62 @@ async function dispatch(message, host, tab, internal = false) {
         const prev = localInitPromise;
         if (prev) await Promise.race([prev.catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
         localInitPromise = null;
-        // Phase 4 R6 (R5-H9): Signal & drain live user processes (SIGHUP/SIGTERM/SIGCONT)
-        // BEFORE `close_clean_root()` while writable root/ESP/@var/active homes are STILL OPEN
-        // so shell traps flush cleanly, WITHOUT rotating `state.boot` / `state.init_state`.
+        // Phase 4 R6 (R5-H9) + R7 (R6-H5): Signal & drain ALL live user processes
+        // (including children spawned by shutdown traps) BEFORE `close_clean_root()`,
+        // escalate survivors to SIGKILL + bounded reap after 1000ms grace, and fail closed
+        // (`EBUSY`) WITHOUT calling `close_clean_root()` if any writer PID survives!
         const preExecutor = await import(asset('/executor-host.js'));
+        const readLiveUserPids = () => {
+          if (typeof kernel.live_user_pids !== 'function') return [];
+          const parsed = JSON.parse(kernel.live_user_pids());
+          return Array.isArray(parsed) ? parsed : [];
+        };
         if (typeof kernel.machine_drain_for_reboot === 'function') {
           const drained = JSON.parse(kernel.machine_drain_for_reboot(requestedBoot));
+          const signalledPids = new Set(Array.isArray(drained?.pids) ? drained.pids : []);
           await preExecutor.reconcile().catch(() => {});
-          const signalledPids = Array.isArray(drained?.pids) ? drained.pids : [];
-          if (signalledPids.length > 0 && typeof kernel.live_user_pids === 'function') {
-            const drainDeadline = Date.now() + 1000;
-            const targetSet = new Set(signalledPids);
-            while (Date.now() < drainDeadline) {
+          let alive = readLiveUserPids();
+          const drainDeadline = Date.now() + 1000;
+          while (alive.length > 0 && Date.now() < drainDeadline) {
+            if (alive.some(p => !signalledPids.has(p))) {
+              const extra = JSON.parse(kernel.machine_drain_for_reboot(requestedBoot));
+              for (const p of (Array.isArray(extra?.pids) ? extra.pids : [])) {
+                signalledPids.add(p);
+              }
               await preExecutor.reconcile().catch(() => {});
-              let alive = [];
-              try {
-                alive = JSON.parse(kernel.live_user_pids());
-              } catch {
-                break;
+              alive = readLiveUserPids();
+              if (alive.length === 0) break;
+            }
+            const remaining = drainDeadline - Date.now();
+            if (remaining <= 0) break;
+            await new Promise(r => setTimeout(r, Math.min(25, remaining)));
+            await preExecutor.reconcile().catch(() => {});
+            alive = readLiveUserPids();
+          }
+          if (alive.length > 0) {
+            const killDeadline = Date.now() + 500;
+            const killedPids = new Set();
+            if (typeof kernel.machine_force_kill_for_reboot === 'function') {
+              while (alive.length > 0) {
+                if (killedPids.size === 0 || alive.some(p => !killedPids.has(p))) {
+                  const killed = JSON.parse(kernel.machine_force_kill_for_reboot(requestedBoot));
+                  for (const p of (Array.isArray(killed?.pids) ? killed.pids : [])) {
+                    killedPids.add(p);
+                  }
+                }
+                await preExecutor.reconcile().catch(() => {});
+                alive = readLiveUserPids();
+                if (alive.length === 0) break;
+                const remaining = killDeadline - Date.now();
+                if (remaining <= 0) break;
+                await new Promise(r => setTimeout(r, Math.min(25, remaining)));
               }
-              if (!Array.isArray(alive) || !alive.some(p => targetSet.has(p))) {
-                break;
-              }
-              await new Promise(r => setTimeout(r, 25));
+            }
+            if (alive.length > 0) {
+              localInitError = `reboot blocked: ${alive.length} live user process(es) survived SIGKILL (${alive.join(', ')})`;
+              localInitState = 'failed';
+              broadcastInitStatus();
+              throw { errno: 'EBUSY', detail: localInitError };
             }
           }
         }
@@ -7129,26 +7253,37 @@ async function dispatch(message, host, tab, internal = false) {
         // `gui_local_lock_status` errors before `login.reset()` tears down `prevHelperPid`,
         // and stop any active outgoing (or orphaned partially-started) desktop shell BEFORE
         // rotating sessions.
+        if (pendingWorkspaceShellStop) {
+          await pendingWorkspaceShellStop;
+        }
         let stoppedOutgoingShell = false;
         if (hadDesktop && !args?.skipDesktopShellSync && activeDesktopShell && typeof kernel?.gui_local_lock_status === 'function') {
-          const curLock = await kernel.gui_local_lock_status();
-          if (typeof curLock?.uid !== 'number') {
-            throw { errno: 'EIO', detail: 'failed to determine current local account before login_refresh' };
-          }
-          if (curLock.uid !== activeDesktopShell.uid || (!hadActiveDesktop && desktopStarting == null)) {
-            const executor = guiExecutor ?? await import(asset('/executor-host.js'));
-            guiExecutor = executor;
-            const stopTarget = activeDesktopShell.uid === prevUid
-              ? {
-                  uid: prevUid,
-                  gid: prevGid ?? activeDesktopShell.gid ?? null,
-                  sid: prevSid || activeDesktopShell.sid || null,
-                  helperPid: prevHelperPid ?? activeDesktopShell.helperPid ?? null,
-                }
-              : activeDesktopShell;
-            await stopDesktopShellForOwner(stopTarget, executor.mountSocketOp);
-            activeDesktopShell = null;
-            stoppedOutgoingShell = true;
+          let resolveTeardown;
+          const teardownDone = new Promise(resolve => { resolveTeardown = resolve; });
+          loginRefreshTeardownPromise = teardownDone;
+          try {
+            const curLock = await kernel.gui_local_lock_status();
+            if (typeof curLock?.uid !== 'number') {
+              throw { errno: 'EIO', detail: 'failed to determine current local account before login_refresh' };
+            }
+            if (curLock.uid !== activeDesktopShell.uid || (!hadActiveDesktop && desktopStarting == null)) {
+              const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+              guiExecutor = executor;
+              const stopTarget = activeDesktopShell.uid === prevUid
+                ? {
+                    uid: prevUid,
+                    gid: prevGid ?? activeDesktopShell.gid ?? null,
+                    sid: prevSid || activeDesktopShell.sid || null,
+                    helperPid: prevHelperPid ?? activeDesktopShell.helperPid ?? null,
+                  }
+                : activeDesktopShell;
+              await stopDesktopShellForOwner(stopTarget, executor.mountSocketOp);
+              activeDesktopShell = null;
+              stoppedOutgoingShell = true;
+            }
+          } finally {
+            if (loginRefreshTeardownPromise === teardownDone) loginRefreshTeardownPromise = null;
+            resolveTeardown();
           }
         }
         // Tear down the prior UID's `/run/user/<old_uid>/desktop-actions.sock` immediately before
@@ -7246,7 +7381,7 @@ async function dispatch(message, host, tab, internal = false) {
                 let nextSid = nextState.id;
                 let nextGid = nextState?.gid ?? null;
                 if (!args?.skipSessionRebind) {
-                  const nextWs = await executor.currentWorkspace().catch(() => null);
+                  const nextWs = await executor.currentWorkspace({ skipLoginRefreshWait: true }).catch(() => null);
                   if (nextWs?.id) nextSid = nextWs.id;
                   if (typeof nextWs?.identity?.gid === 'number') nextGid = nextWs.identity.gid;
                 }
@@ -7283,19 +7418,19 @@ async function dispatch(message, host, tab, internal = false) {
         if (hadDesktop && desktopActive && desktopStarting == null) {
           const rebindSession = guiSession();
           const rebindEpoch = seatEpoch;
-          const doRebind = async () => {
+          const doRebind = async (inRefresh = false) => {
             if (!desktopActive || seatEpoch !== rebindEpoch || !rebindSession || guiSession() !== rebindSession) return;
-            await ensureSessionDesktopActions(rebindSession);
+            await ensureSessionDesktopActions(rebindSession, { skipLoginRefreshWait: inRefresh });
             if (desktopActive && seatEpoch === rebindEpoch && guiSession() === rebindSession) {
               broadcast({ v: VERSION, type: 'event', event: 'gui-session-rebind', value: { uidChanged, hadFiles, hadTerminal } });
             }
           };
           if (args?.deferSessionRebind) {
-            pendingDeferredSessionRebind = doRebind;
+            pendingDeferredSessionRebind = () => doRebind(false);
           } else if (args?.skipSessionRebind) {
-            void doRebind().catch(() => {});
+            void doRebind(false).catch(() => {});
           } else {
-            await doRebind().catch(() => {});
+            await doRebind(true).catch(() => {});
           }
         }
         return res;
@@ -7303,12 +7438,14 @@ async function dispatch(message, host, tab, internal = false) {
       if (args?.skipSessionRebind && loginRefreshActive) {
         return await runRefresh();
       }
+      loginRefreshPending += 1;
       const queued = loginRefreshTail.then(async () => {
         loginRefreshActive = true;
         try {
           return await runRefresh();
         } finally {
           loginRefreshActive = false;
+          loginRefreshPending = Math.max(0, loginRefreshPending - 1);
         }
       });
       loginRefreshTail = queued.catch(() => {});
@@ -8012,7 +8149,9 @@ async function handle(port, message) {
     let value;
     if (message.type.startsWith('gui_') || message.type.startsWith('overlay_')) value = await guiRequest(message.type, message.args ?? {});
     else if (message.type === 'run' || message.type === 'unix_rpc' || message.type.startsWith('source_') || message.type.startsWith('mount_') || message.type.startsWith('run_') || message.type.startsWith('console_') || message.type.startsWith('attachment_') || message.type.startsWith('seat_') || ['deliver_signal', 'reconcile'].includes(message.type)) {
+      if (message.type.startsWith('mount_')) await awaitLoginRefresh();
       const executor = await import(asset('/executor-host.js'));
+      executor.setLoginRefreshWaiter?.(awaitLoginRefresh);
       if (message.type === 'console_grant') await login.tick();
       executor.setSharingPolicy(() => login.current());
       value = await executor.request(message.type, message.args ?? {}, value => port.postMessage({ v: VERSION, type: 'event', event: message.type.startsWith('attachment_') ? 'attachment' : 'run', value }), value => broadcast({ v: VERSION, type: 'event', event: 'seat', value }));
@@ -8029,6 +8168,6 @@ self.onmessage = ({ data }) => handle(self, data);
 // Renew local login session leases (zero network RPCs) and remote ServiceAuth v2 / CloudFs leases
 // only when explicitly signed in to Cloud.
 setInterval(() => {
-  if (login) void login.tick().catch(() => {});
+  if (login && !loginRefreshActive && loginRefreshPending === 0) void login.tick().catch(() => {});
 }, 5000);
 setInterval(() => { if (kernel) void kernel.cloud_renew().catch(() => {}); }, 30000);
