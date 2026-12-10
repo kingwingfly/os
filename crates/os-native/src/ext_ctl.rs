@@ -267,6 +267,11 @@ pub async fn build_verified_stage1_extra_memfs(
         .await
         .map_err(|e| format!("mkdir /.extra/confext: {e:?}"))?
         .handle;
+    let creds_dir = mem
+        .mkdir(&rcred, &mem.root(), "credentials", 0o700)
+        .await
+        .map_err(|e| format!("mkdir /.extra/credentials: {e:?}"))?
+        .handle;
     let mut extra_misc_dir: Option<Handle> = None;
 
     // Identify raw extension stems (`<stem>.confext.raw`, `<stem>.sysext.raw`) first so companion
@@ -290,23 +295,36 @@ pub async fn build_verified_stage1_extra_memfs(
 
     let mut staged_confext_files: BTreeSet<String> = BTreeSet::new();
     let mut staged_sysext_files: BTreeSet<String> = BTreeSet::new();
+    let mut staged_cred_files: BTreeSet<String> = BTreeSet::new();
 
     for (name, (_entry, bytes)) in &by_name {
-        let (target_dir, dest_name, seen_set) =
+        let (target_dir, dest_name, file_mode, seen_set) =
             if let Some(stem) = name.strip_suffix(".confext.raw") {
-                (&confext_dir, format!("{stem}.raw"), Some(&mut staged_confext_files))
+                (
+                    &confext_dir,
+                    format!("{stem}.raw"),
+                    0o444u16,
+                    Some(&mut staged_confext_files),
+                )
             } else if let Some(stem) = name.strip_suffix(".sysext.raw") {
-                (&sysext_dir, format!("{stem}.raw"), Some(&mut staged_sysext_files))
+                (
+                    &sysext_dir,
+                    format!("{stem}.raw"),
+                    0o444u16,
+                    Some(&mut staged_sysext_files),
+                )
             } else if let Some((stem, suffix)) = strip_ext_triad_suffix(name, ".confext") {
                 (
                     &confext_dir,
                     format!("{stem}{suffix}"),
+                    0o444u16,
                     Some(&mut staged_confext_files),
                 )
             } else if let Some((stem, suffix)) = strip_ext_triad_suffix(name, ".sysext") {
                 (
                     &sysext_dir,
                     format!("{stem}{suffix}"),
+                    0o444u16,
                     Some(&mut staged_sysext_files),
                 )
             } else if let Some((stem, suffix)) = strip_ext_triad_suffix(name, "") {
@@ -321,12 +339,14 @@ pub async fn build_verified_stage1_extra_memfs(
                     (
                         &confext_dir,
                         format!("{stem}{suffix}"),
+                        0o444u16,
                         Some(&mut staged_confext_files),
                     )
                 } else if in_sysext {
                     (
                         &sysext_dir,
                         format!("{stem}{suffix}"),
+                        0o444u16,
                         Some(&mut staged_sysext_files),
                     )
                 } else {
@@ -338,8 +358,21 @@ pub async fn build_verified_stage1_extra_memfs(
                             .handle;
                         extra_misc_dir = Some(d);
                     }
-                    (extra_misc_dir.as_ref().unwrap(), name.clone(), None)
+                    (extra_misc_dir.as_ref().unwrap(), name.clone(), 0o444u16, None)
                 }
+            } else if let Some(stem) = name
+                .strip_suffix(".cred")
+                .or_else(|| name.strip_suffix(".creds"))
+            {
+                if stem.is_empty() {
+                    return Err(format!("invalid empty credential sidecar stem '{name}'"));
+                }
+                (
+                    &creds_dir,
+                    name.clone(),
+                    0o400u16,
+                    Some(&mut staged_cred_files),
+                )
             } else {
                 if extra_misc_dir.is_none() {
                     let d = mem
@@ -349,7 +382,7 @@ pub async fn build_verified_stage1_extra_memfs(
                         .handle;
                     extra_misc_dir = Some(d);
                 }
-                (extra_misc_dir.as_ref().unwrap(), name.clone(), None)
+                (extra_misc_dir.as_ref().unwrap(), name.clone(), 0o444u16, None)
             };
 
         if let Some(seen) = seen_set
@@ -363,7 +396,7 @@ pub async fn build_verified_stage1_extra_memfs(
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         let (ent, open) = mem
-            .create(&rcred, target_dir, &dest_name, 0o444, &opts)
+            .create(&rcred, target_dir, &dest_name, file_mode, &opts)
             .await
             .map_err(|e| format!("stage /.extra/{dest_name}: {e:?}"))?;
         if !bytes.is_empty() {
@@ -388,7 +421,7 @@ pub async fn build_verified_stage1_extra_memfs(
                 &rcred,
                 &ent.handle,
                 &SetAttr {
-                    mode: Some(0o444),
+                    mode: Some(file_mode),
                     uid: Some(0),
                     gid: Some(0),
                     ..SetAttr::default()
@@ -5898,6 +5931,143 @@ mod tests {
                     .errno,
                 Errno::EACCES
             );
+        }));
+    }
+
+    #[test]
+    fn stage1_extra_memfs_routes_cred_and_creds_sidecars_into_credentials_dir() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let cred_a = b"PQC-CRED-A-CIPHERTEXT".to_vec();
+            let cred_b = b"PQC-CREDS-B-CIPHERTEXT".to_vec();
+            let misc = b"misc-sidecar".to_vec();
+            let sidecars = vec![
+                (
+                    ExtraSidecarEntry {
+                        name: "demo.service.dbpass.cred".into(),
+                        kind: "cred".into(),
+                        sha384: os_image::digest(&cred_a),
+                        path: "/loader/entries/os-local.conf.extra.d/demo.service.dbpass.cred"
+                            .into(),
+                    },
+                    cred_a.clone(),
+                ),
+                (
+                    ExtraSidecarEntry {
+                        name: "shared-token.creds".into(),
+                        kind: "cred".into(),
+                        sha384: os_image::digest(&cred_b),
+                        path: "/loader/entries/os-local.conf.extra.d/shared-token.creds".into(),
+                    },
+                    cred_b.clone(),
+                ),
+                (
+                    ExtraSidecarEntry {
+                        name: "readme.txt".into(),
+                        kind: "extra".into(),
+                        sha384: os_image::digest(&misc),
+                        path: "/loader/entries/os-local.conf.extra.d/readme.txt".into(),
+                    },
+                    misc.clone(),
+                ),
+            ];
+            let locked = LockedBootPolicy {
+                version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: "local:os-local.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                entry_id: "os-local.conf".into(),
+                uki_sha384: os_image::digest(b"uki"),
+                initrd_sha384: Some(os_image::digest(b"initrd")),
+                default_cmdline: None,
+                expected_root_sha384: None,
+                extra_sidecars: sidecars.iter().map(|(e, _)| e.clone()).collect(),
+                effective_cmdline: "root=cowfs:UUID=auto ro".into(),
+                root_target: abi::boot::RootTarget::CowfsLocal {
+                    volume_uuid: None,
+                    subvol: "@root".into(),
+                    read_only: true,
+                },
+                volatile_mode: false,
+                init_path: "/usr/bin/init".into(),
+                locked_at_stage: "stage1".into(),
+                attempt_id: Some(1),
+                sysext_selectors: Vec::new(),
+                confext_selectors: Vec::new(),
+                homed_signer_pins: Vec::new(),
+            };
+
+            let mem = build_verified_stage1_extra_memfs(&sidecars, &locked, Box::new(|| (10, 0)))
+                .await
+                .expect("build verified stage1 extra memfs with .cred/.creds");
+            let rcred = Cred::root();
+            let creds_ent = mem
+                .lookup(&rcred, &mem.root(), "credentials")
+                .await
+                .expect("credentials dir must exist");
+            assert_eq!(creds_ent.metadata.mode & 0o777, 0o700);
+            assert_eq!(creds_ent.metadata.uid, 0);
+            assert_eq!(creds_ent.metadata.gid, 0);
+
+            for (name, expected_bytes) in [
+                ("demo.service.dbpass.cred", &cred_a),
+                ("shared-token.creds", &cred_b),
+            ] {
+                let ent = mem
+                    .lookup(&rcred, &creds_ent.handle, name)
+                    .await
+                    .expect("cred sidecar must be routed into /.extra/credentials/");
+                assert_eq!(ent.metadata.mode & 0o777, 0o400);
+                assert_eq!(ent.metadata.uid, 0);
+                assert_eq!(ent.metadata.gid, 0);
+                let mut opts = abi::fs::OpenOptions::new();
+                opts.read(true);
+                let open = mem.open(&rcred, &ent.handle, &opts).await.unwrap();
+                let mut buf = vec![0u8; expected_bytes.len() + 16];
+                let n = mem.read_at(&open, &mut buf, 0).await.unwrap();
+                mem.release(&open).await.unwrap();
+                assert_eq!(&buf[..n], expected_bytes.as_slice());
+            }
+
+            // Unrecognized non-cred sidecar stays in `/.extra/misc/` rather than `credentials/`.
+            assert_eq!(
+                mem.lookup(&rcred, &creds_ent.handle, "readme.txt")
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            let misc_dir = mem
+                .lookup(&rcred, &mem.root(), "misc")
+                .await
+                .expect("misc dir");
+            mem.lookup(&rcred, &misc_dir.handle, "readme.txt")
+                .await
+                .expect("misc sidecar routed to /.extra/misc/");
+
+            // Reject empty stem `.cred`.
+            let bad_bytes = b"bad".to_vec();
+            let bad_entry = ExtraSidecarEntry {
+                name: ".cred".into(),
+                kind: "cred".into(),
+                sha384: os_image::digest(&bad_bytes),
+                path: "/loader/entries/os-local.conf.extra.d/.cred".into(),
+            };
+            let mut bad_locked = locked;
+            bad_locked.extra_sidecars = vec![bad_entry.clone()];
+            let err = match build_verified_stage1_extra_memfs(
+                &[(bad_entry, bad_bytes)],
+                &bad_locked,
+                Box::new(|| (10, 0)),
+            )
+            .await
+            {
+                Ok(_) => panic!("empty .cred stem must be rejected"),
+                Err(e) => e,
+            };
+            assert!(err.contains("empty credential sidecar stem"), "got: {err}");
         }));
     }
 }
