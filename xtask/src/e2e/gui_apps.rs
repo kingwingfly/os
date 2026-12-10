@@ -550,19 +550,127 @@ fn browse_files(page: &Page<'_>, path: &str) -> Result<()> {
 fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
     let close_btn = format!(r#".surface[data-app-id="{app_id}"] > .titlebar button[aria-label="Close"]"#);
     let surface = format!(r#".surface[data-app-id="{app_id}"]"#);
-    let visible = page
-        .evaluate(&format!(
-            "Boolean(document.querySelector({})?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}}))",
-            json!(close_btn)
-        ))?
-        .as_bool()
-        .unwrap_or(false);
-    if visible {
-        page.click_selector(&close_btn)?;
-    } else {
-        page.press_key_chord("F4", "F4", 115, MOD_ALT)?;
+    let is_hidden_js = format!(
+        r#"(() => {{
+            const e = document.querySelector({sel});
+            if (!e) return true;
+            if (!e.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}})) return true;
+            const r = e.getBoundingClientRect();
+            return r.width === 0 || r.height === 0;
+        }})()"#,
+        sel = json!(surface)
+    );
+    let inspect_js = format!(
+        r#"(() => {{
+            const surf = document.querySelector({surf});
+            if (!surf) return {{ gone: true }};
+            const btn = document.querySelector({btn});
+            const visible = Boolean(btn?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}}));
+            if (visible && btn) {{
+                const r = btn.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {{
+                    const x = r.left + r.width / 2;
+                    const y = r.top + r.height / 2;
+                    const hit = document.elementFromPoint(x, y);
+                    const unobscured = Boolean(hit && (hit === btn || btn.contains(hit) || hit.contains(btn)));
+                    let raisePoint = null;
+                    if (!unobscured) {{
+                        const tb = surf.querySelector(':scope > .titlebar');
+                        if (tb) {{
+                            const tr = tb.getBoundingClientRect();
+                            for (const frac of [0.2, 0.5, 0.8]) {{
+                                const rx = tr.left + tr.width * frac;
+                                const ry = tr.top + tr.height / 2;
+                                const rh = document.elementFromPoint(rx, ry);
+                                if (rh && surf.contains(rh)) {{
+                                    raisePoint = {{ x: rx, y: ry }};
+                                    break;
+                                }}
+                            }}
+                        }}
+                    }}
+                    return {{ gone: false, visible: true, unobscured, x, y, raisePoint }};
+                }}
+            }}
+            const sr = surf.getBoundingClientRect();
+            const isFs = Boolean(
+                document.fullscreenElement
+                && (document.fullscreenElement === surf || surf.contains(document.fullscreenElement))
+            );
+            const activeInSurf = Boolean(document.activeElement && surf.contains(document.activeElement));
+            return {{
+                gone: false,
+                visible: false,
+                unobscured: false,
+                isFs,
+                activeInSurf,
+                cx: sr.width > 0 ? sr.left + sr.width / 2 : null,
+                cy: sr.height > 0 ? sr.top + sr.height / 2 : null,
+            }};
+        }})()"#,
+        surf = json!(surface),
+        btn = json!(close_btn),
+    );
+
+    let deadline = Instant::now() + READY;
+    let mut attempt: u32 = 0;
+    loop {
+        if page.evaluate(&is_hidden_js)?.as_bool().unwrap_or(false) {
+            return Ok(());
+        }
+        let info = page.evaluate(&inspect_js)?;
+        if info["gone"].as_bool().unwrap_or(false) {
+            return Ok(());
+        }
+        if info["visible"].as_bool().unwrap_or(false) {
+            if info["unobscured"].as_bool().unwrap_or(false)
+                && let (Some(x), Some(y)) = (info["x"].as_f64(), info["y"].as_f64())
+            {
+                let _ = page.click_point(x, y);
+            } else if let (Some(rx), Some(ry)) = (
+                info["raisePoint"]["x"].as_f64(),
+                info["raisePoint"]["y"].as_f64(),
+            ) {
+                let _ = page.click_point(rx, ry);
+                thread::sleep(Duration::from_millis(80));
+                let _ = page.click_selector(&close_btn);
+            } else {
+                let _ = page.click_selector(&close_btn);
+            }
+        } else {
+            // Fullscreen or hidden titlebar: attempt Alt+F4 directly first (routed to the
+            // fullscreen surface even if activeElement is BODY); on retry, explicitly focus
+            // the surface before re-sending Alt+F4.
+            if attempt > 0 && !info["activeInSurf"].as_bool().unwrap_or(false) {
+                let _ = page.evaluate(&format!(
+                    r#"(() => {{
+                        const surf = document.querySelector({surf});
+                        const target = surf?.querySelector('iframe, canvas') || surf;
+                        target?.focus?.();
+                    }})()"#,
+                    surf = json!(surface),
+                ));
+                if !info["isFs"].as_bool().unwrap_or(false)
+                    && let (Some(cx), Some(cy)) = (info["cx"].as_f64(), info["cy"].as_f64())
+                {
+                    let _ = page.click_point(cx, cy);
+                }
+            }
+            let _ = page.press_key_chord("F4", "F4", 115, MOD_ALT);
+        }
+
+        let slice_end = (Instant::now() + Duration::from_millis(1500)).min(deadline);
+        while Instant::now() < slice_end {
+            if page.evaluate(&is_hidden_js)?.as_bool().unwrap_or(false) {
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
+        attempt = attempt.saturating_add(1);
+        if Instant::now() >= deadline {
+            return wait_hidden(page, &surface);
+        }
     }
-    wait_hidden(page, &surface)
 }
 
 fn close_preview(page: &Page<'_>) -> Result<()> {

@@ -2227,20 +2227,33 @@ export function installDesktopCompatBridge({
               err,
             );
             const waitMs = Math.min(delayMs, Math.max(0, deadline - Date.now()));
-            await new Promise(r => setTimeout(r, waitMs));
+            if (waitMs > 0) {
+              await new Promise(r => setTimeout(r, waitMs));
+            }
             if (bootSeq !== seqBefore + 1 || systemPoweredOff || powerActionInFlight) {
               return { supported: false };
+            }
+            // Phase 4 R6 (R5-L11): Re-check deadline AFTER sleeping so we never launch an extra
+            // full `bootDesktopSession(false)` attempt once the retry budget has elapsed.
+            if (Date.now() >= deadline) {
+              throw err;
             }
             delayMs = Math.min(delayMs * 2, 500);
           }
         }
       };
-      bootPromise = bootInitialWithRetry().catch(err => {
+      // Phase 4 R6 (R5-L10): Only clear `bootPromise` / resolve `desktopReadyResolve` when this
+      // promise is still the current `bootPromise` (never clobbering a newer `restartGraphical()`).
+      let initialBootPromise = null;
+      initialBootPromise = bootInitialWithRetry().catch(err => {
         console.warn('desktop-shell startup failed:', err);
       }).finally(() => {
-        bootPromise = null;
-        desktopReadyResolve?.();
+        if (bootPromise === initialBootPromise) {
+          bootPromise = null;
+          desktopReadyResolve?.();
+        }
       });
+      bootPromise = initialBootPromise;
     },
     show(appId) { void showApp(appId); },
     shellInput(action) {
@@ -2275,10 +2288,15 @@ export function installDesktopCompatBridge({
       else send();
     },
     async restartGraphical() {
-      bootPromise = bootDesktopSession(true).finally(() => {
-        bootPromise = null;
+      let restartPromise = null;
+      restartPromise = bootDesktopSession(true).finally(() => {
+        if (bootPromise === restartPromise) {
+          bootPromise = null;
+          desktopReadyResolve?.();
+        }
       });
-      return bootPromise;
+      bootPromise = restartPromise;
+      return restartPromise;
     },
     async rebootSystem(openBootMenu = false) {
       const activePort = port ?? kernelPort();

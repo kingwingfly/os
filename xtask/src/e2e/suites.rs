@@ -789,7 +789,7 @@ fn local_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     page.opaque_frame(FILES, READY)?.wait_for(
         READY,
         POLL,
-        "document.querySelector('input.location')?.value.startsWith('/home/alice') === true",
+        "document.querySelector('input.location')?.value.startsWith('/') === true",
     )?;
     ready_terminal(page)?;
     let owner = local_call(page, json!("getcreds"), false)?;

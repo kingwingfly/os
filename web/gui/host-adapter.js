@@ -137,9 +137,21 @@ export class HostPresentationAdapter {
     window.addEventListener('keydown', e => {
       if (!e.isTrusted || e.isComposing || e.keyCode === 229) return;
       const s = this.surfaceOf(document.activeElement);
-      if (!s || this.surfaceOf(e.target) !== s) { this.input({ op: 'host_focus' }); return; }
-      if (e.key === 'Escape' && this.drag) { this.end({ pointerId: this.drag.pointer }, true); return; }
       const key = reservedShortcut(e);
+      if (!s || this.surfaceOf(e.target) !== s) {
+        const fsId = this.fullscreenSurfaceId
+          ?? (document.fullscreenElement ? this.surfaceOf(document.fullscreenElement)?.id ?? null : null);
+        const fsSurface = fsId != null ? (this.surfaces.get(fsId) ?? this.surfaces.get(this.active)) : null;
+        if (fsSurface && key && !hostControl(document.activeElement) && !hostControl(e.target)) {
+          if (key === 'lock') { e.preventDefault(); window.dispatchEvent(new CustomEvent('os:lock-screen')); return; }
+          e.preventDefault();
+          this.input({ op: 'shortcut', surface_id: fsSurface.id, key });
+          return;
+        }
+        this.input({ op: 'host_focus' });
+        return;
+      }
+      if (e.key === 'Escape' && this.drag) { this.end({ pointerId: this.drag.pointer }, true); return; }
       if (key === 'lock') { e.preventDefault(); window.dispatchEvent(new CustomEvent('os:lock-screen')); return; }
       if (key) { e.preventDefault(); this.input({ op: 'shortcut', surface_id: s.id, key }); }
       else if (document.activeElement === s.canvas) {

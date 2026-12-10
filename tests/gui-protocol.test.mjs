@@ -329,6 +329,53 @@ test('Pixel key and native paste delivery requires trusted input on the focused 
   assert.equal(prevented, 2);
   assert.deepEqual(inputs.map(e => [e.op, e.surface_id, e.text ?? e.key]), [['paste', 7, 'system clipboard'], ['key', 7, 'Delete']]);
 });
+test('Phase 4 R6 (E2E #7): fullscreen Alt+F4 routes reserved shortcut when focus falls on BODY', t => {
+  const handlers = new Map(), inputs = [];
+  globalThis.window = {
+    addEventListener: (event, fn) => handlers.set(event, fn),
+    dispatchEvent() {},
+  };
+  globalThis.document = {
+    createElement: () => ({ setAttribute() {} }),
+    fullscreenElement: null,
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const adapter = new HostPresentationAdapter({ append() {} }, { input: e => inputs.push(e) });
+  const body = { tagName: 'BODY', closest: () => null };
+  const topbarBtn = { tagName: 'BUTTON', closest: sel => sel.includes('.topbar') ? topbarBtn : null };
+  adapter.surfaces.set(9, { id: 9 });
+  adapter.active = 9;
+  document.activeElement = body;
+
+  let prevented = 0;
+  const mkKey = (key, extra = {}) => ({
+    key, code: key, isTrusted: true, target: document.activeElement,
+    preventDefault: () => { prevented += 1; },
+    ...extra,
+  });
+
+  // Not fullscreen: Alt+F4 on BODY sends host_focus and does NOT route shortcut.
+  handlers.get('keydown')(mkKey('F4', { altKey: true }));
+  assert.equal(prevented, 0);
+  assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+
+  // Fullscreen active: Alt+F4 on BODY routes reserved 'close' shortcut to fullscreenSurfaceId.
+  adapter.fullscreenSurfaceId = 9;
+  handlers.get('keydown')(mkKey('F4', { altKey: true }));
+  assert.equal(prevented, 1);
+  assert.deepEqual(inputs.splice(0), [{ op: 'shortcut', surface_id: 9, key: 'close' }]);
+
+  // Fullscreen active: ordinary non-reserved key on BODY does NOT leak into surface.
+  handlers.get('keydown')(mkKey('f'));
+  assert.equal(prevented, 1);
+  assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+
+  // Fullscreen active: host control focus still wins (never routes to surface).
+  document.activeElement = topbarBtn;
+  handlers.get('keydown')(mkKey('F4', { altKey: true }));
+  assert.equal(prevented, 1);
+  assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+});
 test('G-08 a lost GPU context receives a fresh software canvas and stale loss is fenced', async () => {
   const events = [], contexts = [], gpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
   let lose;
