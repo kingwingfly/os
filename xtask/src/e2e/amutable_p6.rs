@@ -1078,6 +1078,7 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
                     parameters: {params},
                     bearerJwt: {jwt},
                     orgId: {org_id},
+                    hostOrgId: {org_id},
                     targetHost: 'browser-local',
                     authorizeUrl: '/api/varlink/authorize',
                 }})"#,
@@ -1127,10 +1128,16 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
             "owner remote Boot.GetStatus pqc-tunnel stream mode",
         )?;
         ensure(
-            owner_boot_reply["tunnel"]["ciphertextBytes"]
+            owner_boot_reply["tunnel"]["ciphertextBytes"]["request"]
                 .as_u64()
                 .is_some_and(|n| n > 0),
-            format!("expected positive pqc-tunnel ciphertextBytes: {owner_boot_reply}"),
+            format!("expected positive pqc-tunnel ciphertextBytes.request: {owner_boot_reply}"),
+        )?;
+        ensure(
+            owner_boot_reply["tunnel"]["ciphertextBytes"]["response"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            format!("expected positive pqc-tunnel ciphertextBytes.response: {owner_boot_reply}"),
         )?;
 
         // Authorized Viewer SA JWT calling `io.systemd.Boot.GetStatus` -> SUCCEEDS!
@@ -1222,6 +1229,36 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
             viewer_start_reply["error"].as_str(),
             Some("org.varlink.service.PermissionDenied"),
             "viewer remote Manager.StartUnit error",
+        )?;
+
+        // Cross-org isolation on BrowserVarlinkTunnelResponder: caller org_id != pinned hostOrgId
+        // MUST fail closed with `org.varlink.service.PermissionDenied` before authorize/dispatch.
+        let cross_org_jwt = mint_sa_jwt(&owner_sa_email, &owner_kp, "tunnel-cross-org")?;
+        let pinned_other_org = format!("org:other-{suffix}");
+        let cross_org_reply = page.evaluate_async(&format!(
+            r#"window.os.varlink.callRemotePqcTunnel({{
+                interfaceName: 'io.systemd.Boot',
+                method: 'io.systemd.Boot.GetStatus',
+                parameters: {{}},
+                bearerJwt: {jwt},
+                orgId: {org_id},
+                hostOrgId: {host_org_id},
+                targetHost: 'browser-local',
+                authorizeUrl: '/api/varlink/authorize',
+            }})"#,
+            jwt = json!(cross_org_jwt),
+            org_id = json!(org_id),
+            host_org_id = json!(pinned_other_org),
+        ))?;
+        ensure_eq(
+            cross_org_reply["ok"].as_bool(),
+            Some(false),
+            &format!("cross-org hostOrgId remote call must be denied: {cross_org_reply}"),
+        )?;
+        ensure_eq(
+            cross_org_reply["error"].as_str(),
+            Some("org.varlink.service.PermissionDenied"),
+            "cross-org hostOrgId remote call error",
         )?;
     }
 

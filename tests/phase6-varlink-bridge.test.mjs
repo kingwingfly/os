@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BUILTIN_SYSTEMD_INTERFACES,
   BrowserVarlinkTunnelInitiator,
   BrowserVarlinkTunnelResponder,
+  ERR_INTERFACE_NOT_FOUND,
   ERR_INVALID_PARAMETER,
   ERR_PERMISSION_DENIED,
   callRemotePqcTunnel,
@@ -155,6 +157,8 @@ test('Phase 6 Browser Remote Varlink over real pqc-tunnel Stream E2EE: allow pat
   assert.equal(allowRes.authz.principal, 'serviceAccount:acme:owner-bot');
   assert.equal(allowRes.tunnel.mode, 'stream');
   assert.ok(allowRes.tunnel.sasFingerprint.length > 0);
+  assert.ok(allowRes.tunnel.ciphertextBytes.request > 0);
+  assert.ok(allowRes.tunnel.ciphertextBytes.response > 0);
   assert.equal(dispatched.length, 1);
   assert.equal(dispatched[0].iface, 'io.systemd.Boot');
   assert.equal(dispatched[0].method, 'io.systemd.Boot.GetStatus');
@@ -277,6 +281,7 @@ test('Phase 6 pqc-tunnel Stream E2EE rejects tampered request/response ciphertex
     identitySeed: respSeed.slice(),
     peerPublicKey: initiator.publicKey,
     nonceCache: cache,
+    hostOrgId: 'org:acme',
     authorizeFn: async () => ({ allowed: true }),
     dispatchLocal: async () => ({ ok: true, parameters: { ok: true } }),
   });
@@ -292,6 +297,7 @@ test('Phase 6 pqc-tunnel Stream E2EE rejects tampered request/response ciphertex
       identitySeed: respSeed.slice(),
       peerPublicKey: initiator.publicKey,
       nonceCache: cache,
+      hostOrgId: 'org:acme',
       authorizeFn: async () => ({ allowed: true }),
       dispatchLocal: async () => ({ ok: true, parameters: {} }),
     }),
@@ -405,4 +411,336 @@ test('localVarlinkSocketCall handles fragmented NUL-delimited Unix socket RPCs a
   assert.equal(errRes.ok, false);
   assert.equal(errRes.error, ERR_INVALID_PARAMETER);
   assert.deepEqual(errRes.parameters, { parameter: 'unit' });
+});
+
+test('Phase 6 B1: BrowserVarlinkTunnelResponder pins hostOrgId, rejects target_host mismatch, and never falls back to host for optional target params', async () => {
+  resetPqcTunnelLoaderForTests();
+  resetSharedNonceCacheForTests();
+  const pqcMod = await loadPqcTunnel(pqcOptions);
+
+  // (a) Cross-org JWT (auth.org_id !== hostOrgId) MUST fail closed BEFORE authorize or dispatch!
+  let authorizeCalls = 0;
+  let dispatchCalls = 0;
+  const crossOrgRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    bearerJwt: 'attacker.jwt.token',
+    orgId: 'org:attacker',
+    hostOrgId: 'org:victim',
+    targetHost: 'victim-box',
+    authorizeFn: async () => {
+      authorizeCalls += 1;
+      return { allowed: true, principal: 'serviceAccount:attacker:owner' };
+    },
+    dispatchLocal: async () => {
+      dispatchCalls += 1;
+      return { ok: true, parameters: {} };
+    },
+  });
+  assert.equal(crossOrgRes.ok, false);
+  assert.equal(crossOrgRes.error, ERR_PERMISSION_DENIED);
+  assert.match(crossOrgRes.reason, /cross-org/i);
+  assert.equal(authorizeCalls, 0, 'cross-org call MUST NOT contact /api/varlink/authorize');
+  assert.equal(dispatchCalls, 0, 'cross-org call MUST NOT reach dispatchLocal');
+
+  // Unconfigured / empty hostOrgId MUST also fail closed BEFORE authorize or dispatch!
+  const unconfiguredOrgRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: '',
+    targetHost: 'browser-1',
+    authorizeFn: async () => {
+      authorizeCalls += 1;
+      return { allowed: true };
+    },
+    dispatchLocal: async () => {
+      dispatchCalls += 1;
+      return { ok: true, parameters: {} };
+    },
+  });
+  assert.equal(unconfiguredOrgRes.ok, false);
+  assert.equal(unconfiguredOrgRes.error, ERR_PERMISSION_DENIED);
+  assert.match(unconfiguredOrgRes.reason, /hostOrgId/i);
+  assert.equal(authorizeCalls, 0);
+  assert.equal(dispatchCalls, 0);
+
+  // (b) auth.target_host !== hostId MUST fail closed BEFORE authorize or dispatch!
+  const hostMismatchRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'prod-box',
+    targetHost: 'dev-box',
+    authorizeFn: async () => {
+      authorizeCalls += 1;
+      return { allowed: true };
+    },
+    dispatchLocal: async () => {
+      dispatchCalls += 1;
+      return { ok: true, parameters: {} };
+    },
+  });
+  assert.equal(hostMismatchRes.ok, false);
+  assert.equal(hostMismatchRes.error, ERR_PERMISSION_DENIED);
+  assert.match(hostMismatchRes.reason, /target host mismatch/i);
+  assert.equal(authorizeCalls, 0, 'target_host mismatch MUST NOT contact /api/varlink/authorize');
+  assert.equal(dispatchCalls, 0, 'target_host mismatch MUST NOT reach dispatchLocal');
+
+  // When auth.target_host is omitted, responder MUST authorize against its configured hostId.
+  const seenAuthPayloads = [];
+  const omittedTargetHostRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'prod-box',
+    targetHost: null,
+    authorizeFn: async payload => {
+      seenAuthPayloads.push(payload);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => ({ ok: true, parameters: { active: true } }),
+  });
+  assert.equal(omittedTargetHostRes.ok, true);
+  assert.equal(seenAuthPayloads.at(-1).host, 'prod-box');
+  assert.equal(seenAuthPayloads.at(-1).org_id, 'org:acme');
+
+  // (c) Omitted optional target param (`Credentials.Decrypt` without `unit`, `Sysext.Merge`
+  //     without `extension`) MUST NEVER fall back to `host`!
+  const decryptNoUnitRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Credentials.Decrypt',
+    parameters: { ciphertext_b64: 'AAAA' },
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'app.service',
+    targetHost: 'app.service',
+    authorizeFn: async payload => {
+      seenAuthPayloads.push(payload);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => ({ ok: true, parameters: { plaintext_b64: 'BBBB' } }),
+  });
+  assert.equal(decryptNoUnitRes.ok, true);
+  const decryptPayload = seenAuthPayloads.at(-1);
+  assert.equal(decryptPayload.host, 'app.service');
+  assert.equal('target' in decryptPayload, false, 'omitted unit param MUST NOT fall back to host');
+  assert.deepEqual(decryptPayload.parameters, { ciphertext_b64: 'AAAA' });
+
+  const sysextNoExtRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Sysext.Merge',
+    parameters: {},
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'dev-tools',
+    targetHost: 'dev-tools',
+    authorizeFn: async payload => {
+      seenAuthPayloads.push(payload);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => ({ ok: true, parameters: { merged: true } }),
+  });
+  assert.equal(sysextNoExtRes.ok, true);
+  assert.equal('target' in seenAuthPayloads.at(-1), false, 'omitted extension param MUST NOT fall back to host');
+
+  // Explicit `unit` parameter IS forwarded as `target`.
+  const decryptWithUnitRes = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Credentials.Decrypt',
+    parameters: { ciphertext_b64: 'AAAA', unit: 'db.service' },
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'prod-box',
+    targetHost: 'prod-box',
+    authorizeFn: async payload => {
+      seenAuthPayloads.push(payload);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => ({ ok: true, parameters: { plaintext_b64: 'CCCC' } }),
+  });
+  assert.equal(decryptWithUnitRes.ok, true);
+  assert.equal(seenAuthPayloads.at(-1).target, 'db.service');
+  assert.equal(seenAuthPayloads.at(-1).host, 'prod-box');
+});
+
+test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescription allowlist routing (local & remote)', async () => {
+  resetPqcTunnelLoaderForTests();
+  resetSharedNonceCacheForTests();
+  const pqcMod = await loadPqcTunnel(pqcOptions);
+
+  // 1. Local `org.varlink.service.GetInfo` without specific `io.systemd.*` interfaceName
+  //    MUST return aggregated interfaces without touching nonexistent `/run/systemd/org.varlink.service`.
+  let socketCalls = 0;
+  const unexpectedSocketOp = async () => {
+    socketCalls += 1;
+    throw new Error('socketOp must not be called for aggregated GetInfo or invalid introspection interface');
+  };
+  const localInfo = await localVarlinkSocketCall({
+    socketOp: unexpectedSocketOp,
+    interfaceName: null,
+    method: 'org.varlink.service.GetInfo',
+    parameters: {},
+  });
+  assert.equal(localInfo.ok, true);
+  assert.equal(socketCalls, 0);
+  assert.equal(localInfo.parameters.vendor, 'os');
+  assert.equal(localInfo.parameters.product, 'os-varlinkd');
+  assert.ok(localInfo.parameters.interfaces.includes('org.varlink.service'));
+  for (const iface of BUILTIN_SYSTEMD_INTERFACES) {
+    assert.ok(localInfo.parameters.interfaces.includes(iface), `aggregated GetInfo missing ${iface}`);
+  }
+
+  // 2. Local `org.varlink.service.GetInterfaceDescription` routes allowlisted targets to
+  //    `/run/systemd/<interface>` (and `/run/systemd/io.systemd.Manager` for `org.varlink.service`).
+  const connectedPaths = [];
+  const makeMockSocketOp = description => async args => {
+    if (args.op === 'create') return { sockId: 11 };
+    if (args.op === 'connect') {
+      connectedPaths.push(args.path);
+      return { ok: true };
+    }
+    if (args.op === 'sendmsg') return { sent: Buffer.from(args.data, 'base64').byteLength };
+    if (args.op === 'recvmsg') {
+      const frame = encodeVarlinkFrame({ parameters: { description } });
+      return { data: Buffer.from(frame).toString('base64') };
+    }
+    if (args.op === 'close') return { ok: true };
+    throw new Error(`unexpected op ${args.op}`);
+  };
+
+  const bootDesc = await localVarlinkSocketCall({
+    socketOp: makeMockSocketOp('interface io.systemd.Boot\nmethod GetStatus() -> ()\n'),
+    interfaceName: null,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: { interface: 'io.systemd.Boot' },
+  });
+  assert.equal(bootDesc.ok, true);
+  assert.match(bootDesc.parameters.description, /interface io\.systemd\.Boot/);
+  assert.equal(connectedPaths.at(-1), '/run/systemd/io.systemd.Boot');
+
+  const svcDesc = await localVarlinkSocketCall({
+    socketOp: makeMockSocketOp('interface org.varlink.service\nmethod GetInfo() -> ()\n'),
+    interfaceName: null,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: { interface: 'org.varlink.service' },
+  });
+  assert.equal(svcDesc.ok, true);
+  assert.match(svcDesc.parameters.description, /interface org\.varlink\.service/);
+  assert.equal(connectedPaths.at(-1), '/run/systemd/io.systemd.Manager');
+
+  // Unlisted / traversal / missing interface MUST fail closed without touching sockets.
+  const badIface = await localVarlinkSocketCall({
+    socketOp: unexpectedSocketOp,
+    interfaceName: null,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: { interface: '../etc/passwd' },
+  });
+  assert.equal(badIface.ok, false);
+  assert.equal(badIface.error, ERR_INTERFACE_NOT_FOUND);
+  assert.equal(socketCalls, 0);
+
+  const missingIface = await localVarlinkSocketCall({
+    socketOp: unexpectedSocketOp,
+    interfaceName: null,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: {},
+  });
+  assert.equal(missingIface.ok, false);
+  assert.equal(missingIface.error, ERR_INVALID_PARAMETER);
+  assert.equal(missingIface.parameters.parameter, 'interface');
+  assert.equal(socketCalls, 0);
+
+  // 3. Remote `pqc-tunnel` `org.varlink.service.GetInfo` & `GetInterfaceDescription` still enforce
+  //    authorization, return aggregated GetInfo, and route GetInterfaceDescription cleanly!
+  const remoteAuthMethods = [];
+  const remoteDispatches = [];
+  const remoteInfo = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'org.varlink.service.GetInfo',
+    parameters: {},
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    authorizeFn: async payload => {
+      remoteAuthMethods.push(payload.method);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => {
+      throw new Error('aggregated remote GetInfo must not hit /run/systemd/org.varlink.service');
+    },
+  });
+  assert.equal(remoteInfo.ok, true);
+  assert.equal(remoteAuthMethods.at(-1), 'org.varlink.service.GetInfo');
+  assert.ok(remoteInfo.parameters.interfaces.includes('org.varlink.service'));
+  for (const iface of BUILTIN_SYSTEMD_INTERFACES) {
+    assert.ok(remoteInfo.parameters.interfaces.includes(iface), `remote GetInfo missing ${iface}`);
+  }
+
+  const remoteBootDesc = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: { interface: 'io.systemd.Boot' },
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    authorizeFn: async payload => {
+      remoteAuthMethods.push(payload.method);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async (iface, method, params) => {
+      remoteDispatches.push({ iface, method, params });
+      return { ok: true, parameters: { description: 'interface io.systemd.Boot\n' } };
+    },
+  });
+  assert.equal(remoteBootDesc.ok, true);
+  assert.equal(remoteAuthMethods.at(-1), 'org.varlink.service.GetInterfaceDescription');
+  assert.deepEqual(remoteDispatches.at(-1), {
+    iface: 'io.systemd.Boot',
+    method: 'org.varlink.service.GetInterfaceDescription',
+    params: { interface: 'io.systemd.Boot' },
+  });
+
+  const remoteSvcDesc = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: { interface: 'org.varlink.service' },
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:owner-bot' }),
+    dispatchLocal: async (iface, method, params) => {
+      remoteDispatches.push({ iface, method, params });
+      return { ok: true, parameters: { description: 'interface org.varlink.service\n' } };
+    },
+  });
+  assert.equal(remoteSvcDesc.ok, true);
+  assert.equal(remoteDispatches.at(-1).iface, 'io.systemd.Manager');
+
+  const remoteBadDesc = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'org.varlink.service.GetInterfaceDescription',
+    parameters: { interface: 'io.systemd.Evil' },
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:owner-bot' }),
+    dispatchLocal: async () => {
+      throw new Error('unlisted GetInterfaceDescription target must never reach dispatchLocal');
+    },
+  });
+  assert.equal(remoteBadDesc.ok, false);
+  assert.equal(remoteBadDesc.error, ERR_INTERFACE_NOT_FOUND);
 });

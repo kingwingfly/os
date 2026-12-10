@@ -446,6 +446,10 @@ pub fn evaluate_varlink_authorize(
     }
 
     // 6. Assemble sanitized Varlink parameters JSON object from `parameters` + `target`.
+    //    B1 invariant: when `req.parameters` is explicitly provided (`Some(_)`), NEVER synthesize
+    //    `params[param_name] = req.target` — authorized parameters MUST NOT diverge from the
+    //    parameters actually dispatched to local `varlinkd`.
+    let has_explicit_parameters = req.parameters.is_some();
     let mut params = match &req.parameters {
         Some(Value::Object(map)) => Value::Object(map.clone()),
         Some(_) => {
@@ -463,7 +467,8 @@ pub fn evaluate_varlink_authorize(
             && let Some(param_name) = policy.remote.target_param
         {
             match obj.get(param_name) {
-                Some(Value::String(existing)) if existing != target_str => {
+                Some(Value::String(existing)) if existing == target_str => {}
+                Some(Value::String(existing)) => {
                     return (
                         400,
                         invalid_param_body(
@@ -475,10 +480,33 @@ pub fn evaluate_varlink_authorize(
                         false,
                     );
                 }
-                None | Some(Value::Null) => {
+                None | Some(Value::Null) if !has_explicit_parameters => {
                     obj.insert(param_name.to_owned(), Value::String(target_str.to_owned()));
                 }
-                _ => {}
+                None | Some(Value::Null) => {
+                    return (
+                        400,
+                        invalid_param_body(
+                            param_name,
+                            format!(
+                                "target '{target_str}' supplied while parameters.{param_name} is missing or null"
+                            ),
+                        ),
+                        false,
+                    );
+                }
+                Some(_) => {
+                    return (
+                        400,
+                        invalid_param_body(
+                            param_name,
+                            format!(
+                                "parameters.{param_name} must be a string matching target '{target_str}'"
+                            ),
+                        ),
+                        false,
+                    );
+                }
             }
         }
     }
@@ -1134,5 +1162,127 @@ mod tests {
         // Audit events were recorded for allow & deny decisions!
         let audits = crate::identity::list_audit_events(&db, "org:acme", 20, Some("varlink.authorize"));
         assert!(audits.len() >= 4, "expected varlink.authorize audit entries, got {}", audits.len());
+    }
+
+    #[test]
+    fn authorize_never_synthesizes_target_param_when_parameters_object_is_provided() {
+        let mut db = Db::test_authority();
+        let now = 1_700_000_200u64;
+
+        let owner_sa = mint_sa(&mut db, "acme", "cred-bot", 200_010, 0x55, Some(ROLE_OWNER));
+        let unit_scoped_jwt = sign_jwt(
+            &owner_sa,
+            json!({
+                "varlink_targets": {
+                    "units": ["app.service"],
+                },
+            }),
+            now,
+            now + 300,
+            TEST_AUD,
+        );
+
+        // 1. Explicit `parameters: Some({})` + `target: Some("app.service")` on
+        //    `io.systemd.Credentials.Decrypt` MUST return 400 InvalidParameter (never synthesize `params.unit`).
+        let (st, body, commit) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(unit_scoped_jwt.clone()),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Credentials.Decrypt".into(),
+                target: Some("app.service".into()),
+                parameters: Some(json!({})),
+                host: Some("browser-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st, 400, "missing unit with explicit parameters must be 400: {body}");
+        assert!(!commit);
+        assert_eq!(body["allowed"], false);
+        assert_eq!(body["error"], ERR_INVALID_PARAMETER);
+        assert_eq!(body["parameters"]["parameter"], "unit");
+
+        // 2. Explicit `parameters: Some({"ciphertext_b64": "AAAA", "unit": null})` + `target: Some("app.service")` -> 400.
+        let (st, body, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(unit_scoped_jwt.clone()),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Credentials.Decrypt".into(),
+                target: Some("app.service".into()),
+                parameters: Some(json!({ "ciphertext_b64": "AAAA", "unit": null })),
+                host: Some("browser-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st, 400, "null unit with explicit target must be 400: {body}");
+        assert_eq!(body["error"], ERR_INVALID_PARAMETER);
+        assert_eq!(body["parameters"]["parameter"], "unit");
+
+        // 3. Explicit `parameters: Some({"ciphertext_b64": "AAAA", "unit": 42})` + `target: Some("app.service")` -> 400.
+        let (st, body, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(unit_scoped_jwt.clone()),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Credentials.Decrypt".into(),
+                target: Some("app.service".into()),
+                parameters: Some(json!({ "ciphertext_b64": "AAAA", "unit": 42 })),
+                host: Some("browser-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st, 400, "non-string unit with explicit target must be 400: {body}");
+        assert_eq!(body["error"], ERR_INVALID_PARAMETER);
+        assert_eq!(body["parameters"]["parameter"], "unit");
+
+        // 4. Explicit `parameters: Some({"ciphertext_b64": "AAAA"})` with `target: None` fails closed (403)
+        //    under `varlink_targets.units`.
+        let (st, body, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(unit_scoped_jwt.clone()),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Credentials.Decrypt".into(),
+                target: None,
+                parameters: Some(json!({ "ciphertext_b64": "AAAA" })),
+                host: Some("app.service".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st, 403, "omitted unit under varlink_targets.units must be 403: {body}");
+        assert_eq!(body["error"], ERR_PERMISSION_DENIED);
+
+        // 5. Explicit matching `parameters.unit == "app.service"` + `target: Some("app.service")` succeeds (200).
+        let (st, body, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(unit_scoped_jwt),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Credentials.Decrypt".into(),
+                target: Some("app.service".into()),
+                parameters: Some(json!({ "ciphertext_b64": "AAAA", "unit": "app.service" })),
+                host: Some("browser-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st, 200, "matching parameters.unit and target must succeed: {body}");
+        assert_eq!(body["allowed"], true);
+        assert_eq!(body["target"], "app.service");
     }
 }

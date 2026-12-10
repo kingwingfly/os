@@ -8178,13 +8178,17 @@ async function dispatch(message, host, tab, internal = false) {
         import(asset('/executor-host.js')),
       ]);
       const authorizeUrl = validateSameOriginAuthorizeUrl(args.authorizeUrl);
+      const hostOrgId = args.hostOrgId !== undefined ? args.hostOrgId : (args.orgId ?? null);
+      const hostId = args.hostId !== undefined ? args.hostId : (args.targetHost ?? 'browser-local');
       return await mod.callRemotePqcTunnel({
         interfaceName: args.interfaceName ?? null,
         method: args.method,
         parameters: args.parameters ?? {},
         bearerJwt: args.bearerJwt,
         orgId: args.orgId,
+        hostOrgId,
         targetHost: args.targetHost ?? 'browser-local',
+        hostId,
         resourceId: args.resourceId ?? null,
         authorizeUrl,
         channelId: args.channelId,

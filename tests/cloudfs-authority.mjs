@@ -1591,4 +1591,45 @@ test('Phase 6 (#137): POST /api/varlink/authorize enforces ML-DSA-87 SA JWT + Cl
   });
   assert.equal(expiredRes.status, 401, JSON.stringify(expiredRes));
   assert.equal(expiredRes.body.allowed, false);
+
+  // 10. B1 regression: explicit `parameters` object MUST NEVER synthesize missing/null target param
+  //     from `target` (400 InvalidParameter), preventing varlink_targets bypass on optional-target methods.
+  const unitScopedJwt = await signFor(ownerSa, {
+    varlink_targets: { units: ['app.service'] },
+  });
+  const synthAttempt = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: unitScopedJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Credentials.Decrypt',
+    parameters: { ciphertext_b64: 'AAAA' },
+    target: 'app.service',
+    host: 'browser-1',
+  });
+  assert.equal(synthAttempt.status, 400, JSON.stringify(synthAttempt));
+  assert.equal(synthAttempt.body.allowed, false);
+  assert.equal(synthAttempt.body.error, 'org.varlink.service.InvalidParameter');
+  assert.equal(synthAttempt.body.parameters?.parameter, 'unit');
+
+  const omittedUnitAttempt = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: unitScopedJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Credentials.Decrypt',
+    parameters: { ciphertext_b64: 'AAAA' },
+    host: 'app.service',
+  });
+  assert.equal(omittedUnitAttempt.status, 403, JSON.stringify(omittedUnitAttempt));
+  assert.equal(omittedUnitAttempt.body.allowed, false);
+  assert.equal(omittedUnitAttempt.body.error, 'org.varlink.service.PermissionDenied');
+
+  const matchingUnitRes = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: unitScopedJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Credentials.Decrypt',
+    parameters: { ciphertext_b64: 'AAAA', unit: 'app.service' },
+    target: 'app.service',
+    host: 'browser-1',
+  });
+  assert.equal(matchingUnitRes.status, 200, JSON.stringify(matchingUnitRes));
+  assert.equal(matchingUnitRes.body.allowed, true);
+  assert.equal(matchingUnitRes.body.target, 'app.service');
 });

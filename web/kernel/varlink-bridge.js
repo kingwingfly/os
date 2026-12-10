@@ -34,6 +34,67 @@ export const BUILTIN_SYSTEMD_INTERFACES = Object.freeze([
   'io.systemd.Repart',
 ]);
 
+export const ORG_VARLINK_SERVICE_INTERFACE = 'org.varlink.service';
+
+export const AGGREGATED_VARLINK_INTERFACES = Object.freeze([
+  ORG_VARLINK_SERVICE_INTERFACE,
+  ...BUILTIN_SYSTEMD_INTERFACES,
+]);
+
+const ALLOWED_INTROSPECTION_INTERFACES = new Set(AGGREGATED_VARLINK_INTERFACES);
+const BUILTIN_SYSTEMD_INTERFACE_SET = new Set(BUILTIN_SYSTEMD_INTERFACES);
+
+function buildAggregatedGetInfoReply(baseInfo = null) {
+  const info = isPlainObject(baseInfo) ? baseInfo : {};
+  const ifaceSet = new Set(AGGREGATED_VARLINK_INTERFACES);
+  if (Array.isArray(info.interfaces)) {
+    for (const name of info.interfaces) {
+      if (typeof name === 'string' && name) ifaceSet.add(name);
+    }
+  }
+  return {
+    ok: true,
+    error: null,
+    parameters: {
+      vendor: typeof info.vendor === 'string' && info.vendor ? info.vendor : 'os',
+      product: typeof info.product === 'string' && info.product ? info.product : 'os-varlinkd',
+      version: typeof info.version === 'string' && info.version ? info.version : '0.1.0',
+      url: typeof info.url === 'string' && info.url ? info.url : 'https://varlink.org',
+      interfaces: Array.from(ifaceSet),
+    },
+  };
+}
+
+function resolveIntrospectionSocketInterface(params, defaultSocketInterface = ORG_VARLINK_SERVICE_INTERFACE) {
+  const requested = isPlainObject(params) ? params.interface : null;
+  if (typeof requested !== 'string' || !requested) {
+    return {
+      ok: false,
+      error: ERR_INVALID_PARAMETER,
+      parameters: { parameter: 'interface', reason: 'missing required string parameter "interface"' },
+    };
+  }
+  if (!ALLOWED_INTROSPECTION_INTERFACES.has(requested)) {
+    return {
+      ok: false,
+      error: ERR_INTERFACE_NOT_FOUND,
+      parameters: { interface: requested },
+    };
+  }
+  if (requested === ORG_VARLINK_SERVICE_INTERFACE) {
+    return {
+      ok: true,
+      socketInterface: BUILTIN_SYSTEMD_INTERFACE_SET.has(defaultSocketInterface)
+        ? defaultSocketInterface
+        : 'io.systemd.Manager',
+    };
+  }
+  return {
+    ok: true,
+    socketInterface: requested,
+  };
+}
+
 // Mirror of `crates/varlink/src/authz.rs` target parameter mapping so the responder
 // forwards exact `target` alongside `parameters` to `POST /api/varlink/authorize`.
 const METHOD_TARGET_PARAMS = Object.freeze({
@@ -342,8 +403,11 @@ export function extractAndStripRemoteAuth(parameters) {
 
 function extractTargetFromParams(qualifiedMethod, params, fallbackTarget = null) {
   const paramKey = METHOD_TARGET_PARAMS[qualifiedMethod];
-  if (paramKey && isPlainObject(params) && typeof params[paramKey] === 'string' && params[paramKey]) {
-    return params[paramKey];
+  if (paramKey) {
+    if (isPlainObject(params) && typeof params[paramKey] === 'string' && params[paramKey]) {
+      return params[paramKey];
+    }
+    return null;
   }
   return typeof fallbackTarget === 'string' && fallbackTarget ? fallbackTarget : null;
 }
@@ -432,7 +496,36 @@ export async function localVarlinkSocketCall({
   }
   const { socketInterface, qualifiedMethod } = resolveQualifiedCall(interfaceName, method);
   const { parameters: sanitizedParams } = extractAndStripRemoteAuth(parameters);
-  const sockPath = socketPathForInterface(socketInterface);
+
+  if (
+    qualifiedMethod === 'org.varlink.service.GetInfo'
+    && socketInterface === ORG_VARLINK_SERVICE_INTERFACE
+  ) {
+    return buildAggregatedGetInfoReply();
+  }
+
+  let effectiveSocketInterface = socketInterface;
+  if (qualifiedMethod === 'org.varlink.service.GetInterfaceDescription') {
+    const routed = resolveIntrospectionSocketInterface(sanitizedParams, socketInterface);
+    if (!routed.ok) {
+      return {
+        ok: false,
+        error: routed.error,
+        parameters: routed.parameters,
+        reason: typeof routed.parameters.reason === 'string' ? routed.parameters.reason : routed.error,
+      };
+    }
+    effectiveSocketInterface = routed.socketInterface;
+  } else if (effectiveSocketInterface === ORG_VARLINK_SERVICE_INTERFACE) {
+    return {
+      ok: false,
+      error: ERR_METHOD_NOT_FOUND,
+      parameters: { method: qualifiedMethod },
+      reason: ERR_METHOD_NOT_FOUND,
+    };
+  }
+
+  const sockPath = socketPathForInterface(effectiveSocketInterface);
   const requestFrame = encodeVarlinkFrame({
     method: qualifiedMethod,
     parameters: sanitizedParams,
@@ -748,6 +841,7 @@ export class BrowserVarlinkTunnelResponder {
     authorizeFn,
     fetchFn,
     dispatchLocal,
+    hostOrgId,
     hostId,
   }) {
     this._pqc = pqcMod;
@@ -762,7 +856,8 @@ export class BrowserVarlinkTunnelResponder {
     this._authorizeFn = authorizeFn;
     this._fetchFn = fetchFn;
     this._dispatchLocal = dispatchLocal;
-    this._hostId = hostId;
+    this._hostOrgId = typeof hostOrgId === 'string' && hostOrgId.length > 0 ? hostOrgId : null;
+    this._hostId = typeof hostId === 'string' && hostId.length > 0 ? hostId : null;
     this._closed = false;
   }
 
@@ -844,6 +939,7 @@ export class BrowserVarlinkTunnelResponder {
       authorizeFn: options.authorizeFn ?? null,
       fetchFn: options.fetchFn ?? null,
       dispatchLocal: options.dispatchLocal,
+      hostOrgId: options.hostOrgId ?? null,
       hostId: options.hostId ?? null,
     });
   }
@@ -982,11 +1078,33 @@ export class BrowserVarlinkTunnelResponder {
       }, { allowed: false, authz: { allowed: false, error: ERR_PERMISSION_DENIED, reason: 'missing _auth credentials' } });
     }
 
-    const host = auth.target_host ?? this._hostId ?? null;
+    if (
+      typeof this._hostOrgId !== 'string'
+      || this._hostOrgId.length === 0
+      || auth.org_id !== this._hostOrgId
+    ) {
+      const reason = typeof this._hostOrgId !== 'string' || this._hostOrgId.length === 0
+        ? 'responder hostOrgId is not configured (fail-closed)'
+        : `cross-org Varlink call rejected: caller org '${auth.org_id}' != host org '${this._hostOrgId}'`;
+      return sealVarlinkResponse({
+        error: ERR_PERMISSION_DENIED,
+        parameters: { reason },
+      }, { allowed: false, authz: { allowed: false, error: ERR_PERMISSION_DENIED, reason } });
+    }
+
+    if (this._hostId && auth.target_host && auth.target_host !== this._hostId) {
+      const reason = `target host mismatch: caller target_host '${auth.target_host}' != host '${this._hostId}'`;
+      return sealVarlinkResponse({
+        error: ERR_PERMISSION_DENIED,
+        parameters: { reason },
+      }, { allowed: false, authz: { allowed: false, error: ERR_PERMISSION_DENIED, reason } });
+    }
+
+    const host = this._hostId ?? auth.target_host ?? null;
     const target = extractTargetFromParams(resolved.qualifiedMethod, strippedParams, host);
     const authorizePayload = {
       bearer_jwt: auth.bearer_jwt,
-      org_id: auth.org_id,
+      org_id: this._hostOrgId,
       method: resolved.qualifiedMethod,
       parameters: strippedParams,
       ...(target ? { target } : {}),
@@ -1028,11 +1146,38 @@ export class BrowserVarlinkTunnelResponder {
       }, { allowed: false, authz });
     }
 
-    // Authorized! Dispatch ONLY the stripped parameters (never `_auth`) to local `varlinkd`.
+    // Authorized! Handle aggregated `org.varlink.service` introspection (H3) and route
+    // validated `GetInterfaceDescription` targets before dispatching stripped params locally.
+    if (
+      resolved.qualifiedMethod === 'org.varlink.service.GetInfo'
+      && resolved.socketInterface === ORG_VARLINK_SERVICE_INTERFACE
+    ) {
+      const aggregated = buildAggregatedGetInfoReply();
+      return sealVarlinkResponse({ parameters: aggregated.parameters }, { allowed: true, authz });
+    }
+
+    let dispatchSocketInterface = resolved.socketInterface;
+    if (resolved.qualifiedMethod === 'org.varlink.service.GetInterfaceDescription') {
+      const routed = resolveIntrospectionSocketInterface(strippedParams, resolved.socketInterface);
+      if (!routed.ok) {
+        return sealVarlinkResponse({
+          error: routed.error,
+          parameters: routed.parameters,
+        }, { allowed: true, authz });
+      }
+      dispatchSocketInterface = routed.socketInterface;
+    } else if (dispatchSocketInterface === ORG_VARLINK_SERVICE_INTERFACE) {
+      return sealVarlinkResponse({
+        error: ERR_METHOD_NOT_FOUND,
+        parameters: { method: resolved.qualifiedMethod },
+      }, { allowed: true, authz });
+    }
+
+    // Dispatch ONLY the stripped parameters (never `_auth`) to local `varlinkd`.
     let localRes;
     try {
       localRes = await this._dispatchLocal(
-        resolved.socketInterface,
+        dispatchSocketInterface,
         resolved.qualifiedMethod,
         strippedParams,
         authz,
@@ -1110,6 +1255,8 @@ export async function callRemotePqcTunnel(options = {}) {
     onRequestCiphertext = null,
     onResponseCiphertext = null,
   } = options;
+  const hostOrgId = options.hostOrgId !== undefined ? options.hostOrgId : (orgId ?? null);
+  const hostId = options.hostId !== undefined ? options.hostId : targetHost;
 
   const { socketInterface, qualifiedMethod } = resolveQualifiedCall(interfaceName, method);
   if (!isPlainObject(parameters)) {
@@ -1131,7 +1278,7 @@ export async function callRemotePqcTunnel(options = {}) {
   const pqcMod = preloadedPqc ?? await loadPqcTunnel(pqcOptions);
   const relayNonce = randomBytes(16);
   const initiatorId = `browser-varlink-client-${randomUuid()}`;
-  const responderId = `browser-varlink-host-${targetHost || 'local'}`;
+  const responderId = `browser-varlink-host-${hostId || targetHost || 'local'}`;
 
   // Pre-generate responder identity so the initiator pins responder's exact ML-DSA-87 PK.
   const responderIdentity = pqcMod.wasm_generate_identity_keypair();
@@ -1166,7 +1313,8 @@ export async function callRemotePqcTunnel(options = {}) {
       authorizeFn,
       fetchFn,
       dispatchLocal: localDispatcher,
-      hostId: targetHost,
+      hostOrgId,
+      hostId,
     });
 
     const serverHello = responder.serverHelloBytes();
