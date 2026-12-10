@@ -2263,6 +2263,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
     pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
     pub(crate) boot_policy: crate::linux_boot::BootPolicyCell,
+    pub(crate) boot_ctl: crate::boot_ctl::BootCtlState,
     pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
     pub(crate) stage1_failure_errno: Option<String>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
@@ -3689,6 +3690,7 @@ impl VfsRuntime {
             esp_dirty_guard: None,
             active_boot_entry: None,
             boot_policy: crate::linux_boot::BootPolicyCell::new(),
+            boot_ctl: crate::boot_ctl::BootCtlState::new(),
             stage1_failure: None,
             stage1_failure_errno: None,
             mounted_root: None,
@@ -3947,15 +3949,16 @@ async fn mkfs_dm_cowfs(
             (None, Ok(store)) => store.volume_id(),
             (None, Err(_)) => cowtree::VolumeId(format!("dm:{dm_name}")),
         };
-        let head = match existing {
+        let (store_rc, mut head) = match existing {
             Ok(store)
                 if store.volume_id() == target_vol
                     && cowtree::HeadStore::read_head(&store, &target_vol)
                         .await
                         .is_ok() =>
             {
+                let store_rc = Rc::new(store);
                 let lease = cowtree::HeadStore::acquire_writer(
-                    &store,
+                    &*store_rc,
                     &target_vol,
                     cowtree::WriterMode::Exclusive,
                 )
@@ -3964,7 +3967,7 @@ async fn mkfs_dm_cowfs(
                     cowfs::block_store::BlockStore<cowfs::block_store::DmCryptBlockBacking>,
                     cowfs::block_store::BlockStore<cowfs::block_store::DmCryptBlockBacking>,
                 >::build_initial_volume_nodes_with_role(
-                    target_vol,
+                    target_vol.clone(),
                     0,
                     0,
                     0o755,
@@ -3972,24 +3975,27 @@ async fn mkfs_dm_cowfs(
                     req.label.as_deref(),
                     req.role.map(|r| r.as_str()),
                 )?;
-                cowtree::HeadStore::reformat_volume_with_lease(
-                    &store,
+                let head = cowtree::HeadStore::reformat_volume_with_lease(
+                    &*store_rc,
                     lease,
                     &new_head,
                     &initial_nodes,
                 )
-                .await?
+                .await?;
+                (store_rc, head)
             }
             _ => {
-                let store = cowfs::block_store::format_block_store(
-                    Rc::clone(&block_backing),
+                let store_rc = Rc::new(
+                    cowfs::block_store::format_block_store(
+                        Rc::clone(&block_backing),
+                        target_vol.clone(),
+                    )
+                    .await?,
+                );
+                let head = cowfs::CowFs::format_volume_with_role(
+                    &*store_rc,
+                    &*store_rc,
                     target_vol.clone(),
-                )
-                .await?;
-                cowfs::CowFs::format_volume_with_role(
-                    &store,
-                    &store,
-                    target_vol,
                     0,
                     0,
                     0o755,
@@ -3997,9 +4003,30 @@ async fn mkfs_dm_cowfs(
                     req.label.as_deref(),
                     req.role.map(|r| r.as_str()),
                 )
-                .await?
+                .await?;
+                (store_rc, head)
             }
         };
+        if let Some(factory_reset) = req.repart_factory_reset {
+            let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+            let fs = cowfs::CowFs::open(
+                Rc::clone(&store_rc),
+                Rc::clone(&store_rc),
+                target_vol,
+                cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                cowfs::CowFsConfig::local_browser(clock),
+            )
+            .await?;
+            let stamp_res = async {
+                fs.set_repart_factory_reset(factory_reset).await?;
+                fs.commit_tx_group().await?;
+                Ok::<_, Errno>(fs.current_head())
+            }
+            .await;
+            let close_res = fs.close_clean().await;
+            head = stamp_res?;
+            close_res?;
+        }
         dm_dev.sync_all().await?;
         Ok(abi::volume::CowfsInfoResp {
             snapshot: None,
@@ -4018,6 +4045,115 @@ async fn mkfs_dm_cowfs(
     .await;
     drop(dm_guard);
     format_res.map_err(abi::Error::from)
+}
+
+async fn repart_list_dm_cowfs(
+    dm_reg: &Arc<DmCryptRegistry>,
+    dm_name: &str,
+) -> std::result::Result<abi::volume::RepartListResp, abi::Error> {
+    let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, false)?;
+    let mounted = dm_dev.mount_count() > 1;
+    let res: std::result::Result<abi::volume::RepartListResp, Errno> = async {
+        let block_backing = Rc::new(cowfs::block_store::DmCryptBlockBacking(Arc::clone(
+            &dm_dev,
+        )));
+        let store = Rc::new(cowfs::block_store::open_block_store(block_backing).await?);
+        let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+        let fs = cowfs::CowFs::open(
+            Rc::clone(&store),
+            Rc::clone(&store),
+            store.volume_id(),
+            cowfs::CowFsOpenMode::ReadOnly,
+            cowfs::CowFsConfig::local_browser(clock).with_defer_orphan_reap(true),
+        )
+        .await?;
+        let info_res = cowfs::ioctl::read_repart_volume_info_from_fs(&fs, mounted).await;
+        let _ = fs.close_clean().await;
+        let mut info = info_res?;
+        if info.size_bytes == 0 {
+            info.size_bytes = store.total_bytes();
+        }
+        info.read_only = dm_dev.read_only();
+        Ok(abi::volume::RepartListResp {
+            volumes: vec![info],
+        })
+    }
+    .await;
+    drop(dm_guard);
+    res.map_err(abi::Error::from)
+}
+
+async fn repart_grow_dm_cowfs(
+    dm_reg: &Arc<DmCryptRegistry>,
+    dm_name: &str,
+    req: &abi::volume::RepartGrowReq,
+) -> std::result::Result<abi::volume::RepartGrowResp, abi::Error> {
+    req.validate()
+        .map_err(|msg| abi::Error::because(Errno::EINVAL, msg))?;
+    let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, true)?;
+    if dm_dev.mount_count() > 1 {
+        drop(dm_guard);
+        return Err(Errno::EBUSY.into());
+    }
+    let res: std::result::Result<abi::volume::RepartGrowResp, Errno> = async {
+        let block_backing = Rc::new(cowfs::block_store::DmCryptBlockBacking(Arc::clone(
+            &dm_dev,
+        )));
+        let store = Rc::new(cowfs::block_store::open_block_store(block_backing).await?);
+        let old_total = store.total_bytes();
+        let new_total = store.grow_to(req.new_size_bytes).await?;
+        let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+        let fs = cowfs::CowFs::open(
+            Rc::clone(&store),
+            Rc::clone(&store),
+            store.volume_id(),
+            cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+            cowfs::CowFsConfig::local_browser(clock),
+        )
+        .await?;
+        let grow_res = async {
+            fs.set_repart_size_bytes(new_total).await?;
+            if let Some(rt) = req.repart_type {
+                fs.set_repart_type(rt.as_str()).await?;
+                if let Some(role) = rt.volume_role()
+                    && fs.volume_role().await?.is_none()
+                {
+                    fs.setxattr(
+                        &Cred::root(),
+                        &fs.root(),
+                        abi::volume::XATTR_COWFS_ROLE,
+                        role.as_str().as_bytes(),
+                        XattrFlags::empty(),
+                    )
+                    .await?;
+                }
+            }
+            if let Some(ref uuid) = req.repart_uuid {
+                fs.set_repart_uuid(uuid).await?;
+            }
+            if let Some(fr) = req.factory_reset {
+                fs.set_repart_factory_reset(fr).await?;
+            }
+            fs.commit_tx_group().await?;
+            let factory_reset = fs.repart_factory_reset().await?.unwrap_or(false);
+            Ok::<_, Errno>(abi::volume::RepartGrowResp {
+                volume: store.volume_id().0,
+                old_size_bytes: old_total,
+                new_size_bytes: new_total,
+                grew: new_total > old_total,
+                factory_reset,
+            })
+        }
+        .await;
+        let close_res = fs.close_clean().await;
+        let resp = grow_res?;
+        close_res?;
+        dm_dev.sync_all().await?;
+        Ok(resp)
+    }
+    .await;
+    drop(dm_guard);
+    res.map_err(abi::Error::from)
 }
 
 impl Kernel {
@@ -4888,6 +5024,10 @@ impl Kernel {
             // strictly isolated to its orphaned `Rc` and cannot bypass the new boot's `op_lock`!
             rt.boot_policy.reset_for_reboot();
             rt.active_boot_entry = None;
+            rt.boot_ctl.soft_reboot_plan = None;
+            rt.boot_ctl.pending_soft_reboot_event = None;
+            rt.boot_ctl.factory_reset_pending = false;
+            rt.boot_ctl.soft_reboot_count = 0;
             rt.ext_state = Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new()));
             rt.homed_state = Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new()));
             rt.active_session_id = None;
@@ -14811,7 +14951,7 @@ impl Kernel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn eval_ioctl(
+    pub(crate) async fn eval_ioctl(
         &self,
         vfs: &Vfs,
         pid: u32,
@@ -14840,6 +14980,9 @@ impl Kernel {
         }
         if crate::homed_bridge::is_homed_ioctl(request) {
             return Box::pin(self.homed_ioctl(vfs, pid, raw_fd, request, arg)).await;
+        }
+        if abi::boot_ctl::is_boot_ctl_ioctl(request) {
+            return Box::pin(self.boot_ctl_ioctl(vfs, pid, raw_fd, request, arg)).await;
         }
         if matches!(
             request,
@@ -15013,6 +15156,104 @@ impl Kernel {
         // 1b. Local `/dev/vdN`, mounted `FsType::Cowfs` dir, `/dev/loopN` archive fsck/mkfs, and
         //     `cowfsck --archive` regular-file verification (`BLK_*`, `COWFS_IOC_*`).
         if is_cowfs_or_blk_ioctl(request) {
+            if request == cowfs_ioctl::COWFS_IOC_REPART_LIST
+                || request == cowfs_ioctl::COWFS_IOC_REPART_GROW
+            {
+                let cred = vfs.process_cred(pid)?;
+                let file = vfs.process_fds(pid)?.borrow().get(raw_fd)?;
+                if file.access() == vfs::Access::Path {
+                    return Err(Errno::EBADF.into());
+                }
+                if !file.is_virtual() {
+                    let meta = file.metadata_as(&cred).await?;
+                    if meta.file_type == FileType::CharDevice
+                        && let Some(rdev) = meta.rdev.as_deref()
+                    {
+                        if let Some(dm_name) = vfs::dmcrypt::parse_dm_rdev(rdev) {
+                            if request == cowfs_ioctl::COWFS_IOC_REPART_LIST {
+                                if !file.access().reads() && cred.identity.id != 0 {
+                                    return Err(Errno::EBADF.into());
+                                }
+                                let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+                                let resp = repart_list_dm_cowfs(&dm_reg, dm_name).await?;
+                                return serde_json::to_value(resp)
+                                    .map_err(|_| abi::Error::from(Errno::EIO));
+                            }
+                            if cred.identity.id != 0 {
+                                return Err(Errno::EPERM.into());
+                            }
+                            let raw_payload = parse_bounded_ioctl_payload(&arg)?;
+                            let grow_req: abi::volume::RepartGrowReq =
+                                serde_json::from_slice(&raw_payload)
+                                    .map_err(|_| abi::Error::from(Errno::EINVAL))?;
+                            let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+                            let resp = repart_grow_dm_cowfs(&dm_reg, dm_name, &grow_req).await?;
+                            return serde_json::to_value(resp)
+                                .map_err(|_| abi::Error::from(Errno::EIO));
+                        }
+                        if request == cowfs_ioctl::COWFS_IOC_REPART_GROW
+                            && let Some(vd_name) = vfs::vblk::parse_vblk_rdev(rdev)
+                        {
+                            if cred.identity.id != 0 {
+                                return Err(Errno::EPERM.into());
+                            }
+                            let raw_payload = parse_bounded_ioctl_payload(&arg)?;
+                            let grow_req: abi::volume::RepartGrowReq =
+                                serde_json::from_slice(&raw_payload)
+                                    .map_err(|_| abi::Error::from(Errno::EINVAL))?;
+                            grow_req
+                                .validate()
+                                .map_err(|msg| abi::Error::because(Errno::EINVAL, msg))?;
+                            let vblk_chk = Rc::clone(&self.vfs_rt.borrow().vblk);
+                            vblk_chk.device_for_rdev(rdev)?;
+                            let target_vol = grow_req.volume.clone().or_else(|| {
+                                vblk_chk.get(vd_name).map(|d| d.volume_id().to_string())
+                            });
+                            if let Some(ref vol_id) = target_vol {
+                                let mounted_fs = {
+                                    let rt = self.vfs_rt.borrow();
+                                    rt.root_cowfs
+                                        .as_ref()
+                                        .filter(|f| !f.is_closed() && f.volume_id().0 == *vol_id)
+                                        .cloned()
+                                        .or_else(|| {
+                                            rt.esp_cowfs
+                                                .as_ref()
+                                                .filter(|f| {
+                                                    !f.is_closed() && f.volume_id().0 == *vol_id
+                                                })
+                                                .cloned()
+                                        })
+                                        .or_else(|| {
+                                            rt.dps_cowfs
+                                                .iter()
+                                                .find(|f| {
+                                                    !f.is_closed() && f.volume_id().0 == *vol_id
+                                                })
+                                                .cloned()
+                                        })
+                                        .or_else(|| {
+                                            rt.cowfs_ctx
+                                                .borrow()
+                                                .active_volumes
+                                                .get(vol_id)
+                                                .filter(|f| !f.is_closed())
+                                                .cloned()
+                                        })
+                                };
+                                if let Some(fs) = mounted_fs {
+                                    let resp =
+                                        cowfs::ioctl::apply_repart_grow_on_fs(&fs, &grow_req)
+                                            .await?;
+                                    return serde_json::to_value(resp)
+                                        .map_err(|_| abi::Error::from(Errno::EIO));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Check `/dev/loopN` (refuse `COWFS_IOC_MKFS` with `EROFS`/`ENOTBLK`; support
             // `COWFS_IOC_FSCK` on bound archive), `--archive` regular file `COWFS_IOC_FSCK`,
             // and active-mount `EBUSY` guard for `COWFS_IOC_MKFS` (including RO-mounted volumes).
@@ -15223,8 +15464,33 @@ impl Kernel {
             } else {
                 vblk.ioctl_fd(vfs, pid, raw_fd, request, &payload).await?
             };
-            let val: Value =
+            let mut val: Value =
                 serde_json::from_slice(&reply_bytes).map_err(|_| abi::Error::from(Errno::EIO))?;
+            if request == cowfs_ioctl::COWFS_IOC_REPART_LIST
+                && let Ok(mut list_resp) =
+                    serde_json::from_value::<abi::volume::RepartListResp>(val.clone())
+            {
+                let rt = self.vfs_rt.borrow();
+                for v in &mut list_resp.volumes {
+                    let is_mounted = rt
+                        .root_cowfs
+                        .as_ref()
+                        .is_some_and(|f| !f.is_closed() && f.volume_id().0 == v.volume)
+                        || rt
+                            .esp_cowfs
+                            .as_ref()
+                            .is_some_and(|f| !f.is_closed() && f.volume_id().0 == v.volume)
+                        || rt
+                            .dps_cowfs
+                            .iter()
+                            .any(|f| !f.is_closed() && f.volume_id().0 == v.volume)
+                        || rt.cowfs_ctx.borrow().has_mounted_volume(&v.volume);
+                    if is_mounted {
+                        v.mounted = true;
+                    }
+                }
+                val = serde_json::to_value(&list_resp).map_err(|_| abi::Error::from(Errno::EIO))?;
+            }
             return Ok(val);
         }
 

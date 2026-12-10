@@ -125,6 +125,29 @@ impl BootPolicyCell {
     pub fn reset_for_reboot(&mut self) {
         self.locked = None;
     }
+
+    /// Replace the locked policy strictly during an authorized Stage 2 PID 1 `systemd-soft-reboot`
+    /// cutover (`BOOT_IOC_SOFT_REBOOT_EXEC`), enforcing exact kernel (`uki_sha384`) and initrd
+    /// (`initrd_sha384`) digest equality against the active policy (`Errno::EXDEV` on mismatch).
+    pub fn replace_for_soft_reboot(
+        &mut self,
+        new_policy: LockedBootPolicy,
+    ) -> Result<&LockedBootPolicy, Error> {
+        let Some(ref current) = self.locked else {
+            return Err(Error::because(
+                Errno::EPERM,
+                "cannot soft-reboot without an active locked boot policy",
+            ));
+        };
+        new_policy
+            .validate()
+            .map_err(|e| Error::because(Errno::EINVAL, e))?;
+        current
+            .check_soft_reboot_kernel_compat(new_policy.uki_sha384(), new_policy.initrd_sha384())
+            .map_err(|msg| Error::because(Errno::EXDEV, msg))?;
+        self.locked = Some(new_policy);
+        Ok(self.locked.as_ref().expect("just replaced"))
+    }
 }
 
 /// Returns `true` when `kernel` is a signed Unified Boot Bundle (`os.wasm.uki`) (`#134` H2 / R2-H6).
@@ -229,6 +252,26 @@ pub async fn publish_locked_boot_policy_file(
         Err(Errno::ENOENT) => {}
         Err(e) => return Err(boot_error(BOOT_POLICY_PATH, e)),
     }
+    ensure_dir(vfs, "/run/os", 0o755)
+        .await
+        .map_err(|e| boot_error("/run/os", e))?;
+    let bytes = serde_json::to_vec_pretty(policy).map_err(|_| Errno::EIO)?;
+    write_file(vfs, BOOT_POLICY_PATH, &bytes, 0o444)
+        .await
+        .map_err(|e| boot_error(BOOT_POLICY_PATH, e))?;
+    vfs.set_cmdline(policy.effective_cmdline.clone());
+    Ok(())
+}
+
+/// Rewrite `/run/os/boot-policy.json` (`0444`) and `/proc/cmdline` strictly during a Stage 2
+/// PID 1 `systemd-soft-reboot` cutover after [`BootPolicyCell::replace_for_soft_reboot`].
+pub async fn rewrite_locked_boot_policy_file_for_soft_reboot(
+    vfs: &Vfs,
+    policy: &LockedBootPolicy,
+) -> Result<(), Error> {
+    policy
+        .validate()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
     ensure_dir(vfs, "/run/os", 0o755)
         .await
         .map_err(|e| boot_error("/run/os", e))?;
@@ -806,6 +849,8 @@ pub struct ReleaseKernelBinding {
     /// Optional 96-lowercase-hex SHA-384 of `release.root_template` enforced against UKI
     /// `expected_root_sha384`.
     pub root_template_sha384: Option<String>,
+    /// Verified monotonic `release_seq` extracted from the dual-signed `os.release.v4` manifest.
+    pub release_seq: Option<u64>,
 }
 
 impl ReleaseKernelBinding {
@@ -912,6 +957,7 @@ impl ReleaseKernelBinding {
             kernel_descriptor_sha384,
             initramfs_descriptor_sha384,
             root_template_sha384,
+            release_seq: effective_seq,
         })
     }
 
@@ -1776,7 +1822,7 @@ pub async fn verify_and_stage_extra_sidecars(
                     Some(ref h) => h.clone(),
                     None => {
                         let h = mem
-                            .mkdir(&cred, &root, "cred", 0o700)
+                            .mkdir(&cred, &root, "credentials", 0o700)
                             .await
                             .map_err(Error::from)?
                             .handle;
@@ -1784,7 +1830,7 @@ pub async fn verify_and_stage_extra_sidecars(
                         h
                     }
                 };
-                ("cred", ch, name.to_string(), 0o400)
+                ("credentials", ch, name.to_string(), 0o400)
             } else {
                 ("root", root.clone(), name.to_string(), 0o444)
             };
@@ -6973,6 +7019,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             kernel_descriptor_sha384: image::digest(&uki_raw),
             initramfs_descriptor_sha384: image::digest(b"id"),
             root_template_sha384: Some(r_sha),
+            release_seq: None,
         };
         assert!(binding_ok.verify_descriptor(&uki_raw, &got).is_ok());
         let binding_bad = ReleaseKernelBinding {

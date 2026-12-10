@@ -6844,3 +6844,331 @@ fn r5_h1_two_stage_boot_switch_root_aborts_before_pivot_on_mandatory_ext_and_fst
     assert!(boot.vfs().system_namespace().borrow().is_root_switched());
     assert!(boot.stage1_reclaimed_entries() > 0);
 }
+
+#[test]
+fn phase5_boot_counting_ro_esp_3x_crash_auto_fallback_respects_min_release_seq() {
+    use abi::boot::BlsEntrySource;
+    use abi::boot_ctl::{
+        ActiveBootAttempt, BOOT_ATTEMPT_RUNTIME_PATH, BOOT_STATE_ESP_PATH, BootAttemptStatus,
+        BootBlessAction, BootEntryAttemptRecord, BootStateStore, SECURITY_STATE_ESP_PATH,
+        SECURITY_STATE_RUNTIME_PATH, SecurityStateRecord,
+    };
+
+    let (release, blobs) = synthetic_release();
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let (tick, clk) = fixed_clock(1_736_000_000);
+
+    let vol_uuid = "vol-p5-boot-count".to_string();
+    let make_profile = |mode: BootWriterMode| BootProfile {
+        version: BOOT_PROFILE_VERSION,
+        root: RootSpec::CowFs {
+            volume_uuid: Some(vol_uuid.clone()),
+            writer_mode: mode,
+        },
+        default_user: "root".to_string(),
+        generation: None,
+        recovery: false,
+        pending_provision: false,
+    };
+
+    // 1. First boot seeds root volume + local shared ESP.
+    let mut seed_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p5-seed",
+        BootProfile::default(),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || vol_uuid.clone(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(seed_boot.stage(), BootStage::Stage2);
+
+    // Populate 3 BLS entries (`os-v1.conf` seq 1, `os-v2.conf` seq 2, `os-v3.conf` seq 3 default)
+    // plus out-of-`/var` `security_state` (`min_release_seq = 2`) and initial `boot_state`.
+    let default_linux = abi::boot::BOOT_DEFAULT_KERNEL_PATH;
+    for (fname, title, ver) in [
+        ("os-v1.conf", "OS Release 1 (Below Floor)", "1.0.0"),
+        ("os-v2.conf", "OS Release 2 (Known Good)", "2.0.0"),
+        ("os-v3.conf", "OS Release 3 (Unblessed New)", "3.0.0"),
+    ] {
+        let bls = format!(
+            "title {title}\nversion {ver}\nlinux {default_linux}\noptions root=cowfs:UUID={vol_uuid} rw\n"
+        );
+        vfs::now_or_never(seed_boot.write_file_sudo(
+            &format!("/boot/loader/entries/{fname}"),
+            bls.as_bytes(),
+            0o644,
+        ))
+        .unwrap()
+        .unwrap();
+    }
+    vfs::now_or_never(seed_boot.write_file_sudo(
+        "/boot/loader/loader.conf",
+        b"default os-v3.conf\ntimeout 0\n",
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+
+    let mut initial_boot_state = BootStateStore {
+        next_attempt_id: 10,
+        ..Default::default()
+    };
+    initial_boot_state.entries.insert(
+        "local:os-v1.conf".into(),
+        BootEntryAttemptRecord {
+            qualified_id: "local:os-v1.conf".into(),
+            tries_left: 0,
+            tries_done: 1,
+            status: BootAttemptStatus::Good,
+            release_seq: Some(1),
+            last_attempt_id: 1,
+            last_blessed_attempt_id: Some(1),
+            updated_at_sec: 1_736_000_000,
+        },
+    );
+    initial_boot_state.entries.insert(
+        "local:os-v2.conf".into(),
+        BootEntryAttemptRecord {
+            qualified_id: "local:os-v2.conf".into(),
+            tries_left: 0,
+            tries_done: 1,
+            status: BootAttemptStatus::Good,
+            release_seq: Some(2),
+            last_attempt_id: 2,
+            last_blessed_attempt_id: Some(2),
+            updated_at_sec: 1_736_000_000,
+        },
+    );
+    initial_boot_state.entries.insert(
+        "local:os-v3.conf".into(),
+        BootEntryAttemptRecord {
+            qualified_id: "local:os-v3.conf".into(),
+            tries_left: 3,
+            tries_done: 0,
+            status: BootAttemptStatus::Unblessed,
+            release_seq: Some(3),
+            last_attempt_id: 0,
+            last_blessed_attempt_id: None,
+            updated_at_sec: 1_736_000_000,
+        },
+    );
+    let initial_sec_state = SecurityStateRecord {
+        min_release_seq: 2,
+        ..SecurityStateRecord::default()
+    };
+    vfs::now_or_never(seed_boot.write_file_sudo(
+        BOOT_STATE_ESP_PATH,
+        &serde_json::to_vec_pretty(&initial_boot_state).unwrap(),
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(seed_boot.write_file_sudo(
+        SECURITY_STATE_ESP_PATH,
+        &serde_json::to_vec_pretty(&initial_sec_state).unwrap(),
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(seed_boot.esp_cowfs().unwrap().commit_tx_group())
+        .unwrap()
+        .unwrap();
+
+    // 2. Read-only ESP non-fatal safety: while `seed_boot` still holds the exclusive ESP lock,
+    //    a concurrent boot sees RO ESP (`EBUSY` -> RO fallback). Best-effort ESP write-through of
+    //    `boot-state.json` MUST be non-fatal and Stage 2 MUST boot cleanly with `/run/os/*`!
+    tick.set(1_736_000_050);
+    let ro_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p5-ro-esp",
+        make_profile(BootWriterMode::ForkOnBusy),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(ro_boot.stage(), BootStage::Stage2);
+    assert_eq!(
+        ro_boot.active_boot_entry().unwrap().qualified_id,
+        "local:os-v3.conf"
+    );
+    assert_eq!(
+        ro_boot.boot_ctl().boot_state.entries["local:os-v3.conf"].tries_left,
+        2
+    );
+    let ro_attempt_bytes = vfs::now_or_never(ro_boot.read_file(BOOT_ATTEMPT_RUNTIME_PATH))
+        .unwrap()
+        .expect("/run/os/boot-attempt.json present on RO ESP boot");
+    let ro_attempt: ActiveBootAttempt = serde_json::from_slice(&ro_attempt_bytes).unwrap();
+    assert_eq!(ro_attempt.qualified_id, "local:os-v3.conf");
+    assert_eq!(ro_attempt.source, BlsEntrySource::Local);
+    assert_eq!(
+        ro_boot.locked_boot_policy().and_then(|p| p.attempt_id()),
+        Some(ro_attempt.attempt_id)
+    );
+    drop(ro_boot);
+
+    // Release `seed_boot` cleanly WITHOUT auto-blessing `os-local.conf` over our staged ESP state.
+    seed_boot.set_auto_bless_on_clean_stage2_close(false);
+    vfs::now_or_never(seed_boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(seed_boot);
+
+    // 3. Simulate 3 consecutive unblessed crashes on `os-v3.conf` (tries 3 -> 2 -> 1 -> 0).
+    let mut prev_attempt_id = 0u64;
+    for (crash_idx, expected_tries_left) in [(1u32, 2u32), (2, 1), (3, 0)] {
+        tick.set(1_736_000_100 + u64::from(crash_idx) * 10);
+        let mut crash_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+            &format!("inst-p5-crash-{crash_idx}"),
+            make_profile(BootWriterMode::Exclusive),
+            release.clone(),
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            blobs.clone(),
+            Rc::clone(&clk),
+            || panic!("must not format"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(crash_boot.stage(), BootStage::Stage2);
+        assert_eq!(
+            crash_boot.active_boot_entry().unwrap().qualified_id,
+            "local:os-v3.conf"
+        );
+        assert!(!crash_boot.active_boot_entry().unwrap().fallback_used);
+        let attempt_id = crash_boot
+            .locked_boot_policy()
+            .and_then(|p| p.attempt_id())
+            .expect("attempt_id bound into LockedBootPolicy");
+        assert!(attempt_id > prev_attempt_id, "attempt_id must be strictly monotonic");
+        prev_attempt_id = attempt_id;
+        assert_eq!(
+            crash_boot.boot_ctl().boot_state.entries["local:os-v3.conf"].tries_left,
+            expected_tries_left
+        );
+        // Simulate crash before `boot-complete.target`: disable harness auto-bless!
+        crash_boot.set_auto_bless_on_clean_stage2_close(false);
+        vfs::now_or_never(crash_boot.close_clean_with_prune())
+            .unwrap()
+            .unwrap();
+    }
+
+    // 4. 4th boot: `os-v3.conf` has `tries_left == 0 && status != Good` -> marked `Bad` and
+    //    auto-falls back to `local:os-v2.conf` (`Good`, seq 2 >= floor 2), skipping `os-v1.conf`!
+    tick.set(1_736_000_200);
+    let mut fb_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p5-fallback",
+        make_profile(BootWriterMode::Exclusive),
+        release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(fb_boot.stage(), BootStage::Stage2);
+    let active = fb_boot.active_boot_entry().unwrap();
+    assert_eq!(active.qualified_id, "local:os-v2.conf");
+    assert!(active.fallback_used);
+    assert_eq!(
+        fb_boot.boot_ctl().boot_state.entries["local:os-v3.conf"].status,
+        BootAttemptStatus::Bad
+    );
+    let fb_attempt_id = fb_boot
+        .locked_boot_policy()
+        .and_then(|p| p.attempt_id())
+        .unwrap();
+    assert!(fb_attempt_id > prev_attempt_id);
+
+    // Verify `/run/os/boot-attempt.json` and `/run/os/security-state.json` projections.
+    let fb_attempt_raw = vfs::now_or_never(fb_boot.read_file(BOOT_ATTEMPT_RUNTIME_PATH))
+        .unwrap()
+        .unwrap();
+    let fb_attempt: ActiveBootAttempt = serde_json::from_slice(&fb_attempt_raw).unwrap();
+    assert_eq!(fb_attempt.attempt_id, fb_attempt_id);
+    assert_eq!(fb_attempt.qualified_id, "local:os-v2.conf");
+    assert!(fb_attempt.fallback_used);
+
+    let fb_sec_raw = vfs::now_or_never(fb_boot.read_file(SECURITY_STATE_RUNTIME_PATH))
+        .unwrap()
+        .unwrap();
+    let fb_sec: SecurityStateRecord = serde_json::from_slice(&fb_sec_raw).unwrap();
+    assert_eq!(fb_sec.min_release_seq, 2);
+
+    // Stale `attempt_id` -> `ESTALE`; exact live `attempt_id` -> succeeds!
+    assert_eq!(
+        vfs::now_or_never(fb_boot.bless_boot_attempt(BootBlessAction::Good, Some(prev_attempt_id)))
+            .unwrap()
+            .unwrap_err()
+            .errno,
+        Errno::ESTALE
+    );
+    let blessed = vfs::now_or_never(
+        fb_boot.bless_boot_attempt(BootBlessAction::Good, Some(fb_attempt_id)),
+    )
+    .unwrap()
+    .expect("blessing exact live attempt_id must succeed");
+    assert_eq!(blessed.attempt.status, BootAttemptStatus::Good);
+
+    // 5. Raise out-of-`/var` `min_release_seq` to 5 (above ALL eligible `Good` entries) and
+    //    remove `os-local.conf` so NO eligible entry satisfies the floor -> MUST fail cleanly
+    //    into `Stage1Recovery` with `BootFallbackExhausted`!
+    let strict_sec = SecurityStateRecord {
+        min_release_seq: 5,
+        ..SecurityStateRecord::default()
+    };
+    vfs::now_or_never(fb_boot.write_file_sudo(
+        SECURITY_STATE_ESP_PATH,
+        &serde_json::to_vec_pretty(&strict_sec).unwrap(),
+        0o644,
+    ))
+    .unwrap()
+    .unwrap();
+    vfs::now_or_never(fb_boot.esp_cowfs().unwrap().commit_tx_group())
+        .unwrap()
+        .unwrap();
+    fb_boot.set_auto_bless_on_clean_stage2_close(false);
+    vfs::now_or_never(fb_boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    drop(fb_boot);
+
+    tick.set(1_736_000_300);
+    let exhausted_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-p5-exhausted",
+        make_profile(BootWriterMode::Exclusive),
+        release,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not format"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        exhausted_boot.stage(),
+        BootStage::Stage1Recovery,
+        "when all entries are Bad or below min_release_seq, boot MUST fail closed into Stage1Recovery"
+    );
+    match &exhausted_boot.recovery().unwrap().reason {
+        RecoveryReason::IoError { detail, .. } => {
+            assert!(
+                detail.contains("fallback") || detail.contains("exhausted") || detail.contains("min_release_seq"),
+                "expected BootFallbackExhausted detail, got: {detail}"
+            );
+        }
+        other => panic!("expected BootFallbackExhausted recovery reason, got {other:?}"),
+    }
+}

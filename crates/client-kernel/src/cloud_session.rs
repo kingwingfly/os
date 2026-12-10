@@ -69,6 +69,7 @@ struct KernelBootSecurityOpts {
 
 struct ParsedKernelBootSecurity {
     trust: Option<image::Trust>,
+    trust_raw: Option<Vec<u8>>,
     kernel_raw: Option<Vec<u8>>,
     kernel_sig: Option<Vec<u8>>,
     initramfs_desc_raw: Option<Vec<u8>>,
@@ -88,15 +89,18 @@ impl ParsedKernelBootSecurity {
             })?,
             None => KernelBootSecurityOpts::default(),
         };
-        let trust = match raw_opts
+        let (trust, trust_raw) = match raw_opts
             .trust_json
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(s) => Some(image::Trust::parse(s.as_bytes()).map_err(|e| {
-                Error::because(Errno::EINVAL, format!("invalid trustJson bundle: {e}"))
-            })?),
-            None => None,
+            Some(s) => (
+                Some(image::Trust::parse(s.as_bytes()).map_err(|e| {
+                    Error::because(Errno::EINVAL, format!("invalid trustJson bundle: {e}"))
+                })?),
+                Some(s.as_bytes().to_vec()),
+            ),
+            None => (None, None),
         };
         let release_raw = raw_opts
             .release_json
@@ -156,6 +160,7 @@ impl ParsedKernelBootSecurity {
             .map(String::into_bytes);
         Ok(Self {
             trust,
+            trust_raw,
             kernel_raw,
             kernel_sig,
             initramfs_desc_raw,
@@ -1973,6 +1978,11 @@ impl Kernel {
             },
             "stage1_reclaimed_entries": rt.stage1_reclaimed_entries,
             "stage1_tmpfs_dropped": rt.stage1_fs_weak.strong_count() == 0,
+            "boot_attempt": rt.boot_ctl.boot_state.active_attempt,
+            "security_floor": rt.boot_ctl.security_floor_summary(),
+            "soft_reboot_count": rt.boot_ctl.soft_reboot_count,
+            "factory_reset_pending": rt.boot_ctl.factory_reset_pending,
+            "auto_fallback": rt.boot_ctl.last_auto_fallback,
             "account": st.account.to_creds_json(),
         })
     }
@@ -3985,6 +3995,20 @@ impl Kernel {
         .map_err(|e| fail(Error::from(e)))?;
 
         let state = crate::linux_boot::read_esp_boot_state(&opened.fs, None, false).await;
+        {
+            let mut boot_ctl = std::mem::take(&mut self.vfs_rt.borrow_mut().boot_ctl);
+            crate::boot_ctl::hydrate_boot_ctl_from_esp(
+                &*opened.fs,
+                &mut boot_ctl,
+                security
+                    .trust
+                    .as_ref()
+                    .map(|t| (t, security.trust_raw.as_deref())),
+                now_secs(),
+            )
+            .await;
+            self.vfs_rt.borrow_mut().boot_ctl = boot_ctl;
+        }
         opened
             .fs
             .close_clean()
@@ -3997,6 +4021,15 @@ impl Kernel {
             abi::boot::LoaderTimeout::Seconds(s) if s > 0 => true,
             _ => false,
         };
+        let (boot_attempts, security_floor, auto_fallback) = {
+            let rt = self.vfs_rt.borrow();
+            crate::boot_ctl::stage0_boot_ctl_json_fields(
+                &rt.boot_ctl,
+                &state.selected,
+                &state.entries,
+                security.binding.as_ref().and_then(|b| b.release_seq),
+            )
+        };
         Ok(json!({
             "source": state.source,
             "esp_volume": state.esp_volume,
@@ -4007,6 +4040,9 @@ impl Kernel {
             "oneshot_used": state.oneshot_used,
             "selected": state.selected,
             "should_show_menu": should_show_menu,
+            "boot_attempts": boot_attempts,
+            "security_floor": security_floor,
+            "auto_fallback": auto_fallback,
         })
         .to_string())
     }
@@ -4662,7 +4698,9 @@ impl Kernel {
 
         let (
             state,
+            selected_entry,
             kernel_desc,
+            attempt_selection,
             discovered_sidecars,
             esp_homed_keys_full,
             esp_publisher_pins,
@@ -4721,31 +4759,82 @@ impl Kernel {
                         ));
                     }
                 };
-                let chosen = preset.unwrap_or(&state.selected);
-                if !chosen.source.is_local() {
+                let primary_entry = match preset {
+                    Some(p) => match p.clone().with_source(requested_esp_source.clone()) {
+                        Ok(e) => e,
+                        Err(msg) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::NotBootable,
+                                "Invalid Stage 0 boot entry source qualification.".into(),
+                                Some(msg),
+                                None,
+                                p.id.clone(),
+                            ));
+                        }
+                    },
+                    None => state.selected.clone(),
+                };
+                if !primary_entry.source.is_local() {
                     return Ok(fail_to_stage0(
                         abi::boot::Stage1FailureKind::NotBootable,
                         "Refusing non-local BLS entry against local ESP.".into(),
-                        Some(format!("source={:?}", chosen.source)),
+                        Some(format!("source={:?}", primary_entry.source)),
                         None,
-                        chosen.id.clone(),
+                        primary_entry.id.clone(),
                     ));
                 }
-                let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
+                let explicit_selection =
+                    preset.is_some() || explicit_entry_id.is_some() || state.oneshot_used;
+                let (boot_ctl_after, sel_res) = {
+                    let mut boot_ctl = std::mem::take(&mut self.vfs_rt.borrow_mut().boot_ctl);
+                    crate::boot_ctl::hydrate_boot_ctl_from_esp(
+                        &*esp.fs,
+                        &mut boot_ctl,
+                        security
+                            .trust
+                            .as_ref()
+                            .map(|t| (t, security.trust_raw.as_deref())),
+                        now_secs(),
+                    )
+                    .await;
+                    let res = crate::boot_ctl::select_boot_attempt_with_fallback(
+                        &*esp.fs,
+                        &mut boot_ctl,
+                        &primary_entry,
+                        &state.entries,
+                        &security.policy(),
+                        explicit_selection,
+                        now_secs(),
+                    )
+                    .await;
+                    (boot_ctl, res)
+                };
+                let (boot_state_mirror, sec_state_mirror) = (
+                    boot_ctl_after.boot_state.clone(),
+                    boot_ctl_after.security_state.clone(),
+                );
+                self.vfs_rt.borrow_mut().boot_ctl = boot_ctl_after;
+                crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
                     &esp.fs,
-                    chosen,
-                    &security.policy(),
+                    esp_ro,
+                    &boot_state_mirror,
                 )
-                .await
-                {
-                    Ok(kernel) => kernel,
+                .await;
+                crate::boot_ctl::write_esp_security_state_mirror_best_effort(
+                    &esp.fs,
+                    esp_ro,
+                    &sec_state_mirror,
+                )
+                .await;
+                let (chosen, kernel_desc, attempt_selection) = match sel_res {
+                    Ok(triple) => triple,
                     Err(e) => {
                         return Ok(fail_to_stage0(
                             abi::boot::Stage1FailureKind::NotBootable,
-                            format!("Cannot boot kernel {} ({e:?}).", chosen.kernel_path()),
-                            Some(format!("{e:?}")),
+                            e.to_string(),
+                            Some(format!("{:?}", e.errno)),
                             None,
-                            chosen.id.clone(),
+                            primary_entry.id.clone(),
                         ));
                     }
                 };
@@ -4800,7 +4889,9 @@ impl Kernel {
                     };
                 (
                     state,
+                    chosen,
                     kernel_desc,
+                    attempt_selection,
                     discovered_sidecars,
                     esp_homed_keys_full,
                     esp_publisher_pins,
@@ -4862,37 +4953,69 @@ impl Kernel {
                         ));
                     }
                 };
-                let chosen = preset.unwrap_or(&state.selected);
-                if chosen.source != requested_esp_source {
+                let primary_entry = match preset {
+                    Some(p) => match p.clone().with_source(requested_esp_source.clone()) {
+                        Ok(e) => e,
+                        Err(msg) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::NotBootable,
+                                "Invalid Stage 0 boot entry source qualification.".into(),
+                                Some(msg),
+                                None,
+                                p.id.clone(),
+                            ));
+                        }
+                    },
+                    None => state.selected.clone(),
+                };
+                if primary_entry.source != requested_esp_source {
                     return Ok(fail_to_stage0(
                         abi::boot::Stage1FailureKind::NotBootable,
                         "Selected BLS entry source does not match opened Cloud /boot ESP.".into(),
                         Some(format!(
                             "entry={:?}, esp={requested_esp_source:?}",
-                            chosen.source
+                            primary_entry.source
                         )),
                         None,
-                        chosen.qualified_id.clone(),
+                        primary_entry.qualified_id.clone(),
                     ));
                 }
-                let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel_fs(
-                    &*cloud_esp.backing.fs,
-                    chosen,
-                    &security.policy(),
-                )
-                .await
-                {
-                    Ok(kernel) => kernel,
+                let explicit_selection =
+                    preset.is_some() || explicit_entry_id.is_some() || state.oneshot_used;
+                let (boot_ctl_after, sel_res) = {
+                    let mut boot_ctl = std::mem::take(&mut self.vfs_rt.borrow_mut().boot_ctl);
+                    crate::boot_ctl::hydrate_boot_ctl_from_esp(
+                        &*cloud_esp.backing.fs,
+                        &mut boot_ctl,
+                        security
+                            .trust
+                            .as_ref()
+                            .map(|t| (t, security.trust_raw.as_deref())),
+                        now_secs(),
+                    )
+                    .await;
+                    let res = crate::boot_ctl::select_boot_attempt_with_fallback(
+                        &*cloud_esp.backing.fs,
+                        &mut boot_ctl,
+                        &primary_entry,
+                        &state.entries,
+                        &security.policy(),
+                        explicit_selection,
+                        now_secs(),
+                    )
+                    .await;
+                    (boot_ctl, res)
+                };
+                self.vfs_rt.borrow_mut().boot_ctl = boot_ctl_after;
+                let (chosen, kernel_desc, attempt_selection) = match sel_res {
+                    Ok(triple) => triple,
                     Err(e) => {
                         return Ok(fail_to_stage0(
                             abi::boot::Stage1FailureKind::NotBootable,
-                            format!(
-                                "Cannot verify kernel {} on Cloud /boot ESP {tenant}/{volume_id} ({e:?}).",
-                                chosen.kernel_path()
-                            ),
-                            Some(format!("{e:?}")),
+                            e.to_string(),
+                            Some(format!("{:?}", e.errno)),
                             None,
-                            chosen.qualified_id.clone(),
+                            primary_entry.qualified_id.clone(),
                         ));
                     }
                 };
@@ -4951,7 +5074,9 @@ impl Kernel {
                     };
                 (
                     state,
+                    chosen,
                     kernel_desc,
+                    attempt_selection,
                     discovered_sidecars,
                     esp_homed_keys_full,
                     esp_publisher_pins,
@@ -4960,24 +5085,11 @@ impl Kernel {
                 )
             }
         };
-        let chosen_bls_entry_owned = match preset {
-            Some(p) => match p.clone().with_source(requested_esp_source.clone()) {
-                Ok(e) => e,
-                Err(msg) => {
-                    return Ok(fail_to_stage0(
-                        abi::boot::Stage1FailureKind::NotBootable,
-                        "Invalid Stage 0 boot entry source qualification.".into(),
-                        Some(msg),
-                        None,
-                        p.id.clone(),
-                    ));
-                }
-            },
-            None => state.selected.clone(),
-        };
-        let chosen_bls_entry = &chosen_bls_entry_owned;
-        let chosen_oneshot_used =
-            requested_esp_source.is_local() && preset.is_none() && state.oneshot_used;
+        let chosen_bls_entry = &selected_entry;
+        let chosen_oneshot_used = requested_esp_source.is_local()
+            && preset.is_none()
+            && !attempt_selection.fallback_used
+            && state.oneshot_used;
         let has_cloud_root_hints = boot_opts.is_some_and(|o| {
             o.cloud_image_ref
                 .as_deref()
@@ -5102,7 +5214,11 @@ impl Kernel {
             extra_sidecar_entries,
             homed_signer_pins,
             &effective_cmdline,
-        ) {
+        )
+        .and_then(|p| {
+            p.with_attempt_id(attempt_selection.attempt.attempt_id)
+                .map_err(|msg| Error::because(Errno::EINVAL, msg))
+        }) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(fail_to_stage0(
@@ -5165,6 +5281,31 @@ impl Kernel {
                 None,
                 chosen_bls_entry.id.clone(),
             ));
+        }
+        {
+            let boot_ctl_snap = {
+                let rt = self.vfs_rt.borrow();
+                crate::boot_ctl::BootCtlState {
+                    boot_state: rt.boot_ctl.boot_state.clone(),
+                    security_state: rt.boot_ctl.security_state.clone(),
+                    boot_state_dirty: false,
+                    security_state_dirty: false,
+                    soft_reboot_count: rt.boot_ctl.soft_reboot_count,
+                    factory_reset_pending: rt.boot_ctl.factory_reset_pending,
+                    soft_reboot_plan: None,
+                    pending_soft_reboot_event: None,
+                    last_auto_fallback: None,
+                    committed_trust_raw: None,
+                    #[cfg(test)]
+                    test_remote_reset_transport: None,
+                }
+            };
+            let _ = self
+                .with_page_scope(
+                    false,
+                    crate::boot_ctl::publish_boot_ctl_runtime_files(&vfs, &boot_ctl_snap),
+                )
+                .await;
         }
         if profile.recovery {
             let vol = match &profile.root {
@@ -7524,7 +7665,19 @@ impl Kernel {
                     )
                     .await;
                 active_boot_entry_opt = Some(match published {
-                    Ok((active, unlocked_mappers)) => {
+                    Ok((mut active, unlocked_mappers)) => {
+                        if attempt_selection.fallback_used {
+                            active.fallback_used = true;
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&active) {
+                                let _ = crate::boot_ctl::write_vfs_file_ro(
+                                    &vfs,
+                                    abi::boot::ACTIVE_BOOT_ENTRY_PATH,
+                                    &bytes,
+                                    0o444,
+                                )
+                                .await;
+                            }
+                        }
                         attempt.crypt_mappers = unlocked_mappers;
                         active
                     }
@@ -8129,6 +8282,16 @@ impl Kernel {
             .statat(INIT, StartAnchor::Root, "/run/os/reboot-menu", false)
             .await
             .is_ok();
+        let factory_reset = self.vfs_rt.borrow().boot_ctl.factory_reset_pending
+            || vfs
+                .statat(
+                    INIT,
+                    StartAnchor::Root,
+                    crate::boot_ctl::REBOOT_FACTORY_RESET_PATH,
+                    false,
+                )
+                .await
+                .is_ok();
         let mut shutdown_marker: Option<Value> = None;
         if let Ok(fd) = vfs
             .openat(INIT, StartAnchor::Root, "/run/os/shutdown", 0, 0)
@@ -8235,6 +8398,7 @@ impl Kernel {
             "volume_uuid": outcome.volume_uuid,
             "shutdown": recorded,
             "reboot_menu": reboot_menu,
+            "factory_reset": factory_reset,
         })
         .to_string())
     }
@@ -9325,15 +9489,15 @@ impl Kernel {
                 ));
             }
         };
-        let chosen_bls_entry = preset.unwrap_or(&esp_state.selected).clone();
-        if !chosen_bls_entry.source.is_local() {
+        let primary_bls_entry = preset.unwrap_or(&esp_state.selected).clone();
+        if !primary_bls_entry.source.is_local() {
             return Ok(enter_recovery(
                 &profile,
                 RecoveryReason::IoError {
                     errno: "EINVAL".into(),
                     detail: format!(
                         "selected BLS entry source {:?} does not match local ESP",
-                        chosen_bls_entry.source
+                        primary_bls_entry.source
                     ),
                 },
                 profile_vol_hint,
@@ -9342,29 +9506,68 @@ impl Kernel {
                 None,
             ));
         }
-        let chosen_oneshot_used = preset.is_none() && esp_state.oneshot_used;
-        let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
+        let explicit_selection =
+            preset.is_some() || explicit_entry_id.is_some() || esp_state.oneshot_used;
+        let esp_ro = esp.read_only;
+        let (boot_ctl_after, sel_res) = {
+            let mut boot_ctl = std::mem::take(&mut self.vfs_rt.borrow_mut().boot_ctl);
+            crate::boot_ctl::hydrate_boot_ctl_from_esp(
+                &*esp.fs,
+                &mut boot_ctl,
+                security
+                    .trust
+                    .as_ref()
+                    .map(|t| (t, security.trust_raw.as_deref())),
+                now_secs(),
+            )
+            .await;
+            let res = crate::boot_ctl::select_boot_attempt_with_fallback(
+                &*esp.fs,
+                &mut boot_ctl,
+                &primary_bls_entry,
+                &esp_state.entries,
+                &security.policy(),
+                explicit_selection,
+                now_secs(),
+            )
+            .await;
+            (boot_ctl, res)
+        };
+        let (boot_state_mirror, sec_state_mirror) = (
+            boot_ctl_after.boot_state.clone(),
+            boot_ctl_after.security_state.clone(),
+        );
+        self.vfs_rt.borrow_mut().boot_ctl = boot_ctl_after;
+        crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
             &esp.fs,
-            &chosen_bls_entry,
-            &security.policy(),
+            esp_ro,
+            &boot_state_mirror,
         )
-        .await
-        {
-            Ok(k) => k,
+        .await;
+        crate::boot_ctl::write_esp_security_state_mirror_best_effort(
+            &esp.fs,
+            esp_ro,
+            &sec_state_mirror,
+        )
+        .await;
+        let (chosen_bls_entry, kernel_desc, attempt_selection) = match sel_res {
+            Ok(triple) => triple,
             Err(e) => {
                 return Ok(enter_recovery(
                     &profile,
                     RecoveryReason::IoError {
-                        errno: format!("{e:?}"),
-                        detail: format!("invalid ESP kernel {}: {e:?}", chosen_bls_entry.kernel_path()),
+                        errno: format!("{:?}", e.errno),
+                        detail: e.to_string(),
                     },
                     profile_vol_hint,
                     Vec::new(),
-                    format!("Cannot boot kernel {} on ESP ({e:?}).", chosen_bls_entry.kernel_path()),
+                    e.to_string(),
                     None,
                 ));
             }
         };
+        let chosen_oneshot_used =
+            preset.is_none() && !attempt_selection.fallback_used && esp_state.oneshot_used;
         let standalone_uki_cowtree_pin = match parse_uki_cowtree_root_pin_digest(
             kernel_desc.expected_root_sha384.as_deref(),
             kernel_desc.expected_root_kind.as_deref(),
@@ -9555,7 +9758,11 @@ impl Kernel {
             extra_sidecars,
             homed_signer_pins,
             &effective_cmdline,
-        ) {
+        )
+        .and_then(|p| {
+            p.with_attempt_id(attempt_selection.attempt.attempt_id)
+                .map_err(|msg| Error::because(Errno::EINVAL, msg))
+        }) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(enter_recovery(
@@ -9630,6 +9837,26 @@ impl Kernel {
                 format!("Cannot publish {}: {e}", abi::boot::BOOT_POLICY_PATH),
                 None,
             ));
+        }
+        {
+            let boot_ctl_snap = {
+                let rt = self.vfs_rt.borrow();
+                crate::boot_ctl::BootCtlState {
+                    boot_state: rt.boot_ctl.boot_state.clone(),
+                    security_state: rt.boot_ctl.security_state.clone(),
+                    boot_state_dirty: false,
+                    security_state_dirty: false,
+                    soft_reboot_count: rt.boot_ctl.soft_reboot_count,
+                    factory_reset_pending: rt.boot_ctl.factory_reset_pending,
+                    soft_reboot_plan: None,
+                    pending_soft_reboot_event: None,
+                    last_auto_fallback: None,
+                    committed_trust_raw: None,
+                    #[cfg(test)]
+                    test_remote_reset_transport: None,
+                }
+            };
+            let _ = crate::boot_ctl::publish_boot_ctl_runtime_files(&vfs, &boot_ctl_snap).await;
         }
         // Fail closed on read-only ESP oneshot consumption (`BOOT-R3-P1-03`).
         if chosen_oneshot_used
@@ -10809,7 +11036,19 @@ impl Kernel {
         )
         .await
         {
-            Ok((active, unlocked_mappers)) => {
+            Ok((mut active, unlocked_mappers)) => {
+                if attempt_selection.fallback_used {
+                    active.fallback_used = true;
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&active) {
+                        let _ = crate::boot_ctl::write_vfs_file_ro(
+                            &vfs,
+                            abi::boot::ACTIVE_BOOT_ENTRY_PATH,
+                            &bytes,
+                            0o444,
+                        )
+                        .await;
+                    }
+                }
                 attempt.crypt_mappers = unlocked_mappers;
                 active
             }
