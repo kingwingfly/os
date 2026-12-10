@@ -181,10 +181,14 @@ impl NativeGptImage {
     }
 
     /// Open a strictly bounded [`SliceBlockBacking`] covering only the LBA range of `unique_guid`.
-    pub fn open_partition_slice(
+    ///
+    /// At runtime (`allow_provisioning_ro_attr == false`), requesting a writable slice on either a
+    /// read-only disk handle or a partition with `GPT_ATTR_READ_ONLY` fails closed with `EROFS`.
+    fn open_partition_slice_internal(
         &self,
         unique_guid: &GptGuid,
         read_only: bool,
+        allow_provisioning_ro_attr: bool,
     ) -> Result<SliceBlockBacking<File>, abi::Error> {
         if !read_only && self.read_only {
             return Err(abi::Error::new(Errno::EROFS));
@@ -193,10 +197,29 @@ impl NativeGptImage {
             .disk
             .find_by_unique_guid(unique_guid)
             .ok_or_else(|| abi::Error::new(Errno::ENOENT))?;
-        let effective_ro = read_only || self.read_only || part.is_read_only();
+        let effective_ro =
+            read_only || self.read_only || (!allow_provisioning_ro_attr && part.is_read_only());
+        if !read_only && effective_ro {
+            return Err(abi::Error::because(
+                Errno::EROFS,
+                "partition has GPT_ATTR_READ_ONLY set; open read-only at runtime",
+            ));
+        }
         let file = open_regular_host_file(&self.path, !effective_ro)?;
         SliceBlockBacking::from_partition(file, part, GPT_COWFS_SECTOR_SIZE, effective_ro)
             .map_err(abi::Error::from)
+    }
+
+    /// Open a strictly bounded [`SliceBlockBacking`] covering only the LBA range of `unique_guid`.
+    ///
+    /// Rejects `read_only == false` with `Errno::EROFS` whenever the disk image handle is
+    /// read-only or the partition carries `GPT_ATTR_READ_ONLY`.
+    pub fn open_partition_slice(
+        &self,
+        unique_guid: &GptGuid,
+        read_only: bool,
+    ) -> Result<SliceBlockBacking<File>, abi::Error> {
+        self.open_partition_slice_internal(unique_guid, read_only, false)
     }
 
     /// Apply declarative [`RepartDefinition`] entries (optionally growing the image file first),
@@ -300,7 +323,9 @@ impl NativeGptImage {
             .disk
             .find_by_unique_guid(unique_guid)
             .ok_or_else(|| abi::Error::new(Errno::ENOENT))?;
-        let slice = Rc::new(self.open_partition_slice(unique_guid, false)?);
+        // Provisioning-time format writes to a writable host disk image even when the partition
+        // carries `GPT_ATTR_READ_ONLY` (e.g. immutable `Type=root` / `Type=usr` DPS partitions).
+        let slice = Rc::new(self.open_partition_slice_internal(unique_guid, false, true)?);
         let vol_id = VolumeId(volume_id.to_string());
         let store = Rc::new(
             format_block_store(slice, vol_id.clone())
@@ -350,16 +375,30 @@ impl NativeGptImage {
     }
 
     /// Open an existing `os-cowfs` `BlockStore` inside a GPT partition slice.
+    ///
+    /// Runtime RW opens (`read_only == false`) fail closed with `Errno::EROFS` when the disk image
+    /// handle is read-only or the partition carries `GPT_ATTR_READ_ONLY`.
     pub async fn open_partition_cowfs(
         &self,
         unique_guid: &GptGuid,
         read_only: bool,
         clock: Rc<dyn Fn() -> Timespec>,
     ) -> Result<Rc<GptPartitionCowFs>, abi::Error> {
-        let slice = Rc::new(self.open_partition_slice(unique_guid, read_only)?);
+        let part = self
+            .disk
+            .find_by_unique_guid(unique_guid)
+            .ok_or_else(|| abi::Error::new(Errno::ENOENT))?;
+        let effective_ro = read_only || self.read_only || part.is_read_only();
+        if !read_only && effective_ro {
+            return Err(abi::Error::because(
+                Errno::EROFS,
+                "cannot open read-only GPT image or GPT_ATTR_READ_ONLY partition read-write",
+            ));
+        }
+        let slice = Rc::new(self.open_partition_slice(unique_guid, effective_ro)?);
         let store = Rc::new(open_block_store(slice).await.map_err(abi::Error::from)?);
         let vol_id = store.volume_id();
-        let mode = if read_only || self.read_only {
+        let mode = if effective_ro {
             CowFsOpenMode::ReadOnly
         } else {
             CowFsOpenMode::ReadWrite(WriterMode::Exclusive)
@@ -430,7 +469,9 @@ impl NativeGptImage {
             .disk
             .find_by_unique_guid(unique_guid)
             .ok_or_else(|| abi::Error::new(Errno::ENOENT))?;
-        let slice = Rc::new(self.open_partition_slice(unique_guid, false)?);
+        // Provisioning-time grow writes to a writable host disk image even when the partition
+        // carries `GPT_ATTR_READ_ONLY` (`Type=root` / `Type=usr`).
+        let slice = Rc::new(self.open_partition_slice_internal(unique_guid, false, true)?);
         let store = Rc::new(open_block_store(slice).await.map_err(abi::Error::from)?);
         let old_bytes = store.total_bytes();
         let new_bytes = store
@@ -708,5 +749,206 @@ mod tests {
         assert_eq!(&buf, b"ESP-INTACT-SENTINEL");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gpt_format_and_grow_read_only_root_and_usr_partitions() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let clk: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                    sec: 1_735_025_000,
+                    nsec: 0,
+                });
+                let rcred = Cred::root();
+
+                for (tag, conf_name, ptype_str, ptype, label, marker_name, marker_body) in [
+                    (
+                        "ro-root",
+                        "20-root.conf",
+                        "root",
+                        RepartPartitionType::Root,
+                        "OS-ROOT",
+                        "root-marker.txt",
+                        b"root-ro-attr-survives-grow".as_slice(),
+                    ),
+                    (
+                        "ro-usr",
+                        "20-usr.conf",
+                        "usr",
+                        RepartPartitionType::Usr,
+                        "OS-USR",
+                        "usr-marker.txt",
+                        b"usr-ro-attr-survives-grow".as_slice(),
+                    ),
+                ] {
+                    let (dir, img_path) = temp_img_path(tag);
+                    let disk_guid =
+                        GptGuid::parse("33333333-4444-4555-8666-777777777777").unwrap();
+                    let mut img = NativeGptImage::create(&img_path, 16 * 1024 * 1024, disk_guid)
+                        .expect("create empty GPT image");
+
+                    let esp_def = parse_repart_conf(
+                        Some("10-esp.conf"),
+                        "[Partition]\nType=esp\nLabel=OS-ESP\nSizeMinBytes=4M\nSizeMaxBytes=4M\nWeight=0\n",
+                    )
+                    .unwrap();
+                    let ro_def = parse_repart_conf(
+                        Some(conf_name),
+                        &format!(
+                            "[Partition]\nType={ptype_str}\nLabel={label}\nSizeMinBytes=4M\nWeight=1000\n"
+                        ),
+                    )
+                    .unwrap();
+                    let plan = img
+                        .apply_repart_definitions(&[esp_def, ro_def], None)
+                        .expect("apply repart definitions for RO DPS partition");
+                    assert_eq!(plan.len(), 2);
+                    assert!(
+                        plan[1].partition.is_read_only(),
+                        "{ptype_str} partition must carry GPT_ATTR_READ_ONLY"
+                    );
+                    let part_guid = plan[1].partition.unique_guid;
+
+                    // Runtime RW slice / CowFs open MUST reject GPT_ATTR_READ_ONLY with EROFS!
+                    assert_eq!(
+                        img.open_partition_slice(&part_guid, false)
+                            .err()
+                            .expect("expected EROFS on RW slice open of RO partition")
+                            .errno,
+                        Errno::EROFS
+                    );
+
+                    // Provisioning-time format on a writable disk handle MUST succeed despite
+                    // GPT_ATTR_READ_ONLY, and allow populating initial filesystem contents.
+                    let fs = img
+                        .format_partition_cowfs(
+                            &part_guid,
+                            &format!("gpt-{ptype_str}-vol"),
+                            Some(label),
+                            ptype,
+                            false,
+                            (clk)(),
+                            Rc::clone(&clk),
+                        )
+                        .await
+                        .expect("provisioning format of RO DPS partition must succeed");
+                    assert_eq!(fs.repart_type().await.unwrap().as_deref(), Some(ptype_str));
+                    let initial_size = fs.repart_size_bytes().await.unwrap().unwrap();
+
+                    let mut opts = VfsOpenOptions::new();
+                    opts.write(true).create(true);
+                    let (_ent, open) = fs
+                        .create(&rcred, &fs.root(), marker_name, 0o644, &opts)
+                        .await
+                        .unwrap();
+                    fs.write_at(&open, marker_body, WriteAt::Offset(0))
+                        .await
+                        .unwrap();
+                    fs.release(&open).await.unwrap();
+                    fs.close_clean().await.unwrap();
+                    drop(fs);
+
+                    // Runtime `open_partition_cowfs(..., false, ...)` MUST reject `effective_ro`
+                    // with `EROFS` rather than opening a RW CowFs over a RO slice.
+                    assert_eq!(
+                        img.open_partition_cowfs(&part_guid, false, Rc::clone(&clk))
+                            .await
+                            .err()
+                            .expect("expected EROFS on RW open of RO partition")
+                            .errno,
+                        Errno::EROFS
+                    );
+
+                    // Runtime RO open succeeds and exposes `is_read_only() == true`.
+                    let ro_before = img
+                        .open_partition_cowfs(&part_guid, true, Rc::clone(&clk))
+                        .await
+                        .expect("runtime RO open of formatted RO DPS partition must succeed");
+                    assert!(ro_before.is_read_only());
+                    ro_before.close_clean().await.unwrap();
+                    drop(ro_before);
+
+                    // Provisioning-time grow on a writable disk handle MUST succeed despite
+                    // GPT_ATTR_READ_ONLY and preserve existing payload.
+                    let (old_bytes, new_bytes) = img
+                        .grow_disk_and_partition_cowfs(
+                            24 * 1024 * 1024,
+                            &part_guid,
+                            None,
+                            Rc::clone(&clk),
+                        )
+                        .await
+                        .expect("provisioning grow of RO DPS partition must succeed");
+                    assert_eq!(old_bytes, initial_size);
+                    assert!(new_bytes > old_bytes + 4 * 1024 * 1024);
+
+                    // Read-only disk handle MUST still reject format, grow, and RW open with EROFS!
+                    let mut ro_img =
+                        NativeGptImage::open(&img_path, true).expect("reopen grown GPT image RO");
+                    assert_eq!(
+                        ro_img
+                            .format_partition_cowfs(
+                                &part_guid,
+                                &format!("gpt-{ptype_str}-vol"),
+                                Some(label),
+                                ptype,
+                                false,
+                                (clk)(),
+                                Rc::clone(&clk),
+                            )
+                            .await
+                            .err()
+                            .expect("expected EROFS formatting RO disk handle")
+                            .errno,
+                        Errno::EROFS
+                    );
+                    assert_eq!(
+                        ro_img
+                            .grow_disk_and_partition_cowfs(
+                                32 * 1024 * 1024,
+                                &part_guid,
+                                None,
+                                Rc::clone(&clk),
+                            )
+                            .await
+                            .unwrap_err()
+                            .errno,
+                        Errno::EROFS
+                    );
+                    assert_eq!(
+                        ro_img
+                            .open_partition_cowfs(&part_guid, false, Rc::clone(&clk))
+                            .await
+                            .err()
+                            .expect("expected EROFS opening RO disk handle RW")
+                            .errno,
+                        Errno::EROFS
+                    );
+
+                    // Verify marker payload and updated `trusted.repart.size_bytes` via RO open!
+                    let ro_fs = ro_img
+                        .open_partition_cowfs(&part_guid, true, Rc::clone(&clk))
+                        .await
+                        .expect("reopen grown RO DPS partition read-only");
+                    assert!(ro_fs.is_read_only());
+                    assert_eq!(ro_fs.repart_size_bytes().await.unwrap(), Some(new_bytes));
+                    let ent = ro_fs
+                        .lookup(&rcred, &ro_fs.root(), marker_name)
+                        .await
+                        .unwrap();
+                    let mut ro_opts = VfsOpenOptions::new();
+                    ro_opts.read(true);
+                    let open = ro_fs.open(&rcred, &ent.handle, &ro_opts).await.unwrap();
+                    let mut buf = vec![0u8; marker_body.len() + 8];
+                    let n = ro_fs.read_at(&open, &mut buf, 0).await.unwrap();
+                    assert_eq!(&buf[..n], marker_body);
+                    ro_fs.release(&open).await.unwrap();
+                    ro_fs.close_clean().await.unwrap();
+
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            })
+            .await;
     }
 }

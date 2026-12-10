@@ -1092,8 +1092,50 @@ impl NativeBootCtlController {
         Ok((verified_trust, merged))
     }
 
-    /// Record a freshly allocated soft-reboot attempt in `$STATE/boot-state.json` and mirror to
-    /// writable ESP (best-effort).
+    /// Validate `candidate` and preview the next monotonic `attempt_id` for a staged
+    /// `BOOT_IOC_SOFT_REBOOT_PREPARE` plan WITHOUT mutating `$STATE/boot-state.json`,
+    /// `active_attempt`, or entry try counters.
+    pub fn preview_soft_reboot_attempt_id(
+        &self,
+        candidate: &BootCandidate,
+    ) -> Result<u64, abi::Error> {
+        candidate
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        let disk_store = load_host_boot_state(&self.state_dir)
+            .map_err(|e| abi::Error::because(Errno::EIO, e))?;
+        disk_store
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        if !disk_store.entries.contains_key(&candidate.qualified_id)
+            && disk_store.entries.len() >= abi::boot_ctl::MAX_BOOT_ENTRIES_TRACKED
+        {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!(
+                    "boot state entry limit ({}) reached",
+                    abi::boot_ctl::MAX_BOOT_ENTRIES_TRACKED
+                ),
+            ));
+        }
+        let next_id = self
+            .boot_state
+            .next_attempt_id
+            .max(disk_store.next_attempt_id);
+        if next_id == 0 {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                "next_attempt_id must be >= 1",
+            ));
+        }
+        next_id
+            .checked_add(1)
+            .ok_or_else(|| abi::Error::because(Errno::EINVAL, "next_attempt_id overflow"))?;
+        Ok(next_id)
+    }
+
+    /// Record a freshly allocated soft-reboot attempt in `$STATE/boot-state.json` strictly at
+    /// `BOOT_IOC_SOFT_REBOOT_EXEC` cutover and mirror to writable ESP (best-effort).
     pub async fn record_soft_reboot_attempt(
         &mut self,
         candidate: &BootCandidate,
@@ -1101,7 +1143,11 @@ impl NativeBootCtlController {
         now_sec: u64,
     ) -> Result<ActiveBootAttempt, abi::Error> {
         let cand = candidate.clone();
+        let mem_next = self.boot_state.next_attempt_id;
         let (updated_store, attempt) = update_host_boot_state(&self.state_dir, |store| {
+            if store.next_attempt_id < mem_next {
+                store.next_attempt_id = mem_next;
+            }
             store
                 .record_soft_reboot_attempt(&cand, now_sec)
                 .map_err(|e| abi::Error::because(e.to_errno(), e.to_string()))

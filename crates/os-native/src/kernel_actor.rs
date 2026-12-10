@@ -12007,13 +12007,14 @@ impl KernelActor {
             active_policy.source.clone(),
             release_seq,
         );
-        let attempt = self
+        // Do NOT mutate `$STATE/boot-state.json` during PREPARE; keep the staged plan purely in
+        // memory and commit `record_soft_reboot_attempt` strictly at `BOOT_IOC_SOFT_REBOOT_EXEC`.
+        let attempt_id = self
             .boot_ctl
-            .record_soft_reboot_attempt(&candidate, active_policy.volatile_mode, now_secs())
-            .await?;
+            .preview_soft_reboot_attempt_id(&candidate)?;
 
         let mut new_policy = active_policy.clone();
-        new_policy.attempt_id = Some(attempt.attempt_id);
+        new_policy.attempt_id = Some(attempt_id);
         new_policy.locked_at_stage = "soft-reboot".to_string();
         new_policy
             .validate()
@@ -12039,7 +12040,7 @@ impl KernelActor {
             nextroot_path: nextroot.to_string(),
             target_qualified_id: new_policy.qualified_id.clone(),
             candidate,
-            attempt_id: attempt.attempt_id,
+            attempt_id,
             init_path,
             init_sha384: Some(init_sha384),
             new_policy,
@@ -12321,10 +12322,11 @@ impl KernelActor {
                 initrd_sha384: kdesc.initramfs_sha384.clone(),
                 signature_valid: true,
             };
-            let attempt = self
+            // Do NOT mutate `$STATE/boot-state.json` during PREPARE; keep the staged plan purely
+            // in memory and commit `record_soft_reboot_attempt` strictly at cutover (`EXEC`).
+            let attempt_id = self
                 .boot_ctl
-                .record_soft_reboot_attempt(&candidate, volatile_mode, now_secs())
-                .await?;
+                .preview_soft_reboot_attempt_id(&candidate)?;
 
             let new_policy = abi::boot::LockedBootPolicy {
                 version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
@@ -12341,7 +12343,7 @@ impl KernelActor {
                 volatile_mode,
                 init_path: init_path.clone(),
                 locked_at_stage: "soft-reboot".to_string(),
-                attempt_id: Some(attempt.attempt_id),
+                attempt_id: Some(attempt_id),
                 sysext_selectors,
                 confext_selectors,
                 homed_signer_pins: active_policy.homed_signer_pins.clone(),
@@ -12371,14 +12373,14 @@ impl KernelActor {
                 prepared: true,
                 nextroot_path: nextroot.to_string(),
                 target_qualified_id: qid.clone(),
-                attempt_id: attempt.attempt_id,
+                attempt_id,
                 init_path: init_path.clone(),
             };
             self.boot_ctl.soft_reboot_plan = Some(crate::boot_ctl::NativeSoftRebootPlan {
                 nextroot_path: nextroot.to_string(),
                 target_qualified_id: qid.clone(),
                 candidate,
-                attempt_id: attempt.attempt_id,
+                attempt_id,
                 init_path,
                 init_sha384: Some(init_sha384),
                 new_policy,
@@ -12421,18 +12423,28 @@ impl KernelActor {
     async fn handle_soft_reboot_exec(
         &mut self,
     ) -> Result<abi::boot_ctl::BootSoftRebootExecResp, abi::Error> {
-        let plan = match self.boot_ctl.soft_reboot_plan.take() {
+        let mut plan = match self.boot_ctl.soft_reboot_plan.take() {
             Some(p) => p,
             None => self.prepare_existing_nextroot_plan().await?,
         };
 
-        // Defense-in-depth: re-verify kernel/initrd compatibility against live locked policy.
+        // Defense-in-depth: re-verify kernel/initrd compatibility and mounted `/run/nextroot`
+        // before terminating stray processes or mutating `$STATE/boot-state.json`.
         if let Some(prev) = self.locked_boot_policy() {
             prev.check_soft_reboot_kernel_compat(
                 plan.new_policy.uki_sha384(),
                 plan.new_policy.initrd_sha384(),
             )
             .map_err(|e| abi::Error::because(Errno::EXDEV, e))?;
+        }
+        if !self
+            .is_nextroot_distinct_mountpoint(&plan.nextroot_path)
+            .await?
+        {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!("{} must remain a distinct mounted rootfs", plan.nextroot_path),
+            ));
         }
 
         // 1. Kill and reap ALL stray processes (`pid != 1`).
@@ -12553,8 +12565,22 @@ impl KernelActor {
             let _ = self.homed.load_base_etc_homed_keys(base_etc).await;
         }
 
-        // 6. Replace LockedBootPolicy, increment soft-reboot counter, rewrite `/run/os/*` and
+        // 6. Commit the new soft-reboot attempt into `$STATE/boot-state.json` strictly at cutover,
+        //    replace LockedBootPolicy, increment soft-reboot counter, rewrite `/run/os/*` and
         //    `/proc/cmdline`, and return re-exec plan for in-place PID 1 respawn!
+        let committed_attempt = self
+            .boot_ctl
+            .record_soft_reboot_attempt(
+                &plan.candidate,
+                plan.new_policy.volatile_mode,
+                now_secs(),
+            )
+            .await?;
+        plan.attempt_id = committed_attempt.attempt_id;
+        plan.new_policy.attempt_id = Some(committed_attempt.attempt_id);
+        plan.new_policy
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
         self.replace_boot_policy_for_soft_reboot(plan.new_policy.clone())?;
         self.vfs.set_cmdline(plan.new_policy.effective_cmdline.clone());
         self.boot_volatile_mode = plan.new_policy.volatile_mode;
@@ -23924,6 +23950,315 @@ mod phase5_native_tests {
             assert_eq!(loaded.resolved_path, "/usr/bin/init");
             assert_eq!(loaded.wasm_bytes.as_slice(), next_init_wasm);
             assert!(actor.init_pids.contains(&1));
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_soft_reboot_prepare_without_exec_preserves_live_attempt_and_bless() {
+        let dir = unique_p5_dir("soft-reboot-prepare-no-exec");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, _hs, _ps) = build_p5_actor(&dir, "p5-sr-no-exec").await;
+            let live_uki = os_image::digest(b"live-kernel-h3");
+            let live_initrd = os_image::digest(b"live-initrd-h3");
+
+            // Seed a real unblessed live boot attempt (`attempt_id = 1`, `tries_left = 2`) in
+            // `$STATE/boot-state.json` and lock the matching `LockedBootPolicy`.
+            let cand = BootCandidate {
+                qualified_id: "local:os-local.conf".into(),
+                source: BlsEntrySource::Local,
+                release_seq: Some(1),
+                uki_sha384: live_uki.clone(),
+                initrd_sha384: Some(live_initrd.clone()),
+                signature_valid: true,
+            };
+            let mut store = BootStateStore::new();
+            let sel = store
+                .begin_attempt_or_fallback(
+                    &cand.qualified_id,
+                    std::slice::from_ref(&cand),
+                    1,
+                    1_735_030_000,
+                )
+                .unwrap();
+            assert_eq!(sel.attempt.attempt_id, 1);
+            assert_eq!(store.next_attempt_id, 2);
+            assert_eq!(store.entries["local:os-local.conf"].tries_left, 2);
+            assert_eq!(store.entries["local:os-local.conf"].tries_done, 1);
+            crate::boot_ctl::save_host_boot_state(&dir, &store).unwrap();
+            actor.boot_ctl.boot_state = store;
+
+            let live_policy = LockedBootPolicy {
+                version: LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: "local:os-local.conf".into(),
+                source: BlsEntrySource::Local,
+                entry_id: "os-local.conf".into(),
+                uki_sha384: live_uki.clone(),
+                initrd_sha384: Some(live_initrd.clone()),
+                default_cmdline: None,
+                expected_root_sha384: None,
+                extra_sidecars: Vec::new(),
+                effective_cmdline: "root=cowfs:UUID=auto ro".into(),
+                root_target: RootTarget::CowfsLocal {
+                    volume_uuid: None,
+                    subvol: "@root".into(),
+                    read_only: true,
+                },
+                volatile_mode: false,
+                init_path: "/usr/bin/init".into(),
+                locked_at_stage: "stage1".into(),
+                attempt_id: Some(1),
+                sysext_selectors: Vec::new(),
+                confext_selectors: Vec::new(),
+                homed_signer_pins: Vec::new(),
+            };
+            actor.lock_boot_policy(live_policy).unwrap();
+
+            // Stage `/run/nextroot` as a distinct mountpoint with matching kernel descriptor + init.
+            let rcred = Cred::root();
+            for d in ["/run/os", "/run/nextroot"] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            let nextroot_mem = Rc::new(MemFs::new(
+                FsId("tmpfs:nextroot-h3".into()),
+                73,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(nextroot_mem, FsType::TmpFs)),
+                    None,
+                    "tmpfs:nextroot",
+                    "/run/nextroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            for d in [
+                "/run/nextroot/proc",
+                "/run/nextroot/dev",
+                "/run/nextroot/run",
+                "/run/nextroot/sys",
+                "/run/nextroot/boot",
+                "/run/nextroot/var",
+                "/run/nextroot/home",
+                "/run/nextroot/tmp",
+                "/run/nextroot/etc",
+                "/run/nextroot/usr",
+                "/run/nextroot/usr/bin",
+                "/run/nextroot/usr/lib",
+            ] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/usr/bin/init",
+                b"\0asm\x01\x00\x00\x00next-init-h3",
+                0o755,
+            )
+            .await;
+            let good_kdesc = json!({
+                "abi_version": 1,
+                "kind": "os.wasm.uki",
+                "name": "vmlinuz-os-wasm",
+                "version": "3.0.0-os",
+                "architecture": "wasm32",
+                "wasm_path": "/vmlinuz-os-wasm",
+                "sha384": live_uki,
+                "initramfs": "/initramfs.img",
+                "initramfs_sha384": live_initrd,
+            });
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/usr/lib/os-kernel.json",
+                serde_json::to_vec(&good_kdesc).unwrap().as_slice(),
+                0o444,
+            )
+            .await;
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+            let ctl_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            // 1. Run `BOOT_IOC_SOFT_REBOOT_PREPARE` without `EXEC` (even twice after aborting).
+            let prep1: BootSoftRebootPrepareResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(prep1.prepared);
+            assert_eq!(prep1.attempt_id, 2);
+
+            // Simulate an aborted prepare followed by a second fresh prepare.
+            actor.boot_ctl.soft_reboot_plan = None;
+            let prep2: BootSoftRebootPrepareResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prep2.attempt_id, 2);
+
+            // Persistent `$STATE/boot-state.json`, `BOOT_IOC_STATUS`, and locked policy MUST remain
+            // untouched (live `attempt_id == 1`, zero tries burned!).
+            let persisted = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(persisted.active_attempt.as_ref().unwrap().attempt_id, 1);
+            assert_eq!(
+                persisted.active_attempt.as_ref().unwrap().status,
+                BootAttemptStatus::Unblessed
+            );
+            assert_eq!(persisted.next_attempt_id, 2);
+            assert_eq!(persisted.entries["local:os-local.conf"].tries_left, 2);
+            assert_eq!(persisted.entries["local:os-local.conf"].tries_done, 1);
+            assert_eq!(actor.locked_boot_policy().unwrap().attempt_id, Some(1));
+
+            let status: BootStatusResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_STATUS,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status.active_attempt.as_ref().unwrap().attempt_id, 1);
+            assert_eq!(status.entries["local:os-local.conf"].tries_left, 2);
+
+            // 2. Live `BOOT_IOC_BLESS` on `attempt_id = 1` MUST succeed (NO `ESTALE`!).
+            let blessed: BootBlessResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": 1}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .expect("BOOT_IOC_BLESS on live attempt must succeed after PREPARE without EXEC"),
+            )
+            .unwrap();
+            assert_eq!(blessed.attempt.attempt_id, 1);
+            assert_eq!(blessed.attempt.status, BootAttemptStatus::Good);
+            assert_eq!(blessed.entry.last_blessed_attempt_id, Some(1));
+            assert_eq!(blessed.entry.tries_left, 2);
+
+            let after_bless = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(after_bless.active_attempt.as_ref().unwrap().attempt_id, 1);
+            assert_eq!(
+                after_bless.active_attempt.as_ref().unwrap().status,
+                BootAttemptStatus::Good
+            );
+            assert_eq!(after_bless.next_attempt_id, 2);
+
+            // 3. Committing `BOOT_IOC_SOFT_REBOOT_EXEC` now advances persistent `$STATE/boot-state.json`
+            //    to `attempt_id = 2`, rejecting stale bless `1` (`ESTALE`) and accepting bless `2`.
+            let exec_resp: BootSoftRebootExecResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_EXEC,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .expect("EXEC must commit prepared soft-reboot attempt"),
+            )
+            .unwrap();
+            assert_eq!(exec_resp.attempt_id, 2);
+            assert_eq!(actor.locked_boot_policy().unwrap().attempt_id, Some(2));
+
+            let after_exec = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(after_exec.active_attempt.as_ref().unwrap().attempt_id, 2);
+            assert_eq!(after_exec.next_attempt_id, 3);
+            assert_eq!(after_exec.entries["local:os-local.conf"].tries_done, 2);
+
+            let ctl_fd2 = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd2 + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": 1}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::ESTALE
+            );
+            let blessed2: BootBlessResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd2 + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": 2}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(blessed2.attempt.attempt_id, 2);
+            assert_eq!(blessed2.attempt.status, BootAttemptStatus::Good);
+            actor.vfs.close(1, ctl_fd2).await.unwrap();
         }));
         let _ = fs::remove_dir_all(&dir);
     }

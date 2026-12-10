@@ -151,7 +151,7 @@ async function seedSessionNs(primarySql, uid, expires) {
   return `session.${key}`;
 }
 
-async function mintServiceCred(mf, primarySql, uid, expires, { sudo = false } = {}) {
+async function mintServiceCred(mf, primarySql, uid, expires, { sudo = false, scope = {} } = {}) {
   const sessionToken = randomBytes(32).toString('hex');
   const sessionKey = createHash('sha384').update(sessionToken).digest('base64url');
   await primarySql.exec(
@@ -177,7 +177,7 @@ async function mintServiceCred(mf, primarySql, uid, expires, { sudo = false } = 
     mint_service_cred: {
       instance_id: instanceId,
       host_proof: hostProof,
-      scope: { cloud_fs: true, devices: [], containers: false, relay: false },
+      scope: { cloud_fs: true, devices: [], containers: false, relay: false, ...scope },
       cloud_access: true,
       sudo,
     },
@@ -1127,42 +1127,41 @@ test('Phase 5 (#136): POST /api/volumes/factory-reset purges wraps, keyrings, sn
   const authSql = await mf.unsafeGetDurableObjectStorage(workerName, 'OsAuthority', { name: 'filesystem' });
   const now = Math.floor(Date.now() / 1000);
   const expires = now + 600;
-  const sessionToken = randomBytes(32).toString('hex');
-  const sessionKey = createHash('sha384').update(sessionToken).digest('base64url');
   await authSql.exec(
-    'INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, ?)',
-    sessionKey, 0, expires, expires,
+    "INSERT INTO users(id,name,gid,groups,home,locked,salt,hash) VALUES(1001,'alice',1001,'[1001]','/home/alice',0,'','')",
   );
-  const cookie = `os_session=${sessionToken}`;
-  const instId = `inst-p5-reset-${randomUUID()}`;
-  const hostProof = randomBytes(32).toString('hex');
-  const attachRes = await mf.dispatchFetch(`${ORIGIN}/api/service-auth`, {
-    method: 'POST',
-    headers: { Origin: ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      attach_instance: { instance: { instance: instId, host: 'p5-reset' }, host_proof: hostProof },
-    }),
+  // Seed org `org:acme` (`org-acme` tenant): uid 0 is `owner` (`volume.admin`), while uid 1001
+  // is `member` (`roles/sysroot.writer`, RW volume access without `volume.admin`).
+  await seedNamedCloudfsClaim(authSql, {
+    members: [[0, 'owner'], [1001, 'member']],
   });
-  assert.equal(attachRes.status, 200, await attachRes.text());
 
-  const token = randomBytes(32).toString('hex');
-  const tokenHash = createHash('sha384').update(token).digest('base64url');
-  const placement = JSON.stringify({
-    kind: 'browser',
-    instance_id: instId,
-    cgroup: '/',
-    scope: { cloud_fs: true, volumes: true, volume_ids: [], volumes_ro: false },
-    pin_provenance_v2: true,
+  // Mint credentials properly via POST /api/service-auth so Machine DO registers `service_tokens`.
+  const ownerCred = await mintServiceCred(mf, authSql, 0, expires, {
+    scope: {
+      volumes: true,
+      volume_ids: [],
+      volumes_ro: false,
+      org_id: TEST_ORG_ID,
+    },
   });
-  await authSql.exec(
-    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    tokenHash, `session.${sessionKey}`, 0, 0, 0, '[0]', 18, now, `session.${sessionKey}`, expires, placement,
-  );
+  const memberCred = await mintServiceCred(mf, authSql, 1001, expires, {
+    scope: {
+      volumes: true,
+      volume_ids: [],
+      volumes_ro: false,
+      org_id: TEST_ORG_ID,
+    },
+  });
 
   const volId = 'vol-var-reset';
   const authHeaders = {
-    'X-Process-Token': token,
-    'X-OS-Instance': instId,
+    'X-Process-Token': ownerCred.token,
+    'X-OS-Instance': ownerCred.instanceId,
+  };
+  const memberHeaders = {
+    'X-Process-Token': memberCred.token,
+    'X-OS-Instance': memberCred.instanceId,
   };
 
   // Bootstrap StorageVolume DO via FormatVersion RPC and discover exact tenant ID.
@@ -1174,8 +1173,7 @@ test('Phase 5 (#136): POST /api/volumes/factory-reset purges wraps, keyrings, sn
   );
   assert.equal(fmtRes.status, 200, JSON.stringify(fmtRes));
   const tenant = fmtRes.body?.version?.tenant;
-  assert.equal(typeof tenant, 'string');
-  assert.ok(tenant.length > 0);
+  assert.equal(tenant, `org-${TEST_ORG_SLUG}`);
 
   // Seed encrypted volume head, wraps, keyring, snapshots, pins, receipt, and pack owner.
   const storageSql = await mf.unsafeGetDurableObjectStorage(workerName, 'StorageVolume', {
@@ -1236,16 +1234,30 @@ test('Phase 5 (#136): POST /api/volumes/factory-reset purges wraps, keyrings, sn
   const badConfirm = await edgePostRaw(
     mf,
     '/api/volumes/factory-reset',
-    JSON.stringify({ volume_id: volId, confirm: 'NOPE', force_evict_readers: true }),
+    JSON.stringify({ volume_id: volId, tenant, confirm: 'NOPE', force_evict_readers: true }),
     authHeaders,
   );
   assert.equal(badConfirm.status, 400, badConfirm.text);
+
+  // Unauthorized non-admin caller without an active matching KEM wrap MUST fail closed with 403!
+  const unauthRes = await edgePostRaw(
+    mf,
+    '/api/volumes/factory-reset',
+    JSON.stringify({ volume_id: volId, tenant, confirm: 'FACTORY-RESET', force_evict_readers: true }),
+    memberHeaders,
+  );
+  assert.equal(unauthRes.status, 403, unauthRes.text);
+  const wrapsAfterUnauth = (await storageSql.exec(
+    'SELECT count(*) AS n FROM volume_dek_wraps WHERE volume_id = ?',
+    volId,
+  ))[0].n;
+  assert.equal(wrapsAfterUnauth, 2, 'denied factory-reset must leave volume wraps untouched');
 
   // Active reader pin without force_evict_readers MUST fail with 409 (EBUSY).
   const busyRes = await edgePostRaw(
     mf,
     '/api/volumes/factory-reset',
-    JSON.stringify({ volume_id: volId, confirm: 'FACTORY-RESET', force_evict_readers: false }),
+    JSON.stringify({ volume_id: volId, tenant, confirm: 'FACTORY-RESET', force_evict_readers: false }),
     authHeaders,
   );
   assert.equal(busyRes.status, 409, busyRes.text);
@@ -1304,7 +1316,9 @@ test('Phase 5 (#136): GET /api/cloud/catalog returns feed envelope with OFFLINE_
   const sql = await mf.unsafeGetDurableObjectStorage('p5-catalog-feed-ok', 'OsAuthority', { name: 'filesystem' });
   const now = Math.floor(Date.now() / 1000);
   await seedNamedCloudfsClaim(sql);
-  const cred = await mintServiceCred(mf, sql, 0, now + 600);
+  const cred = await mintServiceCred(mf, sql, 0, now + 600, {
+    scope: { registry_pull: true, volumes: true },
+  });
   const headers = {
     'X-Process-Token': cred.token,
     'X-OS-Instance': cred.instanceId,
@@ -1346,7 +1360,9 @@ test('Phase 5 (#136): GET /api/cloud/catalog returns feed envelope with OFFLINE_
     body: '{"calls":["getcreds"]}',
   });
   const badSql = await mfBad.unsafeGetDurableObjectStorage('p5-catalog-feed-bad-ttl', 'OsAuthority', { name: 'filesystem' });
-  const badCred = await mintServiceCred(mfBad, badSql, 0, now + 600);
+  const badCred = await mintServiceCred(mfBad, badSql, 0, now + 600, {
+    scope: { registry_pull: true },
+  });
   const badRes = await mfBad.dispatchFetch(`${ORIGIN}/api/cloud/catalog`, {
     headers: {
       'X-Process-Token': badCred.token,
