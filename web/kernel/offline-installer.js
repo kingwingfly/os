@@ -119,9 +119,10 @@ const KERNEL_ABI_VERSION = 1;
 const ALLOWED_IMAGE_FEATURES = new Set(['wasi-preview1', 'os-abi-1', 'wasix-fork-v4']);
 const INITRAMFS_DIRS = new Set(['/dev', '/proc', '/run', '/sysroot', '/tmp']);
 const ROOT_TEMPLATE_DIRS = new Set([
-  '/.extra', '/.extra/sysext', '/.extra/confext',
+  '/.extra', '/.extra/sysext', '/.extra/confext', '/.extra/credentials',
   '/boot', '/dev', '/dev/pts', '/mnt', '/mnt/cloud', '/mnt/local', '/mnt/public', '/mnt/shared',
   '/mnt/sysroots', '/opt', '/opt/private', '/proc', '/run', '/srv', '/sys', '/tmp', '/usr', '/usr/lib',
+  '/usr/lib/repart.d', '/usr/lib/sysupdate.d',
 ]);
 const BASE_TOP_LINKS = new Set(['/bin', '/sbin', '/lib', '/lib64']);
 const BASE_MERGE_DIRS = new Set(['/opt', '/etc']);

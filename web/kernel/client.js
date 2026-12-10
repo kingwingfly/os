@@ -441,7 +441,7 @@ self.cloudFactoryResetVolume = async reqJson => {
     'Content-Type': 'application/json',
     'X-OS-Tenant': tenant,
     'X-OS-Volume': volumeId,
-    'X-OS-Instance': kernelId,
+    'X-OS-Instance': typeof req?.instance_id === 'string' && req.instance_id ? req.instance_id : kernelId,
   };
   const token = typeof req?.process_token === 'string' && req.process_token
     ? req.process_token

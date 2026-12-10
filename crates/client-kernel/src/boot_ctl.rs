@@ -2920,8 +2920,15 @@ impl Kernel {
         if let Some(ref s) = explicit_store {
             self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(s));
         }
+        let mut cred = Cred::root();
+        if let Some(cs) = self.state.borrow().cloud_session.as_ref()
+            && !cs.revoked
+            && !cs.page_token.is_empty()
+        {
+            cred.token = Some(cs.page_token.clone());
+        }
         let resp = self
-            .execute_factory_reset_core(None, &Cred::root(), explicit_store, &req)
+            .execute_factory_reset_core(None, &cred, explicit_store, &req)
             .await
             .map_err(fail)?;
         serde_json::to_string(&resp).map_err(|_| fail(Error::from(Errno::EIO)))

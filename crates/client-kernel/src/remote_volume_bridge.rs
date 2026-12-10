@@ -3359,12 +3359,24 @@ pub(crate) async fn factory_reset_remote_volume(
     if let Some(transport) = test_transport {
         return factory_reset_via_transport(&*transport, volume_id, true).await;
     }
+    let transport = BrowserVolumeTransport::derive(
+        state,
+        pid,
+        cred,
+        volume_id,
+        false,
+        Some(tenant.to_string()),
+        RekeySignal::new(),
+    )
+    .await?;
     if let Ok((global, hook)) = crate::cloudfs::installed("cloudFactoryResetVolume") {
         let req_json = serde_json::json!({
             "tenant": tenant,
             "volume_id": volume_id,
             "confirm": abi::boot_ctl::FACTORY_RESET_CONFIRM,
             "force_evict_readers": true,
+            "process_token": transport.auth.token,
+            "instance_id": transport.auth.instance,
         })
         .to_string();
         let promise = hook
@@ -3410,16 +3422,6 @@ pub(crate) async fn factory_reset_remote_volume(
             new_origin_lineage_id,
         });
     }
-    let transport = BrowserVolumeTransport::derive(
-        state,
-        pid,
-        cred,
-        volume_id,
-        false,
-        Some(tenant.to_string()),
-        RekeySignal::new(),
-    )
-    .await?;
     factory_reset_via_transport(&transport, volume_id, true).await
 }
 
