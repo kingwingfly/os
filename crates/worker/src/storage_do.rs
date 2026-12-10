@@ -12795,6 +12795,7 @@ fn rpc_with_fork_policy(
             Ok(Reply::EncryptionMeta(meta))
         }
         Op::RunGc {} => Err(Errno::EACCES.into()),
+        Op::FactoryResetVolume { .. } => Err(Errno::EOPNOTSUPP.into()),
     }
 }
 

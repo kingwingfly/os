@@ -602,6 +602,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 label: None,
                 volume: None,
                 role: None,
+                repart_factory_reset: None,
             };
             self.cowfs_mkfs(&req).await
         })

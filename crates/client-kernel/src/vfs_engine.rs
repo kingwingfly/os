@@ -18257,6 +18257,7 @@ mod l25c_ioctl_validation_tests {
             volatile_mode: false,
             init_path: "/usr/bin/init".to_string(),
             locked_at_stage: "stage1".to_string(),
+            attempt_id: None,
         };
         now_or_never(async {
             // Boot #1: lock `boot_policy`, set `active_boot_entry`, populate `ext_state`.

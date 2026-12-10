@@ -4549,6 +4549,7 @@ mod tests {
             architecture: Some("wasm32".into()),
             size_bytes: Some(raw.len() as u64),
             created_at: Some(now_u64),
+            release_seq: None,
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let sig = os_image::sign_catalog_ddi_v4(&manifest_json, &mldsa_seed, &slh_sk).unwrap();

@@ -9302,6 +9302,7 @@ pub(super) mod tests {
             architecture: Some("wasm32-wasix".into()),
             size_bytes: Some(8192),
             created_at: Some(NOW),
+            release_seq: None,
         };
         let official_manifest_json = serde_json::to_string(&official_manifest).unwrap();
         let official_sig = os_image::sign_catalog_ddi_v4(
@@ -9483,6 +9484,7 @@ pub(super) mod tests {
             architecture: Some("wasm32-wasix".into()),
             size_bytes: Some(16384),
             created_at: Some(NOW),
+            release_seq: None,
         };
         let org_manifest_json = serde_json::to_string(&org_manifest).unwrap();
         let org_transcript =

@@ -142,6 +142,7 @@ fn craft_signed_protected_confext_triad(
         architecture: Some("wasm32".into()),
         size_bytes: Some(raw_bytes.len() as u64),
         created_at: Some(1_700_000_000),
+        release_seq: None,
     };
     manifest
         .validate()

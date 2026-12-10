@@ -3051,6 +3051,7 @@ async fn resolve_native_stage1_esp_with_policy(
             volatile_mode,
             init_path,
             locked_at_stage: "stage1".to_string(),
+            attempt_id: None,
             sysext_selectors,
             confext_selectors,
             homed_signer_pins,
@@ -15525,6 +15526,7 @@ mod phase4_r2_tests {
                     architecture: Some("wasm32".into()),
                     size_bytes: Some(raw.len() as u64),
                     created_at: Some(now_u64),
+                    release_seq: None,
                 };
                 let manifest_json = serde_json::to_vec(&manifest).unwrap();
                 let sig = os_image::sign_catalog_ddi_v4(&manifest_json, &mldsa_seed, &slh_sk).unwrap();
@@ -15722,6 +15724,7 @@ mod phase4_r2_tests {
                 volatile_mode: true,
                 init_path: "/usr/bin/init".into(),
                 locked_at_stage: "stage1".into(),
+                attempt_id: None,
                 sysext_selectors: Vec::new(),
                 confext_selectors: Vec::new(),
                 homed_signer_pins: Vec::new(),
@@ -16484,6 +16487,7 @@ mod phase4_r2_tests {
                     architecture: Some("wasm32".into()),
                     size_bytes: Some(raw.len() as u64),
                     created_at: Some(now_u64),
+                    release_seq: None,
                 };
                 let manifest_json = serde_json::to_vec(&manifest).unwrap();
                 let sig = os_image::sign_catalog_ddi_v4(&manifest_json, &mldsa_seed, &slh_sk).unwrap();
@@ -16654,6 +16658,7 @@ mod phase4_r2_tests {
                 volatile_mode: false,
                 init_path: "/usr/bin/init".into(),
                 locked_at_stage: "stage1".into(),
+                attempt_id: None,
                 sysext_selectors: vec!["20-var-tool".into()],
                 confext_selectors: Vec::new(),
                 homed_signer_pins: Vec::new(),
@@ -17989,6 +17994,7 @@ mod phase4_r2_tests {
                 architecture: Some("wasm32".into()),
                 size_bytes: Some(raw.len() as u64),
                 created_at: Some(now_u64),
+                release_seq: None,
             };
             let man_json = serde_json::to_vec(&manifest).unwrap();
             let sig_json = serde_json::to_vec(
