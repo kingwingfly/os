@@ -49,7 +49,7 @@ use tokio::sync::mpsc;
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
-use vfs::dmcrypt::{DmCryptRegistry, DmNodeManager, is_dm_control_rdev};
+use vfs::dmcrypt::{DmCryptRegistry, DmNodeManager, is_dm_control_rdev, parse_dm_rdev};
 use vfs::gui_headless::HeadlessHostAdapter;
 use vfs::guidev::{GuiDevice, GuiDeviceRegistry};
 use vfs::imagefs::ImageFs;
@@ -10710,7 +10710,8 @@ impl KernelActor {
                 | dm_ioctl::DM_DEV_REMOVE
                 | dm_ioctl::DM_DEV_STATUS
                 | dm_ioctl::DM_LIST_DEVICES
-        ) || stat.rdev.as_deref().is_some_and(is_dm_control_rdev)
+        ) || (stat.rdev.as_deref().is_some_and(is_dm_control_rdev)
+            && request != cowfs_ioctl::COWFS_IOC_MKFS)
         {
             struct DmArgGuard(Value);
             impl Drop for DmArgGuard {
@@ -10816,6 +10817,59 @@ impl KernelActor {
             } else {
                 serde_json::to_vec(&effective_arg).unwrap_or_default()
             };
+            if request == cowfs_ioctl::COWFS_IOC_MKFS
+                && stat
+                    .rdev
+                    .as_deref()
+                    .is_some_and(|r| is_dm_control_rdev(r) || parse_dm_rdev(r).is_some())
+            {
+                let file = match self.vfs.get_file(pid, kfd) {
+                    Ok(f) => f,
+                    Err(e) => return ret_err(e),
+                };
+                if file.access() == vfs::Access::Path {
+                    return ret_err(Errno::EBADF);
+                }
+                if file.is_virtual() {
+                    return ret_err(Errno::ENOTTY);
+                }
+                let cred = match self.vfs.process_cred(pid) {
+                    Ok(c) => c,
+                    Err(e) => return ret_err(e),
+                };
+                let meta = match file.metadata_as(&cred).await {
+                    Ok(m) => m,
+                    Err(e) => return ret_err(e),
+                };
+                if meta.file_type == FileType::CharDevice
+                    && let Some(rdev) = meta.rdev.as_deref()
+                {
+                    if is_dm_control_rdev(rdev) {
+                        if cred.identity.id != 0 {
+                            return ret_err(Errno::EPERM);
+                        }
+                        return ret_err(Errno::ENOTBLK);
+                    }
+                    if let Some(dm_name) = parse_dm_rdev(rdev) {
+                        if cred.identity.id != 0 {
+                            return ret_err(Errno::EPERM);
+                        }
+                        let mkfs_req = match parse_mkfs_req_for_dm(&payload) {
+                            Ok(r) => r,
+                            Err(e) => return ret_err(e),
+                        };
+                        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+                        let now = (self.clock)();
+                        return match mkfs_dm_cowfs(&dm_reg, dm_name, &mkfs_req, now).await {
+                            Ok(info) => match serde_json::to_value(info) {
+                                Ok(val) => ret_ok(val),
+                                Err(_) => ret_err(Errno::EIO),
+                            },
+                            Err(e) => ret_err(e),
+                        };
+                    }
+                }
+            }
             if stat
                 .rdev
                 .as_deref()
@@ -11179,6 +11233,133 @@ async fn close_mounts<T: Clone>(
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+fn parse_mkfs_req_for_dm(raw_payload: &[u8]) -> Result<abi::volume::CowfsMkfsReq, Errno> {
+    if raw_payload.len() > vfs::vblk::VBLK_IOCTL_PAYLOAD_MAX {
+        return Err(Errno::E2BIG);
+    }
+    let req: abi::volume::CowfsMkfsReq = if raw_payload.is_empty() {
+        abi::volume::CowfsMkfsReq::default()
+    } else {
+        serde_json::from_slice(raw_payload).map_err(|_| Errno::EINVAL)?
+    };
+    if let Some(ref lbl) = req.label
+        && (lbl.contains('\0') || lbl.len() > 64)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if let Some(ref vol) = req.volume
+        && (vol.is_empty() || vol.len() > 255 || vol.contains(['/', '\0']))
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(req)
+}
+
+async fn mkfs_dm_cowfs(
+    dm_reg: &Arc<DmCryptRegistry>,
+    dm_name: &str,
+    req: &abi::volume::CowfsMkfsReq,
+    now: Timespec,
+) -> Result<abi::volume::CowfsInfoResp, Errno> {
+    let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, true)?;
+    if dm_dev.mount_count() > 1 {
+        drop(dm_guard);
+        return Err(Errno::EBUSY);
+    }
+    let format_res: Result<abi::volume::CowfsInfoResp, Errno> = async {
+        let block_backing = Rc::new(os_cowfs::DmCryptBlockBacking(Arc::clone(&dm_dev)));
+        let mut sb0_magic = [0u8; 8];
+        let mut sb1_magic = [0u8; 8];
+        let has_magic = dm_dev.data_size() >= os_cowfs::BLOCK_STORE_MIN_BYTES
+            && (dm_dev
+                .read_at(os_cowfs::SUPERBLOCK_SLOT_0_OFFSET, &mut sb0_magic)
+                .await
+                .is_ok_and(|n| n == 8 && sb0_magic == os_cowfs::BLOCK_STORE_MAGIC)
+                || dm_dev
+                    .read_at(os_cowfs::SUPERBLOCK_SLOT_1_OFFSET, &mut sb1_magic)
+                    .await
+                    .is_ok_and(|n| n == 8 && sb1_magic == os_cowfs::BLOCK_STORE_MAGIC));
+
+        let existing = os_cowfs::open_block_store(Rc::clone(&block_backing)).await;
+        if !req.force {
+            match &existing {
+                Ok(_) | Err(Errno::EPROTONOSUPPORT) => return Err(Errno::EEXIST),
+                Err(Errno::ENOSPC) => return Err(Errno::ENOSPC),
+                Err(Errno::EINVAL) => return Err(Errno::EINVAL),
+                Err(_) if has_magic => return Err(Errno::EEXIST),
+                Err(_) => {}
+            }
+        }
+
+        let target_vol = match (&req.volume, &existing) {
+            (Some(explicit), _) => VolumeId(explicit.clone()),
+            (None, Ok(store)) => store.volume_id(),
+            (None, Err(_)) => VolumeId(format!("dm:{dm_name}")),
+        };
+        let head = match existing {
+            Ok(store)
+                if store.volume_id() == target_vol
+                    && store.read_head(&target_vol).await.is_ok() =>
+            {
+                let lease = store
+                    .acquire_writer(&target_vol, WriterMode::Exclusive)
+                    .await?;
+                let (new_head, initial_nodes) = CowFs::<
+                    os_cowfs::BlockStore<os_cowfs::DmCryptBlockBacking>,
+                    os_cowfs::BlockStore<os_cowfs::DmCryptBlockBacking>,
+                >::build_initial_volume_nodes_with_role(
+                    target_vol,
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    req.label.as_deref(),
+                    req.role.map(|r| r.as_str()),
+                )?;
+                store
+                    .reformat_volume_with_lease(lease, &new_head, &initial_nodes)
+                    .await?
+            }
+            _ => {
+                let store = os_cowfs::format_block_store(
+                    Rc::clone(&block_backing),
+                    target_vol.clone(),
+                )
+                .await?;
+                CowFs::format_volume_with_role(
+                    &store,
+                    &store,
+                    target_vol,
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    req.label.as_deref(),
+                    req.role.map(|r| r.as_str()),
+                )
+                .await?
+            }
+        };
+        dm_dev.sync_all().await?;
+        Ok(abi::volume::CowfsInfoResp {
+            snapshot: None,
+            format_version: COWFS_FORMAT_VERSION,
+            volume: head.volume.0,
+            root: cowtree::digest_to_hex(&head.root),
+            incarnation: head.incarnation,
+            fence: head.fence,
+            epoch: head.epoch,
+            writer_model: WriterModel::Local,
+            durability: Durability::TreeCommit,
+            read_only: false,
+            parent_volume: None,
+        })
+    }
+    .await;
+    drop(dm_guard);
+    format_res
 }
 
 #[tokio::test]
@@ -19522,6 +19703,501 @@ mod phase4_r2_tests {
                 b"m19-channel-eof-retry-ok",
                 "R6-M19: channel-EOF teardown must retry once and durably commit dirty detached DmCowFs"
             );
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r8_cowfs_ioc_mkfs_dm_crypt_formats_guards_and_mounts_rw() {
+        let dir = unique_test_dir("r8-dm-mkfs");
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let rcred = Cred::root();
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r8-dm-mkfs".into()),
+                91,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            for d in ["dev", "proc", "sys", "run", "tmp", "mnt", "img"] {
+                root_mem.mkdir(&rcred, &root_mem.root(), d, 0o755).await.unwrap();
+            }
+            let mnt_h = root_mem
+                .lookup(&rcred, &root_mem.root(), "mnt")
+                .await
+                .unwrap()
+                .handle;
+            root_mem.mkdir(&rcred, &mnt_h, "p4var", 0o755).await.unwrap();
+
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                None,
+            )
+            .await;
+
+            let make_luks = |pass: &[u8]| {
+                let mut raw = vec![0u8; 2 * 1024 * 1024];
+                {
+                    let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                    os_luks2::format_to_writer(
+                        &mut cur,
+                        pass,
+                        &os_luks2::FormatOptions {
+                            data_offset: Some(1024 * 1024),
+                            hdr_size: Some(65_536),
+                            kdf: os_luks2::kdf::KdfParams::Pbkdf2 {
+                                hash: "sha512".into(),
+                                iterations: 1_000,
+                            },
+                            ..os_luks2::FormatOptions::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                raw
+            };
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            actor.dev_fs.register_dm_devices().unwrap();
+            dm_reg.attach_devfs(Rc::clone(&actor.dev_fs) as Rc<dyn DmNodeManager>);
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(
+                        Rc::clone(&actor.dev_fs) as Rc<dyn Filesystem>,
+                        FsType::DevTmpFs,
+                    )),
+                    None,
+                    "devtmpfs",
+                    "/dev",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            for (path, mapper, pass, ro) in [
+                ("/img/p4var.img", "p4var", b"p4var-pass".as_slice(), false),
+                ("/img/p4ro.img", "p4ro", b"p4ro-pass".as_slice(), true),
+            ] {
+                let raw = make_luks(pass);
+                write_file_on_vfs(&actor.vfs, path, &raw, 0o600)
+                    .await
+                    .unwrap();
+                let fd = actor
+                    .vfs
+                    .openat(1, StartAnchor::Root, path, abi::O_RDWR, 0)
+                    .await
+                    .unwrap();
+                let backing_file = actor.vfs.get_file(1, fd).unwrap();
+                actor.vfs.close(1, fd).await.unwrap();
+                let unlocked = os_luks2::open_from_reader(
+                    &mut std::io::Cursor::new(raw.as_slice()),
+                    pass,
+                    &os_luks2::kdf::KdfLimits::default(),
+                )
+                .unwrap();
+                dm_reg
+                    .create_mapping_from_unlocked(
+                        &rcred,
+                        backing_file,
+                        mapper.to_string(),
+                        path.to_string(),
+                        unlocked,
+                        ro,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+
+            // 1. `/dev/mapper/control` -> `ENOTBLK` for root.
+            let ctl_kfd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/mapper/control",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let ret = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ctl_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::ENOTBLK);
+            actor.vfs.close(1, ctl_kfd).await.unwrap();
+
+            // 2. `O_PATH` fd -> `EBADF`; non-root -> `EPERM`; read-only dm -> `EROFS`.
+            let path_kfd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    abi::O_PATH | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let ret = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(path_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::EBADF);
+            actor.vfs.close(1, path_kfd).await.unwrap();
+
+            let unpriv_pid = 42u32;
+            let unpriv_cred = Cred {
+                identity: Identity {
+                    id: 1000,
+                    group: 1000,
+                    groups: [1000].into_iter().collect(),
+                },
+                umask: 0o022,
+                token: None,
+            };
+            actor
+                .vfs
+                .spawn_process(
+                    unpriv_pid,
+                    1,
+                    unpriv_cred,
+                    Some(actor.vfs.system_namespace()),
+                    None,
+                    None,
+                )
+                .unwrap();
+            actor
+                .vfs
+                .setattrat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    &SetAttr {
+                        mode: Some(0o644),
+                        ..SetAttr::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            let unpriv_kfd = actor
+                .vfs
+                .openat(
+                    unpriv_pid,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let ret = actor
+                .eval_ioctl(
+                    unpriv_pid,
+                    FdRef::Fd(unpriv_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var"}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::EPERM);
+            actor.vfs.close(unpriv_pid, unpriv_kfd).await.unwrap();
+            actor
+                .vfs
+                .setattrat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    &SetAttr {
+                        mode: Some(0o600),
+                        ..SetAttr::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+
+            let ro_kfd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4ro",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let ret = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ro_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var"}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::EROFS);
+            actor.vfs.close(1, ro_kfd).await.unwrap();
+
+            // 3. Format `/dev/mapper/p4var` with `--role var`, `--label p4-var`.
+            let dm_kfd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var", "label": "p4-var"}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("COWFS_IOC_MKFS on /dev/mapper/p4var must succeed");
+            let info: abi::volume::CowfsInfoResp = serde_json::from_value(val).unwrap();
+            assert_eq!(info.volume, "dm:p4var");
+            assert_eq!(info.format_version, COWFS_FORMAT_VERSION);
+            assert_eq!(info.incarnation, 1);
+            assert_eq!(info.epoch, 0);
+            assert!(!info.read_only);
+            assert_eq!(dm_reg.get_device("p4var").unwrap().mount_count(), 0);
+
+            // 4. Without `--force` -> `EEXIST`.
+            let ret = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var"}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::EEXIST);
+            assert_eq!(dm_reg.get_device("p4var").unwrap().mount_count(), 0);
+
+            // 5. Mount RW via `DmCryptBlockBacking` + `open_block_store` + `CowFs::open`,
+            //    check xattrs + persistence + `EBUSY` while mounted RW & RO.
+            let mount_dm_cowfs = |actor: &KernelActor, ro: bool| {
+                let dm_reg = Arc::clone(&dm_reg);
+                let vfs = actor.vfs.clone();
+                let dm_mounts = Rc::clone(&actor.dm_cowfs_mounts);
+                let detached_dm = Rc::clone(&actor.detached_dm_cowfs_to_close);
+                let clk = Rc::clone(&actor.clock);
+                async move {
+                    let (dm_dev, dm_guard) = dm_reg.acquire_mount("p4var", !ro).unwrap();
+                    let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+                    let store = os_cowfs::open_block_store(blk).await.unwrap();
+                    let vid = store.volume_id();
+                    let mode = if ro {
+                        CowFsOpenMode::ReadOnly
+                    } else {
+                        CowFsOpenMode::ReadWrite(WriterMode::Exclusive)
+                    };
+                    let fs: crate::homed_ctl::DmCowFs = Rc::new(
+                        CowFs::open(
+                            Rc::new(store.clone()),
+                            Rc::new(store),
+                            vid,
+                            mode,
+                            CowFsConfig::local_native(clk),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    let backing = build_dm_cowfs_mount_backing(
+                        &dm_mounts,
+                        &detached_dm,
+                        fs,
+                        ro,
+                        dm_guard,
+                    );
+                    vfs.mount_on_namespace(
+                        &vfs.system_namespace(),
+                        &Cred::root(),
+                        backing,
+                        None,
+                        "/dev/mapper/p4var",
+                        "/mnt/p4var",
+                        MountFlags {
+                            rdonly: ro,
+                            ..MountFlags::default()
+                        },
+                        if ro { mount_flags::MS_RDONLY } else { 0 },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+
+            mount_dm_cowfs(&actor, false).await;
+            assert_eq!(
+                actor
+                    .vfs
+                    .getxattrat(
+                        1,
+                        StartAnchor::Root,
+                        "/mnt/p4var",
+                        abi::volume::XATTR_COWFS_ROLE,
+                        true,
+                    )
+                    .await
+                    .unwrap(),
+                b"var"
+            );
+            assert_eq!(
+                actor
+                    .vfs
+                    .getxattrat(
+                        1,
+                        StartAnchor::Root,
+                        "/mnt/p4var",
+                        "trusted.cowfs.label",
+                        true,
+                    )
+                    .await
+                    .unwrap(),
+                b"p4-var"
+            );
+            let marker_fd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/mnt/p4var/marker",
+                    abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            actor
+                .vfs
+                .write(1, marker_fd, b"stage1-extra-var-unlocked\n")
+                .await
+                .unwrap();
+            actor.vfs.fsync(1, marker_fd).await.unwrap();
+            actor.vfs.close(1, marker_fd).await.unwrap();
+            let ret = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"force": true}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::EBUSY);
+            actor.vfs.umount2(1, "/mnt/p4var", 0).await.unwrap();
+
+            mount_dm_cowfs(&actor, true).await;
+            assert_eq!(
+                read_vfs_file_as_root(&actor.vfs, "/mnt/p4var/marker")
+                    .await
+                    .unwrap(),
+                b"stage1-extra-var-unlocked\n"
+            );
+            let ret = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"force": true}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await;
+            assert_eq!(ret.into_result().unwrap_err().errno, Errno::EBUSY);
+            actor.vfs.umount2(1, "/mnt/p4var", 0).await.unwrap();
+
+            // 6. `--force` reformat -> bumps incarnation to 2, clears previous files, updates label.
+            let val2 = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"force": true, "role": "var", "label": "p4-var-v2"}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("--force reformat must succeed");
+            let info2: abi::volume::CowfsInfoResp = serde_json::from_value(val2).unwrap();
+            assert_eq!(info2.volume, "dm:p4var");
+            assert_eq!(info2.incarnation, 2);
+            actor.vfs.close(1, dm_kfd).await.unwrap();
+
+            mount_dm_cowfs(&actor, false).await;
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(1, StartAnchor::Root, "/mnt/p4var/marker", true)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            assert_eq!(
+                actor
+                    .vfs
+                    .getxattrat(
+                        1,
+                        StartAnchor::Root,
+                        "/mnt/p4var",
+                        "trusted.cowfs.label",
+                        true,
+                    )
+                    .await
+                    .unwrap(),
+                b"p4-var-v2"
+            );
+            actor.vfs.umount2(1, "/mnt/p4var", 0).await.unwrap();
+
+            dm_reg.remove_mapping(&rcred, "p4var").await.unwrap();
+            dm_reg.remove_mapping(&rcred, "p4ro").await.unwrap();
         }));
         let _ = fs::remove_dir_all(&dir);
     }

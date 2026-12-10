@@ -3874,6 +3874,152 @@ fn parse_fsck_req_for_archive_or_loop(
     Ok(req)
 }
 
+fn parse_mkfs_req_for_dm(
+    raw_payload: &[u8],
+) -> std::result::Result<abi::volume::CowfsMkfsReq, abi::Error> {
+    if raw_payload.len() > vfs::vblk::VBLK_IOCTL_PAYLOAD_MAX {
+        return Err(Errno::E2BIG.into());
+    }
+    let req: abi::volume::CowfsMkfsReq = if raw_payload.is_empty() {
+        abi::volume::CowfsMkfsReq::default()
+    } else {
+        serde_json::from_slice(raw_payload).map_err(|_| abi::Error::from(Errno::EINVAL))?
+    };
+    if let Some(ref lbl) = req.label
+        && (lbl.contains('\0') || lbl.len() > 64)
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    if let Some(ref vol) = req.volume
+        && (vol.is_empty() || vol.len() > 255 || vol.contains(['/', '\0']))
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    Ok(req)
+}
+
+async fn mkfs_dm_cowfs(
+    dm_reg: &Arc<DmCryptRegistry>,
+    dm_name: &str,
+    req: &abi::volume::CowfsMkfsReq,
+    now: Timespec,
+) -> std::result::Result<abi::volume::CowfsInfoResp, abi::Error> {
+    let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, true)?;
+    if dm_dev.mount_count() > 1 {
+        drop(dm_guard);
+        return Err(Errno::EBUSY.into());
+    }
+    let format_res: std::result::Result<abi::volume::CowfsInfoResp, Errno> = async {
+        let block_backing = Rc::new(cowfs::block_store::DmCryptBlockBacking(Arc::clone(
+            &dm_dev,
+        )));
+        let mut sb0_magic = [0u8; 8];
+        let mut sb1_magic = [0u8; 8];
+        let has_magic = dm_dev.data_size() >= cowfs::block_store::BLOCK_STORE_MIN_BYTES
+            && (dm_dev
+                .read_at(
+                    cowfs::block_store::SUPERBLOCK_SLOT_0_OFFSET,
+                    &mut sb0_magic,
+                )
+                .await
+                .is_ok_and(|n| n == 8 && sb0_magic == cowfs::block_store::BLOCK_STORE_MAGIC)
+                || dm_dev
+                    .read_at(
+                        cowfs::block_store::SUPERBLOCK_SLOT_1_OFFSET,
+                        &mut sb1_magic,
+                    )
+                    .await
+                    .is_ok_and(|n| n == 8 && sb1_magic == cowfs::block_store::BLOCK_STORE_MAGIC));
+
+        let existing = cowfs::block_store::open_block_store(Rc::clone(&block_backing)).await;
+        if !req.force {
+            match &existing {
+                Ok(_) | Err(Errno::EPROTONOSUPPORT) => return Err(Errno::EEXIST),
+                Err(Errno::ENOSPC) => return Err(Errno::ENOSPC),
+                Err(Errno::EINVAL) => return Err(Errno::EINVAL),
+                Err(_) if has_magic => return Err(Errno::EEXIST),
+                Err(_) => {}
+            }
+        }
+
+        let target_vol = match (&req.volume, &existing) {
+            (Some(explicit), _) => cowtree::VolumeId(explicit.clone()),
+            (None, Ok(store)) => store.volume_id(),
+            (None, Err(_)) => cowtree::VolumeId(format!("dm:{dm_name}")),
+        };
+        let head = match existing {
+            Ok(store)
+                if store.volume_id() == target_vol
+                    && cowtree::HeadStore::read_head(&store, &target_vol)
+                        .await
+                        .is_ok() =>
+            {
+                let lease = cowtree::HeadStore::acquire_writer(
+                    &store,
+                    &target_vol,
+                    cowtree::WriterMode::Exclusive,
+                )
+                .await?;
+                let (new_head, initial_nodes) = cowfs::CowFs::<
+                    cowfs::block_store::BlockStore<cowfs::block_store::DmCryptBlockBacking>,
+                    cowfs::block_store::BlockStore<cowfs::block_store::DmCryptBlockBacking>,
+                >::build_initial_volume_nodes_with_role(
+                    target_vol,
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    req.label.as_deref(),
+                    req.role.map(|r| r.as_str()),
+                )?;
+                cowtree::HeadStore::reformat_volume_with_lease(
+                    &store,
+                    lease,
+                    &new_head,
+                    &initial_nodes,
+                )
+                .await?
+            }
+            _ => {
+                let store = cowfs::block_store::format_block_store(
+                    Rc::clone(&block_backing),
+                    target_vol.clone(),
+                )
+                .await?;
+                cowfs::CowFs::format_volume_with_role(
+                    &store,
+                    &store,
+                    target_vol,
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    req.label.as_deref(),
+                    req.role.map(|r| r.as_str()),
+                )
+                .await?
+            }
+        };
+        dm_dev.sync_all().await?;
+        Ok(abi::volume::CowfsInfoResp {
+            snapshot: None,
+            format_version: cowtree::COWFS_FORMAT_VERSION,
+            volume: head.volume.0,
+            root: cowtree::digest_to_hex(&head.root),
+            incarnation: head.incarnation,
+            fence: head.fence,
+            epoch: head.epoch,
+            writer_model: abi::contract::WriterModel::Local,
+            durability: abi::contract::Durability::TreeCommit,
+            read_only: false,
+            parent_volume: None,
+        })
+    }
+    .await;
+    drop(dm_guard);
+    format_res.map_err(abi::Error::from)
+}
+
 impl Kernel {
     /// Resolve PID 1's executable image (`/usr/bin/init` or Stage 1 `/init`) strictly from the
     /// mounted VFS. Returns `"asset": "/usr/bin/init.wasm"` only when running unsigned dev build
@@ -14933,6 +15079,33 @@ impl Kernel {
                     if request == cowfs_ioctl::COWFS_IOC_MKFS
                         && meta.file_type == FileType::CharDevice
                         && let Some(rdev) = meta.rdev.as_deref()
+                    {
+                        if vfs::dmcrypt::is_dm_control_rdev(rdev) {
+                            if cred.identity.id != 0 {
+                                return Err(Errno::EPERM.into());
+                            }
+                            return Err(Errno::ENOTBLK.into());
+                        }
+                        if let Some(dm_name) = vfs::dmcrypt::parse_dm_rdev(rdev) {
+                            if cred.identity.id != 0 {
+                                return Err(Errno::EPERM.into());
+                            }
+                            let mkfs_req = parse_mkfs_req_for_dm(&raw_payload)?;
+                            let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+                            let info = mkfs_dm_cowfs(
+                                &dm_reg,
+                                dm_name,
+                                &mkfs_req,
+                                crate::cowfs_bridge::now_timespec(),
+                            )
+                            .await?;
+                            return serde_json::to_value(info)
+                                .map_err(|_| abi::Error::from(Errno::EIO));
+                        }
+                    }
+                    if request == cowfs_ioctl::COWFS_IOC_MKFS
+                        && meta.file_type == FileType::CharDevice
+                        && let Some(rdev) = meta.rdev.as_deref()
                         && let Some(vd_name) = vfs::vblk::parse_vblk_rdev(rdev)
                     {
                         if cred.identity.id != 0 {
@@ -19264,6 +19437,449 @@ mod l25c_ioctl_validation_tests {
                     .and_then(|m| m.session_id.as_deref()),
                 Some(sid2.as_str())
             );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r8_cowfs_ioc_mkfs_dm_crypt_formats_guards_and_mounts_rw() {
+        let kernel = Kernel::new("boot-r8-dm-mkfs", "inst-r8-dm-mkfs").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let dm_reg = Arc::clone(&kernel.vfs_rt.borrow().dm_reg);
+        now_or_never(async {
+            let rcred = Cred::root();
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/img", 0o755).await;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/mnt", 0o755).await;
+            let _ = vfs
+                .mkdirat(INIT, StartAnchor::Root, "/mnt/p4var", 0o755)
+                .await;
+
+            // Create two 2 MiB LUKS2 backing files (writable `p4var` + read-only `p4ro`).
+            let make_luks = |pass: &[u8]| {
+                let mut raw = vec![0u8; 2 * 1024 * 1024];
+                {
+                    let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                    os_luks2::format_to_writer(
+                        &mut cur,
+                        pass,
+                        &os_luks2::FormatOptions {
+                            data_offset: Some(1024 * 1024),
+                            hdr_size: Some(65_536),
+                            kdf: os_luks2::kdf::KdfParams::Pbkdf2 {
+                                hash: "sha512".into(),
+                                iterations: 1_000,
+                            },
+                            ..os_luks2::FormatOptions::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                raw
+            };
+            for (path, mapper, pass, ro) in [
+                ("/img/p4var.img", "p4var", b"p4var-pass".as_slice(), false),
+                ("/img/p4ro.img", "p4ro", b"p4ro-pass".as_slice(), true),
+            ] {
+                let raw = make_luks(pass);
+                let fd = vfs
+                    .openat(
+                        INIT,
+                        StartAnchor::Root,
+                        path,
+                        abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                        0o600,
+                    )
+                    .await
+                    .unwrap();
+                vfs.write(INIT, fd, &raw).await.unwrap();
+                let backing_file = vfs.process_fds(INIT).unwrap().borrow().get(fd).unwrap();
+                vfs.close(INIT, fd).await.unwrap();
+                let unlocked = os_luks2::open_from_reader(
+                    &mut std::io::Cursor::new(raw.as_slice()),
+                    pass,
+                    &os_luks2::kdf::KdfLimits::default(),
+                )
+                .unwrap();
+                dm_reg
+                    .create_mapping_from_unlocked(
+                        &rcred,
+                        backing_file,
+                        mapper.to_string(),
+                        path.to_string(),
+                        unlocked,
+                        ro,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let empty_refs: [Option<u32>; 0] = [];
+
+            // 1. `/dev/mapper/control` MUST be rejected with `ENOTBLK` for root.
+            let ctl_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/dev/mapper/control",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    ctl_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::ENOTBLK);
+            vfs.close(INIT, ctl_fd).await.unwrap();
+
+            // 2. Non-root caller MUST fail with `EPERM`, and `O_PATH` fd MUST fail with `EBADF`.
+            let unpriv_pid = 42u32;
+            let unpriv_cred = Cred {
+                identity: Identity {
+                    id: 1000,
+                    group: 1000,
+                    groups: [1000].into_iter().collect(),
+                },
+                umask: 0o022,
+                token: None,
+            };
+            vfs.spawn_process(
+                unpriv_pid,
+                INIT,
+                unpriv_cred,
+                Some(vfs.system_namespace()),
+                None,
+                None,
+            )
+            .unwrap();
+            // Open `/dev/mapper/p4var` as root first, then test `O_PATH` and non-root on `dm:control`.
+            let path_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    abi::O_PATH | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    path_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EBADF);
+            vfs.close(INIT, path_fd).await.unwrap();
+
+            // Temporarily open `/dev/mapper/p4var` inside `unpriv_pid` via `0o644` chmod to verify
+            // kernel ioctl itself enforces `uid == 0` -> `EPERM` even if node perms allow open.
+            vfs.setattrat(
+                INIT,
+                StartAnchor::Root,
+                "/dev/mapper/p4var",
+                &SetAttr {
+                    mode: Some(0o644),
+                    ..SetAttr::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+            let unpriv_fd = vfs
+                .openat(
+                    unpriv_pid,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    unpriv_pid,
+                    false,
+                    unpriv_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var"}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EPERM);
+            vfs.close(unpriv_pid, unpriv_fd).await.unwrap();
+            vfs.setattrat(
+                INIT,
+                StartAnchor::Root,
+                "/dev/mapper/p4var",
+                &SetAttr {
+                    mode: Some(0o600),
+                    ..SetAttr::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+            // 3. Read-only dm-crypt mapping MUST fail with `EROFS`.
+            let ro_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4ro",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    ro_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var"}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EROFS);
+            vfs.close(INIT, ro_fd).await.unwrap();
+
+            // 4. Format `/dev/mapper/p4var` with `--role var` and `--label p4-var` using
+            //    `O_RDONLY | O_NOFOLLOW` (exact flags `mkfs.cowfs` uses!).
+            let dm_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/dev/mapper/p4var",
+                    abi::O_RDONLY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .unwrap();
+            let val = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    dm_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var", "label": "p4-var"}),
+                    &empty_refs,
+                )
+                .await
+                .expect("COWFS_IOC_MKFS on /dev/mapper/p4var must succeed");
+            let info: abi::volume::CowfsInfoResp = serde_json::from_value(val).unwrap();
+            assert_eq!(info.volume, "dm:p4var");
+            assert_eq!(info.format_version, cowtree::COWFS_FORMAT_VERSION);
+            assert_eq!(info.incarnation, 1);
+            assert_eq!(info.epoch, 0);
+            assert!(!info.read_only);
+            assert_eq!(dm_reg.get_device("p4var").unwrap().mount_count(), 0);
+
+            // 5. Re-running without `--force` MUST fail with `EEXIST` and release mount guard.
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    dm_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var"}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EEXIST);
+            assert_eq!(dm_reg.get_device("p4var").unwrap().mount_count(), 0);
+
+            // 6. Mount formatted RW `BlockStore` CowFS, verify role/label xattrs + persistence +
+            //    `EBUSY` guard while mounted RW and RO.
+            kernel
+                .sys_mount_core(
+                    INIT,
+                    Some("/dev/mapper/p4var".into()),
+                    "/mnt/p4var".into(),
+                    Some("cowfs".into()),
+                    0,
+                    None,
+                )
+                .await
+                .expect("mount RW /dev/mapper/p4var must succeed");
+            let role_xattr = vfs
+                .getxattrat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/mnt/p4var",
+                    abi::volume::XATTR_COWFS_ROLE,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(role_xattr, b"var");
+            let label_xattr = vfs
+                .getxattrat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/mnt/p4var",
+                    "trusted.cowfs.label",
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(label_xattr, b"p4-var");
+
+            let marker_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/mnt/p4var/marker",
+                    abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            vfs.write(INIT, marker_fd, b"stage1-extra-var-unlocked\n")
+                .await
+                .unwrap();
+            vfs.fsync(INIT, marker_fd).await.unwrap();
+            vfs.close(INIT, marker_fd).await.unwrap();
+
+            // Active RW mount -> `EBUSY` even with `--force`!
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    dm_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"force": true, "role": "var"}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EBUSY);
+            vfs.umount2(INIT, "/mnt/p4var", 0).await.unwrap();
+
+            // Remount RO, verify persisted file, and verify RO mount STILL returns `EBUSY`!
+            kernel
+                .sys_mount_core(
+                    INIT,
+                    Some("/dev/mapper/p4var".into()),
+                    "/mnt/p4var".into(),
+                    Some("cowfs".into()),
+                    mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .expect("mount RO /dev/mapper/p4var must succeed");
+            let rfd = vfs
+                .openat(INIT, StartAnchor::Root, "/mnt/p4var/marker", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut got = vec![0u8; 64];
+            let n = vfs.read(INIT, rfd, &mut got).await.unwrap();
+            vfs.close(INIT, rfd).await.unwrap();
+            assert_eq!(&got[..n], b"stage1-extra-var-unlocked\n");
+
+            let err = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    dm_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"force": true}),
+                    &empty_refs,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::EBUSY);
+            vfs.umount2(INIT, "/mnt/p4var", 0).await.unwrap();
+
+            // 7. Reformat with `--force` -> bumps incarnation to 2, wipes previous files,
+            //    updates label/role, and supports explicit `volume` override.
+            let val2 = kernel
+                .eval_ioctl(
+                    &vfs,
+                    INIT,
+                    false,
+                    dm_fd,
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"force": true, "role": "var", "label": "p4-var-v2"}),
+                    &empty_refs,
+                )
+                .await
+                .expect("--force reformat must succeed");
+            let info2: abi::volume::CowfsInfoResp = serde_json::from_value(val2).unwrap();
+            assert_eq!(info2.volume, "dm:p4var");
+            assert_eq!(info2.incarnation, 2);
+            vfs.close(INIT, dm_fd).await.unwrap();
+
+            kernel
+                .sys_mount_core(
+                    INIT,
+                    Some("/dev/mapper/p4var".into()),
+                    "/mnt/p4var".into(),
+                    Some("cowfs".into()),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                vfs.statat(INIT, StartAnchor::Root, "/mnt/p4var/marker", true)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            assert_eq!(
+                vfs.getxattrat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/mnt/p4var",
+                    "trusted.cowfs.label",
+                    true,
+                )
+                .await
+                .unwrap(),
+                b"p4-var-v2"
+            );
+            assert_eq!(
+                vfs.getxattrat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/mnt/p4var",
+                    abi::volume::XATTR_COWFS_ROLE,
+                    true,
+                )
+                .await
+                .unwrap(),
+                b"var"
+            );
+            vfs.umount2(INIT, "/mnt/p4var", 0).await.unwrap();
+
+            dm_reg.remove_mapping(&rcred, "p4var").await.unwrap();
+            dm_reg.remove_mapping(&rcred, "p4ro").await.unwrap();
         })
         .expect("future ready");
     }
