@@ -2029,7 +2029,7 @@ pub(crate) fn builtin_app_id_for_verified_service(service: &str) -> Option<&'sta
     }
 }
 
-fn verified_service(
+pub(crate) fn verified_service(
     exec: &Exec,
     trusted_digests: &HashMap<String, String>,
 ) -> Option<&'static str> {

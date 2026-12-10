@@ -2169,6 +2169,11 @@ pub(crate) struct CowfsMountContext {
     pub(crate) pending_close:
         Vec<Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>>,
     pub(crate) remote_mounts: HashMap<usize, crate::remote_volume_bridge::TrackedMount>,
+    #[cfg(test)]
+    pub(crate) test_mem_stores: Option<(
+        Rc<cowtree::memory::MemoryHeadStore>,
+        Rc<cowtree::memory::MemoryPackStore>,
+    )>,
 }
 
 impl CowfsMountContext {
@@ -2800,6 +2805,38 @@ fn register_cowfs_mounter(
                     backing = backing.with_on_release(move || {
                         release_secondary_cowfs_mount(&ctx_rel, &vblk_rel, fs_key);
                     });
+                }
+                return Ok(vfs::MountedFs {
+                    backing: Rc::new(backing),
+                    root,
+                    root_in_fs: "/".to_string(),
+                });
+            }
+
+            #[cfg(test)]
+            if cowfs_ctx.borrow().store.is_none()
+                && let Some((hs, ps)) = cowfs_ctx.borrow().test_mem_stores.clone()
+            {
+                let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+                let cfg = cowfs::CowFsConfig::local_browser(clock)
+                    .with_arena(cowtree::ArenaConfig::fixed_32mib())
+                    .with_subvol(&opts.subvol);
+                let open_mode = if ro {
+                    cowfs::CowFsOpenMode::ReadOnly
+                } else {
+                    cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive)
+                };
+                let fs = Rc::new(
+                    cowfs::CowFs::open(hs, ps, cowtree::VolumeId(volume_id.clone()), open_mode, cfg)
+                        .await?,
+                );
+                let root = fs.root();
+                let dev: Rc<dyn vfs::vblk::VolumeDevice> =
+                    Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                let mut backing = MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
+                    .with_volume_device(dev);
+                if ro {
+                    backing = backing.with_ceilings(true, false);
                 }
                 return Ok(vfs::MountedFs {
                     backing: Rc::new(backing),
@@ -3755,6 +3792,10 @@ impl VfsRuntime {
 
     fn evict_mount_execs(&mut self, mount_id: MountId) {
         self.exec_tickets.retain(|_, v| v.mount_id != mount_id);
+    }
+
+    pub(crate) fn clear_exec_tickets(&mut self) {
+        self.exec_tickets.clear();
     }
 
     fn alloc_tmp_id(&mut self) -> u64 {

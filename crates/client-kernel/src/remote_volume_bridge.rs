@@ -3382,7 +3382,32 @@ pub(crate) async fn factory_reset_remote_volume(
         let promise = hook
             .call1(&global, &JsValue::from_str(&req_json))
             .map_err(|_| Errno::ENOTCONN)?;
-        let val = crate::cloudfs::promised(promise).await?;
+        let js_promise = wasm_bindgen::JsCast::dyn_into::<js_sys::Promise>(promise)
+            .map_err(|_| Errno::EIO)?;
+        let val = wasm_bindgen_futures::JsFuture::from(js_promise)
+            .await
+            .map_err(|js_err| {
+                if let Ok(err_val) = js_sys::Reflect::get(&js_err, &JsValue::from_str("errno"))
+                    && let Some(err_str) = err_val.as_string()
+                    && let Ok(errno) =
+                        serde_json::from_value::<Errno>(serde_json::Value::String(err_str))
+                {
+                    return errno;
+                }
+                if let Ok(st_val) = js_sys::Reflect::get(&js_err, &JsValue::from_str("status"))
+                    && let Some(code) = st_val.as_f64()
+                {
+                    return match code as u16 {
+                        400 => Errno::EINVAL,
+                        401 | 403 => Errno::EACCES,
+                        404 => Errno::ENOENT,
+                        409 => Errno::ESTALE,
+                        423 => Errno::EBUSY,
+                        _ => Errno::EIO,
+                    };
+                }
+                Errno::ENOTCONN
+            })?;
         let text = val.as_string().ok_or(Errno::EIO)?;
         let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| Errno::EIO)?;
         if let Some(err_code) = parsed.get("errno").and_then(|v| v.as_str())

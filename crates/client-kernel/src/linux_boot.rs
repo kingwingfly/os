@@ -970,6 +970,16 @@ impl ReleaseKernelBinding {
         if image::digest(raw_bytes) != self.kernel_descriptor_sha384 {
             return Err(Errno::EACCES);
         }
+        self.verify_fallback_descriptor(desc)
+    }
+
+    /// Enforce UKI/runtime artifact binding (`client_kernel_sha384`, `initramfs_sha384`, and
+    /// optional `root_template_sha384` / cowtree root pin) for a non-primary dual-signed fallback
+    /// entry without pinning the primary release's exact `kernel_descriptor_sha384` (Phase 5 H1).
+    pub fn verify_fallback_descriptor(
+        &self,
+        desc: &abi::boot::WasmKernelDescriptor,
+    ) -> vfs::Result<()> {
         desc.validate_uki_binding(
             &self.client_kernel_sha384,
             &self.initramfs_sha384,
@@ -988,6 +998,15 @@ impl ReleaseKernelBinding {
         if image::digest(raw_bytes) != self.initramfs_descriptor_sha384 {
             return Err(Errno::EACCES);
         }
+        self.verify_fallback_initramfs_descriptor(desc)
+    }
+
+    /// Enforce initramfs image binding (`initramfs_sha384`) for a non-primary dual-signed fallback
+    /// entry without pinning the primary release's exact `initramfs_descriptor_sha384` (Phase 5 H1).
+    pub fn verify_fallback_initramfs_descriptor(
+        &self,
+        desc: &abi::boot::WasmKernelDescriptor,
+    ) -> vfs::Result<()> {
         desc.validate_initramfs_binding(&self.initramfs_sha384)
             .map_err(|_| Errno::EACCES)?;
         Ok(())
@@ -2717,6 +2736,21 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding_fs<F: Filesystem +
     trust: &image::Trust,
     binding: Option<&ReleaseKernelBinding>,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    read_verified_esp_kernel_descriptor_with_binding_mode_fs(esp, linux_path, trust, binding, true)
+        .await
+}
+
+/// Like [`read_verified_esp_kernel_descriptor_with_binding_fs`], scoping exact
+/// `kernel_descriptor_sha384` pinning strictly to `is_primary == true` while verifying dual PQC
+/// signatures + `client_kernel_sha384`/`initramfs_sha384` binding on all fallback entries
+/// (Phase 5 H1).
+pub async fn read_verified_esp_kernel_descriptor_with_binding_mode_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    linux_path: &str,
+    trust: &image::Trust,
+    binding: Option<&ReleaseKernelBinding>,
+    is_primary: bool,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let rel = linux_path
         .strip_prefix("/boot/")
         .or_else(|| linux_path.strip_prefix('/'))
@@ -2740,7 +2774,11 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding_fs<F: Filesystem +
     })?;
     let desc = verify_descriptor(&raw, &sig, trust)?;
     if let Some(b) = binding {
-        b.verify_descriptor(&raw, &desc)?;
+        if is_primary {
+            b.verify_descriptor(&raw, &desc)?;
+        } else {
+            b.verify_fallback_descriptor(&desc)?;
+        }
     }
     Ok(desc)
 }
@@ -2784,6 +2822,26 @@ pub async fn read_verified_esp_initramfs_descriptor_with_binding_fs<F: Filesyste
     trust: &image::Trust,
     binding: Option<&ReleaseKernelBinding>,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    read_verified_esp_initramfs_descriptor_with_binding_mode_fs(
+        esp,
+        initrd_path,
+        trust,
+        binding,
+        true,
+    )
+    .await
+}
+
+/// Like [`read_verified_esp_initramfs_descriptor_with_binding_fs`], scoping exact
+/// `initramfs_descriptor_sha384` pinning strictly to `is_primary == true` while still verifying
+/// dual PQC signatures + `initramfs_sha384` binding on all fallback entries (Phase 5 H1).
+pub async fn read_verified_esp_initramfs_descriptor_with_binding_mode_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    initrd_path: &str,
+    trust: &image::Trust,
+    binding: Option<&ReleaseKernelBinding>,
+    is_primary: bool,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let rel = initrd_path
         .strip_prefix("/boot/")
         .or_else(|| initrd_path.strip_prefix('/'))
@@ -2807,7 +2865,11 @@ pub async fn read_verified_esp_initramfs_descriptor_with_binding_fs<F: Filesyste
     })?;
     let desc = verify_initramfs_descriptor(&raw, &sig, trust)?;
     if let Some(b) = binding {
-        b.verify_initramfs_descriptor(&raw, &desc)?;
+        if is_primary {
+            b.verify_initramfs_descriptor(&raw, &desc)?;
+        } else {
+            b.verify_fallback_initramfs_descriptor(&desc)?;
+        }
     }
     Ok(desc)
 }
@@ -2832,13 +2894,26 @@ pub async fn verify_esp_boot_kernel_fs<F: Filesystem + ?Sized>(
     entry: &BlsEntry,
     policy: &KernelVerificationPolicy<'_>,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    verify_esp_boot_kernel_fs_with_primary(esp, entry, policy, true).await
+}
+
+/// Like [`verify_esp_boot_kernel_fs`], scoping primary-release descriptor-digest pinning strictly
+/// to `is_primary == true` so distinct per-release dual-signed fallback UKIs can verify cleanly
+/// against active trust + `client_kernel_sha384`/`initramfs_sha384` (Phase 5 H1).
+pub async fn verify_esp_boot_kernel_fs_with_primary<F: Filesystem + ?Sized>(
+    esp: &F,
+    entry: &BlsEntry,
+    policy: &KernelVerificationPolicy<'_>,
+    is_primary: bool,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let linux_path = entry.kernel_path();
     if let Some(trust) = policy.trust {
-        let desc = read_verified_esp_kernel_descriptor_with_binding_fs(
+        let desc = read_verified_esp_kernel_descriptor_with_binding_mode_fs(
             esp,
             &linux_path,
             trust,
             policy.binding,
+            is_primary,
         )
         .await?;
         let mut initrd_paths: Vec<String> = entry
@@ -2855,11 +2930,12 @@ pub async fn verify_esp_boot_kernel_fs<F: Filesystem + ?Sized>(
             return Err(Errno::EACCES);
         }
         for initrd_path in &initrd_paths {
-            let initrd_desc = read_verified_esp_initramfs_descriptor_with_binding_fs(
+            let initrd_desc = read_verified_esp_initramfs_descriptor_with_binding_mode_fs(
                 esp,
                 initrd_path,
                 trust,
                 policy.binding,
+                is_primary,
             )
             .await?;
             if let Some(expected_initrd) = desc.initramfs_sha384.as_deref() {
