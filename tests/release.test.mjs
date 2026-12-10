@@ -10433,14 +10433,21 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
     let syncAccountCalls = 0;
     const rpcLog = [];
     const timeline = [];
+    const events = [];
     const activeTimers = new Set();
 
     class MockKernel {
       set_trust() {}
       set_allow_unsigned_oci_dev() {}
-      async boot_vfs() { return JSON.stringify({ ok: true }); }
+      async boot_vfs() {
+        timeline.push('boot_vfs');
+        return JSON.stringify({ ok: true });
+      }
       async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
-      async boot_cowfs_root() { return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-r7' } }); }
+      async boot_cowfs_root() {
+        timeline.push('boot_cowfs_root');
+        return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-r7' } });
+      }
       async init() { return JSON.stringify({ ok: true }); }
       boot_status() { return JSON.stringify({ stage: 'stage2' }); }
       authorize_machine_reboot(boot) {
@@ -10700,6 +10707,9 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
       fetch: async () => new Response(null, { status: 404 }),
       onmessage: null,
       postMessage(msg) {
+        if (msg && msg.type === 'event') {
+          events.push(msg);
+        }
         if (msg && msg.id != null && responses.has(msg.id)) {
           const { resolve, reject } = responses.get(msg.id);
           responses.delete(msg.id);
@@ -10739,6 +10749,7 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
         syncAccountCalls,
         rpcLog,
         timeline,
+        events,
       }),
     };
   }
@@ -11129,14 +11140,17 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
     }
   }
 
-  // 5. R6-M25 & R6-L8: `system_power_action` timeout while PID 1 teardown is still active
+  // 5. R6-M25, R6-L8 & R7-H1: `system_power_action` timeout while PID 1 teardown is still active
   //    MUST keep `pendingPowerAction` and `rootLifecycleInFlight` held until PID 1 finishes,
-  //    and MUST NOT emit any `unhandledRejection` from a floating `.finally()` promise!
+  //    MUST NOT emit any `unhandledRejection` from a floating `.finally()` promise, AND once PID 1
+  //    finally exits cleanly MUST complete the reboot (headless remount OR `system-reboot` broadcast
+  //    when desktop is attached) and release lifecycle locks!
   {
     const unhandled = [];
     const onUnhandled = reason => unhandled.push(reason);
     process.on('unhandledRejection', onUnhandled);
     let finishPid1 = null;
+    let pid1LaunchCount = 0;
     let triggerPowerTimeout = null;
     let failPowerRpc = false;
     const h = await spawnR7Worker({
@@ -11158,6 +11172,7 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
         return { status: 'ok' };
       },
       pid1ExecImpl: async (_argv, opts) => {
+        pid1LaunchCount += 1;
         const done = new Promise(resolve => { finishPid1 = resolve; });
         opts?.onJob?.({
           started: true,
@@ -11171,6 +11186,7 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
       // Wait briefly so launchLocalInit() marks localInitState = 'running' with live localInitJob.
       await new Promise(r => setTimeout(r, 20));
       assert.ok(typeof finishPid1 === 'function', 'PID 1 job must be running');
+      assert.equal(pid1LaunchCount, 1);
 
       // 5a. R6-L8: Rejected power RPC emits ZERO unhandledRejection!
       failPowerRpc = true;
@@ -11181,7 +11197,7 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
       await new Promise(r => setTimeout(r, 20));
       assert.equal(unhandled.length, 0, `R6-L8: rejected system_power_action must emit 0 unhandledRejection, got ${unhandled.length}`);
 
-      // 5b. R6-M25 + R6-L8: Accepted power RPC times out while PID 1 teardown is still active!
+      // 5b. R6-M25 + R6-L8 + R7-H1 (headless): Accepted power RPC times out while PID 1 teardown is still active!
       failPowerRpc = false;
       const powerP = h.rpc('system_power_action', { action: 'reboot' });
       await new Promise(r => setTimeout(r, 20));
@@ -11213,14 +11229,146 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
         'R6-M25: repeated system_power_action must reject EBUSY while timed-out PID 1 teardown is active',
       );
 
-      // Now finish PID 1 cleanly -> launchLocalInit() runs close_clean_root() and releases locks!
+      // Now finish PID 1 cleanly -> R7-H1 headless slow reboot MUST complete remount/reboot,
+      // rotate boot `b-1 -> b-2`, relaunch PID 1, AND release lifecycle locks!
       finishPid1({ status: 0 });
-      await new Promise(r => setTimeout(r, 30));
+      await new Promise(r => setTimeout(r, 40));
+      const postHeadlessStats = h.stats();
+      assert.equal(
+        postHeadlessStats.currentBoot,
+        'b-2',
+        `R7-H1: slow headless reboot must complete remount and rotate boot (${JSON.stringify(postHeadlessStats.timeline)})`,
+      );
+      assert.equal(postHeadlessStats.rebootActionCalls, 1, 'R7-H1: slow headless reboot must invoke machine_init_action(reboot)');
+      assert.ok(
+        postHeadlessStats.timeline.includes('init_reboot:b-1')
+          && postHeadlessStats.timeline.includes('login_reset')
+          && postHeadlessStats.timeline.includes('boot_vfs')
+          && postHeadlessStats.timeline.filter(x => x === 'boot_cowfs_root').length >= 2,
+        `R7-H1: slow headless reboot must remount root and reset login (${JSON.stringify(postHeadlessStats.timeline)})`,
+      );
+      assert.equal(pid1LaunchCount, 2, 'R7-H1: slow headless reboot must relaunch PID 1 after remount');
       const postClose = await h.rpc('close_clean_root', {});
-      assert.equal(postClose.closed, true, 'R6-M25: lifecycle locks must release cleanly once PID 1 teardown completes');
+      assert.equal(postClose.closed, true, 'R6-M25/R7-H1: lifecycle locks must release cleanly once slow headless reboot completes');
       assert.equal(unhandled.length, 0, 'R6-L8: zero unhandledRejection across full power-action timeout lifecycle');
     } finally {
       process.off('unhandledRejection', onUnhandled);
+      finishPid1?.({ status: 0 });
+      h.dispose();
+    }
+  }
+
+  // 5c. R7-H1 (desktopAttached): After POWER_ACTION_TIMEOUT_MS expires and PID 1 later exits cleanly
+  //     with `desktopAttached === true`, `launchLocalInit()` MUST broadcast `system-reboot` (preserving
+  //     `bootMenu`) AND release lifecycle locks; fast-path (`!timedOut`) MUST still resolve directly
+  //     without broadcasting `system-reboot`.
+  {
+    const unhandled = [];
+    const onUnhandled = reason => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    let finishPid1 = null;
+    let triggerPowerTimeout = null;
+    const h = await spawnR7Worker({
+      mountSocketOpImpl: async ({ args }) => {
+        if (args.op === 'create') return { sockId: 82 };
+        if (args.op === 'accept') return { wouldBlock: true };
+        return {};
+      },
+      customSetTimeout: (fn, ms, activeTimers, ...a) => {
+        if (ms === 20_000) {
+          triggerPowerTimeout = () => fn(...a);
+          return 999_002;
+        }
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      pid1ExecImpl: async (_argv, opts) => {
+        const done = new Promise(resolve => { finishPid1 = resolve; });
+        opts?.onJob?.({
+          started: true,
+          pids: [1],
+          signal: () => finishPid1({ status: 0 }),
+        });
+        return done;
+      },
+    });
+    try {
+      await new Promise(r => setTimeout(r, 20));
+      await h.rpc('gui_start_desktop', {});
+
+      const powerP = h.rpc('system_power_action', { action: 'reboot', bootMenu: true });
+      await new Promise(r => setTimeout(r, 20));
+      assert.ok(typeof triggerPowerTimeout === 'function', 'power timeout timer must be armed');
+      triggerPowerTimeout();
+      await assert.rejects(powerP, err => err.errno === 'ETIMEDOUT');
+
+      // Lifecycle locks stay held while PID 1 is still shutting down.
+      await assert.rejects(h.rpc('close_clean_root', {}), err => err.errno === 'EBUSY');
+      await assert.rejects(h.rpc('sync_account', { uid: 60001, gid: 60001 }), err => err.errno === 'EBUSY');
+
+      // PID 1 finally finishes cleanly -> MUST broadcast `system-reboot` with `bootMenu: true` and release locks!
+      finishPid1({ status: 0 });
+      await new Promise(r => setTimeout(r, 30));
+      const rebootEvents = h.stats().events.filter(ev => ev.event === 'system-reboot');
+      assert.equal(rebootEvents.length, 1, `R7-H1: desktopAttached slow reboot must broadcast system-reboot (${JSON.stringify(h.stats().events)})`);
+      assert.equal(rebootEvents[0].value?.clean, true);
+      assert.equal(rebootEvents[0].value?.bootMenu, true);
+      assert.equal(h.stats().rebootActionCalls, 0, 'R7-H1: desktopAttached path reloads tab via system-reboot instead of headless remount');
+      const postClose = await h.rpc('close_clean_root', {});
+      assert.equal(postClose.closed, true, 'R7-H1: lifecycle locks must release after broadcasting system-reboot');
+      const postSync = await h.rpc('sync_account', { uid: 60001, gid: 60001 });
+      assert.equal(postSync.uid, 60001, 'R7-H1: sync_account must succeed after lifecycle locks release');
+      assert.equal(unhandled.length, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      finishPid1?.({ status: 0 });
+      h.dispose();
+    }
+  }
+
+  // 5d. R7-H1 fast-path preservation: When PID 1 exits cleanly BEFORE POWER_ACTION_TIMEOUT_MS,
+  //     `system_power_action` resolves directly, releases locks, and does NOT double-broadcast `system-reboot`.
+  {
+    let finishPid1 = null;
+    const h = await spawnR7Worker({
+      mountSocketOpImpl: async ({ args }) => {
+        if (args.op === 'create') return { sockId: 83 };
+        if (args.op === 'accept') return { wouldBlock: true };
+        return {};
+      },
+      pid1ExecImpl: async (_argv, opts) => {
+        const done = new Promise(resolve => { finishPid1 = resolve; });
+        opts?.onJob?.({
+          started: true,
+          pids: [1],
+          signal: () => finishPid1({ status: 0 }),
+        });
+        return done;
+      },
+    });
+    try {
+      await new Promise(r => setTimeout(r, 20));
+      await h.rpc('gui_start_desktop', {});
+
+      const powerP = h.rpc('system_power_action', { action: 'reboot', bootMenu: false });
+      await new Promise(r => setTimeout(r, 20));
+      finishPid1({ status: 0 });
+      const res = await powerP;
+      assert.equal(res.ok, true);
+      assert.equal(res.action, 'reboot');
+      assert.equal(res.clean, true);
+      assert.equal(res.bootMenu, false);
+      const rebootEvents = h.stats().events.filter(ev => ev.event === 'system-reboot');
+      assert.equal(rebootEvents.length, 0, 'R7-H1 fast-path: non-timedOut reboot must not double-broadcast system-reboot');
+      assert.equal(h.stats().rebootActionCalls, 0);
+      const postClose = await h.rpc('close_clean_root', {});
+      assert.equal(postClose.closed, true, 'R7-H1 fast-path: lifecycle locks must release cleanly');
+    } finally {
       finishPid1?.({ status: 0 });
       h.dispose();
     }

@@ -46,7 +46,7 @@ struct OsMkfsBackend<'a> {
 }
 
 impl OsMkfsBackend<'_> {
-    fn open_device(&self, path: &str, allow_loop: bool) -> io::Result<u32> {
+    fn open_device(&self, path: &str, allow_non_vblk: bool) -> io::Result<u32> {
         let mut reply = (self.batch)(&[abi::Call::Open {
             path: path.to_string(),
             flags: abi::O_RDONLY | abi::O_NOFOLLOW,
@@ -73,10 +73,13 @@ impl OsMkfsBackend<'_> {
         let stat = serde_json::from_value::<abi::Stat>(val["stat"].clone());
         if !stat.is_ok_and(|st| {
             st.is_device()
-                && st
-                    .rdev
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("vblk:") || allow_loop && r.starts_with("loop:"))
+                && st.rdev.as_deref().is_some_and(|r| {
+                    r.starts_with("vblk:")
+                        || (allow_non_vblk
+                            && (r.starts_with("loop:")
+                                || r.strip_prefix("dm:")
+                                    .is_some_and(abi::boot::valid_mapper_name)))
+                })
         }) {
             self.close_fd(fd);
             return Err(errno_io(Errno::ENOTBLK, "not a managed volume device"));
@@ -513,6 +516,96 @@ mod tests {
             assert_eq!(code, 2, "expected usage error for {bad:?}");
             assert!(!errs.is_empty());
             assert!(mock.seen.is_empty());
+        }
+    }
+
+    #[test]
+    fn mkfs_admits_dm_mapper_devices_and_rejects_dm_control() {
+        let ioctl_seen = std::cell::Cell::new(false);
+        let closed = std::cell::Cell::new(false);
+        let dm_batch = |calls: &[abi::Call]| {
+            let response = match calls {
+                [abi::Call::Open { path, flags, .. }] => {
+                    assert_eq!(path, "/dev/mapper/p4var");
+                    assert_ne!(flags & abi::O_NOFOLLOW, 0);
+                    let stat = abi::Stat {
+                        mode: abi::S_IFCHR | 0o600,
+                        rdev: Some("dm:p4var".into()),
+                        ..Default::default()
+                    };
+                    serde_json::json!({ "fd": 41, "stat": stat })
+                }
+                [
+                    abi::Call::Ioctl {
+                        fd: abi::FdRef::Fd(41),
+                        request,
+                        arg,
+                    },
+                ] => {
+                    assert_eq!(*request, cowfs_ioctl::COWFS_IOC_MKFS);
+                    assert_eq!(arg["role"], "var");
+                    ioctl_seen.set(true);
+                    serde_json::to_value(MockMkfs::ok(0).result.unwrap()).unwrap()
+                }
+                [
+                    abi::Call::Close {
+                        fd: abi::FdRef::Fd(41),
+                    },
+                ] => {
+                    closed.set(true);
+                    serde_json::Value::Null
+                }
+                _ => panic!("unexpected dm mkfs syscall: {calls:?}"),
+            };
+            Ok(abi::Results {
+                results: vec![abi::Return::Ok(response)],
+            })
+        };
+        let mut mkfs = OsMkfsBackend { batch: &dm_batch };
+        let req = CowfsMkfsReq {
+            force: false,
+            label: None,
+            volume: None,
+            role: Some(VolumeRole::Var),
+        };
+        mkfs.mkfs("/dev/mapper/p4var", &req).unwrap();
+        assert!(ioctl_seen.get());
+        assert!(closed.get());
+
+        for (path, bad_rdev) in [
+            ("/dev/mapper/control", "dm:control"),
+            ("/dev/mapper/empty", "dm:"),
+        ] {
+            let closed_bad = std::cell::Cell::new(false);
+            let bad_batch = |calls: &[abi::Call]| {
+                let response = match calls {
+                    [abi::Call::Open { .. }] => {
+                        let stat = abi::Stat {
+                            mode: abi::S_IFCHR | 0o600,
+                            rdev: Some(bad_rdev.into()),
+                            ..Default::default()
+                        };
+                        serde_json::json!({ "fd": 42, "stat": stat })
+                    }
+                    [
+                        abi::Call::Close {
+                            fd: abi::FdRef::Fd(42),
+                        },
+                    ] => {
+                        closed_bad.set(true);
+                        serde_json::Value::Null
+                    }
+                    _ => panic!("unexpected syscall for rejected {bad_rdev}: {calls:?}"),
+                };
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(response)],
+                })
+            };
+            let err = OsMkfsBackend { batch: &bad_batch }
+                .mkfs(path, &CowfsMkfsReq::default())
+                .unwrap_err();
+            assert_eq!(os_posix::errno_of(&err), Some(Errno::ENOTBLK));
+            assert!(closed_bad.get(), "must close fd for rejected {bad_rdev}");
         }
     }
 }

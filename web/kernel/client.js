@@ -958,14 +958,22 @@ async function launchLocalInit({ stage1 = false } = {}) {
           desktopActive = false;
           activeDesktopShell = null;
           stopLingeringGuiJobs();
-          if (pendingPowerAction) {
+          let timedOutPowerAction = (() => {
+            if (!pendingPowerAction) return null;
             const p = pendingPowerAction;
             pendingPowerAction = null;
-            p.releaseLifecycle?.();
-            p.resolve({ ok: true, action: 'reboot', clean: true, bootMenu, closed });
+            if (!p.timedOut) {
+              p.releaseLifecycle?.();
+              p.resolve({ ok: true, action: 'reboot', clean: true, bootMenu, closed });
+              return false;
+            }
+            return p;
+          })();
+          if (timedOutPowerAction === false) {
             return;
           }
           if (desktopAttached && ports.size > 0) {
+            timedOutPowerAction?.releaseLifecycle?.();
             broadcast({ v: VERSION, type: 'event', event: 'system-reboot', value: { clean: true, bootMenu } });
             return;
           }
@@ -1017,7 +1025,10 @@ async function launchLocalInit({ stage1 = false } = {}) {
             localInitError = `reboot after clean close failed: ${rbErr?.message ?? String(rbErr)}`;
             localInitState = 'failed';
             broadcastInitStatus();
+          } finally {
+            timedOutPowerAction?.releaseLifecycle?.();
           }
+          return;
         }
         if (pendingPowerAction) {
           rejectPendingPowerAction({
@@ -5608,7 +5619,7 @@ async function dispatch(message, host, tab, internal = false) {
       return { ok: true };
     }
     case 'boot_cowfs_root': {
-      if (machineRebootInFlight || pendingPowerAction) {
+      if (machineRebootInFlight || pendingPowerAction || rootLifecycleInFlight > 0) {
         throw { errno: 'EBUSY', detail: 'Machine reboot or power transition is in progress.' };
       }
       rootLifecycleInFlight++;
@@ -5634,7 +5645,7 @@ async function dispatch(message, host, tab, internal = false) {
       }
     }
     case 'close_clean_root': {
-      if (machineRebootInFlight || pendingPowerAction) {
+      if (machineRebootInFlight || pendingPowerAction || rootLifecycleInFlight > 0) {
         throw { errno: 'EBUSY', detail: 'Machine reboot or power transition is in progress.' };
       }
       rootLifecycleInFlight++;
