@@ -1132,20 +1132,32 @@ mod helpers {
         Ok(())
     }
 
-    fn set_system_dir_0755(path: &str) -> io::Result<()> {
+    pub(super) fn set_system_dir_0755(path: &str) -> io::Result<()> {
         #[cfg(target_os = "wasi")]
         {
             set_system_dir_0755_with_batch(path, os_posix::batch)
         }
         #[cfg(all(unix, not(target_os = "wasi")))]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
             let meta = fs::symlink_metadata(path)?;
             if !meta.file_type().is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "system enablement parent path is not a directory",
                 ));
+            }
+            if meta.uid() != 0 || meta.gid() != 0 {
+                lchown(path, Some(0), Some(0)).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{path} must be owned by 0:0 (actual {}:{}); chown failed: {e}",
+                            meta.uid(),
+                            meta.gid()
+                        ),
+                    )
+                })?;
             }
             if (meta.permissions().mode() & 0o7777) != 0o755 {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -4798,12 +4810,29 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         ));
         let nested = base.join("var/lib/os/services");
         let enabled_file = nested.join(".enabled.json");
-        ensure_enabled_parent_dir(&nested, true).unwrap();
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "wasi")))]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o755);
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::fs::create_dir_all(&base).unwrap();
+            let running_as_root = std::fs::symlink_metadata(&base).unwrap().uid() == 0;
+            if running_as_root {
+                ensure_enabled_parent_dir(&nested, true).unwrap();
+                let meta = std::fs::symlink_metadata(&nested).unwrap();
+                assert_eq!(meta.uid(), 0);
+                assert_eq!(meta.gid(), 0);
+                assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+            } else {
+                // `R6-L9`: Non-WASI Unix `set_system_dir_0755` rejects non-root-owned system dirs
+                // cleanly with `PermissionDenied` when unable to `lchown` to `0:0`.
+                let err = ensure_enabled_parent_dir(&nested, true)
+                    .expect_err("non-root system enablement dir must fail PermissionDenied");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                ensure_enabled_parent_dir(&nested, false).unwrap();
+            }
+        }
+        #[cfg(not(all(unix, not(target_os = "wasi"))))]
+        {
+            ensure_enabled_parent_dir(&nested, true).unwrap();
         }
         save_enabled_override(&enabled_file, "netd.service", false).unwrap();
         let loaded = read_enabled_overrides(&enabled_file).unwrap();
@@ -5862,5 +5891,64 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         assert!(!gate_direct.boot_healthy_published);
         assert!(gate_direct.retry_publish_if_pending(&failed, &manager, || Ok(())));
         assert!(gate_direct.boot_healthy_published);
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi")))]
+    #[test]
+    fn r6_l9_non_wasi_unix_set_system_dir_0755_enforces_root_ownership() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!(
+            "os-init-r6-l9-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dir_0755 = base.join("svc-0755");
+        let dir_0777 = base.join("svc-0777");
+        let link_path = base.join("svc-link");
+        std::fs::create_dir_all(&dir_0755).unwrap();
+        std::fs::create_dir_all(&dir_0777).unwrap();
+        std::fs::set_permissions(&dir_0755, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&dir_0777, std::fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&dir_0755, &link_path).unwrap();
+
+        // Symlink must ALWAYS be rejected with PermissionDenied.
+        let sym_err = set_system_dir_0755(link_path.to_str().unwrap())
+            .expect_err("symlink must be rejected by set_system_dir_0755");
+        assert_eq!(sym_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let meta_0755 = std::fs::symlink_metadata(&dir_0755).unwrap();
+        if meta_0755.uid() != 0 || meta_0755.gid() != 0 {
+            // Unprivileged caller: non-root `0o755` dir MUST fail PermissionDenied instead of
+            // returning `Ok(())` and leaving a foreign-owned directory unrepaired!
+            let err_0755 = set_system_dir_0755(dir_0755.to_str().unwrap())
+                .expect_err("R6-L9: foreign-owned 0755 dir must fail PermissionDenied when unable to chown");
+            assert_eq!(err_0755.kind(), std::io::ErrorKind::PermissionDenied);
+
+            let err_0777 = set_system_dir_0755(dir_0777.to_str().unwrap())
+                .expect_err("R6-L9: foreign-owned 0777 dir must fail PermissionDenied when unable to chown");
+            assert_eq!(err_0777.kind(), std::io::ErrorKind::PermissionDenied);
+        } else {
+            // Privileged root caller: `set_system_dir_0755` repairs mode to 0755 and keeps 0:0.
+            set_system_dir_0755(dir_0755.to_str().unwrap()).unwrap();
+            set_system_dir_0755(dir_0777.to_str().unwrap()).unwrap();
+            let repaired = std::fs::symlink_metadata(&dir_0777).unwrap();
+            assert_eq!(repaired.uid(), 0);
+            assert_eq!(repaired.gid(), 0);
+            assert_eq!(repaired.permissions().mode() & 0o7777, 0o755);
+        }
+
+        // An already `0:0 0o755` directory (e.g., `/`) succeeds with zero mutating syscalls.
+        if let Ok(root_meta) = std::fs::symlink_metadata("/")
+            && root_meta.file_type().is_dir()
+            && root_meta.uid() == 0
+            && root_meta.gid() == 0
+            && (root_meta.permissions().mode() & 0o7777) == 0o755
+        {
+            set_system_dir_0755("/").expect("already 0:0 0755 root dir must return Ok(())");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

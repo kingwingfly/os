@@ -5118,7 +5118,9 @@ impl KernelActor {
         {
             Ok(img) => img,
             Err(e) => {
-                let _ = actor.close_all_cowfs_clean().await;
+                if let Err(ce) = actor.close_all_cowfs_clean_with_retry().await {
+                    eprintln!("os-native: boot_host rollback storage close failed: {ce}");
+                }
                 return Err(format!("load Stage 1 /init: {e:?}"));
             }
         };
@@ -5369,8 +5371,27 @@ impl KernelActor {
         self.load_executable(pid, file, argv, env, search).await
     }
 
-    pub(crate) async fn close_all_cowfs_clean_pub(&mut self) -> Result<bool, String> {
-        self.close_all_cowfs_clean().await
+    /// Terminal teardown close helper (`R5-H7` / `R6-M19`): invokes `close_all_cowfs_clean()`
+    /// and, if the first attempt fails (e.g., transient detached `DmCowFs` flush error), logs the
+    /// error and retries once so a single transient flush failure never silently drops dirty state.
+    pub(crate) async fn close_all_cowfs_clean_with_retry(&mut self) -> Result<bool, String> {
+        match self.close_all_cowfs_clean().await {
+            Ok(v) => Ok(v),
+            Err(first_err) => {
+                eprintln!(
+                    "os-native: close_all_cowfs_clean failed ({first_err}); retrying once before teardown"
+                );
+                match self.close_all_cowfs_clean().await {
+                    Ok(v) => Ok(v),
+                    Err(retry_err) => {
+                        eprintln!(
+                            "os-native: final close_all_cowfs_clean retry failed: {retry_err}"
+                        );
+                        Err(retry_err)
+                    }
+                }
+            }
+        }
     }
 
     /// The owner must commit its output volumes before closing CowFs and replying to shutdown.
@@ -5408,20 +5429,13 @@ impl KernelActor {
         }
     }
 
-    /// Flush and cleanly close every dirty `DmCowFs` queued by `MountBacking::on_release`
-    /// (e.g., after `MNT_DETACH` lazy unmount or final FD close on a detached mount) BEFORE
-    /// dropping the `DmCowFs` and releasing its `DmMountGuard` (`R4-H7` / `R5-H7`).
-    ///
-    /// Whenever `fs.close_clean().await` returns `Err(e)`, `(fs, dm_guard)` is re-queued back
-    /// onto `self.detached_dm_cowfs_to_close` (preserving the uncommitted dirty overlay and
-    /// keeping `dm_guard` alive for retry) and the first error is returned after attempting all
-    /// queued items.
-    pub(crate) async fn drain_detached_dm_cowfs_to_close(&self) -> Result<(), Errno> {
-        let pending: Vec<DetachedDmCowFs> =
-            std::mem::take(&mut *self.detached_dm_cowfs_to_close.borrow_mut());
+    /// Drain a specific batch of detached `(DmCowFs, dm_guard)` pairs, re-queuing any failed
+    /// items onto `self.detached_dm_cowfs_to_close` (preserving their dirty overlays and keeping
+    /// their `dm_guard` alive for retry) and returning the first error encountered.
+    async fn drain_detached_dm_cowfs_batch(&self, batch: Vec<DetachedDmCowFs>) -> Result<(), Errno> {
         let mut retry: Vec<DetachedDmCowFs> = Vec::new();
         let mut first_err: Option<Errno> = None;
-        for (fs, dm_guard) in pending {
+        for (fs, dm_guard) in batch {
             let close_res = {
                 #[cfg(test)]
                 {
@@ -5451,13 +5465,51 @@ impl KernelActor {
         }
         if !retry.is_empty() {
             let mut queue = self.detached_dm_cowfs_to_close.borrow_mut();
-            retry.append(&mut *queue);
-            *queue = retry;
+            queue.extend(retry);
         }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Flush and cleanly close every dirty `DmCowFs` queued by `MountBacking::on_release`
+    /// (e.g., after `MNT_DETACH` lazy unmount or final FD close on a detached mount) BEFORE
+    /// dropping the `DmCowFs` and releasing its `DmMountGuard` (`R4-H7` / `R5-H7`).
+    ///
+    /// Whenever `fs.close_clean().await` returns `Err(e)`, `(fs, dm_guard)` is re-queued back
+    /// onto `self.detached_dm_cowfs_to_close` (preserving the uncommitted dirty overlay and
+    /// keeping `dm_guard` alive for retry) and the first error is returned after attempting all
+    /// queued items.
+    pub(crate) async fn drain_detached_dm_cowfs_to_close(&self) -> Result<(), Errno> {
+        let pending: Vec<DetachedDmCowFs> =
+            std::mem::take(&mut *self.detached_dm_cowfs_to_close.borrow_mut());
+        self.drain_detached_dm_cowfs_batch(pending).await
+    }
+
+    /// Perform `vfs.umount2` and propagate drain errors ONLY for `DmCowFs` mounts detached by
+    /// THIS specific `umount2` call (`R6-M20`). Any previously queued detached mounts are still
+    /// best-effort retried (with failures retained in `self.detached_dm_cowfs_to_close` for
+    /// periodic flush / `commit_all_cowfs` / `close_all_cowfs_clean`) without attributing their
+    /// errors to an unrelated unmount.
+    async fn umount2_and_drain_own_detached(
+        &self,
+        pid: u32,
+        target: &str,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        let pre_len = self.detached_dm_cowfs_to_close.borrow().len();
+        let res = self.vfs.umount2(pid, target, flags).await;
+        let (pre_existing, newly_detached) = {
+            let mut queue = self.detached_dm_cowfs_to_close.borrow_mut();
+            let split_at = pre_len.min(queue.len());
+            let newly = queue.split_off(split_at);
+            let pre = std::mem::take(&mut *queue);
+            (pre, newly)
+        };
+        let _ = self.drain_detached_dm_cowfs_batch(pre_existing).await;
+        let own_drain_res = self.drain_detached_dm_cowfs_batch(newly_detached).await;
+        res.and(own_drain_res)
     }
 
     async fn flush_dirty_cowfs_if_due(&self) {
@@ -7573,9 +7625,8 @@ impl KernelActor {
                 flags,
                 reply,
             } => {
-                let res = self.vfs.umount2(pid, &target, flags).await;
-                let drain_res = self.drain_detached_dm_cowfs_to_close().await;
-                let _ = reply.send(res.and(drain_res));
+                let res = self.umount2_and_drain_own_detached(pid, &target, flags).await;
+                let _ = reply.send(res);
             }
             KernelCmd::Statfs {
                 pid,
@@ -8369,7 +8420,7 @@ impl KernelActor {
                     ctrl.deliver(abi::SIGKILL);
                 }
                 self.wake.notify();
-                let clean = self.close_all_cowfs_clean().await;
+                let clean = self.close_all_cowfs_clean_with_retry().await;
                 let _ = reply.send(clean);
             }
         }
@@ -9423,9 +9474,7 @@ impl KernelActor {
                 Err(e) => ret_err(e),
             },
             Call::Umount2 { target, flags } => {
-                let res = self.vfs.umount2(pid, &target, flags).await;
-                let drain_res = self.drain_detached_dm_cowfs_to_close().await;
-                match res.and(drain_res) {
+                match self.umount2_and_drain_own_detached(pid, &target, flags).await {
                     Ok(()) => ret_ok(Value::Null),
                     Err(e) => ret_err(e),
                 }
@@ -11025,12 +11074,8 @@ impl KernelActor {
                                 ctrl.deliver(abi::SIGKILL);
                             }
                             self.wake.notify();
-                            let res = self.close_all_cowfs_clean().await;
-                            let failed = res.is_err();
+                            let res = self.close_all_cowfs_clean_with_retry().await;
                             let _ = reply.send(res);
-                            if failed && let Err(e) = self.close_all_cowfs_clean().await {
-                                eprintln!("os-native: final storage close failed: {e}");
-                            }
                             break;
                         }
                         Some(cmd) => {
@@ -11043,7 +11088,11 @@ impl KernelActor {
                         None => {
                             self.netd_host.abort_all_tasks();
                             self.overlay.shutdown_all();
-                            let _ = self.close_all_cowfs_clean().await;
+                            if let Err(e) = self.close_all_cowfs_clean_with_retry().await {
+                                eprintln!(
+                                    "os-native: channel-EOF storage close failed after retry: {e}"
+                                );
+                            }
                             break;
                         }
                     }
@@ -18843,6 +18892,636 @@ mod phase4_r2_tests {
 
             assert!(actor.close_all_cowfs_clean().await.unwrap());
             assert!(actor.closed);
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_m20_unrelated_umount2_does_not_inherit_prior_detached_drain_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r6-m20-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r6-m20-root".into()),
+                766,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mnt_h = root_mem
+                .mkdir(&rcred, &root_mem.root(), "mnt", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            root_mem.mkdir(&rcred, &mnt_h, "enc", 0o755).await.unwrap();
+            root_mem.mkdir(&rcred, &mnt_h, "enc2", 0o755).await.unwrap();
+            root_mem.mkdir(&rcred, &mnt_h, "other", 0o755).await.unwrap();
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                None,
+            )
+            .await;
+
+            // Helper to format + map + mount a RW DmCowFs volume onto `mount_path`.
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            let make_dm_mount = async |img_path: &str,
+                                           mapper: &str,
+                                           vol_id: &str,
+                                           mount_path: &str|
+                   -> crate::homed_ctl::DmCowFs {
+                let img_fd = actor
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        img_path,
+                        abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                        0o600,
+                    )
+                    .await
+                    .unwrap();
+                let img_size = crate::homed_ctl::HOMED_MIN_IMAGE_BYTES;
+                let mut raw = vec![0u8; img_size as usize];
+                {
+                    let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                    let fmt = os_luks2::FormatOptions {
+                        data_offset: Some(1024 * 1024),
+                        hdr_size: Some(65_536),
+                        kdf: os_luks2::kdf::KdfParams::Argon2id {
+                            time: 1,
+                            memory_kib: 47_104,
+                            cpus: 1,
+                        },
+                        ..os_luks2::FormatOptions::default()
+                    };
+                    let _ = os_luks2::format_to_writer(&mut cur, b"r6-m20-pass", &fmt).unwrap();
+                }
+                actor.vfs.ftruncate(1, img_fd, img_size).await.unwrap();
+                actor
+                    .vfs
+                    .pwrite(1, img_fd, &raw[..1024 * 1024], 0)
+                    .await
+                    .unwrap();
+                let backing_file = actor.vfs.get_file(1, img_fd).unwrap();
+                let unlocked = os_luks2::open_from_reader(
+                    &mut std::io::Cursor::new(&raw[..1024 * 1024]),
+                    b"r6-m20-pass",
+                    &os_luks2::kdf::KdfLimits::default(),
+                )
+                .unwrap();
+                actor.vfs.close(1, img_fd).await.unwrap();
+                dm_reg
+                    .create_mapping_from_unlocked(
+                        &rcred,
+                        backing_file,
+                        mapper.into(),
+                        img_path.into(),
+                        unlocked,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                {
+                    let (dm_dev0, dm_guard0) = dm_reg.acquire_mount(mapper, true).unwrap();
+                    let blk0 = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev0));
+                    let store0 = os_cowfs::format_block_store(blk0, VolumeId(vol_id.into()))
+                        .await
+                        .unwrap();
+                    let vid0 = store0.volume_id();
+                    CowFs::format_volume(
+                        &store0,
+                        &store0,
+                        vid0,
+                        0,
+                        0,
+                        0o755,
+                        Timespec {
+                            sec: 1_700_000_000,
+                            nsec: 0,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    drop(dm_guard0);
+                }
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount(mapper, true).unwrap();
+                let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+                let store = os_cowfs::open_block_store(blk).await.unwrap();
+                let vid = store.volume_id();
+                let dm_fs: crate::homed_ctl::DmCowFs = Rc::new(
+                    CowFs::open(
+                        Rc::new(store.clone()),
+                        Rc::new(store),
+                        vid,
+                        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                        CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let dm_backing = build_dm_cowfs_mount_backing(
+                    &actor.dm_cowfs_mounts,
+                    &actor.detached_dm_cowfs_to_close,
+                    Rc::clone(&dm_fs),
+                    false,
+                    dm_guard,
+                );
+                let sys_ns = actor.vfs.system_namespace();
+                let src = format!("/dev/mapper/{mapper}");
+                actor
+                    .vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &rcred,
+                        dm_backing,
+                        None,
+                        &src,
+                        mount_path,
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                dm_fs
+            };
+
+            let dm_fs1 = make_dm_mount("/m20-1.img", "r6-m20-vol1", "vol-m20-1", "/mnt/enc").await;
+            let dm_fs2 = make_dm_mount("/m20-2.img", "r6-m20-vol2", "vol-m20-2", "/mnt/enc2").await;
+            // Mount an unrelated TmpFs at `/mnt/other`.
+            {
+                let other_mem = Rc::new(MemFs::new(
+                    FsId("mem:r6-m20-other".into()),
+                    767,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                let sys_ns = actor.vfs.system_namespace();
+                actor
+                    .vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &rcred,
+                        Rc::new(MountBacking::new(
+                            other_mem as Rc<dyn Filesystem>,
+                            FsType::TmpFs,
+                        )),
+                        None,
+                        "tmpfs",
+                        "/mnt/other",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Write uncommitted files to both DmCowFs mounts and drop local Rcs.
+            for (path, data) in [
+                ("/mnt/enc/a.txt", b"m20-first-payload".as_slice()),
+                ("/mnt/enc2/b.txt", b"m20-second-payload".as_slice()),
+            ] {
+                let fd = actor
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        path,
+                        abi::O_CREAT | abi::O_WRONLY,
+                        0o644,
+                    )
+                    .await
+                    .unwrap();
+                actor.vfs.pwrite(1, fd, data, 0).await.unwrap();
+                actor.vfs.close(1, fd).await.unwrap();
+            }
+            assert!(dm_fs1.has_dirty_overlay());
+            assert!(dm_fs2.has_dirty_overlay());
+            drop(dm_fs1);
+            drop(dm_fs2);
+
+            // 1. Detaching `/mnt/enc` with injected EIO MUST propagate EIO to THAT Umount2 call
+            //    and keep `/mnt/enc` queued for retry.
+            actor.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            let err1 = actor
+                .eval_single_call(
+                    1,
+                    0,
+                    Call::Umount2 {
+                        target: "/mnt/enc".into(),
+                        flags: 2,
+                    },
+                    &BTreeMap::new(),
+                    &mut HashMap::new(),
+                )
+                .await
+                .into_result()
+                .expect_err("Umount2 that detached failing mount must return EIO");
+            assert_eq!(err1.errno, Errno::EIO);
+            assert_eq!(actor.detached_dm_cowfs_to_close.borrow().len(), 1);
+
+            // 2. Unmounting unrelated `/mnt/other` (`Call::Umount2`) while pre-existing `/mnt/enc`
+            //    still fails MUST return `Ok` and retain `/mnt/enc` in the queue!
+            actor.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            actor
+                .eval_single_call(
+                    1,
+                    0,
+                    Call::Umount2 {
+                        target: "/mnt/other".into(),
+                        flags: 0,
+                    },
+                    &BTreeMap::new(),
+                    &mut HashMap::new(),
+                )
+                .await
+                .into_result()
+                .expect("R6-M20: unrelated Call::Umount2 must NOT inherit prior detached drain EIO");
+            assert_eq!(
+                actor.detached_dm_cowfs_to_close.borrow().len(),
+                1,
+                "prior failing detached DmCowFs must remain queued for retry"
+            );
+
+            // 3. Unmounting `/mnt/enc2` (`KernelCmd::Umount2`) while pre-existing `/mnt/enc` still
+            //    fails MUST return `Ok(())` because `/mnt/enc2`'s own drain succeeds, while `/mnt/enc`
+            //    remains queued and surfaced by `close_all_cowfs_clean`!
+            actor.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            let (tx_u, rx_u) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::Umount2 {
+                    pid: 1,
+                    target: "/mnt/enc2".into(),
+                    flags: 2,
+                    reply: tx_u,
+                })
+                .await;
+            rx_u.await
+                .unwrap()
+                .expect("R6-M20: KernelCmd::Umount2 for healthy mount must NOT fail from unrelated queued error");
+            assert_eq!(
+                actor.detached_dm_cowfs_to_close.borrow().len(),
+                1,
+                "only previously-failing /mnt/enc should remain queued"
+            );
+
+            // 4. `close_all_cowfs_clean` STILL surfaces the remaining dirty `/mnt/enc` failure,
+            //    and succeeds once the transient error clears, committing BOTH volumes durably!
+            actor.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            assert!(
+                actor.close_all_cowfs_clean().await.is_err(),
+                "close_all_cowfs_clean must still surface remaining dirty detached mount error"
+            );
+            assert!(!actor.closed);
+            assert!(actor.close_all_cowfs_clean().await.unwrap());
+            assert!(actor.closed);
+            assert!(actor.detached_dm_cowfs_to_close.borrow().is_empty());
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_m19_terminal_teardown_and_channel_eof_retry_once_on_transient_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r6-m19-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            async fn setup_actor_with_dirty_detached(
+                base_dir: &Path,
+                mapper: &str,
+                vol_id: &str,
+                payload: &[u8],
+            ) -> (KernelActor, Arc<DmCryptRegistry>) {
+                let mut rcred = Cred::root();
+                rcred.umask = 0;
+                let root_mem = Rc::new(MemFs::new(
+                    FsId(format!("mem:r6-m19-{vol_id}")),
+                    768,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                let mnt_h = root_mem
+                    .mkdir(&rcred, &root_mem.root(), "mnt", 0o755)
+                    .await
+                    .unwrap()
+                    .handle;
+                root_mem.mkdir(&rcred, &mnt_h, "enc", 0o755).await.unwrap();
+                let (actor, _, _) = build_minimal_actor(
+                    base_dir,
+                    Rc::new(MountBacking::new(
+                        root_mem as Rc<dyn Filesystem>,
+                        FsType::TmpFs,
+                    )),
+                    None,
+                )
+                .await;
+                let img_fd = actor
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/m19.img",
+                        abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                        0o600,
+                    )
+                    .await
+                    .unwrap();
+                let img_size = crate::homed_ctl::HOMED_MIN_IMAGE_BYTES;
+                let mut raw = vec![0u8; img_size as usize];
+                {
+                    let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                    let fmt = os_luks2::FormatOptions {
+                        data_offset: Some(1024 * 1024),
+                        hdr_size: Some(65_536),
+                        kdf: os_luks2::kdf::KdfParams::Argon2id {
+                            time: 1,
+                            memory_kib: 47_104,
+                            cpus: 1,
+                        },
+                        ..os_luks2::FormatOptions::default()
+                    };
+                    let _ = os_luks2::format_to_writer(&mut cur, b"r6-m19-pass", &fmt).unwrap();
+                }
+                actor.vfs.ftruncate(1, img_fd, img_size).await.unwrap();
+                actor
+                    .vfs
+                    .pwrite(1, img_fd, &raw[..1024 * 1024], 0)
+                    .await
+                    .unwrap();
+                let backing_file = actor.vfs.get_file(1, img_fd).unwrap();
+                let unlocked = os_luks2::open_from_reader(
+                    &mut std::io::Cursor::new(&raw[..1024 * 1024]),
+                    b"r6-m19-pass",
+                    &os_luks2::kdf::KdfLimits::default(),
+                )
+                .unwrap();
+                actor.vfs.close(1, img_fd).await.unwrap();
+                let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+                dm_reg
+                    .create_mapping_from_unlocked(
+                        &rcred,
+                        backing_file,
+                        mapper.into(),
+                        "/m19.img".into(),
+                        unlocked,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                {
+                    let (dm_dev0, dm_guard0) = dm_reg.acquire_mount(mapper, true).unwrap();
+                    let blk0 = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev0));
+                    let store0 = os_cowfs::format_block_store(blk0, VolumeId(vol_id.into()))
+                        .await
+                        .unwrap();
+                    let vid0 = store0.volume_id();
+                    CowFs::format_volume(
+                        &store0,
+                        &store0,
+                        vid0,
+                        0,
+                        0,
+                        0o755,
+                        Timespec {
+                            sec: 1_700_000_000,
+                            nsec: 0,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    drop(dm_guard0);
+                }
+                let (dm_dev, dm_guard) = dm_reg.acquire_mount(mapper, true).unwrap();
+                let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+                let store = os_cowfs::open_block_store(blk).await.unwrap();
+                let vid = store.volume_id();
+                let dm_fs: crate::homed_ctl::DmCowFs = Rc::new(
+                    CowFs::open(
+                        Rc::new(store.clone()),
+                        Rc::new(store),
+                        vid,
+                        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                        CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let dm_backing = build_dm_cowfs_mount_backing(
+                    &actor.dm_cowfs_mounts,
+                    &actor.detached_dm_cowfs_to_close,
+                    Rc::clone(&dm_fs),
+                    false,
+                    dm_guard,
+                );
+                let sys_ns = actor.vfs.system_namespace();
+                let src = format!("/dev/mapper/{mapper}");
+                actor
+                    .vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &rcred,
+                        dm_backing,
+                        None,
+                        &src,
+                        "/mnt/enc",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let fd = actor
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/mnt/enc/data.txt",
+                        abi::O_CREAT | abi::O_WRONLY,
+                        0o644,
+                    )
+                    .await
+                    .unwrap();
+                actor.vfs.pwrite(1, fd, payload, 0).await.unwrap();
+                actor.vfs.close(1, fd).await.unwrap();
+                assert!(dm_fs.has_dirty_overlay());
+                drop(dm_fs);
+                // Detach so `(dm_fs, dm_guard)` is queued on `detached_dm_cowfs_to_close`.
+                actor.vfs.umount2(1, "/mnt/enc", 2).await.unwrap();
+                assert_eq!(actor.detached_dm_cowfs_to_close.borrow().len(), 1);
+                (actor, dm_reg)
+            }
+
+            // 1. `close_all_cowfs_clean_with_retry` (used by oci_runtime / sandbox / Shutdown)
+            //    recovers from a single transient close_clean error without dropping dirty state!
+            let dir1 = dir.join("retry");
+            let _ = fs::create_dir_all(&dir1);
+            let (mut actor1, _dm_reg1) = setup_actor_with_dirty_detached(
+                &dir1,
+                "r6-m19-vol1",
+                "vol-m19-1",
+                b"m19-teardown-retry-ok",
+            )
+            .await;
+            actor1.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            assert!(
+                actor1
+                    .close_all_cowfs_clean_with_retry()
+                    .await
+                    .expect("R6-M19: single transient error must succeed on retry")
+            );
+            assert!(actor1.closed);
+            assert!(actor1.detached_dm_cowfs_to_close.borrow().is_empty());
+
+            // Verify durable data on `/m19.img` after `close_all_cowfs_clean_with_retry`!
+            let rcred = Cred::root();
+            let fd1 = actor1
+                .vfs
+                .openat(1, StartAnchor::Root, "/m19.img", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut hdr1 = vec![0u8; 1024 * 1024];
+            actor1.vfs.pread(1, fd1, &mut hdr1, 0).await.unwrap();
+            let unlocked1 = os_luks2::open_from_reader(
+                &mut std::io::Cursor::new(&hdr1),
+                b"r6-m19-pass",
+                &os_luks2::kdf::KdfLimits::default(),
+            )
+            .unwrap();
+            let bf1 = actor1.vfs.get_file(1, fd1).unwrap();
+            actor1.vfs.close(1, fd1).await.unwrap();
+            let dm_chk1 = DmCryptRegistry::new();
+            dm_chk1
+                .create_mapping_from_unlocked(
+                    &rcred,
+                    bf1,
+                    "chk1".into(),
+                    "/m19.img".into(),
+                    unlocked1,
+                    true,
+                )
+                .await
+                .unwrap();
+            let (dev1, g1) = dm_chk1.acquire_mount("chk1", false).unwrap();
+            let st1 = os_cowfs::open_block_store(Rc::new(os_cowfs::DmCryptBlockBacking(dev1)))
+                .await
+                .unwrap();
+            let ro1 = CowFs::open(
+                Rc::new(st1.clone()),
+                Rc::new(st1.clone()),
+                st1.volume_id(),
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_native(Rc::clone(&actor1.clock)),
+            )
+            .await
+            .unwrap();
+            let ent1 = ro1.lookup(&rcred, &ro1.root(), "data.txt").await.unwrap();
+            let mut ro_opts = abi::fs::OpenOptions::new();
+            ro_opts.read(true);
+            let op1 = ro1.open(&rcred, &ent1.handle, &ro_opts).await.unwrap();
+            let mut buf1 = vec![0u8; 64];
+            let n1 = ro1.read_at(&op1, &mut buf1, 0).await.unwrap();
+            ro1.release(&op1).await.unwrap();
+            ro1.close_clean().await.unwrap();
+            drop(g1);
+            assert_eq!(&buf1[..n1], b"m19-teardown-retry-ok");
+
+            // 2. `run_loop` channel-EOF (`None =>`) retries once on a single transient close error
+            //    so dirty detached state is durably committed instead of dropped!
+            let dir2 = dir.join("eof");
+            let _ = fs::create_dir_all(&dir2);
+            let (actor2, _dm_reg2) = setup_actor_with_dirty_detached(
+                &dir2,
+                "r6-m19-vol2",
+                "vol-m19-2",
+                b"m19-channel-eof-retry-ok",
+            )
+            .await;
+            let vfs_chk2 = actor2.vfs.clone();
+            let clk_chk2 = Rc::clone(&actor2.clock);
+            actor2.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            let (tx_eof, rx_eof) = mpsc::unbounded_channel();
+            drop(tx_eof);
+            actor2.run_loop(rx_eof).await;
+
+            // Verify durable data on `/m19.img` after channel-EOF teardown!
+            let fd2 = vfs_chk2
+                .openat(1, StartAnchor::Root, "/m19.img", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut hdr2 = vec![0u8; 1024 * 1024];
+            vfs_chk2.pread(1, fd2, &mut hdr2, 0).await.unwrap();
+            let unlocked2 = os_luks2::open_from_reader(
+                &mut std::io::Cursor::new(&hdr2),
+                b"r6-m19-pass",
+                &os_luks2::kdf::KdfLimits::default(),
+            )
+            .unwrap();
+            let bf2 = vfs_chk2.get_file(1, fd2).unwrap();
+            vfs_chk2.close(1, fd2).await.unwrap();
+            let dm_chk2 = DmCryptRegistry::new();
+            dm_chk2
+                .create_mapping_from_unlocked(
+                    &rcred,
+                    bf2,
+                    "chk2".into(),
+                    "/m19.img".into(),
+                    unlocked2,
+                    true,
+                )
+                .await
+                .unwrap();
+            let (dev2, g2) = dm_chk2.acquire_mount("chk2", false).unwrap();
+            let st2 = os_cowfs::open_block_store(Rc::new(os_cowfs::DmCryptBlockBacking(dev2)))
+                .await
+                .unwrap();
+            let ro2 = CowFs::open(
+                Rc::new(st2.clone()),
+                Rc::new(st2.clone()),
+                st2.volume_id(),
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_native(clk_chk2),
+            )
+            .await
+            .unwrap();
+            let ent2 = ro2.lookup(&rcred, &ro2.root(), "data.txt").await.unwrap();
+            let op2 = ro2.open(&rcred, &ent2.handle, &ro_opts).await.unwrap();
+            let mut buf2 = vec![0u8; 64];
+            let n2 = ro2.read_at(&op2, &mut buf2, 0).await.unwrap();
+            ro2.release(&op2).await.unwrap();
+            ro2.close_clean().await.unwrap();
+            drop(g2);
+            assert_eq!(
+                &buf2[..n2],
+                b"m19-channel-eof-retry-ok",
+                "R6-M19: channel-EOF teardown must retry once and durably commit dirty detached DmCowFs"
+            );
         }));
         let _ = fs::remove_dir_all(&dir);
     }

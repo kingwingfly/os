@@ -2102,7 +2102,7 @@ impl OciContainerHandle {
                                 }
                             }
                             let work_hs = Rc::clone(&booted.actor.head_store);
-                            let closed = booted.actor.close_all_cowfs_clean_pub().await;
+                            let closed = booted.actor.close_all_cowfs_clean_with_retry().await;
                             if let Some(reply) = shutdown_reply {
                                 let _ = reply.send(match &flush_err {
                                     Some(e) => Err(format!("flush OCI volume: {e:?}")),

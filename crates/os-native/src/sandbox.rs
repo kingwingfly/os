@@ -559,7 +559,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
                         }
                         let commit_res = output_fs.commit_tx_group().await;
                         let hs = Rc::clone(&actor.head_store);
-                        let closed = actor.close_all_cowfs_clean_pub().await;
+                        let closed = actor.close_all_cowfs_clean_with_retry().await;
                         if let Some(reply) = shutdown_reply {
                             let _ = reply.send(
                                 commit_res

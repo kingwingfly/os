@@ -129,6 +129,8 @@ pub struct NativeHomedController {
     /// legitimate secondary/recovery keyslots (`R4-H5`).
     pub stale_keyslots: BTreeMap<(String, String), Vec<String>>,
     #[cfg(test)]
+    pub(crate) fail_passwd_phase1_persist: Option<Errno>,
+    #[cfg(test)]
     pub(crate) fail_passwd_phase2: Option<Errno>,
     #[cfg(test)]
     pub(crate) fail_passwd_phase2_commit: Option<Errno>,
@@ -2656,16 +2658,17 @@ impl NativeHomedController {
         // UUID-bound `candidate_pair` + `stale_slots` (strictly excluding `active_slot_id` and
         // NEVER touching untracked secondary/recovery keyslots!), heal any stale LUKS2 token
         // revision strictly within `0..geom.data_offset`, and unlink the state file on success.
-        let disk_pending = match load_pending_keyslots_file(vfs, &req.user_name).await {
-            Ok(st) => st,
-            Err(e) => {
-                eprintln!(
-                    "os-native: homed activate ignoring untrusted/unreadable pending keyslots state for '{}': {e}",
-                    req.user_name
-                );
-                None
-            }
-        };
+        let (disk_pending, disk_load_failed) =
+            match load_pending_keyslots_file(vfs, &req.user_name).await {
+                Ok(st) => (st, false),
+                Err(e) => {
+                    eprintln!(
+                        "os-native: homed activate ignoring untrusted/unreadable pending keyslots state for '{}': {e}",
+                        req.user_name
+                    );
+                    (None, true)
+                }
+            };
         let mem_stale = self.stale_keyslots_for(&req.user_name, &geom.uuid);
         let (recorded_stale, unresolved_pair, disk_matched_uuid) =
             resolve_pending_keyslots_for_unlock(
@@ -2730,7 +2733,7 @@ impl NativeHomedController {
                         &geom.uuid,
                         remaining.clone(),
                     );
-                    if disk_matched_uuid || !remaining.is_empty() {
+                    if !disk_load_failed && (disk_matched_uuid || !remaining.is_empty()) {
                         if remaining.is_empty() && unresolved_pair.is_none() {
                             if let Err(rm_err) =
                                 remove_pending_keyslots_file(vfs, &req.user_name).await
@@ -3057,11 +3060,13 @@ impl NativeHomedController {
         //              `candidate_pair` + `stale_slots`, and prune ONLY those explicitly tracked
         //              slots while strictly excluding `unlocked.keyslot_id` (preserving all
         //              legitimate secondary/recovery keyslots!).
-        //   Phase 1: `add_passphrase_keyslot_with_limits` (adds `new_slot_id` while KEEPING
-        //            `old_slot_id` active!), commit LUKS2 batches with fsync, and IMMEDIATELY
-        //            durably persist `{ luks_uuid, candidate_pair: Some((old, new)), stale_slots }`
-        //            to `/var/lib/os/homed/<user>.pending-keyslots.json` (`0o600`, fsync file +
-        //            fsync dir) BEFORE Phase 2 writes `~/.identity`!
+        //   Phase 1: `add_passphrase_keyslot_with_limits` runs in memory on `BoundedLuksIo` (adds
+        //            `new_slot_id` while KEEPING `old_slot_id` active!), IMMEDIATELY durably
+        //            persists `{ luks_uuid, candidate_pair: Some((old, new)), stale_slots }` to
+        //            `/var/lib/os/homed/<user>.pending-keyslots.json` (`0o600`, fsync file +
+        //            fsync dir) STRICTLY BEFORE `io.commit_to_fd()` writes a single byte to
+        //            `/home/<user>.home` (`R6-H6`), and ONLY THEN commits LUKS2 batches with fsync!
+        //            If persisting fails, Phase 1 aborts immediately with 0 bytes written to `.home`.
         //   Phase 2: Stage + durably commit encrypted `~/.identity` (`new_pw`, `rev = R + 1`).
         //            On failure, attempt to rewrite `old_id_bytes` AND commit `cowfs.commit_tx_group()`.
         //            Kill `new_slot_id` ONLY if BOTH restoring `old_id_bytes` AND committing it
@@ -3082,6 +3087,8 @@ impl NativeHomedController {
         };
         let mem_stale = self.stale_keyslots_for(&req.user_name, &expected_uuid);
         let mut stale_update: Option<Vec<String>> = None;
+        #[cfg(test)]
+        let fail_phase1_persist = self.fail_passwd_phase1_persist.take();
         let phase1_res: Result<(LuksGeometry, BoundedLuksIo, String, String), abi::Error> = async {
             let st = vfs.fstat(1, fd).await.map_err(abi::Error::from)?;
             if !st.is_file() || st.uid != 0 {
@@ -3150,6 +3157,10 @@ impl NativeHomedController {
                                     };
                                     persist_pending_keyslots_file(vfs, &req.user_name, &updated)
                                         .await?;
+                                    return Err(abi::Error::because(
+                                        Errno::EBUSY,
+                                        "unresolved pending LUKS2 keyslot rotation; activate with primary passphrase to reconcile",
+                                    ));
                                 } else {
                                     remove_pending_keyslots_file(vfs, &req.user_name).await?;
                                 }
@@ -3167,7 +3178,13 @@ impl NativeHomedController {
                             return Err(err);
                         }
                     }
-                } else if file_matches_uuid && unresolved_pair.is_none() {
+                } else if file_matches_uuid {
+                    if unresolved_pair.is_some() {
+                        return Err(abi::Error::because(
+                            Errno::EBUSY,
+                            "unresolved pending LUKS2 keyslot rotation; activate with primary passphrase to reconcile",
+                        ));
+                    }
                     stale_update = Some(Vec::new());
                     remove_pending_keyslots_file(vfs, &req.user_name).await?;
                 }
@@ -3184,6 +3201,25 @@ impl NativeHomedController {
                 &KdfLimits::default(),
             )
             .map_err(map_luks_err)?;
+            // `R5-H10` / `R6-H6`: Durably persist `candidate_pair: Some((old_slot_id, new_slot_id))`
+            // (plus any remaining `stale_slots`) to root-owned `0o600`
+            // `/var/lib/os/homed/<user>.pending-keyslots.json` (atomic write + fsync file +
+            // fsync dir) STRICTLY BEFORE `io.commit_to_fd()` writes a single byte to
+            // `/home/<user>.home`! If persisting fails, abort immediately with 0 bytes written to
+            // `.home` — no compensating kill or RAM-only fallback is ever needed.
+            let phase1_pending = PendingKeyslotState {
+                luks_uuid: geom.uuid.clone(),
+                candidate_pair: Some((old_slot_id.clone(), new_slot_id.clone())),
+                stale_slots: stale_update.clone().unwrap_or_else(|| mem_stale.clone()),
+            };
+            #[cfg(test)]
+            if let Some(errno) = fail_phase1_persist {
+                return Err(abi::Error::because(
+                    errno,
+                    "injected Phase 1 pending-keyslots persist failure",
+                ));
+            }
+            persist_pending_keyslots_file(vfs, &req.user_name, &phase1_pending).await?;
             io.commit_to_fd(vfs, fd, geom.data_offset).await?;
             Ok((geom, io, old_slot_id, new_slot_id))
         }
@@ -3200,38 +3236,6 @@ impl NativeHomedController {
                 return Err(e);
             }
         };
-
-        // `R5-H10`: Durably persist `candidate_pair: Some((old_slot_id, new_slot_id))` to
-        // root-owned `0o600` `/var/lib/os/homed/<user>.pending-keyslots.json` (atomic write +
-        // fsync file + fsync dir) BEFORE Phase 2 mutates `~/.identity`. If persisting fails,
-        // `~/.identity` is untouched so we safely roll back `new_slot_id` and abort!
-        let phase1_pending = PendingKeyslotState {
-            luks_uuid: geom.uuid.clone(),
-            candidate_pair: Some((old_slot_id.clone(), new_slot_id.clone())),
-            stale_slots: self.stale_keyslots_for(&req.user_name, &geom.uuid),
-        };
-        if let Err(persist_err) =
-            persist_pending_keyslots_file(vfs, &req.user_name, &phase1_pending).await
-        {
-            let cleanup_res: Result<(), abi::Error> = async {
-                kill_keyslot_and_put_token(&mut bounded_io, &new_slot_id, None, None)
-                    .map_err(map_luks_err)?;
-                bounded_io.commit_to_fd(vfs, fd, geom.data_offset).await
-            }
-            .await;
-            let _ = vfs.close(1, fd).await;
-            zeroize_signed_record_secrets(&mut req.signed_record);
-            if let Err(cleanup_err) = cleanup_res {
-                self.record_stale_keyslot(&req.user_name, &geom.uuid, &new_slot_id);
-                return Err(abi::Error::because(
-                    persist_err.errno,
-                    format!(
-                        "persist pending keyslots failed ({persist_err}); cleanup of keyslot '{new_slot_id}' also failed: {cleanup_err}"
-                    ),
-                ));
-            }
-            return Err(persist_err);
-        }
 
         // Phase 2: Stage + durably commit `~/.identity` (`new_pw`, `rev = R + 1`).
         // `R4-B1`: On Phase 2 failure, rewrite `old_id_bytes` AND commit `cowfs.commit_tx_group()`.
@@ -3648,13 +3652,16 @@ impl NativeHomedController {
             removed_storage = true;
             let mount_dir = format!("/home/{}", req.user_name);
             let _ = vfs.unlinkat(1, StartAnchor::Root, &mount_dir, true).await;
-        }
-        self.clear_stale_keyslots_for_user(&req.user_name);
-        if let Err(e) = remove_pending_keyslots_file(vfs, &req.user_name).await {
-            eprintln!(
-                "os-native: homed remove failed to unlink pending keyslots state for '{}': {e}",
-                req.user_name
-            );
+            // `R6-H7`: ONLY discard pending keyslot revocation state when local `.home` storage
+            // was actually purged. Non-purging remove preserves `.home` and must retain its
+            // `.pending-keyslots.json` and in-memory stale tracking for future activation!
+            self.clear_stale_keyslots_for_user(&req.user_name);
+            if let Err(e) = remove_pending_keyslots_file(vfs, &req.user_name).await {
+                eprintln!(
+                    "os-native: homed remove failed to unlink pending keyslots state for '{}': {e}",
+                    req.user_name
+                );
+            }
         }
         Ok(HomedRemoveResp {
             user_name: req.user_name,
@@ -3715,6 +3722,46 @@ impl NativeHomedController {
                 Errno::EPERM,
                 format!("{src_path} must be a root-owned regular file"),
             ));
+        }
+
+        // `R6-H7`: Fail closed on any non-`ENOENT` error reading `.pending-keyslots.json` and
+        // refuse export with `EBUSY` if matching-UUID pending LUKS2 keyslot cleanup exists on
+        // disk or in memory, so unpruned revoked keyslots cannot escape via raw `.home` export!
+        let disk_pending = match load_pending_keyslots_file(vfs, &req.user_name).await {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = vfs.close(1, src_fd).await;
+                return Err(e);
+            }
+        };
+        let has_disk_pending = disk_pending
+            .as_ref()
+            .is_some_and(|ps| ps.candidate_pair.is_some() || !ps.stale_slots.is_empty());
+        let has_mem_pending = self
+            .stale_keyslots
+            .iter()
+            .any(|((u, _), slots)| u == &req.user_name && !slots.is_empty());
+        if has_disk_pending || has_mem_pending {
+            let (geom, _, _) = match probe_luks_dual_headers_from_fd(vfs, src_fd, src_st.size).await
+            {
+                Ok(probed) => probed,
+                Err(e) => {
+                    let _ = vfs.close(1, src_fd).await;
+                    return Err(e);
+                }
+            };
+            let disk_matches = disk_pending.as_ref().is_some_and(|ps| {
+                ps.luks_uuid == geom.uuid
+                    && (ps.candidate_pair.is_some() || !ps.stale_slots.is_empty())
+            });
+            let mem_matches = !self.stale_keyslots_for(&req.user_name, &geom.uuid).is_empty();
+            if disk_matches || mem_matches {
+                let _ = vfs.close(1, src_fd).await;
+                return Err(abi::Error::because(
+                    Errno::EBUSY,
+                    "pending LUKS2 keyslot cleanup; activate user to reconcile before exporting",
+                ));
+            }
         }
 
         // Atomic sibling temp + fsync + rename (`H6`: never non-atomic O_TRUNC on destination).
@@ -3883,7 +3930,7 @@ impl NativeHomedController {
 
         let mut total = 0u64;
         let mut buf = vec![0u8; 65_536];
-        let copy_and_verify: Result<SignedHomedRecord, abi::Error> = async {
+        let copy_and_verify: Result<(SignedHomedRecord, String), abi::Error> = async {
             loop {
                 let n = vfs
                     .pread(1, src_fd, &mut buf, total)
@@ -3965,14 +4012,14 @@ impl NativeHomedController {
             self.registry
                 .check_no_collisions(&token.record, &static_pw, &static_gr)
                 .map_err(abi::Error::from)?;
-            Ok(token)
+            Ok((token, geom.uuid))
         }
         .await;
         let _ = vfs.close(1, src_fd).await;
         let _ = vfs.close(1, dst_fd).await;
 
-        let token = match copy_and_verify {
-            Ok(tok) => tok,
+        let (token, imported_uuid) = match copy_and_verify {
+            Ok(pair) => pair,
             Err(e) => {
                 let _ = vfs.unlinkat(1, StartAnchor::Root, &tmp_path, false).await;
                 return Err(e);
@@ -4016,13 +4063,26 @@ impl NativeHomedController {
             return Err(abi::Error::from(e));
         }
 
-        // `R4-H5` / `R5-H10`: Clear any prior stale/pending keyslot records for this username
-        // once the imported `<user>.home` image is atomically installed, BEFORE optional activation.
-        self.clear_stale_keyslots_for_user(&user_name);
-        if let Err(e) = remove_pending_keyslots_file(vfs, &user_name).await {
-            eprintln!(
-                "os-native: homed import failed to unlink prior pending keyslots state for '{user_name}': {e}"
-            );
+        // `R4-H5` / `R5-H10` / `R6-H7`: Clear prior stale/pending keyslot records for this
+        // username ONLY when the imported image's `luks_uuid` DIFFERS from the prior pending
+        // state's `luks_uuid`. Re-importing an image with the same UUID preserves pending cleanup
+        // so subsequent activation reconciles any superseded keyslot!
+        self.stale_keyslots
+            .retain(|(u, uuid), _| u != &user_name || uuid == &imported_uuid);
+        match load_pending_keyslots_file(vfs, &user_name).await {
+            Ok(Some(prior)) if prior.luks_uuid != imported_uuid => {
+                if let Err(e) = remove_pending_keyslots_file(vfs, &user_name).await {
+                    eprintln!(
+                        "os-native: homed import failed to unlink prior pending keyslots state for '{user_name}': {e}"
+                    );
+                }
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "os-native: homed import preserving unreadable prior pending keyslots state for '{user_name}': {e}"
+                );
+            }
         }
 
         if req.activate {
@@ -6336,6 +6396,602 @@ mod tests {
                 Errno::ENOENT,
                 "REMOVE must unlink /var/lib/os/homed/alice.pending-keyslots.json"
             );
+        }));
+    }
+
+    #[test]
+    fn r6_h6_phase1_journal_failure_aborts_before_luks_write_and_load_propagates_errors() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let vfs = boot_test_vfs().await;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (sk, signer) = make_test_signing_key(0x96);
+            let mut ctl = NativeHomedController::default();
+            ctl.signers.add_signer_key(&signer).unwrap();
+
+            let uuid = "96969696-1111-4222-8333-444444444444";
+            let pw1 = "r6-h6-pass-1";
+            let phc1 = make_test_phc(pw1, [0x91u8; 16]);
+            let (rec1, priv1) =
+                make_test_user_record("alice", 60001, 1, "Alice H6", uuid, phc1);
+            let signed1 = sign_test_record(&sk, &signer.key_id, rec1, Some(priv1));
+            ctl.op_create(
+                &vfs,
+                &dm_reg,
+                HomedCreateReq {
+                    signed_record: signed1,
+                    passphrase: Some(pw1.into()),
+                    image_size_bytes: Some(HOMED_MIN_IMAGE_BYTES),
+                    activate: true,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("create + activate alice");
+
+            async fn read_luks_window(vfs: &Vfs) -> (LoadedHeaders, Vec<u8>) {
+                let fd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/home/alice.home",
+                        abi::O_RDONLY | abi::O_NOFOLLOW,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let st = vfs.fstat(1, fd).await.unwrap();
+                let (geom, _, loaded) = probe_luks_dual_headers_from_fd(vfs, fd, st.size)
+                    .await
+                    .unwrap();
+                let win = read_range_from_fd(vfs, fd, 0, geom.data_offset as usize)
+                    .await
+                    .unwrap();
+                let _ = vfs.close(1, fd).await;
+                (loaded, win)
+            }
+
+            let (loaded_before, win_before) = read_luks_window(&vfs).await;
+            assert_eq!(loaded_before.active.metadata.keyslots.len(), 1);
+
+            // 1. Fault-inject Phase 1 journal persistence failure: MUST abort BEFORE writing
+            //    a single byte to `/home/alice.home`!
+            let pw2 = "r6-h6-pass-2";
+            let phc2 = make_test_phc(pw2, [0x92u8; 16]);
+            let (rec2, priv2) =
+                make_test_user_record("alice", 60001, 2, "Alice H6 Two", uuid, phc2);
+            let signed2 = sign_test_record(&sk, &signer.key_id, rec2, Some(priv2));
+            ctl.fail_passwd_phase1_persist = Some(Errno::ENOSPC);
+            let err = ctl
+                .op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw1.into(),
+                        new_passphrase: pw2.into(),
+                        signed_record: signed2.clone(),
+                    },
+                    |_| {},
+                )
+                .await
+                .expect_err("R6-H6: journal persist failure must abort Phase 1");
+            assert_eq!(err.errno, Errno::ENOSPC);
+
+            let (loaded_after, win_after) = read_luks_window(&vfs).await;
+            assert_eq!(
+                win_after, win_before,
+                "R6-H6: Phase 1 journal failure must leave /home/alice.home byte-for-byte untouched"
+            );
+            assert_eq!(loaded_after.active.metadata.keyslots.len(), 1);
+            assert!(
+                open_from_reader(
+                    &mut Cursor::new(win_after.as_slice()),
+                    pw2.as_bytes(),
+                    &KdfLimits::default()
+                )
+                .is_err(),
+                "new passphrase must NOT be present in LUKS2 header when journal persist failed"
+            );
+            assert!(
+                open_from_reader(
+                    &mut Cursor::new(win_after.as_slice()),
+                    pw1.as_bytes(),
+                    &KdfLimits::default()
+                )
+                .is_ok(),
+                "original passphrase must still unlock LUKS2"
+            );
+            assert!(
+                load_pending_keyslots_file(&vfs, "alice")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no pending-keyslots.json should exist after failed persist"
+            );
+            assert!(
+                ctl.stale_keyslots.is_empty(),
+                "R6-H6: no RAM-only stale slot fallback should be recorded when Phase 1 aborts pre-write"
+            );
+
+            // 2. Non-`ENOENT` errors from `load_pending_keyslots_file` MUST propagate (never
+            //    swallowed into `None`) and fail `op_passwd` closed before touching `.home`!
+            ensure_homed_state_dir_0700(&vfs).await.unwrap();
+            let pending_path = pending_keyslots_path("alice");
+            let pfd = vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    &pending_path,
+                    abi::O_CREAT | abi::O_TRUNC | abi::O_WRONLY | abi::O_NOFOLLOW,
+                    0o600,
+                )
+                .await
+                .unwrap();
+            vfs.pwrite(1, pfd, b"{not-valid-json", 0).await.unwrap();
+            vfs.close(1, pfd).await.unwrap();
+            assert_eq!(
+                load_pending_keyslots_file(&vfs, "alice")
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL,
+                "corrupt JSON in pending-keyslots.json must return Err(EINVAL), not Ok(None)"
+            );
+            assert_eq!(
+                ctl.op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw1.into(),
+                        new_passphrase: pw2.into(),
+                        signed_record: signed2.clone(),
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EINVAL,
+                "op_passwd must propagate non-ENOENT journal load error"
+            );
+            assert_eq!(
+                read_luks_window(&vfs).await.1,
+                win_before,
+                "op_passwd must not write .home when pending journal fails to load"
+            );
+
+            // Group-writable pending file must return Err(EPERM), never Ok(None).
+            vfs.setattrat(
+                1,
+                StartAnchor::Root,
+                &pending_path,
+                &SetAttr {
+                    mode: Some(0o620),
+                    ..SetAttr::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                load_pending_keyslots_file(&vfs, "alice")
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM,
+                "group-writable pending-keyslots.json must return Err(EPERM), not Ok(None)"
+            );
+
+            // Remove corrupt journal and verify normal rotation succeeds cleanly.
+            remove_pending_keyslots_file(&vfs, "alice").await.unwrap();
+            ctl.op_passwd(
+                &vfs,
+                0,
+                HomedPasswdReq {
+                    user_name: "alice".into(),
+                    old_passphrase: pw1.into(),
+                    new_passphrase: pw2.into(),
+                    signed_record: signed2,
+                },
+                |_| {},
+            )
+            .await
+            .expect("normal op_passwd after removing corrupt journal must succeed");
+        }));
+    }
+
+    #[test]
+    fn r6_h7_remove_export_import_preserve_or_enforce_pending_keyslots() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let vfs = boot_test_vfs().await;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+                sec: 1_700_000_000,
+                nsec: 0,
+            });
+            let (sk, signer) = make_test_signing_key(0x97);
+            let mut ctl = NativeHomedController::default();
+            ctl.signers.add_signer_key(&signer).unwrap();
+
+            // Create a separate-UUID image `/alice-uuid-b.home` first so we can test different-UUID import later.
+            let uuid_b = "bbbbbbbb-2222-4333-8444-555555555555";
+            let pw_b = "r6-h7-pass-b";
+            let phc_b = make_test_phc(pw_b, [0x7bu8; 16]);
+            let (rec_b, priv_b) =
+                make_test_user_record("alice", 60001, 1, "Alice B", uuid_b, phc_b);
+            let signed_b = sign_test_record(&sk, &signer.key_id, rec_b, Some(priv_b));
+            ctl.op_create(
+                &vfs,
+                &dm_reg,
+                HomedCreateReq {
+                    signed_record: signed_b,
+                    passphrase: Some(pw_b.into()),
+                    image_size_bytes: Some(HOMED_MIN_IMAGE_BYTES),
+                    activate: false,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("create uuid_b image");
+            ctl.op_export(
+                &vfs,
+                HomedExportReq {
+                    user_name: "alice".into(),
+                    dest_path: "/alice-uuid-b.home".into(),
+                },
+            )
+            .await
+            .expect("export clean uuid_b image");
+            ctl.op_remove(
+                &vfs,
+                HomedRemoveReq {
+                    user_name: "alice".into(),
+                    purge_storage: true,
+                },
+            )
+            .await
+            .expect("purge uuid_b image");
+
+            // Now create primary image `uuid_a` and trigger Phase 3 failure (`pw1 -> pw2`) so `pw1`
+            // stays tracked in `/var/lib/os/homed/alice.pending-keyslots.json` + in-memory `stale_keyslots`.
+            let uuid_a = "aaaaaaaa-1111-4222-8333-444444444444";
+            let pw1 = "r6-h7-pass-1";
+            let pw2 = "r6-h7-pass-2";
+            let phc1 = make_test_phc(pw1, [0x71u8; 16]);
+            let (rec1, priv1) =
+                make_test_user_record("alice", 60001, 1, "Alice A", uuid_a, phc1);
+            let signed1 = sign_test_record(&sk, &signer.key_id, rec1, Some(priv1));
+            ctl.op_create(
+                &vfs,
+                &dm_reg,
+                HomedCreateReq {
+                    signed_record: signed1,
+                    passphrase: Some(pw1.into()),
+                    image_size_bytes: Some(HOMED_MIN_IMAGE_BYTES),
+                    activate: true,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("create + activate uuid_a");
+
+            let phc2 = make_test_phc(pw2, [0x72u8; 16]);
+            let (rec2, priv2) =
+                make_test_user_record("alice", 60001, 2, "Alice A Two", uuid_a, phc2);
+            let signed2 = sign_test_record(&sk, &signer.key_id, rec2, Some(priv2));
+            ctl.fail_passwd_phase3 = Some(Errno::EIO);
+            assert_eq!(
+                ctl.op_passwd(
+                    &vfs,
+                    0,
+                    HomedPasswdReq {
+                        user_name: "alice".into(),
+                        old_passphrase: pw1.into(),
+                        new_passphrase: pw2.into(),
+                        signed_record: signed2,
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap_err()
+                .errno,
+                Errno::EIO
+            );
+            ctl.op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .unwrap();
+
+            // 1. Non-purging `op_remove` (`purge_storage = false`) MUST retain `.home`,
+            //    `.pending-keyslots.json`, AND in-memory `stale_keyslots`!
+            let rm_resp = ctl
+                .op_remove(
+                    &vfs,
+                    HomedRemoveReq {
+                        user_name: "alice".into(),
+                        purge_storage: false,
+                    },
+                )
+                .await
+                .expect("non-purging remove");
+            assert!(!rm_resp.removed_storage);
+            assert!(
+                vfs.statat(1, StartAnchor::Root, "/home/alice.home", false)
+                    .await
+                    .is_ok(),
+                "non-purging remove must keep /home/alice.home"
+            );
+            let pending_after_rm = load_pending_keyslots_file(&vfs, "alice")
+                .await
+                .unwrap()
+                .expect("R6-H7: non-purging remove must preserve .pending-keyslots.json");
+            assert_eq!(pending_after_rm.luks_uuid, uuid_a);
+            assert_eq!(pending_after_rm.stale_slots.len(), 1);
+            assert!(
+                !ctl.stale_keyslots_for("alice", uuid_a).is_empty(),
+                "R6-H7: non-purging remove must preserve in-memory stale_keyslots"
+            );
+
+            // 2. `op_export` MUST refuse with `Errno::EBUSY` while matching-UUID pending cleanup
+            //    exists (both on live controller and after controller restart with empty RAM)!
+            let exp_err = ctl
+                .op_export(
+                    &vfs,
+                    HomedExportReq {
+                        user_name: "alice".into(),
+                        dest_path: "/blocked-export.home".into(),
+                    },
+                )
+                .await
+                .expect_err("R6-H7: export must fail EBUSY when pending keyslot cleanup exists");
+            assert_eq!(exp_err.errno, Errno::EBUSY);
+            assert!(
+                exp_err
+                    .to_string()
+                    .contains("pending LUKS2 keyslot cleanup; activate user to reconcile before exporting"),
+                "unexpected export error: {exp_err}"
+            );
+            assert_eq!(
+                vfs.statat(1, StartAnchor::Root, "/blocked-export.home", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+
+            let mut fresh_ctl = NativeHomedController::default();
+            fresh_ctl.signers.add_signer_key(&signer).unwrap();
+            assert!(fresh_ctl.stale_keyslots.is_empty());
+            let exp_err_fresh = fresh_ctl
+                .op_export(
+                    &vfs,
+                    HomedExportReq {
+                        user_name: "alice".into(),
+                        dest_path: "/blocked-export-fresh.home".into(),
+                    },
+                )
+                .await
+                .expect_err("R6-H7: fresh controller export must fail EBUSY from on-disk journal");
+            assert_eq!(exp_err_fresh.errno, Errno::EBUSY);
+
+            // 3. `op_export` MUST fail closed on non-`ENOENT` journal error!
+            let saved_pending = pending_after_rm.clone();
+            let pending_path = pending_keyslots_path("alice");
+            {
+                let pfd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        &pending_path,
+                        abi::O_WRONLY | abi::O_TRUNC | abi::O_NOFOLLOW,
+                        0o600,
+                    )
+                    .await
+                    .unwrap();
+                vfs.pwrite(1, pfd, b"{corrupt-export", 0).await.unwrap();
+                vfs.close(1, pfd).await.unwrap();
+            }
+            assert_eq!(
+                fresh_ctl
+                    .op_export(
+                        &vfs,
+                        HomedExportReq {
+                            user_name: "alice".into(),
+                            dest_path: "/blocked-corrupt-export.home".into(),
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL,
+                "R6-H7: op_export must fail closed on non-ENOENT pending-keyslots error"
+            );
+            persist_pending_keyslots_file(&vfs, "alice", &saved_pending)
+                .await
+                .unwrap();
+
+            // 4. Same-UUID `op_import` MUST preserve `.pending-keyslots.json` and in-memory stale
+            //    slots so subsequent activation still prunes the superseded `pw1` slot!
+            {
+                let sfd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/home/alice.home",
+                        abi::O_RDONLY | abi::O_NOFOLLOW,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let dfd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/alice-uuid-a-copy.home",
+                        abi::O_CREAT | abi::O_EXCL | abi::O_WRONLY | abi::O_NOFOLLOW,
+                        0o600,
+                    )
+                    .await
+                    .unwrap();
+                let mut off = 0u64;
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    let n = vfs.pread(1, sfd, &mut buf, off).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    vfs.pwrite(1, dfd, &buf[..n], off).await.unwrap();
+                    off += n as u64;
+                }
+                vfs.close(1, sfd).await.unwrap();
+                vfs.close(1, dfd).await.unwrap();
+            }
+            ctl.op_import(
+                &vfs,
+                &dm_reg,
+                HomedImportReq {
+                    src_path: "/alice-uuid-a-copy.home".into(),
+                    overwrite: true,
+                    activate: false,
+                    passphrase: None,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("same-UUID re-import");
+            let pending_after_same = load_pending_keyslots_file(&vfs, "alice")
+                .await
+                .unwrap()
+                .expect("R6-H7: same-UUID import must preserve .pending-keyslots.json");
+            assert_eq!(pending_after_same.luks_uuid, uuid_a);
+            assert_eq!(pending_after_same.stale_slots.len(), 1);
+            assert!(
+                !ctl.stale_keyslots_for("alice", uuid_a).is_empty(),
+                "R6-H7: same-UUID import must preserve in-memory stale_keyslots"
+            );
+
+            // Activating after same-UUID import reconciles and prunes stale `pw1`, after which
+            // deactivating + exporting succeeds!
+            ctl.op_activate(
+                &vfs,
+                &dm_reg,
+                HomedActivateReq {
+                    user_name: "alice".into(),
+                    passphrase: Some(pw2.into()),
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("activate reconciles retained pending state after non-purging remove + same-UUID import");
+            assert!(
+                load_pending_keyslots_file(&vfs, "alice")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "activation reconciliation must unlink .pending-keyslots.json"
+            );
+            {
+                let fd = vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/home/alice.home",
+                        abi::O_RDONLY | abi::O_NOFOLLOW,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let st = vfs.fstat(1, fd).await.unwrap();
+                let (geom, _, loaded) = probe_luks_dual_headers_from_fd(&vfs, fd, st.size)
+                    .await
+                    .unwrap();
+                let win = read_range_from_fd(&vfs, fd, 0, geom.data_offset as usize)
+                    .await
+                    .unwrap();
+                vfs.close(1, fd).await.unwrap();
+                assert_eq!(loaded.active.metadata.keyslots.len(), 1);
+                assert!(
+                    open_from_reader(
+                        &mut Cursor::new(win.as_slice()),
+                        pw1.as_bytes(),
+                        &KdfLimits::default()
+                    )
+                    .is_err(),
+                    "revoked pw1 slot must be pruned upon activation"
+                );
+            }
+            ctl.op_deactivate(&vfs, &dm_reg, "alice", |_| false, |_| {})
+                .await
+                .unwrap();
+            ctl.op_export(
+                &vfs,
+                HomedExportReq {
+                    user_name: "alice".into(),
+                    dest_path: "/clean-export.home".into(),
+                },
+            )
+            .await
+            .expect("export must succeed once pending keyslot cleanup has reconciled");
+
+            // 5. Different-UUID `op_import` MUST clear prior `.pending-keyslots.json` and prior-UUID
+            //    in-memory stale slots!
+            persist_pending_keyslots_file(&vfs, "alice", &saved_pending)
+                .await
+                .unwrap();
+            ctl.record_stale_keyslot("alice", uuid_a, "0");
+            ctl.op_import(
+                &vfs,
+                &dm_reg,
+                HomedImportReq {
+                    src_path: "/alice-uuid-b.home".into(),
+                    overwrite: true,
+                    activate: false,
+                    passphrase: None,
+                },
+                Rc::clone(&clk),
+            )
+            .await
+            .expect("different-UUID import");
+            assert!(
+                load_pending_keyslots_file(&vfs, "alice")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "R6-H7: different-UUID import must clear prior .pending-keyslots.json"
+            );
+            assert!(
+                ctl.stale_keyslots_for("alice", uuid_a).is_empty(),
+                "R6-H7: different-UUID import must clear prior-UUID in-memory stale_keyslots"
+            );
+
+            // 6. Mismatched-UUID pending file MUST NOT block exporting `/home/alice.home` (`uuid_b`).
+            persist_pending_keyslots_file(&vfs, "alice", &saved_pending)
+                .await
+                .unwrap();
+            ctl.op_export(
+                &vfs,
+                HomedExportReq {
+                    user_name: "alice".into(),
+                    dest_path: "/export-uuid-b-with-other-pending.home".into(),
+                },
+            )
+            .await
+            .expect("export must ignore pending state bound to a different LUKS2 UUID");
         }));
     }
 }
