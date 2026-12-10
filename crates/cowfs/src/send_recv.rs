@@ -22,8 +22,8 @@ use cowtree::stream::{
 use cowtree::{Arena, ArenaConfig, CowTree, TreeKey, TreeOverlay};
 use cowtree::{
     COWFS_FORMAT_VERSION, Digest, GcLockGuard, HeadStore, KIND_EXTENT_DATA, Node, PackBuilder,
-    PackStore, ReceiveCommitRequest, RootObject, VolumeHead, VolumeId, WriterLease, WriterMode,
-    digest_to_hex, sha384,
+    PackStore, ReceiveCommitRequest, RootObject, VolumeCryptoContext, VolumeHead, VolumeId,
+    WriterLease, WriterMode, digest_to_hex, sha384,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -268,7 +268,7 @@ async fn corresponding_parent<H: HeadStore>(
 }
 
 /// Emit a full or incremental `OSCOWS1\0` Merkle delta stream — or a self-verifying `.cowpack`
-/// (`OSCOWA1\0`) archive when `archive == true` — for `snapshot` (or current head when `snapshot`
+/// (`OSCOWA2\0`) archive when `archive == true` — for `snapshot` (or current head when `snapshot`
 /// is `""` or `"@"`).
 ///
 /// When `pinned_head` is `Some`, sending `""` / `"@"` exports that exact pinned root (used for
@@ -284,6 +284,39 @@ pub async fn send_snapshot<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
     archive: bool,
     sink: &mut S,
 ) -> Result<CowfsSendResp> {
+    send_snapshot_with_crypto(
+        head_store,
+        pack_store,
+        volume,
+        pinned_head,
+        snapshot,
+        parent,
+        archive,
+        None,
+        sink,
+    )
+    .await
+}
+
+/// Like [`send_snapshot`], additionally accepting an optional Wave E [`VolumeCryptoContext`] so
+/// `archive == true` exports of encrypted volumes decrypt and verify every `COWE` v2 envelope and
+/// `COWP` v2 block into a self-verifying plaintext `OSCOWA2\0` archive while returning the
+/// authenticated encrypted source head digest in [`CowfsSendResp::root`].
+#[allow(clippy::too_many_arguments)]
+pub async fn send_snapshot_with_crypto<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
+    head_store: &H,
+    pack_store: &P,
+    volume: &VolumeId,
+    pinned_head: Option<&VolumeHead>,
+    snapshot: &str,
+    parent: Option<&str>,
+    archive: bool,
+    crypto: Option<&VolumeCryptoContext>,
+    sink: &mut S,
+) -> Result<CowfsSendResp> {
+    if crypto.is_some_and(VolumeCryptoContext::is_locked) {
+        return Err(Errno::EACCES);
+    }
     if let Some(ver) = head_store.format_version().await?
         && ver != COWFS_FORMAT_VERSION
     {
@@ -333,6 +366,7 @@ pub async fn send_snapshot<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
         target_root,
         parent_root,
         archive,
+        crypto,
         sink,
     )
     .await;
@@ -351,15 +385,17 @@ async fn send_pinned<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
     target_root: Digest,
     parent_root: Option<Digest>,
     archive: bool,
+    crypto: Option<&VolumeCryptoContext>,
     sink: &mut S,
 ) -> Result<CowfsSendResp> {
     if archive {
-        return archive_pack::export_archive_pack(
+        return archive_pack::export_archive_pack_with_crypto(
             head_store,
             pack_store,
             volume,
             snapshot_label,
             target_root,
+            crypto,
             sink,
         )
         .await;

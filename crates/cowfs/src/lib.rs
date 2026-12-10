@@ -30,8 +30,8 @@ pub mod send_recv;
 pub use archive_pack::{
     ArchiveHeadStore, ArchivePackStore, CowPackEntry, CowPackEntryKind, CowPackLimits,
     CowPackOptions, CowPackResult, FileRefArchiveReader, SliceArchiveReader, export_archive_pack,
-    open_archive_cowfs, pack_dir_tree_to_cowpack, pack_entries_to_cowpack,
-    pack_entries_to_cowpack_vec,
+    export_archive_pack_with_crypto, open_archive_cowfs, pack_dir_tree_to_cowpack,
+    pack_entries_to_cowpack, pack_entries_to_cowpack_vec,
 };
 pub use block_store::{
     ARENA_START_OFFSET, BLOCK_STORE_DEFAULT_SECTOR_SIZE, BLOCK_STORE_MAGIC, BLOCK_STORE_MIN_BYTES,
@@ -122,5 +122,5 @@ pub use reencrypt::{
 };
 pub use send_recv::{
     FileRefSink, FileRefSource, ReceiveTarget, SliceSource, StreamSink, StreamSource, VecSink,
-    receive_snapshot, send_snapshot,
+    receive_snapshot, send_snapshot, send_snapshot_with_crypto,
 };
