@@ -2135,6 +2135,13 @@ export function installDesktopCompatBridge({
         desktopActive = false;
         reloadPageForReboot(Boolean(info?.bootMenu));
       });
+      port.on('system-soft-reboot', info => {
+        powerActionInFlight = false;
+        window.dispatchEvent(new CustomEvent('os:soft-reboot', { detail: info ?? {} }));
+        if (desktopActive && typeof restartGraphical === 'function') {
+          void restartGraphical();
+        }
+      });
       port.on('system-poweroff', () => {
         powerActionInFlight = false;
         systemPoweredOff = true;

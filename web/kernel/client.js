@@ -349,6 +349,118 @@ self.onKernelMountsChanged = value => {
   broadcast({ v: VERSION, type: 'event', event: 'mounts-changed', value });
 };
 
+let pendingSoftRebootEvent = null;
+
+async function persistBootStateJson(rawJson) {
+  if (!bootProfileStore || typeof bootProfileStore.saveBootState !== 'function') return;
+  if (typeof rawJson !== 'string' || !rawJson.trim()) return;
+  try {
+    await bootProfileStore.saveBootState(JSON.parse(rawJson));
+  } catch {}
+}
+
+async function persistSecurityStateJson(rawJson) {
+  if (!bootProfileStore || typeof bootProfileStore.saveSecurityState !== 'function') return;
+  if (typeof rawJson !== 'string' || !rawJson.trim()) return;
+  try {
+    await bootProfileStore.saveSecurityState(JSON.parse(rawJson));
+  } catch {}
+}
+
+async function hydrateKernelBootAndSecurityState(targetKernel) {
+  if (!targetKernel || !bootProfileStore) return;
+  if (typeof bootProfileStore.loadBootState === 'function' && typeof targetKernel.set_boot_state_json === 'function') {
+    try {
+      const st = await bootProfileStore.loadBootState();
+      if (st) targetKernel.set_boot_state_json(JSON.stringify(st));
+    } catch {}
+  }
+  if (typeof bootProfileStore.loadSecurityState === 'function' && typeof targetKernel.set_security_state_json === 'function') {
+    try {
+      const sec = await bootProfileStore.loadSecurityState();
+      if (sec) targetKernel.set_security_state_json(JSON.stringify(sec));
+    } catch {}
+  }
+}
+
+async function flushPendingBootAndSecurityState(targetKernel = kernel) {
+  if (!targetKernel || !bootProfileStore) return;
+  if (typeof targetKernel.take_pending_boot_state_json === 'function') {
+    try {
+      const pendingBoot = targetKernel.take_pending_boot_state_json();
+      if (typeof pendingBoot === 'string' && pendingBoot.trim()) {
+        await persistBootStateJson(pendingBoot);
+      }
+    } catch {}
+  }
+  if (typeof targetKernel.take_pending_security_state_json === 'function') {
+    try {
+      const pendingSec = targetKernel.take_pending_security_state_json();
+      if (typeof pendingSec === 'string' && pendingSec.trim()) {
+        await persistSecurityStateJson(pendingSec);
+      }
+    } catch {}
+  }
+}
+
+self.onKernelBootStateChanged = bootStateJson => {
+  void persistBootStateJson(bootStateJson);
+};
+
+self.onKernelSecurityStateChanged = securityStateJson => {
+  void persistSecurityStateJson(securityStateJson);
+};
+
+self.onKernelSoftReboot = execRespJson => {
+  if (typeof execRespJson === 'string' && execRespJson.trim()) {
+    try {
+      pendingSoftRebootEvent = JSON.parse(execRespJson);
+    } catch {
+      pendingSoftRebootEvent = null;
+    }
+  }
+};
+
+self.cloudFactoryResetVolume = async reqJson => {
+  const req = typeof reqJson === 'string' ? JSON.parse(reqJson) : (reqJson ?? {});
+  if (req?.confirm !== 'FACTORY-RESET') {
+    throw Object.assign(new Error('cloudFactoryResetVolume requires confirm === "FACTORY-RESET".'), { errno: 'EINVAL' });
+  }
+  const tenant = typeof req?.tenant === 'string' ? req.tenant.trim() : '';
+  const volumeId = typeof req?.volume_id === 'string' ? req.volume_id.trim() : '';
+  if (!tenant || !volumeId) {
+    throw Object.assign(new Error('cloudFactoryResetVolume requires tenant and volume_id.'), { errno: 'EINVAL' });
+  }
+  const payload = {
+    volume_id: volumeId,
+    confirm: 'FACTORY-RESET',
+    tenant,
+    force_evict_readers: req.force_evict_readers !== false,
+  };
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-OS-Tenant': tenant,
+    'X-OS-Volume': volumeId,
+    'X-OS-Instance': kernelId,
+  };
+  const token = typeof req?.process_token === 'string' && req.process_token
+    ? req.process_token
+    : null;
+  if (token) headers['X-Process-Token'] = token;
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  const reply = await self.remoteVolumeFetch('POST', '/api/volumes/factory-reset', headers, bytes);
+  const text = new TextDecoder().decode(reply?.body ?? new Uint8Array());
+  if (!reply || reply.status < 200 || reply.status >= 300) {
+    let parsedErr = null;
+    try { parsedErr = JSON.parse(text); } catch {}
+    throw Object.assign(
+      new Error(parsedErr?.error || parsedErr?.detail || `Cloud /var factory reset failed (HTTP ${reply?.status ?? 0})`),
+      { errno: parsedErr?.errno || 'EIO', status: reply?.status ?? 0 },
+    );
+  }
+  return text || JSON.stringify({ ok: true, purged_wraps: 0, purged_snapshots: 0, purged_keyrings: 0, new_incarnation: 1 });
+};
+
 self.remoteVolumeFetch = async (method, path, headers, bytes) => {
   const response = await fetch(path, {
     method, headers, credentials: 'same-origin', redirect: 'error',
@@ -667,6 +779,7 @@ async function waitForPid1BootHealthyAndMark(runId) {
       await offlineInstaller.markBootHealthy(targetReleaseId);
     }
     bootHealthMarked = true;
+    await flushPendingBootAndSecurityState(kernel);
     broadcast({ v: VERSION, type: 'event', event: 'boot-healthy', value: { releaseId: targetReleaseId ?? releaseId } });
     return;
   }
@@ -790,6 +903,7 @@ async function remountRootForReboot() {
       ));
     }
   }
+  await flushPendingBootAndSecurityState(kernel);
   return { executor, rbBootRes };
 }
 
@@ -933,6 +1047,40 @@ async function launchLocalInit({ stage1 = false } = {}) {
           return;
         }
         const shutdownMode = closed?.shutdown?.mode;
+        await flushPendingBootAndSecurityState(kernel);
+        if (shutdownMode === 'soft_reboot') {
+          let softInfo = pendingSoftRebootEvent;
+          pendingSoftRebootEvent = null;
+          if (!softInfo && typeof kernel?.take_soft_reboot_event === 'function') {
+            try {
+              const raw = kernel.take_soft_reboot_event();
+              if (typeof raw === 'string' && raw.trim()) softInfo = JSON.parse(raw);
+            } catch {}
+          }
+          if (!softInfo && typeof kernel?.stage2_soft_reboot_exec === 'function') {
+            try {
+              softInfo = JSON.parse(await kernel.stage2_soft_reboot_exec());
+            } catch (srErr) {
+              localInitError = `Stage 2 soft-reboot cutover failed: ${srErr?.message ?? String(srErr)}`;
+              localInitState = 'failed';
+              broadcastInitStatus();
+              rejectPendingPowerAction({ errno: failure(srErr).errno, detail: localInitError });
+              return;
+            }
+          }
+          await flushPendingBootAndSecurityState(kernel);
+          bootHealthMarked = false;
+          lastBootRes = readKernelBootStatus(kernel) ?? lastBootRes;
+          broadcast({
+            v: VERSION,
+            type: 'event',
+            event: 'system-soft-reboot',
+            value: { ...(softInfo ?? {}), workerInstanceId: kernelId, clean: true },
+          });
+          if (localInitPromise === runPromise) localInitPromise = null;
+          void launchLocalInit();
+          return;
+        }
         if (shutdownMode === 'poweroff') {
           pendingRebootBootMenu = false;
           // Codex H5: Normal PID 1 poweroff MUST immediately zeroize volatile vault custody.
@@ -949,11 +1097,12 @@ async function launchLocalInit({ stage1 = false } = {}) {
           }
           return;
         }
-        // Honor `service reboot` / `reboot` cleanly after durable root close (Codex Finding #21, #128).
+        // Honor `service reboot` / `reboot` / `reboot --factory-reset` cleanly after durable root close (Codex Finding #21, #128, #136).
         if (shutdownMode === 'reboot') {
           clearKernelVolumeKeyMaterial();
           clearStage0CloudEsps();
           const bootMenu = Boolean(closed?.reboot_menu || pendingPowerAction?.bootMenu || pendingRebootBootMenu);
+          const factoryResetArmed = Boolean(closed?.factory_reset);
           pendingRebootBootMenu = false;
           desktopActive = false;
           activeDesktopShell = null;
@@ -964,7 +1113,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
             pendingPowerAction = null;
             if (!p.timedOut) {
               p.releaseLifecycle?.();
-              p.resolve({ ok: true, action: 'reboot', clean: true, bootMenu, closed });
+              p.resolve({ ok: true, action: 'reboot', clean: true, bootMenu, factoryReset: factoryResetArmed, closed });
               return false;
             }
             return p;
@@ -974,7 +1123,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
           }
           if (desktopAttached && ports.size > 0) {
             timedOutPowerAction?.releaseLifecycle?.();
-            broadcast({ v: VERSION, type: 'event', event: 'system-reboot', value: { clean: true, bootMenu } });
+            broadcast({ v: VERSION, type: 'event', event: 'system-reboot', value: { clean: true, bootMenu, factoryReset: factoryResetArmed } });
             return;
           }
           try {
@@ -1116,6 +1265,7 @@ const STAGE0_RPCS = new Set([
   'stage0_load_cloud_esp',
   'stage0_reset_legacy_profile',
   'stage0_reset_legacy_root',
+  'stage0_factory_reset',
   'stage1_crypttab_reply',
 ]);
 
@@ -2153,6 +2303,7 @@ function boot(bootOverride = null) {
     }
     self.wasm_bindgen = wasm_bindgen;
     kernel = new wasm_bindgen.Kernel('', kernelId);
+    await hydrateKernelBootAndSecurityState(kernel);
     if (bootOpts.trustJson && typeof kernel.set_trust === 'function') {
       kernel.set_trust(bootOpts.trustJson);
     } else if (bootOpts.allowUnsignedKernel && typeof kernel.set_allow_unsigned_oci_dev === 'function') {
@@ -2218,6 +2369,7 @@ function boot(bootOverride = null) {
             currentProfile ? JSON.stringify(currentProfile) : undefined,
             optsJson,
           );
+          await flushPendingBootAndSecurityState(kernel);
           return JSON.parse(raw);
         };
 
@@ -5572,6 +5724,7 @@ async function dispatch(message, host, tab, internal = false) {
       return value;
     }
     case 'boot_status': {
+      await flushPendingBootAndSecurityState(kernel);
       const status = JSON.parse(kernel.boot_status());
       const base = currentBootStage === 'stage1_recovery' ? { ...status, ...lastBootRes } : status;
       return {
@@ -5579,6 +5732,8 @@ async function dispatch(message, host, tab, internal = false) {
         ...(currentBootStage !== 'stage2' ? { stage: currentBootStage } : {}),
         init_state: localInitState,
         boot_healthy: bootHealthMarked,
+        worker_instance_id: kernelId,
+        workerInstanceId: kernelId,
       };
     }
     case 'boot_menu_inspect': return JSON.parse(await kernel.boot_menu_inspect());
@@ -7503,6 +7658,29 @@ async function dispatch(message, host, tab, internal = false) {
           void waitForPid1BootHealthyAndMark(localInitRunId);
         }
         settleStage1Handoff(localInitRunId, { ok: true, stage: 'stage2', boot: lastBootRes });
+      } else if (args.pid === 1 && currentBootStage === 'stage2') {
+        let softInfo = pendingSoftRebootEvent;
+        pendingSoftRebootEvent = null;
+        if (!softInfo && typeof kernel?.take_soft_reboot_event === 'function') {
+          try {
+            const raw = kernel.take_soft_reboot_event();
+            if (typeof raw === 'string' && raw.trim()) softInfo = JSON.parse(raw);
+          } catch {}
+        }
+        if (softInfo) {
+          bootHealthMarked = false;
+          lastBootRes = readKernelBootStatus(kernel) ?? lastBootRes;
+          await flushPendingBootAndSecurityState(kernel);
+          if (localInitRunning) {
+            void waitForPid1BootHealthyAndMark(localInitRunId);
+          }
+          broadcast({
+            v: VERSION,
+            type: 'event',
+            event: 'system-soft-reboot',
+            value: { ...softInfo, workerInstanceId: kernelId, clean: true },
+          });
+        }
       }
       if (kernel.is_service_image(args.pid, 'mountd')) {
         const executor = await import(asset('/executor-host.js'));
@@ -8147,6 +8325,56 @@ async function handle(port, message) {
           stage0PausedState = { ...stage0PausedState, failure: null };
         }
         value = { ok: true, reset: true, volume_uuid: volumeUuid, profile: nextProfile, status };
+      } else if (message.type === 'stage0_factory_reset') {
+        if (stage0PausedState?.paused !== true) {
+          throw Object.assign(
+            new Error('Stage 0 factory reset is only permitted while paused in the Stage 0 Boot Menu.'),
+            { errno: 'EPERM' },
+          );
+        }
+        if (a?.confirm !== 'FACTORY-RESET') {
+          throw Object.assign(
+            new Error('Explicit confirmation "FACTORY-RESET" is required for factory reset.'),
+            { errno: 'EINVAL' },
+          );
+        }
+        const includeCloud = a?.scope === 'local_and_cloud_var' || a?.includeCloud === true;
+        const cloudTenant = typeof (a?.cloud_var?.tenant ?? a?.cloudTenant) === 'string'
+          ? String(a?.cloud_var?.tenant ?? a?.cloudTenant).trim()
+          : '';
+        const cloudVolumeId = typeof (a?.cloud_var?.volume_id ?? a?.cloudVolumeId) === 'string'
+          ? String(a?.cloud_var?.volume_id ?? a?.cloudVolumeId).trim()
+          : '';
+        if (includeCloud && (!cloudTenant || !cloudVolumeId)) {
+          throw Object.assign(
+            new Error('Cloud /var factory reset requires cloud_var.tenant and cloud_var.volume_id.'),
+            { errno: 'EINVAL' },
+          );
+        }
+        if (typeof kernel?.stage0_factory_reset !== 'function') {
+          throw Object.assign(new Error('Kernel does not support stage0_factory_reset.'), { errno: 'ENOSYS' });
+        }
+        const resetReq = {
+          confirm: 'FACTORY-RESET',
+          scope: includeCloud ? 'local_and_cloud_var' : 'local_var_only',
+          ...(includeCloud ? { cloud_var: { tenant: cloudTenant, volume_id: cloudVolumeId } } : {}),
+          reboot: false,
+        };
+        const rawResp = await kernel.stage0_factory_reset(cowfsStore, JSON.stringify(resetReq));
+        const parsedResp = typeof rawResp === 'string' ? JSON.parse(rawResp) : rawResp;
+        await flushPendingBootAndSecurityState(kernel);
+        let refreshedEsp = stage0PausedState?.esp ?? null;
+        try {
+          refreshedEsp = JSON.parse(await kernel.stage0_inspect(
+            cowfsStore,
+            stage0CachedProfile ? JSON.stringify(stage0CachedProfile) : undefined,
+            bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
+          ));
+          if (stage0PausedState) {
+            stage0PausedState = { ...stage0PausedState, esp: refreshedEsp };
+          }
+        } catch {}
+        value = { ok: true, ...parsedResp, esp: refreshedEsp };
       }
       port.postMessage({ v: VERSION, id: message.id, ok: value });
       return;

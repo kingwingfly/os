@@ -189,7 +189,7 @@ fn main() {
     if args[0] == "newgrp" {
         std::process::exit(os_utilities::newgrp::run(&args[1..]));
     }
-    if args[0] == "service" {
+    if matches!(args[0].as_str(), "service" | "systemctl") {
         std::process::exit(os_utilities::service::run(&args[1..]));
     }
     if args[0] == "systemd-sysext" {
@@ -197,6 +197,21 @@ fn main() {
     }
     if args[0] == "systemd-confext" {
         std::process::exit(os_utilities::sysext::run_confext(&args[1..]));
+    }
+    if args[0] == "systemd-bless-boot" {
+        std::process::exit(os_utilities::bless_boot::run(&args[1..]));
+    }
+    if args[0] == "systemd-factory-reset" {
+        std::process::exit(os_utilities::factory_reset::run(&args[1..]));
+    }
+    if args[0] == "systemd-creds" {
+        std::process::exit(os_utilities::systemd_creds::run(&args[1..]));
+    }
+    if args[0] == "systemd-repart" {
+        std::process::exit(os_utilities::repart::run(&args[1..]));
+    }
+    if matches!(args[0].as_str(), "updatectl" | "systemd-sysupdate") {
+        std::process::exit(os_utilities::sysupdate::run(&args[0], &args[1..]));
     }
     if args[0] == "homectl" {
         std::process::exit(os_utilities::homectl::run(&args[1..]));

@@ -18,6 +18,58 @@ export { bootCloudScope, findBootSysroot, parseBootCmdline };
 const HEX96_RE = /^[a-f0-9]{96}$/;
 const CONTROL_OR_WS_RE = /[\u0000-\u001f\u007f-\u009f\s]/;
 
+export const STAGE0_FACTORY_RESET_CONFIRM = 'FACTORY-RESET';
+
+export function isFactoryResetConfirmValid(value) {
+  return value === STAGE0_FACTORY_RESET_CONFIRM;
+}
+
+export function formatBootAttemptBadge(attemptRecord, securityFloor = null) {
+  const badges = [];
+  if (attemptRecord && typeof attemptRecord === 'object') {
+    const status = String(attemptRecord.status || '').toLowerCase();
+    const triesLeft = Number.isFinite(Number(attemptRecord.tries_left))
+      ? Math.max(0, Number(attemptRecord.tries_left))
+      : 0;
+    if (status === 'good') {
+      badges.push({
+        cls: 'blessed',
+        status: 'good',
+        triesLeft,
+        label: 'Good',
+      });
+    } else if (status === 'bad' || (status && status !== 'good' && triesLeft === 0)) {
+      badges.push({
+        cls: 'bad',
+        status: 'bad',
+        triesLeft: 0,
+        label: 'Bad',
+      });
+    } else if (status === 'unblessed' || status === 'indeterminate') {
+      badges.push({
+        cls: 'tries',
+        status,
+        triesLeft,
+        label: `Tries: ${triesLeft}/3`,
+      });
+    }
+    const minSeq = Number(securityFloor?.min_release_seq ?? 0);
+    if (minSeq > 0) {
+      const seq = attemptRecord.release_seq;
+      if (seq == null || Number(seq) < minSeq) {
+        badges.push({
+          cls: 'bad',
+          status: 'rollback-blocked',
+          triesLeft: 0,
+          label: 'Blocked (< min_release_seq)',
+          rollbackBlocked: true,
+        });
+      }
+    }
+  }
+  return badges;
+}
+
 function escHtml(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -228,6 +280,12 @@ export function installStage0BootMenu() {
   let cloudEspVolumeDraft = '';
   let cloudEspRootDraft = '';
   let cloudEspError = null;
+  let showFactoryResetModal = false;
+  let factoryResetConfirmDraft = '';
+  let factoryResetIncludeCloud = false;
+  let factoryResetCloudTenantDraft = '';
+  let factoryResetCloudVolumeDraft = '';
+  let factoryResetError = null;
   let activeCrypttabPrompt = null;
   let crypttabSubmitting = false;
   let crypttabBackdropEl = null;
@@ -1432,6 +1490,56 @@ export function installStage0BootMenu() {
       return `<span class="stage0-pill cloud-esp" data-stage0-cloud-esp-pill="${escHtml(`${rec.source.tenant}/${rec.source.volume_id}`)}">Cloud ESP: ${escHtml(label)}</span>`;
     }).join('');
 
+    const securityFloor = state.esp?.security_floor ?? null;
+    const minReleaseSeq = Number(securityFloor?.min_release_seq ?? 0);
+    const securityFloorPill = minReleaseSeq > 0
+      ? `<span class="stage0-pill" data-stage0-min-release-seq="${minReleaseSeq}">min_release_seq: ${minReleaseSeq}</span>`
+      : '';
+    const autoFallback = state.esp?.auto_fallback ?? null;
+    const autoFallbackHtml = autoFallback
+      ? `<div class="stage0-autofallback-banner" role="status" data-stage0-auto-fallback="1">Auto-fallback engaged: <code>${escHtml(autoFallback.from_qualified_id || '')}</code> &rarr; <code>${escHtml(autoFallback.to_qualified_id || '')}</code>${autoFallback.reason ? ` (${escHtml(autoFallback.reason)})` : ''}</div>`
+      : '';
+
+    const canSubmitFactoryReset = !busy
+      && isFactoryResetConfirmValid(factoryResetConfirmDraft)
+      && (!factoryResetIncludeCloud || (factoryResetCloudTenantDraft.trim().length > 0 && factoryResetCloudVolumeDraft.trim().length > 0));
+    const factoryResetModalHtml = showFactoryResetModal ? `
+      <form class="stage0-factory-reset-modal" role="dialog" aria-modal="true" aria-label="Confirm Cryptographic Factory Reset" data-stage0-factory-reset-dialog="1" data-stage0-factory-reset-modal>
+        <div class="stage0-factory-reset-title">Cryptographic Factory Reset</div>
+        <div class="stage0-factory-reset-desc">
+          Shreds local <code>/var</code> LUKS2 keyslots / DEK and re-provisions a clean blank <code>/var</code> volume.
+          Out-of-<code>/var</code> anti-rollback <code>min_release_seq</code> and key revocations are strictly preserved.
+        </div>
+        ${cloudSignedIn ? `
+          <div class="stage0-factory-reset-cloud-row">
+            <label>
+              <input type="checkbox" data-stage0-factory-reset-cloud ${factoryResetIncludeCloud ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+              Also purge Cloud <code>/var</code> snapshots &amp; revoke all historical DEK wraps
+            </label>
+            ${factoryResetIncludeCloud ? `
+              <div class="stage0-factory-reset-cloud-fields">
+                <input type="text" placeholder="Cloud tenant (e.g. org-acme)" value="${escHtml(factoryResetCloudTenantDraft)}" spellcheck="false" autocomplete="off" data-stage0-factory-reset-cloud-tenant ${busy ? 'disabled' : ''}>
+                <input type="text" placeholder="Cloud /var volume ID" value="${escHtml(factoryResetCloudVolumeDraft)}" spellcheck="false" autocomplete="off" data-stage0-factory-reset-cloud-volume ${busy ? 'disabled' : ''}>
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
+        <div class="stage0-factory-reset-confirm-row">
+          <label>Type <code>${STAGE0_FACTORY_RESET_CONFIRM}</code> to enable confirmation:</label>
+          <input type="text" value="${escHtml(factoryResetConfirmDraft)}" placeholder="${STAGE0_FACTORY_RESET_CONFIRM}" spellcheck="false" autocomplete="off" data-stage0-factory-reset-confirm-input ${busy ? 'disabled' : ''}>
+        </div>
+        ${factoryResetError ? `<div class="stage0-factory-reset-error" role="alert" data-stage0-factory-reset-error>${escHtml(factoryResetError)}</div>` : ''}
+        <div class="stage0-factory-reset-actions">
+          <button type="submit" class="stage0-danger-btn" data-stage0-factory-reset-confirm ${canSubmitFactoryReset ? '' : 'disabled'}>Confirm Factory Reset</button>
+          <button type="button" data-stage0-factory-reset-cancel ${busy ? 'disabled' : ''}>Cancel</button>
+        </div>
+      </form>
+    ` : '';
+
+    const bootAttemptsMap = state.esp?.boot_attempts && typeof state.esp.boot_attempts === 'object'
+      ? state.esp.boot_attempts
+      : {};
+
     const listHtml = entries.map((entry, idx) => {
       const isSel = idx === selectedIdx;
       const qid = entryQualifiedId(entry);
@@ -1453,6 +1561,14 @@ export function installStage0BootMenu() {
       }
       if (entry._source === 'one-shot' || (isLocalEsp && (qid === localOneshotQid || entry.id === oneshotId))) {
         badges.push('<span class="stage0-badge oneshot">One-Shot</span>');
+      }
+      const attemptRecord = bootAttemptsMap[qid] ?? bootAttemptsMap[entry.id] ?? null;
+      for (const b of formatBootAttemptBadge(attemptRecord, securityFloor)) {
+        if (b.rollbackBlocked) {
+          badges.push(`<span class="stage0-badge ${b.cls}" data-stage0-rollback-blocked="1">${escHtml(b.label)}</span>`);
+        } else {
+          badges.push(`<span class="stage0-badge ${b.cls}" data-stage0-attempt-status="${escHtml(b.status)}" data-stage0-tries-left="${b.triesLeft}">${escHtml(b.label)}</span>`);
+        }
       }
       return `
         <button type="button" role="option" aria-selected="${isSel ? 'true' : 'false'}" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(qid)}" data-stage0-entry-bare-id="${escHtml(entry.id)}" data-stage0-entry-source="${escHtml(sourceKind)}" ${busy ? 'disabled' : ''}>
@@ -1498,6 +1614,7 @@ export function installStage0BootMenu() {
           </div>
           <div class="stage0-meta">
             <span class="stage0-pill">ESP: ${escHtml(state.esp?.esp_volume || 'os-esp-boot-v1')}${state.esp?.esp_read_only ? ' (ro)' : ''}</span>
+            ${securityFloorPill}
             ${loadedCloudEspPills}
             ${cloudContextUser
               ? `<span class="stage0-pill cloud">Cloud: ${escHtml(cloudContextUser)}</span>`
@@ -1512,8 +1629,10 @@ export function installStage0BootMenu() {
         </header>
 
         ${failureHtml}
+        ${autoFallbackHtml}
         ${signInHtml}
         ${cloudEspPanelHtml}
+        ${factoryResetModalHtml}
 
         <div class="stage0-list" role="listbox" aria-label="Boot entries">
           ${listHtml || '<div class="stage0-empty">No boot entries found in /boot/loader/entries/.</div>'}
@@ -1530,6 +1649,7 @@ export function installStage0BootMenu() {
             ${state.esp?.loader?.editor !== false ? `<button type="button" data-stage0-edit-btn ${busy || !active ? 'disabled' : ''}>${editorOpen ? 'Close Editor' : 'Edit Cmdline (e)'}</button>` : ''}
             <button type="button" data-stage0-default-btn ${busy || !active || activeIsCloudEsp ? 'disabled' : ''}${activeIsCloudEsp ? ' title="Local /boot ESP default only accepts local: entries"' : ''}>Set Default (d)</button>
             ${active?._source === 'cloud-preset' ? `<button type="button" data-stage0-save-btn ${busy ? 'disabled' : ''}>Save to /boot (s)</button>` : ''}
+            <button type="button" class="stage0-danger-btn" data-stage0-factory-reset ${busy ? 'disabled' : ''}>Factory Reset…</button>
           </div>
           <div class="stage0-hints">↑/↓ select · Enter boot · e edit · d default (local only) · s save cloud preset</div>
         </footer>
@@ -1585,6 +1705,86 @@ export function installStage0BootMenu() {
     });
     rootEl.querySelector('[data-stage0-default-btn]')?.addEventListener('click', () => void setDefaultSelected());
     rootEl.querySelector('[data-stage0-save-btn]')?.addEventListener('click', () => void saveSelectedPresetToEsp());
+    rootEl.querySelector('[data-stage0-factory-reset]')?.addEventListener('click', () => {
+      pauseCountdown({ updateDom: false });
+      showFactoryResetModal = !showFactoryResetModal;
+      factoryResetConfirmDraft = '';
+      factoryResetError = null;
+      render();
+      if (showFactoryResetModal) {
+        rootEl.querySelector('[data-stage0-factory-reset-confirm-input]')?.focus();
+      }
+    });
+    const syncFactoryResetConfirmBtn = () => {
+      const btn = rootEl?.querySelector('[data-stage0-factory-reset-confirm]');
+      if (!btn) return;
+      const ok = !busy
+        && isFactoryResetConfirmValid(factoryResetConfirmDraft)
+        && (!factoryResetIncludeCloud || (factoryResetCloudTenantDraft.trim().length > 0 && factoryResetCloudVolumeDraft.trim().length > 0));
+      btn.disabled = !ok;
+    };
+    rootEl.querySelector('[data-stage0-factory-reset-confirm-input]')?.addEventListener('input', e => {
+      factoryResetConfirmDraft = e.target.value;
+      syncFactoryResetConfirmBtn();
+    });
+    rootEl.querySelector('[data-stage0-factory-reset-cloud]')?.addEventListener('change', e => {
+      factoryResetIncludeCloud = Boolean(e.target.checked);
+      render();
+    });
+    rootEl.querySelector('[data-stage0-factory-reset-cloud-tenant]')?.addEventListener('input', e => {
+      factoryResetCloudTenantDraft = e.target.value;
+      syncFactoryResetConfirmBtn();
+    });
+    rootEl.querySelector('[data-stage0-factory-reset-cloud-volume]')?.addEventListener('input', e => {
+      factoryResetCloudVolumeDraft = e.target.value;
+      syncFactoryResetConfirmBtn();
+    });
+    rootEl.querySelector('[data-stage0-factory-reset-cancel]')?.addEventListener('click', () => {
+      showFactoryResetModal = false;
+      factoryResetConfirmDraft = '';
+      factoryResetError = null;
+      render();
+    });
+    rootEl.querySelector('[data-stage0-factory-reset-modal]')?.addEventListener('submit', e => {
+      e.preventDefault();
+      if (!isFactoryResetConfirmValid(factoryResetConfirmDraft) || busy) return;
+      void (async () => {
+        busy = true;
+        factoryResetError = null;
+        statusNote = 'Executing cryptographic factory reset…';
+        render();
+        try {
+          const payload = {
+            confirm: STAGE0_FACTORY_RESET_CONFIRM,
+            scope: factoryResetIncludeCloud ? 'local_and_cloud_var' : 'local_var_only',
+            includeCloud: factoryResetIncludeCloud,
+            ...(factoryResetIncludeCloud
+              ? {
+                cloud_var: {
+                  tenant: factoryResetCloudTenantDraft.trim(),
+                  volume_id: factoryResetCloudVolumeDraft.trim(),
+                },
+                cloudTenant: factoryResetCloudTenantDraft.trim(),
+                cloudVolumeId: factoryResetCloudVolumeDraft.trim(),
+              }
+              : {}),
+          };
+          const res = await kernelPort().request('stage0_factory_reset', payload);
+          if (res?.esp) state.esp = res.esp;
+          showFactoryResetModal = false;
+          factoryResetConfirmDraft = '';
+          const seqMsg = res?.preserved_min_release_seq != null
+            ? ` (preserved min_release_seq=${res.preserved_min_release_seq})`
+            : '';
+          statusNote = `Factory reset completed${seqMsg}. Select an entry to boot.`;
+        } catch (err) {
+          factoryResetError = err?.detail || err?.message || String(err);
+        } finally {
+          busy = false;
+          render();
+        }
+      })();
+    });
     rootEl.querySelector('[data-stage0-load-cloud-presets]')?.addEventListener('click', () => {
       pauseCountdown({ updateDom: false });
       void fetchOnlineCloudPresets({ explicit: true });

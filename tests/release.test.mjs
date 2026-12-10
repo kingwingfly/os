@@ -44,7 +44,22 @@ import {
   verifyPqcDetached,
   verifyTrustRotationV3,
 } from '../web/kernel/offline-installer.js';
-import { createBootProfileStore, defaultBootProfile } from '../web/kernel/boot-profile.js';
+import {
+  BOOT_PROFILE_DB_VERSION,
+  BOOT_PROFILE_STORE,
+  BOOT_STATE_STORE,
+  SECURITY_STATE_STORE,
+  createBootProfileStore,
+  defaultBootProfile,
+  defaultBootState,
+  defaultSecurityState,
+  mergeSecurityStateMonotonic,
+} from '../web/kernel/boot-profile.js';
+import {
+  STAGE0_FACTORY_RESET_CONFIRM,
+  formatBootAttemptBadge,
+  isFactoryResetConfirmValid,
+} from '../web/stage0-menu.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(ROOT, 'dist');
@@ -11373,4 +11388,259 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
       h.dispose();
     }
   }
+});
+
+// ============================================================================
+// Phase 5 (#136): IDB v2 boot_state / security_state, Stage 0 Factory Reset Modal,
+// and in-place Stage 2 soft-reboot contracts
+// ============================================================================
+
+test('Phase 5 (#136): boot-profile.js IDB v2 non-destructive upgrade, navigator.locks serialization, and monotonic boot_state/security_state', async () => {
+  assert.equal(BOOT_PROFILE_DB_VERSION, 2, 'BOOT_PROFILE_DB_VERSION must be 2');
+
+  // Build a multi-store fake IndexedDB starting at v1 with an existing profile record so we
+  // prove non-destructive v1 -> v2 schema upgrade preserves `profile` and creates `boot_state`
+  // and `security_state`.
+  let dbVersion = 1;
+  const stores = new Map([
+    [
+      BOOT_PROFILE_STORE,
+      new Map([
+        [
+          'default',
+          {
+            version: 1,
+            root: { cow_fs: { volume_uuid: 'vol-existing-v1', writer_mode: 'fork_on_busy' } },
+            default_user: 'root',
+            generation: null,
+            recovery: false,
+          },
+        ],
+      ]),
+    ],
+  ]);
+  const upgradeVersions = [];
+  const fakeIdbV2 = {
+    open(_name, requestedVersion) {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: {
+            contains: storeName => stores.has(storeName),
+          },
+          createObjectStore(storeName) {
+            if (!stores.has(storeName)) stores.set(storeName, new Map());
+          },
+          transaction(storeName, mode, opts) {
+            if (!stores.has(storeName)) {
+              throw new Error(`Object store not found: ${storeName}`);
+            }
+            const map = stores.get(storeName);
+            const tx = {
+              durability: opts?.durability ?? 'default',
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              abort() {},
+            };
+            return {
+              get durability() { return tx.durability; },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+              abort() { tx.abort(); },
+              objectStore() {
+                return {
+                  get(key) {
+                    const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      g.result = map.has(key) ? structuredClone(map.get(key)) : undefined;
+                      g.onsuccess?.();
+                      if (mode === 'readonly') tx.oncomplete?.();
+                    });
+                    return g;
+                  },
+                  put(val, key) {
+                    map.set(key, structuredClone(val));
+                    queueMicrotask(() => tx.oncomplete?.());
+                  },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.result = db;
+        if (requestedVersion > dbVersion) {
+          upgradeVersions.push([dbVersion, requestedVersion]);
+          dbVersion = requestedVersion;
+          req.onupgradeneeded?.();
+        }
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const acquiredLocks = [];
+  const baseLocks = createMockWebLocks();
+  const trackingLocks = {
+    request(name, opts, cb) {
+      acquiredLocks.push({ name, mode: opts?.mode ?? 'exclusive' });
+      return baseLocks.request(name, opts, cb);
+    },
+  };
+
+  const store = createBootProfileStore({
+    dbName: 'os-boot-profile-p5-test',
+    idb: fakeIdbV2,
+    locks: trackingLocks,
+  });
+
+  // 1. Existing v1 profile survives upgrade intact; new v2 stores exist.
+  const loadedProfile = await store.load();
+  assert.equal(loadedProfile.root.cow_fs.volume_uuid, 'vol-existing-v1');
+  assert.deepEqual(upgradeVersions, [[1, 2]]);
+  assert.ok(stores.has(BOOT_STATE_STORE), 'boot_state store must be created on v1->v2 upgrade');
+  assert.ok(stores.has(SECURITY_STATE_STORE), 'security_state store must be created on v1->v2 upgrade');
+
+  // 2. Defaults & boot_state monotonic next_attempt_id serialized via navigator.locks.
+  assert.deepEqual(await store.loadBootState(), defaultBootState());
+  const savedBoot = await store.saveBootState({
+    version: 1,
+    next_attempt_id: 7,
+    entries: {
+      'local:os-v2.conf': {
+        qualified_id: 'local:os-v2.conf',
+        tries_left: 2,
+        tries_done: 1,
+        status: 'unblessed',
+        release_seq: 5,
+        last_attempt_id: 6,
+        updated_at_sec: 1700000000,
+      },
+    },
+  });
+  assert.equal(savedBoot.next_attempt_id, 7);
+  // Attempt to regress next_attempt_id must clamp monotonically at 7.
+  const regressedBoot = await store.saveBootState({
+    version: 1,
+    next_attempt_id: 2,
+    entries: {},
+  });
+  assert.equal(regressedBoot.next_attempt_id, 7);
+  assert.ok(
+    acquiredLocks.some(l => l.name === 'os-boot-state:os-boot-profile-p5-test' && l.mode === 'exclusive'),
+    'boot_state writes must be serialized via navigator.locks',
+  );
+
+  // 3. security_state strict monotonic merge + survival across profileStore.reset().
+  const k1 = 'a'.repeat(96);
+  const k2 = 'b'.repeat(96);
+  const t1 = 'c'.repeat(96);
+  const t2 = 'd'.repeat(96);
+  assert.deepEqual(await store.loadSecurityState(), defaultSecurityState());
+  const sec1 = await store.saveSecurityState({
+    version: 1,
+    min_release_seq: 5,
+    min_delegation_revocation_seq: 2,
+    trust_epoch: 3,
+    revoked_keys: [k1],
+    revoked_delegations: ['del-1'],
+    committed_trust_sha384: t1,
+    updated_at_sec: 1700000100,
+  });
+  assert.equal(sec1.min_release_seq, 5);
+  assert.deepEqual(sec1.revoked_keys, [k1]);
+
+  // Lower floor / older epoch cannot roll back security_state, while new revocations union in!
+  const sec2 = await store.saveSecurityState({
+    version: 1,
+    min_release_seq: 1,
+    min_delegation_revocation_seq: 0,
+    trust_epoch: 1,
+    revoked_keys: [k2],
+    revoked_delegations: ['del-2'],
+    committed_trust_sha384: t2,
+    updated_at_sec: 1600000000,
+  });
+  assert.equal(sec2.min_release_seq, 5);
+  assert.equal(sec2.min_delegation_revocation_seq, 2);
+  assert.equal(sec2.trust_epoch, 3);
+  assert.equal(sec2.committed_trust_sha384, t1);
+  assert.deepEqual(sec2.revoked_keys, [k1, k2]);
+  assert.deepEqual(sec2.revoked_delegations, ['del-1', 'del-2']);
+  assert.ok(
+    acquiredLocks.some(l => l.name === 'os-security-state:os-boot-profile-p5-test' && l.mode === 'exclusive'),
+    'security_state writes must be serialized via navigator.locks',
+  );
+
+  // Resetting boot profile MUST NOT erase boot_state or security_state!
+  await store.reset();
+  const afterResetSec = await store.loadSecurityState();
+  assert.equal(afterResetSec.min_release_seq, 5);
+  assert.deepEqual(afterResetSec.revoked_keys, [k1, k2]);
+  const afterResetBoot = await store.loadBootState();
+  assert.equal(afterResetBoot.next_attempt_id, 7);
+
+  // Pure helper verification.
+  const merged = mergeSecurityStateMonotonic(sec2, {
+    version: 1,
+    min_release_seq: 9,
+    min_delegation_revocation_seq: 4,
+    trust_epoch: 4,
+    revoked_keys: [],
+    revoked_delegations: [],
+    committed_trust_sha384: t2,
+    updated_at_sec: 1700000200,
+  });
+  assert.equal(merged.min_release_seq, 9);
+  assert.equal(merged.committed_trust_sha384, t2);
+  assert.deepEqual(merged.revoked_keys, [k1, k2]);
+});
+
+test('Phase 5 (#136): Stage 0 boot-attempt badges, Factory Reset confirmation modal, and in-place soft-reboot wiring', async () => {
+  // 1. Exact confirmation token gate.
+  assert.equal(STAGE0_FACTORY_RESET_CONFIRM, 'FACTORY-RESET');
+  assert.equal(isFactoryResetConfirmValid(''), false);
+  assert.equal(isFactoryResetConfirmValid('factory-reset'), false);
+  assert.equal(isFactoryResetConfirmValid('FACTORY-RESET '), false);
+  assert.equal(isFactoryResetConfirmValid('FACTORY-RESE'), false);
+  assert.equal(isFactoryResetConfirmValid('FACTORY-RESET'), true);
+
+  // 2. Per-entry boot-attempt badge formatting (Good / Tries: N/3 / Bad / Blocked < min_release_seq).
+  const goodBadges = formatBootAttemptBadge({ status: 'good', tries_left: 3, release_seq: 5 }, { min_release_seq: 3 });
+  assert.equal(goodBadges.length, 1);
+  assert.equal(goodBadges[0].label, 'Good');
+  assert.equal(goodBadges[0].status, 'good');
+
+  const triesBadges = formatBootAttemptBadge({ status: 'unblessed', tries_left: 2, release_seq: 5 }, { min_release_seq: 3 });
+  assert.equal(triesBadges.length, 1);
+  assert.equal(triesBadges[0].label, 'Tries: 2/3');
+  assert.equal(triesBadges[0].triesLeft, 2);
+
+  const badAndBlocked = formatBootAttemptBadge({ status: 'bad', tries_left: 0, release_seq: 1 }, { min_release_seq: 3 });
+  assert.equal(badAndBlocked.length, 2);
+  assert.equal(badAndBlocked[0].label, 'Bad');
+  assert.equal(badAndBlocked[1].rollbackBlocked, true);
+
+  // 3. Stage 0 menu & client.js wiring verification.
+  const stage0Src = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset'), 'Stage 0 menu must render Factory Reset button');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset-dialog="1"'), 'Stage 0 menu must render confirmation modal');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset-confirm-input'), 'Stage 0 menu must require typed confirmation input');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset-confirm'), 'Stage 0 menu must expose confirm submit button');
+  assert.ok(stage0Src.includes("kernelPort().request('stage0_factory_reset'"), 'Stage 0 confirmation modal must invoke stage0_factory_reset RPC');
+
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes("'stage0_factory_reset'"), 'STAGE0_RPCS must allow stage0_factory_reset');
+  assert.ok(clientSrc.includes('kernel.stage0_factory_reset('), 'client.js must invoke kernel.stage0_factory_reset');
+  assert.ok(clientSrc.includes('/api/volumes/factory-reset'), 'client.js cloudFactoryResetVolume must call POST /api/volumes/factory-reset');
+  assert.ok(clientSrc.includes('set_boot_state_json('), 'client.js must hydrate boot_state from IDB v2');
+  assert.ok(clientSrc.includes('set_security_state_json('), 'client.js must hydrate security_state from IDB v2');
+  assert.ok(clientSrc.includes('kernel.take_soft_reboot_event'), 'client.js case reexec must handle in-place Stage 2 soft-reboot on the same Web Worker');
+  assert.ok(clientSrc.includes('workerInstanceId: kernelId'), 'client.js must expose identical workerInstanceId across soft-reboot');
+
+  const bridgeSrc = await readFile(join(ROOT, 'web/gui/compat-bridge.js'), 'utf8');
+  assert.ok(bridgeSrc.includes("port.on('system-soft-reboot'"), 'compat-bridge.js must handle system-soft-reboot without full page reload');
 });

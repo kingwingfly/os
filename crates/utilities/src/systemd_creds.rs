@@ -1,0 +1,1595 @@
+#![forbid(unsafe_code)]
+//! `systemd-creds` CLI applet — PQC-sealed (`ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM`)
+//! service credential management (`OSCR` v1, Phase 5 #136).
+//!
+//! Subcommands:
+//! - `setup`: generates `0o600` `/var/lib/os/credstore/host.mlkem1024.key` and `0o644`
+//!   `/var/lib/os/credstore/host.mlkem1024.pub.json` (idempotent without `--force`).
+//! - `encrypt`: seals `OSCR` v1 `.cred` blob bound to optional `--unit`, `--name`, `--not-after`.
+//! - `decrypt`: verifies unit/name/expiry/AEAD and unseals a `.cred` blob.
+//! - `cat`: reads a decrypted runtime credential from `$CREDENTIALS_DIRECTORY` /
+//!   `/run/credentials/<unit>/` OR locates, verifies, and unseals an encrypted `.cred` blob.
+//! - `list`: inspects active runtime credentials + `/.extra/credentials` +
+//!   `/var/lib/credstore.encrypted` metadata (never printing plaintext).
+//! - `has-tpm2`: reports `no` with software ML-KEM-1024 vault diagnostic (TPM2 arrives Phase 6).
+
+use pqc_auth::creds::{
+    CRED_MAX_BLOB_LEN, CredKeyScope, CredMetadata, CredSealOptions, CredUnsealPolicy,
+    HostCredKeypair, HostCredPublicKey, MAX_CRED_PLAINTEXT_BYTES, inspect_cred_v1, seal_cred_v1,
+    unseal_cred_v1_with_policy,
+};
+use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+pub const DEFAULT_VAR_CREDSTORE_DIR: &str = "/var/lib/os/credstore";
+pub const DEFAULT_BOOT_CREDSTORE_DIR: &str = "/boot/os/credstore";
+pub const DEFAULT_EXTRA_CREDS_DIR: &str = "/.extra/credentials";
+pub const DEFAULT_ENCRYPTED_CREDS_DIR: &str = "/var/lib/credstore.encrypted";
+pub const DEFAULT_RUNTIME_CREDS_DIR: &str = "/run/credentials";
+
+pub const HOST_KEY_FILENAME: &str = "host.mlkem1024.key";
+pub const HOST_PUB_JSON_FILENAME: &str = "host.mlkem1024.pub.json";
+pub const HOST_PUB_COMPAT_FILENAME: &str = "host.mlkem1024.pub";
+
+pub const TPM2_CREDS_DIAGNOSTIC: &str =
+    "TPM2 hardware sealing is not supported in Phase 5 (arrives in Phase 6); using ML-KEM-1024 software host-key vault";
+
+pub const USAGE: &str = "\
+Usage: systemd-creds COMMAND [OPTIONS]
+
+Manage PQC-sealed (ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM) OSCR v1 credentials.
+Commands:
+  setup [--location=var|boot] [--key-dir DIR] [--force] [--json]
+      Generate host ML-KEM-1024 keypair (0600 host.mlkem1024.key + 0644 host.mlkem1024.pub.json).
+  encrypt [--unit=UNIT] [--name=NAME] [--not-after=UNIX_S] [--scope=host|org|custom]
+          [--key=FILE] [--key-dir=DIR] [--now=UNIX_S] [IN|-] [OUT|-]
+      Seal plaintext into an OSCR v1 .cred blob.
+  decrypt [--unit=UNIT] [--name=NAME] [--key=FILE] [--key-dir=DIR]
+          [--timestamp=UNIX_S|--now=UNIX_S] [IN|-] [OUT|-]
+      Verify bindings/expiry/AEAD and unseal an OSCR v1 .cred blob.
+  cat [--unit=UNIT] [--name=NAME] [--key=FILE] [--key-dir=DIR]
+      [--timestamp=UNIX_S|--now=UNIX_S] <NAME|PATH>
+      Print a decrypted runtime credential or verify and unseal an encrypted .cred file.
+  list [--unit=UNIT] [--extra-dir=DIR] [--encrypted-dir=DIR] [--runtime-dir=DIR]
+       [--now=UNIX_S] [--json]
+      List runtime and encrypted .cred metadata (never prints plaintext).
+  has-tpm2 [--json]
+      Report TPM2 availability (exits 1 in Phase 5; software ML-KEM-1024 vault active).";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn current_uid() -> u32 {
+    if let Ok(reply) = os_posix::batch(&[abi::Call::Getcreds])
+        && let Some(Ok(val)) = reply.results.into_iter().next().map(|r| r.into_result())
+        && let Ok(creds) = serde_json::from_value::<abi::Creds>(val)
+    {
+        return creds.uid;
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        0
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        u32::MAX
+    }
+}
+
+fn set_path_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        let p = path.to_string_lossy();
+        let reply = os_posix::batch(&[abi::Call::Chmod {
+            path: p.into_owned(),
+            mode: mode as u16,
+        }])?;
+        if let Some(res) = reply.results.into_iter().next() {
+            res.into_result()
+                .map_err(|e| io::Error::other(os_posix::OsCallError(e)))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Ensure no component at `path` is a symlink and verify strict private-key permissions (`0600`
+/// / no group or world bits) when enforcing system key hygiene.
+pub(crate) fn check_private_key_security(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink private key '{}'",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "private key '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "private key '{}' has insecure mode {:04o} (must not be group/world accessible)",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        if let Ok(reply) = os_posix::batch(&[abi::Call::Lstat {
+            path: path.to_string_lossy().into_owned(),
+        }]) && let Some(Ok(val)) = reply.results.into_iter().next().map(|r| r.into_result())
+            && let Ok(st) = serde_json::from_value::<abi::Stat>(val)
+        {
+            let mode = st.mode & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "private key '{}' has insecure mode {:04o} (must not be group/world accessible)",
+                    path.display(),
+                    mode
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path` with explicit file `mode` (`0o600` or `0o644`) via
+/// `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`.
+pub(crate) fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cred");
+    let tmp_path = parent.join(format!(".{base}.tmp.{seq}"));
+
+    let res = (|| -> io::Result<()> {
+        let mut f = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(&tmp_path)?
+            }
+            #[cfg(target_os = "wasi")]
+            {
+                let umask = if (mode & 0o077) == 0 { 0o177 } else { 0o022 };
+                let prev = os_posix::umask(umask);
+                let opened = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path);
+                os_posix::umask(prev);
+                opened?
+            }
+            #[cfg(not(any(unix, target_os = "wasi")))]
+            {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?
+            }
+        };
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        let _ = set_path_mode(&tmp_path, mode);
+        fs::rename(&tmp_path, path)?;
+        let _ = set_path_mode(path, mode);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn read_bytes_capped(path: &Path, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink input '{}'", path.display()));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    read_reader_capped(file, max_bytes, &path.display().to_string())
+}
+
+fn read_reader_capped<R: io::Read>(
+    reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut buf = Zeroizing::new(Vec::new());
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum permitted size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Load a host credential public key from an explicit `--key` file or search key directories.
+pub(crate) fn load_recipient_public_key(
+    explicit_key: Option<&Path>,
+    key_dir: Option<&Path>,
+) -> Result<HostCredPublicKey, String> {
+    if let Some(path) = explicit_key {
+        let text = Zeroizing::new(
+            fs::read_to_string(path).map_err(|e| format!("read key '{}': {e}", path.display()))?,
+        );
+        return HostCredPublicKey::from_pub_or_key_json(&text)
+            .map_err(|e| format!("parse key '{}': {e}", path.display()));
+    }
+    let dirs: Vec<PathBuf> = match key_dir {
+        Some(d) => vec![d.to_path_buf()],
+        None => vec![
+            PathBuf::from(DEFAULT_VAR_CREDSTORE_DIR),
+            PathBuf::from(DEFAULT_BOOT_CREDSTORE_DIR),
+        ],
+    };
+    let mut tried = Vec::new();
+    for dir in &dirs {
+        for name in [
+            HOST_PUB_JSON_FILENAME,
+            HOST_PUB_COMPAT_FILENAME,
+            HOST_KEY_FILENAME,
+        ] {
+            let candidate = dir.join(name);
+            tried.push(candidate.display().to_string());
+            match fs::read_to_string(&candidate) {
+                Ok(text) => {
+                    let text = Zeroizing::new(text);
+                    return HostCredPublicKey::from_pub_or_key_json(&text)
+                        .map_err(|e| format!("parse key '{}': {e}", candidate.display()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("read key '{}': {e}", candidate.display())),
+            }
+        }
+    }
+    Err(format!(
+        "host credential public key not found (checked: {}; run 'systemd-creds setup' first)",
+        tried.join(", ")
+    ))
+}
+
+/// Load a host ML-KEM-1024 private keypair matching `wanted_key_id_hex` (if supplied).
+pub fn load_host_keypair_for_id(
+    explicit_key: Option<&Path>,
+    key_dir: Option<&Path>,
+    wanted_key_id_hex: Option<&str>,
+) -> Result<HostCredKeypair, String> {
+    if let Some(path) = explicit_key {
+        check_private_key_security(path)?;
+        let text = Zeroizing::new(
+            fs::read_to_string(path).map_err(|e| format!("read key '{}': {e}", path.display()))?,
+        );
+        return HostCredKeypair::from_json_file(&text)
+            .map_err(|e| format!("parse key '{}': {e}", path.display()));
+    }
+    let dirs: Vec<PathBuf> = match key_dir {
+        Some(d) => vec![d.to_path_buf()],
+        None => vec![
+            PathBuf::from(DEFAULT_VAR_CREDSTORE_DIR),
+            PathBuf::from(DEFAULT_BOOT_CREDSTORE_DIR),
+        ],
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in &dirs {
+        candidates.push(dir.join(HOST_KEY_FILENAME));
+        if let Some(kid) = wanted_key_id_hex
+            && kid.len() == 96
+            && kid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            candidates.push(dir.join("keys").join(format!("{kid}.key")));
+        }
+    }
+    let mut first_loaded: Option<HostCredKeypair> = None;
+    for path in &candidates {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("stat '{}': {e}", path.display())),
+            Ok(_) => {}
+        }
+        check_private_key_security(path)?;
+        let text = Zeroizing::new(
+            fs::read_to_string(path).map_err(|e| format!("read key '{}': {e}", path.display()))?,
+        );
+        let kp = HostCredKeypair::from_json_file(&text)
+            .map_err(|e| format!("parse key '{}': {e}", path.display()))?;
+        if wanted_key_id_hex.is_none_or(|want| kp.key_id_hex() == want) {
+            return Ok(kp);
+        }
+        if first_loaded.is_none() {
+            first_loaded = Some(kp);
+        }
+    }
+    if let Some(kp) = first_loaded {
+        return Ok(kp);
+    }
+    Err(format!(
+        "host credential private key not found (checked: {}; run 'systemd-creds setup' first)",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+#[derive(Serialize)]
+struct SetupReport {
+    created: bool,
+    key_path: String,
+    pub_path: String,
+    key_id_hex: String,
+    scope: String,
+    created_unix_s: u64,
+}
+
+#[derive(Serialize)]
+struct ListedCredential {
+    source: String,
+    path: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cred_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_id_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_unix_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_after_unix_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expired: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plaintext_len: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn parse_scope(raw: &str) -> Result<CredKeyScope, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "host" => Ok(CredKeyScope::Host),
+        "org" => Ok(CredKeyScope::Org),
+        "custom" => Ok(CredKeyScope::Custom),
+        other => Err(format!(
+            "invalid --scope '{other}' (expected host|org|custom)"
+        )),
+    }
+}
+
+fn take_opt_val(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_owned());
+    }
+    let Some(next) = args.get(*idx + 1) else {
+        return Err(format!("option '{flag}' requires a value"));
+    };
+    *idx += 1;
+    Ok(next.clone())
+}
+
+fn run_setup(args: &[String]) -> (Option<String>, Option<String>, i32) {
+    let mut key_dir: Option<PathBuf> = None;
+    let mut location = "var".to_owned();
+    let mut force = false;
+    let mut json = false;
+    let mut now_override: Option<u64> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with("--"))
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
+            "-h" | "--help" => return (Some(USAGE.to_owned()), None, 0),
+            "--force" => force = true,
+            "--json" => json = true,
+            "--location" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) if v == "var" || v == "boot" => location = v,
+                Ok(v) => {
+                    return (
+                        None,
+                        Some(format!(
+                            "systemd-creds: invalid --location '{v}' (expected var|boot)"
+                        )),
+                        2,
+                    );
+                }
+                Err(e) => return (None, Some(format!("systemd-creds: {e}")), 2),
+            },
+            "--key-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_dir = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds: {e}")), 2),
+            },
+            "--now" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ts) => now_override = Some(ts),
+                    Err(_) => {
+                        return (
+                            None,
+                            Some(format!("systemd-creds: invalid --now '{v}'")),
+                            2,
+                        );
+                    }
+                },
+                Err(e) => return (None, Some(format!("systemd-creds: {e}")), 2),
+            },
+            other => {
+                return (
+                    None,
+                    Some(format!("systemd-creds setup: unsupported option '{other}'")),
+                    2,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let using_default_dir = key_dir.is_none();
+    if using_default_dir && current_uid() != 0 {
+        return (
+            None,
+            Some("systemd-creds setup: root privileges required (run with sudo)".to_owned()),
+            1,
+        );
+    }
+
+    let dir = key_dir.unwrap_or_else(|| {
+        if location == "boot" {
+            PathBuf::from(DEFAULT_BOOT_CREDSTORE_DIR)
+        } else {
+            PathBuf::from(DEFAULT_VAR_CREDSTORE_DIR)
+        }
+    });
+    let key_path = dir.join(HOST_KEY_FILENAME);
+    let pub_path = dir.join(HOST_PUB_JSON_FILENAME);
+
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return (
+            None,
+            Some(format!("systemd-creds setup: mkdir {}: {e}", dir.display())),
+            1,
+        );
+    }
+    let _ = set_path_mode(&dir, 0o700);
+
+    let (kp, created) = if !force && key_path.exists() {
+        if let Err(e) = check_private_key_security(&key_path) {
+            return (None, Some(format!("systemd-creds setup: {e}")), 1);
+        }
+        let text = match fs::read_to_string(&key_path) {
+            Ok(t) => Zeroizing::new(t),
+            Err(e) => {
+                return (
+                    None,
+                    Some(format!(
+                        "systemd-creds setup: read {}: {e}",
+                        key_path.display()
+                    )),
+                    1,
+                );
+            }
+        };
+        let existing = match HostCredKeypair::from_json_file(&text) {
+            Ok(k) => k,
+            Err(e) => {
+                return (
+                    None,
+                    Some(format!(
+                        "systemd-creds setup: invalid existing key {}: {e}",
+                        key_path.display()
+                    )),
+                    1,
+                );
+            }
+        };
+        if !pub_path.exists() {
+            let pub_json = match existing.public_json() {
+                Ok(j) => j,
+                Err(e) => return (None, Some(format!("systemd-creds setup: {e}")), 1),
+            };
+            if let Err(e) = write_file_atomic_mode(&pub_path, pub_json.as_bytes(), 0o644) {
+                return (
+                    None,
+                    Some(format!(
+                        "systemd-creds setup: write {}: {e}",
+                        pub_path.display()
+                    )),
+                    1,
+                );
+            }
+        }
+        (existing, false)
+    } else {
+        let now = now_override.unwrap_or_else(current_unix_secs);
+        let fresh = match HostCredKeypair::generate_with_meta(CredKeyScope::Host, now) {
+            Ok(k) => k,
+            Err(e) => return (None, Some(format!("systemd-creds setup: {e}")), 1),
+        };
+        let key_json = match fresh.to_json_file() {
+            Ok(j) => j,
+            Err(e) => return (None, Some(format!("systemd-creds setup: {e}")), 1),
+        };
+        let pub_json = match fresh.public_json() {
+            Ok(j) => j,
+            Err(e) => return (None, Some(format!("systemd-creds setup: {e}")), 1),
+        };
+        if let Err(e) = write_file_atomic_mode(&key_path, key_json.as_bytes(), 0o600) {
+            return (
+                None,
+                Some(format!(
+                    "systemd-creds setup: write {}: {e}",
+                    key_path.display()
+                )),
+                1,
+            );
+        }
+        if let Err(e) = write_file_atomic_mode(&pub_path, pub_json.as_bytes(), 0o644) {
+            return (
+                None,
+                Some(format!(
+                    "systemd-creds setup: write {}: {e}",
+                    pub_path.display()
+                )),
+                1,
+            );
+        }
+        (fresh, true)
+    };
+
+    let report = SetupReport {
+        created,
+        key_path: key_path.display().to_string(),
+        pub_path: pub_path.display().to_string(),
+        key_id_hex: kp.key_id_hex(),
+        scope: kp.scope().as_str().to_owned(),
+        created_unix_s: kp.created_unix_s(),
+    };
+    let out = if json {
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    } else {
+        format!(
+            "{} host ML-KEM-1024 credential keypair\n  Private key (0600): {}\n  Public key  (0644): {}\n  Key ID:             {}",
+            if created { "Generated" } else { "Verified existing" },
+            report.key_path,
+            report.pub_path,
+            report.key_id_hex
+        )
+    };
+    (Some(out), None, 0)
+}
+
+fn run_encrypt(
+    args: &[String],
+    stdin_override: Option<&[u8]>,
+) -> (Option<Vec<u8>>, Option<String>, i32) {
+    let mut unit: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut not_after: Option<u64> = None;
+    let mut scope = CredKeyScope::Host;
+    let mut key_file: Option<PathBuf> = None;
+    let mut key_dir: Option<PathBuf> = None;
+    let mut now_override: Option<u64> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with("--"))
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
+            "-h" | "--help" => return (Some(USAGE.as_bytes().to_vec()), None, 0),
+            "--unit" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => unit = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            "--name" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => name = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            "--not-after" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ts) if ts > 0 => not_after = Some(ts),
+                    _ => {
+                        return (
+                            None,
+                            Some(format!(
+                                "systemd-creds encrypt: invalid --not-after '{v}' (expected UNIX seconds > 0)"
+                            )),
+                            2,
+                        );
+                    }
+                },
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            "--scope" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match parse_scope(&v) {
+                    Ok(s) => scope = s,
+                    Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+                },
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            "--key" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_file = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            "--key-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_dir = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            "--now" | "--timestamp" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ts) => now_override = Some(ts),
+                    Err(_) => {
+                        return (
+                            None,
+                            Some(format!("systemd-creds encrypt: invalid {flag} '{v}'")),
+                            2,
+                        );
+                    }
+                },
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 2),
+            },
+            other if other.starts_with('-') && other != "-" => {
+                return (
+                    None,
+                    Some(format!("systemd-creds encrypt: unsupported option '{other}'")),
+                    2,
+                );
+            }
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if pos.len() > 2 {
+        return (
+            None,
+            Some("systemd-creds encrypt: expected at most [IN|-] [OUT|-]".to_owned()),
+            2,
+        );
+    }
+
+    let pub_key = match load_recipient_public_key(key_file.as_deref(), key_dir.as_deref()) {
+        Ok(pk) => pk,
+        Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 1),
+    };
+
+    let input_spec = pos.first().map(String::as_str).unwrap_or("-");
+    let plaintext = if input_spec == "-" {
+        match stdin_override {
+            Some(buf) => {
+                if buf.len() > MAX_CRED_PLAINTEXT_BYTES {
+                    return (
+                        None,
+                        Some(format!(
+                            "systemd-creds encrypt: input exceeds max plaintext size ({MAX_CRED_PLAINTEXT_BYTES} bytes)"
+                        )),
+                        1,
+                    );
+                }
+                Zeroizing::new(buf.to_vec())
+            }
+            None => match read_reader_capped(io::stdin(), MAX_CRED_PLAINTEXT_BYTES, "stdin") {
+                Ok(b) => b,
+                Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 1),
+            },
+        }
+    } else {
+        match read_bytes_capped(Path::new(input_spec), MAX_CRED_PLAINTEXT_BYTES) {
+            Ok(b) => b,
+            Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 1),
+        }
+    };
+
+    let created_unix_s = now_override.unwrap_or_else(current_unix_secs);
+    let opts = CredSealOptions {
+        scope,
+        unit_name: unit.as_deref(),
+        cred_name: name.as_deref(),
+        created_unix_s,
+        not_after_unix_s: not_after,
+    };
+    let blob = match seal_cred_v1(pub_key.encapsulation_key(), &plaintext, &opts) {
+        Ok(b) => b,
+        Err(e) => return (None, Some(format!("systemd-creds encrypt: {e}")), 1),
+    };
+
+    let out_spec = pos.get(1).map(String::as_str).unwrap_or("-");
+    if out_spec == "-" {
+        (Some(blob), None, 0)
+    } else {
+        match write_file_atomic_mode(Path::new(out_spec), &blob, 0o600) {
+            Ok(()) => (None, None, 0),
+            Err(e) => (
+                None,
+                Some(format!("systemd-creds encrypt: write {out_spec}: {e}")),
+                1,
+            ),
+        }
+    }
+}
+
+fn unseal_blob_with_options(
+    blob: &[u8],
+    unit: Option<&str>,
+    name: Option<&str>,
+    key_file: Option<&Path>,
+    key_dir: Option<&Path>,
+    now_unix_s: u64,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let meta = inspect_cred_v1(blob).map_err(|e| e.to_string())?;
+    let kp = load_host_keypair_for_id(key_file, key_dir, Some(&meta.key_id_hex))?;
+    let policy = CredUnsealPolicy {
+        expected_unit: unit,
+        require_unit_binding: false,
+        expected_name: name,
+        require_cred_name: false,
+        now_unix_s,
+    };
+    unseal_cred_v1_with_policy(&kp, blob, &policy).map_err(|e| e.to_string())
+}
+
+fn run_decrypt(
+    args: &[String],
+    stdin_override: Option<&[u8]>,
+) -> (Option<Vec<u8>>, Option<String>, i32) {
+    let mut unit: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut key_dir: Option<PathBuf> = None;
+    let mut now_override: Option<u64> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with("--"))
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
+            "-h" | "--help" => return (Some(USAGE.as_bytes().to_vec()), None, 0),
+            "--unit" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => unit = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
+            },
+            "--name" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => name = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
+            },
+            "--key" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_file = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
+            },
+            "--key-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_dir = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
+            },
+            "--timestamp" | "--now" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ts) => now_override = Some(ts),
+                    Err(_) => {
+                        return (
+                            None,
+                            Some(format!("systemd-creds decrypt: invalid {flag} '{v}'")),
+                            2,
+                        );
+                    }
+                },
+                Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
+            },
+            other if other.starts_with('-') && other != "-" => {
+                return (
+                    None,
+                    Some(format!("systemd-creds decrypt: unsupported option '{other}'")),
+                    2,
+                );
+            }
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if pos.len() > 2 {
+        return (
+            None,
+            Some("systemd-creds decrypt: expected at most [IN|-] [OUT|-]".to_owned()),
+            2,
+        );
+    }
+
+    let input_spec = pos.first().map(String::as_str).unwrap_or("-");
+    let blob = if input_spec == "-" {
+        match stdin_override {
+            Some(buf) => Zeroizing::new(buf.to_vec()),
+            None => match read_reader_capped(io::stdin(), CRED_MAX_BLOB_LEN, "stdin") {
+                Ok(b) => b,
+                Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 1),
+            },
+        }
+    } else {
+        match read_bytes_capped(Path::new(input_spec), CRED_MAX_BLOB_LEN) {
+            Ok(b) => b,
+            Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 1),
+        }
+    };
+
+    let now_unix_s = now_override.unwrap_or_else(current_unix_secs);
+    let plaintext = match unseal_blob_with_options(
+        &blob,
+        unit.as_deref(),
+        name.as_deref(),
+        key_file.as_deref(),
+        key_dir.as_deref(),
+        now_unix_s,
+    ) {
+        Ok(pt) => pt,
+        Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 1),
+    };
+
+    let out_spec = pos.get(1).map(String::as_str).unwrap_or("-");
+    if out_spec == "-" {
+        (Some(plaintext.to_vec()), None, 0)
+    } else {
+        match write_file_atomic_mode(Path::new(out_spec), &plaintext, 0o600) {
+            Ok(()) => (None, None, 0),
+            Err(e) => (
+                None,
+                Some(format!("systemd-creds decrypt: write {out_spec}: {e}")),
+                1,
+            ),
+        }
+    }
+}
+
+fn valid_cred_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains(['/', '\\', '\0'])
+        && !s.chars().any(char::is_control)
+}
+
+fn run_cat(args: &[String]) -> (Option<Vec<u8>>, Option<String>, i32) {
+    let mut unit: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut key_dir: Option<PathBuf> = None;
+    let mut extra_dir = PathBuf::from(DEFAULT_EXTRA_CREDS_DIR);
+    let mut encrypted_dir = PathBuf::from(DEFAULT_ENCRYPTED_CREDS_DIR);
+    let mut runtime_dir = PathBuf::from(DEFAULT_RUNTIME_CREDS_DIR);
+    let mut now_override: Option<u64> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with("--"))
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
+            "-h" | "--help" => return (Some(USAGE.as_bytes().to_vec()), None, 0),
+            "--unit" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => unit = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--name" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => name = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--key" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_file = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--key-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => key_dir = Some(PathBuf::from(v)),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--extra-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => extra_dir = PathBuf::from(v),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--encrypted-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => encrypted_dir = PathBuf::from(v),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--runtime-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => runtime_dir = PathBuf::from(v),
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            "--timestamp" | "--now" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ts) => now_override = Some(ts),
+                    Err(_) => {
+                        return (
+                            None,
+                            Some(format!("systemd-creds cat: invalid {flag} '{v}'")),
+                            2,
+                        );
+                    }
+                },
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
+            },
+            other if other.starts_with('-') => {
+                return (
+                    None,
+                    Some(format!("systemd-creds cat: unsupported option '{other}'")),
+                    2,
+                );
+            }
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if pos.len() != 1 {
+        return (
+            None,
+            Some("systemd-creds cat: expected exactly one <NAME|PATH>".to_owned()),
+            2,
+        );
+    }
+    let target = &pos[0];
+    let now_unix_s = now_override.unwrap_or_else(current_unix_secs);
+
+    // 1. Explicit file path to an encrypted `.cred` blob -> verify & unseal.
+    if target.contains('/') || target.ends_with(".cred") {
+        let blob = match read_bytes_capped(Path::new(target), CRED_MAX_BLOB_LEN) {
+            Ok(b) => b,
+            Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 1),
+        };
+        return match unseal_blob_with_options(
+            &blob,
+            unit.as_deref(),
+            name.as_deref(),
+            key_file.as_deref(),
+            key_dir.as_deref(),
+            now_unix_s,
+        ) {
+            Ok(pt) => (Some(pt.to_vec()), None, 0),
+            Err(e) => (None, Some(format!("systemd-creds cat: {e}")), 1),
+        };
+    }
+
+    if !valid_cred_segment(target) {
+        return (
+            None,
+            Some(format!("systemd-creds cat: invalid credential name '{target}'")),
+            2,
+        );
+    }
+
+    // 2. Active decrypted runtime credential in $CREDENTIALS_DIRECTORY or /run/credentials/<unit>/.
+    if let Some(ref u) = unit {
+        if !valid_cred_segment(u) {
+            return (
+                None,
+                Some(format!("systemd-creds cat: invalid --unit '{u}'")),
+                2,
+            );
+        }
+        let runtime_path = runtime_dir.join(u).join(target);
+        if runtime_path.is_file() {
+            return match read_bytes_capped(&runtime_path, MAX_CRED_PLAINTEXT_BYTES) {
+                Ok(pt) => (Some(pt.to_vec()), None, 0),
+                Err(e) => (None, Some(format!("systemd-creds cat: {e}")), 1),
+            };
+        }
+    } else if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY")
+        && !cred_dir.is_empty()
+    {
+        let runtime_path = Path::new(&cred_dir).join(target);
+        if runtime_path.is_file() {
+            return match read_bytes_capped(&runtime_path, MAX_CRED_PLAINTEXT_BYTES) {
+                Ok(pt) => (Some(pt.to_vec()), None, 0),
+                Err(e) => (None, Some(format!("systemd-creds cat: {e}")), 1),
+            };
+        }
+    }
+
+    // 3. Fall back to encrypted credential stores (`/.extra/credentials` then `/var/lib/credstore.encrypted`).
+    let mut search_paths = Vec::new();
+    for dir in [&extra_dir, &encrypted_dir] {
+        if let Some(ref u) = unit {
+            search_paths.push(dir.join(format!("{u}.{target}.cred")));
+        }
+        search_paths.push(dir.join(format!("{target}.cred")));
+    }
+    for cand in search_paths {
+        if cand.exists() {
+            let blob = match read_bytes_capped(&cand, CRED_MAX_BLOB_LEN) {
+                Ok(b) => b,
+                Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 1),
+            };
+            let eff_name = name.as_deref().or(Some(target.as_str()));
+            return match unseal_blob_with_options(
+                &blob,
+                unit.as_deref(),
+                eff_name,
+                key_file.as_deref(),
+                key_dir.as_deref(),
+                now_unix_s,
+            ) {
+                Ok(pt) => (Some(pt.to_vec()), None, 0),
+                Err(e) => (None, Some(format!("systemd-creds cat: {e}")), 1),
+            };
+        }
+    }
+
+    (
+        None,
+        Some(format!(
+            "systemd-creds cat: credential '{target}' not found in runtime or encrypted stores"
+        )),
+        1,
+    )
+}
+
+fn scan_encrypted_dir(
+    source: &str,
+    dir: &Path,
+    unit_filter: Option<&str>,
+    now_unix_s: u64,
+    out: &mut Vec<ListedCredential>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".cred") && !fname.ends_with(".creds") {
+            continue;
+        }
+        match read_bytes_capped(&path, CRED_MAX_BLOB_LEN)
+            .and_then(|b| inspect_cred_v1(&b).map_err(|e| e.to_string()))
+        {
+            Ok(meta) => {
+                if let Some(uf) = unit_filter
+                    && meta.unit_name.as_deref() != Some(uf)
+                {
+                    continue;
+                }
+                out.push(listed_from_meta(source, &path, fname, &meta, now_unix_s));
+            }
+            Err(e) => {
+                if unit_filter.is_some() {
+                    continue;
+                }
+                out.push(ListedCredential {
+                    source: source.to_owned(),
+                    path: path.display().to_string(),
+                    name: fname.to_owned(),
+                    unit_name: None,
+                    cred_name: None,
+                    scope: None,
+                    key_id_hex: None,
+                    created_unix_s: None,
+                    not_after_unix_s: None,
+                    expired: None,
+                    plaintext_len: None,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+}
+
+fn listed_from_meta(
+    source: &str,
+    path: &Path,
+    fname: &str,
+    meta: &CredMetadata,
+    now_unix_s: u64,
+) -> ListedCredential {
+    ListedCredential {
+        source: source.to_owned(),
+        path: path.display().to_string(),
+        name: fname.to_owned(),
+        unit_name: meta.unit_name.clone(),
+        cred_name: meta.cred_name.clone(),
+        scope: Some(meta.scope.as_str().to_owned()),
+        key_id_hex: Some(meta.key_id_hex.clone()),
+        created_unix_s: Some(meta.created_unix_s),
+        not_after_unix_s: meta.not_after_unix_s,
+        expired: Some(meta.is_expired(now_unix_s)),
+        plaintext_len: Some(meta.plaintext_len),
+        error: None,
+    }
+}
+
+fn scan_runtime_dir(
+    runtime_dir: &Path,
+    unit_filter: Option<&str>,
+    out: &mut Vec<ListedCredential>,
+) {
+    let Ok(rd) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    let mut unit_dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    unit_dirs.sort();
+    for udir in unit_dirs {
+        let Some(uname) = udir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(uf) = unit_filter
+            && uname != uf
+        {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&udir) else {
+            continue;
+        };
+        let mut fpaths: Vec<PathBuf> = files.flatten().map(|e| e.path()).collect();
+        fpaths.sort();
+        for fpath in fpaths {
+            let Some(cname) = fpath.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let len = fs::symlink_metadata(&fpath).ok().map(|m| m.len() as usize);
+            out.push(ListedCredential {
+                source: "runtime".to_owned(),
+                path: fpath.display().to_string(),
+                name: cname.to_owned(),
+                unit_name: Some(uname.to_owned()),
+                cred_name: Some(cname.to_owned()),
+                scope: None,
+                key_id_hex: None,
+                created_unix_s: None,
+                not_after_unix_s: None,
+                expired: Some(false),
+                plaintext_len: len,
+                error: None,
+            });
+        }
+    }
+}
+
+fn run_list(args: &[String]) -> (Option<String>, Option<String>, i32) {
+    let mut unit_filter: Option<String> = None;
+    let mut extra_dir = PathBuf::from(DEFAULT_EXTRA_CREDS_DIR);
+    let mut encrypted_dir = PathBuf::from(DEFAULT_ENCRYPTED_CREDS_DIR);
+    let mut runtime_dir = PathBuf::from(DEFAULT_RUNTIME_CREDS_DIR);
+    let mut now_override: Option<u64> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with("--"))
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
+            "-h" | "--help" => return (Some(USAGE.to_owned()), None, 0),
+            "--json" => json = true,
+            "--unit" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => unit_filter = Some(v),
+                Err(e) => return (None, Some(format!("systemd-creds list: {e}")), 2),
+            },
+            "--extra-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => extra_dir = PathBuf::from(v),
+                Err(e) => return (None, Some(format!("systemd-creds list: {e}")), 2),
+            },
+            "--encrypted-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => encrypted_dir = PathBuf::from(v),
+                Err(e) => return (None, Some(format!("systemd-creds list: {e}")), 2),
+            },
+            "--runtime-dir" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => runtime_dir = PathBuf::from(v),
+                Err(e) => return (None, Some(format!("systemd-creds list: {e}")), 2),
+            },
+            "--now" | "--timestamp" => match take_opt_val(args, &mut i, inline, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ts) => now_override = Some(ts),
+                    Err(_) => {
+                        return (
+                            None,
+                            Some(format!("systemd-creds list: invalid {flag} '{v}'")),
+                            2,
+                        );
+                    }
+                },
+                Err(e) => return (None, Some(format!("systemd-creds list: {e}")), 2),
+            },
+            other => {
+                return (
+                    None,
+                    Some(format!("systemd-creds list: unsupported option '{other}'")),
+                    2,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let now_unix_s = now_override.unwrap_or_else(current_unix_secs);
+    let mut items = Vec::new();
+    scan_runtime_dir(&runtime_dir, unit_filter.as_deref(), &mut items);
+    scan_encrypted_dir("extra", &extra_dir, unit_filter.as_deref(), now_unix_s, &mut items);
+    scan_encrypted_dir(
+        "encrypted",
+        &encrypted_dir,
+        unit_filter.as_deref(),
+        now_unix_s,
+        &mut items,
+    );
+
+    if json {
+        let payload = serde_json::json!({ "credentials": items });
+        return (
+            Some(serde_json::to_string_pretty(&payload).unwrap_or_default()),
+            None,
+            0,
+        );
+    }
+
+    if items.is_empty() {
+        return (Some("No credentials found.".to_owned()), None, 0);
+    }
+    let mut lines = vec![format!(
+        "{:<10} {:<24} {:<20} {:<10} {}",
+        "SOURCE", "UNIT", "NAME", "STATUS", "PATH"
+    )];
+    for item in &items {
+        let status = if item.error.is_some() {
+            "invalid"
+        } else if item.expired == Some(true) {
+            "expired"
+        } else {
+            "ok"
+        };
+        lines.push(format!(
+            "{:<10} {:<24} {:<20} {:<10} {}",
+            item.source,
+            item.unit_name.as_deref().unwrap_or("-"),
+            item.cred_name.as_deref().unwrap_or(&item.name),
+            status,
+            item.path
+        ));
+    }
+    (Some(lines.join("\n")), None, 0)
+}
+
+fn run_has_tpm2(args: &[String]) -> (Option<String>, Option<String>, i32) {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return (Some(USAGE.to_owned()), None, 0),
+            "--json" | "--json=pretty" | "--json=short" => json = true,
+            other => {
+                return (
+                    None,
+                    Some(format!(
+                        "systemd-creds has-tpm2: unsupported option '{other}'"
+                    )),
+                    2,
+                );
+            }
+        }
+    }
+    if json {
+        let doc = serde_json::json!({
+            "has_tpm2": false,
+            "mode": "software-vault",
+            "kem": "ML-KEM-1024",
+            "reason": TPM2_CREDS_DIAGNOSTIC,
+        });
+        (
+            Some(serde_json::to_string_pretty(&doc).unwrap_or_default()),
+            None,
+            1,
+        )
+    } else {
+        (
+            Some(format!("no ({TPM2_CREDS_DIAGNOSTIC})")),
+            None,
+            1,
+        )
+    }
+}
+
+pub fn run_with_stdin(
+    args: &[String],
+    stdin_override: Option<&[u8]>,
+) -> (Option<Vec<u8>>, Option<String>, i32) {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return (None, Some(format!("systemd-creds: missing subcommand\n{USAGE}")), 2);
+    };
+    match cmd {
+        "-h" | "--help" | "help" => (Some(USAGE.as_bytes().to_vec()), None, 0),
+        "setup" => {
+            let (out, err, code) = run_setup(&args[1..]);
+            (out.map(|s| format!("{s}\n").into_bytes()), err, code)
+        }
+        "encrypt" => run_encrypt(&args[1..], stdin_override),
+        "decrypt" => run_decrypt(&args[1..], stdin_override),
+        "cat" => run_cat(&args[1..]),
+        "list" => {
+            let (out, err, code) = run_list(&args[1..]);
+            (out.map(|s| format!("{s}\n").into_bytes()), err, code)
+        }
+        "has-tpm2" => {
+            let (out, err, code) = run_has_tpm2(&args[1..]);
+            (out.map(|s| format!("{s}\n").into_bytes()), err, code)
+        }
+        other => (
+            None,
+            Some(format!(
+                "systemd-creds: unknown subcommand '{other}' (expected setup|encrypt|decrypt|cat|list|has-tpm2)"
+            )),
+            2,
+        ),
+    }
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let (out, err, code) = run_with_stdin(args, None);
+    if let Some(bytes) = out {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(&bytes);
+        let _ = stdout.flush();
+    }
+    if let Some(msg) = err {
+        eprintln!("{msg}");
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("os-systemd-creds-{label}-{hex}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn setup_encrypt_decrypt_cat_list_and_negative_gates() {
+        let root = temp_dir("lifecycle");
+        let key_dir = root.join("credstore");
+        let extra_dir = root.join("extra");
+        let enc_dir = root.join("encrypted");
+        let run_dir = root.join("runtime");
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::create_dir_all(&enc_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        // 1. setup creates 0600 host.mlkem1024.key + 0644 host.mlkem1024.pub.json and is idempotent.
+        let (out1, err1, code1) = run_with_stdin(
+            &s(&[
+                "setup",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--now=1700000000",
+                "--json",
+            ]),
+            None,
+        );
+        assert_eq!((err1, code1), (None, 0));
+        let doc1: serde_json::Value = serde_json::from_slice(&out1.unwrap()).unwrap();
+        assert_eq!(doc1["created"], true);
+        let key_path = key_dir.join(HOST_KEY_FILENAME);
+        let pub_path = key_dir.join(HOST_PUB_JSON_FILENAME);
+        assert!(key_path.is_file());
+        assert!(pub_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777, 0o644);
+        }
+
+        // Second setup without --force preserves exact same key_id_hex.
+        let (out2, err2, code2) = run_with_stdin(
+            &s(&["setup", "--key-dir", key_dir.to_str().unwrap(), "--json"]),
+            None,
+        );
+        assert_eq!((err2, code2), (None, 0));
+        let doc2: serde_json::Value = serde_json::from_slice(&out2.unwrap()).unwrap();
+        assert_eq!(doc2["created"], false);
+        assert_eq!(doc2["key_id_hex"], doc1["key_id_hex"]);
+
+        // 2. encrypt binds unit, name, and expiry.
+        let cred_file = enc_dir.join("demo.service.db-pass.cred");
+        let (_, err, code) = run_with_stdin(
+            &s(&[
+                "encrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=demo.service",
+                "--name=db-pass",
+                "--not-after=1700001000",
+                "--now=1700000100",
+                "-",
+                cred_file.to_str().unwrap(),
+            ]),
+            Some(b"super-secret-db-token"),
+        );
+        assert_eq!((err, code), (None, 0));
+
+        // 3. decrypt succeeds with matching unit/name/timestamp.
+        let (pt, err, code) = run_with_stdin(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=demo.service",
+                "--name=db-pass",
+                "--timestamp=1700000500",
+                cred_file.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+        );
+        assert_eq!((err, code), (None, 0));
+        assert_eq!(pt.unwrap(), b"super-secret-db-token");
+
+        // 4. Negative gates: wrong unit, expired timestamp, tampered blob all fail closed!
+        let (_, err_unit, code_unit) = run_with_stdin(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=other.service",
+                "--timestamp=1700000500",
+                cred_file.to_str().unwrap(),
+            ]),
+            None,
+        );
+        assert_eq!(code_unit, 1);
+        assert!(err_unit.unwrap().contains("unit binding mismatch"));
+
+        let (_, err_exp, code_exp) = run_with_stdin(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=demo.service",
+                "--timestamp=1700002000",
+                cred_file.to_str().unwrap(),
+            ]),
+            None,
+        );
+        assert_eq!(code_exp, 1);
+        assert!(err_exp.unwrap().contains("expired"));
+
+        let mut tampered = fs::read(&cred_file).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let (_, err_tamp, code_tamp) = run_with_stdin(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=demo.service",
+                "--timestamp=1700000500",
+                "-",
+            ]),
+            Some(&tampered),
+        );
+        assert_eq!(code_tamp, 1);
+        assert!(err_tamp.unwrap().contains("AEAD"));
+
+        // 5. cat resolves encrypted store AND list inspects without leaking plaintext.
+        let (cat_pt, cat_err, cat_code) = run_with_stdin(
+            &s(&[
+                "cat",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--encrypted-dir",
+                enc_dir.to_str().unwrap(),
+                "--extra-dir",
+                extra_dir.to_str().unwrap(),
+                "--runtime-dir",
+                run_dir.to_str().unwrap(),
+                "--unit=demo.service",
+                "--timestamp=1700000500",
+                "db-pass",
+            ]),
+            None,
+        );
+        assert_eq!((cat_err, cat_code), (None, 0));
+        assert_eq!(cat_pt.unwrap(), b"super-secret-db-token");
+
+        let (list_out, list_err, list_code) = run_with_stdin(
+            &s(&[
+                "list",
+                "--encrypted-dir",
+                enc_dir.to_str().unwrap(),
+                "--extra-dir",
+                extra_dir.to_str().unwrap(),
+                "--runtime-dir",
+                run_dir.to_str().unwrap(),
+                "--now=1700000500",
+                "--json",
+            ]),
+            None,
+        );
+        assert_eq!((list_err, list_code), (None, 0));
+        let list_str = String::from_utf8(list_out.unwrap()).unwrap();
+        assert!(!list_str.contains("super-secret-db-token"));
+        let list_doc: serde_json::Value = serde_json::from_str(&list_str).unwrap();
+        assert_eq!(list_doc["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(list_doc["credentials"][0]["unit_name"], "demo.service");
+
+        // 6. has-tpm2 prints no + software vault diagnostic and exits 1.
+        let (tpm_out, tpm_err, tpm_code) = run_with_stdin(&s(&["has-tpm2"]), None);
+        assert_eq!((tpm_err, tpm_code), (None, 1));
+        let tpm_str = String::from_utf8(tpm_out.unwrap()).unwrap();
+        assert!(tpm_str.starts_with("no"));
+        assert!(tpm_str.contains("ML-KEM-1024"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
