@@ -81,6 +81,7 @@ pub enum ControlRequest {
     },
     Poweroff,
     Reboot,
+    SoftReboot,
 }
 
 impl ControlRequest {
@@ -161,9 +162,9 @@ pub fn decode_response_frame(frame: &[u8]) -> Result<ControlResponse, Error> {
 /// Enforce kernel `SO_PEERCRED` authorization for control requests:
 /// - System PID 1 manager (`manager_uid == 0`): read-only `List`/`Status` allowed for any local
 ///   UID; all mutating operations (`Start`, `Stop`, `Restart`, `Enable`, `Disable`, `RegisterUnit`,
-///   `Poweroff`, `Reboot`) strictly require `cred.uid == 0` (`EPERM` otherwise).
+///   `Poweroff`, `Reboot`, `SoftReboot`) strictly require `cred.uid == 0` (`EPERM` otherwise).
 /// - Per-user manager (`manager_uid != 0`): strictly requires `cred.uid == manager_uid`, forbids
-///   `Poweroff`/`Reboot` (`EPERM`), and enforces `UnitSpec::authorize_for_manager(manager_uid)`
+///   `Poweroff`/`Reboot`/`SoftReboot` (`EPERM`), and enforces `UnitSpec::authorize_for_manager(manager_uid)`
 ///   on `RegisterUnit` (rejecting `grant.user` elevation with `EPERM`).
 pub fn authorize_control(
     manager_uid: u32,
@@ -196,10 +197,12 @@ pub fn authorize_control(
         ));
     }
     match req {
-        ControlRequest::Poweroff | ControlRequest::Reboot => Err(Error::because(
-            Errno::EPERM,
-            "per-user service manager cannot poweroff or reboot the instance",
-        )),
+        ControlRequest::Poweroff | ControlRequest::Reboot | ControlRequest::SoftReboot => {
+            Err(Error::because(
+                Errno::EPERM,
+                "per-user service manager cannot poweroff, reboot, or soft-reboot the instance",
+            ))
+        }
         ControlRequest::RegisterUnit { spec } => spec.authorize_for_manager(manager_uid),
         _ => Ok(()),
     }
@@ -307,6 +310,27 @@ mod tests {
                 .unwrap_err()
                 .errno,
             Errno::EPERM
+        );
+
+        // SoftReboot: strictly root-only on system manager; forbidden on user manager; exact JSON wire format.
+        assert!(authorize_control(0, root_cred, &ControlRequest::SoftReboot).is_ok());
+        assert_eq!(
+            authorize_control(0, user_cred, &ControlRequest::SoftReboot)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert_eq!(
+            authorize_control(1000, user_cred, &ControlRequest::SoftReboot)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        let wire = encode_request_frame(&ControlRequest::SoftReboot).unwrap();
+        assert_eq!(wire, b"{\"op\":\"soft_reboot\"}\n");
+        assert_eq!(
+            decode_request_frame(&wire).unwrap(),
+            ControlRequest::SoftReboot
         );
     }
 }
