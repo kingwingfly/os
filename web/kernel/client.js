@@ -103,10 +103,17 @@ let loginRefreshActive = false;
 let loginRefreshPending = 0;
 let pendingWorkspaceShellStop = null;
 let loginRefreshTeardownPromise = null;
+let softRebootCutoverPromise = null;
+let sessionBeginSeq = 0;
 
 async function awaitLoginRefresh() {
-  while (loginRefreshPending > 0 || loginRefreshActive) {
-    await loginRefreshTail;
+  while (loginRefreshPending > 0 || loginRefreshActive || softRebootCutoverPromise) {
+    if (softRebootCutoverPromise) {
+      await softRebootCutoverPromise.catch(() => {});
+    }
+    if (loginRefreshPending > 0 || loginRefreshActive) {
+      await loginRefreshTail;
+    }
   }
 }
 
@@ -142,6 +149,8 @@ let offlineInstaller;
 let bootedOfflineReleaseId = null;
 let bootedOfflinePinned = false;
 let bootHealthMarked = false;
+let bootHealthEpoch = 0;
+let activeBootHealthWait = null;
 let stage1SwitchRootVerified = false;
 let stage1HandoffWait = null;
 let bootOptsCached = null;
@@ -757,36 +766,217 @@ async function abortUnhealthyOfflineBoot() {
 
 async function waitForPid1BootHealthyAndMark(runId) {
   if (!kernel) return;
-  const targetReleaseId = bootedOfflineReleaseId;
-  const shouldMarkOffline = Boolean(targetReleaseId && !bootedOfflinePinned && !bootHealthMarked);
-  const res = await waitForPid1BootHealthy({
-    kernel,
-    timeoutMs: 20_000,
-    pollMs: 40,
-    shouldStop: () => runId !== localInitRunId || localInitAbort || !localInitRunning || !kernel,
-    requireStage2: true,
-    isStage2Verified: () => (
-      readKernelBootStatus(kernel)?.stage === 'stage2'
-      && (!bootOptsCached?.executeStage1Init || stage1SwitchRootVerified)
-    ),
-  });
-  if (res.aborted) return;
-  if (res.healthy) {
-    if (runId !== localInitRunId || localInitAbort || !localInitRunning) return;
-    if (shouldMarkOffline && bootedOfflineReleaseId === targetReleaseId && !bootHealthMarked) {
-      // Codex Finding #10 + WEB-R3-P1-02: bind health acknowledgement strictly to the boot attempt's
-      // own release ID, and ONLY after real Stage 1 `/init` -> `switch_root` -> Stage 2 PID 1
-      // writes `/run/os/boot-healthy` (multi-user + user-session active).
-      await offlineInstaller.markBootHealthy(targetReleaseId);
+  const epoch = bootHealthEpoch;
+  if (bootHealthMarked && runId === localInitRunId) return;
+  if (activeBootHealthWait && activeBootHealthWait.runId === runId && activeBootHealthWait.epoch === epoch) {
+    return activeBootHealthWait.promise;
+  }
+  const entry = { runId, epoch, promise: null };
+  entry.promise = (async () => {
+    const targetReleaseId = bootedOfflineReleaseId;
+    const shouldMarkOffline = Boolean(targetReleaseId && !bootedOfflinePinned && !bootHealthMarked);
+    const res = await waitForPid1BootHealthy({
+      kernel,
+      timeoutMs: 20_000,
+      pollMs: 40,
+      shouldStop: () => runId !== localInitRunId || epoch !== bootHealthEpoch || localInitAbort || !localInitRunning || !kernel,
+      requireStage2: true,
+      isStage2Verified: () => (
+        readKernelBootStatus(kernel)?.stage === 'stage2'
+        && (!bootOptsCached?.executeStage1Init || stage1SwitchRootVerified)
+      ),
+    });
+    if (res.aborted) return;
+    if (res.healthy) {
+      if (runId !== localInitRunId || epoch !== bootHealthEpoch || localInitAbort || !localInitRunning) return;
+      if (shouldMarkOffline && bootedOfflineReleaseId === targetReleaseId && !bootHealthMarked) {
+        // Codex Finding #10 + WEB-R3-P1-02: bind health acknowledgement strictly to the boot attempt's
+        // own release ID, and ONLY after real Stage 1 `/init` -> `switch_root` -> Stage 2 PID 1
+        // writes `/run/os/boot-healthy` (multi-user + user-session active).
+        await offlineInstaller.markBootHealthy(targetReleaseId);
+      }
+      bootHealthMarked = true;
+      await flushPendingBootAndSecurityState(kernel);
+      broadcast({ v: VERSION, type: 'event', event: 'boot-healthy', value: { releaseId: targetReleaseId ?? releaseId } });
+      return;
     }
-    bootHealthMarked = true;
-    await flushPendingBootAndSecurityState(kernel);
-    broadcast({ v: VERSION, type: 'event', event: 'boot-healthy', value: { releaseId: targetReleaseId ?? releaseId } });
-    return;
+    if (shouldMarkOffline && runId === localInitRunId && epoch === bootHealthEpoch && bootedOfflineReleaseId === targetReleaseId) {
+      await abortUnhealthyOfflineBoot();
+    }
+  })().finally(() => {
+    if (activeBootHealthWait === entry) activeBootHealthWait = null;
+  });
+  activeBootHealthWait = entry;
+  return entry.promise;
+}
+
+function collectActiveSessionIds() {
+  const ids = new Set();
+  const curId = login?.current()?.session?.id;
+  if (typeof curId === 'string' && curId) ids.add(curId);
+  const viewId = login?.view?.id;
+  if (typeof viewId === 'string' && viewId) ids.add(viewId);
+  if (typeof activeDesktopShell?.sid === 'string' && activeDesktopShell.sid) {
+    ids.add(activeDesktopShell.sid);
   }
-  if (shouldMarkOffline && runId === localInitRunId && bootedOfflineReleaseId === targetReleaseId) {
-    await abortUnhealthyOfflineBoot();
+  return [...ids];
+}
+
+function extractSoftRebootStrayPids(softInfo) {
+  const raw = Array.isArray(softInfo?.stray_pids)
+    ? softInfo.stray_pids
+    : (Array.isArray(softInfo?.strayPids) ? softInfo.strayPids : []);
+  const pids = [];
+  for (const item of raw) {
+    const pid = typeof item === 'number' ? item : item?.pid;
+    if (Number.isInteger(pid) && pid > 1) pids.push(pid);
   }
+  return [...new Set(pids)];
+}
+
+function takePendingSoftRebootEvent() {
+  let softInfo = pendingSoftRebootEvent;
+  pendingSoftRebootEvent = null;
+  if (typeof kernel?.take_soft_reboot_event === 'function') {
+    try {
+      const raw = kernel.take_soft_reboot_event();
+      if (!softInfo && typeof raw === 'string' && raw.trim()) {
+        softInfo = JSON.parse(raw);
+      }
+    } catch {}
+  }
+  return softInfo;
+}
+
+async function terminateRetiredSoftRebootWorkers(executor, softInfo) {
+  stopLingeringGuiJobs(9);
+  const strayPids = extractSoftRebootStrayPids(softInfo);
+  for (const pid of strayPids) {
+    const entry = guiJobs.get(pid);
+    if (entry) {
+      try { entry.job?.signal?.(9); } catch {}
+    }
+  }
+  if (typeof executor?.reconcile === 'function') {
+    // Run a back-to-back reconcile pair so any in-flight pre-cutover `sync` snapshot can
+    // never mask retired `stray_pids` killed & reaped by `execute_soft_reboot_cutover_core`.
+    await executor.reconcile().catch(() => {});
+    await executor.reconcile().catch(() => {});
+  }
+  if (strayPids.length > 0 && typeof executor?.request === 'function') {
+    for (const pid of strayPids) {
+      await executor.request('deliver_signal', { pid }).catch(() => {});
+    }
+  }
+}
+
+async function reestablishSessionAfterSoftReboot(executor, prevSessionIds = []) {
+  const evicted = new Set(prevSessionIds.filter(id => typeof id === 'string' && id));
+  const curSid = login?.current()?.session?.id;
+  if (typeof curSid === 'string' && curSid) evicted.add(curSid);
+  for (const sid of evicted) {
+    if (typeof executor?.endWorkspace === 'function') {
+      await executor.endWorkspace(sid).catch(() => {});
+    } else if (kernel && typeof kernel.session_end === 'function') {
+      await kernel.session_end(sid).catch(() => {});
+    }
+  }
+  await restoreSeatPolicyForAccount().catch(() => {});
+  let refreshedLogin = null;
+  if (login && typeof login.reset === 'function') {
+    refreshedLogin = await login.reset().catch(() => null);
+  }
+  const postResetSid = refreshedLogin?.session?.id ?? login?.current()?.session?.id ?? null;
+  if (typeof postResetSid === 'string' && postResetSid && !evicted.has(postResetSid)) {
+    evicted.add(postResetSid);
+    if (typeof executor?.endWorkspace === 'function') {
+      await executor.endWorkspace(postResetSid).catch(() => {});
+    } else if (kernel && typeof kernel.session_end === 'function') {
+      await kernel.session_end(postResetSid).catch(() => {});
+    }
+  }
+  const sessionBeginBefore = sessionBeginSeq;
+  let workspace = null;
+  if (typeof executor?.currentWorkspace === 'function') {
+    workspace = await executor.currentWorkspace({ skipLoginRefreshWait: true }).catch(() => null);
+  }
+  const sessionState = refreshedLogin?.session ?? login?.current()?.session ?? null;
+  const targetSid = workspace?.id ?? sessionState?.id ?? null;
+  if (
+    targetSid
+    && !sessionState?.shutdown
+    && sessionBeginSeq === sessionBeginBefore
+    && typeof kernel?.session_begin === 'function'
+  ) {
+    let creds = null;
+    if (typeof kernel.workspace_credentials === 'function') {
+      try { creds = JSON.parse(kernel.workspace_credentials()); } catch {}
+    }
+    const uid = workspace?.identity?.uid ?? creds?.uid ?? sessionState?.uid;
+    if (typeof uid === 'number') {
+      const gid = workspace?.identity?.gid ?? creds?.gid ?? sessionState?.gid ?? uid;
+      const groups = Array.isArray(workspace?.identity?.groups)
+        ? workspace.identity.groups
+        : (Array.isArray(creds?.groups) ? creds.groups : []);
+      await kernel.session_begin(targetSid, uid, gid, new Uint32Array(groups));
+      sessionBeginSeq += 1;
+      if (typeof kernel.set_active_session === 'function') {
+        kernel.set_active_session(targetSid);
+      }
+    }
+  }
+  const targetUid = workspace?.identity?.uid ?? sessionState?.uid ?? null;
+  if (
+    targetSid
+    && !sessionState?.shutdown
+    && typeof targetUid === 'number'
+    && targetUid !== 0
+    && typeof kernel?.ensure_user_session_rpc === 'function'
+    && executor?.mountSocketOp
+  ) {
+    await kernel.ensure_user_session_rpc(targetSid, executor.mountSocketOp).catch(() => {});
+  }
+}
+
+async function finalizeSoftRebootCutover(softInfo, {
+  runId = null,
+  prevSessionIds = [],
+  relaunchPid1 = false,
+  releaseCutoverGate = null,
+} = {}) {
+  await flushPendingBootAndSecurityState(kernel);
+  const executor = guiExecutor ?? await import(asset('/executor-host.js'));
+  guiExecutor = executor;
+  await resetKubeletHostIfLoaded().catch(() => {});
+  await resetNetdHostIfLoaded().catch(() => {});
+  await resetWsHostIfLoaded().catch(() => {});
+  await executor.resetMountHost?.().catch(() => {});
+  await terminateRetiredSoftRebootWorkers(executor, softInfo);
+  if (relaunchPid1) {
+    void launchLocalInit();
+    const nextRunId = localInitRunId;
+    const startDeadline = Date.now() + 10_000;
+    while (localInitState === 'starting' && localInitRunId === nextRunId && !localInitAbort && Date.now() < startDeadline) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    if (localInitRunning && localInitRunId === nextRunId && typeof kernel?.proc_statat === 'function') {
+      await waitForPid1BootHealthyAndMark(nextRunId);
+    }
+  } else if (localInitRunning && (runId == null || runId === localInitRunId) && typeof kernel?.proc_statat === 'function') {
+    await waitForPid1BootHealthyAndMark(runId ?? localInitRunId);
+  }
+  lastBootRes = readKernelBootStatus(kernel) ?? lastBootRes;
+  await flushPendingBootAndSecurityState(kernel);
+  await reestablishSessionAfterSoftReboot(executor, prevSessionIds).catch(err => {
+    console.warn('Stage 2 soft-reboot session re-establishment failed:', err);
+  });
+  releaseCutoverGate?.();
+  broadcast({
+    v: VERSION,
+    type: 'event',
+    event: 'system-soft-reboot',
+    value: { ...(softInfo ?? {}), workerInstanceId: kernelId, clean: true },
+  });
 }
 
 const CLOUD_DEVICE_UNITS = ['archive', 'media', 'snd'];
@@ -1050,17 +1240,11 @@ async function launchLocalInit({ stage1 = false } = {}) {
         const shutdownMode = closed?.shutdown?.mode;
         await flushPendingBootAndSecurityState(kernel);
         if (shutdownMode === 'soft_reboot') {
-          let softInfo = pendingSoftRebootEvent;
-          pendingSoftRebootEvent = null;
-          if (!softInfo && typeof kernel?.take_soft_reboot_event === 'function') {
-            try {
-              const raw = kernel.take_soft_reboot_event();
-              if (typeof raw === 'string' && raw.trim()) softInfo = JSON.parse(raw);
-            } catch {}
-          }
+          let softInfo = takePendingSoftRebootEvent();
           if (!softInfo && typeof kernel?.stage2_soft_reboot_exec === 'function') {
             try {
               softInfo = JSON.parse(await kernel.stage2_soft_reboot_exec());
+              takePendingSoftRebootEvent();
             } catch (srErr) {
               localInitError = `Stage 2 soft-reboot cutover failed: ${srErr?.message ?? String(srErr)}`;
               localInitState = 'failed';
@@ -1069,17 +1253,33 @@ async function launchLocalInit({ stage1 = false } = {}) {
               return;
             }
           }
-          await flushPendingBootAndSecurityState(kernel);
+          const prevSessionIds = collectActiveSessionIds();
           bootHealthMarked = false;
+          bootHealthEpoch += 1;
           lastBootRes = readKernelBootStatus(kernel) ?? lastBootRes;
-          broadcast({
-            v: VERSION,
-            type: 'event',
-            event: 'system-soft-reboot',
-            value: { ...(softInfo ?? {}), workerInstanceId: kernelId, clean: true },
-          });
+          desktopActive = false;
+          activeDesktopShell = null;
+          guiActivation = null;
+          stopLingeringGuiJobs(9);
+          resetPortalCloudSessionState({ retireAccountPortals: false });
           if (localInitPromise === runPromise) localInitPromise = null;
-          void launchLocalInit();
+          let resolveSoftReboot;
+          const cutoverPromise = new Promise(resolve => { resolveSoftReboot = resolve; });
+          softRebootCutoverPromise = cutoverPromise;
+          try {
+            await finalizeSoftRebootCutover(softInfo ?? {}, {
+              runId: null,
+              prevSessionIds,
+              relaunchPid1: true,
+              releaseCutoverGate: () => {
+                if (softRebootCutoverPromise === cutoverPromise) softRebootCutoverPromise = null;
+                resolveSoftReboot();
+              },
+            });
+          } finally {
+            if (softRebootCutoverPromise === cutoverPromise) softRebootCutoverPromise = null;
+            resolveSoftReboot();
+          }
           return;
         }
         if (shutdownMode === 'poweroff') {
@@ -2744,12 +2944,12 @@ function rejectPendingPowerAction(err) {
   p.reject(err);
 }
 
-function stopLingeringGuiJobs() {
+function stopLingeringGuiJobs(signal = 15) {
   try { closeDesktopActionsServer(); } catch {}
   try { resetAllPreviewWorkers(); } catch {}
   try { clearAllGuiLoading(); } catch {}
   for (const entry of [...guiJobs.values()]) {
-    try { entry.job.signal(15); } catch {}
+    try { entry.job.signal(signal); } catch {}
   }
 }
 
@@ -7660,27 +7860,40 @@ async function dispatch(message, host, tab, internal = false) {
         }
         settleStage1Handoff(localInitRunId, { ok: true, stage: 'stage2', boot: lastBootRes });
       } else if (args.pid === 1 && currentBootStage === 'stage2') {
-        let softInfo = pendingSoftRebootEvent;
-        pendingSoftRebootEvent = null;
-        if (!softInfo && typeof kernel?.take_soft_reboot_event === 'function') {
-          try {
-            const raw = kernel.take_soft_reboot_event();
-            if (typeof raw === 'string' && raw.trim()) softInfo = JSON.parse(raw);
-          } catch {}
-        }
+        const softInfo = takePendingSoftRebootEvent();
         if (softInfo) {
           bootHealthMarked = false;
+          bootHealthEpoch += 1;
           lastBootRes = readKernelBootStatus(kernel) ?? lastBootRes;
-          await flushPendingBootAndSecurityState(kernel);
-          if (localInitRunning) {
-            void waitForPid1BootHealthyAndMark(localInitRunId);
-          }
-          broadcast({
-            v: VERSION,
-            type: 'event',
-            event: 'system-soft-reboot',
-            value: { ...softInfo, workerInstanceId: kernelId, clean: true },
-          });
+          const prevSessionIds = collectActiveSessionIds();
+          desktopActive = false;
+          activeDesktopShell = null;
+          guiActivation = null;
+          stopLingeringGuiJobs(9);
+          resetPortalCloudSessionState({ retireAccountPortals: false });
+          const runId = localInitRunId;
+          let resolveSoftReboot;
+          const cutoverPromise = new Promise(resolve => { resolveSoftReboot = resolve; });
+          softRebootCutoverPromise = cutoverPromise;
+          // Run post-cutover worker reconciliation, PID 1 Stage 2 readiness wait, and session
+          // re-establishment right after `reexec` returns so `serially` unlocks and PID 1
+          // immediately loads the new `/usr/bin/init` image on the SAME Web Worker.
+          setTimeout(() => {
+            void finalizeSoftRebootCutover(softInfo, {
+              runId,
+              prevSessionIds,
+              relaunchPid1: false,
+              releaseCutoverGate: () => {
+                if (softRebootCutoverPromise === cutoverPromise) softRebootCutoverPromise = null;
+                resolveSoftReboot();
+              },
+            }).catch(err => {
+              console.warn('Stage 2 soft-reboot cutover finalization failed:', err);
+            }).finally(() => {
+              if (softRebootCutoverPromise === cutoverPromise) softRebootCutoverPromise = null;
+              resolveSoftReboot();
+            });
+          }, 0);
         }
       }
       if (kernel.is_service_image(args.pid, 'mountd')) {
@@ -7787,7 +8000,11 @@ async function dispatch(message, host, tab, internal = false) {
       await kernel.boot_vfs(bootVfsOptsJson);
       return null;
     }
-    case 'session_begin': return await kernel.session_begin(args.sessionId, args.uid, args.gid ?? args.uid, new Uint32Array(args.groups ?? []));
+    case 'session_begin': {
+      const res = await kernel.session_begin(args.sessionId, args.uid, args.gid ?? args.uid, new Uint32Array(args.groups ?? []));
+      sessionBeginSeq += 1;
+      return res;
+    }
     case 'set_active_session': kernel.set_active_session(args.sessionId ?? undefined); return null;
     case 'session_end': await kernel.session_end(args.sessionId); return null;
     case 'list_mounts': return await kernel.list_mounts(args.sessionId ?? '');
@@ -7855,7 +8072,7 @@ async function dispatch(message, host, tab, internal = false) {
     case 'proc_sys': {
       const batchStr = typeof args.batch === 'string' ? args.batch : JSON.stringify(args.batch);
       const res = JSON.parse(await kernel.proc_sys(args.pid, batchStr));
-      if (batchStr.includes('"kill"')) {
+      if (batchStr.includes('"kill"') || pendingSoftRebootEvent) {
         scheduleKillReconcile();
       }
       return res;
@@ -8544,6 +8761,6 @@ self.onmessage = ({ data }) => handle(self, data);
 // Renew local login session leases (zero network RPCs) and remote ServiceAuth v2 / CloudFs leases
 // only when explicitly signed in to Cloud.
 setInterval(() => {
-  if (login && !loginRefreshActive && loginRefreshPending === 0) void login.tick().catch(() => {});
+  if (login && !loginRefreshActive && loginRefreshPending === 0 && !softRebootCutoverPromise) void login.tick().catch(() => {});
 }, 5000);
 setInterval(() => { if (kernel) void kernel.cloud_renew().catch(() => {}); }, 30000);

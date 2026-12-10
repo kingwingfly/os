@@ -11656,4 +11656,567 @@ test('Phase 5 (#136): Stage 0 boot-attempt badges, Factory Reset confirmation mo
 
   const bridgeSrc = await readFile(join(ROOT, 'web/gui/compat-bridge.js'), 'utf8');
   assert.ok(bridgeSrc.includes("port.on('system-soft-reboot'"), 'compat-bridge.js must handle system-soft-reboot without full page reload');
+  assert.ok(!bridgeSrc.includes("typeof restartGraphical === 'function'"), 'compat-bridge.js must not check non-existent local restartGraphical binding');
+});
+
+test('Phase 5 R4 (#1532): compat-bridge.js system-soft-reboot invokes actual restartGraphical method across active and post-seat_reset states', async () => {
+  const esbuildMod = await loadEsbuild();
+  const compatBundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    stdin: {
+      contents: `
+        import { installDesktopCompatBridge } from './web/gui/compat-bridge.js';
+        globalThis.__createDesktopCompatBridge = installDesktopCompatBridge;
+      `,
+      resolveDir: ROOT,
+      loader: 'js',
+    },
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    plugins: [{
+      name: 'mock-compat-deps-p5-r4',
+      setup(build) {
+        build.onResolve({ filter: /\/kernel\/protocol\.js$/ }, () => ({ path: 'mock-protocol', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-protocol$/, namespace: 'mock' }, () => ({
+          contents: `
+            export const kernelCall = (...a) => globalThis.__mockKernelCall(...a);
+            export const kernelPort = () => globalThis.__mockKernelPort();
+          `,
+        }));
+        build.onResolve({ filter: /host-adapter\.js$/ }, () => ({ path: 'mock-adapter', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-adapter$/, namespace: 'mock' }, () => ({
+          contents: `export class HostPresentationAdapter { constructor() { this.surfaces = new Map(); } display() {} }`,
+        }));
+        build.onResolve({ filter: /media-broker\.js$/ }, () => ({ path: 'mock-media', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-media$/, namespace: 'mock' }, () => ({
+          contents: `export const createHostMediaBroker = () => ({ resetAll() {}, cleanupSurface() {}, handleMediaControl() {}, handleSessionEventsCmd() {} });`,
+        }));
+        build.onResolve({ filter: /source-registry\.js$/ }, () => ({ path: 'mock-sr', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-sr$/, namespace: 'mock' }, () => ({
+          contents: `export const savedSourceStore = { async list() { return []; } };`,
+        }));
+        build.onResolve({ filter: /pqc-auth-client\.js$/ }, () => ({ path: 'mock-pqc-auth', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-pqc-auth$/, namespace: 'mock' }, () => ({
+          contents: `export const getRecoveryKeyVerifiedAt = () => 0; export const isStrictVolatileMode = () => false;`,
+        }));
+        build.onResolve({ filter: /pqc-bootstrap-modal\.js$/ }, () => ({ path: 'mock-pqc-modal', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-pqc-modal$/, namespace: 'mock' }, () => ({
+          contents: `export const dismissOneTimeSecretDialogs = () => {};`,
+        }));
+      },
+    }],
+  });
+
+  const handlers = new Map();
+  const dispatchedEvents = [];
+  const graphicalEndedHistory = [];
+  const startedApps = [];
+  let startDesktopCalls = 0;
+  let restartDesktopCalls = 0;
+  let failNextRestartTransient = false;
+  const activeTimers = new Set();
+
+  const mockPort = {
+    on(ev, fn) { handlers.set(ev, fn); },
+    async request(type, args) {
+      if (type === 'gui_start_desktop') {
+        startDesktopCalls += 1;
+        return { supported: true, seatEpoch: 1 };
+      }
+      if (type === 'gui_restart_desktop') {
+        restartDesktopCalls += 1;
+        if (failNextRestartTransient) {
+          failNextRestartTransient = false;
+          throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+        }
+        return { supported: true, seatEpoch: 1 + restartDesktopCalls };
+      }
+      if (type === 'gui_host_event' || type === 'gui_input') {
+        if (args?.event?.op === 'seat_layout_init') {
+          handlers.get('gui-display')?.({ op: 'layout_ready' });
+        }
+        return null;
+      }
+      if (type === 'gui_start') {
+        startedApps.push(args?.program);
+        return 300 + startedApps.length;
+      }
+      return null;
+    },
+  };
+
+  const sb = {
+    crossOriginIsolated: true,
+    location: new URL('http://127.0.0.1:8787/'),
+    URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array,
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    ResizeObserver: class { observe() {} },
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    Event: class Event { constructor(type) { this.type = type; } },
+    document: { title: '', documentElement: { dataset: {}, style: {} }, querySelector: () => null, addEventListener() {} },
+    addEventListener() {},
+    dispatchEvent(ev) { dispatchedEvents.push({ type: ev.type, detail: ev.detail }); },
+    console: { log() {}, warn() {}, error() {}, info() {} },
+    setTimeout: (fn, ms, ...a) => {
+      const t = setTimeout(() => { activeTimers.delete(t); fn(...a); }, Math.min(ms, 10));
+      t.unref?.(); activeTimers.add(t); return t;
+    },
+    clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+    __mockKernelCall: async () => null,
+    __mockKernelPort: () => mockPort,
+  };
+  sb.window = sb; sb.self = sb; sb.globalThis = sb;
+
+  const waitUntil = (pred, timeoutMs = 2000) => new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const poll = setInterval(() => {
+      if (pred()) { clearInterval(poll); resolve(); }
+      else if (Date.now() >= deadline) { clearInterval(poll); reject(new Error('waitUntil timed out')); }
+    }, 10);
+    poll.unref?.();
+  });
+
+  try {
+    vm.runInNewContext(compatBundled.outputFiles[0].text, sb);
+    const bridge = sb.__createDesktopCompatBridge({});
+    let spyRestartCalls = 0;
+    const origRestartGraphical = bridge.restartGraphical.bind(bridge);
+    bridge.restartGraphical = async (...a) => {
+      spyRestartCalls += 1;
+      return origRestartGraphical(...a);
+    };
+
+    bridge.start({
+      onGraphicalEnded: ended => graphicalEndedHistory.push(ended),
+    });
+    await waitUntil(() => startDesktopCalls === 1 && startedApps.length >= 2);
+    assert.equal(restartDesktopCalls, 0);
+
+    // 1. Direct `system-soft-reboot` while desktopActive === true invokes real `bridge.restartGraphical()`.
+    startedApps.length = 0;
+    handlers.get('system-soft-reboot')?.({ soft_reboot_count: 1, attempt_id: 2, workerInstanceId: 'wk-p5', clean: true });
+    await waitUntil(() => spyRestartCalls === 1 && restartDesktopCalls === 1 && startedApps.includes('terminal') && startedApps.includes('files'));
+    assert.equal(dispatchedEvents.filter(e => e.type === 'os:soft-reboot').length, 1);
+    assert.equal(dispatchedEvents.at(-1).detail.workerInstanceId, 'wk-p5');
+
+    // 2. Real browser sequence: `seat_reset` clears `desktopActive` during PID 1 service teardown
+    //    BEFORE `system-soft-reboot` arrives, and first `gui_restart_desktop` hits transient ECONNRESET.
+    startedApps.length = 0;
+    handlers.get('gui-display')?.({ op: 'seat_reset' });
+    assert.equal(graphicalEndedHistory.at(-1), true, 'seat_reset during teardown sets graphical ended');
+    failNextRestartTransient = true;
+    handlers.get('system-soft-reboot')?.({ soft_reboot_count: 2, attempt_id: 3, workerInstanceId: 'wk-p5', clean: true });
+    await waitUntil(() => restartDesktopCalls === 3 && startedApps.includes('terminal') && startedApps.includes('files'));
+    assert.equal(spyRestartCalls, 3, 'system-soft-reboot must invoke api.restartGraphical after seat_reset and retry transient ECONNRESET');
+    assert.equal(graphicalEndedHistory.at(-1), false, 'successful soft-reboot graphical restart must clear ended overlay');
+
+    // 3. After `system-poweroff`, a spurious `system-soft-reboot` MUST NOT restart graphical.
+    handlers.get('system-poweroff')?.();
+    handlers.get('system-soft-reboot')?.({ soft_reboot_count: 3, workerInstanceId: 'wk-p5', clean: true });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(spyRestartCalls, 3, 'powered-off session must not invoke restartGraphical on soft-reboot');
+  } finally {
+    for (const t of activeTimers) clearTimeout(t);
+    activeTimers.clear();
+  }
+});
+
+test('Phase 5 R4 (#1532): client.js soft-reboot cutover terminates retired stray_pids workers, re-establishes session_begin cleanly, and preserves workerInstanceId', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const bundledClient = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('rel-p5-r4-sr'),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_SW_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_OFFLINE_INSTALLER_V__: JSON.stringify(''),
+      __OS_BOOT_STORAGE_V__: JSON.stringify(''),
+      __OS_CLOUDFS_OPFS_V__: JSON.stringify(''),
+      __OS_CONSOLE_WINDOW_V__: JSON.stringify(''),
+      __OS_RELEASE_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundledClient.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  const bundledWorkspaces = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    stdin: {
+      contents: `
+        import { currentWorkspace, mountRequest, endWorkspace, setLoginRefreshWaiter } from './web/kernel/workspaces.js';
+        globalThis.__realWorkspaces = { currentWorkspace, mountRequest, endWorkspace, setLoginRefreshWaiter };
+      `,
+      resolveDir: ROOT,
+      loader: 'js',
+    },
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+  });
+  const workspacesBundleCode = bundledWorkspaces.outputFiles[0].text;
+
+  let vmJsonParse;
+  const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+  const kernelSessions = new Map();
+  let activeSessionId = null;
+  let livePids = new Set([1, 14, 22]);
+  let bootHealthyReady = true;
+  let pendingKernelSoftRebootEvent = null;
+  let softRebootCount = 0;
+  let sessionBeginCalls = [];
+  let sessionEndCalls = [];
+  let deliverSignalCalls = [];
+  let mountHostResetCalls = 0;
+  const terminatedWorkerPids = [];
+  const events = [];
+  const activeTimers = new Set();
+  const responses = new Map();
+  let reqId = 1;
+
+  // Simulated `web/wasi/exec.mjs` `hosted` worker map reconciled via REAL `kernelRequest('sync', ...)`.
+  const hostedWorkers = new Map([
+    [1, { pid: 1, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(1); } }],
+    [14, { pid: 14, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(14); } }],
+    [22, { pid: 22, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(22); } }],
+  ]);
+
+  class MockSoftRebootKernel {
+    set_trust() {}
+    set_allow_unsigned_oci_dev() {}
+    async boot_vfs() { return JSON.stringify({ ok: true }); }
+    async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+    async boot_cowfs_root() { return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-p5-sr' } }); }
+    async init() { return JSON.stringify({ ok: true }); }
+    boot_status() { return JSON.stringify({ stage: 'stage2', soft_reboot_count: softRebootCount }); }
+    async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+    async login_session_action(reqJson) {
+      const req = JSON.parse(reqJson);
+      if (req.op === 'inspect') return JSON.stringify({ ...loginState });
+      return JSON.stringify({ ...loginState, sessions: [] });
+    }
+    workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid, groups: [0] }); }
+    cloud_status() { return JSON.stringify({ signed_in: false }); }
+    async session_begin(sid, uid, gid) {
+      sessionBeginCalls.push({ sid, uid, gid });
+      kernelSessions.set(sid, { uid, gid });
+      activeSessionId = sid;
+      return null;
+    }
+    async session_end(sid) {
+      sessionEndCalls.push(sid);
+      kernelSessions.delete(sid);
+      if (activeSessionId === sid) activeSessionId = null;
+      return null;
+    }
+    set_active_session(sid) {
+      activeSessionId = sid || null;
+    }
+    async vfs_sys(sid) {
+      // Strictly mirror Rust `rt.sessions.get(sid)` so missing/cleared session fails with EACCES!
+      if (!sid || !kernelSessions.has(sid)) {
+        throw { errno: 'EACCES', detail: `stale or missing session: ${sid}` };
+      }
+      return JSON.stringify({ results: [{ ok: { session: sid, soft_reboot_count: softRebootCount } }] });
+    }
+    async sync() {
+      return JSON.stringify([...livePids].map(pid => ({ pid, ppid: pid === 1 ? 0 : 1, pgid: pid, sid: pid, state: 'running', pending_signals: [] })));
+    }
+    take_soft_reboot_event() {
+      const ev = pendingKernelSoftRebootEvent;
+      pendingKernelSoftRebootEvent = null;
+      return ev;
+    }
+    async reexec(pid, _local, path) {
+      return JSON.stringify({ pid, path });
+    }
+    is_service_image() { return false; }
+    async proc_statat(_pid, _dirfd, path) {
+      if (path === '/run/os/boot-healthy' && !bootHealthyReady) {
+        throw { errno: 'ENOENT', detail: 'boot-healthy not ready yet' };
+      }
+      return { mode: 0o100644, uid: 0 };
+    }
+    gui_modal_active() { return false; }
+  }
+
+  const wasmBindgenFn = async () => {};
+  wasmBindgenFn.Kernel = MockSoftRebootKernel;
+  let realWs = null;
+  let finishPid1 = null;
+
+  const sandbox = {
+    location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+    crossOriginIsolated: true,
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, atob, btoa,
+    Uint32Array, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    structuredClone: v => vmJsonParse(JSON.stringify(v)),
+    console: { log() {}, warn() {}, error() {}, info() {} },
+    setTimeout: (fn, ms, ...a) => {
+      const t = setTimeout(() => { activeTimers.delete(t); fn(...a); }, Math.min(ms, 15));
+      t.unref?.(); activeTimers.add(t); return t;
+    },
+    clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+    setInterval: () => 0,
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    indexedDB: undefined,
+    navigator: {},
+    importScripts() {},
+    wasm_bindgen: wasmBindgenFn,
+    __osTestStores: {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    },
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('offline-installer.js')) {
+        return {
+          createOfflineInstaller: () => ({
+            async getState() {
+              return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+            },
+          }),
+        };
+      }
+      if (s.includes('executor-host.js')) {
+        const doReconcile = async () => {
+          // Exercise the REAL `kernelRequest('sync', ...)` path (proving zero `serially` deadlock!).
+          const rows = await sandbox.kernelRequest('sync', { acknowledged: {} });
+          const found = new Set(rows.map(r => r.pid));
+          for (const [pid, w] of [...hostedWorkers.entries()]) {
+            if (!found.has(pid)) {
+              hostedWorkers.delete(pid);
+              w.terminate();
+            }
+          }
+        };
+        return {
+          setSharingPolicy() {},
+          setLoginRefreshWaiter(fn) { realWs?.setLoginRefreshWaiter?.(fn); },
+          async resetMountHost() { mountHostResetCalls += 1; },
+          reconcile: doReconcile,
+          currentWorkspace: opts => realWs.currentWorkspace(opts),
+          endWorkspace: id => realWs.endWorkspace(id),
+          async request(type, args) {
+            if (type === 'deliver_signal') {
+              deliverSignalCalls.push(args?.pid);
+              await doReconcile();
+              return null;
+            }
+            if (type.startsWith('mount_')) return realWs.mountRequest(type, args);
+            return null;
+          },
+          mountSocketOp: async () => ({}),
+          async exec(_argv, opts) {
+            const done = new Promise(resolve => { finishPid1 = resolve; });
+            opts?.onJob?.({
+              started: true,
+              pids: [1],
+              signal: () => finishPid1({ status: 0 }),
+            });
+            return done;
+          },
+        };
+      }
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            constructor() { this.view = { ...loginState }; this.epoch = 0; }
+            async reset() {
+              this.epoch += 1;
+              this.view = { ...loginState };
+              return { connected: true, session: { ...this.view } };
+            }
+            async tick() { return { connected: true, session: { ...this.view } }; }
+            async call(req) {
+              if (req.op === 'inspect') return { ...loginState };
+              return { ...loginState };
+            }
+            current() { return { connected: true, session: { ...this.view } }; }
+          },
+        };
+      }
+      return {};
+    },
+    fetch: async () => new Response(null, { status: 404 }),
+    onmessage: null,
+    postMessage(msg) {
+      if (msg && msg.type === 'event') events.push(msg);
+      if (msg && msg.id != null && responses.has(msg.id)) {
+        const { resolve, reject } = responses.get(msg.id);
+        responses.delete(msg.id);
+        if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+        else resolve(msg.ok);
+      }
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vmJsonParse = vm.runInContext('JSON.parse', ctx);
+  vm.runInContext(workspacesBundleCode, ctx);
+  realWs = sandbox.__realWorkspaces;
+  vm.runInContext(workerBundleCode, ctx);
+
+  const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+    const id = reqId++;
+    responses.set(id, { resolve, reject });
+    sandbox.onmessage({ data: { v: 2, id, type, args } });
+  });
+
+  const waitUntil = (pred, timeoutMs = 3000) => new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const poll = setInterval(() => {
+      if (pred()) { clearInterval(poll); resolve(); }
+      else if (Date.now() >= deadline) { clearInterval(poll); reject(new Error('waitUntil timed out')); }
+    }, 10);
+    poll.unref?.();
+  });
+
+  try {
+    await rpc('init');
+    await new Promise(r => setTimeout(r, 30));
+
+    // 1. Pre-soft-reboot baseline: record workerInstanceId and materialize active session in `workspaces.js` + kernel.
+    const statusBefore = await rpc('boot_status');
+    assert.ok(typeof statusBefore.workerInstanceId === 'string' && statusBefore.workerInstanceId.length > 0);
+    const workerIdBefore = statusBefore.workerInstanceId;
+    const preVfs = await rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] });
+    assert.equal(preVfs[0].ok.session, 'sid-root');
+    assert.equal(sessionBeginCalls.length, 1);
+    assert.equal(kernelSessions.has('sid-root'), true);
+
+    // 2. Simulate `BOOT_IOC_SOFT_REBOOT_EXEC` (`execute_soft_reboot_cutover_core`):
+    //    kills & reaps stray_pids [14, 22], clears `rt.sessions`, unlinks `/run/os/boot-healthy`,
+    //    and fires `onKernelSoftReboot` + stores `pending_soft_reboot_event`.
+    softRebootCount = 1;
+    livePids = new Set([1]);
+    kernelSessions.clear();
+    activeSessionId = null;
+    bootHealthyReady = false;
+    const execPayloadJson = JSON.stringify({
+      reexec_path: '/usr/bin/init',
+      soft_reboot_count: 1,
+      attempt_id: 2,
+      stray_pids: [14, 22],
+    });
+    pendingKernelSoftRebootEvent = execPayloadJson;
+    sandbox.onKernelSoftReboot(execPayloadJson);
+
+    // 3. PID 1 invokes `reexec` -> MUST return immediately (no `serially` deadlock!).
+    const reexecImg = await rpc('reexec', {
+      pid: 1,
+      path: '/usr/bin/init',
+      argv: ['/usr/bin/init'],
+      env: ['OS_SOFT_REBOOT_COUNT=1'],
+      cwd: '/',
+    });
+    assert.equal(reexecImg.pid, 1);
+
+    // Start a concurrent VFS/exec request while new PID 1 is still coming up: it MUST wait on
+    // `softRebootCutoverPromise` instead of failing EACCES against the cleared `rt.sessions`!
+    let concurrentDone = false;
+    const concurrentVfsP = rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] }).then(res => {
+      concurrentDone = true;
+      return res;
+    });
+
+    // Retired stray_pids workers [14, 22] MUST be terminated promptly while PID 1 survives!
+    await waitUntil(() => terminatedWorkerPids.includes(14) && terminatedWorkerPids.includes(22));
+    assert.equal(hostedWorkers.has(14), false, 'stray PID 14 worker must be terminated and removed');
+    assert.equal(hostedWorkers.has(22), false, 'stray PID 22 worker must be terminated and removed');
+    assert.equal(hostedWorkers.has(1), true, 'PID 1 worker must stay alive across in-place soft-reboot');
+    assert.equal(terminatedWorkerPids.includes(1), false, 'PID 1 worker must never be terminated');
+    assert.equal(events.filter(e => e.event === 'system-soft-reboot').length, 0, 'system-soft-reboot must wait until respawned PID 1 reaches Stage 2 ready');
+    assert.equal(concurrentDone, false, 'mid-cutover VFS request must wait for session re-establishment');
+
+    // 4. Respawned PID 1 writes `/run/os/boot-healthy` -> cutover re-establishes session & broadcasts event!
+    bootHealthyReady = true;
+    const concurrentRes = await concurrentVfsP;
+    assert.equal(concurrentRes[0].ok.session, 'sid-root', 'mid-cutover VFS/exec must succeed against freshly re-established session');
+    assert.equal(concurrentRes[0].ok.soft_reboot_count, 1);
+
+    await waitUntil(() => events.filter(e => e.event === 'system-soft-reboot').length === 1);
+    const srEvent1 = events.find(e => e.event === 'system-soft-reboot');
+    assert.equal(srEvent1.value.clean, true);
+    assert.equal(srEvent1.value.soft_reboot_count, 1);
+    assert.equal(srEvent1.value.workerInstanceId, workerIdBefore, 'soft-reboot event must preserve exact workerInstanceId');
+
+    // Verify stale workspace was evicted and `session_begin` re-ran cleanly for `sid-root`!
+    assert.ok(sessionEndCalls.includes('sid-root'), 'stale pre-soft-reboot workspace must be evicted');
+    assert.equal(sessionBeginCalls.length, 2, 'session_begin must re-run after soft-reboot clears rt.sessions');
+    assert.equal(kernelSessions.has('sid-root'), true, 'rt.sessions must contain freshly re-established sid-root');
+    assert.equal(activeSessionId, 'sid-root', 'active_session_id must be restored to sid-root');
+    assert.ok(mountHostResetCalls >= 1, 'mount host must reset across soft-reboot cutover');
+    assert.deepEqual(deliverSignalCalls, [14, 22], 'explicit stray_pids must also trigger deliver_signal');
+    assert.equal(pendingKernelSoftRebootEvent, null, 'take_soft_reboot_event must be drained even when onKernelSoftReboot fired');
+
+    // Verify `boot_status` preserves identical `workerInstanceId` and marks boot healthy!
+    const statusAfter1 = await rpc('boot_status');
+    assert.equal(statusAfter1.workerInstanceId, workerIdBefore, 'workerInstanceId must remain unchanged on the same kernel Web Worker');
+    assert.equal(statusAfter1.boot_healthy, true);
+
+    // Follow-up interactive VFS/exec works immediately without stale/missing session errors.
+    const postVfs1 = await rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] });
+    assert.equal(postVfs1[0].ok.session, 'sid-root');
+
+    // 5. Second soft-reboot matching current Rust `BootSoftRebootExecResp` (no `stray_pids` field,
+    //    delivered via `take_soft_reboot_event()` only): lingering worker PID 33 MUST still be
+    //    terminated via `reconcile()`, session MUST re-initialize, and `workerInstanceId` MUST match!
+    hostedWorkers.set(33, { pid: 33, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(33); } });
+    softRebootCount = 2;
+    livePids = new Set([1]);
+    kernelSessions.clear();
+    activeSessionId = null;
+    pendingKernelSoftRebootEvent = JSON.stringify({
+      reexec_path: '/usr/bin/init',
+      soft_reboot_count: 2,
+      attempt_id: 3,
+    });
+    await rpc('reexec', { pid: 1, path: '/usr/bin/init', argv: ['/usr/bin/init'], env: ['OS_SOFT_REBOOT_COUNT=2'], cwd: '/' });
+    await waitUntil(() => events.filter(e => e.event === 'system-soft-reboot').length === 2);
+
+    assert.ok(terminatedWorkerPids.includes(33), 'reconcile must terminate retired stray PID 33 even without explicit stray_pids payload');
+    assert.equal(hostedWorkers.has(33), false);
+    assert.equal(hostedWorkers.has(1), true);
+    assert.equal(sessionBeginCalls.length, 3, 'session_begin must re-run on subsequent soft-reboot');
+    assert.equal(kernelSessions.has('sid-root'), true);
+    const postVfs2 = await rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] });
+    assert.equal(postVfs2[0].ok.session, 'sid-root');
+    assert.equal(postVfs2[0].ok.soft_reboot_count, 2);
+    const statusAfter2 = await rpc('boot_status');
+    assert.equal(statusAfter2.workerInstanceId, workerIdBefore, 'workerInstanceId must stay identical across repeated soft-reboots');
+  } finally {
+    finishPid1?.({ status: 0 });
+    for (const t of activeTimers) clearTimeout(t);
+    activeTimers.clear();
+  }
 });
