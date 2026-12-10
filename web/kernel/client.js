@@ -71,6 +71,7 @@ const VERSIONED_ASSETS = {
   '/executor-host.js': typeof __OS_EXECUTOR_HOST_V__ === 'string' && __OS_EXECUTOR_HOST_V__ ? `?v=${__OS_EXECUTOR_HOST_V__}` : '',
   '/ws-host.js': typeof __OS_WS_HOST_V__ === 'string' && __OS_WS_HOST_V__ ? `?v=${__OS_WS_HOST_V__}` : '',
   '/login-session.js': typeof __OS_LOGIN_SESSION_V__ === 'string' && __OS_LOGIN_SESSION_V__ ? `?v=${__OS_LOGIN_SESSION_V__}` : '',
+  '/varlink-bridge.js': typeof __OS_VARLINK_BRIDGE_V__ === 'string' && __OS_VARLINK_BRIDGE_V__ ? `?v=${__OS_VARLINK_BRIDGE_V__}` : '',
 };
 const asset = path => releaseAsset(path) + (VERSIONED_ASSETS[path] ?? '');
 const CLIENT_KERNEL_JS_V = typeof __OS_CLIENT_KERNEL_JS_V__ === 'string' && __OS_CLIENT_KERNEL_JS_V__ ? `?v=${__OS_CLIENT_KERNEL_JS_V__}` : '';
@@ -229,6 +230,46 @@ let overlayMod = null;
 let overlayWakeFn = null;
 const pendingOverlayRtc = new Map();
 let nextOverlayRtcId = 1;
+let varlinkBridgeMod = null;
+
+// Read-only `AnyUid` Varlink methods safe for non-root local callers (matches `os-varlink` AUTHZ_MATRIX).
+const VARLINK_LOCAL_ANY_UID_METHODS = new Set([
+  'org.varlink.service.GetInfo',
+  'org.varlink.service.GetInterfaceDescription',
+  'io.systemd.Manager.ListUnits',
+  'io.systemd.Manager.GetUnitStatus',
+  'io.systemd.Manager.Describe',
+  'io.systemd.Boot.GetStatus',
+  'io.systemd.Boot.GetSecurityState',
+  'io.systemd.Boot.SoftRebootCheck',
+  'io.systemd.SysUpdate.List',
+  'io.systemd.SysUpdate.Check',
+  'io.systemd.Sysext.Status',
+  'io.systemd.Sysext.List',
+  'io.systemd.Confext.Status',
+  'io.systemd.Confext.List',
+  'io.systemd.Home.List',
+  'io.systemd.Credentials.HasTpm2',
+  'io.systemd.Credentials.List',
+  'io.systemd.Repart.List',
+  'io.systemd.Repart.Inspect',
+]);
+
+async function ensureVarlinkBridgeLoaded() {
+  if (!varlinkBridgeMod) {
+    varlinkBridgeMod = await import(asset('/varlink-bridge.js'));
+  }
+  return varlinkBridgeMod;
+}
+
+function validateSameOriginAuthorizeUrl(rawUrl) {
+  const candidate = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : '/api/varlink/authorize';
+  const resolved = new URL(candidate, self.location.href);
+  if (resolved.origin !== self.location.origin) {
+    throw { errno: 'EACCES', detail: 'Varlink authorizeUrl must be same-origin.' };
+  }
+  return resolved.toString();
+}
 
 async function ensureOverlayTransportLoaded() {
   if (overlayMod) return overlayMod;
@@ -8108,6 +8149,49 @@ async function dispatch(message, host, tab, internal = false) {
     case 'session_resolve_exec': return await kernel.session_resolve_exec(args.sessionId ?? '', args.file, typeof args.argv === 'string' ? args.argv : JSON.stringify(args.argv ?? []), args.cwd ?? '/', args.pathEnv ?? undefined, !!args.searchPath, !!args.sudo);
     case 'release_exec_ticket': kernel.release_exec_ticket(args.ticket); return null;
     case 'take_local_exec_bytes': return kernel.take_local_exec_bytes(args.ticket ?? args.digest, args.checkOnly);
+    case 'varlink_local_call': {
+      const [mod, executor] = await Promise.all([
+        ensureVarlinkBridgeLoaded(),
+        import(asset('/executor-host.js')),
+      ]);
+      const { socketInterface, qualifiedMethod } = mod.resolveQualifiedCall(args.interfaceName, args.method);
+      const activeUid = login?.current?.()?.session?.uid ?? JSON.parse(kernel.boot_status())?.account?.uid ?? 0;
+      if (activeUid !== 0 && !VARLINK_LOCAL_ANY_UID_METHODS.has(qualifiedMethod)) {
+        return {
+          ok: false,
+          error: mod.ERR_PERMISSION_DENIED,
+          parameters: { reason: `localCall requires uid 0 for '${qualifiedMethod}' (active uid=${activeUid})` },
+          reason: `localCall requires uid 0 for '${qualifiedMethod}' (active uid=${activeUid})`,
+        };
+      }
+      return await mod.localVarlinkSocketCall({
+        socketOp: sockArgs => executor.mountSocketOp({ pid: 1, args: sockArgs }),
+        interfaceName: socketInterface,
+        method: qualifiedMethod,
+        parameters: args.parameters ?? {},
+        timeoutMs: args.timeoutMs ?? 15000,
+      });
+    }
+    case 'varlink_remote_pqc_call': {
+      const [mod, executor] = await Promise.all([
+        ensureVarlinkBridgeLoaded(),
+        import(asset('/executor-host.js')),
+      ]);
+      const authorizeUrl = validateSameOriginAuthorizeUrl(args.authorizeUrl);
+      return await mod.callRemotePqcTunnel({
+        interfaceName: args.interfaceName ?? null,
+        method: args.method,
+        parameters: args.parameters ?? {},
+        bearerJwt: args.bearerJwt,
+        orgId: args.orgId,
+        targetHost: args.targetHost ?? 'browser-local',
+        resourceId: args.resourceId ?? null,
+        authorizeUrl,
+        channelId: args.channelId,
+        timeoutMs: args.timeoutMs ?? 15000,
+        socketOp: sockArgs => executor.mountSocketOp({ pid: 1, args: sockArgs }),
+      });
+    }
     default: throw { errno: 'ENOSYS', detail: `no client-kernel call ${type}` };
   }
 }
@@ -8120,6 +8204,7 @@ const isConcurrentCall = type => (
   type.startsWith('vfs_') ||
   type.startsWith('pty_') ||
   type.startsWith('session_') ||
+  type.startsWith('varlink_') ||
   (type.startsWith('login_') && type !== 'login_service_attach') ||
   type.startsWith('machine_init_') ||
   [

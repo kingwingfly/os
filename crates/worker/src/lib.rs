@@ -42,6 +42,7 @@ mod sys;
 mod system;
 mod tenancy;
 mod usr;
+mod varlink;
 mod ws_channels;
 pub use compiler::ModuleCompiler;
 use files::error_response;
@@ -494,6 +495,27 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
     if path == "/api/service-auth" {
         return node_auth::gateway(req, &env).await;
+    }
+    if path == "/api/varlink/openapi" {
+        let resp = varlink::handle_openapi(&req)?;
+        return with_security_headers(resp);
+    }
+    if path == "/api/varlink/authorize" {
+        let origin = req.headers().get("Origin")?;
+        let has_cookie = auth::cookie_token(&req, auth::COOKIE).is_some()
+            || auth::cookie_token(&req, auth::GUEST_COOKIE).is_some();
+        if (origin.is_some() || has_cookie)
+            && origin.as_deref() != Some(req.url()?.origin().ascii_serialization().as_str())
+        {
+            return error_response("Write requests must originate from this site", 403);
+        }
+        let resp = env
+            .durable_object("AUTHORITY")?
+            .id_from_name("filesystem")?
+            .get_stub()?
+            .fetch_with_request(req)
+            .await?;
+        return with_security_headers(resp);
     }
     // Cookie-less `X-Process-Token` requests on `/api/volumes/*`, `/api/cloud/*`, `/api/fs`,
     // and `/api/fs/data`, plus public token-exchange endpoints `/api/cloud/auth/*` and

@@ -1671,6 +1671,25 @@ window.os = {
   vaultLock,
   revokeCloudTokensOnly,
   overlayDebugState,
+  varlink: {
+    callRemotePqcTunnel: (opts = {}) => kernelCall('varlink_remote_pqc_call', opts),
+    localCall: (interfaceName, method, parameters = {}) =>
+      kernelCall('varlink_local_call', { interfaceName, method, parameters }),
+    openapi: async (interfaceName = null) => {
+      const q = typeof interfaceName === 'string' && interfaceName.trim()
+        ? `?interface=${encodeURIComponent(interfaceName.trim())}`
+        : '';
+      const res = await fetch(`/api/varlink/openapi${q}`, {
+        credentials: 'omit',
+        redirect: 'error',
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`GET /api/varlink/openapi failed (HTTP ${res.status}): ${txt}`);
+      }
+      return await res.json();
+    },
+  },
   shareMount,
   attachShared,
   sharedMounts,

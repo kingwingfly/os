@@ -1371,3 +1371,224 @@ test('Phase 5 (#136): GET /api/cloud/catalog returns feed envelope with OFFLINE_
   });
   assert.equal(badRes.status, 503, await badRes.text());
 });
+
+test('Phase 6 (#137): POST /api/varlink/authorize enforces ML-DSA-87 SA JWT + Cloud IAM RBAC + explicit Deny & GET /api/varlink/openapi returns OpenAPI 3.1.0', async t => {
+  const { pqcGenerateSaKeypair, pqcSignSaJwt } = await import('../web/pqc-auth-client.js');
+
+  const workerName = 'p6-varlink-iam-rbac-test';
+  const mf = new Miniflare(makeWorkerConfig(workerName, {
+    extraExports: { Machine: { type: 'durable-object', storage: 'sqlite' } },
+    extraEnv: {
+      MACHINE: { type: 'durable-object', worker: workerName, exportName: 'Machine' },
+      SA_TOKEN_AUDIENCE: { type: 'text', value: ORIGIN },
+    },
+  }));
+  t.after(() => mf.dispose());
+
+  // 1. GET /api/varlink/openapi returns deterministic OpenAPI 3.1.0 JSON for all 8 io.systemd.* interfaces!
+  const openapiRes = await mf.dispatchFetch(`${ORIGIN}/api/varlink/openapi`);
+  assert.equal(openapiRes.status, 200);
+  const openapi = await openapiRes.json();
+  assert.equal(openapi.openapi, '3.1.0');
+  for (const expectedPath of [
+    '/v1/io.systemd.Manager/RestartUnit',
+    '/v1/io.systemd.Boot/GetStatus',
+    '/v1/io.systemd.Boot/FactoryReset',
+    '/v1/io.systemd.SysUpdate/List',
+    '/v1/io.systemd.Sysext/Status',
+    '/v1/io.systemd.Confext/Status',
+    '/v1/io.systemd.Home/List',
+    '/v1/io.systemd.Credentials/HasTpm2',
+    '/v1/io.systemd.Repart/List',
+    '/v1/org.varlink.service/GetInfo',
+  ]) {
+    assert.ok(openapi.paths?.[expectedPath]?.post, `missing OpenAPI path ${expectedPath}`);
+  }
+  assert.equal(
+    openapi.paths['/v1/io.systemd.Boot/FactoryReset'].post['x-varlink-authz'].remote.permission,
+    'varlink.boot.factory_reset',
+  );
+
+  // Filtered interface & unknown interface 404.
+  const bootSpecRes = await mf.dispatchFetch(`${ORIGIN}/api/varlink/openapi?interface=io.systemd.Boot`);
+  assert.equal(bootSpecRes.status, 200);
+  const bootSpec = await bootSpecRes.json();
+  assert.ok(bootSpec.paths['/v1/io.systemd.Boot/GetStatus']);
+  assert.equal(bootSpec.paths['/v1/io.systemd.Manager/RestartUnit'], undefined);
+  const badSpecRes = await mf.dispatchFetch(`${ORIGIN}/api/varlink/openapi?interface=io.systemd.Unknown`);
+  assert.equal(badSpecRes.status, 404);
+
+  // 2. Bootstrap primary OsAuthority SQLite schema and seed org:acme, org:other, and ML-DSA-87 Service Accounts.
+  const authorityNs = await mf.getDurableObjectNamespace('AUTHORITY');
+  const authority = authorityNs.get(authorityNs.idFromName('filesystem'));
+  await authority.fetch('https://authority/api/sys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '22' },
+    body: '{"calls":["getcreds"]}',
+  });
+  const sql = await mf.unsafeGetDurableObjectStorage(workerName, 'OsAuthority', { name: 'filesystem' });
+  const now = Math.floor(Date.now() / 1000);
+  await seedNamedCloudfsClaim(sql, { orgSlug: 'acme', srSlug: 'shared' });
+  await seedNamedCloudfsClaim(sql, { orgSlug: 'other', srSlug: 'other-sr' });
+
+  async function seedSa(orgSlug, saSlug, posixUid, role) {
+    const orgId = `org:${orgSlug}`;
+    const saId = `sa:${orgSlug}:${saSlug}`;
+    const saEmail = `${saSlug}@${orgSlug}.sa.os`;
+    const principal = `serviceAccount:${orgSlug}:${saSlug}`;
+    const kp = await pqcGenerateSaKeypair();
+    await sql.exec(
+      `INSERT INTO service_accounts(id, org_id, slug, display_name, description, posix_uid, disabled, created_by, created_at)
+       VALUES(?, ?, ?, ?, '', ?, 0, 0, ?)`,
+      saId, orgId, saSlug, saSlug, posixUid, now,
+    );
+    await sql.exec(
+      `INSERT INTO service_account_keys(kid, sa_id, org_id, algorithm, public_jwk, kem_public_key_b64, label, created_by, created_at, expires_at, revoked)
+       VALUES(?, ?, ?, 'ML-DSA-87', ?, ?, 'p6-test', 0, ?, NULL, 0)`,
+      kp.kid, saId, orgId, JSON.stringify(kp.public_jwk), kp.kem_public_key_b64 || '', now,
+    );
+    if (role) {
+      await sql.exec(
+        `INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at)
+         VALUES(?, ?, ?, ?, ?, NULL, 0, ?)`,
+        `bind-${orgSlug}-${saSlug}`, orgId, orgId, role, principal, now,
+      );
+    }
+    return { orgId, saId, saEmail, principal, kp };
+  }
+
+  const ownerSa = await seedSa('acme', 'owner-bot', 200101, 'roles/owner');
+  const operatorSa = await seedSa('acme', 'op-bot', 200102, 'roles/cluster.operator');
+  const viewerSa = await seedSa('acme', 'view-bot', 200103, 'roles/sysroot.reader');
+  const otherOrgSa = await seedSa('other', 'other-owner', 200104, 'roles/owner');
+
+  const signFor = (sa, overrides = {}) => pqcSignSaJwt(sa.kp.private_jwk, {
+    iss: sa.saEmail,
+    sub: sa.saEmail,
+    aud: ORIGIN,
+    iat: now,
+    exp: now + 300,
+    jti: `jti-${randomUUID()}`,
+    ...overrides,
+  });
+
+  const ownerJwt = await signFor(ownerSa);
+  const opJwt = await signFor(operatorSa);
+  const viewerJwt = await signFor(viewerSa);
+  const otherOrgJwt = await signFor(otherOrgSa);
+
+  // 3. Owner allowed on io.systemd.Boot.FactoryReset (tested via Authorization: Bearer header!).
+  const ownerReset = await edgePostJson(
+    mf,
+    '/api/varlink/authorize',
+    { org_id: 'org:acme', method: 'io.systemd.Boot.FactoryReset', target: 'var', host: 'browser-1' },
+    { Authorization: `Bearer ${ownerJwt}` },
+  );
+  assert.equal(ownerReset.status, 200, JSON.stringify(ownerReset));
+  assert.equal(ownerReset.body.allowed, true);
+  assert.equal(ownerReset.body.principal, ownerSa.principal);
+  assert.equal(ownerReset.body.permission, 'varlink.boot.factory_reset');
+  assert.equal(ownerReset.body.target, 'var');
+
+  // 4. Operator allowed on io.systemd.Manager.RestartUnit, denied 403 on io.systemd.Boot.FactoryReset.
+  const opRestart = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: opJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Manager.RestartUnit',
+    target: 'nginx.service',
+    host: 'browser-1',
+  });
+  assert.equal(opRestart.status, 200, JSON.stringify(opRestart));
+  assert.equal(opRestart.body.allowed, true);
+  assert.equal(opRestart.body.permission, 'varlink.manager.manage');
+  assert.equal(opRestart.body.target, 'nginx.service');
+
+  const opReset = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: opJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.FactoryReset',
+    host: 'browser-1',
+  });
+  assert.equal(opReset.status, 403, JSON.stringify(opReset));
+  assert.equal(opReset.body.allowed, false);
+  assert.equal(opReset.body.error, 'org.varlink.service.PermissionDenied');
+
+  // 5. Viewer allowed on io.systemd.Boot.GetStatus, denied 403 on mutating methods.
+  const viewerRead = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: viewerJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.GetStatus',
+    host: 'browser-1',
+  });
+  assert.equal(viewerRead.status, 200, JSON.stringify(viewerRead));
+  assert.equal(viewerRead.body.allowed, true);
+  assert.equal(viewerRead.body.permission, 'varlink.boot.read');
+
+  const viewerMutate = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: viewerJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Manager.RestartUnit',
+    target: 'nginx.service',
+  });
+  assert.equal(viewerMutate.status, 403, JSON.stringify(viewerMutate));
+  assert.equal(viewerMutate.body.allowed, false);
+  assert.equal(viewerMutate.body.error, 'org.varlink.service.PermissionDenied');
+
+  // 6. Cross-org isolation: org:other owner MUST be denied 403 on org:acme!
+  const crossOrg = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: otherOrgJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.GetStatus',
+  });
+  assert.equal(crossOrg.status, 403, JSON.stringify(crossOrg));
+  assert.equal(crossOrg.body.allowed, false);
+  assert.equal(crossOrg.body.error, 'org.varlink.service.PermissionDenied');
+
+  // 7. Unknown method fails closed with 403!
+  const unknownMethod = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: ownerJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.UnknownBackdoor',
+  });
+  assert.equal(unknownMethod.status, 403, JSON.stringify(unknownMethod));
+  assert.equal(unknownMethod.body.error, 'org.varlink.service.PermissionDenied');
+
+  // 8. Explicit IAM Deny overrides Owner Allow!
+  await sql.exec(
+    `INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at)
+     VALUES('deny-p6-reset', 'org:acme', 'org:acme', 'Deny FactoryReset', ?, 0, ?)`,
+    JSON.stringify([{
+      denied_principals: [ownerSa.principal],
+      denied_permissions: ['varlink.boot.factory_reset'],
+    }]),
+    now,
+  );
+  const deniedOwnerReset = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: ownerJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.FactoryReset',
+    target: 'var',
+  });
+  assert.equal(deniedOwnerReset.status, 403, JSON.stringify(deniedOwnerReset));
+  assert.equal(deniedOwnerReset.body.allowed, false);
+  assert.equal(deniedOwnerReset.body.error, 'org.varlink.service.PermissionDenied');
+
+  // 9. Tampered & expired JWTs MUST fail with HTTP 401!
+  const tamperedJwt = ownerJwt.slice(0, -1) + (ownerJwt.endsWith('A') ? 'B' : 'A');
+  const tamperedRes = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: tamperedJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.GetStatus',
+  });
+  assert.equal(tamperedRes.status, 401, JSON.stringify(tamperedRes));
+  assert.equal(tamperedRes.body.allowed, false);
+
+  const expiredJwt = await signFor(ownerSa, { iat: now - 400, exp: now - 120 });
+  const expiredRes = await edgePostJson(mf, '/api/varlink/authorize', {
+    bearer_jwt: expiredJwt,
+    org_id: 'org:acme',
+    method: 'io.systemd.Boot.GetStatus',
+  });
+  assert.equal(expiredRes.status, 401, JSON.stringify(expiredRes));
+  assert.equal(expiredRes.body.allowed, false);
+});
