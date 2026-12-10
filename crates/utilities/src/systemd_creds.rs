@@ -540,13 +540,18 @@ fn unseal_tpm2_cred_blob(
         inner.plaintext_b64.zeroize();
         return Err("TPM2 credential envelope metadata mismatch (tampered envelope)".to_owned());
     }
-    if let (Some(want), Some(actual)) = (expected_unit, inner.unit_name.as_deref())
-        && want != actual
+    if let Some(actual) = inner.unit_name.as_deref()
+        && expected_unit != Some(actual)
     {
         inner.plaintext_b64.zeroize();
-        return Err(format!(
-            "unit binding mismatch: credential is bound to '{actual}', expected '{want}'"
-        ));
+        return Err(match expected_unit {
+            Some(want) => format!(
+                "unit binding mismatch: credential is bound to '{actual}', expected '{want}'"
+            ),
+            None => format!(
+                "unit binding mismatch: credential is bound to '{actual}', but no --unit was specified"
+            ),
+        });
     }
     if let (Some(want), Some(actual)) = (expected_name, inner.cred_name.as_deref())
         && want != actual
@@ -557,12 +562,16 @@ fn unseal_tpm2_cred_blob(
         ));
     }
     if let Some(not_after) = inner.not_after_unix_s
-        && now_unix_s > not_after
+        && (now_unix_s == 0 || now_unix_s > not_after)
     {
         inner.plaintext_b64.zeroize();
-        return Err(format!(
-            "credential expired at {not_after} (now={now_unix_s})"
-        ));
+        return Err(if now_unix_s == 0 {
+            format!(
+                "credential expires at {not_after} and cannot be decrypted with zero/unknown timestamp (now=0)"
+            )
+        } else {
+            format!("credential expired at {not_after} (now={now_unix_s})")
+        });
     }
     let decoded = BASE64
         .decode(inner.plaintext_b64.as_bytes())
@@ -2203,6 +2212,165 @@ mod tests {
         );
         assert_eq!(bad_pcr_code, 1);
         assert!(bad_pcr_err.unwrap().contains("PCR policy"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tpm2_ostc1_cred_fails_closed_on_missing_or_mismatched_unit_and_zero_or_expired_timestamp() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+
+        let root = temp_dir("tpm2-creds-h1");
+        let cred_path = root.join("db.service.secret.cred");
+        let unbound_path = root.join("unbound.cred");
+        let mut hw = MockTpmCtlBackend::hardware_sha384();
+
+        // Encrypt unit-bound + expiring OSTC1 credential.
+        let (_, enc_err, enc_code) = run_with_stdin_and_tpm(
+            &s(&[
+                "encrypt",
+                "--with-key=tpm2",
+                "--unit=db.service",
+                "--name=db-pass",
+                "--not-after=1700001000",
+                "--now=1700000100",
+                "-",
+                cred_path.to_str().unwrap(),
+            ]),
+            Some(b"super-secret-db-pass"),
+            &mut hw,
+        );
+        assert_eq!((enc_err, enc_code), (None, 0));
+
+        // (a1) Omitting `--unit` MUST fail closed (never bypass unit binding!).
+        let (out_no_unit, err_no_unit, code_no_unit) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--timestamp=1700000500",
+                cred_path.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_no_unit, 1);
+        assert!(out_no_unit.is_none());
+        assert!(
+            err_no_unit
+                .as_deref()
+                .is_some_and(|e| e.contains("unit binding mismatch")),
+            "expected unit binding failure when --unit omitted, got: {err_no_unit:?}"
+        );
+
+        // (a2) Mismatched `--unit` MUST fail closed.
+        let (out_bad_unit, err_bad_unit, code_bad_unit) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=web.service",
+                "--timestamp=1700000500",
+                cred_path.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_bad_unit, 1);
+        assert!(out_bad_unit.is_none());
+        assert!(
+            err_bad_unit
+                .as_deref()
+                .is_some_and(|e| e.contains("unit binding mismatch")),
+            "expected unit binding failure on mismatch, got: {err_bad_unit:?}"
+        );
+
+        // (b1) `--timestamp=0` MUST fail closed on an expiring OSTC1 credential!
+        let (out_zero_ts, err_zero_ts, code_zero_ts) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=db.service",
+                "--timestamp=0",
+                cred_path.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_zero_ts, 1);
+        assert!(out_zero_ts.is_none());
+        assert!(
+            err_zero_ts
+                .as_deref()
+                .is_some_and(|e| e.contains("now=0") && e.contains("1700001000")),
+            "expected fail-closed zero-timestamp rejection, got: {err_zero_ts:?}"
+        );
+
+        // (b2) Timestamp strictly past `not_after_unix_s` MUST fail closed!
+        let (out_expired, err_expired, code_expired) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=db.service",
+                "--timestamp=1700001001",
+                cred_path.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_expired, 1);
+        assert!(out_expired.is_none());
+        assert!(
+            err_expired
+                .as_deref()
+                .is_some_and(|e| e.contains("expired at 1700001000")),
+            "expected expiry failure past not_after, got: {err_expired:?}"
+        );
+
+        // Valid matching `--unit` and `0 < now <= not_after` succeeds!
+        let (out_ok, err_ok, code_ok) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=db.service",
+                "--timestamp=1700001000",
+                cred_path.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!((err_ok, code_ok), (None, 0));
+        assert_eq!(out_ok.unwrap(), b"super-secret-db-pass");
+
+        // Unbound non-expiring OSTC1 credential still succeeds without `--unit` and with `--timestamp=0`.
+        let (_, uenc_err, uenc_code) = run_with_stdin_and_tpm(
+            &s(&[
+                "encrypt",
+                "--with-key=tpm2",
+                "--now=1700000100",
+                "-",
+                unbound_path.to_str().unwrap(),
+            ]),
+            Some(b"unbound-secret"),
+            &mut hw,
+        );
+        assert_eq!((uenc_err, uenc_code), (None, 0));
+        let (uout, uerr, ucode) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--timestamp=0",
+                unbound_path.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!((uerr, ucode), (None, 0));
+        assert_eq!(uout.unwrap(), b"unbound-secret");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -367,9 +367,29 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use abi::tpm_ctl::{PRE_UNLOCK_PCRS, STAGE2_EXT_PCR};
+    use abi::tpm_ctl::{
+        PRE_UNLOCK_PCRS, STAGE2_EXT_PCR, TpmEventLogEntry, validate_pre_unlock_pcrs,
+    };
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
+
+    const AUTO_SEED_PCRLOCK_POLICY_ID: &str = "boot-current";
+
+    fn decode_hex_lower(hex: &str) -> Result<Vec<u8>, Errno> {
+        if !hex.len().is_multiple_of(2) {
+            return Err(Errno::EINVAL);
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let bytes = hex.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let hi = (bytes[i] as char).to_digit(16).ok_or(Errno::EINVAL)?;
+            let lo = (bytes[i + 1] as char).to_digit(16).ok_or(Errno::EINVAL)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 2;
+        }
+        Ok(out)
+    }
 
     #[derive(Clone, Serialize, Deserialize)]
     struct MockSealedBlob {
@@ -384,8 +404,11 @@ pub(crate) mod test_support {
 
     /// Deterministic pure-Rust mock TPM2 `/dev/tpm-ctl` backend for unit tests.
     ///
-    /// Supports both `has_tpm2 == false` (SoftwareVault) and `has_tpm2 == true` with real PCR
-    /// registers, PCR policy matching on unseal, and `pcrlock` `PolicyOR` allowlist matching!
+    /// Mirrors [`NativeTpm2Backend`]: supports both `has_tpm2 == false` (`SoftwareVault`) and
+    /// `has_tpm2 == true` with real PCR registers, exact PCR snapshot sealing, and
+    /// `PolicyAuthorize`-equivalent `pcrlock` semantics (auto-seeding `"boot-current"` when empty
+    /// on `use_pcrlock=true`, verifying live PCRs strictly against active authorized `pcrlock`
+    /// branches on `unseal`, and failing closed with `EACCES` on pruned or unpredicted branches).
     #[derive(Clone, Debug)]
     pub struct MockTpmCtlBackend {
         pub has_tpm2: bool,
@@ -394,6 +417,7 @@ pub(crate) mod test_support {
         pub pcrs: BTreeMap<u8, Vec<u8>>,
         pub pcrlock_policies: BTreeMap<String, BTreeMap<u8, String>>,
         pub pcrlock_updates: Vec<TpmPcrlockUpdateReq>,
+        pub events: Vec<TpmEventLogEntry>,
         pub seal_calls: usize,
         pub unseal_calls: usize,
     }
@@ -407,6 +431,7 @@ pub(crate) mod test_support {
                 pcrs: BTreeMap::new(),
                 pcrlock_policies: BTreeMap::new(),
                 pcrlock_updates: Vec::new(),
+                events: Vec::new(),
                 seal_calls: 0,
                 unseal_calls: 0,
             }
@@ -430,6 +455,7 @@ pub(crate) mod test_support {
                 pcrs,
                 pcrlock_policies: BTreeMap::new(),
                 pcrlock_updates: Vec::new(),
+                events: Vec::new(),
                 seal_calls: 0,
                 unseal_calls: 0,
             }
@@ -443,6 +469,18 @@ pub(crate) mod test_support {
                 .or_insert_with(|| vec![0u8; self.bank.digest_len()]);
             let next = extend_pcr_digest(self.bank, cur, &ev);
             *cur = next;
+        }
+
+        pub fn reset_pcrs(&mut self) {
+            for pcr in 0..=23u8 {
+                self.pcrs.insert(pcr, vec![0u8; self.bank.digest_len()]);
+            }
+        }
+
+        pub fn set_pcr_hex(&mut self, pcr: u8, hex: &str) {
+            let bytes = decode_hex_lower(hex).expect("valid mock PCR hex digest");
+            assert_eq!(bytes.len(), self.bank.digest_len());
+            self.pcrs.insert(pcr, bytes);
         }
 
         fn snapshot_hex(&self, pcrs: &[u8]) -> BTreeMap<u8, String> {
@@ -468,6 +506,14 @@ pub(crate) mod test_support {
             }
             encode_hex_lower(&hash_for_bank(self.bank, &buf))
         }
+
+        fn pcrlock_authorize_policy_hex(&self) -> String {
+            encode_hex_lower(&hash_for_bank(
+                self.bank,
+                format!("mock-tpm2-policy-authorize:{}:os-pcrlock-v1", self.bank.as_str())
+                    .as_bytes(),
+            ))
+        }
     }
 
     impl TpmCtlBackend for MockTpmCtlBackend {
@@ -483,7 +529,11 @@ pub(crate) mod test_support {
                 pre_unlock_pcrs: PRE_UNLOCK_PCRS.to_vec(),
                 stage2_ext_pcr: STAGE2_EXT_PCR,
                 pcrlock_policies: self.pcrlock_policies.keys().cloned().collect(),
-                event_count: 3,
+                event_count: if self.events.is_empty() {
+                    3
+                } else {
+                    self.events.len() as u64
+                },
             })
         }
 
@@ -507,8 +557,8 @@ pub(crate) mod test_support {
         fn event_log(&mut self) -> io::Result<TpmEventLogResp> {
             Ok(TpmEventLogResp {
                 active_bank: self.has_tpm2.then_some(self.bank),
-                fallback_from_sha384: false,
-                events: Vec::new(),
+                fallback_from_sha384: self.has_tpm2 && self.bank == PcrBank::Sha256,
+                events: self.events.clone(),
             })
         }
 
@@ -540,20 +590,61 @@ pub(crate) mod test_support {
             if !self.has_tpm2 {
                 return Err(errno_io(Errno::ENODEV, "no TPM2 device"));
             }
-            let data = req
-                .data_b64
-                .as_deref()
-                .and_then(|b| BASE64.decode(b).ok())
-                .unwrap_or_default();
-            let ev = hash_for_bank(self.bank, &data);
-            self.extend_pcr(req.pcr, &data);
-            let after = self.pcrs[&req.pcr].clone();
-            Ok(TpmMeasureResp {
-                sequence: 1,
+            let ev = match (&req.digest_hex, &req.data_b64) {
+                (Some(hex), None) => {
+                    if !self.bank.is_valid_digest_hex(hex) {
+                        return Err(errno_io(Errno::EINVAL, "digest_hex length mismatch"));
+                    }
+                    decode_hex_lower(hex).map_err(|e| errno_io(e, "invalid digest_hex"))?
+                }
+                (None, Some(b64)) => {
+                    let data = BASE64
+                        .decode(b64)
+                        .map_err(|_| errno_io(Errno::EINVAL, "invalid data_b64"))?;
+                    hash_for_bank(self.bank, &data)
+                }
+                (Some(hex), Some(b64)) => {
+                    if !self.bank.is_valid_digest_hex(hex) {
+                        return Err(errno_io(Errno::EINVAL, "digest_hex length mismatch"));
+                    }
+                    let expected =
+                        decode_hex_lower(hex).map_err(|e| errno_io(e, "invalid digest_hex"))?;
+                    let data = BASE64
+                        .decode(b64)
+                        .map_err(|_| errno_io(Errno::EINVAL, "invalid data_b64"))?;
+                    let computed = hash_for_bank(self.bank, &data);
+                    if expected != computed {
+                        return Err(errno_io(Errno::EINVAL, "digest_hex disagrees with data_b64"));
+                    }
+                    expected
+                }
+                (None, None) => return Err(errno_io(Errno::EINVAL, "missing digest or data")),
+            };
+            let cur = self
+                .pcrs
+                .entry(req.pcr)
+                .or_insert_with(|| vec![0u8; self.bank.digest_len()]);
+            let next = extend_pcr_digest(self.bank, cur, &ev);
+            *cur = next.clone();
+            let sequence = (self.events.len() as u64) + 1;
+            let event_digest_hex = encode_hex_lower(&ev);
+            let new_pcr_value_hex = encode_hex_lower(&next);
+            self.events.push(TpmEventLogEntry {
+                sequence,
+                timestamp_sec: 0,
                 pcr: req.pcr,
                 bank: self.bank,
-                event_digest_hex: encode_hex_lower(&ev),
-                new_pcr_value_hex: encode_hex_lower(&after),
+                event_type: req.event_type.clone(),
+                description: req.description.clone(),
+                event_digest_hex: event_digest_hex.clone(),
+                pcr_after_hex: new_pcr_value_hex.clone(),
+            });
+            Ok(TpmMeasureResp {
+                sequence,
+                pcr: req.pcr,
+                bank: self.bank,
+                event_digest_hex,
+                new_pcr_value_hex,
             })
         }
 
@@ -563,12 +654,28 @@ pub(crate) mod test_support {
             if !self.has_tpm2 {
                 return Err(errno_io(Errno::ENODEV, "no TPM2 device"));
             }
+            let mut canonical_pcrs = req.pcrs.clone();
+            canonical_pcrs.sort_unstable();
+            let snap = self.snapshot_hex(&canonical_pcrs);
+            let policy_hash_hex = if req.use_pcrlock {
+                validate_pre_unlock_pcrs(&canonical_pcrs)
+                    .map_err(|e| errno_io(e, "use_pcrlock requires pre-unlock PCRs 11-13"))?;
+                // B2 parity with NativeTpm2Backend::seal_secret: auto-seed an empty pcrlock
+                // store with current live pre-unlock PCRs 11-13 under "boot-current".
+                if self.pcrlock_policies.is_empty() {
+                    self.pcrlock_policies.insert(
+                        AUTO_SEED_PCRLOCK_POLICY_ID.to_owned(),
+                        self.snapshot_hex(&PRE_UNLOCK_PCRS),
+                    );
+                }
+                self.pcrlock_authorize_policy_hex()
+            } else {
+                self.policy_hash(&canonical_pcrs, &snap)
+            };
             self.seal_calls += 1;
-            let snap = self.snapshot_hex(&req.pcrs);
-            let policy_hash_hex = self.policy_hash(&req.pcrs, &snap);
             let blob = MockSealedBlob {
                 bank: self.bank,
-                pcrs: req.pcrs.clone(),
+                pcrs: canonical_pcrs.clone(),
                 pcr_snapshot: snap,
                 policy_hash_hex: policy_hash_hex.clone(),
                 pcrlock: req.use_pcrlock,
@@ -578,7 +685,7 @@ pub(crate) mod test_support {
             let blob_bytes = serde_json::to_vec(&blob).unwrap();
             Ok(TpmSealResp {
                 bank: self.bank,
-                pcrs: req.pcrs.clone(),
+                pcrs: canonical_pcrs,
                 blob_b64: BASE64.encode(&blob_bytes),
                 policy_hash_hex,
                 pcrlock: req.use_pcrlock,
@@ -597,6 +704,18 @@ pub(crate) mod test_support {
                 .map_err(|_| errno_io(Errno::EINVAL, "bad blob base64"))?;
             let blob: MockSealedBlob = serde_json::from_slice(&raw)
                 .map_err(|_| errno_io(Errno::EACCES, "corrupt sealed blob"))?;
+            if let Some(req_bank) = req.bank
+                && req_bank != blob.bank
+            {
+                return Err(errno_io(Errno::EACCES, "PCR bank mismatch"));
+            }
+            if !req.pcrs.is_empty() {
+                let mut req_pcrs = req.pcrs.clone();
+                req_pcrs.sort_unstable();
+                if req_pcrs != blob.pcrs {
+                    return Err(errno_io(Errno::EACCES, "PCR selection mismatch"));
+                }
+            }
             if let Some(ref want_hash) = req.policy_hash_hex
                 && want_hash != &blob.policy_hash_hex
             {
@@ -607,23 +726,53 @@ pub(crate) mod test_support {
             {
                 return Err(errno_io(Errno::EACCES, "purpose mismatch"));
             }
+            if req.pcrlock && !blob.pcrlock {
+                return Err(errno_io(Errno::EACCES, "blob is not pcrlock-sealed"));
+            }
+            if blob.bank != self.bank {
+                return Err(errno_io(Errno::EACCES, "active PCR bank mismatch"));
+            }
             let current = self.snapshot_hex(&blob.pcrs);
-            let direct_match = current == blob.pcr_snapshot;
-            let pcrlock_match = blob.pcrlock
-                && self.pcrlock_policies.values().any(|pol| {
+            if blob.pcrlock {
+                // PolicyAuthorize pcrlock parity with NativeTpm2Backend: live PCRs MUST match
+                // an active authorized branch in `pcrlock_policies` (never fall back to the
+                // original seal-time snapshot once pruned!).
+                if self.pcrlock_policies.is_empty()
+                    || blob.policy_hash_hex != self.pcrlock_authorize_policy_hex()
+                {
+                    return Err(errno_io(
+                        Errno::EACCES,
+                        "PCR policy mismatch (pcrlock authorization invalid or empty)",
+                    ));
+                }
+                let pcrlock_match = self.pcrlock_policies.values().any(|pol| {
                     blob.pcrs
                         .iter()
                         .all(|p| pol.get(p).is_some_and(|v| current.get(p) == Some(v)))
                 });
-            if !direct_match && !pcrlock_match {
-                return Err(errno_io(Errno::EACCES, "PCR policy mismatch"));
+                if !pcrlock_match {
+                    return Err(errno_io(
+                        Errno::EACCES,
+                        "PCR policy mismatch (live PCRs not in active pcrlock policies)",
+                    ));
+                }
+                Ok(TpmUnsealResp {
+                    plaintext_b64: blob.plaintext_b64,
+                    bank: blob.bank,
+                    pcrs: blob.pcrs,
+                    pcrlock_used: true,
+                })
+            } else {
+                if current != blob.pcr_snapshot {
+                    return Err(errno_io(Errno::EACCES, "PCR policy mismatch"));
+                }
+                Ok(TpmUnsealResp {
+                    plaintext_b64: blob.plaintext_b64,
+                    bank: blob.bank,
+                    pcrs: blob.pcrs,
+                    pcrlock_used: false,
+                })
             }
-            Ok(TpmUnsealResp {
-                plaintext_b64: blob.plaintext_b64,
-                bank: blob.bank,
-                pcrs: blob.pcrs,
-                pcrlock_used: blob.pcrlock && pcrlock_match,
-            })
         }
 
         fn pcrlock_update(
@@ -634,6 +783,14 @@ pub(crate) mod test_support {
                 .map_err(|e| errno_io(e, "invalid TpmPcrlockUpdateReq"))?;
             if !self.has_tpm2 {
                 return Err(errno_io(Errno::ENODEV, "no TPM2 device"));
+            }
+            for digest in req.expected_pcrs.values() {
+                if !self.bank.is_valid_digest_hex(digest) {
+                    return Err(errno_io(
+                        Errno::EINVAL,
+                        "expected_pcrs digest length mismatches active PCR bank",
+                    ));
+                }
             }
             self.pcrlock_updates.push(req.clone());
             let mut pruned = Vec::new();
@@ -649,8 +806,7 @@ pub(crate) mod test_support {
             }
             self.pcrlock_policies
                 .insert(req.policy_id.clone(), req.expected_pcrs.clone());
-            let keys: Vec<u8> = req.expected_pcrs.keys().copied().collect();
-            let hash = self.policy_hash(&keys, &req.expected_pcrs);
+            let hash = self.pcrlock_authorize_policy_hex();
             Ok(TpmPcrlockUpdateResp {
                 policy_id: req.policy_id.clone(),
                 bank: self.bank,
@@ -773,5 +929,108 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(os_posix::errno_of(&err2), Some(Errno::EACCES));
+    }
+
+    #[test]
+    fn mock_tpm_ctl_backend_mirrors_policy_authorize_pcrlock_auto_seed_upgrade_and_prune() {
+        use std::collections::BTreeMap;
+
+        let mut tpm = test_support::MockTpmCtlBackend::hardware_sha384();
+        assert!(tpm.pcrlock_policies.is_empty());
+
+        // Capture boot v1 pre-unlock PCRs.
+        let v1_pcrs = tpm
+            .read_pcrs(&TpmReadPcrsReq {
+                pcrs: PRE_UNLOCK_PCRS.to_vec(),
+                bank: Some(PcrBank::Sha384),
+            })
+            .unwrap()
+            .pcrs;
+
+        // 1. Fresh host (empty pcrlock store) sealing with use_pcrlock=true auto-seeds
+        //    "boot-current" and succeeds without ENOENT (B2).
+        let sealed =
+            seal_secret_bytes(&mut tpm, &PRE_UNLOCK_PCRS, true, "luks2-var", b"var-master-key", true)
+                .unwrap();
+        assert!(sealed.pcrlock);
+        assert_eq!(
+            tpm.status().unwrap().pcrlock_policies,
+            vec!["boot-current".to_owned()]
+        );
+
+        let make_unseal_req = || TpmUnsealReq {
+            blob_b64: sealed.blob_b64.clone(),
+            pcrs: sealed.pcrs.clone(),
+            bank: Some(sealed.bank),
+            policy_hash_hex: Some(sealed.policy_hash_hex.clone()),
+            pcrlock: true,
+            purpose: Some("luks2-var".into()),
+        };
+
+        // Unseal on v1 succeeds via pcrlock.
+        let r1 = tpm.unseal(&make_unseal_req()).unwrap();
+        assert!(r1.pcrlock_used);
+        assert_eq!(BASE64.decode(&r1.plaintext_b64).unwrap(), b"var-master-key");
+
+        // 2. Stage predicted boot v2 PCRs via pcrlock_update (prune_others=false) WITHOUT re-sealing.
+        let mut v2_pcrs = BTreeMap::new();
+        for pcr in PRE_UNLOCK_PCRS {
+            let d = hash_for_bank(PcrBank::Sha384, format!("boot-v2-pcr-{pcr}").as_bytes());
+            let ext = extend_pcr_digest(PcrBank::Sha384, &[0u8; 48], &d);
+            v2_pcrs.insert(pcr, encode_hex_lower(&ext));
+        }
+        let upd = tpm
+            .pcrlock_update(&TpmPcrlockUpdateReq {
+                policy_id: "local:os-v2.conf".to_owned(),
+                expected_pcrs: v2_pcrs.clone(),
+                prune_others: false,
+            })
+            .unwrap();
+        assert!(upd.active_policies.contains(&"boot-current".to_owned()));
+        assert!(upd.active_policies.contains(&"local:os-v2.conf".to_owned()));
+
+        // Simulate reboot into v2 -> original v1 blob unseals cleanly via pcrlock!
+        tpm.reset_pcrs();
+        for (&pcr, hex) in &v2_pcrs {
+            tpm.set_pcr_hex(pcr, hex);
+        }
+        let r2 = tpm.unseal(&make_unseal_req()).unwrap();
+        assert!(r2.pcrlock_used);
+        assert_eq!(BASE64.decode(&r2.plaintext_b64).unwrap(), b"var-master-key");
+
+        // 3. Simulate reboot into unpredicted v3 -> fails closed with EACCES!
+        tpm.extend_pcr(11, b"unpredicted-v3");
+        let err_v3 = tpm.unseal(&make_unseal_req()).unwrap_err();
+        assert_eq!(os_posix::errno_of(&err_v3), Some(Errno::EACCES));
+
+        // 4. Prune v1 via pcrlock_update(v2, prune_others=true) -> rebooting BACK into v1
+        //    MUST fail closed with EACCES even though v1 was the original seal-time snapshot!
+        let prune = tpm
+            .pcrlock_update(&TpmPcrlockUpdateReq {
+                policy_id: "local:os-v2.conf".to_owned(),
+                expected_pcrs: v2_pcrs.clone(),
+                prune_others: true,
+            })
+            .unwrap();
+        assert_eq!(prune.pruned_policies, vec!["boot-current".to_owned()]);
+
+        tpm.reset_pcrs();
+        for (&pcr, hex) in &v1_pcrs {
+            tpm.set_pcr_hex(pcr, hex);
+        }
+        let err_pruned_v1 = tpm.unseal(&make_unseal_req()).unwrap_err();
+        assert_eq!(os_posix::errno_of(&err_pruned_v1), Some(Errno::EACCES));
+
+        // Rebooting back to v2 still unseals the original blob cleanly.
+        tpm.reset_pcrs();
+        for (&pcr, hex) in &v2_pcrs {
+            tpm.set_pcr_hex(pcr, hex);
+        }
+        let r2_again = tpm.unseal(&make_unseal_req()).unwrap();
+        assert!(r2_again.pcrlock_used);
+        assert_eq!(
+            BASE64.decode(&r2_again.plaintext_b64).unwrap(),
+            b"var-master-key"
+        );
     }
 }

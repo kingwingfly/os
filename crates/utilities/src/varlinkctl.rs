@@ -1,39 +1,66 @@
 #![forbid(unsafe_code)]
 //! `varlinkctl` CLI applet — Varlink IPC inspection, IDL validation, OpenAPI 3.1.0 projection,
-//! and method invocation over local `AF_UNIX` sockets (Phase 6 #137).
+//! and local (`AF_UNIX`) + remote (`tls://` Wave F `os_strict` TLS 1.3 & `pqc-tunnel://` Stream
+//! E2EE) method invocation (Phase 6 #137).
 //!
 //! Subcommands:
 //! - `validate-idl --builtin | <FILE...> [--json[=pretty|short|off]]`
-//! - `info <ADDRESS> [--json[=pretty|short|off]]`
-//! - `list-interfaces <ADDRESS> [--json[=pretty|short|off]]`
-//! - `list-methods <ADDRESS> [INTERFACE] [--json[=pretty|short|off]]`
-//! - `introspect <ADDRESS> [INTERFACE] [--openapi] [--json[=pretty|short|off]]`
-//! - `openapi [--builtin | <ADDRESS> [INTERFACE]] [--title=STR] [--version=STR]`
-//! - `call <ADDRESS> <INTERFACE.METHOD> [PARAMETERS_JSON] [--more] [--oneway] [--json[=pretty|short]]`
+//! - `info <ADDRESS> [REMOTE_OPTS] [--json[=pretty|short|off]]`
+//! - `list-interfaces <ADDRESS> [REMOTE_OPTS] [--json[=pretty|short|off]]`
+//! - `list-methods <ADDRESS> [INTERFACE] [REMOTE_OPTS] [--json[=pretty|short|off]]`
+//! - `introspect <ADDRESS> [INTERFACE] [REMOTE_OPTS] [--openapi] [--json[=pretty|short|off]]`
+//! - `openapi [--builtin | <ADDRESS> [INTERFACE]] [REMOTE_OPTS] [--title=STR] [--version=STR]`
+//! - `call <ADDRESS> <INTERFACE.METHOD> [PARAMETERS_JSON] [REMOTE_OPTS] [--more] [--oneway] [--json[=pretty|short]]`
 
 use crate::bless_boot::JsonMode;
+use abi::Errno;
+use abi::net_ctl::TlsMode;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE, URL_SAFE_NO_PAD};
+use os_posix::net::NetStream;
 use os_varlink::{
-    ALL_SYSTEMD_INTERFACES, InterfaceDef, ORG_VARLINK_SERVICE_INTERFACE, VarlinkCall,
-    VarlinkError, VarlinkResponse, all_builtin_interfaces, builtin_idl_source,
-    generate_openapi_3_1, parse_builtin_interface, parse_idl, socket_path_for_interface,
-    split_qualified_method, valid_interface_name,
+    ALL_SYSTEMD_INTERFACES, InterfaceDef, MAX_VARLINK_FRAME_BYTES, ORG_VARLINK_SERVICE_INTERFACE,
+    REMOTE_AUTH_PARAM_KEY, RemoteAuthEnvelope, VarlinkCall, VarlinkError, VarlinkResponse,
+    all_builtin_interfaces, attach_remote_auth, builtin_idl_source, decode_response_frame,
+    drain_wire_frames, encode_frame, generate_openapi_3_1, parse_builtin_interface, parse_idl,
+    socket_path_for_interface, split_qualified_method, valid_interface_name,
+};
+use pqc_tunnel::{
+    FRAME_OVERHEAD, FramingMode, IdentityKeypair, MAX_FRAME_PLAINTEXT_LEN,
+    ML_DSA_87_PUBLIC_KEY_LEN, PeerAuth, ReceivedFrame, SERVER_HELLO_MAX_LEN, SERVER_HELLO_MIN_LEN,
+    TunnelConfig, TunnelInitiator, build_prologue, parse_key_id_hex,
 };
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_OPENAPI_TITLE: &str = "OS Varlink Control Plane";
 pub const DEFAULT_OPENAPI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Canonical `pqc-tunnel` prologue channel kind for remote Varlink Stream E2EE sessions.
+pub const VARLINK_PQC_PROLOGUE_KIND: &str = "varlink";
+/// Default `pqc-tunnel` channel identifier when `--channel-id` is omitted.
+pub const DEFAULT_VARLINK_PQC_CHANNEL_ID: &str = "varlink-tcp";
+/// Canonical initiator endpoint identifier bound into the `pqc-tunnel` Varlink prologue.
+pub const VARLINK_PQC_INITIATOR_ID: &str = "varlinkctl";
+/// Canonical responder endpoint identifier bound into the `pqc-tunnel` Varlink prologue.
+pub const VARLINK_PQC_RESPONDER_ID: &str = "varlinkd";
+const REMOTE_CONNECT_TIMEOUT_MS: u64 = 15_000;
+const MAX_BEARER_JWT_FILE_BYTES: usize = 16 * 1024 + 64;
+
 pub const USAGE: &str = "\
 Usage: varlinkctl COMMAND [OPTIONS]
 
-Inspect, validate, project to OpenAPI 3.1.0, and call local Varlink IPC services.
+Inspect, validate, project to OpenAPI 3.1.0, and call local or remote Varlink IPC services.
 
 Address forms (<ADDRESS>):
   unix:/run/systemd/io.systemd.<Name>
   /run/systemd/io.systemd.<Name>
   io.systemd.<Name>
+  tls://<host>:<port>          Wave F os_strict TLS 1.3 via /run/netd.sock
+  pqc-tunnel://<host>:<port>   Pure-PQC Stream E2EE (ML-KEM-1024 + ML-DSA-87 + AES-256-GCM)
 
 Commands:
   validate-idl --builtin | <FILE...> [--json[=pretty|short|off]]
@@ -59,9 +86,114 @@ Options:
   --oneway                   fire-and-forget call without awaiting reply (call)
   --title=STR                OpenAPI info.title override (openapi, introspect --openapi)
   --version=STR              OpenAPI info.version override (openapi, introspect --openapi)
+  --bearer-jwt JWT           RFC 9964 ML-DSA-87 Service Account JWT for remote calls (_auth)
+  --bearer-jwt-file PATH     read bearer JWT from regular file (mutually exclusive with --bearer-jwt)
+  --org-id ORG_ID            target organization scope (org:<slug>) attached to _auth
+  --target-host HOST         target host identifier attached to _auth
+  --peer-pk B64_OR_HEX       pinned ML-DSA-87 peer public key (base64/base64url) or 96-hex key_id (pqc-tunnel://)
+  --channel-id ID            pqc-tunnel channel_id bound into handshake prologue (default: varlink-tcp)
   -h, --help                 display this help and exit";
 
-/// Normalize `<ADDRESS>` into a canonical `AF_UNIX` filesystem socket path.
+/// Parsed local or remote Varlink transport address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarlinkAddress {
+    /// Local `AF_UNIX` filesystem socket path (`/run/systemd/...`).
+    Unix(String),
+    /// Remote TCP+TLS (`os_strict` TLS 1.3 via `/run/netd.sock` `TlsMode::On`).
+    Tls { host: String, port: u16 },
+    /// Remote `pqc-tunnel` Stream E2EE (`ML-KEM-1024 + ML-DSA-87 + AES-256-GCM`) over TCP.
+    PqcTunnel { host: String, port: u16 },
+}
+
+impl VarlinkAddress {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Tls { .. } | Self::PqcTunnel { .. })
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Unix(path) => path.clone(),
+            Self::Tls { host, port } => format!("tls://{host}:{port}"),
+            Self::PqcTunnel { host, port } => format!("pqc-tunnel://{host}:{port}"),
+        }
+    }
+}
+
+/// Client-side options for `pqc-tunnel://` Stream E2EE handshakes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqcTunnelClientOptions {
+    pub peer_auth: PeerAuth,
+    pub channel_id: String,
+}
+
+impl Default for PqcTunnelClientOptions {
+    fn default() -> Self {
+        Self {
+            peer_auth: PeerAuth::Tofu,
+            channel_id: DEFAULT_VARLINK_PQC_CHANNEL_ID.to_owned(),
+        }
+    }
+}
+
+/// Build the canonical `pqc-tunnel` Stream prologue for remote Varlink sessions.
+pub fn build_varlink_tunnel_prologue(channel_id: &str) -> Vec<u8> {
+    build_prologue(
+        VARLINK_PQC_PROLOGUE_KIND,
+        channel_id,
+        b"",
+        VARLINK_PQC_INITIATOR_ID,
+        VARLINK_PQC_RESPONDER_ID,
+    )
+}
+
+fn parse_host_port(rest: &str, scheme: &str) -> Result<(String, u16), String> {
+    if rest.is_empty()
+        || rest.len() > 300
+        || rest
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err(format!(
+            "invalid {scheme} Varlink address '{scheme}{rest}' (expected {scheme}<host>:<port>)"
+        ));
+    }
+    let (host, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((ipv6, after_close)) = after_open.split_once("]:") else {
+            return Err(format!(
+                "invalid {scheme} IPv6 address '{scheme}{rest}' (expected {scheme}[<ipv6>]:<port>)"
+            ));
+        };
+        (ipv6, after_close)
+    } else {
+        let Some((h, p)) = rest.rsplit_once(':') else {
+            return Err(format!(
+                "invalid {scheme} Varlink address '{scheme}{rest}' (missing :<port>)"
+            ));
+        };
+        if h.contains(':') {
+            return Err(format!(
+                "invalid {scheme} Varlink address '{scheme}{rest}' (wrap IPv6 host in brackets)"
+            ));
+        }
+        (h, p)
+    };
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!(
+            "invalid {scheme} Varlink address '{scheme}{rest}' (empty or oversized host)"
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        format!("invalid {scheme} Varlink port '{port_str}' in '{scheme}{rest}'")
+    })?;
+    if port == 0 {
+        return Err(format!(
+            "invalid {scheme} Varlink port 0 in '{scheme}{rest}'"
+        ));
+    }
+    Ok((host.to_owned(), port))
+}
+
+/// Normalize a local `<ADDRESS>` into a canonical `AF_UNIX` filesystem socket path.
 ///
 /// Accepts `unix:/path`, bare `/path`, or short interface name `io.systemd.<Name>`.
 pub fn normalize_address(raw: &str) -> Result<String, String> {
@@ -82,7 +214,7 @@ pub fn normalize_address(raw: &str) -> Result<String, String> {
         socket_path_for_interface(trimmed)
     } else {
         return Err(format!(
-            "invalid Varlink address '{raw}' (expected unix:/path, /path, or reverse-domain interface name)"
+            "invalid Varlink address '{raw}' (expected unix:/path, /path, io.systemd.<Name>, tls://host:port, or pqc-tunnel://host:port)"
         ));
     };
     if path.split('/').any(|seg| seg == "..") {
@@ -91,17 +223,325 @@ pub fn normalize_address(raw: &str) -> Result<String, String> {
     Ok(path)
 }
 
-/// Abstract Varlink client transport so `varlinkctl` works over live `AF_UNIX` sockets on both
-/// WASI (`os_posix::socket::UnixStream`) and native Unix, AND in unit tests with an in-process hub.
+/// Parse any local (`unix:/path`, `/path`, `io.systemd.<Name>`) or remote (`tls://<host>:<port>`,
+/// `pqc-tunnel://<host>:<port>`) Varlink `<ADDRESS>`.
+pub fn parse_address(raw: &str) -> Result<VarlinkAddress, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Varlink address must not be empty or contain NUL".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let (host, port) = parse_host_port(rest, "tls://")?;
+        Ok(VarlinkAddress::Tls { host, port })
+    } else if let Some(rest) = trimmed.strip_prefix("pqc-tunnel://") {
+        let (host, port) = parse_host_port(rest, "pqc-tunnel://")?;
+        Ok(VarlinkAddress::PqcTunnel { host, port })
+    } else {
+        normalize_address(trimmed).map(VarlinkAddress::Unix)
+    }
+}
+
+/// Abstract Varlink client transport so `varlinkctl` works over live `AF_UNIX`, `tls://`, and
+/// `pqc-tunnel://` transports on both WASI and native Unix, AND in unit tests with an in-process hub.
 pub trait VarlinkTransport {
     fn exchange(
         &mut self,
         socket_path: &str,
         call: &VarlinkCall,
     ) -> Result<Vec<VarlinkResponse>, String>;
+
+    fn exchange_address(
+        &mut self,
+        address: &VarlinkAddress,
+        call: &VarlinkCall,
+        tunnel_opts: &PqcTunnelClientOptions,
+    ) -> Result<Vec<VarlinkResponse>, String> {
+        let _ = tunnel_opts;
+        match address {
+            VarlinkAddress::Unix(path) => self.exchange(path, call),
+            VarlinkAddress::Tls { host, port } => Err(format!(
+                "tls://{host}:{port} remote transport unsupported by this transport backend"
+            )),
+            VarlinkAddress::PqcTunnel { host, port } => Err(format!(
+                "pqc-tunnel://{host}:{port} remote transport unsupported by this transport backend"
+            )),
+        }
+    }
 }
 
-/// Live local `AF_UNIX` NUL-delimited Varlink transport.
+struct NetStreamIo(NetStream);
+
+impl Read for NetStreamIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(errno) => return Err(io::Error::other(errno.text())),
+            }
+        }
+    }
+}
+
+impl Write for NetStreamIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.0.write(buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "netd stream closed during write",
+                    ));
+                }
+                Ok(n) => return Ok(n),
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EAGAIN) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(errno) => return Err(io::Error::other(errno.text())),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn exchange_nul_varlink_stream<S: Read + Write>(
+    stream: &mut S,
+    label: &str,
+    call: &VarlinkCall,
+) -> Result<Vec<VarlinkResponse>, String> {
+    call.validate().map_err(|e| e.to_string())?;
+    let frame = encode_frame(call).map_err(|e| format!("encode call: {e}"))?;
+    stream
+        .write_all(&frame)
+        .map_err(|e| format!("write {label}: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush {label}: {e}"))?;
+    if call.oneway {
+        return Ok(Vec::new());
+    }
+
+    let mut responses = Vec::new();
+    let mut read_buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let raw_frames = drain_wire_frames(&mut read_buf)
+            .map_err(|e| format!("decode response framing from {label}: {e}"))?;
+        for raw in raw_frames {
+            let resp = decode_response_frame(&raw)
+                .map_err(|e| format!("decode response from {label}: {e}"))?;
+            let done = match &resp {
+                VarlinkResponse::Reply(r) => !r.continues,
+                VarlinkResponse::Error(_) => true,
+            };
+            responses.push(resp);
+            if done {
+                return Ok(responses);
+            }
+        }
+
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                if responses.is_empty() {
+                    return Err(format!("unexpected EOF from {label}"));
+                }
+                return Ok(responses);
+            }
+            Ok(n) => {
+                read_buf.extend_from_slice(&tmp[..n]);
+                if read_buf.len() > MAX_VARLINK_FRAME_BYTES {
+                    return Err(format!("oversized response frame from {label}"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read {label}: {e}")),
+        }
+    }
+}
+
+fn write_pqc_record<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| "pqc-tunnel wire record exceeds u32 length".to_owned())?;
+    writer
+        .write_all(&len.to_be_bytes())
+        .map_err(|e| format!("write pqc-tunnel record length: {e}"))?;
+    writer
+        .write_all(payload)
+        .map_err(|e| format!("write pqc-tunnel record body: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("flush pqc-tunnel record: {e}"))?;
+    Ok(())
+}
+
+fn read_pqc_record<R: Read>(
+    reader: &mut R,
+    min_len: usize,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match reader.read(&mut len_buf[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err("unexpected EOF in pqc-tunnel record header".to_owned()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read pqc-tunnel record header: {e}")),
+        }
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len < min_len || len > max_len {
+        return Err(format!(
+            "pqc-tunnel record length {len} outside permitted bounds [{min_len}, {max_len}]"
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("read pqc-tunnel record body ({len} bytes): {e}"))?;
+    Ok(Some(payload))
+}
+
+/// Run a full `pqc-tunnel` Stream E2EE (`TunnelInitiator::start/finish` +
+/// `build_prologue("varlink", ...)` + `seal_with_client_finished` / `open`) exchange carrying a
+/// NUL-delimited [`VarlinkCall`] (with `_auth`) and reading authenticated [`VarlinkResponse`]s.
+pub fn exchange_pqc_tunnel_stream<S: Read + Write>(
+    stream: &mut S,
+    label: &str,
+    call: &VarlinkCall,
+    opts: &PqcTunnelClientOptions,
+) -> Result<Vec<VarlinkResponse>, String> {
+    call.validate().map_err(|e| e.to_string())?;
+    let wire_call = encode_frame(call).map_err(|e| format!("encode call: {e}"))?;
+    if wire_call.len() > MAX_FRAME_PLAINTEXT_LEN {
+        return Err(format!(
+            "encoded Varlink call ({} bytes) exceeds pqc-tunnel frame ceiling ({MAX_FRAME_PLAINTEXT_LEN} bytes)",
+            wire_call.len()
+        ));
+    }
+
+    let local_identity = IdentityKeypair::generate()
+        .map_err(|e| format!("generate ephemeral ML-DSA-87 identity for {label}: {e}"))?;
+    let prologue = build_varlink_tunnel_prologue(&opts.channel_id);
+    let cfg = TunnelConfig {
+        prologue,
+        mode: FramingMode::Stream,
+        peer_auth: opts.peer_auth.clone(),
+        include_local_pk: true,
+        psk: None,
+    };
+    let (initiator, client_hello) = TunnelInitiator::start(&local_identity, cfg)
+        .map_err(|e| format!("start pqc-tunnel handshake with {label}: {e}"))?;
+
+    write_pqc_record(stream, &client_hello)
+        .map_err(|e| format!("{label}: send ClientHello: {e}"))?;
+
+    let server_hello = read_pqc_record(stream, SERVER_HELLO_MIN_LEN, SERVER_HELLO_MAX_LEN)
+        .map_err(|e| format!("{label}: read ServerHello: {e}"))?
+        .ok_or_else(|| format!("{label}: peer closed before pqc-tunnel ServerHello"))?;
+
+    let (mut session, _client_finished) = initiator
+        .finish(&server_hello)
+        .map_err(|e| format!("{label}: pqc-tunnel handshake verification failed: {e}"))?;
+
+    // Piggyback Flight 3 (`ClientFinished`) onto the first encrypted Varlink call frame so the
+    // responder verifies ClientFinished in constant time before decrypting the call.
+    let encrypted_call = match session.seal_with_client_finished(&wire_call) {
+        Ok(ct) => ct,
+        Err(e) => {
+            session.close();
+            return Err(format!("{label}: pqc-tunnel seal failed: {e}"));
+        }
+    };
+    if let Err(e) = write_pqc_record(stream, &encrypted_call) {
+        session.close();
+        return Err(format!("{label}: send encrypted Varlink call: {e}"));
+    }
+
+    if call.oneway {
+        session.close();
+        return Ok(Vec::new());
+    }
+
+    let max_frame_wire = MAX_FRAME_PLAINTEXT_LEN + FRAME_OVERHEAD;
+    let mut responses = Vec::new();
+    let mut read_buf = Vec::new();
+    let result = 'recv: loop {
+        let Some(cipher_frame) = (match read_pqc_record(stream, FRAME_OVERHEAD, max_frame_wire) {
+            Ok(opt) => opt,
+            Err(e) => break 'recv Err(format!("{label}: read encrypted Varlink response: {e}")),
+        }) else {
+            if responses.is_empty() {
+                break 'recv Err(format!(
+                    "{label}: unexpected EOF awaiting encrypted Varlink response"
+                ));
+            }
+            break 'recv Ok(responses);
+        };
+
+        let opened = match session.open(&cipher_frame) {
+            Ok(frame) => frame,
+            Err(e) => {
+                break 'recv Err(format!(
+                    "{label}: pqc-tunnel response decryption/authentication failed: {e}"
+                ));
+            }
+        };
+
+        match opened {
+            ReceivedFrame::Data(plaintext) => {
+                read_buf.extend_from_slice(&plaintext);
+                if read_buf.len() > MAX_VARLINK_FRAME_BYTES {
+                    break 'recv Err(format!("oversized Varlink response frame from {label}"));
+                }
+                let raw_frames = match drain_wire_frames(&mut read_buf) {
+                    Ok(frames) => frames,
+                    Err(e) => {
+                        break 'recv Err(format!(
+                            "decode Varlink response framing from {label}: {e}"
+                        ));
+                    }
+                };
+                for raw in raw_frames {
+                    let resp = match decode_response_frame(&raw) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            break 'recv Err(format!("decode Varlink response from {label}: {e}"));
+                        }
+                    };
+                    let done = match &resp {
+                        VarlinkResponse::Reply(r) => !r.continues,
+                        VarlinkResponse::Error(_) => true,
+                    };
+                    responses.push(resp);
+                    if done {
+                        session.close();
+                        return Ok(responses);
+                    }
+                }
+            }
+            ReceivedFrame::RekeyResponse { response_frame, .. } => {
+                if let Err(e) = write_pqc_record(stream, &response_frame) {
+                    break 'recv Err(format!("{label}: send pqc-tunnel RekeyResp: {e}"));
+                }
+            }
+            ReceivedFrame::RekeyCompleted { .. } | ReceivedFrame::RekeyIgnored => {}
+        }
+    };
+
+    session.close();
+    result
+}
+
+/// Live local (`AF_UNIX`) + remote (`tls://` & `pqc-tunnel://`) Varlink client transport.
 pub struct OsUnixVarlinkTransport;
 
 impl VarlinkTransport for OsUnixVarlinkTransport {
@@ -111,13 +551,11 @@ impl VarlinkTransport for OsUnixVarlinkTransport {
         call: &VarlinkCall,
     ) -> Result<Vec<VarlinkResponse>, String> {
         call.validate().map_err(|e| e.to_string())?;
-        let frame = os_varlink::encode_frame(call).map_err(|e| format!("encode call: {e}"))?;
+        let frame = encode_frame(call).map_err(|e| format!("encode call: {e}"))?;
 
         #[cfg(target_os = "wasi")]
         {
-            use abi::Errno;
             use os_posix::socket::{MSG_NOSIGNAL, UnixStream};
-            use os_varlink::{MAX_VARLINK_FRAME_BYTES, decode_response_frame, drain_wire_frames};
 
             let stream = UnixStream::connect(socket_path).map_err(|errno| {
                 format!("connect {socket_path}: {}", errno.text())
@@ -182,7 +620,6 @@ impl VarlinkTransport for OsUnixVarlinkTransport {
         #[cfg(all(unix, not(target_os = "wasi")))]
         {
             use os_varlink::VarlinkFrameReader;
-            use std::io::Write as _;
             use std::os::unix::net::UnixStream;
 
             let mut stream = UnixStream::connect(socket_path)
@@ -228,6 +665,56 @@ impl VarlinkTransport for OsUnixVarlinkTransport {
         {
             let _ = (socket_path, frame);
             Err("AF_UNIX Varlink transport is unsupported on this target".to_owned())
+        }
+    }
+
+    fn exchange_address(
+        &mut self,
+        address: &VarlinkAddress,
+        call: &VarlinkCall,
+        tunnel_opts: &PqcTunnelClientOptions,
+    ) -> Result<Vec<VarlinkResponse>, String> {
+        match address {
+            VarlinkAddress::Unix(path) => self.exchange(path, call),
+            VarlinkAddress::Tls { host, port } => {
+                let label = address.display_label();
+                let net_stream = NetStream::connect_raw(
+                    host,
+                    *port,
+                    TlsMode::On,
+                    Some(REMOTE_CONNECT_TIMEOUT_MS),
+                )
+                .map_err(|e| format!("connect {label} (os_strict TLS 1.3 via netd): {e}"))?;
+                let mut io_stream = NetStreamIo(net_stream);
+                exchange_nul_varlink_stream(&mut io_stream, &label, call)
+            }
+            VarlinkAddress::PqcTunnel { host, port } => {
+                let label = address.display_label();
+                #[cfg(target_os = "wasi")]
+                {
+                    let net_stream = NetStream::connect_raw(
+                        host,
+                        *port,
+                        TlsMode::Off,
+                        Some(REMOTE_CONNECT_TIMEOUT_MS),
+                    )
+                    .map_err(|e| format!("connect {label} via netd: {e}"))?;
+                    let mut io_stream = NetStreamIo(net_stream);
+                    exchange_pqc_tunnel_stream(&mut io_stream, &label, call, tunnel_opts)
+                }
+                #[cfg(not(target_os = "wasi"))]
+                {
+                    use std::net::TcpStream;
+                    use std::time::Duration;
+
+                    let mut stream = TcpStream::connect((host.as_str(), *port))
+                        .map_err(|e| format!("connect {label}: {e}"))?;
+                    let timeout = Duration::from_millis(REMOTE_CONNECT_TIMEOUT_MS);
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    let _ = stream.set_write_timeout(Some(timeout));
+                    exchange_pqc_tunnel_stream(&mut stream, &label, call, tunnel_opts)
+                }
+            }
         }
     }
 }
@@ -280,6 +767,12 @@ struct CliFlags {
     oneway: bool,
     title: Option<String>,
     version: Option<String>,
+    bearer_jwt: Option<Zeroizing<String>>,
+    bearer_jwt_file: Option<String>,
+    org_id: Option<String>,
+    target_host: Option<String>,
+    peer_pk: Option<String>,
+    channel_id: Option<String>,
     help: bool,
 }
 
@@ -336,6 +829,24 @@ fn split_subcommand_and_flags(args: &[String]) -> Result<(Option<String>, Vec<St
             "--version" => {
                 flags.version = Some(take_val(args, &mut i, inline, flag)?);
             }
+            "--bearer-jwt" => {
+                flags.bearer_jwt = Some(Zeroizing::new(take_val(args, &mut i, inline, flag)?));
+            }
+            "--bearer-jwt-file" => {
+                flags.bearer_jwt_file = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--org-id" => {
+                flags.org_id = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--target-host" => {
+                flags.target_host = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--peer-pk" => {
+                flags.peer_pk = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--channel-id" => {
+                flags.channel_id = Some(take_val(args, &mut i, inline, flag)?);
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unsupported option '{other}'"));
             }
@@ -353,13 +864,157 @@ fn split_subcommand_and_flags(args: &[String]) -> Result<(Option<String>, Vec<St
     Ok((command, pos, flags))
 }
 
+struct ResolvedRemoteEndpoint {
+    address: VarlinkAddress,
+    auth: Option<RemoteAuthEnvelope>,
+    tunnel_opts: PqcTunnelClientOptions,
+}
+
+fn read_bearer_jwt_file(path: &str) -> Result<Zeroizing<String>, String> {
+    let p = Path::new(path);
+    let meta = fs::metadata(p).map_err(|e| format!("stat --bearer-jwt-file '{path}': {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("--bearer-jwt-file '{path}' must be a regular file"));
+    }
+    if meta.len() > MAX_BEARER_JWT_FILE_BYTES as u64 {
+        return Err(format!(
+            "--bearer-jwt-file '{path}' exceeds maximum size ({MAX_BEARER_JWT_FILE_BYTES} bytes)"
+        ));
+    }
+    let raw = Zeroizing::new(
+        fs::read_to_string(p).map_err(|e| format!("read --bearer-jwt-file '{path}': {e}"))?,
+    );
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(format!("--bearer-jwt-file '{path}' is empty"));
+    }
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn parse_peer_pk_auth(raw: &str) -> Result<PeerAuth, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--peer-pk must not be empty".to_owned());
+    }
+    if trimmed.len() == 96
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        let kid = parse_key_id_hex(trimmed)
+            .map_err(|e| format!("invalid --peer-pk SHA-384 key_id hex: {e}"))?;
+        return Ok(PeerAuth::PinnedKeyId(kid));
+    }
+    let decoded = BASE64_STD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .map_err(|e| format!("invalid --peer-pk base64/hex encoding: {e}"))?;
+    if decoded.len() != ML_DSA_87_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "invalid --peer-pk decoded length {} (expected {ML_DSA_87_PUBLIC_KEY_LEN}-byte ML-DSA-87 public key or 96-hex key_id)",
+            decoded.len()
+        ));
+    }
+    Ok(PeerAuth::PinnedPublicKey(decoded))
+}
+
+fn resolve_endpoint(raw_address: &str, flags: &CliFlags) -> Result<ResolvedRemoteEndpoint, String> {
+    let address = parse_address(raw_address)?;
+    if flags.bearer_jwt.is_some() && flags.bearer_jwt_file.is_some() {
+        return Err("--bearer-jwt and --bearer-jwt-file are mutually exclusive".to_owned());
+    }
+    let jwt_opt: Option<Zeroizing<String>> = match (&flags.bearer_jwt, &flags.bearer_jwt_file) {
+        (Some(inline), None) => Some(inline.clone()),
+        (None, Some(path)) => Some(read_bearer_jwt_file(path)?),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!(),
+    };
+    let auth = match jwt_opt {
+        Some(jwt) => {
+            let env = RemoteAuthEnvelope {
+                bearer_jwt: jwt.as_str().to_owned(),
+                org_id: flags.org_id.clone(),
+                target_host: flags.target_host.clone(),
+            };
+            env.validate().map_err(|e| e.to_string())?;
+            Some(env)
+        }
+        None => {
+            if flags.org_id.is_some() || flags.target_host.is_some() {
+                return Err(
+                    "--org-id and --target-host require --bearer-jwt or --bearer-jwt-file"
+                        .to_owned(),
+                );
+            }
+            if address.is_remote() {
+                return Err(format!(
+                    "remote Varlink address '{}' requires --bearer-jwt or --bearer-jwt-file",
+                    address.display_label()
+                ));
+            }
+            None
+        }
+    };
+
+    let peer_auth = match flags.peer_pk.as_deref() {
+        Some(raw) => parse_peer_pk_auth(raw)?,
+        None => PeerAuth::Tofu,
+    };
+    let channel_id = match flags.channel_id.as_deref() {
+        Some(ch) => {
+            if ch.is_empty()
+                || ch.len() > 256
+                || ch.contains('\0')
+                || ch.chars().any(char::is_control)
+            {
+                return Err("invalid --channel-id (must be non-empty, <= 256 bytes, no control chars)".to_owned());
+            }
+            ch.to_owned()
+        }
+        None => DEFAULT_VARLINK_PQC_CHANNEL_ID.to_owned(),
+    };
+
+    Ok(ResolvedRemoteEndpoint {
+        address,
+        auth,
+        tunnel_opts: PqcTunnelClientOptions {
+            peer_auth,
+            channel_id,
+        },
+    })
+}
+
+fn prepare_outbound_call(
+    mut call: VarlinkCall,
+    auth: Option<&RemoteAuthEnvelope>,
+) -> Result<VarlinkCall, (String, i32)> {
+    if let Some(env) = auth {
+        if call
+            .parameters
+            .as_object()
+            .is_some_and(|obj| obj.contains_key(REMOTE_AUTH_PARAM_KEY))
+        {
+            return Err((
+                "varlinkctl: cannot supply both _auth inside PARAMETERS_JSON and --bearer-jwt"
+                    .to_owned(),
+                2,
+            ));
+        }
+        attach_remote_auth(&mut call, env.clone())
+            .map_err(|e| (format!("varlinkctl: {e}"), 2))?;
+    }
+    Ok(call)
+}
+
 fn call_single(
     transport: &mut dyn VarlinkTransport,
-    socket_path: &str,
-    call: &VarlinkCall,
+    endpoint: &ResolvedRemoteEndpoint,
+    call: VarlinkCall,
 ) -> Result<Value, (String, i32)> {
+    let outbound = prepare_outbound_call(call, endpoint.auth.as_ref())?;
     let responses = transport
-        .exchange(socket_path, call)
+        .exchange_address(&endpoint.address, &outbound, &endpoint.tunnel_opts)
         .map_err(|e| (format!("varlinkctl: {e}"), 1))?;
     let Some(first) = responses.into_iter().next() else {
         return Err(("varlinkctl: empty reply from Varlink server".to_owned(), 1));
@@ -372,12 +1027,12 @@ fn call_single(
 
 fn fetch_service_interfaces(
     transport: &mut dyn VarlinkTransport,
-    socket_path: &str,
+    endpoint: &ResolvedRemoteEndpoint,
 ) -> Result<(Value, Vec<String>), (String, i32)> {
     let info = call_single(
         transport,
-        socket_path,
-        &VarlinkCall::empty("org.varlink.service.GetInfo"),
+        endpoint,
+        VarlinkCall::empty("org.varlink.service.GetInfo"),
     )?;
     let ifaces: Vec<String> = info["interfaces"]
         .as_array()
@@ -396,13 +1051,13 @@ struct FetchedInterfaceDesc {
 
 fn fetch_interface_descriptions(
     transport: &mut dyn VarlinkTransport,
-    socket_path: &str,
+    endpoint: &ResolvedRemoteEndpoint,
     explicit_iface: Option<&str>,
 ) -> Result<Vec<FetchedInterfaceDesc>, (String, i32)> {
     let target_ifaces = match explicit_iface {
         Some(iface) => vec![iface.to_owned()],
         None => {
-            let (_info, mut ifaces) = fetch_service_interfaces(transport, socket_path)?;
+            let (_info, mut ifaces) = fetch_service_interfaces(transport, endpoint)?;
             ifaces.sort();
             ifaces
         }
@@ -412,8 +1067,8 @@ fn fetch_interface_descriptions(
     for iface in target_ifaces {
         let params = call_single(
             transport,
-            socket_path,
-            &VarlinkCall::new(
+            endpoint,
+            VarlinkCall::new(
                 "org.varlink.service.GetInterfaceDescription",
                 json!({ "interface": iface }),
             ),
@@ -575,11 +1230,11 @@ fn run_info(
             2,
         );
     }
-    let socket_path = match normalize_address(&pos[0]) {
-        Ok(p) => p,
+    let endpoint = match resolve_endpoint(&pos[0], flags) {
+        Ok(ep) => ep,
         Err(e) => return (None, Some(format!("varlinkctl: {e}")), 2),
     };
-    let (info, ifaces) = match fetch_service_interfaces(transport, &socket_path) {
+    let (info, ifaces) = match fetch_service_interfaces(transport, &endpoint) {
         Ok(v) => v,
         Err((e, code)) => return (None, Some(e), code),
     };
@@ -615,11 +1270,11 @@ fn run_list_interfaces(
             2,
         );
     }
-    let socket_path = match normalize_address(&pos[0]) {
-        Ok(p) => p,
+    let endpoint = match resolve_endpoint(&pos[0], flags) {
+        Ok(ep) => ep,
         Err(e) => return (None, Some(format!("varlinkctl: {e}")), 2),
     };
-    let (_info, ifaces) = match fetch_service_interfaces(transport, &socket_path) {
+    let (_info, ifaces) = match fetch_service_interfaces(transport, &endpoint) {
         Ok(v) => v,
         Err((e, code)) => return (None, Some(e), code),
     };
@@ -647,11 +1302,11 @@ fn run_list_methods(
             2,
         );
     }
-    let socket_path = match normalize_address(&pos[0]) {
-        Ok(p) => p,
+    let endpoint = match resolve_endpoint(&pos[0], flags) {
+        Ok(ep) => ep,
         Err(e) => return (None, Some(format!("varlinkctl: {e}")), 2),
     };
-    let descs = match fetch_interface_descriptions(transport, &socket_path, pos.get(1).map(String::as_str)) {
+    let descs = match fetch_interface_descriptions(transport, &endpoint, pos.get(1).map(String::as_str)) {
         Ok(d) => d,
         Err((e, code)) => return (None, Some(e), code),
     };
@@ -685,11 +1340,11 @@ fn run_introspect(
             2,
         );
     }
-    let socket_path = match normalize_address(&pos[0]) {
-        Ok(p) => p,
+    let endpoint = match resolve_endpoint(&pos[0], flags) {
+        Ok(ep) => ep,
         Err(e) => return (None, Some(format!("varlinkctl: {e}")), 2),
     };
-    let descs = match fetch_interface_descriptions(transport, &socket_path, pos.get(1).map(String::as_str)) {
+    let descs = match fetch_interface_descriptions(transport, &endpoint, pos.get(1).map(String::as_str)) {
         Ok(d) => d,
         Err((e, code)) => return (None, Some(e), code),
     };
@@ -764,11 +1419,11 @@ fn run_openapi(
                 2,
             );
         }
-        let socket_path = match normalize_address(&pos[0]) {
-            Ok(p) => p,
+        let endpoint = match resolve_endpoint(&pos[0], flags) {
+            Ok(ep) => ep,
             Err(e) => return (None, Some(format!("varlinkctl: {e}")), 2),
         };
-        let descs = match fetch_interface_descriptions(transport, &socket_path, pos.get(1).map(String::as_str)) {
+        let descs = match fetch_interface_descriptions(transport, &endpoint, pos.get(1).map(String::as_str)) {
             Ok(d) => d,
             Err((e, code)) => return (None, Some(e), code),
         };
@@ -799,8 +1454,8 @@ fn run_call(
             2,
         );
     }
-    let socket_path = match normalize_address(&pos[0]) {
-        Ok(p) => p,
+    let endpoint = match resolve_endpoint(&pos[0], flags) {
+        Ok(ep) => ep,
         Err(e) => return (None, Some(format!("varlinkctl: {e}")), 2),
     };
     let method = &pos[1];
@@ -834,14 +1489,20 @@ fn run_call(
         None => json!({}),
     };
 
-    let call = VarlinkCall {
-        method: method.clone(),
-        parameters,
-        more: flags.more,
-        oneway: flags.oneway,
-        upgrade: false,
+    let call = match prepare_outbound_call(
+        VarlinkCall {
+            method: method.clone(),
+            parameters,
+            more: flags.more,
+            oneway: flags.oneway,
+            upgrade: false,
+        },
+        endpoint.auth.as_ref(),
+    ) {
+        Ok(c) => c,
+        Err((msg, code)) => return (None, Some(msg), code),
     };
-    let responses = match transport.exchange(&socket_path, &call) {
+    let responses = match transport.exchange_address(&endpoint.address, &call, &endpoint.tunnel_opts) {
         Ok(r) => r,
         Err(e) => return (None, Some(format!("varlinkctl: {e}")), 1),
     };
@@ -1229,5 +1890,690 @@ mod tests {
                 .unwrap()
                 .starts_with("varlinkctl: org.varlink.service.PermissionDenied: ")
         );
+    }
+
+    #[test]
+    fn parse_address_supports_unix_tls_and_pqc_tunnel_and_rejects_malformed() {
+        assert_eq!(
+            parse_address("unix:/run/systemd/io.systemd.Boot").unwrap(),
+            VarlinkAddress::Unix("/run/systemd/io.systemd.Boot".to_owned())
+        );
+        assert_eq!(
+            parse_address("/run/systemd/io.systemd.Boot").unwrap(),
+            VarlinkAddress::Unix("/run/systemd/io.systemd.Boot".to_owned())
+        );
+        assert_eq!(
+            parse_address("io.systemd.Boot").unwrap(),
+            VarlinkAddress::Unix("/run/systemd/io.systemd.Boot".to_owned())
+        );
+        assert_eq!(
+            parse_address("tls://control.example.internal:8443").unwrap(),
+            VarlinkAddress::Tls {
+                host: "control.example.internal".to_owned(),
+                port: 8443,
+            }
+        );
+        assert_eq!(
+            parse_address("tls://[::1]:9443").unwrap(),
+            VarlinkAddress::Tls {
+                host: "::1".to_owned(),
+                port: 9443,
+            }
+        );
+        assert_eq!(
+            parse_address("pqc-tunnel://127.0.0.1:7443").unwrap(),
+            VarlinkAddress::PqcTunnel {
+                host: "127.0.0.1".to_owned(),
+                port: 7443,
+            }
+        );
+        assert_eq!(
+            parse_address("pqc-tunnel://[::1]:7443").unwrap(),
+            VarlinkAddress::PqcTunnel {
+                host: "::1".to_owned(),
+                port: 7443,
+            }
+        );
+
+        for bad in [
+            "",
+            "tls://",
+            "tls://host-only",
+            "tls://host:0",
+            "tls://host:99999",
+            "tls://host:8443/path",
+            "tls://user@host:8443",
+            "tls://::1:8443",
+            "pqc-tunnel://",
+            "pqc-tunnel://host:0",
+            "pqc-tunnel://host:7443?q=1",
+            "pqc-tunnel://bad host:7443",
+        ] {
+            assert!(
+                parse_address(bad).is_err(),
+                "expected malformed address '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_flags_auth_injection_and_fail_closed_validation() {
+        use os_varlink::VarlinkReply;
+
+        struct RecordingRemoteTransport {
+            seen: Vec<(VarlinkAddress, VarlinkCall, PqcTunnelClientOptions)>,
+        }
+
+        impl VarlinkTransport for RecordingRemoteTransport {
+            fn exchange(
+                &mut self,
+                _socket_path: &str,
+                _call: &VarlinkCall,
+            ) -> Result<Vec<VarlinkResponse>, String> {
+                unreachable!("remote test uses exchange_address")
+            }
+
+            fn exchange_address(
+                &mut self,
+                address: &VarlinkAddress,
+                call: &VarlinkCall,
+                tunnel_opts: &PqcTunnelClientOptions,
+            ) -> Result<Vec<VarlinkResponse>, String> {
+                self.seen
+                    .push((address.clone(), call.clone(), tunnel_opts.clone()));
+                let reply = match call.method.as_str() {
+                    "org.varlink.service.GetInfo" => VarlinkReply::ok(json!({
+                        "vendor": "os",
+                        "product": "os-varlinkd",
+                        "version": "0.1.0",
+                        "url": "https://varlink.org",
+                        "interfaces": ["org.varlink.service", "io.systemd.Boot"],
+                    })),
+                    "org.varlink.service.GetInterfaceDescription" => {
+                        let iface = call.parameters["interface"].as_str().unwrap_or("");
+                        let desc = builtin_idl_source(iface).unwrap();
+                        VarlinkReply::ok(json!({ "description": desc }))
+                    }
+                    _ => VarlinkReply::ok(json!({ "ok": true })),
+                };
+                Ok(vec![VarlinkResponse::Reply(reply)])
+            }
+        }
+
+        let mut transport = RecordingRemoteTransport { seen: Vec::new() };
+
+        // 1. Remote address without --bearer-jwt MUST fail closed (exit 2).
+        let (_, err, code) = run_with(
+            &s(&["call", "tls://node1.internal:8443", "io.systemd.Boot.GetStatus"]),
+            &mut transport,
+        );
+        assert_eq!(code, 2);
+        assert!(err.unwrap().contains("--bearer-jwt"));
+        assert!(transport.seen.is_empty());
+
+        // 2. --org-id without --bearer-jwt fails closed (exit 2).
+        let (_, err, code) = run_with(
+            &s(&[
+                "call",
+                "io.systemd.Boot",
+                "io.systemd.Boot.GetStatus",
+                "--org-id",
+                "org:acme",
+            ]),
+            &mut transport,
+        );
+        assert_eq!(code, 2);
+        assert!(err.unwrap().contains("--bearer-jwt"));
+
+        // 3. --bearer-jwt and --bearer-jwt-file are mutually exclusive (exit 2).
+        let (_, err, code) = run_with(
+            &s(&[
+                "call",
+                "tls://node1.internal:8443",
+                "io.systemd.Boot.GetStatus",
+                "--bearer-jwt",
+                "a.b.c",
+                "--bearer-jwt-file",
+                "/tmp/nonexistent.jwt",
+            ]),
+            &mut transport,
+        );
+        assert_eq!(code, 2);
+        assert!(err.unwrap().contains("mutually exclusive"));
+
+        // 4. Inline _auth in PARAMETERS_JSON combined with --bearer-jwt fails closed (exit 2).
+        let (_, err, code) = run_with(
+            &s(&[
+                "call",
+                "tls://node1.internal:8443",
+                "io.systemd.Boot.GetStatus",
+                r#"{"_auth":{"bearer_jwt":"evil"}}"#,
+                "--bearer-jwt",
+                "hdr.pay.sig",
+            ]),
+            &mut transport,
+        );
+        assert_eq!(code, 2);
+        assert!(err.unwrap().contains("_auth"));
+
+        // 5. tls:// call injects `_auth: { bearer_jwt, org_id, target_host }` cleanly.
+        let (out, err, code) = run_with(
+            &s(&[
+                "call",
+                "tls://node1.internal:8443",
+                "io.systemd.Boot.Bless",
+                r#"{"action":"good"}"#,
+                "--bearer-jwt",
+                "hdr.pay.sig",
+                "--org-id",
+                "org:acme",
+                "--target-host",
+                "node-1",
+                "--json=short",
+            ]),
+            &mut transport,
+        );
+        assert_eq!((err, code), (None, 0));
+        assert_eq!(out.unwrap(), r#"{"ok":true}"#);
+        let (addr, call, _opts) = transport.seen.last().unwrap();
+        assert_eq!(
+            addr,
+            &VarlinkAddress::Tls {
+                host: "node1.internal".to_owned(),
+                port: 8443,
+            }
+        );
+        assert_eq!(call.parameters["action"], "good");
+        assert_eq!(call.parameters["_auth"]["bearer_jwt"], "hdr.pay.sig");
+        assert_eq!(call.parameters["_auth"]["org_id"], "org:acme");
+        assert_eq!(call.parameters["_auth"]["target_host"], "node-1");
+
+        // 6. --bearer-jwt-file + --peer-pk + --channel-id work across info/list-interfaces/
+        //    list-methods/introspect/openapi over pqc-tunnel://!
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let tag: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let jwt_file = std::env::temp_dir().join(format!("varlinkctl-jwt-{tag}.txt"));
+        fs::write(&jwt_file, "file-hdr.file-pay.file-sig\n").unwrap();
+
+        let peer_id = IdentityKeypair::generate().unwrap();
+        let peer_pk_b64 = BASE64_STD.encode(peer_id.public_key());
+
+        for subcmd in [
+            s(&[
+                "info",
+                "pqc-tunnel://127.0.0.1:7443",
+                "--bearer-jwt-file",
+                jwt_file.to_str().unwrap(),
+                "--org-id=org:acme",
+                "--target-host=browser-1",
+                "--peer-pk",
+                &peer_pk_b64,
+                "--channel-id=varlink-chan-42",
+                "--json=short",
+            ]),
+            s(&[
+                "list-interfaces",
+                "pqc-tunnel://127.0.0.1:7443",
+                "--bearer-jwt-file",
+                jwt_file.to_str().unwrap(),
+                "--org-id=org:acme",
+                "--peer-pk",
+                &peer_id.key_id_hex(),
+            ]),
+            s(&[
+                "list-methods",
+                "pqc-tunnel://127.0.0.1:7443",
+                "io.systemd.Boot",
+                "--bearer-jwt-file",
+                jwt_file.to_str().unwrap(),
+            ]),
+            s(&[
+                "introspect",
+                "pqc-tunnel://127.0.0.1:7443",
+                "io.systemd.Boot",
+                "--bearer-jwt-file",
+                jwt_file.to_str().unwrap(),
+            ]),
+            s(&[
+                "openapi",
+                "pqc-tunnel://127.0.0.1:7443",
+                "io.systemd.Boot",
+                "--bearer-jwt-file",
+                jwt_file.to_str().unwrap(),
+            ]),
+        ] {
+            let prev_len = transport.seen.len();
+            let (out, err, code) = run_with(&subcmd, &mut transport);
+            assert_eq!((err, code), (None, 0), "subcmd={subcmd:?}");
+            assert!(out.is_some());
+            assert!(transport.seen.len() > prev_len);
+            let (addr, call, tunnel_opts) = transport.seen.last().unwrap();
+            assert_eq!(
+                addr,
+                &VarlinkAddress::PqcTunnel {
+                    host: "127.0.0.1".to_owned(),
+                    port: 7443,
+                }
+            );
+            assert_eq!(
+                call.parameters["_auth"]["bearer_jwt"],
+                "file-hdr.file-pay.file-sig"
+            );
+            if subcmd[0] == "info" {
+                assert_eq!(tunnel_opts.channel_id, "varlink-chan-42");
+                assert_eq!(
+                    tunnel_opts.peer_auth,
+                    PeerAuth::PinnedPublicKey(peer_id.public_key().to_vec())
+                );
+            } else if subcmd[0] == "list-interfaces" {
+                assert_eq!(
+                    tunnel_opts.peer_auth,
+                    PeerAuth::PinnedKeyId(peer_id.key_id())
+                );
+            }
+        }
+
+        let _ = fs::remove_file(&jwt_file);
+    }
+
+    #[test]
+    fn e2e_loopback_pqc_tunnel_stream_varlinkctl_authorized_denied_and_tampered() {
+        use os_cloud_iam::iam::{IamBindingRecord, ROLE_OWNER, ROLE_SYSROOT_READER};
+        use os_varlink::{
+            CallerIdentity, RemoteAuthContext, SaKeyEntry, ServiceMeta, VarlinkReply,
+            VarlinkService, decode_call_frame, extract_and_strip_remote_auth,
+        };
+        use pqc_tunnel::{
+            CLIENT_FINISHED_LEN, CLIENT_HELLO_MAX_LEN, CLIENT_HELLO_MIN_LEN, NonceReplayCache,
+            TunnelResponder,
+        };
+        use std::collections::BTreeMap;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        let now_sec = 1_750_000_000u64;
+        let channel_id = "varlink-e2e-loopback";
+        let responder_id = Arc::new(IdentityKeypair::generate().unwrap());
+        let responder_pk_b64 = BASE64_STD.encode(responder_id.public_key());
+
+        // Mint real RFC 9964 ML-DSA-87 Service Account JWTs (Owner + Viewer).
+        let mint_sa_jwt = |sa_kp: &IdentityKeypair, kid: &str, email: &str, jti: &str, org_id: &str| {
+            let header = json!({
+                "alg": "ML-DSA-87",
+                "typ": "JWT",
+                "kid": kid,
+            });
+            let claims = json!({
+                "iss": email,
+                "sub": email,
+                "aud": "varlink.os.example",
+                "iat": now_sec,
+                "nbf": now_sec,
+                "exp": now_sec + 600,
+                "jti": jti,
+                "org_id": org_id,
+            });
+            let hdr_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+            let pay_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+            let signing_input = format!("{hdr_b64}.{pay_b64}");
+            let sig = sa_kp.sign(signing_input.as_bytes(), b"").unwrap();
+            let sig_b64 = URL_SAFE_NO_PAD.encode(&sig);
+            format!("{signing_input}.{sig_b64}")
+        };
+
+        let owner_kp = IdentityKeypair::generate().unwrap();
+        let viewer_kp = IdentityKeypair::generate().unwrap();
+        let owner_jwt = mint_sa_jwt(&owner_kp, "kid-owner", "owner@acme.sa.os", "jti-owner-1", "org:acme");
+        let viewer_jwt = mint_sa_jwt(&viewer_kp, "kid-viewer", "viewer@acme.sa.os", "jti-viewer-1", "org:acme");
+
+        let mut sa_keys = BTreeMap::new();
+        sa_keys.insert(
+            "kid-owner".to_owned(),
+            SaKeyEntry {
+                kid: "kid-owner".to_owned(),
+                sa_id: "sa:acme:owner".to_owned(),
+                sa_email: "owner@acme.sa.os".to_owned(),
+                principal: "serviceAccount:acme:owner".to_owned(),
+                org_id: "org:acme".to_owned(),
+                ml_dsa_87_pub_b64: URL_SAFE_NO_PAD.encode(owner_kp.public_key()),
+                extra_principals: Vec::new(),
+                revoked: false,
+                expires_at: None,
+                sa_disabled: false,
+            },
+        );
+        sa_keys.insert(
+            "kid-viewer".to_owned(),
+            SaKeyEntry {
+                kid: "kid-viewer".to_owned(),
+                sa_id: "sa:acme:viewer".to_owned(),
+                sa_email: "viewer@acme.sa.os".to_owned(),
+                principal: "serviceAccount:acme:viewer".to_owned(),
+                org_id: "org:acme".to_owned(),
+                ml_dsa_87_pub_b64: URL_SAFE_NO_PAD.encode(viewer_kp.public_key()),
+                extra_principals: Vec::new(),
+                revoked: false,
+                expires_at: None,
+                sa_disabled: false,
+            },
+        );
+        let bindings = vec![
+            IamBindingRecord {
+                id: "b-owner".to_owned(),
+                org_id: "org:acme".to_owned(),
+                resource_id: "org:acme".to_owned(),
+                role: ROLE_OWNER.to_owned(),
+                principal: "serviceAccount:acme:owner".to_owned(),
+                condition: None,
+                synthetic: false,
+                created_by: 1,
+                created_at: 1000,
+            },
+            IamBindingRecord {
+                id: "b-viewer".to_owned(),
+                org_id: "org:acme".to_owned(),
+                resource_id: "org:acme".to_owned(),
+                role: ROLE_SYSROOT_READER.to_owned(),
+                principal: "serviceAccount:acme:viewer".to_owned(),
+                condition: None,
+                synthetic: false,
+                created_by: 1,
+                created_at: 1000,
+            },
+        ];
+
+        let mut service = VarlinkService::new(ServiceMeta::default());
+        service.register_all_systemd_interfaces();
+        service.register_method_handler("io.systemd.Boot.Bless", |_method, params, caller| {
+            // Verify `_auth` was stripped before reaching the handler!
+            assert!(
+                params.get(REMOTE_AUTH_PARAM_KEY).is_none(),
+                "_auth MUST be stripped before handler runs"
+            );
+            let principal = match caller {
+                CallerIdentity::Remote(p) => p.principal.clone(),
+                CallerIdentity::Local(_) => panic!("expected remote caller"),
+            };
+            Ok(VarlinkReply::ok(json!({
+                "blessed": true,
+                "action": params["action"],
+                "principal": principal,
+            })))
+        });
+        let service = Arc::new(service);
+        let sa_keys = Arc::new(sa_keys);
+        let bindings = Arc::new(bindings);
+
+        // Spawn a loopback TCP responder handling:
+        // conn 1: authorized Owner `io.systemd.Boot.Bless`
+        // conn 2: authorized Owner `org.varlink.service.GetInfo`
+        // conn 3: unauthorized Viewer `io.systemd.Boot.Bless` -> PermissionDenied
+        // conn 4: wrong-org Owner -> PermissionDenied
+        // conn 5: tampered ciphertext response -> client rejects AEAD tag fail-closed!
+        // conn 6: wrong pinned --peer-pk -> client aborts handshake before sending ClientFinished!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let responder_id_srv = Arc::clone(&responder_id);
+        let service_srv = Arc::clone(&service);
+        let sa_keys_srv = Arc::clone(&sa_keys);
+        let bindings_srv = Arc::clone(&bindings);
+
+        let server_thread = thread::spawn(move || {
+            let mut replay_cache = NonceReplayCache::with_default_capacity();
+            for conn_idx in 0..6usize {
+                let (mut sock, _) = listener.accept().unwrap();
+                let Some(client_hello) =
+                    read_pqc_record(&mut sock, CLIENT_HELLO_MIN_LEN, CLIENT_HELLO_MAX_LEN).unwrap()
+                else {
+                    continue;
+                };
+                let cfg = TunnelConfig {
+                    prologue: build_varlink_tunnel_prologue(channel_id),
+                    mode: FramingMode::Stream,
+                    peer_auth: PeerAuth::Tofu,
+                    include_local_pk: true,
+                    psk: None,
+                };
+                let (mut responder, server_hello) = match TunnelResponder::accept(
+                    &responder_id_srv,
+                    cfg,
+                    &client_hello,
+                    &mut replay_cache,
+                ) {
+                    Ok(pair) => pair,
+                    Err(pqc_tunnel::TunnelError::IdentityMismatch) if conn_idx == 5 => continue,
+                    Err(e) => panic!("unexpected responder accept error on conn {conn_idx}: {e}"),
+                };
+                write_pqc_record(&mut sock, &server_hello).unwrap();
+
+                let max_in = CLIENT_FINISHED_LEN + MAX_FRAME_PLAINTEXT_LEN + FRAME_OVERHEAD;
+                let Some(piggybacked) = read_pqc_record(&mut sock, CLIENT_FINISHED_LEN + FRAME_OVERHEAD, max_in).unwrap() else {
+                    // conn 6: client detected IdentityMismatch and dropped connection before sending ClientFinished/JWT!
+                    continue;
+                };
+                let (mut session, plaintext) =
+                    responder.open_after_client_finished(&piggybacked).unwrap();
+                let mut call = decode_call_frame(&plaintext).unwrap();
+                let auth_opt = extract_and_strip_remote_auth(&mut call).unwrap();
+                let response: VarlinkResponse = match auth_opt {
+                    Some(env) => {
+                        let ctx = RemoteAuthContext {
+                            envelope: &env,
+                            expected_audience: "varlink.os.example",
+                            expected_issuer: None,
+                            resource_id: "org:acme",
+                            host_org_id: "org:acme",
+                            host_id: Some("node-1"),
+                            resource_kind: None,
+                            now_sec,
+                            policy_epoch: 1,
+                            key_lookup: sa_keys_srv.as_ref(),
+                            bindings: bindings_srv.as_slice(),
+                            deny_policies: &[],
+                            custom_roles: &[],
+                            tag_bindings: &[],
+                        };
+                        service_srv.dispatch_remote(&ctx, &call).into()
+                    }
+                    None => VarlinkResponse::Error(VarlinkError::permission_denied(
+                        "missing _auth credentials",
+                    )),
+                };
+                let wire_resp = match &response {
+                    VarlinkResponse::Reply(r) => encode_frame(r).unwrap(),
+                    VarlinkResponse::Error(e) => encode_frame(e).unwrap(),
+                };
+                let mut ct_resp = session.seal(&wire_resp).unwrap();
+                if conn_idx == 4 {
+                    // Flip a bit in the AEAD ciphertext/tag to simulate MITM tampering!
+                    let last = ct_resp.len() - 1;
+                    ct_resp[last] ^= 0x80;
+                }
+                write_pqc_record(&mut sock, &ct_resp).unwrap();
+                session.close();
+            }
+        });
+
+        let addr_arg = format!("pqc-tunnel://127.0.0.1:{port}");
+        let mut live = OsUnixVarlinkTransport;
+
+        // 1. Authorized Owner call succeeds end-to-end over pqc-tunnel Stream E2EE!
+        let (out1, err1, code1) = run_with(
+            &s(&[
+                "call",
+                &addr_arg,
+                "io.systemd.Boot.Bless",
+                r#"{"action":"good"}"#,
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:acme",
+                "--target-host",
+                "node-1",
+                "--peer-pk",
+                &responder_pk_b64,
+                "--channel-id",
+                channel_id,
+                "--json=short",
+            ]),
+            &mut live,
+        );
+        assert_eq!((err1, code1), (None, 0));
+        let doc1: Value = serde_json::from_str(&out1.unwrap()).unwrap();
+        assert_eq!(doc1["blessed"], true);
+        assert_eq!(doc1["action"], "good");
+        assert_eq!(doc1["principal"], "serviceAccount:acme:owner");
+
+        // 2. Authorized remote `info` succeeds over pqc-tunnel Stream E2EE!
+        let (out2, err2, code2) = run_with(
+            &s(&[
+                "info",
+                &addr_arg,
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:acme",
+                "--target-host",
+                "node-1",
+                "--peer-pk",
+                &responder_pk_b64,
+                "--channel-id",
+                channel_id,
+                "--json=short",
+            ]),
+            &mut live,
+        );
+        assert_eq!((err2, code2), (None, 0));
+        let doc2: Value = serde_json::from_str(&out2.unwrap()).unwrap();
+        assert_eq!(doc2["product"], "os-varlinkd");
+        assert!(
+            doc2["interfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "io.systemd.Boot")
+        );
+
+        // 3. Unauthorized Viewer calling mutating `Boot.Bless` -> PermissionDenied!
+        let (out3, err3, code3) = run_with(
+            &s(&[
+                "call",
+                &addr_arg,
+                "io.systemd.Boot.Bless",
+                r#"{"action":"good"}"#,
+                "--bearer-jwt",
+                &viewer_jwt,
+                "--org-id",
+                "org:acme",
+                "--target-host",
+                "node-1",
+                "--peer-pk",
+                &responder_pk_b64,
+                "--channel-id",
+                channel_id,
+            ]),
+            &mut live,
+        );
+        assert_eq!(code3, 1);
+        assert!(out3.is_none());
+        assert!(
+            err3.as_deref()
+                .is_some_and(|e| e.starts_with("varlinkctl: org.varlink.service.PermissionDenied: ")),
+            "expected PermissionDenied for Viewer on Boot.Bless, got: {err3:?}"
+        );
+
+        // 4. Cross-org mismatch (`--org-id org:evil`) -> PermissionDenied!
+        let (out4, err4, code4) = run_with(
+            &s(&[
+                "call",
+                &addr_arg,
+                "io.systemd.Boot.Bless",
+                r#"{"action":"good"}"#,
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:evil",
+                "--target-host",
+                "node-1",
+                "--peer-pk",
+                &responder_pk_b64,
+                "--channel-id",
+                channel_id,
+            ]),
+            &mut live,
+        );
+        assert_eq!(code4, 1);
+        assert!(out4.is_none());
+        assert!(
+            err4.as_deref()
+                .is_some_and(|e| e.starts_with("varlinkctl: org.varlink.service.PermissionDenied: ")),
+            "expected PermissionDenied for cross-org call, got: {err4:?}"
+        );
+
+        // 5. Tampered ciphertext response MUST fail closed (AEAD tag mismatch)!
+        let (out5, err5, code5) = run_with(
+            &s(&[
+                "call",
+                &addr_arg,
+                "io.systemd.Boot.Bless",
+                r#"{"action":"good"}"#,
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:acme",
+                "--target-host",
+                "node-1",
+                "--peer-pk",
+                &responder_pk_b64,
+                "--channel-id",
+                channel_id,
+            ]),
+            &mut live,
+        );
+        assert_eq!(code5, 1);
+        assert!(out5.is_none());
+        assert!(
+            err5.as_deref()
+                .is_some_and(|e| e.contains("decryption/authentication failed")),
+            "expected AEAD tamper rejection, got: {err5:?}"
+        );
+
+        // 6. Wrong pinned `--peer-pk` fails closed during handshake (responder rejects
+        //    mismatched `expected_id_kid_r` with IdentityMismatch before ServerHello, and client
+        //    aborts before ever transmitting ClientFinished or the bearer JWT)!
+        let wrong_peer = IdentityKeypair::generate().unwrap();
+        let wrong_pk_b64 = BASE64_STD.encode(wrong_peer.public_key());
+        let (out6, err6, code6) = run_with(
+            &s(&[
+                "call",
+                &addr_arg,
+                "io.systemd.Boot.Bless",
+                r#"{"action":"good"}"#,
+                "--bearer-jwt",
+                &owner_jwt,
+                "--org-id",
+                "org:acme",
+                "--target-host",
+                "node-1",
+                "--peer-pk",
+                &wrong_pk_b64,
+                "--channel-id",
+                channel_id,
+            ]),
+            &mut live,
+        );
+        assert_eq!(code6, 1);
+        assert!(out6.is_none());
+        assert!(
+            err6.as_deref().is_some_and(|e| {
+                e.contains("handshake verification failed")
+                    || e.contains("peer closed before pqc-tunnel ServerHello")
+            }),
+            "expected peer-pk IdentityMismatch failure, got: {err6:?}"
+        );
+
+        server_thread.join().unwrap();
     }
 }

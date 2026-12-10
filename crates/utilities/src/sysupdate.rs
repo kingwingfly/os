@@ -14,14 +14,15 @@ use crate::tpm_ctl_client::{
     extend_pcr_digest, format_tpm_ctl_err, hash_for_bank, query_status_or_software_vault,
 };
 use abi::tpm_ctl::{
-    PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI, PRE_UNLOCK_PCRS, PcrBank, TpmPcrlockUpdateReq,
-    TpmPcrlockUpdateResp, TpmReadPcrsReq, TpmReadPcrsResp, TpmStatusResp,
+    PRE_UNLOCK_PCRS, PcrBank, PreUnlockExtraSidecar, PreUnlockMeasurementInput, TpmEventLogResp,
+    TpmPcrlockUpdateReq, TpmPcrlockUpdateResp, TpmReadPcrsReq, TpmReadPcrsResp, TpmStatusResp,
+    build_pre_unlock_measurement_events,
 };
 use abi::boot::{
-    BOOT_DEFAULT_KERNEL_PATH, BlsEntry, BlsEntrySource, WasmKernelDescriptor, compare_vpick_version,
-    format_bls_entry, format_loader_conf, parse_bls_entry_with_source, parse_loader_conf,
-    parse_root_target_from_cmdline, sort_bls_entries, valid_bls_entry_id,
-    valid_ext_selector_slug, valid_vpick_version,
+    BOOT_DEFAULT_KERNEL_PATH, BOOT_POLICY_PATH, BlsEntry, BlsEntrySource, LockedBootPolicy,
+    WasmKernelDescriptor, compare_vpick_version, format_bls_entry, format_loader_conf,
+    parse_bls_entry_with_source, parse_loader_conf, parse_root_target_from_cmdline,
+    sort_bls_entries, valid_bls_entry_id, valid_ext_selector_slug, valid_vpick_version,
 };
 use abi::boot_ctl::{
     BootAttemptStatus, BootRegisterTriesReq, BootSoftRebootCheckReq, BootSoftRebootPrepareReq,
@@ -371,6 +372,10 @@ pub trait SysupdateBackend: BootCtlBackend {
     fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
         let mut sv = SoftwareVaultTpmCtlBackend;
         sv.read_pcrs(req)
+    }
+    fn tpm_event_log(&mut self) -> io::Result<TpmEventLogResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.event_log()
     }
     fn tpm_pcrlock_update(&mut self, req: &TpmPcrlockUpdateReq) -> io::Result<TpmPcrlockUpdateResp> {
         let mut sv = SoftwareVaultTpmCtlBackend;
@@ -873,6 +878,10 @@ impl SysupdateBackend for OsSysupdateBackend {
 
     fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
         self.tpm.read_pcrs(req)
+    }
+
+    fn tpm_event_log(&mut self) -> io::Result<TpmEventLogResp> {
+        self.tpm.event_log()
     }
 
     fn tpm_pcrlock_update(&mut self, req: &TpmPcrlockUpdateReq) -> io::Result<TpmPcrlockUpdateResp> {
@@ -2498,6 +2507,246 @@ fn resolve_active_verified_kernel_ref(
     (default_linux, Vec::new())
 }
 
+fn classify_sidecar_kind(name: &str) -> &'static str {
+    if name.ends_with(".confext.raw") {
+        "confext"
+    } else if name.ends_with(".sysext.raw") {
+        "sysext"
+    } else if name.ends_with(".manifest.json") {
+        "manifest"
+    } else if name.ends_with(".sig.json") {
+        "signature"
+    } else if name.ends_with(".delegation.json") {
+        "delegation"
+    } else if name.ends_with(".cred") || name.ends_with(".creds") {
+        "credential"
+    } else if name.ends_with(".addon.wasm") || name.ends_with(".addon") {
+        "addon"
+    } else if name.ends_with(".raw") {
+        "sysext"
+    } else if name.ends_with(".conf") || name.ends_with(".cmdline") {
+        "cmdline"
+    } else if name.ends_with(".sig") {
+        "signature"
+    } else {
+        "extra"
+    }
+}
+
+fn discover_entry_extra_sidecars(
+    esp_dir: &Path,
+    entry_id: &str,
+) -> Result<Vec<PreUnlockExtraSidecar>, String> {
+    let extra_dir = esp_dir
+        .join("loader/entries")
+        .join(format!("{entry_id}.extra.d"));
+    let meta = match fs::symlink_metadata(&extra_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("stat extra sidecar dir {}: {e}", extra_dir.display())),
+    };
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "extra sidecar path {} is not a regular directory",
+            extra_dir.display()
+        ));
+    }
+
+    let mut sidecars = Vec::new();
+    let rd = fs::read_dir(&extra_dir)
+        .map_err(|e| format!("read extra sidecar dir {}: {e}", extra_dir.display()))?;
+    for item in rd {
+        let item = item.map_err(|e| format!("read extra sidecar entry: {e}"))?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.len() > 128
+            || name.contains("..")
+            || name.contains(['/', '\\', '\0'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(format!("invalid extra sidecar filename '{name}'"));
+        }
+        let path = item.path();
+        let child_meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat extra sidecar {}: {e}", path.display()))?;
+        if !child_meta.file_type().is_file() {
+            return Err(format!(
+                "extra sidecar {} must be a regular file",
+                path.display()
+            ));
+        }
+        let bytes = fs::read(&path)
+            .map_err(|e| format!("read extra sidecar {}: {e}", path.display()))?;
+        sidecars.push(PreUnlockExtraSidecar {
+            kind: classify_sidecar_kind(&name).to_owned(),
+            name,
+            sha384: os_sha256::sha384_hex(&bytes),
+        });
+    }
+    sidecars.sort_by(|a, b| {
+        (a.kind.as_str(), a.name.as_str(), a.sha384.as_str())
+            .cmp(&(b.kind.as_str(), b.name.as_str(), b.sha384.as_str()))
+    });
+    Ok(sidecars)
+}
+
+fn find_event_log_value(
+    log: Option<&TpmEventLogResp>,
+    event_type: &str,
+    prefix: &str,
+) -> Option<String> {
+    let log = log?;
+    log.events.iter().rev().find_map(|ev| {
+        if ev.event_type == event_type {
+            ev.description
+                .strip_prefix(prefix)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    })
+}
+
+fn build_next_boot_pre_unlock_input(
+    cand: &VerifiedCandidate,
+    entry: &BlsEntry,
+    cmdline: &str,
+    live_sec: &SecurityStateRecord,
+    opts: &UpdateOptions,
+    backend: &mut impl SysupdateBackend,
+) -> Result<PreUnlockMeasurementInput, String> {
+    let event_log = backend.tpm_event_log().ok();
+    let boot_status = backend.status().ok();
+    let locked_policy: Option<LockedBootPolicy> = if opts.esp_dir == Path::new(DEFAULT_ESP_DIR) {
+        fs::read(BOOT_POLICY_PATH)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+    } else {
+        None
+    };
+
+    let (esp_kernel_desc, esp_kernel_raw) = if cand.verified_kernel.is_none() {
+        let linux_abs = opts.esp_dir.join(entry.linux.trim_start_matches('/'));
+        match fs::read(&linux_abs) {
+            Ok(bytes) => {
+                let desc = serde_json::from_slice::<WasmKernelDescriptor>(&bytes).ok();
+                (desc, Some(bytes))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let uki_sha384 = cand
+        .verified_kernel
+        .as_ref()
+        .map(|vk| vk.descriptor.sha384.clone())
+        .or_else(|| esp_kernel_desc.as_ref().map(|d| d.sha384.clone()))
+        .or_else(|| esp_kernel_raw.as_deref().map(os_sha256::sha384_hex))
+        .or_else(|| {
+            boot_status
+                .as_ref()
+                .and_then(|s| s.active_attempt.as_ref())
+                .map(|a| a.uki_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            locked_policy
+                .as_ref()
+                .map(|p| p.uki_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| find_event_log_value(event_log.as_ref(), "uki", "stage0 uki sha384="))
+        .unwrap_or_else(|| cand.verified_archive_root_hex.clone());
+
+    let release_id =
+        find_event_log_value(event_log.as_ref(), "release-manifest", "release manifest id=")
+            .unwrap_or_else(|| format!("{}-{}", cand.manifest.slug, cand.manifest.version));
+
+    let initramfs_sha384 = cand
+        .verified_initramfs
+        .as_ref()
+        .map(|vi| os_sha256::sha384_hex(&vi.bytes))
+        .or_else(|| {
+            cand.verified_kernel
+                .as_ref()
+                .and_then(|vk| vk.descriptor.initramfs_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            esp_kernel_desc
+                .as_ref()
+                .and_then(|d| d.initramfs_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let rel = entry.initrd.first()?;
+            let abs = opts.esp_dir.join(rel.trim_start_matches('/'));
+            let bytes = fs::read(&abs).ok()?;
+            if let Ok(desc) = serde_json::from_slice::<WasmKernelDescriptor>(&bytes) {
+                Some(desc.sha384)
+            } else {
+                Some(os_sha256::sha384_hex(&bytes))
+            }
+        })
+        .or_else(|| {
+            boot_status
+                .as_ref()
+                .and_then(|s| s.active_attempt.as_ref())
+                .and_then(|a| a.initrd_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            locked_policy
+                .as_ref()
+                .and_then(|p| p.initrd_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| find_event_log_value(event_log.as_ref(), "initramfs", "initramfs sha384="))
+        .unwrap_or_default();
+
+    let extra_sidecars = discover_entry_extra_sidecars(&opts.esp_dir, &entry.id)?;
+
+    Ok(PreUnlockMeasurementInput {
+        uki_sha384,
+        release_id,
+        initramfs_sha384,
+        effective_cmdline: cmdline.to_owned(),
+        committed_trust_sha384: live_sec
+            .committed_trust_sha384
+            .clone()
+            .filter(|s| !s.is_empty()),
+        extra_sidecars,
+        stage1_early_confexts: Vec::new(),
+    })
+}
+
+/// Predict pre-unlock PCRs 11, 12, and 13 sequentially from canonical
+/// `os_abi::tpm_ctl::build_pre_unlock_measurement_events` (`PCR_new = H(PCR_old || H(payload))`),
+/// matching `os_tpm2::predict_pre_unlock_pcrs` and `os-native` live boot measurements byte-for-byte.
+fn predict_pre_unlock_pcrs_from_input(
+    bank: PcrBank,
+    input: &PreUnlockMeasurementInput,
+) -> BTreeMap<u8, String> {
+    let events = build_pre_unlock_measurement_events(input);
+    let mut regs: BTreeMap<u8, Vec<u8>> = PRE_UNLOCK_PCRS
+        .iter()
+        .map(|&pcr| (pcr, vec![0u8; bank.digest_len()]))
+        .collect();
+    for ev in &events {
+        let ev_digest = hash_for_bank(bank, &ev.payload);
+        if let Some(reg) = regs.get_mut(&ev.pcr) {
+            *reg = extend_pcr_digest(bank, reg, &ev_digest);
+        }
+    }
+    regs.into_iter()
+        .map(|(pcr, val)| (pcr, encode_hex_lower(&val)))
+        .collect()
+}
+
 fn predict_next_boot_pre_unlock_pcrs(
     bank: PcrBank,
     cand: &VerifiedCandidate,
@@ -2507,91 +2756,8 @@ fn predict_next_boot_pre_unlock_pcrs(
     opts: &UpdateOptions,
     backend: &mut impl SysupdateBackend,
 ) -> Result<BTreeMap<u8, String>, String> {
-    let zero_reg = || vec![0u8; bank.digest_len()];
-
-    // PCR 11: UKI / kernel + initrd measurement.
-    let pcr11_hex = if cand.verified_kernel.is_some() || cand.verified_initramfs.is_some() {
-        let mut reg = zero_reg();
-        if let Some(ref vk) = cand.verified_kernel {
-            let ev = hash_for_bank(bank, &vk.kernel_bytes);
-            reg = extend_pcr_digest(bank, &reg, &ev);
-        }
-        if let Some(ref vi) = cand.verified_initramfs {
-            let ev = hash_for_bank(bank, &vi.bytes);
-            reg = extend_pcr_digest(bank, &reg, &ev);
-        }
-        encode_hex_lower(&reg)
-    } else if let Ok(live) = backend.tpm_read_pcrs(&TpmReadPcrsReq {
-        pcrs: vec![PCR_UKI],
-        bank: Some(bank),
-    }) && let Some(existing) = live.pcrs.get(&PCR_UKI)
-    {
-        existing.clone()
-    } else {
-        let mut reg = zero_reg();
-        let linux_abs = opts.esp_dir.join(entry.linux.trim_start_matches('/'));
-        let payload = fs::read(&linux_abs)
-            .unwrap_or_else(|_| format!("{}:{}", entry.linux, cand.verified_archive_root_hex).into_bytes());
-        let ev = hash_for_bank(bank, &payload);
-        reg = extend_pcr_digest(bank, &reg, &ev);
-        encode_hex_lower(&reg)
-    };
-
-    // PCR 12: Staged kernel command line + committed trust anchor digest.
-    let pcr12_hex = {
-        let mut reg = zero_reg();
-        let cmd_ev = hash_for_bank(bank, cmdline.as_bytes());
-        reg = extend_pcr_digest(bank, &reg, &cmd_ev);
-        if let Some(ref trust_sha) = live_sec.committed_trust_sha384 {
-            let trust_ev = hash_for_bank(bank, trust_sha.as_bytes());
-            reg = extend_pcr_digest(bank, &reg, &trust_ev);
-        }
-        encode_hex_lower(&reg)
-    };
-
-    // PCR 13: Optional `<entry>.extra.d/` sidecar measurements (or live PCR 13 if unchanged).
-    let extra_dir = opts
-        .esp_dir
-        .join("loader/entries")
-        .join(format!("{}.extra.d", entry.id));
-    let pcr13_hex = if extra_dir.is_dir() {
-        let mut files: Vec<(String, PathBuf)> = fs::read_dir(&extra_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().is_file())
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-            .collect();
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut reg = zero_reg();
-        for (name, path) in files {
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("read extra sidecar {}: {e}", path.display()))?;
-            let mut framed = name.into_bytes();
-            framed.push(0);
-            framed.extend_from_slice(&bytes);
-            let ev = hash_for_bank(bank, &framed);
-            reg = extend_pcr_digest(bank, &reg, &ev);
-        }
-        encode_hex_lower(&reg)
-    } else if let Ok(live) = backend.tpm_read_pcrs(&TpmReadPcrsReq {
-        pcrs: vec![PCR_EXTRA_SIDECARS],
-        bank: Some(bank),
-    }) && let Some(existing) = live.pcrs.get(&PCR_EXTRA_SIDECARS)
-    {
-        existing.clone()
-    } else {
-        let ev = hash_for_bank(bank, b"os:extra-sidecars:empty");
-        let reg = extend_pcr_digest(bank, &zero_reg(), &ev);
-        encode_hex_lower(&reg)
-    };
-
-    let mut expected = BTreeMap::new();
-    expected.insert(PCR_UKI, pcr11_hex);
-    expected.insert(PCR_CMDLINE_TRUST, pcr12_hex);
-    expected.insert(PCR_EXTRA_SIDECARS, pcr13_hex);
-    Ok(expected)
+    let input = build_next_boot_pre_unlock_input(cand, entry, cmdline, live_sec, opts, backend)?;
+    Ok(predict_pre_unlock_pcrs_from_input(bank, &input))
 }
 
 fn stage_bls_entry_and_register_tries(
@@ -3600,6 +3766,12 @@ mod tests {
             match self.tpm.as_mut() {
                 Some(tpm) => tpm.read_pcrs(req),
                 None => SoftwareVaultTpmCtlBackend.read_pcrs(req),
+            }
+        }
+        fn tpm_event_log(&mut self) -> io::Result<TpmEventLogResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.event_log(),
+                None => SoftwareVaultTpmCtlBackend.event_log(),
             }
         }
         fn tpm_pcrlock_update(
@@ -5711,6 +5883,268 @@ mod tests {
         let last_upd = backend.tpm.as_ref().unwrap().pcrlock_updates.last().unwrap();
         assert!(last_upd.prune_others);
         assert_eq!(last_upd.policy_id, "local:os-core-2.0.0.conf");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn predict_next_boot_pre_unlock_pcrs_matches_canonical_events_for_sha384_and_sha256() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+        use abi::tpm_ctl::{PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI, TpmEventLogEntry};
+
+        let root = temp_dir("pcr-predict-parity");
+        let esp = root.join("boot");
+        let entry_id = "os-core-2.0.0.conf";
+        let extra_dir = esp.join("loader/entries").join(format!("{entry_id}.extra.d"));
+        fs::create_dir_all(&extra_dir).unwrap();
+
+        let sidecar_sysext_bytes = b"fake-sysext-archive-bytes".to_vec();
+        let sidecar_confext_bytes = b"fake-confext-archive-bytes".to_vec();
+        let sidecar_cred_bytes = b"fake-cred-blob".to_vec();
+        fs::write(extra_dir.join("20-dev.sysext.raw"), &sidecar_sysext_bytes).unwrap();
+        fs::write(extra_dir.join("10-net.confext.raw"), &sidecar_confext_bytes).unwrap();
+        fs::write(extra_dir.join("root.cred"), &sidecar_cred_bytes).unwrap();
+
+        let uki_sha384 = "ab".repeat(48);
+        let initramfs_bytes = b"verified-initramfs-payload-v2".to_vec();
+        let initramfs_sha384 = os_sha256::sha384_hex(&initramfs_bytes);
+        let release_id = "rel-2026-canonical-v2";
+        let trust_sha384 = "cd".repeat(48);
+        let cmdline = "root=cowfs:UUID=rootfs-os-core-2.0.0 ro init=/usr/bin/init os.release_version=2.0.0";
+
+        let descriptor = WasmKernelDescriptor {
+            abi_version: abi::boot::KERNEL_ABI_VERSION,
+            kind: abi::boot::KERNEL_KIND_UKI.to_owned(),
+            name: "os-kernel".to_owned(),
+            version: "2.0.0".to_owned(),
+            architecture: "wasm32".to_owned(),
+            wasm_path: "/vmlinuz-uki-os-core-2.0.0".to_owned(),
+            sha384: uki_sha384.clone(),
+            initramfs: Some("/initramfs-os-core-2.0.0".to_owned()),
+            initramfs_sha384: Some(initramfs_sha384.clone()),
+            default_cmdline: Some(cmdline.to_owned()),
+            expected_root_sha384: None,
+            expected_root_kind: None,
+            capabilities: Vec::new(),
+        };
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: 4,
+            publisher: "org:acme".to_owned(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Rootfs,
+            slug: "os-core".to_owned(),
+            version: "2.0.0".to_owned(),
+            publisher_key_id: "pub-1".to_owned(),
+            key_epoch: 1,
+            root_digest_sha384: "ef".repeat(48),
+            encryption_mode: None,
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".to_owned()),
+            size_bytes: Some(128),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(20),
+        };
+        let cand = VerifiedCandidate {
+            manifest,
+            manifest_bytes: Vec::new(),
+            sig_bytes: Vec::new(),
+            delegation_bytes: None,
+            raw_bytes: Vec::new(),
+            verified_archive_root_hex: "ef".repeat(48),
+            verified_kernel: Some(VerifiedKernelPayload {
+                kernel_bytes: serde_json::to_vec(&descriptor).unwrap(),
+                sig_bytes: Vec::new(),
+                descriptor,
+            }),
+            verified_initramfs: Some(VerifiedInitramfsPayload {
+                bytes: initramfs_bytes,
+                sig_bytes: None,
+            }),
+        };
+        let entry = BlsEntry {
+            id: entry_id.to_owned(),
+            qualified_id: format!("local:{entry_id}"),
+            source: BlsEntrySource::Local,
+            title: "OS 2.0.0".to_owned(),
+            version: Some("2.0.0".to_owned()),
+            sort_key: Some("os-core".to_owned()),
+            linux: "/vmlinuz-uki-os-core-2.0.0".to_owned(),
+            initrd: vec!["/initramfs-os-core-2.0.0".to_owned()],
+            options: vec![cmdline.to_owned()],
+            machine_id: None,
+            architecture: Some("wasm32".to_owned()),
+        };
+
+        let mut live_sec = SecurityStateRecord::new();
+        live_sec.committed_trust_sha384 = Some(trust_sha384.clone());
+
+        let opts = UpdateOptions {
+            prog: "updatectl".to_owned(),
+            command: UpdateCommand::Update,
+            source: FeedSource::Official,
+            cache_file: None,
+            cache_dir: root.join("cache"),
+            offline: true,
+            metadata_ttl_secs: None,
+            trust_path: None,
+            pin_path: None,
+            class_filter: None,
+            version_filter: None,
+            keep: DEFAULT_VACUUM_KEEP,
+            refresh: false,
+            soft_reboot: false,
+            reboot: false,
+            now_override: None,
+            esp_dir: esp.clone(),
+            extensions_dir: root.join("extensions"),
+            confexts_dir: root.join("confexts"),
+            machines_dir: root.join("machines"),
+            dry_run: false,
+            json: JsonMode::Short,
+        };
+
+        // Reference helper implementing TCG PCR sequential extend directly from canonical events.
+        let reference_extend = |bank: PcrBank, input: &PreUnlockMeasurementInput| -> BTreeMap<u8, String> {
+            let events = build_pre_unlock_measurement_events(input);
+            let mut pcr11 = vec![0u8; bank.digest_len()];
+            let mut pcr12 = vec![0u8; bank.digest_len()];
+            let mut pcr13 = vec![0u8; bank.digest_len()];
+            for ev in events {
+                let d = match bank {
+                    PcrBank::Sha384 => os_sha256::sha384_bytes(&ev.payload).to_vec(),
+                    PcrBank::Sha256 => os_sha256::sha256_bytes(&ev.payload).to_vec(),
+                };
+                let target = match ev.pcr {
+                    PCR_UKI => &mut pcr11,
+                    PCR_CMDLINE_TRUST => &mut pcr12,
+                    PCR_EXTRA_SIDECARS => &mut pcr13,
+                    other => panic!("unexpected pre-unlock PCR {other}"),
+                };
+                let mut combined = Vec::with_capacity(target.len() + d.len());
+                combined.extend_from_slice(target);
+                combined.extend_from_slice(&d);
+                *target = match bank {
+                    PcrBank::Sha384 => os_sha256::sha384_bytes(&combined).to_vec(),
+                    PcrBank::Sha256 => os_sha256::sha256_bytes(&combined).to_vec(),
+                };
+            }
+            BTreeMap::from([
+                (PCR_UKI, encode_hex_lower(&pcr11)),
+                (PCR_CMDLINE_TRUST, encode_hex_lower(&pcr12)),
+                (PCR_EXTRA_SIDECARS, encode_hex_lower(&pcr13)),
+            ])
+        };
+
+        let expected_input = PreUnlockMeasurementInput {
+            uki_sha384: uki_sha384.clone(),
+            release_id: release_id.to_owned(),
+            initramfs_sha384: initramfs_sha384.clone(),
+            effective_cmdline: cmdline.to_owned(),
+            committed_trust_sha384: Some(trust_sha384),
+            extra_sidecars: vec![
+                // Intentionally unsorted to verify canonical (kind, name, sha384) sorting parity.
+                PreUnlockExtraSidecar {
+                    kind: "sysext".to_owned(),
+                    name: "20-dev.sysext.raw".to_owned(),
+                    sha384: os_sha256::sha384_hex(&sidecar_sysext_bytes),
+                },
+                PreUnlockExtraSidecar {
+                    kind: "credential".to_owned(),
+                    name: "root.cred".to_owned(),
+                    sha384: os_sha256::sha384_hex(&sidecar_cred_bytes),
+                },
+                PreUnlockExtraSidecar {
+                    kind: "confext".to_owned(),
+                    name: "10-net.confext.raw".to_owned(),
+                    sha384: os_sha256::sha384_hex(&sidecar_confext_bytes),
+                },
+            ],
+            stage1_early_confexts: Vec::new(),
+        };
+
+        for bank in [PcrBank::Sha384, PcrBank::Sha256] {
+            let mut tpm = MockTpmCtlBackend::hardware_sha384();
+            tpm.bank = bank;
+            tpm.events.push(TpmEventLogEntry {
+                sequence: 1,
+                timestamp_sec: 1_700_000_000,
+                pcr: PCR_UKI,
+                bank,
+                event_type: "release-manifest".to_owned(),
+                description: format!("release manifest id={release_id}"),
+                event_digest_hex: "00".repeat(bank.digest_len()),
+                pcr_after_hex: "00".repeat(bank.digest_len()),
+            });
+            let mut backend = MockSysupdateBackend {
+                tpm: Some(tpm),
+                ..MockSysupdateBackend::default()
+            };
+
+            let predicted = predict_next_boot_pre_unlock_pcrs(
+                bank,
+                &cand,
+                &entry,
+                cmdline,
+                &live_sec,
+                &opts,
+                &mut backend,
+            )
+            .unwrap();
+            let expected = reference_extend(bank, &expected_input);
+            assert_eq!(
+                predicted, expected,
+                "sysupdate predicted PCRs 11-13 must match canonical build_pre_unlock_measurement_events byte-for-byte for bank {bank}"
+            );
+            for digest in predicted.values() {
+                assert_eq!(digest.len(), bank.hex_len());
+            }
+        }
+
+        // Also verify empty `.extra.d/` + `committed_trust_sha384 = None` emits canonical
+        // `"none"` and `"os.measure.v1:pcr13:extra-sidecars:none"` digests on both banks!
+        fs::remove_dir_all(&extra_dir).unwrap();
+        let no_trust_sec = SecurityStateRecord::new();
+        let empty_expected_input = PreUnlockMeasurementInput {
+            uki_sha384,
+            release_id: release_id.to_owned(),
+            initramfs_sha384,
+            effective_cmdline: cmdline.to_owned(),
+            committed_trust_sha384: None,
+            extra_sidecars: Vec::new(),
+            stage1_early_confexts: Vec::new(),
+        };
+        for bank in [PcrBank::Sha384, PcrBank::Sha256] {
+            let mut tpm = MockTpmCtlBackend::hardware_sha384();
+            tpm.bank = bank;
+            tpm.events.push(TpmEventLogEntry {
+                sequence: 1,
+                timestamp_sec: 1_700_000_000,
+                pcr: PCR_UKI,
+                bank,
+                event_type: "release-manifest".to_owned(),
+                description: format!("release manifest id={release_id}"),
+                event_digest_hex: "00".repeat(bank.digest_len()),
+                pcr_after_hex: "00".repeat(bank.digest_len()),
+            });
+            let mut backend = MockSysupdateBackend {
+                tpm: Some(tpm),
+                ..MockSysupdateBackend::default()
+            };
+            let predicted = predict_next_boot_pre_unlock_pcrs(
+                bank,
+                &cand,
+                &entry,
+                cmdline,
+                &no_trust_sec,
+                &opts,
+                &mut backend,
+            )
+            .unwrap();
+            assert_eq!(predicted, reference_extend(bank, &empty_expected_input));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

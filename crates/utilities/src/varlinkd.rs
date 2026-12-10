@@ -1099,7 +1099,18 @@ fn handle_ext<B: VarlinkBackend>(
             })))
         }
         "Unmerge" => {
-            let _ = opt_str(params, "extension")?;
+            if opt_str(params, "extension")?.is_some() {
+                let mut err = VarlinkError::invalid_parameter("extension");
+                if let Some(obj) = err.parameters.as_object_mut() {
+                    obj.insert(
+                        "reason".to_owned(),
+                        json!(format!(
+                            "{iface}.Unmerge is host-wide per class and does not support selective 'extension' targeting"
+                        )),
+                    );
+                }
+                return Err(err);
+            }
             backend
                 .ext_unmerge(&ExtUnmergeReq { class })
                 .map_err(op_err)?;
@@ -2329,7 +2340,7 @@ mod tests {
     use abi::homed::{HomedSignature, HomedUserSummary};
     use abi::tpm_ctl::TpmEventLogEntry;
     use abi::volume::VolumeRole;
-    use os_varlink::{ERR_PERMISSION_DENIED, decode_response_frame};
+    use os_varlink::{ERR_INVALID_PARAMETER, ERR_PERMISSION_DENIED, decode_response_frame};
     use pqc_auth::creds::{CredKeyScope, HostCredKeypair};
 
     struct MockVarlinkBackend {
@@ -3269,5 +3280,90 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.errno, Errno::ENOTDIR);
+    }
+
+    #[test]
+    fn sysext_and_confext_unmerge_reject_selective_extension_parameter() {
+        let hub = VarlinkDaemonHub::new(MockVarlinkBackend::new(
+            MockTpmCtlBackend::software_vault(),
+        ));
+
+        // Merge both sysext and confext first.
+        let m_sys = hub
+            .dispatch_local(
+                "io.systemd.Sysext",
+                root_peer(),
+                &VarlinkCall::empty("io.systemd.Sysext.Merge"),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(m_sys.parameters["status"]["merged"], true);
+
+        let m_conf = hub
+            .dispatch_local(
+                "io.systemd.Confext",
+                root_peer(),
+                &VarlinkCall::empty("io.systemd.Confext.Merge"),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(m_conf.parameters["status"]["merged"], true);
+
+        // Passing a non-null `extension` on Unmerge MUST fail closed with InvalidParameter("extension")
+        // without unmerging active extensions (host-wide per class, matching TargetKind::Host).
+        for (iface, method, ext_name) in [
+            ("io.systemd.Sysext", "io.systemd.Sysext.Unmerge", "dev-tools"),
+            ("io.systemd.Confext", "io.systemd.Confext.Unmerge", "net-cfg"),
+        ] {
+            let err = hub
+                .dispatch_local(
+                    iface,
+                    root_peer(),
+                    &VarlinkCall::new(method, json!({ "extension": ext_name })),
+                )
+                .into_result()
+                .unwrap_err();
+            assert_eq!(err.error, ERR_INVALID_PARAMETER);
+            assert_eq!(err.parameters["parameter"], "extension");
+            assert!(
+                err.parameters["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("host-wide")),
+                "expected clear host-wide diagnostic, got: {}",
+                err.parameters
+            );
+
+            // Confirm extensions remained merged!
+            let st = hub
+                .dispatch_local(
+                    iface,
+                    root_peer(),
+                    &VarlinkCall::empty(format!("{iface}.Status")),
+                )
+                .into_result()
+                .unwrap();
+            assert_eq!(st.parameters["status"]["merged"], true);
+        }
+
+        // Omitting `extension` (or passing null) unmerges host-wide as expected.
+        let u_sys = hub
+            .dispatch_local(
+                "io.systemd.Sysext",
+                root_peer(),
+                &VarlinkCall::empty("io.systemd.Sysext.Unmerge"),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(u_sys.parameters["status"]["merged"], false);
+
+        let u_conf = hub
+            .dispatch_local(
+                "io.systemd.Confext",
+                root_peer(),
+                &VarlinkCall::new("io.systemd.Confext.Unmerge", json!({ "extension": null })),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(u_conf.parameters["status"]["merged"], false);
     }
 }
