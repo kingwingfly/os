@@ -534,8 +534,10 @@ pub struct KernelActor {
     pub dm_cowfs_mounts: Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
     /// Detached dirty `DmCowFs` mounts whose final `MountBacking` dropped while uncommitted
     /// (e.g., `MNT_DETACH` lazy unmount or final FD close after lazy detach); drained via async
-    /// `close_clean()` before releasing their `DmMountGuard` (`R4-H7`).
+    /// `close_clean()` before releasing their `DmMountGuard` (`R4-H7` / `R5-H7`).
     pub detached_dm_cowfs_to_close: Rc<RefCell<Vec<DetachedDmCowFs>>>,
+    #[cfg(test)]
+    pub(crate) fail_detached_dm_close_clean: Cell<Option<Errno>>,
     pub root_cowfs: RootCowFsCell,
     pub root_volume_uuid: Rc<RefCell<Option<String>>>,
     pub(crate) sysroot_pin_ctx: NativeSysrootPinContext,
@@ -5050,6 +5052,8 @@ impl KernelActor {
             cowfs_mounts,
             dm_cowfs_mounts,
             detached_dm_cowfs_to_close,
+            #[cfg(test)]
+            fail_detached_dm_close_clean: Cell::new(None),
             root_cowfs,
             root_volume_uuid,
             sysroot_pin_ctx,
@@ -5406,20 +5410,49 @@ impl KernelActor {
 
     /// Flush and cleanly close every dirty `DmCowFs` queued by `MountBacking::on_release`
     /// (e.g., after `MNT_DETACH` lazy unmount or final FD close on a detached mount) BEFORE
-    /// dropping the `DmCowFs` and releasing its `DmMountGuard` (`R4-H7`).
+    /// dropping the `DmCowFs` and releasing its `DmMountGuard` (`R4-H7` / `R5-H7`).
+    ///
+    /// Whenever `fs.close_clean().await` returns `Err(e)`, `(fs, dm_guard)` is re-queued back
+    /// onto `self.detached_dm_cowfs_to_close` (preserving the uncommitted dirty overlay and
+    /// keeping `dm_guard` alive for retry) and the first error is returned after attempting all
+    /// queued items.
     pub(crate) async fn drain_detached_dm_cowfs_to_close(&self) -> Result<(), Errno> {
         let pending: Vec<DetachedDmCowFs> =
             std::mem::take(&mut *self.detached_dm_cowfs_to_close.borrow_mut());
+        let mut retry: Vec<DetachedDmCowFs> = Vec::new();
         let mut first_err: Option<Errno> = None;
         for (fs, dm_guard) in pending {
-            if let Err(e) = fs.close_clean().await {
-                eprintln!("os-native: detached DmCowFs close_clean failed: {e:?}");
+            let close_res = {
+                #[cfg(test)]
+                {
+                    if let Some(errno) = self.fail_detached_dm_close_clean.take() {
+                        Err(errno)
+                    } else {
+                        fs.close_clean().await
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    fs.close_clean().await
+                }
+            };
+            if let Err(e) = close_res {
+                eprintln!(
+                    "os-native: detached DmCowFs close_clean failed ({e:?}); retaining dirty fs and dm_guard for retry"
+                );
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
+                retry.push((fs, dm_guard));
+            } else {
+                drop(fs);
+                drop(dm_guard);
             }
-            drop(fs);
-            drop(dm_guard);
+        }
+        if !retry.is_empty() {
+            let mut queue = self.detached_dm_cowfs_to_close.borrow_mut();
+            retry.append(&mut *queue);
+            *queue = retry;
         }
         match first_err {
             Some(e) => Err(e),
@@ -5469,15 +5502,18 @@ impl KernelActor {
             return Ok(true);
         }
         // Commit & close detached + active `homed` + dm-crypt CowFs containers BEFORE removing
-        // dm-crypt mappings and closing backing CowFs volumes (`R4-H7`).
+        // dm-crypt mappings and closing backing CowFs volumes (`R4-H7` / `R5-H7`).
         let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
-        let _ = self.drain_detached_dm_cowfs_to_close().await;
+        self.drain_detached_dm_cowfs_to_close()
+            .await
+            .map_err(|e| format!("detached dm cowfs close_clean: {e:?}"))?;
         self.homed.commit_and_close_all(&dm_reg).await;
-        let dm_mounts: Vec<_> = std::mem::take(&mut *self.dm_cowfs_mounts.borrow_mut());
-        for fs in dm_mounts.into_iter().rev() {
-            let _ = fs.close_clean().await;
-        }
-        let _ = self.drain_detached_dm_cowfs_to_close().await;
+        close_mounts(&self.dm_cowfs_mounts, async |fs| fs.close_clean().await)
+            .await
+            .map_err(|e| format!("dm cowfs close_clean: {e:?}"))?;
+        self.drain_detached_dm_cowfs_to_close()
+            .await
+            .map_err(|e| format!("detached dm cowfs close_clean: {e:?}"))?;
         // Drain remaining active dm-crypt mappings in reverse order before closing backing CowFs volumes.
         let root_cred = Cred::root();
         for dev in dm_reg.list_devices().into_iter().rev() {
@@ -6313,9 +6349,16 @@ impl KernelActor {
         let sys_ns = self.vfs.system_namespace();
         let mut retained: Vec<(String, vfs::MountId)> = Vec::new();
         for (mnt_path, mid) in mounted.into_iter().rev() {
+            if !sys_ns.borrow().contains_mount(mid) {
+                let _ = self
+                    .vfs
+                    .unlinkat(1, StartAnchor::Root, &mnt_path, true)
+                    .await;
+                continue;
+            }
             let detach_res = self.vfs.umount2_expected(1, &mnt_path, 2, Some(mid)).await;
             let still_attached = sys_ns.borrow().contains_mount(mid);
-            if detach_res.is_ok() && !still_attached {
+            if !still_attached {
                 let _ = self
                     .vfs
                     .unlinkat(1, StartAnchor::Root, &mnt_path, true)
@@ -7531,8 +7574,8 @@ impl KernelActor {
                 reply,
             } => {
                 let res = self.vfs.umount2(pid, &target, flags).await;
-                let _ = self.drain_detached_dm_cowfs_to_close().await;
-                let _ = reply.send(res);
+                let drain_res = self.drain_detached_dm_cowfs_to_close().await;
+                let _ = reply.send(res.and(drain_res));
             }
             KernelCmd::Statfs {
                 pid,
@@ -9381,8 +9424,8 @@ impl KernelActor {
             },
             Call::Umount2 { target, flags } => {
                 let res = self.vfs.umount2(pid, &target, flags).await;
-                let _ = self.drain_detached_dm_cowfs_to_close().await;
-                match res {
+                let drain_res = self.drain_detached_dm_cowfs_to_close().await;
+                match res.and(drain_res) {
                     Ok(()) => ret_ok(Value::Null),
                     Err(e) => ret_err(e),
                 }
@@ -12517,6 +12560,8 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
                 dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
                 detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
+                #[cfg(test)]
+                fail_detached_dm_close_clean: Cell::new(None),
                 root_cowfs: Rc::new(RefCell::new(None)),
                 root_volume_uuid: Rc::new(RefCell::new(None)),
                 sysroot_pin_ctx: sysroot_pin_ctx.clone(),
@@ -14056,6 +14101,8 @@ mod phase4_r2_tests {
             cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(test)]
+            fail_detached_dm_close_clean: Cell::new(None),
             root_cowfs: Rc::new(RefCell::new(None)),
             root_volume_uuid: Rc::new(RefCell::new(None)),
             sysroot_pin_ctx: NativeSysrootPinContext::default(),
@@ -18498,6 +18545,304 @@ mod phase4_r2_tests {
                 actor.ext.early_confext_mount_ids.is_empty(),
                 "tracking must clear once detach actually succeeds"
             );
+
+            // R5-L9: An already-gone mount ID (`!sys_ns.contains_mount(mid)`) MUST be dropped
+            // cleanly during rollback instead of being retained forever when `umount2_expected`
+            // would fail on the missing path!
+            let gone_path = "/run/os/early-confexts/99-already-gone".to_string();
+            actor
+                .ext
+                .early_confext_mount_ids
+                .push((gone_path, vfs::MountId(999_999)));
+            actor.rollback_stage1_early_confexts(&[]).await;
+            assert!(
+                actor.ext.early_confext_mount_ids.is_empty(),
+                "R5-L9: rollback_stage1_early_confexts must drop mount IDs no longer in sys_ns"
+            );
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_h7_transient_detached_dm_close_clean_error_retains_dirty_fs_and_retries() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-r5-h7-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let mut rcred = Cred::root();
+            rcred.umask = 0;
+            let root_mem = Rc::new(MemFs::new(
+                FsId("mem:r5-h7-root".into()),
+                765,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mnt_h = root_mem
+                .mkdir(&rcred, &root_mem.root(), "mnt", 0o755)
+                .await
+                .unwrap()
+                .handle;
+            root_mem.mkdir(&rcred, &mnt_h, "enc", 0o755).await.unwrap();
+            let (mut actor, _, _) = build_minimal_actor(
+                &dir,
+                Rc::new(MountBacking::new(
+                    root_mem as Rc<dyn Filesystem>,
+                    FsType::TmpFs,
+                )),
+                None,
+            )
+            .await;
+
+            // Create a formatted LUKS2 + CowFs image and open dm-crypt mapping.
+            let img_fd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/r5-h7.img",
+                    abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                    0o600,
+                )
+                .await
+                .unwrap();
+            let img_size = crate::homed_ctl::HOMED_MIN_IMAGE_BYTES;
+            let mut raw = vec![0u8; img_size as usize];
+            {
+                let mut cur = std::io::Cursor::new(raw.as_mut_slice());
+                let fmt = os_luks2::FormatOptions {
+                    data_offset: Some(1024 * 1024),
+                    hdr_size: Some(65_536),
+                    kdf: os_luks2::kdf::KdfParams::Argon2id {
+                        time: 1,
+                        memory_kib: 47_104,
+                        cpus: 1,
+                    },
+                    ..os_luks2::FormatOptions::default()
+                };
+                let _ = os_luks2::format_to_writer(&mut cur, b"r5-h7-pass", &fmt).unwrap();
+            }
+            actor.vfs.ftruncate(1, img_fd, img_size).await.unwrap();
+            actor
+                .vfs
+                .pwrite(1, img_fd, &raw[..1024 * 1024], 0)
+                .await
+                .unwrap();
+            let backing_file = actor.vfs.get_file(1, img_fd).unwrap();
+            let unlocked = os_luks2::open_from_reader(
+                &mut std::io::Cursor::new(&raw[..1024 * 1024]),
+                b"r5-h7-pass",
+                &os_luks2::kdf::KdfLimits::default(),
+            )
+            .unwrap();
+            actor.vfs.close(1, img_fd).await.unwrap();
+
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            dm_reg
+                .create_mapping_from_unlocked(
+                    &rcred,
+                    backing_file,
+                    "r5-h7-vol".into(),
+                    "/r5-h7.img".into(),
+                    unlocked,
+                    false,
+                )
+                .await
+                .unwrap();
+            {
+                let (dm_dev0, dm_guard0) = dm_reg.acquire_mount("r5-h7-vol", true).unwrap();
+                let blk0 = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev0));
+                let store0 = os_cowfs::format_block_store(blk0, VolumeId("vol-r5-h7".into()))
+                    .await
+                    .unwrap();
+                let vid0 = store0.volume_id();
+                CowFs::format_volume(
+                    &store0,
+                    &store0,
+                    vid0,
+                    0,
+                    0,
+                    0o755,
+                    Timespec {
+                        sec: 1_700_000_000,
+                        nsec: 0,
+                    },
+                )
+                .await
+                .unwrap();
+                drop(dm_guard0);
+            }
+
+            let (dm_dev, dm_guard) = dm_reg.acquire_mount("r5-h7-vol", true).unwrap();
+            let blk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev));
+            let store = os_cowfs::open_block_store(blk).await.unwrap();
+            let vid = store.volume_id();
+            let dm_fs: crate::homed_ctl::DmCowFs = Rc::new(
+                CowFs::open(
+                    Rc::new(store.clone()),
+                    Rc::new(store),
+                    vid,
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                )
+                .await
+                .unwrap(),
+            );
+            let backing = build_dm_cowfs_mount_backing(
+                &actor.dm_cowfs_mounts,
+                &actor.detached_dm_cowfs_to_close,
+                Rc::clone(&dm_fs),
+                false,
+                dm_guard,
+            );
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    backing,
+                    None,
+                    "/dev/mapper/r5-h7-vol",
+                    "/mnt/enc",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Write uncommitted data to the RW DmCowFs and drop local Rc before MNT_DETACH.
+            let fd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/mnt/enc/transient.txt",
+                    abi::O_CREAT | abi::O_WRONLY,
+                    0o644,
+                )
+                .await
+                .unwrap();
+            actor
+                .vfs
+                .pwrite(1, fd, b"r5-h7-survives-transient-close-err", 0)
+                .await
+                .unwrap();
+            actor.vfs.close(1, fd).await.unwrap();
+            assert!(dm_fs.has_dirty_overlay());
+            drop(dm_fs);
+
+            // 1. Call::Umount2 with MNT_DETACH while a transient close_clean error is injected:
+            //    MUST surface Err(EIO), re-queue (fs, dm_guard), keep dirty overlay intact, AND
+            //    keep dm_guard alive (pinning the dm-crypt mapper EBUSY)!
+            actor.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            let umount_ret = actor
+                .eval_single_call(
+                    1,
+                    0,
+                    Call::Umount2 {
+                        target: "/mnt/enc".into(),
+                        flags: 2,
+                    },
+                    &BTreeMap::new(),
+                    &mut HashMap::new(),
+                )
+                .await;
+            let umount_err = umount_ret
+                .into_result()
+                .expect_err("R5-H7: Call::Umount2 must surface detached DmCowFs drain error");
+            assert_eq!(umount_err.errno, Errno::EIO);
+            assert_eq!(
+                actor.detached_dm_cowfs_to_close.borrow().len(),
+                1,
+                "R5-H7: failed close_clean must re-queue dirty (DmCowFs, dm_guard) for retry"
+            );
+            assert!(
+                actor.detached_dm_cowfs_to_close.borrow()[0]
+                    .0
+                    .has_dirty_overlay(),
+                "R5-H7: re-queued DmCowFs must still retain uncommitted dirty overlay"
+            );
+            assert_eq!(
+                dm_reg
+                    .remove_mapping(&rcred, "r5-h7-vol")
+                    .await
+                    .unwrap_err(),
+                Errno::EBUSY,
+                "R5-H7: dm_guard must remain alive while dirty DmCowFs awaits retry"
+            );
+
+            // 2. close_all_cowfs_clean while transient error recurs: MUST propagate Err, refuse to
+            //    mark actor.closed = true, and still retain (fs, dm_guard)!
+            actor.fail_detached_dm_close_clean.set(Some(Errno::EIO));
+            let close_err = actor
+                .close_all_cowfs_clean()
+                .await
+                .expect_err("R5-H7: close_all_cowfs_clean must fail if detached DmCowFs flush fails");
+            assert!(
+                close_err.contains("detached dm cowfs close_clean"),
+                "unexpected close error: {close_err}"
+            );
+            assert!(!actor.closed, "R5-H7: failed shutdown must not set actor.closed = true");
+            assert_eq!(actor.detached_dm_cowfs_to_close.borrow().len(), 1);
+            assert_eq!(
+                dm_reg
+                    .remove_mapping(&rcred, "r5-h7-vol")
+                    .await
+                    .unwrap_err(),
+                Errno::EBUSY,
+                "R5-H7: dm_guard must remain alive after failed shutdown attempt"
+            );
+
+            // 3. Retry succeeds cleanly, commits dirty data durably, and releases dm_guard!
+            actor
+                .drain_detached_dm_cowfs_to_close()
+                .await
+                .expect("R5-H7: retry drain must succeed once transient error clears");
+            assert!(actor.detached_dm_cowfs_to_close.borrow().is_empty());
+
+            // Verify uncommitted data actually survived the transient error and committed to disk!
+            let (dm_dev_chk, dm_guard_chk) = dm_reg.acquire_mount("r5-h7-vol", false).unwrap();
+            let blk_chk = Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev_chk));
+            let store_chk = os_cowfs::open_block_store(blk_chk).await.unwrap();
+            let vid_chk = store_chk.volume_id();
+            let ro_fs = CowFs::open(
+                Rc::new(store_chk.clone()),
+                Rc::new(store_chk),
+                vid_chk,
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_native(Rc::clone(&actor.clock)),
+            )
+            .await
+            .unwrap();
+            let ent = ro_fs
+                .lookup(&rcred, &ro_fs.root(), "transient.txt")
+                .await
+                .unwrap();
+            let mut ro_opts = abi::fs::OpenOptions::new();
+            ro_opts.read(true);
+            let open = ro_fs.open(&rcred, &ent.handle, &ro_opts).await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = ro_fs.read_at(&open, &mut buf, 0).await.unwrap();
+            ro_fs.release(&open).await.unwrap();
+            ro_fs.close_clean().await.unwrap();
+            drop(dm_guard_chk);
+            assert_eq!(
+                &buf[..n],
+                b"r5-h7-survives-transient-close-err",
+                "R5-H7: uncommitted writes must survive transient close_clean error and commit on retry"
+            );
+
+            assert!(actor.close_all_cowfs_clean().await.unwrap());
+            assert!(actor.closed);
         }));
         let _ = fs::remove_dir_all(&dir);
     }

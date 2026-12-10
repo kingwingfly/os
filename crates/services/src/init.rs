@@ -44,7 +44,6 @@ mod helpers {
 
     /// Directory holding mutable system service enablement state off read-only `/etc`
     /// (Phase 4 #135). Created lazily on enable/disable with mode `0755` owned by `root:root`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const SYSTEM_ENABLED_DIR: &str = "/var/lib/os/services";
 
     /// Persistent system service enablement overrides file (Phase 4 #135).
@@ -153,8 +152,10 @@ mod helpers {
     }
 
     /// Gates publication of `/run/os/boot-healthy` so PID 1 refuses to mark boot healthy while
-    /// Stage 2 `_netdev` extension auto-merge is deferred (`R4-H8`), and immediately re-evaluates
-    /// health publication once deferred Stage 2 merge succeeds.
+    /// Stage 2 `_netdev` extension auto-merge is deferred (`R4-H8`), re-verifies live required
+    /// unit health when deferred Stage 2 merge succeeds (`R5-M18`), and latches
+    /// `boot_healthy_published = true` ONLY AFTER writing `/run/os/boot-healthy` succeeds
+    /// (`R5-L8`).
     #[derive(Clone, Copy, Debug, Default)]
     pub struct BootHealthGate {
         pub is_system: bool,
@@ -174,30 +175,65 @@ mod helpers {
         }
 
         pub fn permits_publish(&self, failed: &FailedUnits, manager: &ServiceManager) -> bool {
-            self.is_system && !self.stage2_ext_deferred && failed.permits_boot_health(manager)
+            self.is_system
+                && !self.stage2_ext_deferred
+                && failed.permits_boot_health(manager)
+                && manager.is_boot_healthy()
         }
 
-        /// Record `ManagerAction::MarkBootHealthy` and return `true` iff `/run/os/boot-healthy`
-        /// should be written now.
-        pub fn on_mark_boot_healthy(
+        /// Record `ManagerAction::MarkBootHealthy` and attempt to publish `/run/os/boot-healthy`
+        /// via `write_fn`, latching `boot_healthy_published = true` ONLY AFTER `write_fn` returns
+        /// `Ok(())` (`R4-H8` / `R5-M18` / `R5-L8`).
+        pub fn on_mark_boot_healthy<F>(
             &mut self,
             failed: &FailedUnits,
             manager: &ServiceManager,
-        ) -> bool {
+            write_fn: F,
+        ) -> bool
+        where
+            F: FnOnce() -> io::Result<()>,
+        {
             self.boot_healthy_requested = true;
-            self.try_publish(failed, manager)
+            self.try_publish_with(failed, manager, write_fn)
         }
 
         /// Clear `stage2_ext_deferred` after deferred `_netdev` Stage 2 extension auto-merge
-        /// succeeds and return `true` iff a deferred `MarkBootHealthy` should now publish.
-        pub fn on_deferred_stage2_ext_succeeded(
+        /// succeeds and attempt to publish `/run/os/boot-healthy` ONLY if required units are
+        /// STILL live/active (`manager.is_boot_healthy()`) and `write_fn` returns `Ok(())`
+        /// (`R4-H8` / `R5-M18` / `R5-L8`).
+        pub fn on_deferred_stage2_ext_succeeded<F>(
             &mut self,
             failed: &FailedUnits,
             manager: &ServiceManager,
-        ) -> bool {
+            write_fn: F,
+        ) -> bool
+        where
+            F: FnOnce() -> io::Result<()>,
+        {
             self.stage2_ext_deferred = false;
             if self.boot_healthy_requested || manager.is_boot_healthy() {
-                self.try_publish(failed, manager)
+                self.try_publish_with(failed, manager, write_fn)
+            } else {
+                false
+            }
+        }
+
+        /// Retry publishing `/run/os/boot-healthy` if boot health was previously requested and
+        /// has not yet been durably written (e.g. after a transient write error `R5-L8` or
+        /// recovery of a required unit `R5-M18`).
+        pub fn retry_publish_if_pending<F>(
+            &mut self,
+            failed: &FailedUnits,
+            manager: &ServiceManager,
+            write_fn: F,
+        ) -> bool
+        where
+            F: FnOnce() -> io::Result<()>,
+        {
+            if !self.boot_healthy_published
+                && (self.boot_healthy_requested || manager.is_boot_healthy())
+            {
+                self.try_publish_with(failed, manager, write_fn)
             } else {
                 false
             }
@@ -208,10 +244,26 @@ mod helpers {
             self.boot_healthy_published = false;
         }
 
-        fn try_publish(&mut self, failed: &FailedUnits, manager: &ServiceManager) -> bool {
+        fn try_publish_with<F>(
+            &mut self,
+            failed: &FailedUnits,
+            manager: &ServiceManager,
+            write_fn: F,
+        ) -> bool
+        where
+            F: FnOnce() -> io::Result<()>,
+        {
             if !self.boot_healthy_published && self.permits_publish(failed, manager) {
-                self.boot_healthy_published = true;
-                true
+                match write_fn() {
+                    Ok(()) => {
+                        self.boot_healthy_published = true;
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("init: failed to publish /run/os/boot-healthy: {err}");
+                        false
+                    }
+                }
             } else {
                 false
             }
@@ -675,7 +727,287 @@ mod helpers {
         trigger_stage2_ext_auto_merge_with(batch)
     }
 
+    fn lstat_with_batch<F>(path: &str, batch: &mut F) -> io::Result<Option<abi::Stat>>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        let stat_reply = batch(&[abi::Call::Lstat {
+            path: path.to_owned(),
+        }])?;
+        let ret = stat_reply
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("missing lstat result"))?;
+        match ret.into_result() {
+            Ok(val) => {
+                let st: abi::Stat =
+                    serde_json::from_value(val).map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(Some(st))
+            }
+            Err(e) if e.errno == Errno::ENOENT => Ok(None),
+            Err(e) => Err(io::Error::other(e.to_string())),
+        }
+    }
+
+    /// At boot (BEFORE `load_system_graph`), inspect an already-existing system enablement
+    /// directory read-only via `lstat` (`B-04` / `R5-H11`):
+    /// - If `path` (or any ancestor) does not exist (`ENOENT`), return `Ok(())` with ZERO writes
+    ///   so unmodified `ForkOnBusy` `@var` forks remain 100% clean.
+    /// - If `path` (or any ancestor) is a symlink or non-directory (or an ancestor is non-root /
+    ///   group- or world-writable), fail closed with `PermissionDenied` without mutating.
+    /// - If `path` exists as a real directory, invoke `set_system_dir_0755_with_batch` (which
+    ///   skips `chown`/`chmod` when already `0:0 0o755`, repairing ONLY unsafe existing dirs).
+    pub(super) fn repair_existing_system_enabled_dir_with_batch<F>(
+        path: &str,
+        mut batch: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        if !path.starts_with('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "system enablement directory path must be absolute",
+            ));
+        }
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "system enablement directory path must not be root",
+            ));
+        }
+        let mut prefix = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            prefix.push('/');
+            prefix.push_str(seg);
+            let is_final = idx + 1 == segments.len();
+            match lstat_with_batch(&prefix, &mut batch)? {
+                None => return Ok(()),
+                Some(st) => {
+                    if (st.mode & abi::S_IFMT) != abi::S_IFDIR {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{prefix} is not a real directory (refusing symlink/non-dir)"),
+                        ));
+                    }
+                    if !is_final && (st.uid != 0 || (st.mode & 0o022) != 0) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "ancestor {prefix} must be root-owned and not group/world-writable"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        set_system_dir_0755_with_batch(path, batch)
+    }
+
+    pub(super) fn repair_existing_system_enabled_dir(path: &Path) -> io::Result<()> {
+        let Some(path_str) = path.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-UTF-8 system enablement directory path",
+            ));
+        };
+        #[cfg(target_os = "wasi")]
+        {
+            repair_existing_system_enabled_dir_with_batch(path_str, os_posix::batch)
+        }
+        #[cfg(all(unix, not(target_os = "wasi")))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let segments: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
+            if !path_str.starts_with('/') || segments.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "system enablement directory path must be absolute",
+                ));
+            }
+            let mut prefix = String::new();
+            for (idx, seg) in segments.iter().enumerate() {
+                prefix.push('/');
+                prefix.push_str(seg);
+                let is_final = idx + 1 == segments.len();
+                match fs::symlink_metadata(&prefix) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                    Ok(meta) => {
+                        if !meta.file_type().is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "{prefix} is not a real directory (refusing symlink/non-dir)"
+                                ),
+                            ));
+                        }
+                        if !is_final && (meta.uid() != 0 || (meta.mode() & 0o022) != 0) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "ancestor {prefix} must be root-owned and not group/world-writable"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            set_system_dir_0755(path_str)
+        }
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        {
+            let _ = path_str;
+            Ok(())
+        }
+    }
+
+    /// Verify that a system enablement overrides path (`/var/lib/os/services/.enabled.json`) AND
+    /// its parent directory chain are real non-symlinks, owned by `uid == 0`, and NOT
+    /// group/world-writable (`(mode & 0o022) == 0`).
+    ///
+    /// Returns `Ok(false)` on `ENOENT` (zero writes on clean absent `@var` forks, `B-04`),
+    /// `Ok(true)` when safe to read, or `Err(PermissionDenied)` when tampered (`R5-H11`).
+    pub(super) fn verify_system_enabled_path_with_batch<F>(
+        path: &str,
+        mut batch: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        if !path.starts_with('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "system enablement path must be absolute",
+            ));
+        }
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() < 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "system enablement path must have a parent directory",
+            ));
+        }
+        let mut prefix = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            prefix.push('/');
+            prefix.push_str(seg);
+            let is_file = idx + 1 == segments.len();
+            match lstat_with_batch(&prefix, &mut batch)? {
+                None => return Ok(false),
+                Some(st) => {
+                    let ftype = st.mode & abi::S_IFMT;
+                    if is_file {
+                        if ftype != abi::S_IFREG {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("{prefix} must be a regular file (not symlink)"),
+                            ));
+                        }
+                    } else if ftype != abi::S_IFDIR {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{prefix} must be a real directory (not symlink)"),
+                        ));
+                    }
+                    if st.uid != 0 || (st.mode & 0o022) != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "{prefix} must be root-owned and not group/world-writable (uid={}, mode={:#o})",
+                                st.uid,
+                                st.mode & 0o7777
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(all(unix, not(target_os = "wasi")))]
+    pub(super) fn verify_system_enabled_path_unix(path: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let path_str = path.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 enablement path")
+        })?;
+        verify_system_enabled_path_with_batch(path_str, |calls| {
+            let mut results = Vec::with_capacity(calls.len());
+            for call in calls {
+                match call {
+                    abi::Call::Lstat { path: p } => match fs::symlink_metadata(p) {
+                        Ok(meta) => {
+                            let st = abi::Stat {
+                                mode: meta.mode(),
+                                uid: meta.uid(),
+                                gid: meta.gid(),
+                                size: meta.len(),
+                                ..abi::Stat::default()
+                            };
+                            results.push(abi::Return::Ok(
+                                serde_json::to_value(st)
+                                    .map_err(|e| io::Error::other(e.to_string()))?,
+                            ));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            results.push(abi::Return::Err(abi::Error::new(Errno::ENOENT)));
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "unexpected syscall in read-only verify_system_enabled_path_unix",
+                        ));
+                    }
+                }
+            }
+            Ok(abi::Results { results })
+        })
+    }
+
+    pub(super) fn read_enabled_overrides_for_system_with_batch<F>(
+        path: &Path,
+        batch: F,
+    ) -> Result<BTreeMap<String, bool>, String>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| format!("read {}: non-UTF-8 path", path.display()))?;
+        match verify_system_enabled_path_with_batch(path_str, batch) {
+            Ok(false) => return Ok(BTreeMap::new()),
+            Ok(true) => {}
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        }
+        match read_bytes_bounded(path, MAX_INIT_CONFIG_BYTES, true) {
+            Ok(raw) => {
+                serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
     pub fn read_enabled_overrides(path: &Path) -> Result<BTreeMap<String, bool>, String> {
+        if path == Path::new(SYSTEM_ENABLED_PATH) {
+            #[cfg(target_os = "wasi")]
+            {
+                return read_enabled_overrides_for_system_with_batch(path, os_posix::batch);
+            }
+            #[cfg(all(unix, not(target_os = "wasi")))]
+            {
+                match verify_system_enabled_path_unix(path) {
+                    Ok(false) => return Ok(BTreeMap::new()),
+                    Ok(true) => {}
+                    Err(e) => return Err(format!("read {}: {e}", path.display())),
+                }
+            }
+        }
         match read_bytes_bounded(path, MAX_INIT_CONFIG_BYTES, true) {
             Ok(raw) => {
                 serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
@@ -851,8 +1183,40 @@ mod helpers {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        let mut written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
+        if written.is_ok()
+            && is_system
+            && let Some(tmp_str) = tmp.to_str()
+        {
+            #[cfg(target_os = "wasi")]
+            {
+                written = os_posix::batch(&[
+                    abi::Call::Chown {
+                        path: tmp_str.to_owned(),
+                        uid: Some(0),
+                        gid: Some(0),
+                        nofollow: true,
+                    },
+                    abi::Call::Chmod {
+                        path: tmp_str.to_owned(),
+                        mode: 0o644,
+                    },
+                ])
+                .and_then(|reply| {
+                    for res in reply.results {
+                        res.into_result()
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                    }
+                    Ok(())
+                });
+            }
+            #[cfg(all(unix, not(target_os = "wasi")))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                written = fs::set_permissions(tmp_str, fs::Permissions::from_mode(0o644));
+            }
+        }
         let result = written.and_then(|()| fs::rename(&tmp, path));
         if result.is_err() {
             let _ = fs::remove_file(tmp);
@@ -2091,14 +2455,14 @@ mod runtime {
     use crate::helpers::{
         ACCEPTS_PER_TICK, BootHealthGate, CgroupOps, ControlClient, DirStat, FailedUnits,
         MAX_INIT_CONFIG_BYTES, MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH,
-        SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_PATH, UserRuntimeDirOps, admit_control,
-        apply_enabled_overrides_map, build_graph, build_system_graph,
+        SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
+        admit_control, apply_enabled_overrides_map, build_graph, build_system_graph,
         check_fstab_target_no_symlinks, dispatch_control, ensure_user_mode_runtime_dir,
         exportd_identity, format_shutdown_record, host_lstat_is_symlink,
         load_and_apply_fstab_with_policy, load_units_from_dir, lookup_passwd_uid_gid,
         prepare_user_runtime_dir, read_enabled_overrides, read_to_string_bounded,
-        run_stage2_auto_merge_after_local_fstab, run_stage2_auto_merge_after_netdev_fstab,
-        setup_service_cgroup, unmount_shutdown_targets,
+        repair_existing_system_enabled_dir, run_stage2_auto_merge_after_local_fstab,
+        run_stage2_auto_merge_after_netdev_fstab, setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -2710,13 +3074,15 @@ mod runtime {
                         }
                     }
                     let _ = manager.on_mount_result(&unit, res, now_ms);
-                    if deferred_stage2_ext_ok
-                        && scope
-                            .boot_health
-                            .on_deferred_stage2_ext_succeeded(failed, manager)
-                    {
-                        ensure_dir_mode("/run/os", 0o755);
-                        let _ = fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n");
+                    if deferred_stage2_ext_ok {
+                        let _ = scope.boot_health.on_deferred_stage2_ext_succeeded(
+                            failed,
+                            manager,
+                            || {
+                                ensure_dir_mode("/run/os", 0o755);
+                                fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n")
+                            },
+                        );
                     }
                 }
                 ManagerAction::UmountFs { target, .. } => {
@@ -2744,10 +3110,10 @@ mod runtime {
                     }
                 }
                 ManagerAction::MarkBootHealthy => {
-                    if scope.boot_health.on_mark_boot_healthy(failed, manager) {
+                    let _ = scope.boot_health.on_mark_boot_healthy(failed, manager, || {
                         ensure_dir_mode("/run/os", 0o755);
-                        let _ = fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n");
-                    }
+                        fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n")
+                    });
                 }
                 ManagerAction::CloseCleanRoot { reboot } => {
                     if scope.is_system {
@@ -2994,6 +3360,10 @@ mod runtime {
             if manager.is_shutdown_complete() {
                 return Ok(());
             }
+            let _ = scope.boot_health.retry_publish_if_pending(&failed, &manager, || {
+                ensure_dir_mode("/run/os", 0o755);
+                fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n")
+            });
 
             // 6. Bound both accept work and total I/O, including repeated EINTR.
             for _ in 0..ACCEPTS_PER_TICK {
@@ -3244,9 +3614,13 @@ mod runtime {
             &local_fstab_res,
             os_posix::batch,
         );
-        // Do NOT eagerly create or chown/chmod `/var/lib/os/services` on boot (`B-04`):
-        // `read_enabled_overrides` treats `ENOENT` as empty and `write_enabled_file` creates it
-        // lazily on `enable`/`disable`, leaving unmodified `ForkOnBusy` `@var` forks 100% clean.
+        // `B-04` / `R5-H11`: Do NOT eagerly create `/var/lib/os/services` on boot so unmodified
+        // `ForkOnBusy` `@var` forks remain 100% clean (`ENOENT` => zero writes). If the directory
+        // ALREADY exists, reject symlinks/unsafe ancestors and repair ownership/mode to `0:0 0o755`
+        // ONLY when it differs (`set_system_dir_0755` skips writes when already `0:0 0o755`).
+        if let Err(e) = repair_existing_system_enabled_dir(Path::new(SYSTEM_ENABLED_DIR)) {
+            eprintln!("init: {SYSTEM_ENABLED_DIR}: {e}");
+        }
         let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
         let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
 
@@ -5119,28 +5493,56 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             .collect();
         let mut failed_ok = FailedUnits::default();
         let graph = build_system_graph(1000, by_name, &mut failed_ok).unwrap();
-        let manager = ServiceManager::new_system(graph).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        manager.boot_target("multi-user.target").unwrap();
+        for (unit, pid, uid) in [
+            ("mountd.service", 61, 0),
+            ("exportd.service", 62, 998),
+            ("user-session@1000.service", 63, 1000),
+        ] {
+            let _ = manager.tick(0);
+            manager.on_spawned(unit, pid, 0).unwrap();
+            manager
+                .on_notify(PeerCred { pid, uid, gid: uid }, b"READY=1\n", 10)
+                .unwrap();
+        }
+        let actions = manager.tick(20);
+        assert!(actions.contains(&os_services::manager::ManagerAction::MarkBootHealthy));
+        assert!(manager.is_boot_healthy());
 
         let mut gate = BootHealthGate::new(true, true);
+        let mut writes = 0usize;
         assert!(
-            !gate.on_mark_boot_healthy(&failed_ok, &manager),
+            !gate.on_mark_boot_healthy(&failed_ok, &manager, || {
+                writes += 1;
+                Ok(())
+            }),
             "R4-H8: MarkBootHealthy must NOT publish /run/os/boot-healthy while stage2_ext_deferred is true"
         );
+        assert_eq!(writes, 0);
         assert!(!gate.boot_healthy_published);
         assert!(
-            gate.on_deferred_stage2_ext_succeeded(&failed_ok, &manager),
+            gate.on_deferred_stage2_ext_succeeded(&failed_ok, &manager, || {
+                writes += 1;
+                Ok(())
+            }),
             "R4-H8: clearing stage2_ext_deferred after MarkBootHealthy must re-evaluate and publish boot health"
         );
+        assert_eq!(writes, 1);
         assert!(gate.boot_healthy_published);
         assert!(
-            !gate.on_deferred_stage2_ext_succeeded(&failed_ok, &manager),
+            !gate.on_deferred_stage2_ext_succeeded(&failed_ok, &manager, || {
+                writes += 1;
+                Ok(())
+            }),
             "subsequent re-evaluation must not double-publish"
         );
+        assert_eq!(writes, 1);
 
         // When deferred Stage 2 merge fails, mandatory failure blocks boot health permanently.
         let mut failed_ext = FailedUnits::default();
         let mut gate_fail = BootHealthGate::new(true, true);
-        assert!(!gate_fail.on_mark_boot_healthy(&failed_ext, &manager));
+        assert!(!gate_fail.on_mark_boot_healthy(&failed_ext, &manager, || Ok(())));
         failed_ext.record_mandatory_boot_failure(
             "stage2-extensions.service",
             "deferred _netdev /var extension verification failed".into(),
@@ -5150,5 +5552,315 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             !gate_fail.permits_publish(&failed_ext, &manager),
             "mandatory deferred stage2-extensions failure must continue blocking boot health"
         );
+    }
+
+    #[test]
+    fn r5_h11_boot_repair_existing_system_enabled_dir_and_read_validation() {
+        use abi::Call;
+
+        let mk_stat = |uid: u32, gid: u32, mode: u32| abi::Stat {
+            mode,
+            uid,
+            gid,
+            ..abi::Stat::default()
+        };
+        let ok_stat = |uid: u32, gid: u32, mode: u32| {
+            abi::Return::Ok(serde_json::to_value(mk_stat(uid, gid, mode)).unwrap())
+        };
+        let enoent = || abi::Return::Err(abi::Error::new(Errno::ENOENT));
+
+        // 1. Clean absent `@var` fork (`/var` exists `0:0 0o755`, `/var/lib` is `ENOENT`):
+        //    ZERO mutating syscalls — ONLY read-only `Lstat`!
+        let mut absent_calls = Vec::new();
+        repair_existing_system_enabled_dir_with_batch(SYSTEM_ENABLED_DIR, |batch| {
+            absent_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { path } if path == "/var" => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFDIR | 0o755)],
+                }),
+                Call::Lstat { path } if path == "/var/lib" => Ok(abi::Results {
+                    results: vec![enoent()],
+                }),
+                other => panic!("unexpected call on clean absent fork: {other:?}"),
+            }
+        })
+        .expect("clean absent fork must succeed with zero writes");
+        assert!(
+            absent_calls
+                .iter()
+                .all(|c| matches!(c, Call::Lstat { .. })),
+            "R5-H11 / B-04: absent /var/lib/os/services must emit ZERO mutating syscalls: {absent_calls:?}"
+        );
+
+        // 2. Clean existing `/var/lib/os/services` (`0:0 0o755`): ZERO mutating syscalls!
+        let mut clean_existing_calls = Vec::new();
+        repair_existing_system_enabled_dir_with_batch(SYSTEM_ENABLED_DIR, |batch| {
+            clean_existing_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFDIR | 0o755)],
+                }),
+                other => panic!("unexpected mutating call on already-safe 0:0 0o755 dir: {other:?}"),
+            }
+        })
+        .expect("already-safe existing dir must succeed with zero writes");
+        assert!(
+            clean_existing_calls
+                .iter()
+                .all(|c| matches!(c, Call::Lstat { .. })),
+            "already-safe existing dir must emit ONLY Lstat calls"
+        );
+
+        // 3. Unsafe existing `/var/lib/os/services` (`1000:1000 0o777`) MUST be repaired via
+        //    `Chown(0, 0)` + `Chmod(0o755)`!
+        let mut repair_calls = Vec::new();
+        repair_existing_system_enabled_dir_with_batch(SYSTEM_ENABLED_DIR, |batch| {
+            repair_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { path } if path == SYSTEM_ENABLED_DIR => Ok(abi::Results {
+                    results: vec![ok_stat(1000, 1000, abi::S_IFDIR | 0o777)],
+                }),
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFDIR | 0o755)],
+                }),
+                _ => Ok(abi::Results {
+                    results: batch
+                        .iter()
+                        .map(|_| abi::Return::Ok(serde_json::Value::Null))
+                        .collect(),
+                }),
+            }
+        })
+        .expect("unsafe existing /var/lib/os/services must be repaired to 0:0 0o755");
+        assert!(
+            repair_calls.iter().any(|c| matches!(
+                c,
+                Call::Chown {
+                    path,
+                    uid: Some(0),
+                    gid: Some(0),
+                    nofollow: true
+                } if path == SYSTEM_ENABLED_DIR
+            )),
+            "must chown unsafe /var/lib/os/services to 0:0: {repair_calls:?}"
+        );
+        assert!(
+            repair_calls.iter().any(|c| matches!(
+                c,
+                Call::Chmod { path, mode: 0o755 } if path == SYSTEM_ENABLED_DIR
+            )),
+            "must chmod unsafe /var/lib/os/services to 0o755: {repair_calls:?}"
+        );
+
+        // 4. Symlink at `/var/lib/os/services` MUST be rejected with ZERO mutating syscalls!
+        let mut sym_calls = Vec::new();
+        let sym_err = repair_existing_system_enabled_dir_with_batch(SYSTEM_ENABLED_DIR, |batch| {
+            sym_calls.extend(batch.iter().cloned());
+            match &batch[0] {
+                Call::Lstat { path } if path == SYSTEM_ENABLED_DIR => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFLNK | 0o777)],
+                }),
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFDIR | 0o755)],
+                }),
+                other => panic!("must not mutate symlink: {other:?}"),
+            }
+        })
+        .expect_err("symlinked /var/lib/os/services must be rejected");
+        assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(sym_calls.iter().all(|c| matches!(c, Call::Lstat { .. })));
+
+        // 5. `read_enabled_overrides_for_system_with_batch`:
+        //    verify BOTH `/var/lib/os/services` AND `.enabled.json` reject symlinks, non-root
+        //    ownership (`uid != 0`), and group/world-writable modes (`mode & 0o022 != 0`), while
+        //    clean absent fork returns empty with ZERO writes and clean `0:0 0o755` + `0:0 0o644`
+        //    loads overrides!
+        let dir = test_dir("r5-h11-system-enabled");
+        let real_file = dir.join(".enabled.json");
+        fs::write(&real_file, b"{\"netd.service\": false}\n").unwrap();
+        let file_str = real_file.to_str().unwrap().to_string();
+        let parent_str = dir.to_str().unwrap().to_string();
+
+        // 5a. Clean absent fork -> Ok(empty) with ONLY Lstat!
+        let mut read_absent_calls = Vec::new();
+        let empty = read_enabled_overrides_for_system_with_batch(&real_file, |batch| {
+            read_absent_calls.extend(batch.iter().cloned());
+            Ok(abi::Results {
+                results: vec![enoent()],
+            })
+        })
+        .expect("absent system enabled path must return empty map");
+        assert!(empty.is_empty());
+        assert!(
+            read_absent_calls
+                .iter()
+                .all(|c| matches!(c, Call::Lstat { .. }))
+        );
+
+        // 5b. Clean root-owned non-group/world-writable dir + file -> loads overrides!
+        let loaded = read_enabled_overrides_for_system_with_batch(&real_file, |batch| {
+            match &batch[0] {
+                Call::Lstat { path } if path == &file_str => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFREG | 0o644)],
+                }),
+                Call::Lstat { .. } => Ok(abi::Results {
+                    results: vec![ok_stat(0, 0, abi::S_IFDIR | 0o755)],
+                }),
+                other => panic!("unexpected call: {other:?}"),
+            }
+        })
+        .expect("safe root-owned 0755 dir + 0644 file must load");
+        assert_eq!(loaded.get("netd.service"), Some(&false));
+
+        // 5c. Every tampered variant (dir symlink, dir non-root, dir group/world writable,
+        //     file symlink, file non-root, file group/world writable) MUST be rejected!
+        let bad_cases: &[(&str, u32, u32, u32, u32)] = &[
+            ("dir-symlink", 0, abi::S_IFLNK | 0o777, 0, abi::S_IFREG | 0o644),
+            ("dir-non-root", 1000, abi::S_IFDIR | 0o755, 0, abi::S_IFREG | 0o644),
+            ("dir-group-writable", 0, abi::S_IFDIR | 0o775, 0, abi::S_IFREG | 0o644),
+            ("dir-world-writable", 0, abi::S_IFDIR | 0o757, 0, abi::S_IFREG | 0o644),
+            ("file-symlink", 0, abi::S_IFDIR | 0o755, 0, abi::S_IFLNK | 0o777),
+            ("file-non-root", 0, abi::S_IFDIR | 0o755, 1000, abi::S_IFREG | 0o644),
+            ("file-group-writable", 0, abi::S_IFDIR | 0o755, 0, abi::S_IFREG | 0o664),
+            ("file-world-writable", 0, abi::S_IFDIR | 0o755, 0, abi::S_IFREG | 0o646),
+        ];
+        for &(label, dir_uid, dir_mode, file_uid, file_mode) in bad_cases {
+            let err = read_enabled_overrides_for_system_with_batch(&real_file, |batch| {
+                match &batch[0] {
+                    Call::Lstat { path } if path == &file_str => Ok(abi::Results {
+                        results: vec![ok_stat(file_uid, 0, file_mode)],
+                    }),
+                    Call::Lstat { path } if path == &parent_str => Ok(abi::Results {
+                        results: vec![ok_stat(dir_uid, 0, dir_mode)],
+                    }),
+                    Call::Lstat { .. } => Ok(abi::Results {
+                        results: vec![ok_stat(0, 0, abi::S_IFDIR | 0o755)],
+                    }),
+                    other => panic!("unexpected call for {label}: {other:?}"),
+                }
+            })
+            .expect_err(&format!("R5-H11: tampered case '{label}' must be rejected"));
+            assert!(
+                err.contains("must be"),
+                "unexpected error for {label}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_m18_and_r5_l8_boot_health_rechecks_live_units_and_latches_only_after_write_ok() {
+        let mut by_name: BTreeMap<_, _> = default_system_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let mut req_svc = by_name["mountd.service"].clone();
+        req_svc.name = "auditd.service".into();
+        req_svc.wanted_by = vec!["multi-user.target".into()];
+        req_svc.failure_policy = os_services::unit::FailurePolicy::Required;
+        req_svc.restart = os_services::unit::RestartPolicy::OnFailure {
+            max_attempts: 3,
+            backoff_ms: 100,
+        };
+        by_name.insert(req_svc.name.clone(), req_svc);
+
+        let mut failed = FailedUnits::default();
+        let graph = build_system_graph(1000, by_name, &mut failed).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        manager.boot_target("multi-user.target").unwrap();
+
+        for (unit, pid, uid) in [
+            ("mountd.service", 71, 0),
+            ("exportd.service", 72, 998),
+            ("user-session@1000.service", 73, 1000),
+            ("auditd.service", 74, 0),
+        ] {
+            let _ = manager.tick(0);
+            manager.on_spawned(unit, pid, 0).unwrap();
+            manager
+                .on_notify(PeerCred { pid, uid, gid: uid }, b"READY=1\n", 10)
+                .unwrap();
+        }
+        let actions = manager.tick(20);
+        assert!(actions.contains(&os_services::manager::ManagerAction::MarkBootHealthy));
+        assert!(manager.is_boot_healthy());
+
+        // 1. MarkBootHealthy fires while `_netdev` Stage 2 extension merge is still deferred.
+        let mut gate = BootHealthGate::new(true, true);
+        assert!(!gate.on_mark_boot_healthy(&failed, &manager, || Ok(())));
+        assert!(!gate.boot_healthy_published);
+
+        // 2. R5-M18: Before deferred Stage 2 merge finishes, required `auditd.service` crashes!
+        //    `manager.is_boot_healthy()` MUST immediately flip to `false`, and
+        //    `on_deferred_stage2_ext_succeeded` MUST refuse to publish `/run/os/boot-healthy`!
+        let _ = manager.on_exited(74, 1, 30);
+        assert!(
+            !manager.is_boot_healthy(),
+            "R5-M18: is_boot_healthy must reflect live required unit state, not historical latch"
+        );
+        assert!(
+            !gate.on_deferred_stage2_ext_succeeded(&failed, &manager, || {
+                panic!("R5-M18: must NOT publish boot-healthy while required unit is down")
+            }),
+            "R5-M18: deferred Stage 2 completion must NOT publish while required unit is not Active"
+        );
+        assert!(!gate.boot_healthy_published);
+
+        // 3. Once `auditd.service` restarts and reaches `Active` again, `is_boot_healthy()` is
+        //    true again, AND R5-L8: a transient write error MUST NOT latch `boot_healthy_published`!
+        let _ = manager.tick(200);
+        manager.on_spawned("auditd.service", 75, 200).unwrap();
+        manager
+            .on_notify(
+                PeerCred {
+                    pid: 75,
+                    uid: 0,
+                    gid: 0,
+                },
+                b"READY=1\n",
+                210,
+            )
+            .unwrap();
+        let _ = manager.tick(220);
+        assert!(manager.is_boot_healthy());
+
+        let mut attempts = 0usize;
+        assert!(
+            !gate.retry_publish_if_pending(&failed, &manager, || {
+                attempts += 1;
+                Err(io::Error::other("injected transient ENOSPC"))
+            }),
+            "R5-L8: failed fs::write must return false"
+        );
+        assert_eq!(attempts, 1);
+        assert!(
+            !gate.boot_healthy_published,
+            "R5-L8: boot_healthy_published MUST stay false when fs::write fails"
+        );
+
+        // 4. Subsequent retry succeeds and latches `boot_healthy_published = true`!
+        assert!(
+            gate.retry_publish_if_pending(&failed, &manager, || {
+                attempts += 1;
+                Ok(())
+            }),
+            "R5-L8: retry after transient write error must publish boot health"
+        );
+        assert_eq!(attempts, 2);
+        assert!(gate.boot_healthy_published);
+        assert!(
+            !gate.retry_publish_if_pending(&failed, &manager, || {
+                panic!("must not write again after latched Ok(())")
+            })
+        );
+
+        // 5. Direct (non-deferred) `on_mark_boot_healthy` also must NOT latch on write error!
+        let mut gate_direct = BootHealthGate::new(true, false);
+        assert!(!gate_direct.on_mark_boot_healthy(&failed, &manager, || {
+            Err(io::Error::other("transient write error"))
+        }));
+        assert!(!gate_direct.boot_healthy_published);
+        assert!(gate_direct.retry_publish_if_pending(&failed, &manager, || Ok(())));
+        assert!(gate_direct.boot_healthy_published);
     }
 }
