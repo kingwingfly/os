@@ -10,25 +10,30 @@ use crate::service::{self, ServiceCommand};
 use crate::sysext::{ExtCtlBackend, OsExtCtlBackend};
 use crate::systemd_creds::write_file_atomic_mode;
 use abi::boot::{
-    BlsEntry, BlsEntrySource, compare_vpick_version, default_uki_descriptor, format_bls_entry,
-    format_loader_conf, parse_bls_entry_with_source, parse_loader_conf, sort_bls_entries,
-    valid_bls_entry_id, valid_ext_selector_slug, valid_vpick_version,
+    BOOT_DEFAULT_KERNEL_PATH, BlsEntry, BlsEntrySource, WasmKernelDescriptor, compare_vpick_version,
+    format_bls_entry, format_loader_conf, parse_bls_entry_with_source, parse_loader_conf,
+    parse_root_target_from_cmdline, sort_bls_entries, valid_bls_entry_id,
+    valid_ext_selector_slug, valid_vpick_version,
 };
 use abi::boot_ctl::{
     BootAttemptStatus, BootRegisterTriesReq, BootSoftRebootCheckReq, BootSoftRebootPrepareReq,
     BootStatusResp, BootSyncSecurityStateReq, DEFAULT_BOOT_TRIES, SecurityStateRecord,
 };
+use abi::contract::{WriterModel, cowfs_ioctl};
 use abi::ext_ctl::{ExtRefreshReq, ExtensionClass, parse_vpick_filename};
 use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
+use abi::volume::{BlkInfoResp, CowfsReceiveReq, CowfsReceiveResp, CowfsSendReq, CowfsSendResp};
 use abi::{Call, Errno};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
-use cowfs::archive_pack::SliceArchiveReader;
+use cowfs::archive_pack::{ArchiveHeadStore, SliceArchiveReader};
 use cowfs::fsck::verify_archive_file;
 use cowfs::oci_client::{
-    CatalogDdiManifestV4, CatalogScope, DdiKind, DualSignatureV4, SignedColdRootDelegationV4,
-    Trust, verify_catalog_ddi_v4, verify_official_catalog_ddi_v4,
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CatalogDdiManifestV4, CatalogScope, DdiKind, Detached,
+    DualSignatureV4, SIGNATURE_VERSION, SIGNING_DOMAIN_CATALOG_DDI_V4,
+    SignedColdRootDelegationV4, Trust, verify_catalog_ddi_v4, verify_official_catalog_ddi_v4,
 };
+use cowfs::send_recv::{VecSink, send_snapshot};
 use pqc_auth::publisher_key::{publisher_dsa_kid_hex, publisher_slh_kid_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,6 +53,10 @@ pub const DEFAULT_PUBLISHER_PINS_PATH: &str = "/etc/os-trust/publisher-pins.json
 pub const DEFAULT_OFFLINE_METADATA_TTL_SECS: u64 = 86_400;
 pub const MAX_ALLOWED_CLOCK_SKEW_SECS: u64 = 300;
 const DEFAULT_VACUUM_KEEP: usize = 2;
+const SIGNING_DOMAIN_KERNEL_V4: &str = "os.kernel.v4";
+const OFFICIAL_PUBLISHER_ORG_ID: &str = "official:root";
+const MAX_ARCHIVE_B64_DECODED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_VBLK_SCAN: u32 = 16;
 
 /// Flags that weaken signature, anti-rollback, or offline metadata TTL verification.
 /// Unconditionally refused with exit code 2.
@@ -211,7 +220,7 @@ pub struct FeedDocument {
     pub cached_at: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FeedItem {
     #[serde(default)]
     pub id: Option<String>,
@@ -226,17 +235,39 @@ pub struct FeedItem {
     #[serde(default)]
     pub publisher: Option<String>,
     #[serde(default)]
+    pub publisher_org_id: Option<String>,
+    #[serde(default)]
+    pub publisher_key_id: Option<String>,
+    #[serde(default)]
+    pub key_epoch: Option<u32>,
+    #[serde(default)]
     pub org_id: Option<String>,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub volume_id: Option<String>,
+    #[serde(default)]
+    pub oci_ref: Option<String>,
+    #[serde(default)]
+    pub encryption_mode: Option<String>,
     #[serde(default)]
     pub release_seq: Option<u64>,
     #[serde(default)]
     pub root_digest_sha384: Option<String>,
+    #[serde(default)]
+    pub manifest_sha384: Option<String>,
     #[serde(default)]
     pub revoked_at: Option<Value>,
     #[serde(default)]
     pub manifest_json: Option<Value>,
     #[serde(default)]
     pub signature_json: Option<Value>,
+    #[serde(default)]
+    pub mldsa_sig_b64: Option<String>,
+    #[serde(default)]
+    pub slh_sig_b64: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
     #[serde(default)]
     pub delegation_json: Option<Value>,
     #[serde(default)]
@@ -253,6 +284,14 @@ pub struct FeedItem {
     pub kernel_json: Option<Value>,
     #[serde(default)]
     pub kernel_file: Option<String>,
+    #[serde(default)]
+    pub kernel_sig_json: Option<Value>,
+    #[serde(default)]
+    pub kernel_sig_file: Option<String>,
+    #[serde(default)]
+    pub initramfs_file: Option<String>,
+    #[serde(default)]
+    pub initramfs_sig_file: Option<String>,
     #[serde(default)]
     pub initramfs_sha384: Option<String>,
 }
@@ -296,6 +335,17 @@ pub struct MetadataFreshness {
 
 pub trait SysupdateBackend: BootCtlBackend {
     fn cloud_get(&mut self, path: &str) -> Result<CloudApiIoctlResp, String>;
+    fn download_live_ddi(
+        &mut self,
+        manifest: &CatalogDdiManifestV4,
+        item: &FeedItem,
+    ) -> Result<Vec<u8>, String>;
+    fn materialize_rootfs_volume(
+        &mut self,
+        volume_id: &str,
+        manifest: &CatalogDdiManifestV4,
+        raw_bytes: &[u8],
+    ) -> Result<(), String>;
     fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String>;
     fn trigger_reboot(&mut self) -> Result<(), String>;
     fn trigger_soft_reboot(&mut self) -> Result<(), String>;
@@ -323,6 +373,133 @@ impl OsSysupdateBackend {
             .next()
             .ok_or_else(|| abi::Error::from(Errno::EIO))?
             .into_result()
+    }
+
+    fn open_fd(path: &str, flags: u32, mode: u16) -> Result<u32, String> {
+        let opened = Self::batch_one(Call::Open {
+            path: path.to_owned(),
+            flags,
+            mode,
+            size: None,
+            sha256: None,
+            version: None,
+        })
+        .map_err(|e| format!("open '{path}': {e}"))?;
+        opened["fd"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("open '{path}' returned invalid fd"))
+    }
+
+    fn close_fd(fd: u32) {
+        let _ = Self::batch_one(Call::Close { fd: fd.into() });
+    }
+
+    fn open_local_vblk_for_receive() -> Result<u32, String> {
+        let mut fallback_fd: Option<u32> = None;
+        for idx in 0..MAX_VBLK_SCAN {
+            let path = format!("/dev/vd{idx}");
+            let fd = match Self::open_fd(&path, abi::O_RDWR | abi::O_NOFOLLOW, 0)
+                .or_else(|_| Self::open_fd(&path, abi::O_RDONLY | abi::O_NOFOLLOW, 0))
+            {
+                Ok(fd) => fd,
+                Err(_) => continue,
+            };
+            let info = Self::batch_one(Call::Ioctl {
+                fd: fd.into(),
+                request: cowfs_ioctl::BLK_INFO,
+                arg: Value::Null,
+            })
+            .ok()
+            .and_then(|v| serde_json::from_value::<BlkInfoResp>(v).ok());
+            if let Some(info) = info
+                && info.writer_model == WriterModel::Local
+            {
+                if !info.read_only {
+                    if let Some(prev) = fallback_fd {
+                        Self::close_fd(prev);
+                    }
+                    return Ok(fd);
+                }
+                if fallback_fd.is_none() {
+                    fallback_fd = Some(fd);
+                    continue;
+                }
+            }
+            Self::close_fd(fd);
+        }
+        fallback_fd.ok_or_else(|| "no local /dev/vdN cowfs device available for rootfs receive".to_owned())
+    }
+
+    fn pull_cowpack_from_mounted_cowfs(
+        source: &str,
+        mount_opts: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|e| format!("getrandom pull nonce: {e}"))?;
+        let tag: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let base = if Path::new("/run").is_dir() {
+            PathBuf::from("/run")
+        } else {
+            std::env::temp_dir()
+        };
+        let mnt_dir = base.join(format!("sysupdate-pull-{tag}"));
+        let out_file = base.join(format!("sysupdate-pull-{tag}.raw"));
+        fs::create_dir_all(&mnt_dir)
+            .map_err(|e| format!("mkdir {}: {e}", mnt_dir.display()))?;
+        os_posix::mount(
+            Some(Path::new(source)),
+            &mnt_dir,
+            Some("cowfs"),
+            abi::mount_flags::MS_RDONLY,
+            Some(mount_opts),
+        )
+        .map_err(|e| {
+            let _ = fs::remove_dir(&mnt_dir);
+            format!("mount -t cowfs '{source}' ({mount_opts}): {e}")
+        })?;
+
+        let export_res = (|| -> Result<Vec<u8>, String> {
+            let mnt_fd = Self::open_fd(
+                &mnt_dir.to_string_lossy(),
+                abi::O_RDONLY | abi::O_DIRECTORY,
+                0,
+            )?;
+            let out_fd = match Self::open_fd(
+                &out_file.to_string_lossy(),
+                abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                0o600,
+            ) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    Self::close_fd(mnt_fd);
+                    return Err(e);
+                }
+            };
+            let send_req = CowfsSendReq {
+                snapshot: "@".to_owned(),
+                parent: None,
+                stream_fd: out_fd,
+                archive: true,
+            };
+            let arg = serde_json::to_value(send_req).map_err(|e| e.to_string())?;
+            let ioctl_res = Self::batch_one(Call::Ioctl {
+                fd: mnt_fd.into(),
+                request: cowfs_ioctl::COWFS_IOC_SEND,
+                arg,
+            });
+            Self::close_fd(out_fd);
+            Self::close_fd(mnt_fd);
+            let val = ioctl_res.map_err(|e| format!("COWFS_IOC_SEND --archive '{source}': {e}"))?;
+            let _resp: CowfsSendResp = serde_json::from_value(val)
+                .map_err(|e| format!("invalid COWFS_IOC_SEND reply: {e}"))?;
+            fs::read(&out_file).map_err(|e| format!("read pulled archive {}: {e}", out_file.display()))
+        })();
+
+        let _ = os_posix::umount(&mnt_dir);
+        let _ = fs::remove_dir(&mnt_dir);
+        let _ = fs::remove_file(&out_file);
+        export_res
     }
 }
 
@@ -395,6 +572,166 @@ impl SysupdateBackend for OsSysupdateBackend {
         let _ = Self::batch_one(Call::Close { fd: fd.into() });
         let raw = res.map_err(|e| format!("cloud-ctl GET {path}: {e}"))?;
         serde_json::from_value(raw).map_err(|e| format!("invalid cloud-ctl reply: {e}"))
+    }
+
+    fn download_live_ddi(
+        &mut self,
+        manifest: &CatalogDdiManifestV4,
+        item: &FeedItem,
+    ) -> Result<Vec<u8>, String> {
+        let is_public = manifest.scope == CatalogScope::OfficialPublic;
+        let tenant = manifest.tenant.as_deref().or(item.tenant.as_deref());
+        let volume_id = manifest.volume_id.as_deref().or(item.volume_id.as_deref());
+        let oci_ref = manifest
+            .oci_ref
+            .as_deref()
+            .or(item.oci_ref.as_deref())
+            .filter(|r| !r.is_empty() && !r.starts_with("ddi:"));
+
+        if let (Some(t), Some(v)) = (tenant, volume_id) {
+            if !abi::cluster_state::valid_tenant_name(t) {
+                return Err(format!("invalid remote catalog tenant '{t}'"));
+            }
+            if !abi::auth_v2::valid_id(v) {
+                return Err(format!("invalid remote catalog volume_id '{v}'"));
+            }
+            let source = format!("remote:volume:{v}");
+            let mut opts = format!("ro,tenant={t}");
+            if is_public {
+                opts.push_str(",public_unencrypted");
+            }
+            match Self::pull_cowpack_from_mounted_cowfs(&source, &opts) {
+                Ok(bytes) => return Ok(bytes),
+                Err(vol_err) => {
+                    if let Some(oref) = oci_ref {
+                        let oci_source = if oref.starts_with("oci:") {
+                            oref.to_owned()
+                        } else {
+                            format!("oci:{oref}")
+                        };
+                        let mut oci_opts = String::from("ro");
+                        if is_public {
+                            oci_opts.push_str(",public_unencrypted");
+                        }
+                        if abi::cluster_state::valid_tenant_name(t) {
+                            oci_opts.push_str(&format!(",tenant={t}"));
+                        }
+                        return Self::pull_cowpack_from_mounted_cowfs(&oci_source, &oci_opts)
+                            .map_err(|oci_err| {
+                                format!(
+                                    "live DDI download failed via volume ({vol_err}) and oci_ref ({oci_err})"
+                                )
+                            });
+                    }
+                    return Err(format!("live DDI volume download failed: {vol_err}"));
+                }
+            }
+        }
+
+        if let Some(oref) = oci_ref {
+            let oci_source = if oref.starts_with("oci:") {
+                oref.to_owned()
+            } else {
+                format!("oci:{oref}")
+            };
+            let mut oci_opts = String::from("ro");
+            if is_public {
+                oci_opts.push_str(",public_unencrypted");
+            }
+            if let Some(t) = tenant
+                && abi::cluster_state::valid_tenant_name(t)
+            {
+                oci_opts.push_str(&format!(",tenant={t}"));
+            }
+            return Self::pull_cowpack_from_mounted_cowfs(&oci_source, &oci_opts)
+                .map_err(|e| format!("live DDI OCI download failed: {e}"));
+        }
+
+        Err(format!(
+            "live catalog item '{}_{}' has neither (tenant, volume_id) nor oci_ref backing to download",
+            manifest.slug, manifest.version
+        ))
+    }
+
+    fn materialize_rootfs_volume(
+        &mut self,
+        volume_id: &str,
+        manifest: &CatalogDdiManifestV4,
+        raw_bytes: &[u8],
+    ) -> Result<(), String> {
+        let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+        let stream_bytes = futures::executor::block_on(async {
+            let (head_store, pack_store) =
+                ArchiveHeadStore::open(reader, volume_id.to_owned())
+                    .await
+                    .map_err(|e| format!("open verified archive for materialization: {e:?}"))?;
+            let head = head_store.synthetic_head();
+            let vol = head_store.volume().clone();
+            let mut sink = VecSink::default();
+            send_snapshot(
+                &head_store,
+                &pack_store,
+                &vol,
+                Some(&head),
+                "@",
+                None,
+                false,
+                &mut sink,
+            )
+            .await
+            .map_err(|e| format!("encode cowfs receive stream: {e:?}"))?;
+            Ok::<Vec<u8>, String>(sink.0)
+        })?;
+
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|e| format!("getrandom receive nonce: {e}"))?;
+        let tag: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let base = if Path::new("/run").is_dir() {
+            PathBuf::from("/run")
+        } else {
+            std::env::temp_dir()
+        };
+        let stream_path = base.join(format!("sysupdate-recv-{tag}.stream"));
+        write_file_atomic_mode(&stream_path, &stream_bytes, 0o600)
+            .map_err(|e| format!("write temp receive stream {}: {e}", stream_path.display()))?;
+
+        let recv_res = (|| -> Result<CowfsReceiveResp, String> {
+            let dev_fd = Self::open_local_vblk_for_receive()?;
+            let in_fd = match Self::open_fd(&stream_path.to_string_lossy(), abi::O_RDONLY, 0) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    Self::close_fd(dev_fd);
+                    return Err(e);
+                }
+            };
+            let req = CowfsReceiveReq {
+                stream_fd: in_fd,
+                snapshot_name: None,
+                target_volume: Some(volume_id.to_owned()),
+            };
+            let arg = serde_json::to_value(req).map_err(|e| e.to_string())?;
+            let ioctl_res = Self::batch_one(Call::Ioctl {
+                fd: dev_fd.into(),
+                request: cowfs_ioctl::COWFS_IOC_RECEIVE,
+                arg,
+            });
+            Self::close_fd(in_fd);
+            Self::close_fd(dev_fd);
+            let val = ioctl_res
+                .map_err(|e| format!("COWFS_IOC_RECEIVE volume:{volume_id}: {e}"))?;
+            serde_json::from_value(val)
+                .map_err(|e| format!("invalid COWFS_IOC_RECEIVE reply: {e}"))
+        })();
+        let _ = fs::remove_file(&stream_path);
+
+        let resp = recv_res?;
+        if resp.root != manifest.root_digest_sha384 {
+            return Err(format!(
+                "materialized rootfs volume '{volume_id}' Merkle root '{}' disagrees with signed manifest '{}'",
+                resp.root, manifest.root_digest_sha384
+            ));
+        }
+        Ok(())
     }
 
     fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String> {
@@ -554,7 +891,13 @@ pub fn parse_args(prog: &str, args: &[String]) -> Result<UpdateAction, (String, 
                 if v == "official" {
                     source = FeedSource::Official;
                 } else if let Some(org) = v.strip_prefix("org:") {
-                    if org.is_empty() || org.contains(['/', '\\', '\0']) {
+                    if org.is_empty()
+                        || org == "."
+                        || org == ".."
+                        || !org
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    {
                         return Err((format!("{prog}: invalid org slug '{org}'"), 2));
                     }
                     source = FeedSource::Org(org.to_owned());
@@ -895,6 +1238,124 @@ fn load_feed_document(
     }
 }
 
+fn normalize_org_id(raw: &str) -> String {
+    if raw.starts_with("org:") {
+        raw.to_owned()
+    } else {
+        format!("org:{raw}")
+    }
+}
+
+fn validate_safe_rel_path(rel: &str, label: &str) -> Result<(), String> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.contains("..")
+        || Path::new(rel).is_absolute()
+        || Path::new(rel)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!("unsafe {label} path '{rel}'"));
+    }
+    Ok(())
+}
+
+fn unwrap_json_companion_value(val: &Value, label: &str) -> Result<Option<Vec<u8>>, String> {
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_bytes().to_vec())),
+        other => serde_json::to_vec(other)
+            .map(Some)
+            .map_err(|e| format!("serialize {label}: {e}")),
+    }
+}
+
+fn build_dual_sig_from_b64_fields(
+    mldsa_sig_b64: &str,
+    slh_sig_b64: &str,
+    dsa_kid_hex: &str,
+    slh_kid_hex: &str,
+) -> DualSignatureV4 {
+    DualSignatureV4 {
+        version: SIGNATURE_VERSION,
+        domain: SIGNING_DOMAIN_CATALOG_DDI_V4.to_owned(),
+        mldsa: Detached {
+            format: "os.signature".into(),
+            version: SIGNATURE_VERSION,
+            alg: ALG_ML_DSA_87.into(),
+            key: dsa_kid_hex.to_owned(),
+            signature: mldsa_sig_b64.to_owned(),
+        },
+        slh: Detached {
+            format: "os.signature".into(),
+            version: SIGNATURE_VERSION,
+            alg: ALG_SLH_DSA_SHA2_256S.into(),
+            key: slh_kid_hex.to_owned(),
+            signature: slh_sig_b64.to_owned(),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct TrustRotationRecordWire {
+    payload_b64: String,
+    signature: Value,
+}
+
+fn apply_trust_rotations(
+    anchor_raw: &[u8],
+    rot_bytes: &[u8],
+) -> Result<(Vec<u8>, Trust), String> {
+    let records: Vec<TrustRotationRecordWire> =
+        if let Ok(arr) = serde_json::from_slice::<Vec<TrustRotationRecordWire>>(rot_bytes) {
+            arr
+        } else if let Ok(single) = serde_json::from_slice::<TrustRotationRecordWire>(rot_bytes) {
+            vec![single]
+        } else {
+            return Err("invalid rotations.json format".to_owned());
+        };
+    if records.is_empty() {
+        return Err("rotations.json contains no trust rotation records".to_owned());
+    }
+    let mut cur_raw = anchor_raw.to_vec();
+    let mut cur_trust =
+        Trust::parse(&cur_raw).map_err(|e| format!("parse base trust anchor: {e}"))?;
+    for (idx, rec) in records.iter().enumerate() {
+        let raw_rot = URL_SAFE_NO_PAD
+            .decode(rec.payload_b64.as_bytes())
+            .map_err(|e| format!("rotation[{idx}] invalid base64url payload_b64: {e}"))?;
+        let raw_sig = serde_json::to_vec(&rec.signature)
+            .map_err(|e| format!("rotation[{idx}] serialize signature: {e}"))?;
+        let (next_raw, next_trust) = Trust::verify_rotation(&cur_raw, &raw_rot, &raw_sig)
+            .map_err(|e| format!("trust rotation[{idx}] verification failed: {e}"))?;
+        cur_raw = next_raw;
+        cur_trust = next_trust;
+    }
+    Ok((cur_raw, cur_trust))
+}
+
+fn fold_host_security_into_trust(
+    trust: &mut Trust,
+    host_sec: &SecurityStateRecord,
+) -> Result<(), String> {
+    if trust.epoch < host_sec.trust_epoch {
+        return Err(format!(
+            "loaded trust epoch {} is behind host out-of-/var SecurityStateRecord trust_epoch {}",
+            trust.epoch, host_sec.trust_epoch
+        ));
+    }
+    trust.revoked.extend(host_sec.revoked_keys.iter().cloned());
+    trust
+        .revoked_delegations
+        .extend(host_sec.revoked_delegations.iter().cloned());
+    trust.min_delegation_revocation_seq = trust
+        .min_delegation_revocation_seq
+        .max(host_sec.min_delegation_revocation_seq);
+    trust.min_release_seq = trust.min_release_seq.max(host_sec.min_release_seq);
+    Ok(())
+}
+
 fn load_publisher_pins(
     opts: &UpdateOptions,
     backend: &mut impl SysupdateBackend,
@@ -910,7 +1371,11 @@ fn load_publisher_pins(
         return parse_pins_json(&bytes);
     }
     if !opts.offline && !matches!(opts.source, FeedSource::Dir(_)) {
-        let reply = backend.cloud_get("/api/cloud/trust/publisher-pins")?;
+        let mut path = "/api/cloud/trust/publisher-pins".to_owned();
+        if let FeedSource::Org(ref slug) = opts.source {
+            path.push_str(&format!("?scope_org={slug}"));
+        }
+        let reply = backend.cloud_get(&path)?;
         if (200..300).contains(&reply.status) {
             let bytes = serde_json::to_vec(&reply.body).map_err(|e| e.to_string())?;
             return parse_pins_json(&bytes);
@@ -936,28 +1401,142 @@ fn pin_is_revoked(pin: &PublisherPinEntry) -> bool {
     matches!(pin.revoked_at, Some(ref v) if !v.is_null())
 }
 
-fn load_pinned_trust(opts: &UpdateOptions, transfer_dir: Option<&Path>) -> Result<Trust, String> {
-    if let Some(ref tp) = opts.trust_path {
-        let bytes = fs::read(tp).map_err(|e| format!("read --trust {}: {e}", tp.display()))?;
-        return Trust::parse(&bytes).map_err(|e| format!("parse trust {}: {e}", tp.display()));
-    }
-    for cand in [
+fn load_pinned_trust(
+    opts: &UpdateOptions,
+    transfer_dir: Option<&Path>,
+    host_sec: &SecurityStateRecord,
+) -> Result<Trust, String> {
+    let default_anchors = [
         PathBuf::from("/etc/os-trust/os.trust.json"),
         PathBuf::from("/etc/os-trust/trust.json"),
-    ] {
-        if cand.is_file() {
-            let bytes = fs::read(&cand).map_err(|e| format!("read {}: {e}", cand.display()))?;
-            return Trust::parse(&bytes).map_err(|e| format!("parse {}: {e}", cand.display()));
+    ];
+    load_pinned_trust_with_anchors(opts, transfer_dir, host_sec, &default_anchors)
+}
+
+fn load_pinned_trust_with_anchors(
+    opts: &UpdateOptions,
+    transfer_dir: Option<&Path>,
+    host_sec: &SecurityStateRecord,
+    default_anchors: &[PathBuf],
+) -> Result<Trust, String> {
+    let anchor_raw: Option<Vec<u8>> = if let Some(ref tp) = opts.trust_path {
+        Some(fs::read(tp).map_err(|e| format!("read --trust {}: {e}", tp.display()))?)
+    } else {
+        let mut found = None;
+        for cand in default_anchors {
+            if cand.is_file() {
+                found = Some(
+                    fs::read(cand).map_err(|e| format!("read {}: {e}", cand.display()))?,
+                );
+                break;
+            }
         }
-    }
-    if let Some(dir) = transfer_dir {
+        found
+    };
+
+    let (mut cur_raw, mut cur_trust) = if let Some(raw) = anchor_raw {
+        let t = Trust::parse(&raw).map_err(|e| format!("parse pinned trust anchor: {e}"))?;
+        let mut raw_cur = raw;
+        let mut trust_cur = t;
+        // If transfer_dir carries a trust.json, accept it ONLY if identical to the anchor,
+        // cryptographically chained via dual-signed `rotations.json` from the anchor, OR
+        // exact SHA-384 match to host out-of-/var `committed_trust_sha384`!
+        if let Some(dir) = transfer_dir {
+            let xfer_trust_path = dir.join("trust.json");
+            if xfer_trust_path.is_file() {
+                let xfer_raw = fs::read(&xfer_trust_path)
+                    .map_err(|e| format!("read {}: {e}", xfer_trust_path.display()))?;
+                let xfer_sha = os_sha256::sha384_hex(&xfer_raw);
+                let cur_sha = os_sha256::sha384_hex(&raw_cur);
+                if xfer_sha != cur_sha {
+                    let rot_path = dir.join("rotations.json");
+                    if rot_path.is_file() {
+                        let rot_bytes = fs::read(&rot_path)
+                            .map_err(|e| format!("read {}: {e}", rot_path.display()))?;
+                        let (rotated_raw, rotated_trust) =
+                            apply_trust_rotations(&raw_cur, &rot_bytes)?;
+                        let rotated_sha = os_sha256::sha384_hex(&rotated_raw);
+                        if rotated_sha != xfer_sha {
+                            return Err(format!(
+                                "transfer_dir/trust.json SHA-384 '{xfer_sha}' does not match verified trust rotation chain output '{rotated_sha}'"
+                            ));
+                        }
+                        raw_cur = rotated_raw;
+                        trust_cur = rotated_trust;
+                    } else if host_sec.committed_trust_sha384.as_deref() == Some(xfer_sha.as_str())
+                    {
+                        let xfer_trust = Trust::parse(&xfer_raw)
+                            .map_err(|e| format!("parse {}: {e}", xfer_trust_path.display()))?;
+                        if xfer_trust.epoch < trust_cur.epoch {
+                            return Err(format!(
+                                "transfer_dir/trust.json epoch {} regresses behind pinned anchor epoch {}",
+                                xfer_trust.epoch, trust_cur.epoch
+                            ));
+                        }
+                        raw_cur = xfer_raw;
+                        trust_cur = xfer_trust;
+                    } else {
+                        return Err(
+                            "refusing unanchored transfer_dir/trust.json (no valid dual-signed rotations.json from pinned anchor and SHA-384 does not match host committed_trust_sha384)"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        (raw_cur, trust_cur)
+    } else if let Some(dir) = transfer_dir {
         let cand = dir.join("trust.json");
-        if cand.is_file() {
-            let bytes = fs::read(&cand).map_err(|e| format!("read {}: {e}", cand.display()))?;
-            return Trust::parse(&bytes).map_err(|e| format!("parse {}: {e}", cand.display()));
+        if !cand.is_file() {
+            return Err(
+                "official_public verification requires --trust <os.trust.json> (or /etc/os-trust/os.trust.json)"
+                    .to_owned(),
+            );
+        }
+        let xfer_raw =
+            fs::read(&cand).map_err(|e| format!("read {}: {e}", cand.display()))?;
+        let xfer_sha = os_sha256::sha384_hex(&xfer_raw);
+        match host_sec.committed_trust_sha384.as_deref() {
+            Some(committed) if committed == xfer_sha => {
+                let t = Trust::parse(&xfer_raw)
+                    .map_err(|e| format!("parse {}: {e}", cand.display()))?;
+                (xfer_raw, t)
+            }
+            Some(committed) => {
+                return Err(format!(
+                    "refusing unanchored transfer_dir/trust.json: SHA-384 '{xfer_sha}' disagrees with host committed_trust_sha384 '{committed}'"
+                ));
+            }
+            None => {
+                return Err(
+                    "refusing unanchored transfer_dir/trust.json without host committed_trust_sha384 or pinned /etc/os-trust/os.trust.json / --trust anchor"
+                        .to_owned(),
+                );
+            }
+        }
+    } else {
+        return Err(
+            "official_public verification requires --trust <os.trust.json> (or /etc/os-trust/os.trust.json)"
+                .to_owned(),
+        );
+    };
+
+    // If host_sec pins an exact committed_trust_sha384 at the same epoch, enforce exact digest parity!
+    if let Some(ref committed) = host_sec.committed_trust_sha384
+        && cur_trust.epoch == host_sec.trust_epoch
+    {
+        let actual_sha = os_sha256::sha384_hex(&cur_raw);
+        if &actual_sha != committed {
+            return Err(format!(
+                "loaded trust SHA-384 '{actual_sha}' at epoch {} disagrees with host committed_trust_sha384 '{committed}'",
+                cur_trust.epoch
+            ));
         }
     }
-    Err("official_public verification requires --trust <os.trust.json> (or /etc/os-trust/os.trust.json)".to_owned())
+
+    fold_host_security_into_trust(&mut cur_trust, host_sec)?;
+    let _ = &mut cur_raw;
+    Ok(cur_trust)
 }
 
 fn resolve_item_companion_bytes(
@@ -966,14 +1545,17 @@ fn resolve_item_companion_bytes(
     default_filename: &str,
     transfer_dir: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
-    if let Some(val) = inline_val {
-        return serde_json::to_vec(val).map_err(|e| format!("serialize {default_filename}: {e}"));
+    if let Some(rel) = file_override {
+        validate_safe_rel_path(rel, "companion")?;
+    }
+    if let Some(val) = inline_val
+        && let Some(bytes) = unwrap_json_companion_value(val, default_filename)?
+    {
+        return Ok(bytes);
     }
     if let Some(dir) = transfer_dir {
         let rel = file_override.unwrap_or(default_filename);
-        if rel.contains("..") || Path::new(rel).is_absolute() {
-            return Err(format!("unsafe companion path '{rel}'"));
-        }
+        validate_safe_rel_path(rel, "companion")?;
         let path = dir.join(rel);
         return fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()));
     }
@@ -982,12 +1564,62 @@ fn resolve_item_companion_bytes(
     ))
 }
 
-fn resolve_item_raw_bytes(
-    item: &FeedItem,
+fn resolve_optional_companion_bytes(
+    inline_val: Option<&Value>,
+    file_override: Option<&str>,
     default_filename: &str,
     transfer_dir: Option<&Path>,
+    label: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(rel) = file_override {
+        validate_safe_rel_path(rel, label)?;
+    }
+    if let Some(val) = inline_val
+        && let Some(bytes) = unwrap_json_companion_value(val, label)?
+    {
+        return Ok(Some(bytes));
+    }
+    if let Some(dir) = transfer_dir {
+        if let Some(rel) = file_override {
+            let path = dir.join(rel);
+            return fs::read(&path)
+                .map(Some)
+                .map_err(|e| format!("read {}: {e}", path.display()));
+        }
+        validate_safe_rel_path(default_filename, label)?;
+        let path = dir.join(default_filename);
+        if path.is_file() {
+            return fs::read(&path)
+                .map(Some)
+                .map_err(|e| format!("read {}: {e}", path.display()));
+        }
+    } else if file_override.is_some() {
+        return Err(format!(
+            "{label} requires --transfer-dir when referencing a local file"
+        ));
+    }
+    Ok(None)
+}
+
+fn resolve_item_raw_bytes(
+    item: &FeedItem,
+    manifest: &CatalogDdiManifestV4,
+    default_filename: &str,
+    transfer_dir: Option<&Path>,
+    backend: &mut impl SysupdateBackend,
 ) -> Result<Vec<u8>, String> {
+    if let Some(rel) = item.raw_file.as_deref() {
+        validate_safe_rel_path(rel, "raw archive")?;
+    }
     if let Some(ref b64) = item.archive_b64 {
+        let max_b64_len = MAX_ARCHIVE_B64_DECODED_BYTES
+            .div_ceil(3)
+            .saturating_mul(4);
+        if b64.len() > max_b64_len {
+            return Err(format!(
+                "archive_b64 for {default_filename} exceeds maximum size ({MAX_ARCHIVE_B64_DECODED_BYTES} bytes)"
+            ));
+        }
         return BASE64_STD
             .decode(b64.as_bytes())
             .or_else(|_| URL_SAFE_NO_PAD.decode(b64.as_bytes()))
@@ -995,15 +1627,22 @@ fn resolve_item_raw_bytes(
     }
     if let Some(dir) = transfer_dir {
         let rel = item.raw_file.as_deref().unwrap_or(default_filename);
-        if rel.contains("..") || Path::new(rel).is_absolute() {
-            return Err(format!("unsafe raw archive path '{rel}'"));
-        }
+        validate_safe_rel_path(rel, "raw archive")?;
         let path = dir.join(rel);
         return fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()));
     }
-    Err(format!(
-        "no archive payload available for '{default_filename}' (supply --transfer-dir or inline archive_b64)"
-    ))
+    backend.download_live_ddi(manifest, item)
+}
+
+struct VerifiedKernelPayload {
+    kernel_bytes: Vec<u8>,
+    sig_bytes: Vec<u8>,
+    descriptor: WasmKernelDescriptor,
+}
+
+struct VerifiedInitramfsPayload {
+    bytes: Vec<u8>,
+    sig_bytes: Option<Vec<u8>>,
 }
 
 struct VerifiedCandidate {
@@ -1012,8 +1651,13 @@ struct VerifiedCandidate {
     sig_bytes: Vec<u8>,
     delegation_bytes: Option<Vec<u8>>,
     raw_bytes: Vec<u8>,
-    kernel_json: Option<Vec<u8>>,
-    initramfs_sha384: Option<String>,
+    verified_kernel: Option<VerifiedKernelPayload>,
+    verified_initramfs: Option<VerifiedInitramfsPayload>,
+}
+
+enum VerifiedSignerMaterial {
+    Official(Trust),
+    Pinned { dsa_pk: Vec<u8>, slh_pk: Vec<u8> },
 }
 
 fn verify_candidate_item(
@@ -1047,17 +1691,27 @@ fn verify_candidate_item(
         ));
     }
 
+    // Fail-closed relative path safety checks on ALL optional file references up front.
+    for (opt_rel, label) in [
+        (item.raw_file.as_deref(), "raw_file"),
+        (item.manifest_file.as_deref(), "manifest_file"),
+        (item.sig_file.as_deref(), "sig_file"),
+        (item.delegation_file.as_deref(), "delegation_file"),
+        (item.kernel_file.as_deref(), "kernel_file"),
+        (item.kernel_sig_file.as_deref(), "kernel_sig_file"),
+        (item.initramfs_file.as_deref(), "initramfs_file"),
+        (item.initramfs_sig_file.as_deref(), "initramfs_sig_file"),
+    ] {
+        if let Some(rel) = opt_rel {
+            validate_safe_rel_path(rel, label)?;
+        }
+    }
+
     let stem = format!("{}_{}", item.slug, item.version);
     let manifest_bytes = resolve_item_companion_bytes(
         item.manifest_json.as_ref(),
         item.manifest_file.as_deref(),
         &format!("{stem}.manifest.json"),
-        transfer_dir,
-    )?;
-    let sig_bytes = resolve_item_companion_bytes(
-        item.signature_json.as_ref(),
-        item.sig_file.as_deref(),
-        &format!("{stem}.sig.json"),
         transfer_dir,
     )?;
 
@@ -1089,21 +1743,142 @@ fn verify_candidate_item(
             item.release_seq, manifest.release_seq
         ));
     }
-
-    let sig: DualSignatureV4 = serde_json::from_slice(&sig_bytes)
-        .map_err(|e| format!("{stem}: invalid DualSignatureV4: {e}"))?;
-
-    // Check host out-of-/var key revocations before crypto.
-    if host_sec.is_key_revoked(&sig.mldsa.key) || host_sec.is_key_revoked(&sig.slh.key) {
+    if let Some(ref outer_pub) = item.publisher
+        && outer_pub != &manifest.publisher
+    {
         return Err(format!(
-            "{stem}: signing key is revoked in host out-of-/var SecurityStateRecord"
+            "{stem}: outer publisher '{outer_pub}' disagrees with signed manifest '{}'",
+            manifest.publisher
+        ));
+    }
+    if let Some(ref outer_pub_org) = item.publisher_org_id {
+        let expected_pub_org = if manifest.scope == CatalogScope::OfficialPublic {
+            OFFICIAL_PUBLISHER_ORG_ID
+        } else {
+            manifest.publisher.as_str()
+        };
+        if outer_pub_org != expected_pub_org {
+            return Err(format!(
+                "{stem}: outer publisher_org_id '{outer_pub_org}' disagrees with expected '{expected_pub_org}'"
+            ));
+        }
+    }
+    if let Some(ref outer_key_id) = item.publisher_key_id
+        && outer_key_id != &manifest.publisher_key_id
+    {
+        return Err(format!(
+            "{stem}: outer publisher_key_id '{outer_key_id}' disagrees with signed manifest '{}'",
+            manifest.publisher_key_id
+        ));
+    }
+    if let Some(outer_epoch) = item.key_epoch
+        && outer_epoch != manifest.key_epoch
+    {
+        return Err(format!(
+            "{stem}: outer key_epoch {outer_epoch} disagrees with signed manifest {}",
+            manifest.key_epoch
+        ));
+    }
+    if let Some(ref outer_root) = item.root_digest_sha384
+        && outer_root != &manifest.root_digest_sha384
+    {
+        return Err(format!(
+            "{stem}: outer root_digest_sha384 '{outer_root}' disagrees with signed manifest '{}'",
+            manifest.root_digest_sha384
+        ));
+    }
+    if let Some(ref outer_msha) = item.manifest_sha384 {
+        let actual_msha = os_sha256::sha384_hex(&manifest_bytes);
+        if outer_msha != &actual_msha {
+            return Err(format!(
+                "{stem}: outer manifest_sha384 '{outer_msha}' disagrees with manifest digest '{actual_msha}'"
+            ));
+        }
+    }
+    if let Some(ref outer_tenant) = item.tenant
+        && manifest.tenant.as_deref() != Some(outer_tenant.as_str())
+    {
+        return Err(format!(
+            "{stem}: outer tenant '{outer_tenant}' disagrees with signed manifest {:?}",
+            manifest.tenant
+        ));
+    }
+    if let Some(ref outer_vol) = item.volume_id
+        && manifest.volume_id.as_deref() != Some(outer_vol.as_str())
+    {
+        return Err(format!(
+            "{stem}: outer volume_id '{outer_vol}' disagrees with signed manifest {:?}",
+            manifest.volume_id
+        ));
+    }
+    if let Some(ref outer_oci) = item.oci_ref
+        && manifest.oci_ref.as_deref() != Some(outer_oci.as_str())
+    {
+        return Err(format!(
+            "{stem}: outer oci_ref '{outer_oci}' disagrees with signed manifest {:?}",
+            manifest.oci_ref
         ));
     }
 
+    // Enforce FeedSource <-> scope/org binding (H4):
+    // - `--source official` MUST only accept `official_public` manifests.
+    // - `--source org:<slug>` MUST reject `official_public` and match `manifest.publisher`!
+    match &opts.source {
+        FeedSource::Official => {
+            if manifest.scope != CatalogScope::OfficialPublic {
+                return Err(format!(
+                    "{stem}: --source official refuses non-official scope '{}'",
+                    manifest.scope.as_str()
+                ));
+            }
+        }
+        FeedSource::Org(slug) => {
+            if manifest.scope == CatalogScope::OfficialPublic {
+                return Err(format!(
+                    "{stem}: --source org:{slug} refuses official_public item"
+                ));
+            }
+            let want_org = normalize_org_id(slug);
+            if normalize_org_id(&manifest.publisher) != want_org {
+                return Err(format!(
+                    "{stem}: --source org:{slug} disagrees with signed manifest.publisher '{}'",
+                    manifest.publisher
+                ));
+            }
+        }
+        FeedSource::Dir(_) => {}
+    }
+
+    // Resolve explicit `signature_json` / `sig_file` if provided; otherwise fall back to
+    // live Worker catalog `mldsa_sig_b64` + `slh_sig_b64` fields (B1).
+    let explicit_sig_opt: Option<(DualSignatureV4, Vec<u8>)> = if let Some(sig_bytes) =
+        resolve_optional_companion_bytes(
+            item.signature_json.as_ref(),
+            item.sig_file.as_deref(),
+            &format!("{stem}.sig.json"),
+            transfer_dir,
+            "sig_file",
+        )? {
+        let parsed: DualSignatureV4 = serde_json::from_slice(&sig_bytes)
+            .map_err(|e| format!("{stem}: invalid DualSignatureV4: {e}"))?;
+        if host_sec.is_key_revoked(&parsed.mldsa.key) || host_sec.is_key_revoked(&parsed.slh.key) {
+            return Err(format!(
+                "{stem}: signing key is revoked in host out-of-/var SecurityStateRecord"
+            ));
+        }
+        Some((parsed, sig_bytes))
+    } else {
+        None
+    };
+
     let effective_floor = host_sec.min_release_seq.max(feed_min_release_seq);
-    let delegation_bytes: Option<Vec<u8>> = match manifest.scope {
+    let (sig_bytes, delegation_bytes, signer_material): (
+        Vec<u8>,
+        Option<Vec<u8>>,
+        VerifiedSignerMaterial,
+    ) = match manifest.scope {
         CatalogScope::OfficialPublic => {
-            let trust = load_pinned_trust(opts, transfer_dir)?;
+            let trust = load_pinned_trust(opts, transfer_dir, host_sec)?;
             let del_bytes = resolve_item_companion_bytes(
                 item.delegation_json.as_ref(),
                 item.delegation_file.as_deref(),
@@ -1112,18 +1887,74 @@ fn verify_candidate_item(
             )?;
             let del: SignedColdRootDelegationV4 = serde_json::from_slice(&del_bytes)
                 .map_err(|e| format!("{stem}: invalid SignedColdRootDelegationV4: {e}"))?;
+            if let Some(ref outer_del_id) = item.delegation_id
+                && outer_del_id != &del.delegation.delegation_id
+            {
+                return Err(format!(
+                    "{stem}: outer delegation_id '{outer_del_id}' disagrees with signed delegation '{}'",
+                    del.delegation.delegation_id
+                ));
+            }
             if host_sec.is_delegation_revoked(&del.delegation.delegation_id) {
                 return Err(format!(
                     "{stem}: delegation '{}' is revoked in host out-of-/var SecurityStateRecord",
                     del.delegation.delegation_id
                 ));
             }
+            // H5: Check out-of-/var revocations on BOTH cold-root keys (`del.signature.*`)
+            // and delegated publisher keys (`del.delegation.{dsa,slh}_kid_hex`).
+            if host_sec.is_key_revoked(&del.signature.mldsa.key)
+                || host_sec.is_key_revoked(&del.signature.slh.key)
+            {
+                return Err(format!(
+                    "{stem}: cold-root key signing delegation '{}' is revoked in host out-of-/var SecurityStateRecord",
+                    del.delegation.delegation_id
+                ));
+            }
+            if host_sec.is_key_revoked(&del.delegation.dsa_kid_hex)
+                || host_sec.is_key_revoked(&del.delegation.slh_kid_hex)
+            {
+                return Err(format!(
+                    "{stem}: delegated publisher key in '{}' is revoked in host out-of-/var SecurityStateRecord",
+                    del.delegation.delegation_id
+                ));
+            }
+            let (sig, sig_raw) = match explicit_sig_opt {
+                Some(pair) => pair,
+                None => {
+                    let mldsa_b64 = item.mldsa_sig_b64.as_deref().ok_or_else(|| {
+                        format!(
+                            "{stem}: missing DualSignatureV4 (neither signature_json/sig_file nor mldsa_sig_b64 present)"
+                        )
+                    })?;
+                    let slh_b64 = item.slh_sig_b64.as_deref().ok_or_else(|| {
+                        format!(
+                            "{stem}: missing DualSignatureV4 (neither signature_json/sig_file nor slh_sig_b64 present)"
+                        )
+                    })?;
+                    let built = build_dual_sig_from_b64_fields(
+                        mldsa_b64,
+                        slh_b64,
+                        &del.delegation.dsa_kid_hex,
+                        &del.delegation.slh_kid_hex,
+                    );
+                    if host_sec.is_key_revoked(&built.mldsa.key)
+                        || host_sec.is_key_revoked(&built.slh.key)
+                    {
+                        return Err(format!(
+                            "{stem}: signing key is revoked in host out-of-/var SecurityStateRecord"
+                        ));
+                    }
+                    let raw = serde_json::to_vec(&built).map_err(|e| e.to_string())?;
+                    (built, raw)
+                }
+            };
             verify_official_catalog_ddi_v4(&manifest_bytes, &sig, &del, &trust, now_unix_s)
                 .map_err(|e| format!("{stem}: dual PQC official verification failed: {e}"))?;
             trust
                 .check_catalog_release_seq(&manifest, effective_floor)
                 .map_err(|e| format!("{stem}: anti-rollback rejected: {e}"))?;
-            Some(del_bytes)
+            (sig_raw, Some(del_bytes), VerifiedSignerMaterial::Official(trust))
         }
         CatalogScope::Org | CatalogScope::Private => {
             if effective_floor > 0 {
@@ -1136,62 +1967,138 @@ fn verify_candidate_item(
                     }
                 }
             }
+            if let Some(ref outer_org) = item.org_id
+                && outer_org != &manifest.publisher
+                && normalize_org_id(outer_org) != normalize_org_id(&manifest.publisher)
+            {
+                return Err(format!(
+                    "{stem}: outer org_id '{outer_org}' disagrees with signed manifest.publisher '{}'",
+                    manifest.publisher
+                ));
+            }
+            let expected_scope_org: Option<String> = match &opts.source {
+                FeedSource::Org(slug) => Some(normalize_org_id(slug)),
+                _ => item.org_id.as_deref().map(normalize_org_id),
+            };
             let pins = load_publisher_pins(opts, backend)?;
-            let pin = pins
-                .iter()
-                .find(|p| p.publisher_key_id == manifest.publisher_key_id)
-                .ok_or_else(|| {
-                    format!(
-                        "{stem}: publisher_key_id '{}' not found in independent publisher pins",
+            let mut last_err: Option<String> = None;
+            let mut verified: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+
+            for pin in &pins {
+                if pin.publisher_key_id != manifest.publisher_key_id {
+                    continue;
+                }
+                if let (Some(es), Some(ps)) =
+                    (expected_scope_org.as_deref(), pin.scope_org_id.as_deref())
+                    && normalize_org_id(ps) != es
+                {
+                    last_err = Some(format!(
+                        "{stem}: independent publisher pin '{}' scope_org_id '{ps}' disagrees with expected '{es}'",
+                        pin.publisher_key_id
+                    ));
+                    continue;
+                }
+                // H4 (matching importctl.rs:3636-3652): Strictly bind `pin.subject_org_id` to
+                // signed `manifest.publisher` so a pinned key from Org A can NEVER sign for Org B!
+                match pin.subject_org_id.as_deref() {
+                    Some(pin_org) if pin_org == manifest.publisher => {}
+                    Some(pin_org) => {
+                        last_err = Some(format!(
+                            "{stem}: independent publisher pin '{}' is bound to subject_org_id '{pin_org}', not signed manifest.publisher '{}'",
+                            pin.publisher_key_id, manifest.publisher
+                        ));
+                        continue;
+                    }
+                    None => {
+                        last_err = Some(format!(
+                            "{stem}: independent publisher pin '{}' is missing required subject_org_id binding",
+                            pin.publisher_key_id
+                        ));
+                        continue;
+                    }
+                }
+                if pin_is_revoked(pin) {
+                    last_err = Some(format!(
+                        "{stem}: publisher pin '{}' is revoked",
                         manifest.publisher_key_id
+                    ));
+                    continue;
+                }
+                let dsa_pk = URL_SAFE_NO_PAD
+                    .decode(pin.ml_dsa_87_pk_b64.as_bytes())
+                    .or_else(|_| BASE64_STD.decode(pin.ml_dsa_87_pk_b64.as_bytes()))
+                    .map_err(|e| format!("{stem}: invalid pin ml_dsa_87_pk_b64: {e}"))?;
+                let slh_pk = URL_SAFE_NO_PAD
+                    .decode(pin.slh_dsa_sha2_256s_pk_b64.as_bytes())
+                    .or_else(|_| BASE64_STD.decode(pin.slh_dsa_sha2_256s_pk_b64.as_bytes()))
+                    .map_err(|e| format!("{stem}: invalid pin slh_dsa_sha2_256s_pk_b64: {e}"))?;
+                let dsa_kid = publisher_dsa_kid_hex(&dsa_pk);
+                let slh_kid = publisher_slh_kid_hex(&slh_pk);
+                if let Some(ref pinned_dsa_kid) = pin.dsa_kid_hex
+                    && pinned_dsa_kid != &dsa_kid
+                {
+                    return Err(format!("{stem}: pinned dsa_kid_hex mismatch"));
+                }
+                if let Some(ref pinned_slh_kid) = pin.slh_kid_hex
+                    && pinned_slh_kid != &slh_kid
+                {
+                    return Err(format!("{stem}: pinned slh_kid_hex mismatch"));
+                }
+                if host_sec.is_key_revoked(&dsa_kid) || host_sec.is_key_revoked(&slh_kid) {
+                    last_err = Some(format!("{stem}: pinned publisher key is revoked"));
+                    continue;
+                }
+                let (sig, sig_raw) = match &explicit_sig_opt {
+                    Some((s, raw)) => (s.clone(), raw.clone()),
+                    None => {
+                        let mldsa_b64 = item.mldsa_sig_b64.as_deref().ok_or_else(|| {
+                            format!(
+                                "{stem}: missing DualSignatureV4 (neither signature_json/sig_file nor mldsa_sig_b64 present)"
+                            )
+                        })?;
+                        let slh_b64 = item.slh_sig_b64.as_deref().ok_or_else(|| {
+                            format!(
+                                "{stem}: missing DualSignatureV4 (neither signature_json/sig_file nor slh_sig_b64 present)"
+                            )
+                        })?;
+                        let built =
+                            build_dual_sig_from_b64_fields(mldsa_b64, slh_b64, &dsa_kid, &slh_kid);
+                        let raw = serde_json::to_vec(&built).map_err(|e| e.to_string())?;
+                        (built, raw)
+                    }
+                };
+                match verify_catalog_ddi_v4(&manifest_bytes, &sig, &dsa_pk, &slh_pk) {
+                    Ok(_) => {
+                        verified = Some((sig_raw, dsa_pk, slh_pk));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(format!(
+                            "{stem}: dual PQC signature verification failed: {e}"
+                        ));
+                    }
+                }
+            }
+
+            let (sig_raw, dsa_pk, slh_pk) = verified.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    format!(
+                        "{stem}: publisher_key_id '{}' for publisher '{}' not found in independent publisher pins",
+                        manifest.publisher_key_id, manifest.publisher
                     )
-                })?;
-            if pin_is_revoked(pin) {
-                return Err(format!(
-                    "{stem}: publisher pin '{}' is revoked",
-                    manifest.publisher_key_id
-                ));
-            }
-            if let Some(ref want_org) = item.org_id
-                && let Some(ref scope_org) = pin.scope_org_id
-                && scope_org != want_org
-                && pin.subject_org_id.as_deref() != Some(want_org.as_str())
-            {
-                return Err(format!(
-                    "{stem}: publisher pin org scope mismatch ({scope_org} != {want_org})"
-                ));
-            }
-            let dsa_pk = URL_SAFE_NO_PAD
-                .decode(pin.ml_dsa_87_pk_b64.as_bytes())
-                .or_else(|_| BASE64_STD.decode(pin.ml_dsa_87_pk_b64.as_bytes()))
-                .map_err(|e| format!("{stem}: invalid pin ml_dsa_87_pk_b64: {e}"))?;
-            let slh_pk = URL_SAFE_NO_PAD
-                .decode(pin.slh_dsa_sha2_256s_pk_b64.as_bytes())
-                .or_else(|_| BASE64_STD.decode(pin.slh_dsa_sha2_256s_pk_b64.as_bytes()))
-                .map_err(|e| format!("{stem}: invalid pin slh_dsa_sha2_256s_pk_b64: {e}"))?;
-            let dsa_kid = publisher_dsa_kid_hex(&dsa_pk);
-            let slh_kid = publisher_slh_kid_hex(&slh_pk);
-            if let Some(ref pinned_dsa_kid) = pin.dsa_kid_hex
-                && pinned_dsa_kid != &dsa_kid
-            {
-                return Err(format!("{stem}: pinned dsa_kid_hex mismatch"));
-            }
-            if let Some(ref pinned_slh_kid) = pin.slh_kid_hex
-                && pinned_slh_kid != &slh_kid
-            {
-                return Err(format!("{stem}: pinned slh_kid_hex mismatch"));
-            }
-            if host_sec.is_key_revoked(&dsa_kid) || host_sec.is_key_revoked(&slh_kid) {
-                return Err(format!("{stem}: pinned publisher key is revoked"));
-            }
-            verify_catalog_ddi_v4(&manifest_bytes, &sig, &dsa_pk, &slh_pk)
-                .map_err(|e| format!("{stem}: dual PQC signature verification failed: {e}"))?;
-            None
+                })
+            })?;
+            (
+                sig_raw,
+                None,
+                VerifiedSignerMaterial::Pinned { dsa_pk, slh_pk },
+            )
         }
     };
 
     // Verify OSCOWA2 raw archive Merkle root SHA-384 == manifest.root_digest_sha384!
-    let raw_bytes = resolve_item_raw_bytes(item, &format!("{stem}.raw"), transfer_dir)?;
+    let raw_bytes =
+        resolve_item_raw_bytes(item, &manifest, &format!("{stem}.raw"), transfer_dir, backend)?;
     let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.clone())));
     let fsck = futures::executor::block_on(verify_archive_file(reader, &stem))
         .map_err(|e| format!("{stem}: OSCOWA2 archive verification error ({e:?})"))?;
@@ -1208,20 +2115,137 @@ fn verify_candidate_item(
         ));
     }
 
-    let kernel_json = if let Some(ref kj) = item.kernel_json {
-        Some(serde_json::to_vec_pretty(kj).map_err(|e| e.to_string())?)
-    } else if let Some(dir) = transfer_dir {
-        let rel = item
+    // B2: When optional kernel_json / kernel_file is present, enforce path safety AND verify
+    // its mandatory dual PQC signature (`os.kernel.v4`) BEFORE staging to `/boot/`!
+    let kernel_bytes_opt = resolve_optional_companion_bytes(
+        item.kernel_json.as_ref(),
+        item.kernel_file.as_deref(),
+        &format!("{stem}.kernel.json"),
+        transfer_dir,
+        "kernel_file",
+    )?;
+    let verified_kernel = if let Some(kernel_bytes) = kernel_bytes_opt {
+        let descriptor: WasmKernelDescriptor = serde_json::from_slice(&kernel_bytes)
+            .map_err(|e| format!("{stem}: invalid WasmKernelDescriptor JSON: {e}"))?;
+        descriptor
+            .validate()
+            .map_err(|e| format!("{stem}: invalid WasmKernelDescriptor: {e}"))?;
+        let default_ksig = item
             .kernel_file
             .as_deref()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{stem}.kernel.json"));
-        let p = dir.join(&rel);
-        if p.is_file() {
-            Some(fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?)
-        } else {
-            None
+            .map(|rel| format!("{rel}.sig"))
+            .unwrap_or_else(|| format!("{stem}.kernel.sig.json"));
+        let ksig_bytes = resolve_optional_companion_bytes(
+            item.kernel_sig_json.as_ref(),
+            item.kernel_sig_file.as_deref(),
+            &default_ksig,
+            transfer_dir,
+            "kernel_sig_file",
+        )?
+        .or_else(|| {
+            if item.kernel_sig_file.is_none() {
+                resolve_optional_companion_bytes(
+                    None,
+                    None,
+                    &format!("{stem}.kernel.sig.json"),
+                    transfer_dir,
+                    "kernel_sig_file",
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            format!(
+                "{stem}: kernel update missing mandatory dual PQC signature (kernel_sig_json / kernel_sig_file / {default_ksig})"
+            )
+        })?;
+        let ksig: DualSignatureV4 = serde_json::from_slice(&ksig_bytes)
+            .map_err(|e| format!("{stem}: invalid kernel DualSignatureV4: {e}"))?;
+        if host_sec.is_key_revoked(&ksig.mldsa.key) || host_sec.is_key_revoked(&ksig.slh.key) {
+            return Err(format!(
+                "{stem}: kernel signing key is revoked in host out-of-/var SecurityStateRecord"
+            ));
         }
+        match &signer_material {
+            VerifiedSignerMaterial::Official(trust) => {
+                trust
+                    .verify_dual(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes, &ksig_bytes)
+                    .map_err(|e| format!("{stem}: kernel dual PQC verification failed: {e}"))?;
+            }
+            VerifiedSignerMaterial::Pinned { dsa_pk, slh_pk } => {
+                ksig.verify_with_raw_keys(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes, dsa_pk, slh_pk)
+                    .map_err(|e| format!("{stem}: kernel dual PQC verification failed: {e}"))?;
+            }
+        }
+        Some(VerifiedKernelPayload {
+            kernel_bytes,
+            sig_bytes: ksig_bytes,
+            descriptor,
+        })
+    } else {
+        None
+    };
+
+    let verified_initramfs = if let Some(ref rel) = item.initramfs_file {
+        let dir = transfer_dir.ok_or_else(|| {
+            format!("{stem}: initramfs_file '{rel}' requires --transfer-dir")
+        })?;
+        let p = dir.join(rel);
+        let initrd_bytes = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        let initrd_sha = os_sha256::sha384_hex(&initrd_bytes);
+        let isig_bytes = resolve_optional_companion_bytes(
+            None,
+            item.initramfs_sig_file.as_deref(),
+            &format!("{rel}.sig"),
+            transfer_dir,
+            "initramfs_sig_file",
+        )?;
+        let bound_by_signed_kernel = verified_kernel
+            .as_ref()
+            .is_some_and(|vk| vk.descriptor.initramfs_sha384.as_deref() == Some(initrd_sha.as_str()));
+        if let Some(ref sig_b) = isig_bytes {
+            let isig: DualSignatureV4 = serde_json::from_slice(sig_b)
+                .map_err(|e| format!("{stem}: invalid initramfs DualSignatureV4: {e}"))?;
+            if host_sec.is_key_revoked(&isig.mldsa.key) || host_sec.is_key_revoked(&isig.slh.key) {
+                return Err(format!(
+                    "{stem}: initramfs signing key is revoked in host out-of-/var SecurityStateRecord"
+                ));
+            }
+            match &signer_material {
+                VerifiedSignerMaterial::Official(trust) => {
+                    trust
+                        .verify_dual(SIGNING_DOMAIN_KERNEL_V4, &initrd_bytes, sig_b)
+                        .map_err(|e| {
+                            format!("{stem}: initramfs dual PQC verification failed: {e}")
+                        })?;
+                }
+                VerifiedSignerMaterial::Pinned { dsa_pk, slh_pk } => {
+                    isig.verify_with_raw_keys(SIGNING_DOMAIN_KERNEL_V4, &initrd_bytes, dsa_pk, slh_pk)
+                        .map_err(|e| {
+                            format!("{stem}: initramfs dual PQC verification failed: {e}")
+                        })?;
+                }
+            }
+        } else if !bound_by_signed_kernel {
+            return Err(format!(
+                "{stem}: initramfs_file '{rel}' must either match signed kernel descriptor initramfs_sha384 or carry a valid dual PQC .sig"
+            ));
+        }
+        if let Some(ref vk) = verified_kernel
+            && let Some(ref exp_sha) = vk.descriptor.initramfs_sha384
+            && exp_sha != &initrd_sha
+        {
+            return Err(format!(
+                "{stem}: initramfs_file SHA-384 '{initrd_sha}' disagrees with signed kernel descriptor '{exp_sha}'"
+            ));
+        }
+        Some(VerifiedInitramfsPayload {
+            bytes: initrd_bytes,
+            sig_bytes: isig_bytes,
+        })
     } else {
         None
     };
@@ -1232,8 +2256,8 @@ fn verify_candidate_item(
         sig_bytes,
         delegation_bytes,
         raw_bytes,
-        kernel_json,
-        initramfs_sha384: item.initramfs_sha384.clone(),
+        verified_kernel,
+        verified_initramfs,
     })
 }
 
@@ -1272,45 +2296,161 @@ fn stage_vpick_slot(cand: &VerifiedCandidate, opts: &UpdateOptions) -> Result<Pa
     Ok(raw_path)
 }
 
-fn stage_bls_entry_and_register_tries(
-    cand: &VerifiedCandidate,
-    staged_raw_path: &Path,
+fn derive_rootfs_slot_volume_id(slug: &str, version: &str) -> Result<String, String> {
+    let candidate = format!("sysupdate-{slug}-{version}");
+    if abi::auth_v2::valid_id(&candidate) {
+        return Ok(candidate);
+    }
+    let sanitized: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(120)
+        .collect();
+    if abi::auth_v2::valid_id(&sanitized) {
+        Ok(sanitized)
+    } else {
+        Err(format!(
+            "cannot derive valid os-cowfs volume UUID from '{slug}'/'{version}'"
+        ))
+    }
+}
+
+/// Resolve the active verified `(linux, initrd)` paths for rootfs-only updates so staged BLS
+/// entries preserve the active signed UKI/kernel (keeping `uki_sha384` / `initrd_sha384` intact
+/// for both signed full reboot and `--soft-reboot`, NEVER fabricating an unsigned UKI!).
+fn resolve_active_verified_kernel_ref(
     opts: &UpdateOptions,
     backend: &mut impl SysupdateBackend,
-) -> Result<String, String> {
+) -> (String, Vec<String>) {
+    let entries_dir = opts.esp_dir.join("loader/entries");
+    let read_entry = |id: &str| -> Option<BlsEntry> {
+        if !valid_bls_entry_id(id) {
+            return None;
+        }
+        let text = fs::read_to_string(entries_dir.join(id)).ok()?;
+        parse_bls_entry_with_source(BlsEntrySource::Local, id, &text).ok()
+    };
+
+    if let Ok(status) = backend.status()
+        && let Some(active) = status.active_attempt
+        && let Some(bare) = active.qualified_id.strip_prefix("local:")
+        && let Some(entry) = read_entry(bare)
+        && !entry.linux.is_empty()
+    {
+        return (entry.linux, entry.initrd);
+    }
+
+    if let Ok(loader_txt) = fs::read_to_string(opts.esp_dir.join("loader/loader.conf")) {
+        let loader = parse_loader_conf(&loader_txt);
+        if let Some(ref def_id) = loader.default
+            && let Some(entry) = read_entry(def_id)
+            && !entry.linux.is_empty()
+        {
+            return (entry.linux, entry.initrd);
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(&entries_dir) {
+        let mut parsed_entries = Vec::new();
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if let Some(entry) = read_entry(&name) {
+                parsed_entries.push(entry);
+            }
+        }
+        sort_bls_entries(&mut parsed_entries);
+        if let Some(first) = parsed_entries.into_iter().find(|e| !e.linux.is_empty()) {
+            return (first.linux, first.initrd);
+        }
+    }
+
+    if opts.esp_dir == Path::new(DEFAULT_ESP_DIR)
+        && let Ok(raw) = fs::read(abi::boot::ACTIVE_BOOT_ENTRY_PATH)
+        && let Ok(entry) = serde_json::from_slice::<BlsEntry>(&raw)
+        && !entry.linux.is_empty()
+    {
+        return (entry.linux, entry.initrd);
+    }
+
+    let default_linux = BOOT_DEFAULT_KERNEL_PATH
+        .strip_prefix("/boot")
+        .unwrap_or("/vmlinuz-os-wasm")
+        .to_owned();
+    (default_linux, Vec::new())
+}
+
+fn stage_bls_entry_and_register_tries(
+    cand: &VerifiedCandidate,
+    opts: &UpdateOptions,
+    backend: &mut impl SysupdateBackend,
+) -> Result<(String, String), String> {
     let entry_id = format!("{}-{}.conf", cand.manifest.slug, cand.manifest.version);
     if !valid_bls_entry_id(&entry_id) {
         return Err(format!("derived BLS entry ID '{entry_id}' is invalid"));
     }
     let qualified_id = format!("local:{entry_id}");
-    let uki_rel = format!("/vmlinuz-uki-{}-{}", cand.manifest.slug, cand.manifest.version);
-    let uki_abs = opts.esp_dir.join(uki_rel.trim_start_matches('/'));
+    let slot_vol_id = derive_rootfs_slot_volume_id(&cand.manifest.slug, &cand.manifest.version)?;
     let entry_path = opts.esp_dir.join("loader/entries").join(&entry_id);
     let loader_conf_path = opts.esp_dir.join("loader/loader.conf");
 
     let mut cmdline = format!(
-        "root=cowfs:file:{} ro init=/usr/bin/init os.release_version={}",
-        staged_raw_path.display(),
+        "root=cowfs:UUID={slot_vol_id} ro init=/usr/bin/init os.release_version={}",
         cand.manifest.version
     );
     if let Some(seq) = cand.manifest.release_seq {
         cmdline.push_str(&format!(" os.release_seq={seq}"));
     }
+    // B2 defense-in-depth: guarantee staged BLS `options` ALWAYS parses cleanly via abi::boot!
+    parse_root_target_from_cmdline(&cmdline)
+        .map_err(|e| format!("generated BLS cmdline '{cmdline}' rejected by boot parser: {e}"))?;
 
-    let uki_bytes = match &cand.kernel_json {
-        Some(bytes) => bytes.clone(),
-        None => {
-            let desc = default_uki_descriptor(
-                &cand.manifest.version,
-                &cand.manifest.root_digest_sha384,
-                cand.initramfs_sha384
-                    .as_deref()
-                    .unwrap_or(abi::boot::EMPTY_SHA384),
-                Some(&cand.manifest.root_digest_sha384),
-                Some(&cmdline),
-            );
-            serde_json::to_vec_pretty(&desc).map_err(|e| e.to_string())?
+    struct KernelWritePlan {
+        uki_abs: PathBuf,
+        uki_bytes: Vec<u8>,
+        uki_sig_abs: PathBuf,
+        uki_sig_bytes: Vec<u8>,
+    }
+    let (linux_rel, mut initrd_rels, kernel_write_plan) = match &cand.verified_kernel {
+        Some(vk) => {
+            let uki_rel = format!("/vmlinuz-uki-{}-{}", cand.manifest.slug, cand.manifest.version);
+            let uki_abs = opts.esp_dir.join(uki_rel.trim_start_matches('/'));
+            let uki_sig_abs = opts
+                .esp_dir
+                .join(format!("{}.sig", uki_rel.trim_start_matches('/')));
+            (
+                uki_rel,
+                Vec::new(),
+                Some(KernelWritePlan {
+                    uki_abs,
+                    uki_bytes: vk.kernel_bytes.clone(),
+                    uki_sig_abs,
+                    uki_sig_bytes: vk.sig_bytes.clone(),
+                }),
+            )
         }
+        None => {
+            let (active_linux, active_initrd) = resolve_active_verified_kernel_ref(opts, backend);
+            (active_linux, active_initrd, None)
+        }
+    };
+
+    let initrd_write_plan = if let Some(ref vi) = cand.verified_initramfs {
+        let initrd_rel = format!("/initramfs-{}-{}", cand.manifest.slug, cand.manifest.version);
+        let initrd_abs = opts.esp_dir.join(initrd_rel.trim_start_matches('/'));
+        let initrd_sig_abs = vi
+            .sig_bytes
+            .as_ref()
+            .map(|_| opts.esp_dir.join(format!("{}.sig", initrd_rel.trim_start_matches('/'))));
+        initrd_rels = vec![initrd_rel];
+        Some((initrd_abs, vi.bytes.clone(), initrd_sig_abs, vi.sig_bytes.clone()))
+    } else {
+        None
     };
 
     let entry = BlsEntry {
@@ -1320,8 +2460,8 @@ fn stage_bls_entry_and_register_tries(
         title: format!("OS {} ({})", cand.manifest.slug, cand.manifest.version),
         version: Some(cand.manifest.version.clone()),
         sort_key: Some(cand.manifest.slug.clone()),
-        linux: uki_rel,
-        initrd: Vec::new(),
+        linux: linux_rel,
+        initrd: initrd_rels,
         options: vec![cmdline],
         machine_id: None,
         architecture: cand.manifest.architecture.clone(),
@@ -1329,8 +2469,32 @@ fn stage_bls_entry_and_register_tries(
     let entry_text = format_bls_entry(&entry);
 
     if !opts.dry_run {
-        write_file_atomic_mode(&uki_abs, &uki_bytes, 0o644)
-            .map_err(|e| format!("write {}: {e}", uki_abs.display()))?;
+        // Materialize verified rootfs DDI into real local `os-cowfs` slot volume BEFORE flipping
+        // `/boot/loader/loader.conf` default so boot never points at an absent volume!
+        backend.materialize_rootfs_volume(&slot_vol_id, &cand.manifest, &cand.raw_bytes)?;
+
+        if let Some(KernelWritePlan {
+            uki_abs,
+            uki_bytes,
+            uki_sig_abs,
+            uki_sig_bytes,
+        }) = kernel_write_plan
+        {
+            write_file_atomic_mode(&uki_abs, &uki_bytes, 0o644)
+                .map_err(|e| format!("write {}: {e}", uki_abs.display()))?;
+            write_file_atomic_mode(&uki_sig_abs, &uki_sig_bytes, 0o644)
+                .map_err(|e| format!("write {}: {e}", uki_sig_abs.display()))?;
+        }
+        if let Some((initrd_abs, initrd_bytes, initrd_sig_abs, initrd_sig_bytes)) = initrd_write_plan
+        {
+            write_file_atomic_mode(&initrd_abs, &initrd_bytes, 0o644)
+                .map_err(|e| format!("write {}: {e}", initrd_abs.display()))?;
+            if let (Some(sig_path), Some(sig_bytes)) = (initrd_sig_abs, initrd_sig_bytes) {
+                write_file_atomic_mode(&sig_path, &sig_bytes, 0o644)
+                    .map_err(|e| format!("write {}: {e}", sig_path.display()))?;
+            }
+        }
+
         write_file_atomic_mode(&entry_path, entry_text.as_bytes(), 0o644)
             .map_err(|e| format!("write {}: {e}", entry_path.display()))?;
 
@@ -1353,7 +2517,7 @@ fn stage_bls_entry_and_register_tries(
             .map_err(|e| format_boot_ctl_err(&opts.prog, &e))?;
     }
 
-    Ok(qualified_id)
+    Ok((qualified_id, slot_vol_id))
 }
 
 fn scan_installed_vpick(dir: &Path) -> BTreeMap<String, Vec<String>> {
@@ -1854,14 +3018,16 @@ pub fn run_with(
                     Err(e) => return (None, Some(format!("{}: {e}", opts.prog)), 1),
                 };
                 let mut registered_qid: Option<String> = None;
+                let mut materialized_vol: Option<String> = None;
                 match cand.manifest.kind {
                     DdiKind::Sysext => need_refresh_sysext = true,
                     DdiKind::Confext => need_refresh_confext = true,
                     DdiKind::Rootfs | DdiKind::Boot => {
-                        match stage_bls_entry_and_register_tries(cand, &raw_path, &opts, backend) {
-                            Ok(qid) => {
+                        match stage_bls_entry_and_register_tries(cand, &opts, backend) {
+                            Ok((qid, vol_id)) => {
                                 last_bls_qid = Some(qid.clone());
                                 registered_qid = Some(qid);
+                                materialized_vol = Some(vol_id);
                             }
                             Err(e) => return (None, Some(format!("{}: {e}", opts.prog)), 1),
                         }
@@ -1874,6 +3040,7 @@ pub fn run_with(
                     "kind": cand.manifest.kind.as_str(),
                     "release_seq": cand.manifest.release_seq,
                     "staged_path": raw_path.display().to_string(),
+                    "slot_volume_id": materialized_vol,
                     "bls_qualified_id": registered_qid,
                     "tries_registered": registered_qid.as_ref().map(|_| DEFAULT_BOOT_TRIES),
                 }));
@@ -1969,14 +3136,16 @@ pub fn run(prog: &str, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abi::boot::{RootTarget, default_uki_descriptor};
     use abi::boot_ctl::{ActiveBootAttempt, BootEntryAttemptRecord};
     use abi::fs::Timespec;
     use cowfs::archive_pack::{
         CowPackEntry, CowPackEntryKind, CowPackOptions, pack_entries_to_cowpack_vec,
     };
     use cowfs::oci_client::{
-        ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, Detached,
-        ENCRYPTION_MODE_ENCRYPTED, SIGNING_DOMAIN_CATALOG_DDI_V4, SIGNATURE_VERSION,
+        ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, ColdRootDelegationV4, Detached,
+        ENCRYPTION_MODE_ENCRYPTED, ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OFFICIAL_PUBLISHER,
+        SIGNING_DOMAIN_CATALOG_DDI_V4, SIGNING_DOMAIN_DELEGATION_V4, SIGNATURE_VERSION,
         catalog_ddi_v4_transcript,
     };
     use pqc_auth::publisher_key::{PublisherKeyBundle, sign_dual_with_publisher_bundle_ctx};
@@ -2002,6 +3171,9 @@ mod tests {
         soft_reboot_triggered: bool,
         reboot_triggered: bool,
         refreshed: Vec<ExtensionClass>,
+        cloud_responses: BTreeMap<String, CloudApiIoctlResp>,
+        live_downloads: BTreeMap<String, Vec<u8>>,
+        materialized_volumes: Vec<(String, String)>,
     }
 
     impl Default for MockSysupdateBackend {
@@ -2014,6 +3186,9 @@ mod tests {
                 soft_reboot_triggered: false,
                 reboot_triggered: false,
                 refreshed: Vec::new(),
+                cloud_responses: BTreeMap::new(),
+                live_downloads: BTreeMap::new(),
+                materialized_volumes: Vec::new(),
             }
         }
     }
@@ -2090,8 +3265,32 @@ mod tests {
     }
 
     impl SysupdateBackend for MockSysupdateBackend {
-        fn cloud_get(&mut self, _path: &str) -> Result<CloudApiIoctlResp, String> {
-            Err("offline in unit test".into())
+        fn cloud_get(&mut self, path: &str) -> Result<CloudApiIoctlResp, String> {
+            if let Some(resp) = self.cloud_responses.get(path) {
+                return Ok(resp.clone());
+            }
+            Err(format!("offline in unit test (no mock for '{path}')"))
+        }
+        fn download_live_ddi(
+            &mut self,
+            manifest: &CatalogDdiManifestV4,
+            _item: &FeedItem,
+        ) -> Result<Vec<u8>, String> {
+            let key = format!("{}_{}", manifest.slug, manifest.version);
+            self.live_downloads
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| format!("no mocked live download for '{key}'"))
+        }
+        fn materialize_rootfs_volume(
+            &mut self,
+            volume_id: &str,
+            manifest: &CatalogDdiManifestV4,
+            _raw_bytes: &[u8],
+        ) -> Result<(), String> {
+            self.materialized_volumes
+                .push((volume_id.to_owned(), manifest.root_digest_sha384.clone()));
+            Ok(())
         }
         fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String> {
             self.refreshed.push(class);
@@ -2208,21 +3407,9 @@ mod tests {
             kind: kind.as_str().into(),
             scope: "private".into(),
             publisher: Some("org-test".into()),
-            org_id: None,
             release_seq: Some(release_seq),
             root_digest_sha384: Some(root_sha),
-            revoked_at: None,
-            manifest_json: None,
-            signature_json: None,
-            delegation_json: None,
-            archive_b64: None,
-            raw_file: None,
-            manifest_file: None,
-            sig_file: None,
-            delegation_file: None,
-            kernel_json: None,
-            kernel_file: None,
-            initramfs_sha384: None,
+            ..Default::default()
         }
     }
 
@@ -2244,6 +3431,7 @@ mod tests {
             serde_json::to_vec(&json!({
                 "pins": [{
                     "publisher_key_id": "pub-key-1",
+                    "subject_org_id": "org-test",
                     "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
                     "dsa_kid_hex": pk.dsa_kid_hex,
                     "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
@@ -2465,6 +3653,1136 @@ mod tests {
         assert!(entries_dir.join("os-core-4.0.conf").exists());
         assert!(entries_dir.join("os-core-3.0.conf").exists());
         assert!(!entries_dir.join("os-core-3.5-bad.conf").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_test_cowpack(slug: &str, version: &str, release_seq: u64) -> (Vec<u8>, String) {
+        let zero = Timespec { sec: 0, nsec: 0 };
+        let entries = vec![
+            CowPackEntry {
+                path: "usr".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: zero,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "usr/version.txt".into(),
+                kind: CowPackEntryKind::File(format!("{slug}:{version}:{release_seq}\n").into_bytes()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: zero,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let (raw, res) = pack_entries_to_cowpack_vec(
+            &entries,
+            &CowPackOptions {
+                volume_uuid: format!("test-{slug}-{version}"),
+                ..CowPackOptions::default()
+            },
+        )
+        .unwrap();
+        (raw, cowfs::digest_to_hex(&res.root_digest))
+    }
+
+    fn make_trust_json(
+        root_bundle: &PublisherKeyBundle,
+        release_bundle: &PublisherKeyBundle,
+        epoch: u64,
+        min_release_seq: u64,
+        revoked: &[&str],
+    ) -> Vec<u8> {
+        let rpk = root_bundle.public_keys();
+        let rel_pk = release_bundle.public_keys();
+        serde_json::to_vec(&json!({
+            "format": "os.trust",
+            "version": 4,
+            "epoch": epoch,
+            "min_release_seq": min_release_seq,
+            "root_mldsa_keys": {
+                rpk.dsa_kid_hex: {
+                    "alg": ALG_ML_DSA_87,
+                    "public_key": URL_SAFE_NO_PAD.encode(&rpk.ml_dsa_87_pk),
+                }
+            },
+            "root_slh_keys": {
+                rpk.slh_kid_hex: {
+                    "alg": ALG_SLH_DSA_SHA2_256S,
+                    "public_key": URL_SAFE_NO_PAD.encode(&rpk.slh_dsa_sha2_256s_pk),
+                }
+            },
+            "release_keys": {
+                rel_pk.dsa_kid_hex: {
+                    "alg": ALG_ML_DSA_87,
+                    "public_key": URL_SAFE_NO_PAD.encode(&rel_pk.ml_dsa_87_pk),
+                }
+            },
+            "release_slh_keys": {
+                rel_pk.slh_kid_hex: {
+                    "alg": ALG_SLH_DSA_SHA2_256S,
+                    "public_key": URL_SAFE_NO_PAD.encode(&rel_pk.slh_dsa_sha2_256s_pk),
+                }
+            },
+            "revoked": revoked,
+            "min_delegation_revocation_seq": 0,
+            "revoked_delegations": [],
+            "delegations": []
+        }))
+        .unwrap()
+    }
+
+    fn make_signed_delegation(
+        cold_root: &PublisherKeyBundle,
+        delegate: &PublisherKeyBundle,
+        delegation_id: &str,
+        publisher_key_id: &str,
+    ) -> SignedColdRootDelegationV4 {
+        let rpk = cold_root.public_keys();
+        let dpk = delegate.public_keys();
+        let delegation = ColdRootDelegationV4 {
+            version: SIGNATURE_VERSION,
+            delegation_id: delegation_id.to_owned(),
+            scope: CatalogScope::OfficialPublic.as_str().to_owned(),
+            publisher: OFFICIAL_PUBLISHER.to_owned(),
+            publisher_key_id: publisher_key_id.to_owned(),
+            key_epoch: 1,
+            dsa_kid_hex: dpk.dsa_kid_hex.clone(),
+            slh_kid_hex: dpk.slh_kid_hex.clone(),
+            ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(&dpk.ml_dsa_87_pk),
+            slh_dsa_sha2_256s_pk_b64: URL_SAFE_NO_PAD.encode(&dpk.slh_dsa_sha2_256s_pk),
+            not_before: 1_699_000_000,
+            expires_at: 1_710_000_000,
+            revocation_seq: 1,
+        };
+        let transcript = delegation.transcript().unwrap();
+        let (dsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+            cold_root,
+            &transcript,
+            SIGNING_DOMAIN_DELEGATION_V4.as_bytes(),
+        )
+        .unwrap();
+        SignedColdRootDelegationV4 {
+            delegation,
+            signature: DualSignatureV4 {
+                version: SIGNATURE_VERSION,
+                domain: SIGNING_DOMAIN_DELEGATION_V4.to_owned(),
+                mldsa: Detached {
+                    format: "os.signature".into(),
+                    version: SIGNATURE_VERSION,
+                    alg: ALG_ML_DSA_87.into(),
+                    key: rpk.dsa_kid_hex,
+                    signature: URL_SAFE_NO_PAD.encode(&dsa_sig),
+                },
+                slh: Detached {
+                    format: "os.signature".into(),
+                    version: SIGNATURE_VERSION,
+                    alg: ALG_SLH_DSA_SHA2_256S.into(),
+                    key: rpk.slh_kid_hex,
+                    signature: URL_SAFE_NO_PAD.encode(&slh_sig),
+                },
+            },
+        }
+    }
+
+    fn make_rotation_record_json(
+        prev_trust_raw: &[u8],
+        next_trust_raw: &[u8],
+        next_epoch: u64,
+        cold_root: &PublisherKeyBundle,
+    ) -> Value {
+        let rpk = cold_root.public_keys();
+        let rot_payload = serde_json::to_vec(&json!({
+            "format": "os.trust.rotation",
+            "version": 3,
+            "epoch": next_epoch,
+            "previous_trust_sha384": os_sha256::sha384_hex(prev_trust_raw),
+            "trust_b64": URL_SAFE_NO_PAD.encode(next_trust_raw),
+        }))
+        .unwrap();
+        let (dsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+            cold_root,
+            &rot_payload,
+            b"os.trust.rotation.v3",
+        )
+        .unwrap();
+        json!([{
+            "payload_b64": URL_SAFE_NO_PAD.encode(&rot_payload),
+            "signature": {
+                "format": "os.rotation-signatures",
+                "version": 3,
+                "mldsa": {
+                    "format": "os.signature",
+                    "version": SIGNATURE_VERSION,
+                    "alg": ALG_ML_DSA_87,
+                    "key": rpk.dsa_kid_hex,
+                    "signature": URL_SAFE_NO_PAD.encode(&dsa_sig),
+                },
+                "slh": {
+                    "format": "os.signature",
+                    "version": SIGNATURE_VERSION,
+                    "alg": ALG_SLH_DSA_SHA2_256S,
+                    "key": rpk.slh_kid_hex,
+                    "signature": URL_SAFE_NO_PAD.encode(&slh_sig),
+                }
+            }
+        }])
+    }
+
+    #[test]
+    fn b1_live_worker_hydrate_catalog_item_parses_strings_sigs_and_downloads_payload() {
+        let root = temp_dir("b1-live");
+        let esp = root.join("boot");
+        let exts = root.join("extensions");
+        let confs = root.join("confexts");
+        let machs = root.join("machines");
+        let cache_dir = root.join("cache");
+        let trust_file = root.join("os.trust.json");
+
+        let cold_root = PublisherKeyBundle::generate().unwrap();
+        let official_delegate = PublisherKeyBundle::generate().unwrap();
+        let org_bundle = PublisherKeyBundle::generate().unwrap();
+        let trust_raw = make_trust_json(&cold_root, &cold_root, 1, 1, &[]);
+        fs::write(&trust_file, &trust_raw).unwrap();
+
+        let del = make_signed_delegation(&cold_root, &official_delegate, "del-off-1", "official-del-1");
+        let del_str = serde_json::to_string(&del).unwrap();
+
+        // 1. Official live Worker `hydrate_catalog_item`-shaped item: stringified manifest_json
+        //    + stringified delegation_json + mldsa_sig_b64/slh_sig_b64 + (tenant, volume_id) + oci_ref.
+        let (off_raw, off_root) = make_test_cowpack("base-ext", "3.0", 7);
+        let off_manifest = CatalogDdiManifestV4 {
+            schema_version: CATALOG_DDI_VERSION,
+            publisher: OFFICIAL_PUBLISHER.into(),
+            scope: CatalogScope::OfficialPublic,
+            kind: DdiKind::Sysext,
+            slug: "base-ext".into(),
+            version: "3.0".into(),
+            publisher_key_id: "official-del-1".into(),
+            key_epoch: 1,
+            root_digest_sha384: off_root.clone(),
+            encryption_mode: Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into()),
+            oci_ref: Some("official/base-ext@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()),
+            volume_id: Some("vol-off-base-ext".into()),
+            tenant: Some("org-official".into()),
+            description: Some("Official live update".into()),
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(off_raw.len() as u64),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(7),
+        };
+        let off_manifest_str = serde_json::to_string(&off_manifest).unwrap();
+        let off_transcript =
+            catalog_ddi_v4_transcript(&off_manifest, off_manifest_str.as_bytes()).unwrap();
+        let (off_dsa, off_slh) = sign_dual_with_publisher_bundle_ctx(
+            &official_delegate,
+            &off_transcript,
+            SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .unwrap();
+
+        let official_worker_body = json!({
+            "items": [{
+                "id": "ddi:official_public:base-ext:3.0",
+                "slug": "base-ext",
+                "version": "3.0",
+                "kind": "sysext",
+                "scope": "official_public",
+                "publisher": "root",
+                "publisher_org_id": OFFICIAL_PUBLISHER_ORG_ID,
+                "publisher_key_id": "official-del-1",
+                "key_epoch": 1,
+                "tenant": "org-official",
+                "volume_id": "vol-off-base-ext",
+                "oci_ref": "official/base-ext@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "root_digest_sha384": off_root,
+                "manifest_json": off_manifest_str,
+                "manifest_sha384": os_sha256::sha384_hex(off_manifest_str.as_bytes()),
+                "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&off_dsa),
+                "slh_sig_b64": URL_SAFE_NO_PAD.encode(&off_slh),
+                "delegation_id": "del-off-1",
+                "delegation_json": del_str,
+                "encryption_mode": ENCRYPTION_MODE_PUBLIC_UNENCRYPTED,
+                "created_at": 1_700_000_000,
+                "revoked_at": null,
+                "revoked": false,
+                "release_seq": 7
+            }],
+            "feed": {
+                "schema_version": 1,
+                "generated_at": 1_700_000_000u64,
+                "expires_at": 1_700_003_600u64,
+                "metadata_ttl_secs": 3600u64,
+                "min_release_seq": 1u64,
+                "trust_epoch": 1u64,
+                "trust_sha384": os_sha256::sha384_hex(&trust_raw),
+            }
+        });
+
+        // 2. Org live Worker `hydrate_catalog_item`-shaped item (`--source org:acme`).
+        let (org_raw, org_root) = make_test_cowpack("acme-cfg", "1.2", 8);
+        let org_pk = org_bundle.public_keys();
+        let org_manifest = CatalogDdiManifestV4 {
+            schema_version: CATALOG_DDI_VERSION,
+            publisher: "org:acme".into(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Confext,
+            slug: "acme-cfg".into(),
+            version: "1.2".into(),
+            publisher_key_id: "acme-key-1".into(),
+            key_epoch: 1,
+            root_digest_sha384: org_root.clone(),
+            encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+            oci_ref: Some("acme/acme-cfg@sha256:2222222222222222222222222222222222222222222222222222222222222222".into()),
+            volume_id: Some("vol-acme-cfg".into()),
+            tenant: Some("org-acme".into()),
+            description: Some("Acme live confext".into()),
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(org_raw.len() as u64),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(8),
+        };
+        let org_manifest_str = serde_json::to_string(&org_manifest).unwrap();
+        let org_transcript =
+            catalog_ddi_v4_transcript(&org_manifest, org_manifest_str.as_bytes()).unwrap();
+        let (org_dsa, org_slh) = sign_dual_with_publisher_bundle_ctx(
+            &org_bundle,
+            &org_transcript,
+            SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .unwrap();
+        let org_worker_body = json!({
+            "items": [{
+                "id": "ddi:acme:acme-cfg:1.2",
+                "slug": "acme-cfg",
+                "version": "1.2",
+                "kind": "confext",
+                "scope": "org",
+                "publisher": "org:acme",
+                "publisher_org_id": "org:acme",
+                "publisher_key_id": "acme-key-1",
+                "key_epoch": 1,
+                "tenant": "org-acme",
+                "volume_id": "vol-acme-cfg",
+                "oci_ref": "acme/acme-cfg@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "root_digest_sha384": org_root,
+                "manifest_json": org_manifest_str,
+                "manifest_sha384": os_sha256::sha384_hex(org_manifest_str.as_bytes()),
+                "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&org_dsa),
+                "slh_sig_b64": URL_SAFE_NO_PAD.encode(&org_slh),
+                "delegation_id": null,
+                "delegation_json": null,
+                "encryption_mode": ENCRYPTION_MODE_ENCRYPTED,
+                "created_at": 1_700_000_000,
+                "revoked_at": null,
+                "revoked": false,
+                "release_seq": 8
+            }],
+            "feed": {
+                "schema_version": 1,
+                "generated_at": 1_700_000_000u64,
+                "expires_at": 1_700_003_600u64,
+                "metadata_ttl_secs": 3600u64,
+                "min_release_seq": 1u64,
+                "trust_epoch": 1u64,
+                "trust_sha384": null
+            }
+        });
+        let org_pins_body = json!({
+            "pins": [{
+                "publisher_key_id": "acme-key-1",
+                "scope_org_id": "org:acme",
+                "subject_org_id": "org:acme",
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&org_pk.ml_dsa_87_pk),
+                "dsa_kid_hex": org_pk.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&org_pk.slh_dsa_sha2_256s_pk),
+                "slh_kid_hex": org_pk.slh_kid_hex,
+            }]
+        });
+
+        let mut backend = MockSysupdateBackend::default();
+        backend.security_state.trust_epoch = 1;
+        backend.security_state.committed_trust_sha384 = Some(os_sha256::sha384_hex(&trust_raw));
+        backend.cloud_responses.insert(
+            "/api/cloud/catalog?scope=official_public".into(),
+            CloudApiIoctlResp { status: 200, body: official_worker_body },
+        );
+        backend.cloud_responses.insert(
+            "/api/cloud/orgs/acme/catalog".into(),
+            CloudApiIoctlResp { status: 200, body: org_worker_body },
+        );
+        backend.cloud_responses.insert(
+            "/api/cloud/trust/publisher-pins?scope_org=acme".into(),
+            CloudApiIoctlResp { status: 200, body: org_pins_body },
+        );
+        backend.live_downloads.insert("base-ext_3.0".into(), off_raw);
+        backend.live_downloads.insert("acme-cfg_1.2".into(), org_raw);
+
+        // Live `--source official` succeeds with zero `--transfer-dir`!
+        let (out1, err1, code1) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "official",
+                "--trust",
+                trust_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err1, code1), (None, 0));
+        assert!(out1.unwrap().contains("base-ext"));
+        assert!(exts.join("base-ext.v/base-ext_3.0.raw").is_file());
+        assert!(exts.join("base-ext.v/base-ext_3.0.sig.json").is_file());
+        assert!(exts.join("base-ext.v/base-ext_3.0.delegation.json").is_file());
+
+        // Live `--source org:acme` succeeds with zero `--transfer-dir`!
+        let (out2, err2, code2) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "org:acme",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err2, code2), (None, 0));
+        assert!(out2.unwrap().contains("acme-cfg"));
+        assert!(confs.join("acme-cfg.v/acme-cfg_1.2.raw").is_file());
+        assert!(confs.join("acme-cfg.v/acme-cfg_1.2.sig.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b2_bls_uses_valid_cowfs_uuid_preserves_active_uki_and_rejects_kernel_traversal_and_unsigned_kernel() {
+        let root = temp_dir("b2-bls");
+        let transfer = root.join("transfer");
+        let esp = root.join("boot");
+        let exts = root.join("extensions");
+        let confs = root.join("confexts");
+        let machs = root.join("machines");
+        let pin_file = root.join("pins.json");
+        fs::create_dir_all(&transfer).unwrap();
+        fs::create_dir_all(esp.join("loader/entries")).unwrap();
+
+        // Seed an active verified BLS entry referencing `/vmlinuz-os-wasm` + `/initramfs-os.img`.
+        fs::write(
+            esp.join("loader/entries/os-local.conf"),
+            "title Active OS\nversion 1.0\nlinux /vmlinuz-os-wasm\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro\n",
+        )
+        .unwrap();
+        fs::write(esp.join("loader/loader.conf"), "default os-local.conf\n").unwrap();
+
+        let bundle = PublisherKeyBundle::generate().unwrap();
+        let pk = bundle.public_keys();
+        fs::write(
+            &pin_file,
+            serde_json::to_vec(&json!({
+                "pins": [{
+                    "publisher_key_id": "pub-key-1",
+                    "subject_org_id": "org-test",
+                    "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                    "dsa_kid_hex": pk.dsa_kid_hex,
+                    "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                    "slh_kid_hex": pk.slh_kid_hex,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let item_rootfs =
+            craft_signed_transfer_item(&transfer, &bundle, "os-core", "5.0", DdiKind::Rootfs, 5);
+        let feed_doc = FeedDocument {
+            items: vec![item_rootfs.clone()],
+            feed: Some(FeedMetadataEnvelope {
+                schema_version: 1,
+                generated_at: 1_700_000_000,
+                expires_at: Some(1_700_003_600),
+                metadata_ttl_secs: Some(3_600),
+                min_release_seq: Some(1),
+                trust_epoch: Some(1),
+                trust_sha384: None,
+            }),
+            cached_at: None,
+        };
+        fs::write(
+            transfer.join("feed.json"),
+            serde_json::to_vec_pretty(&feed_doc).unwrap(),
+        )
+        .unwrap();
+
+        let mut backend = MockSysupdateBackend::default();
+        backend.status_resp.active_attempt = Some(ActiveBootAttempt {
+            attempt_id: 2,
+            qualified_id: "local:os-local.conf".into(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(4),
+            uki_sha384: os_sha256::sha384_hex(b"active-uki"),
+            initrd_sha384: Some(os_sha256::sha384_hex(b"active-initrd")),
+            started_at_sec: 1_700_000_000,
+            status: BootAttemptStatus::Good,
+            fallback_used: false,
+        });
+
+        let (_, err, code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err, code), (None, 0));
+
+        // 1. Staged BLS entry uses valid `root=cowfs:UUID=... ro` accepted by `parse_root_target_from_cmdline`,
+        //    preserves active verified `/vmlinuz-os-wasm` + `/initramfs-os.img`, and writes ZERO fake UKIs!
+        let bls_text = fs::read_to_string(esp.join("loader/entries/os-core-5.0.conf")).unwrap();
+        assert!(!bls_text.contains("cowfs:file:"), "must never write cowfs:file: into BLS: {bls_text}");
+        let parsed = parse_bls_entry_with_source(BlsEntrySource::Local, "os-core-5.0.conf", &bls_text).unwrap();
+        assert_eq!(parsed.linux, "/vmlinuz-os-wasm");
+        assert_eq!(parsed.initrd, vec!["/initramfs-os.img"]);
+        assert!(!esp.join("vmlinuz-uki-os-core-5.0").exists(), "must never forge unsigned UKI on rootfs-only update");
+        let parsed_root = parse_root_target_from_cmdline(&parsed.options.join(" ")).unwrap();
+        assert_eq!(
+            parsed_root,
+            RootTarget::CowfsLocal {
+                volume_uuid: Some("sysupdate-os-core-5.0".into()),
+                subvol: "@".into(),
+                read_only: true,
+            }
+        );
+        assert_eq!(backend.materialized_volumes.len(), 1);
+        assert_eq!(backend.materialized_volumes[0].0, "sysupdate-os-core-5.0");
+
+        // 2. Path traversal in `kernel_file` and `initramfs_file` MUST be rejected!
+        for bad_path in ["../evil.json", "/etc/passwd", "sub/../../evil", "bad\0path"] {
+            let mut bad_item = item_rootfs.clone();
+            bad_item.kernel_file = Some(bad_path.to_owned());
+            let bad_feed = FeedDocument {
+                items: vec![bad_item],
+                feed: feed_doc.feed.clone(),
+                cached_at: None,
+            };
+            fs::write(
+                transfer.join("feed.json"),
+                serde_json::to_vec_pretty(&bad_feed).unwrap(),
+            )
+            .unwrap();
+            let (_, kerr, kcode) = run_with(
+                "updatectl",
+                &s(&[
+                    "update",
+                    "--transfer-dir",
+                    transfer.to_str().unwrap(),
+                    "--pin",
+                    pin_file.to_str().unwrap(),
+                    "--esp-path",
+                    esp.to_str().unwrap(),
+                    "--now=1700000100",
+                ]),
+                &mut backend,
+            );
+            assert_eq!(kcode, 1, "kernel_file '{bad_path}' must be rejected");
+            assert!(kerr.unwrap().contains("unsafe"), "expected unsafe path error for '{bad_path}'");
+
+            let mut bad_initrd = item_rootfs.clone();
+            bad_initrd.initramfs_file = Some(bad_path.to_owned());
+            let bad_feed2 = FeedDocument {
+                items: vec![bad_initrd],
+                feed: feed_doc.feed.clone(),
+                cached_at: None,
+            };
+            fs::write(
+                transfer.join("feed.json"),
+                serde_json::to_vec_pretty(&bad_feed2).unwrap(),
+            )
+            .unwrap();
+            let (_, ierr, icode) = run_with(
+                "updatectl",
+                &s(&[
+                    "update",
+                    "--transfer-dir",
+                    transfer.to_str().unwrap(),
+                    "--pin",
+                    pin_file.to_str().unwrap(),
+                    "--esp-path",
+                    esp.to_str().unwrap(),
+                    "--now=1700000100",
+                ]),
+                &mut backend,
+            );
+            assert_eq!(icode, 1, "initramfs_file '{bad_path}' must be rejected");
+            assert!(ierr.unwrap().contains("unsafe"), "expected unsafe path error for initramfs '{bad_path}'");
+        }
+
+        // 3. Unsigned `kernel_file` MUST be rejected; validly dual-signed `kernel_file` writes BOTH UKI + `.sig`!
+        let valid_kernel_desc = default_uki_descriptor(
+            "5.0",
+            &os_sha256::sha384_hex(b"real-wasm-kernel-binary"),
+            &os_sha256::sha384_hex(b"real-initramfs-binary"),
+            None,
+            None,
+        );
+        let kernel_bytes = serde_json::to_vec_pretty(&valid_kernel_desc).unwrap();
+        fs::write(transfer.join("os-core_5.0.kernel.json"), &kernel_bytes).unwrap();
+        let mut with_unsigned_kernel = item_rootfs.clone();
+        with_unsigned_kernel.kernel_file = Some("os-core_5.0.kernel.json".into());
+        fs::write(
+            transfer.join("feed.json"),
+            serde_json::to_vec_pretty(&FeedDocument {
+                items: vec![with_unsigned_kernel.clone()],
+                feed: feed_doc.feed.clone(),
+                cached_at: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, uerr, ucode) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(ucode, 1, "unsigned kernel_file must fail closed");
+        assert!(uerr.unwrap().contains("mandatory dual PQC signature"));
+
+        // Now attach valid `os.kernel.v4` dual signature -> accepted and writes `.sig` alongside UKI!
+        let (kdsa, kslh) = sign_dual_with_publisher_bundle_ctx(
+            &bundle,
+            &kernel_bytes,
+            SIGNING_DOMAIN_KERNEL_V4.as_bytes(),
+        )
+        .unwrap();
+        let ksig = DualSignatureV4 {
+            version: SIGNATURE_VERSION,
+            domain: SIGNING_DOMAIN_KERNEL_V4.into(),
+            mldsa: Detached {
+                format: "os.signature".into(),
+                version: SIGNATURE_VERSION,
+                alg: ALG_ML_DSA_87.into(),
+                key: pk.dsa_kid_hex.clone(),
+                signature: URL_SAFE_NO_PAD.encode(&kdsa),
+            },
+            slh: Detached {
+                format: "os.signature".into(),
+                version: SIGNATURE_VERSION,
+                alg: ALG_SLH_DSA_SHA2_256S.into(),
+                key: pk.slh_kid_hex.clone(),
+                signature: URL_SAFE_NO_PAD.encode(&kslh),
+            },
+        };
+        fs::write(
+            transfer.join("os-core_5.0.kernel.json.sig"),
+            serde_json::to_vec(&ksig).unwrap(),
+        )
+        .unwrap();
+        let (_, serr, scode) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--extensions-dir",
+                exts.to_str().unwrap(),
+                "--confexts-dir",
+                confs.to_str().unwrap(),
+                "--machines-dir",
+                machs.to_str().unwrap(),
+                "--now=1700000100",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((serr, scode), (None, 0));
+        assert!(esp.join("vmlinuz-uki-os-core-5.0").is_file());
+        assert!(esp.join("vmlinuz-uki-os-core-5.0.sig").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h4_rejects_cross_org_publisher_pin_confusion_and_source_org_mismatch() {
+        let root = temp_dir("h4-org-pin");
+        let transfer = root.join("transfer");
+        let pin_file = root.join("pins.json");
+        fs::create_dir_all(&transfer).unwrap();
+
+        let alpha_bundle = PublisherKeyBundle::generate().unwrap();
+        let alpha_pk = alpha_bundle.public_keys();
+        let (raw_bytes, root_sha) = make_test_cowpack("pkg", "1.0", 2);
+
+        // Alpha signs a manifest masquerading as publisher `"org:beta"` with `"shared-key-id"`.
+        let forged_manifest = CatalogDdiManifestV4 {
+            schema_version: CATALOG_DDI_VERSION,
+            publisher: "org:beta".into(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Sysext,
+            slug: "pkg".into(),
+            version: "1.0".into(),
+            publisher_key_id: "shared-key-id".into(),
+            key_epoch: 1,
+            root_digest_sha384: root_sha.clone(),
+            encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(raw_bytes.len() as u64),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(2),
+        };
+        let manifest_bytes = serde_json::to_vec(&forged_manifest).unwrap();
+        let transcript = catalog_ddi_v4_transcript(&forged_manifest, &manifest_bytes).unwrap();
+        let (dsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+            &alpha_bundle,
+            &transcript,
+            SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .unwrap();
+        let sig = build_dual_sig_from_b64_fields(
+            &URL_SAFE_NO_PAD.encode(&dsa_sig),
+            &URL_SAFE_NO_PAD.encode(&slh_sig),
+            &alpha_pk.dsa_kid_hex,
+            &alpha_pk.slh_kid_hex,
+        );
+        fs::write(transfer.join("pkg_1.0.raw"), &raw_bytes).unwrap();
+        fs::write(transfer.join("pkg_1.0.manifest.json"), &manifest_bytes).unwrap();
+        fs::write(transfer.join("pkg_1.0.sig.json"), serde_json::to_vec(&sig).unwrap()).unwrap();
+        fs::write(
+            transfer.join("feed.json"),
+            serde_json::to_vec_pretty(&FeedDocument {
+                items: vec![FeedItem {
+                    slug: "pkg".into(),
+                    version: "1.0".into(),
+                    kind: "sysext".into(),
+                    scope: "org".into(),
+                    publisher: Some("org:beta".into()),
+                    publisher_org_id: Some("org:beta".into()),
+                    release_seq: Some(2),
+                    root_digest_sha384: Some(root_sha.clone()),
+                    ..Default::default()
+                }],
+                feed: Some(FeedMetadataEnvelope {
+                    schema_version: 1,
+                    generated_at: 1_700_000_000,
+                    expires_at: Some(1_700_003_600),
+                    metadata_ttl_secs: Some(3600),
+                    min_release_seq: Some(1),
+                    trust_epoch: Some(1),
+                    trust_sha384: None,
+                }),
+                cached_at: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Pin belongs to `subject_org_id: "org:alpha"` -> MUST NOT authenticate `"org:beta"`!
+        fs::write(
+            &pin_file,
+            serde_json::to_vec(&json!({
+                "pins": [{
+                    "publisher_key_id": "shared-key-id",
+                    "subject_org_id": "org:alpha",
+                    "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&alpha_pk.ml_dsa_87_pk),
+                    "dsa_kid_hex": alpha_pk.dsa_kid_hex,
+                    "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&alpha_pk.slh_dsa_sha2_256s_pk),
+                    "slh_kid_hex": alpha_pk.slh_kid_hex,
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut backend = MockSysupdateBackend::default();
+        let (_, err1, code1) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code1, 1);
+        assert!(err1.unwrap().contains("subject_org_id"));
+
+        // 2. Pin missing `subject_org_id` entirely -> MUST be rejected!
+        fs::write(
+            &pin_file,
+            serde_json::to_vec(&json!({
+                "pins": [{
+                    "publisher_key_id": "shared-key-id",
+                    "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&alpha_pk.ml_dsa_87_pk),
+                    "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&alpha_pk.slh_dsa_sha2_256s_pk),
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, err2, code2) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code2, 1);
+        assert!(err2.unwrap().contains("missing required subject_org_id"));
+
+        // 3. `--source org:beta` receiving a validly signed `"org:alpha"` item (even with alpha's pin)
+        //    MUST be rejected because `FeedSource::Org("beta")` disagrees with `manifest.publisher`!
+        let alpha_manifest = CatalogDdiManifestV4 {
+            publisher: "org:alpha".into(),
+            ..forged_manifest
+        };
+        let am_str = serde_json::to_string(&alpha_manifest).unwrap();
+        let am_transcript = catalog_ddi_v4_transcript(&alpha_manifest, am_str.as_bytes()).unwrap();
+        let (adsa, aslh) = sign_dual_with_publisher_bundle_ctx(
+            &alpha_bundle,
+            &am_transcript,
+            SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .unwrap();
+        backend.cloud_responses.insert(
+            "/api/cloud/orgs/beta/catalog".into(),
+            CloudApiIoctlResp {
+                status: 200,
+                body: json!({
+                    "items": [{
+                        "slug": "pkg",
+                        "version": "1.0",
+                        "kind": "sysext",
+                        "scope": "org",
+                        "publisher": "org:alpha",
+                        "publisher_org_id": "org:alpha",
+                        "publisher_key_id": "shared-key-id",
+                        "key_epoch": 1,
+                        "root_digest_sha384": root_sha,
+                        "manifest_json": am_str,
+                        "mldsa_sig_b64": URL_SAFE_NO_PAD.encode(&adsa),
+                        "slh_sig_b64": URL_SAFE_NO_PAD.encode(&aslh),
+                        "release_seq": 2,
+                    }],
+                    "feed": {
+                        "schema_version": 1,
+                        "generated_at": 1_700_000_000u64,
+                        "expires_at": 1_700_003_600u64,
+                        "metadata_ttl_secs": 3600u64,
+                        "min_release_seq": 1u64
+                    }
+                }),
+            },
+        );
+        fs::write(
+            &pin_file,
+            serde_json::to_vec(&json!({
+                "pins": [{
+                    "publisher_key_id": "shared-key-id",
+                    "subject_org_id": "org:alpha",
+                    "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&alpha_pk.ml_dsa_87_pk),
+                    "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&alpha_pk.slh_dsa_sha2_256s_pk),
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, err3, code3) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--source",
+                "org:beta",
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code3, 1);
+        assert!(err3.unwrap().contains("--source org:beta disagrees"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h5_rejects_unanchored_transfer_trust_stale_epoch_and_revoked_cold_root_keys_while_allowing_verified_rotation() {
+        let root = temp_dir("h5-trust");
+        let transfer = root.join("transfer");
+        let anchor_file = root.join("pinned.os.trust.json");
+        fs::create_dir_all(&transfer).unwrap();
+
+        let cold_root = PublisherKeyBundle::generate().unwrap();
+        let delegate = PublisherKeyBundle::generate().unwrap();
+        let trust_v1 = make_trust_json(&cold_root, &cold_root, 1, 1, &[]);
+        let trust_v2 = make_trust_json(&cold_root, &cold_root, 2, 2, &[]);
+        let rot_v1_to_v2 = make_rotation_record_json(&trust_v1, &trust_v2, 2, &cold_root);
+
+        let del = make_signed_delegation(&cold_root, &delegate, "del-h5-1", "off-key-h5");
+        let del_bytes = serde_json::to_vec(&del).unwrap();
+        let (raw_bytes, root_sha) = make_test_cowpack("core-ext", "2.0", 5);
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: CATALOG_DDI_VERSION,
+            publisher: OFFICIAL_PUBLISHER.into(),
+            scope: CatalogScope::OfficialPublic,
+            kind: DdiKind::Sysext,
+            slug: "core-ext".into(),
+            version: "2.0".into(),
+            publisher_key_id: "off-key-h5".into(),
+            key_epoch: 1,
+            root_digest_sha384: root_sha.clone(),
+            encryption_mode: Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into()),
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(raw_bytes.len() as u64),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(5),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let transcript = catalog_ddi_v4_transcript(&manifest, &manifest_bytes).unwrap();
+        let (dsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+            &delegate,
+            &transcript,
+            SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .unwrap();
+        let dpk = delegate.public_keys();
+        let sig = build_dual_sig_from_b64_fields(
+            &URL_SAFE_NO_PAD.encode(&dsa_sig),
+            &URL_SAFE_NO_PAD.encode(&slh_sig),
+            &dpk.dsa_kid_hex,
+            &dpk.slh_kid_hex,
+        );
+
+        fs::write(transfer.join("trust.json"), &trust_v1).unwrap();
+        fs::write(transfer.join("core-ext_2.0.raw"), &raw_bytes).unwrap();
+        fs::write(transfer.join("core-ext_2.0.manifest.json"), &manifest_bytes).unwrap();
+        fs::write(transfer.join("core-ext_2.0.sig.json"), serde_json::to_vec(&sig).unwrap()).unwrap();
+        fs::write(transfer.join("core-ext_2.0.delegation.json"), &del_bytes).unwrap();
+        fs::write(
+            transfer.join("feed.json"),
+            serde_json::to_vec_pretty(&FeedDocument {
+                items: vec![FeedItem {
+                    slug: "core-ext".into(),
+                    version: "2.0".into(),
+                    kind: "sysext".into(),
+                    scope: "official_public".into(),
+                    publisher: Some(OFFICIAL_PUBLISHER.into()),
+                    publisher_org_id: Some(OFFICIAL_PUBLISHER_ORG_ID.into()),
+                    release_seq: Some(5),
+                    root_digest_sha384: Some(root_sha),
+                    ..Default::default()
+                }],
+                feed: Some(FeedMetadataEnvelope {
+                    schema_version: 1,
+                    generated_at: 1_700_000_000,
+                    expires_at: Some(1_700_003_600),
+                    metadata_ttl_secs: Some(3600),
+                    min_release_seq: Some(1),
+                    trust_epoch: Some(1),
+                    trust_sha384: None,
+                }),
+                cached_at: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Unanchored `transfer_dir/trust.json` with NO `--trust` and NO `committed_trust_sha384` -> REJECTED!
+        let mut backend = MockSysupdateBackend::default();
+        let (_, err_unanchored, code_unanchored) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code_unanchored, 1);
+        assert!(err_unanchored.unwrap().contains("unanchored transfer_dir/trust.json"));
+
+        // 2. Mismatched `committed_trust_sha384` -> REJECTED!
+        backend.security_state.committed_trust_sha384 = Some("0".repeat(96));
+        let (_, err_mismatch, code_mismatch) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code_mismatch, 1);
+        assert!(err_mismatch.unwrap().contains("disagrees with host committed_trust_sha384"));
+
+        // 3. Matching `committed_trust_sha384` + `trust.epoch >= host_sec.trust_epoch` -> ACCEPTED!
+        backend.security_state.committed_trust_sha384 = Some(os_sha256::sha384_hex(&trust_v1));
+        backend.security_state.trust_epoch = 1;
+        let (_, err_ok, code_ok) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err_ok, code_ok), (None, 0));
+
+        // 4. Stale `trust.epoch < host_sec.trust_epoch` -> REJECTED!
+        backend.security_state.trust_epoch = 2;
+        let (_, err_stale, code_stale) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code_stale, 1);
+        assert!(err_stale.unwrap().contains("behind host out-of-/var SecurityStateRecord trust_epoch"));
+
+        // 5. Dual-signed `TrustRotation` chaining from pinned anchor (v1) -> transfer_dir/trust.json (v2)
+        //    via `transfer_dir/rotations.json` succeeds even on `--dry-run`!
+        fs::write(&anchor_file, &trust_v1).unwrap();
+        fs::write(transfer.join("trust.json"), &trust_v2).unwrap();
+        fs::write(
+            transfer.join("rotations.json"),
+            serde_json::to_vec(&rot_v1_to_v2).unwrap(),
+        )
+        .unwrap();
+        backend.security_state.committed_trust_sha384 = None;
+        backend.security_state.trust_epoch = 2;
+        let (_, err_rot_ok, code_rot_ok) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--trust",
+                anchor_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err_rot_ok, code_rot_ok), (None, 0));
+
+        // 6. Cold-root key in `del.signature.mldsa.key` revoked in `host_sec.revoked_keys`
+        //    (even when trust bundle on disk has NOT revoked it yet!) -> REJECTED!
+        let rpk = cold_root.public_keys();
+        backend.security_state.revoked_keys.insert(rpk.dsa_kid_hex.clone());
+        let (_, err_rev_mldsa, code_rev_mldsa) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--trust",
+                anchor_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code_rev_mldsa, 1);
+        assert!(err_rev_mldsa.unwrap().contains("cold-root key"));
+
+        // 7. Cold-root SLH key in `del.signature.slh.key` revoked in `host_sec.revoked_keys` -> REJECTED!
+        backend.security_state.revoked_keys.clear();
+        backend.security_state.revoked_keys.insert(rpk.slh_kid_hex.clone());
+        let (_, err_rev_slh, code_rev_slh) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                transfer.to_str().unwrap(),
+                "--trust",
+                anchor_file.to_str().unwrap(),
+                "--now=1700000100",
+                "--dry-run",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code_rev_slh, 1);
+        assert!(err_rev_slh.unwrap().contains("cold-root key"));
 
         let _ = fs::remove_dir_all(&root);
     }

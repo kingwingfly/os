@@ -364,6 +364,7 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
     let pins_json = serde_json::to_vec(&json!({
         "pins": [{
             "publisher_key_id": "p5-e2e-key",
+            "subject_org_id": "p5-e2e",
             "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
             "dsa_kid_hex": pk.dsa_kid_hex,
             "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
@@ -479,6 +480,17 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         &["test", "-f", "/var/lib/machines/p5os.v/p5os_4.0.raw"],
         ExecOpts::default(),
     )?;
+    // Verify staged BLS entry uses valid `root=cowfs:UUID=... ro` (never unsupported `cowfs:file:`).
+    let staged_bls = exec_cmd_ok(
+        page,
+        &["cat", "/boot/loader/entries/p5os-4.0.conf"],
+        ExecOpts::default(),
+    )?
+    .stdout;
+    ensure(
+        staged_bls.contains("root=cowfs:UUID=sysupdate-p5os-4.0") && !staged_bls.contains("cowfs:file:"),
+        format!("staged BLS entry must use valid cowfs:UUID root target: {staged_bls:?}"),
+    )?;
 
     // Vacuum retains active + >=1 blessed fallback >= min_release_seq even with --keep 0.
     let vac_raw = exec_cmd_ok(
@@ -495,9 +507,16 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         format!("vacuum must retain active/fallback entries: {vac_doc}"),
     )?;
 
-    // When running against live Wrangler Worker, verify GET /api/cloud/catalog exposes `"feed"` envelope.
+    // When running against live Wrangler Worker, authenticate as root first and verify
+    // GET /api/cloud/catalog?scope=official_public exposes a valid `"feed"` envelope.
     if ctx.is_wrangler {
+        ctx.ensure_root_bootstrapped()?;
         let mut client = ctx.http_client()?;
+        let login = ctx.login_root(&mut client)?;
+        ensure(
+            login.ok(),
+            format!("root login failed ({}): {}", login.status(), login.text()),
+        )?;
         let resp = client.get("/api/cloud/catalog?scope=official_public", &[])?;
         ensure(resp.ok(), format!("GET /api/cloud/catalog failed: {}", resp.status()))?;
         let cat_doc = resp.json()?;
@@ -511,25 +530,61 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
     // -----------------------------------------------------------------------
     // 5. Stage 2 PID 1 `systemctl soft-reboot`:
     //    record workerInstanceId, verify kernel mismatch fails fast (EXDEV),
-    //    and verify in-place PID 1 soft-reboot preserves identical workerInstanceId!
+    //    and verify workerInstanceId remains identical on the same Web Worker!
     // -----------------------------------------------------------------------
     let before_worker_id: String = page
-        .evaluate(r#"(async () => {
-            const p = await window.__osKernelPortPromise?.() ?? window.__osKernelPort;
-            const st = p ? await p.request('boot_status', {}) : null;
-            return st?.workerInstanceId || st?.worker_instance_id || '';
-        })()"#)?
+        .evaluate_async(
+            r#"(async () => {
+                const st = await window.os?.bootStatus?.();
+                return st?.workerInstanceId || st?.worker_instance_id || '';
+            })()"#,
+        )?
         .as_str()
         .unwrap_or("")
         .to_owned();
+    ensure(
+        !before_worker_id.is_empty(),
+        "expected non-empty workerInstanceId from window.os.bootStatus()",
+    )?;
 
-    // Negative test: kernel digest mismatch in /run/nextroot/usr/lib/os-kernel.json -> EXDEV / ineligible!
+    // Negative test: mount a distinct tmpfs at /run/nextroot with valid preserved mount dirs +
+    // wasm init header + a structurally valid WasmKernelDescriptor carrying a mismatched sha384 ->
+    // `systemctl soft-reboot` must fail fast with kernel_match=false / EXDEV / mismatch!
+    let mismatched_kernel_json = serde_json::to_vec(&abi::boot::default_uki_descriptor(
+        "9.9-mismatch",
+        &"0".repeat(96),
+        abi::boot::EMPTY_SHA384,
+        None,
+        None,
+    ))
+    .map_err(|e| fail(format!("serialize mismatch kernel descriptor: {e}")))?;
     exec_sh(
         page,
-        "mkdir -p /run/nextroot/usr/lib && printf '{\"sha384\":\"%s\"}\\n' '000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000' > /run/nextroot/usr/lib/os-kernel.json",
+        "mkdir -p /run/nextroot && \
+         mount -t tmpfs tmpfs /run/nextroot && \
+         mkdir -p /run/nextroot/proc /run/nextroot/dev /run/nextroot/run /run/nextroot/sys \
+                  /run/nextroot/boot /run/nextroot/var /run/nextroot/home /run/nextroot/tmp \
+                  /run/nextroot/usr/bin /run/nextroot/usr/lib",
         sudo.clone(),
     )?;
+    page_put(
+        page,
+        "/run/nextroot/usr/bin/init",
+        b"\0asm\x01\0\0\0",
+        0o755,
+        true,
+        true,
+    )?;
+    page_put(
+        page,
+        "/run/nextroot/usr/lib/os-kernel.json",
+        &mismatched_kernel_json,
+        0o644,
+        true,
+        true,
+    )?;
     let mismatch_res = exec_cmd(page, &["systemctl", "soft-reboot"], sudo.clone())?;
+    let _ = exec_sh(page, "umount /run/nextroot && rmdir /run/nextroot", sudo.clone());
     ensure(
         mismatch_res.status != 0
             && (mismatch_res.stderr.contains("EXDEV")
@@ -540,25 +595,23 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
             mismatch_res.status, mismatch_res.stderr
         ),
     )?;
-    exec_sh(page, "rm -rf /run/nextroot/usr/lib/os-kernel.json", sudo.clone())?;
 
     // Verify workerInstanceId remained unchanged after rejected soft-reboot.
-    if !before_worker_id.is_empty() {
-        let after_reject_id: String = page
-            .evaluate(r#"(async () => {
-                const p = await window.__osKernelPortPromise?.() ?? window.__osKernelPort;
-                const st = p ? await p.request('boot_status', {}) : null;
+    let after_reject_id: String = page
+        .evaluate_async(
+            r#"(async () => {
+                const st = await window.os?.bootStatus?.();
                 return st?.workerInstanceId || st?.worker_instance_id || '';
-            })()"#)?
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        ensure_eq(
-            after_reject_id,
-            before_worker_id,
-            "workerInstanceId unchanged after rejected soft-reboot",
-        )?;
-    }
+            })()"#,
+        )?
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    ensure_eq(
+        after_reject_id,
+        before_worker_id,
+        "workerInstanceId unchanged after rejected soft-reboot",
+    )?;
 
     // -----------------------------------------------------------------------
     // 6. Cryptographic Factory Reset via Stage 0 Menu UI confirmation modal:
@@ -572,6 +625,8 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
     page.navigate(&format!("{url}/?boot_menu=1"))?;
     wait_visible(page, "[data-stage0-factory-reset]")?;
     wait_visible(page, "[data-stage0-attempt-status]")?;
+    wait_visible(page, "[data-stage0-entry-bare-id=\"p5os-4.0.conf\"]")?;
+    wait_visible(page, "[data-stage0-entry-bare-id=\"os-local.conf\"]")?;
 
     // Click Factory Reset... button -> confirm button MUST stay disabled until exact "FACTORY-RESET".
     page.evaluate(r#"document.querySelector('[data-stage0-factory-reset]')?.click()"#)?;
@@ -614,7 +669,15 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         r#"!document.querySelector('[data-stage0-factory-reset-dialog]') && /Factory reset completed/i.test(document.querySelector('[data-stage0-status]')?.textContent || '')"#,
     )?;
 
-    // Boot selected entry and verify old /var sentinel is gone while boot attempt_id advanced monotonically!
+    // Explicitly select the real bootable `os-local.conf` entry (Step 4 set `loader.conf` default
+    // to the synthetic 2-file `p5os-4.0.conf` update slot), then boot and verify old /var sentinel
+    // is gone while boot attempt_id advanced monotonically!
+    page.evaluate(r#"document.querySelector('[data-stage0-entry-bare-id="os-local.conf"]')?.click()"#)?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('[data-stage0-entry-bare-id="os-local.conf"]')?.getAttribute('aria-selected') === 'true'"#,
+    )?;
     page.evaluate(r#"document.querySelector('[data-stage0-boot-btn]')?.click()"#)?;
     wait_for_desktop_ready(page)?;
 

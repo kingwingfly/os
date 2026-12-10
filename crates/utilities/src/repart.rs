@@ -8,7 +8,9 @@
 //! (`EOPNOTSUPP`) until Phase 6 native TPM2 integration.
 
 use crate::bless_boot::{JsonMode, abi_err_io, errno_io};
-use crate::systemd_creds::{load_recipient_public_key, write_file_atomic_mode};
+use crate::systemd_creds::{
+    load_host_keypair_for_id, load_recipient_public_key, write_file_atomic_mode,
+};
 use abi::Errno;
 use abi::boot::DEV_MAPPER_CONTROL;
 use abi::contract::{cowfs_ioctl, dm_ioctl};
@@ -21,25 +23,32 @@ use abi::repart::{
 use abi::volume::{CowfsInfoResp, CowfsMkfsReq, RepartGrowReq, RepartGrowResp, RepartListResp, RepartVolumeInfo};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use cowfs::block_store::{format_block_store, open_block_store};
+use cowfs::block_store::{
+    BLOCK_STORE_DEFAULT_SECTOR_SIZE, BlockBacking, format_block_store, open_block_store,
+};
 use cowfs::fs::{CowFs, CowFsConfig, CowFsOpenMode};
 use cowfs::gpt::{
     GPT_ALIGN_BYTES, GPT_ATTR_FACTORY_RESET, GptDisk, GptGuid, GptPartitionSpec, GptPlanAction,
     SliceBlockBacking,
 };
 use cowtree::{VolumeId, WriterMode};
-use os_luks2::kdf::KdfParams;
-use os_luks2::{FormatOptions, UnlockedVolume, format_to_writer, is_luks2, read_tokens};
-use pqc_auth::creds::seal_luks2_pqc_token;
+use os_luks2::cipher::{XtsCipher, plain64_iv_sector};
+use os_luks2::kdf::{KdfLimits, KdfParams};
+use os_luks2::{
+    FormatOptions, UnlockedVolume, format_to_writer, is_luks2, open_from_reader, read_tokens,
+};
+use pqc_auth::creds::{
+    LUKS2_PQC_TOKEN_TYPE, seal_luks2_pqc_token, unseal_luks2_pqc_token,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use vfs::{Cred, Filesystem as _};
+use vfs::{BoxFuture, Cred, Filesystem as _, Handle, OpenOptions as VfsOpenOptions, WriteAt};
 use zeroize::{Zeroize as _, Zeroizing};
 
 pub const REPART_LUKS2_TOKEN_TYPE: &str = "os-repart";
@@ -168,7 +177,22 @@ pub trait RepartVolumeBackend {
         mapper_name: &str,
         unlocked: &UnlockedVolume,
         data_size: u64,
+        def: &RepartDefinition,
+        label: &str,
+        uuid: &str,
         mkfs_req: &CowfsMkfsReq,
+        grow_req: &RepartGrowReq,
+        root_dir: &Path,
+        copy_files: &[RepartCopyFiles],
+    ) -> io::Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn grow_encrypted_cowfs(
+        &mut self,
+        backing_file: &fs::File,
+        backing_path: &str,
+        mapper_name: &str,
+        unlocked: &UnlockedVolume,
+        new_data_size: u64,
         grow_req: &RepartGrowReq,
     ) -> io::Result<()>;
     fn populate_logical_copy_files(
@@ -304,7 +328,154 @@ impl RepartVolumeBackend for OsRepartVolumeBackend {
         mapper_name: &str,
         unlocked: &UnlockedVolume,
         data_size: u64,
+        def: &RepartDefinition,
+        label: &str,
+        uuid: &str,
         mkfs_req: &CowfsMkfsReq,
+        grow_req: &RepartGrowReq,
+        root_dir: &Path,
+        copy_files: &[RepartCopyFiles],
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        use std::os::fd::AsRawFd as _;
+        #[cfg(target_os = "wasi")]
+        use std::os::wasi::io::AsRawFd as _;
+
+        let fallback_direct = || -> io::Result<()> {
+            let total_len = backing_file.metadata()?.len();
+            let luks_backing =
+                open_luks2_block_backing(backing_file, 0, total_len, unlocked)
+                    .map_err(|e| errno_io(Errno::EIO, &e))?;
+            format_cowfs_on_backing(luks_backing, def, label, uuid, root_dir, copy_files)
+                .map_err(|e| errno_io(Errno::EIO, &e))
+        };
+
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        {
+            let _ = (backing_path, mapper_name, data_size, mkfs_req, grow_req);
+            return fallback_direct();
+        }
+
+        #[cfg(any(unix, target_os = "wasi"))]
+        {
+            let backing_fd = u32::try_from(backing_file.as_raw_fd())
+                .map_err(|_| errno_io(Errno::EBADF, "invalid backing fd"))?;
+
+            let ctl_fd = match Self::open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
+                Ok(fd) => fd,
+                Err(e) if os_posix::errno_of(&e) == Some(Errno::ENOENT) => {
+                    // Host/standalone environment without kernel dm-crypt: format & populate
+                    // the inner encrypted os-cowfs BlockStore directly via streaming XTS!
+                    return fallback_direct();
+                }
+                Err(e) => return Err(e),
+            };
+            let key_bits = u16::try_from(unlocked.info.key_bits)
+                .map_err(|_| errno_io(Errno::EINVAL, "invalid key_bits"))?;
+            let mut req = dm_ioctl::DmCreateRequest {
+                name: mapper_name.to_owned(),
+                backing_fd,
+                backing_path: backing_path.to_owned(),
+                cipher: unlocked.info.cipher.clone(),
+                key_bits,
+                kdf: unlocked.info.kdf.clone(),
+                volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
+                sector_size: unlocked.info.sector_size,
+                data_offset: unlocked.info.data_offset,
+                data_size,
+                iv_tweak: unlocked.info.iv_tweak,
+                read_only: false,
+                uuid: unlocked.info.uuid.clone(),
+                label: unlocked.info.label.clone(),
+            };
+            let arg_res = serde_json::to_value(&req);
+            req.volume_key_b64.zeroize();
+            let arg = arg_res.map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
+            let create_res = Self::call_one(abi::Call::Ioctl {
+                fd: ctl_fd.into(),
+                request: dm_ioctl::DM_DEV_CREATE,
+                arg,
+            });
+            Self::close_fd(ctl_fd);
+            create_res?;
+
+            let dm_path = format!("/dev/mapper/{mapper_name}");
+            let fmt_res = (|| -> io::Result<()> {
+                let dm_fd = Self::open_fd(&dm_path, abi::O_RDWR | abi::O_NOFOLLOW)?;
+                let mk_arg = serde_json::to_value(mkfs_req)
+                    .map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
+                let mk_res = Self::call_one(abi::Call::Ioctl {
+                    fd: dm_fd.into(),
+                    request: cowfs_ioctl::COWFS_IOC_MKFS,
+                    arg: mk_arg,
+                });
+                let grow_res = if mk_res.is_ok() {
+                    let gr_arg = serde_json::to_value(grow_req)
+                        .map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
+                    Self::call_one(abi::Call::Ioctl {
+                        fd: dm_fd.into(),
+                        request: COWFS_IOC_REPART_GROW,
+                        arg: gr_arg,
+                    })
+                } else {
+                    Ok(Value::Null)
+                };
+                Self::close_fd(dm_fd);
+                mk_res?;
+                // H9: Propagate COWFS_IOC_REPART_GROW errors instead of discarding them!
+                grow_res?;
+
+                // H8: Populate CopyFiles= on encrypted logical volumes before tearing down dm-crypt!
+                if !copy_files.is_empty() {
+                    let mount_dir = format!("/run/repart/{mapper_name}");
+                    fs::create_dir_all(&mount_dir)?;
+                    os_posix::mount(
+                        Some(Path::new(&dm_path)),
+                        Path::new(&mount_dir),
+                        Some("cowfs"),
+                        0,
+                        None,
+                    )?;
+                    let copy_res = (|| -> io::Result<()> {
+                        for cf in copy_files {
+                            let src = join_under_root(root_dir, &cf.source);
+                            let rel_dst = cf.target.as_deref().unwrap_or(&cf.source);
+                            let dst = join_under_root(Path::new(&mount_dir), rel_dst);
+                            copy_tree_recursive(&src, &dst)?;
+                        }
+                        Ok(())
+                    })();
+                    let _ = os_posix::umount(Path::new(&mount_dir));
+                    let _ = fs::remove_dir(&mount_dir);
+                    copy_res?;
+                }
+                Ok(())
+            })();
+
+            if let Ok(rm_fd) = Self::open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
+                let rm_arg = serde_json::to_value(dm_ioctl::DmRemoveRequest {
+                    name: mapper_name.to_owned(),
+                })
+                .unwrap_or(Value::Null);
+                let _ = Self::call_one(abi::Call::Ioctl {
+                    fd: rm_fd.into(),
+                    request: dm_ioctl::DM_DEV_REMOVE,
+                    arg: rm_arg,
+                });
+                Self::close_fd(rm_fd);
+            }
+            fmt_res
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grow_encrypted_cowfs(
+        &mut self,
+        backing_file: &fs::File,
+        backing_path: &str,
+        mapper_name: &str,
+        unlocked: &UnlockedVolume,
+        new_data_size: u64,
         grow_req: &RepartGrowReq,
     ) -> io::Result<()> {
         #[cfg(unix)]
@@ -312,88 +483,89 @@ impl RepartVolumeBackend for OsRepartVolumeBackend {
         #[cfg(target_os = "wasi")]
         use std::os::wasi::io::AsRawFd as _;
 
-        #[cfg(any(unix, target_os = "wasi"))]
-        let backing_fd = u32::try_from(backing_file.as_raw_fd())
-            .map_err(|_| errno_io(Errno::EBADF, "invalid backing fd"))?;
+        let fallback_direct = || -> io::Result<()> {
+            let total_len = backing_file.metadata()?.len();
+            let luks_backing =
+                open_luks2_block_backing(backing_file, 0, total_len, unlocked)
+                    .map_err(|e| errno_io(Errno::EIO, &e))?;
+            grow_cowfs_on_backing(luks_backing).map_err(|e| errno_io(Errno::EIO, &e))
+        };
+
         #[cfg(not(any(unix, target_os = "wasi")))]
         {
-            let _ = (backing_file, backing_path, mapper_name, unlocked, data_size, mkfs_req, grow_req);
-            return Ok(());
+            let _ = (backing_path, mapper_name, new_data_size, grow_req);
+            return fallback_direct();
         }
 
-        let ctl_fd = match Self::open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
-            Ok(fd) => fd,
-            Err(e) if os_posix::errno_of(&e) == Some(Errno::ENOENT) => {
-                // Host/test environment without kernel dm-crypt: LUKS2 container is still formatted.
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        let key_bits = u16::try_from(unlocked.info.key_bits)
-            .map_err(|_| errno_io(Errno::EINVAL, "invalid key_bits"))?;
-        let mut req = dm_ioctl::DmCreateRequest {
-            name: mapper_name.to_owned(),
-            backing_fd,
-            backing_path: backing_path.to_owned(),
-            cipher: unlocked.info.cipher.clone(),
-            key_bits,
-            kdf: unlocked.info.kdf.clone(),
-            volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
-            sector_size: unlocked.info.sector_size,
-            data_offset: unlocked.info.data_offset,
-            data_size,
-            iv_tweak: unlocked.info.iv_tweak,
-            read_only: false,
-            uuid: unlocked.info.uuid.clone(),
-            label: unlocked.info.label.clone(),
-        };
-        let arg_res = serde_json::to_value(&req);
-        req.volume_key_b64.zeroize();
-        let arg = arg_res.map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
-        let create_res = Self::call_one(abi::Call::Ioctl {
-            fd: ctl_fd.into(),
-            request: dm_ioctl::DM_DEV_CREATE,
-            arg,
-        });
-        Self::close_fd(ctl_fd);
-        create_res?;
+        #[cfg(any(unix, target_os = "wasi"))]
+        {
+            let backing_fd = u32::try_from(backing_file.as_raw_fd())
+                .map_err(|_| errno_io(Errno::EBADF, "invalid backing fd"))?;
 
-        let dm_path = format!("/dev/mapper/{mapper_name}");
-        let fmt_res = (|| -> io::Result<()> {
-            let dm_fd = Self::open_fd(&dm_path, abi::O_RDWR | abi::O_NOFOLLOW)?;
-            let mk_arg = serde_json::to_value(mkfs_req)
-                .map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
-            let mk_res = Self::call_one(abi::Call::Ioctl {
-                fd: dm_fd.into(),
-                request: cowfs_ioctl::COWFS_IOC_MKFS,
-                arg: mk_arg,
+            let ctl_fd = match Self::open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
+                Ok(fd) => fd,
+                Err(e) if os_posix::errno_of(&e) == Some(Errno::ENOENT) => {
+                    return fallback_direct();
+                }
+                Err(e) => return Err(e),
+            };
+            let key_bits = u16::try_from(unlocked.info.key_bits)
+                .map_err(|_| errno_io(Errno::EINVAL, "invalid key_bits"))?;
+            let mut req = dm_ioctl::DmCreateRequest {
+                name: mapper_name.to_owned(),
+                backing_fd,
+                backing_path: backing_path.to_owned(),
+                cipher: unlocked.info.cipher.clone(),
+                key_bits,
+                kdf: unlocked.info.kdf.clone(),
+                volume_key_b64: BASE64.encode(unlocked.volume_key.as_bytes()),
+                sector_size: unlocked.info.sector_size,
+                data_offset: unlocked.info.data_offset,
+                data_size: new_data_size,
+                iv_tweak: unlocked.info.iv_tweak,
+                read_only: false,
+                uuid: unlocked.info.uuid.clone(),
+                label: unlocked.info.label.clone(),
+            };
+            let arg_res = serde_json::to_value(&req);
+            req.volume_key_b64.zeroize();
+            let arg = arg_res.map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
+            let create_res = Self::call_one(abi::Call::Ioctl {
+                fd: ctl_fd.into(),
+                request: dm_ioctl::DM_DEV_CREATE,
+                arg,
             });
-            if mk_res.is_ok() {
+            Self::close_fd(ctl_fd);
+            create_res?;
+
+            let dm_path = format!("/dev/mapper/{mapper_name}");
+            let grow_res = (|| -> io::Result<()> {
+                let dm_fd = Self::open_fd(&dm_path, abi::O_RDWR | abi::O_NOFOLLOW)?;
                 let gr_arg = serde_json::to_value(grow_req)
                     .map_err(|e| errno_io(Errno::EINVAL, &e.to_string()))?;
-                let _ = Self::call_one(abi::Call::Ioctl {
+                let res = Self::call_one(abi::Call::Ioctl {
                     fd: dm_fd.into(),
                     request: COWFS_IOC_REPART_GROW,
                     arg: gr_arg,
                 });
-            }
-            Self::close_fd(dm_fd);
-            mk_res.map(|_| ())
-        })();
+                Self::close_fd(dm_fd);
+                res.map(|_| ())
+            })();
 
-        if let Ok(rm_fd) = Self::open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
-            let rm_arg = serde_json::to_value(dm_ioctl::DmRemoveRequest {
-                name: mapper_name.to_owned(),
-            })
-            .unwrap_or(Value::Null);
-            let _ = Self::call_one(abi::Call::Ioctl {
-                fd: rm_fd.into(),
-                request: dm_ioctl::DM_DEV_REMOVE,
-                arg: rm_arg,
-            });
-            Self::close_fd(rm_fd);
+            if let Ok(rm_fd) = Self::open_fd(DEV_MAPPER_CONTROL, abi::O_RDWR) {
+                let rm_arg = serde_json::to_value(dm_ioctl::DmRemoveRequest {
+                    name: mapper_name.to_owned(),
+                })
+                .unwrap_or(Value::Null);
+                let _ = Self::call_one(abi::Call::Ioctl {
+                    fd: rm_fd.into(),
+                    request: dm_ioctl::DM_DEV_REMOVE,
+                    arg: rm_arg,
+                });
+                Self::close_fd(rm_fd);
+            }
+            grow_res
         }
-        fmt_res
     }
 
     fn populate_logical_copy_files(
@@ -407,7 +579,8 @@ impl RepartVolumeBackend for OsRepartVolumeBackend {
         }
         let mount_dir = format!("/run/repart/{volume_id}");
         fs::create_dir_all(&mount_dir)?;
-        let source = format!("cowfs:volume:{volume_id}");
+        // H8: Both Stage 2 kernels accept `volume:<uuid>` (rejecting `cowfs:volume:...` with ENOTBLK).
+        let source = format!("volume:{volume_id}");
         os_posix::mount(
             Some(Path::new(&source)),
             Path::new(&mount_dir),
@@ -1045,12 +1218,17 @@ fn run_logical_mode(
 
                 if let Some((_tok_type, tok_uuid, cur_len)) = inspect_luks2_repart_token(&img_path)
                 {
+                    let eff_uuid = if tok_uuid.is_empty() {
+                        uuid.clone()
+                    } else {
+                        tok_uuid
+                    };
                     let needs_grow = def.grow_file_system && target_bytes > cur_len;
                     let new_len = if needs_grow { target_bytes } else { cur_len };
                     if needs_grow {
                         changed = true;
                         if !opts.dry_run {
-                            let f = OpenOptions::new()
+                            let mut f = OpenOptions::new()
                                 .read(true)
                                 .write(true)
                                 .open(&img_path)
@@ -1059,13 +1237,63 @@ fn run_logical_mode(
                                 .map_err(|e| format!("grow {}: {e}", img_path.display()))?;
                             f.sync_all()
                                 .map_err(|e| format!("sync {}: {e}", img_path.display()))?;
+                            // H9: Grow the inner encrypted `CowFs` `BlockStore` as well; roll back
+                            // backing file length on failure so the inner filesystem is never stranded!
+                            if def.format == RepartFormat::Cowfs {
+                                let grow_res = (|| -> Result<(), String> {
+                                    let unlocked =
+                                        unlock_luks2_repart_reader(&mut f, def, &label, opts)?;
+                                    let new_data_size = align_down_4k(
+                                        new_len.saturating_sub(unlocked.info.data_offset),
+                                    );
+                                    if new_data_size < cowfs::block_store::BLOCK_STORE_MIN_BYTES {
+                                        return Err(format!(
+                                            "grown encrypted data segment ({new_data_size} bytes) too small for os-cowfs"
+                                        ));
+                                    }
+                                    let mapper = format!(
+                                        "repart-{}",
+                                        eff_uuid.chars().take(12).collect::<String>()
+                                    );
+                                    let gr_req = RepartGrowReq {
+                                        volume: None,
+                                        new_size_bytes: new_data_size,
+                                        repart_type: Some(def.partition_type),
+                                        repart_uuid: Some(eff_uuid.clone()),
+                                        factory_reset: Some(def.factory_reset),
+                                    };
+                                    gr_req.validate()?;
+                                    backend
+                                        .grow_encrypted_cowfs(
+                                            &f,
+                                            &img_path.to_string_lossy(),
+                                            &mapper,
+                                            &unlocked,
+                                            new_data_size,
+                                            &gr_req,
+                                        )
+                                        .map_err(|e| {
+                                            format!(
+                                                "grow encrypted cowfs {}: {e}",
+                                                img_path.display()
+                                            )
+                                        })
+                                })();
+                                if let Err(err) = grow_res {
+                                    let _ = f.set_len(cur_len);
+                                    let _ = f.sync_all();
+                                    return Err(err);
+                                }
+                                f.sync_all()
+                                    .map_err(|e| format!("sync {}: {e}", img_path.display()))?;
+                            }
                         }
                     }
                     report_entries.push(RepartReportEntry {
                         filename: fname,
                         partition_type: def.partition_type.as_str().to_owned(),
                         label,
-                        uuid: if tok_uuid.is_empty() { uuid } else { tok_uuid },
+                        uuid: eff_uuid,
                         format: def.format.as_str().to_owned(),
                         encrypt: def.encrypt.as_str().to_owned(),
                         factory_reset: def.factory_reset,
@@ -1105,7 +1333,9 @@ fn run_logical_mode(
                         file.sync_all()
                             .map_err(|e| format!("sync {}: {e}", img_path.display()))?;
                         if def.format == RepartFormat::Cowfs {
-                            let data_size = target_bytes.saturating_sub(unlocked.info.data_offset);
+                            let data_size = align_down_4k(
+                                target_bytes.saturating_sub(unlocked.info.data_offset),
+                            );
                             let mapper = format!(
                                 "repart-{}",
                                 uuid.chars().take(12).collect::<String>()
@@ -1124,19 +1354,27 @@ fn run_logical_mode(
                                 repart_uuid: Some(uuid.clone()),
                                 factory_reset: Some(def.factory_reset),
                             };
-                            backend
-                                .format_encrypted_cowfs(
-                                    &file,
-                                    &img_path.to_string_lossy(),
-                                    &mapper,
-                                    &unlocked,
-                                    data_size,
-                                    &mk_req,
-                                    &gr_req,
-                                )
-                                .map_err(|e| {
-                                    format!("format encrypted cowfs {}: {e}", img_path.display())
-                                })?;
+                            if let Err(e) = backend.format_encrypted_cowfs(
+                                &file,
+                                &img_path.to_string_lossy(),
+                                &mapper,
+                                &unlocked,
+                                data_size,
+                                def,
+                                &label,
+                                &uuid,
+                                &mk_req,
+                                &gr_req,
+                                &opts.root_dir,
+                                &def.copy_files,
+                            ) {
+                                drop(file);
+                                let _ = fs::remove_file(&img_path);
+                                return Err(format!(
+                                    "format encrypted cowfs {}: {e}",
+                                    img_path.display()
+                                ));
+                            }
                         }
                     }
                     report_entries.push(RepartReportEntry {
@@ -1168,6 +1406,10 @@ fn run_logical_mode(
     })
 }
 
+fn align_down_4k(bytes: u64) -> u64 {
+    bytes & !4095u64
+}
+
 fn align_up_mib(bytes: u64) -> u64 {
     let rem = bytes % GPT_ALIGN_BYTES;
     if rem == 0 {
@@ -1191,20 +1433,332 @@ fn compute_auto_image_size(defs: &[RepartDefinition]) -> u64 {
     align_up_mib(sum.max(8 * GPT_ALIGN_BYTES))
 }
 
-fn format_cowfs_on_gpt_partition(
-    file: &mut fs::File,
-    start_byte: u64,
-    end_byte: u64,
+/// Streaming LUKS2 `aes-xts-plain64` [`BlockBacking`] over a [`SliceBlockBacking<fs::File>`],
+/// matching kernel `dm-crypt` IV/sector semantics bit-for-bit with zero full-partition RAM buffering
+/// (H6, H8, H9).
+struct Luks2BlockBacking {
+    backing: Rc<SliceBlockBacking<fs::File>>,
+    cipher: XtsCipher,
+    cipher_sector_size: usize,
+    iv_tweak: u64,
+}
+
+impl BlockBacking for Luks2BlockBacking {
+    fn byte_len(&self) -> u64 {
+        self.backing.byte_len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        BLOCK_STORE_DEFAULT_SECTOR_SIZE
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.backing.is_read_only()
+    }
+
+    fn read_at<'a>(&'a self, offset: u64, dst: &'a mut [u8]) -> BoxFuture<'a, usize> {
+        Box::pin(async move {
+            let n = self.backing.read_at(offset, dst).await?;
+            if n == 0 {
+                return Ok(0);
+            }
+            if !n.is_multiple_of(self.cipher_sector_size) {
+                return Err(Errno::EIO);
+            }
+            let first_iv =
+                plain64_iv_sector(offset, self.cipher_sector_size).map_err(|_| Errno::EIO)?;
+            self.cipher
+                .decrypt_area(first_iv, self.iv_tweak, self.cipher_sector_size, &mut dst[..n])
+                .map_err(|_| Errno::EIO)?;
+            Ok(n)
+        })
+    }
+
+    fn write_at<'a>(&'a self, offset: u64, src: &'a [u8]) -> BoxFuture<'a, usize> {
+        Box::pin(async move {
+            if self.is_read_only() {
+                return Err(Errno::EROFS);
+            }
+            if src.is_empty() {
+                return Ok(0);
+            }
+            if !src.len().is_multiple_of(self.cipher_sector_size) {
+                return Err(Errno::EINVAL);
+            }
+            let mut encrypted = Zeroizing::new(src.to_vec());
+            let first_iv =
+                plain64_iv_sector(offset, self.cipher_sector_size).map_err(|_| Errno::EIO)?;
+            self.cipher
+                .encrypt_area(
+                    first_iv,
+                    self.iv_tweak,
+                    self.cipher_sector_size,
+                    &mut encrypted,
+                )
+                .map_err(|_| Errno::EIO)?;
+            self.backing.write_at(offset, &encrypted).await
+        })
+    }
+
+    fn flush(&self) -> BoxFuture<'_, ()> {
+        self.backing.flush()
+    }
+}
+
+fn open_luks2_block_backing(
+    file: &fs::File,
+    part_start: u64,
+    part_end: u64,
+    unlocked: &UnlockedVolume,
+) -> Result<Rc<Luks2BlockBacking>, String> {
+    let slice_len = part_end.saturating_sub(part_start);
+    if unlocked.info.data_offset >= slice_len {
+        return Err(format!(
+            "LUKS2 data_offset ({}) exceeds partition length ({slice_len})",
+            unlocked.info.data_offset
+        ));
+    }
+    let data_len = align_down_4k(slice_len - unlocked.info.data_offset);
+    if data_len < cowfs::block_store::BLOCK_STORE_MIN_BYTES {
+        return Err(format!(
+            "LUKS2 data segment ({data_len} bytes) is smaller than minimum os-cowfs BlockStore size"
+        ));
+    }
+    let data_start = part_start
+        .checked_add(unlocked.info.data_offset)
+        .ok_or_else(|| "LUKS2 data_start overflow".to_owned())?;
+    let data_end = data_start
+        .checked_add(data_len)
+        .ok_or_else(|| "LUKS2 data_end overflow".to_owned())?;
+    let cloned = file
+        .try_clone()
+        .map_err(|e| format!("clone backing file handle: {e}"))?;
+    let raw_slice = Rc::new(
+        SliceBlockBacking::new(
+            cloned,
+            data_start,
+            data_end,
+            BLOCK_STORE_DEFAULT_SECTOR_SIZE,
+            false,
+        )
+        .map_err(|e| format!("LUKS2 data slice backing: {e:?}"))?,
+    );
+    let cipher = unlocked
+        .cipher()
+        .map_err(|e| format!("initialize LUKS2 XTS cipher: {e}"))?;
+    Ok(Rc::new(Luks2BlockBacking {
+        backing: raw_slice,
+        cipher,
+        cipher_sector_size: unlocked.info.sector_size as usize,
+        iv_tweak: unlocked.info.iv_tweak,
+    }))
+}
+
+fn read_existing_keyfile(
+    def: &RepartDefinition,
+    label: &str,
+    opts: &RepartCliOptions,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if let Some(ref explicit) = opts.key_file {
+        let bytes = Zeroizing::new(
+            fs::read(explicit)
+                .map_err(|e| format!("read --key-file {}: {e}", explicit.display()))?,
+        );
+        if bytes.is_empty() {
+            return Err(format!("keyfile '{}' is empty", explicit.display()));
+        }
+        return Ok(bytes);
+    }
+    let safe = sanitize_filename_token(label);
+    let system_kf = PathBuf::from("/etc/cryptsetup-keys.d").join(format!("{safe}.key"));
+    if system_kf.is_file() {
+        let bytes = Zeroizing::new(
+            fs::read(&system_kf)
+                .map_err(|e| format!("read {}: {e}", system_kf.display()))?,
+        );
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    let key_store_dir = opts
+        .key_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_STORAGE_DIR));
+    let auto_kf = key_store_dir.join(format!("{safe}-{}.key", def.partition_type.as_str()));
+    if auto_kf.is_file() {
+        let bytes = Zeroizing::new(
+            fs::read(&auto_kf).map_err(|e| format!("read {}: {e}", auto_kf.display()))?,
+        );
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    Err(format!(
+        "existing keyfile for encrypted partition '{label}' not found (pass --key-file or --key-dir)"
+    ))
+}
+
+fn unlock_luks2_repart_reader<R: io::Read + io::Seek>(
+    reader: &mut R,
+    def: &RepartDefinition,
+    label: &str,
+    opts: &RepartCliOptions,
+) -> Result<UnlockedVolume, String> {
+    let passphrase: Zeroizing<Vec<u8>> = match def.encrypt {
+        RepartEncryptMode::KeyFile => read_existing_keyfile(def, label, opts)?,
+        RepartEncryptMode::Pqc => {
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek LUKS2 header: {e}"))?;
+            let tokens =
+                read_tokens(reader).map_err(|e| format!("read LUKS2 tokens for '{label}': {e}"))?;
+            let pqc_tok = tokens
+                .values()
+                .find(|t| t.get("type").and_then(Value::as_str) == Some(LUKS2_PQC_TOKEN_TYPE))
+                .ok_or_else(|| {
+                    format!(
+                        "encrypted partition '{label}' missing {LUKS2_PQC_TOKEN_TYPE} token for PQC unlock"
+                    )
+                })?;
+            let key_id_hex = pqc_tok.get("key_id_hex").and_then(Value::as_str);
+            let kp = load_host_keypair_for_id(
+                opts.host_key.as_deref(),
+                opts.key_dir.as_deref(),
+                key_id_hex,
+            )?;
+            unseal_luks2_pqc_token(&kp, pqc_tok, current_unix_secs())
+                .map_err(|e| format!("unseal LUKS2 PQC token for '{label}': {e}"))?
+        }
+        RepartEncryptMode::Tpm2 => {
+            return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
+        }
+        RepartEncryptMode::Off => {
+            return Err("internal error: unlock_luks2_repart_reader called with Encrypt=off".into());
+        }
+    };
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek LUKS2 header: {e}"))?;
+    open_from_reader(reader, &passphrase, &KdfLimits::default())
+        .map_err(|e| format!("unlock LUKS2 partition '{label}': {e}"))
+}
+
+async fn ensure_cowfs_dir_path<B: BlockBacking + 'static>(
+    fs: &CowFs<cowfs::block_store::BlockStore<B>, cowfs::block_store::BlockStore<B>>,
+    cred: &Cred,
+    rel_dir: &str,
+) -> Result<Handle, String> {
+    let mut cur = fs.root();
+    for seg in rel_dir
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        if seg == ".." {
+            return Err(format!("invalid CopyFiles target segment '{rel_dir}'"));
+        }
+        match fs.lookup(cred, &cur, seg).await {
+            Ok(entry) => cur = entry.handle,
+            Err(Errno::ENOENT) => {
+                let entry = fs
+                    .mkdir(cred, &cur, seg, 0o755)
+                    .await
+                    .map_err(|e| format!("mkdir '{seg}' in cowfs: {e:?}"))?;
+                cur = entry.handle;
+            }
+            Err(e) => return Err(format!("lookup '{seg}' in cowfs: {e:?}")),
+        }
+    }
+    Ok(cur)
+}
+
+async fn copy_host_tree_into_cowfs<B: BlockBacking + 'static>(
+    fs: &CowFs<cowfs::block_store::BlockStore<B>, cowfs::block_store::BlockStore<B>>,
+    cred: &Cred,
+    src_root: &Path,
+    dst_rel: &str,
+) -> Result<(), String> {
+    let mut stack: Vec<(PathBuf, String)> = vec![(src_root.to_path_buf(), dst_rel.to_owned())];
+    while let Some((src, dst)) = stack.pop() {
+        let meta = fs::symlink_metadata(&src)
+            .map_err(|e| format!("stat CopyFiles source '{}': {e}", src.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let _ = ensure_cowfs_dir_path(fs, cred, &dst).await?;
+            let mut children: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&src)
+                .map_err(|e| format!("read_dir '{}': {e}", src.display()))?
+            {
+                let entry = entry.map_err(|e| format!("read_dir entry '{}': {e}", src.display()))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                children.push((name, entry.path()));
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            let base = dst.trim_end_matches('/');
+            for (name, child_src) in children.into_iter().rev() {
+                let child_dst = if base.is_empty() || base == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{base}/{name}")
+                };
+                stack.push((child_src, child_dst));
+            }
+        } else if meta.is_file() {
+            let trimmed = dst.trim_start_matches('/');
+            let (parent_rel, file_name) = match trimmed.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", trimmed),
+            };
+            if file_name.is_empty() || file_name == "." || file_name == ".." {
+                return Err(format!("invalid CopyFiles file target '{dst}'"));
+            }
+            let parent_handle = ensure_cowfs_dir_path(fs, cred, parent_rel).await?;
+            let mut open_opts = VfsOpenOptions::new();
+            open_opts.read(true).write(true).truncate(true);
+            let (_entry, open_ref) = fs
+                .create(cred, &parent_handle, file_name, 0o644, &open_opts)
+                .await
+                .map_err(|e| format!("create '{dst}' in cowfs: {e:?}"))?;
+            let mut f = fs::File::open(&src)
+                .map_err(|e| format!("open CopyFiles source '{}': {e}", src.display()))?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut offset = 0u64;
+            loop {
+                let n = f
+                    .read(&mut buf)
+                    .map_err(|e| format!("read CopyFiles source '{}': {e}", src.display()))?;
+                if n == 0 {
+                    break;
+                }
+                let mut written = 0usize;
+                while written < n {
+                    let w = fs
+                        .write_at(&open_ref, &buf[written..n], WriteAt::Offset(offset))
+                        .await
+                        .map_err(|e| format!("write '{dst}' in cowfs: {e:?}"))?;
+                    if w.len == 0 {
+                        return Err(format!("short write copying '{dst}' into cowfs"));
+                    }
+                    written += w.len;
+                    offset = offset.saturating_add(w.len as u64);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_cowfs_on_backing<B: BlockBacking + 'static>(
+    backing: Rc<B>,
     def: &RepartDefinition,
     label: &str,
     uuid: &str,
+    root_dir: &Path,
+    copy_files: &[RepartCopyFiles],
 ) -> Result<(), String> {
-    let slice_len = end_byte.saturating_sub(start_byte);
-    let buf = vec![0u8; slice_len as usize];
-    let backing = Rc::new(
-        SliceBlockBacking::new(io::Cursor::new(buf), 0, slice_len, 4096, false)
-            .map_err(|e| format!("slice backing: {e:?}"))?,
-    );
+    let slice_len = backing.byte_len();
     let vol_id = VolumeId(uuid.to_owned());
     let now = Timespec {
         sec: current_unix_secs(),
@@ -1251,33 +1805,26 @@ fn format_cowfs_on_gpt_partition(
         fs.set_repart_size_bytes(slice_len)
             .await
             .map_err(|e| format!("set_repart_size_bytes: {e:?}"))?;
-        let _ = fs.sync_fs(&Cred::root()).await;
+        let root_cred = Cred::root();
+        for cf in copy_files {
+            let src = join_under_root(root_dir, &cf.source);
+            let rel_dst = cf.target.as_deref().unwrap_or(&cf.source);
+            copy_host_tree_into_cowfs(&fs, &root_cred, &src, rel_dst).await?;
+        }
+        fs.sync_fs(&root_cred)
+            .await
+            .map_err(|e| format!("CowFs::sync_fs: {e:?}"))?;
+        let _ = fs.close_clean().await;
+        backing
+            .flush()
+            .await
+            .map_err(|e| format!("flush cowfs backing: {e:?}"))?;
         Ok::<(), String>(())
-    })?;
-    let slice = Rc::try_unwrap(backing)
-        .map_err(|_| "internal error: backing still referenced".to_owned())?;
-    let buf = slice.into_inner().into_inner();
-    file.seek(SeekFrom::Start(start_byte))
-        .map_err(|e| format!("seek partition start: {e}"))?;
-    file.write_all(&buf)
-        .map_err(|e| format!("write cowfs partition: {e}"))?;
-    Ok(())
+    })
 }
 
-fn grow_cowfs_on_gpt_partition(
-    file: &mut fs::File,
-    start_byte: u64,
-    end_byte: u64,
-) -> Result<(), String> {
-    let slice_len = end_byte.saturating_sub(start_byte);
-    let mut buf = vec![0u8; slice_len as usize];
-    file.seek(SeekFrom::Start(start_byte))
-        .map_err(|e| format!("seek partition start: {e}"))?;
-    io::Read::read_exact(file, &mut buf).map_err(|e| format!("read partition: {e}"))?;
-    let backing = Rc::new(
-        SliceBlockBacking::new(io::Cursor::new(buf), 0, slice_len, 4096, false)
-            .map_err(|e| format!("slice backing: {e:?}"))?,
-    );
+fn grow_cowfs_on_backing<B: BlockBacking + 'static>(backing: Rc<B>) -> Result<(), String> {
+    let slice_len = backing.byte_len();
     let now = Timespec {
         sec: current_unix_secs(),
         nsec: 0,
@@ -1305,19 +1852,58 @@ fn grow_cowfs_on_gpt_partition(
         fs.set_repart_size_bytes(slice_len)
             .await
             .map_err(|e| format!("set_repart_size_bytes: {e:?}"))?;
-        let _ = fs.sync_fs(&Cred::root()).await;
+        fs.sync_fs(&Cred::root())
+            .await
+            .map_err(|e| format!("CowFs::sync_fs: {e:?}"))?;
+        let _ = fs.close_clean().await;
+        backing
+            .flush()
+            .await
+            .map_err(|e| format!("flush grown cowfs backing: {e:?}"))?;
         Ok::<(), String>(())
-    })?;
-    let slice = Rc::try_unwrap(backing)
-        .map_err(|_| "internal error: backing still referenced".to_owned())?;
-    let buf = slice.into_inner().into_inner();
-    file.seek(SeekFrom::Start(start_byte))
-        .map_err(|e| format!("seek partition start: {e}"))?;
-    file.write_all(&buf)
-        .map_err(|e| format!("write grown cowfs partition: {e}"))?;
-    Ok(())
+    })
 }
 
+/// H6 + H8: Stream-format `os-cowfs` directly on `[start_byte, end_byte)` via `SliceBlockBacking`
+/// (zero full-partition RAM buffering, zero 32-bit `usize` truncation) and run `CopyFiles=`.
+fn format_cowfs_on_gpt_partition(
+    file: &mut fs::File,
+    start_byte: u64,
+    end_byte: u64,
+    def: &RepartDefinition,
+    label: &str,
+    uuid: &str,
+    opts: &RepartCliOptions,
+) -> Result<(), String> {
+    let cloned = file
+        .try_clone()
+        .map_err(|e| format!("clone image handle: {e}"))?;
+    let backing = Rc::new(
+        SliceBlockBacking::new(cloned, start_byte, end_byte, BLOCK_STORE_DEFAULT_SECTOR_SIZE, false)
+            .map_err(|e| format!("slice backing: {e:?}"))?,
+    );
+    format_cowfs_on_backing(backing, def, label, uuid, &opts.root_dir, &def.copy_files)
+}
+
+/// H6: Stream-grow `os-cowfs` directly on `[start_byte, end_byte)` via `SliceBlockBacking`
+/// (zero full-partition RAM buffering, zero 32-bit `usize` truncation).
+fn grow_cowfs_on_gpt_partition(
+    file: &mut fs::File,
+    start_byte: u64,
+    end_byte: u64,
+) -> Result<(), String> {
+    let cloned = file
+        .try_clone()
+        .map_err(|e| format!("clone image handle: {e}"))?;
+    let backing = Rc::new(
+        SliceBlockBacking::new(cloned, start_byte, end_byte, BLOCK_STORE_DEFAULT_SECTOR_SIZE, false)
+            .map_err(|e| format!("slice backing: {e:?}"))?,
+    );
+    grow_cowfs_on_backing(backing)
+}
+
+/// H8 + H9: Format LUKS2 on a GPT partition slice, and when `Format=cowfs`, format the inner
+/// encrypted `os-cowfs` `BlockStore` and populate `CopyFiles=` via streaming `Luks2BlockBacking`.
 fn format_luks2_on_gpt_partition(
     file: &mut fs::File,
     start_byte: u64,
@@ -1329,11 +1915,77 @@ fn format_luks2_on_gpt_partition(
 ) -> Result<(), String> {
     let slice_len = end_byte.saturating_sub(start_byte);
     let (passphrase, fmt_opts) = build_luks2_format_options(def, label, uuid, slice_len, opts)?;
-    let mut slice = SliceBlockBacking::new(file, start_byte, end_byte, 4096, false)
-        .map_err(|e| format!("partition slice: {e:?}"))?;
-    format_to_writer(&mut slice, &passphrase, &fmt_opts)
+    let cloned = file
+        .try_clone()
+        .map_err(|e| format!("clone image handle: {e}"))?;
+    let mut slice =
+        SliceBlockBacking::new(cloned, start_byte, end_byte, BLOCK_STORE_DEFAULT_SECTOR_SIZE, false)
+            .map_err(|e| format!("partition slice: {e:?}"))?;
+    let unlocked = format_to_writer(&mut slice, &passphrase, &fmt_opts)
         .map_err(|e| format!("LUKS2 format GPT partition: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("sync LUKS2 GPT partition: {e}"))?;
+
+    if def.format == RepartFormat::Cowfs {
+        let luks_backing = open_luks2_block_backing(file, start_byte, end_byte, &unlocked)?;
+        format_cowfs_on_backing(
+            luks_backing,
+            def,
+            label,
+            uuid,
+            &opts.root_dir,
+            &def.copy_files,
+        )?;
+    }
     Ok(())
+}
+
+/// H9: Unlock an existing encrypted GPT partition and stream-grow its inner `os-cowfs` `BlockStore`.
+fn grow_encrypted_cowfs_on_gpt_partition(
+    file: &mut fs::File,
+    start_byte: u64,
+    end_byte: u64,
+    def: &RepartDefinition,
+    label: &str,
+    opts: &RepartCliOptions,
+) -> Result<(), String> {
+    let cloned = file
+        .try_clone()
+        .map_err(|e| format!("clone image handle: {e}"))?;
+    let mut slice =
+        SliceBlockBacking::new(cloned, start_byte, end_byte, BLOCK_STORE_DEFAULT_SECTOR_SIZE, false)
+            .map_err(|e| format!("partition slice: {e:?}"))?;
+    let unlocked = unlock_luks2_repart_reader(&mut slice, def, label, opts)?;
+    let luks_backing = open_luks2_block_backing(file, start_byte, end_byte, &unlocked)?;
+    grow_cowfs_on_backing(luks_backing)
+}
+
+/// H7: Returns `true` ONLY when `file_len == 0` or the MBR/GPT header region (`0..34*512`) and
+/// backup GPT tail sector (`file_len-512..file_len`) are all zeroes.
+fn is_image_header_empty(file: &mut fs::File, file_len: u64) -> Result<bool, String> {
+    if file_len == 0 {
+        return Ok(true);
+    }
+    let head_len = usize::try_from(file_len.min(34 * 512)).unwrap_or(34 * 512);
+    let mut head = vec![0u8; head_len];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek image start: {e}"))?;
+    file.read_exact(&mut head)
+        .map_err(|e| format!("read image header region: {e}"))?;
+    if head.iter().any(|&b| b != 0) {
+        return Ok(false);
+    }
+    if file_len > 34 * 512 {
+        let mut tail = [0u8; 512];
+        file.seek(SeekFrom::Start(file_len - 512))
+            .map_err(|e| format!("seek image tail sector: {e}"))?;
+        file.read_exact(&mut tail)
+            .map_err(|e| format!("read image tail sector: {e}"))?;
+        if tail.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn run_gpt_image_mode(
@@ -1359,6 +2011,7 @@ fn run_gpt_image_mode(
         auto_size
     };
 
+    let mut fresh_gpt_initialized = false;
     let (mut disk, mut file_opt) = if !exists {
         if !matches!(
             opts.empty_mode,
@@ -1369,6 +2022,7 @@ fn run_gpt_image_mode(
                 img_path.display()
             ));
         }
+        fresh_gpt_initialized = true;
         let disk_guid =
             GptGuid::derive_deterministic(&GptGuid::ZERO, img_path.to_string_lossy().as_bytes());
         let d = GptDisk::create_empty(target_disk_size, disk_guid)
@@ -1408,6 +2062,7 @@ fn run_gpt_image_mode(
                     ));
                 }
                 if opts.empty_mode == EmptyMode::Force {
+                    fresh_gpt_initialized = true;
                     let disk_guid = GptGuid::derive_deterministic(
                         &GptGuid::ZERO,
                         img_path.to_string_lossy().as_bytes(),
@@ -1418,18 +2073,35 @@ fn run_gpt_image_mode(
                     existing
                 }
             }
-            Err(_) => {
+            Err(open_err) => {
                 if opts.empty_mode == EmptyMode::Refuse {
                     return Err(format!(
                         "image '{}' has no valid GPT table and --empty=refuse",
                         img_path.display()
                     ));
                 }
+                // H7: Treat an existing image as empty ONLY when zero-length or MBR/GPT header
+                // region (`0..34*512`) is all-zeroes; fail closed on damaged GPT or non-GPT
+                // (e.g. LUKS2/CowFS) images unless `--empty=force` was explicitly requested!
+                if opts.empty_mode != EmptyMode::Force
+                    && !is_image_header_empty(&mut f, existing_len)?
+                {
+                    return Err(format!(
+                        "image '{}' contains non-zero data without a valid GPT table (damaged GPT or non-GPT image; pass --empty=force to overwrite): {open_err:?}",
+                        img_path.display()
+                    ));
+                }
+                fresh_gpt_initialized = true;
+                let init_size = target_disk_size.max(auto_size);
+                if !opts.dry_run && existing_len < init_size {
+                    f.set_len(init_size)
+                        .map_err(|e| format!("resize {}: {e}", img_path.display()))?;
+                }
                 let disk_guid = GptGuid::derive_deterministic(
                     &GptGuid::ZERO,
                     img_path.to_string_lossy().as_bytes(),
                 );
-                GptDisk::create_empty(target_disk_size, disk_guid)
+                GptDisk::create_empty(init_size, disk_guid)
                     .map_err(|e| format!("init GPT disk: {e:?}"))?
             }
         };
@@ -1477,6 +2149,7 @@ fn run_gpt_image_mode(
     let mut changed = false;
     if let Some(ref mut f) = file_opt {
         let needs_table_write = disk.needs_backup_relocation()
+            || fresh_gpt_initialized
             || !exists
             || plan.iter().any(|p| p.action != GptPlanAction::Unchanged);
         if needs_table_write {
@@ -1515,6 +2188,7 @@ fn run_gpt_image_mode(
                                 def,
                                 &label,
                                 &uuid,
+                                opts,
                             )?;
                         }
                     }
@@ -1534,15 +2208,29 @@ fn run_gpt_image_mode(
                     }
                 },
                 GptPlanAction::Grow => {
-                    if def.encrypt == RepartEncryptMode::Off
-                        && def.format == RepartFormat::Cowfs
-                        && def.grow_file_system
-                    {
-                        grow_cowfs_on_gpt_partition(
-                            f,
-                            p.partition.start_byte(),
-                            p.partition.end_byte(),
-                        )?;
+                    if def.format == RepartFormat::Cowfs && def.grow_file_system {
+                        match def.encrypt {
+                            RepartEncryptMode::Off => {
+                                grow_cowfs_on_gpt_partition(
+                                    f,
+                                    p.partition.start_byte(),
+                                    p.partition.end_byte(),
+                                )?;
+                            }
+                            RepartEncryptMode::KeyFile | RepartEncryptMode::Pqc => {
+                                grow_encrypted_cowfs_on_gpt_partition(
+                                    f,
+                                    p.partition.start_byte(),
+                                    p.partition.end_byte(),
+                                    def,
+                                    &label,
+                                    opts,
+                                )?;
+                            }
+                            RepartEncryptMode::Tpm2 => {
+                                return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
+                            }
+                        }
                     }
                 }
                 GptPlanAction::Unchanged => {}
@@ -1678,6 +2366,9 @@ mod tests {
         mkfs_calls: usize,
         grow_calls: usize,
         copy_calls: usize,
+        enc_format_calls: usize,
+        enc_grow_calls: usize,
+        enc_copy_files_seen: usize,
     }
 
     impl RepartVolumeBackend for MockRepartBackend {
@@ -1749,17 +2440,45 @@ mod tests {
         }
 
         #[allow(clippy::too_many_arguments)]
-    fn format_encrypted_cowfs(
+        fn format_encrypted_cowfs(
             &mut self,
-            _backing_file: &fs::File,
+            backing_file: &fs::File,
             _backing_path: &str,
             _mapper_name: &str,
-            _unlocked: &UnlockedVolume,
+            unlocked: &UnlockedVolume,
             _data_size: u64,
+            def: &RepartDefinition,
+            label: &str,
+            uuid: &str,
             _mkfs_req: &CowfsMkfsReq,
             _grow_req: &RepartGrowReq,
+            root_dir: &Path,
+            copy_files: &[RepartCopyFiles],
         ) -> io::Result<()> {
-            Ok(())
+            self.enc_format_calls += 1;
+            self.enc_copy_files_seen += copy_files.len();
+            let total_len = backing_file.metadata()?.len();
+            let luks_backing = open_luks2_block_backing(backing_file, 0, total_len, unlocked)
+                .map_err(|e| errno_io(Errno::EIO, &e))?;
+            format_cowfs_on_backing(luks_backing, def, label, uuid, root_dir, copy_files)
+                .map_err(|e| errno_io(Errno::EIO, &e))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn grow_encrypted_cowfs(
+            &mut self,
+            backing_file: &fs::File,
+            _backing_path: &str,
+            _mapper_name: &str,
+            unlocked: &UnlockedVolume,
+            _new_data_size: u64,
+            _grow_req: &RepartGrowReq,
+        ) -> io::Result<()> {
+            self.enc_grow_calls += 1;
+            let total_len = backing_file.metadata()?.len();
+            let luks_backing = open_luks2_block_backing(backing_file, 0, total_len, unlocked)
+                .map_err(|e| errno_io(Errno::EIO, &e))?;
+            grow_cowfs_on_backing(luks_backing).map_err(|e| errno_io(Errno::EIO, &e))
         }
 
         fn populate_logical_copy_files(
@@ -1966,6 +2685,418 @@ mod tests {
         let disk = GptDisk::open(&mut f).unwrap();
         assert_eq!(disk.partitions().len(), 2);
         assert!(disk.partitions()[1].is_factory_reset());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h7_refuses_to_wipe_damaged_gpt_or_non_gpt_images_unless_empty_force() {
+        let root = temp_dir("h7-empty");
+        let defs = root.join("repart.d");
+        fs::create_dir_all(&defs).unwrap();
+        fs::write(
+            defs.join("10-root.conf"),
+            "[Partition]\nType=root\nLabel=os-root\nFormat=cowfs\nSizeMinBytes=2M\n",
+        )
+        .unwrap();
+
+        // 1. Non-GPT image (e.g. raw LUKS2 or arbitrary non-zero header data) MUST fail closed
+        //    under default `--empty=allow` AND `--empty=require`, leaving original bytes intact!
+        let non_gpt_img = root.join("luks-or-data.img");
+        let mut data = vec![0u8; 8 * 1024 * 1024];
+        data[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        fs::write(&non_gpt_img, &data).unwrap();
+
+        let mut mock = MockRepartBackend::default();
+        for mode in ["allow", "require", "refuse"] {
+            let (_, err, code) = run_with(
+                &s(&[
+                    "--definitions",
+                    defs.to_str().unwrap(),
+                    "--image",
+                    non_gpt_img.to_str().unwrap(),
+                    &format!("--empty={mode}"),
+                ]),
+                &mut mock,
+            );
+            assert_eq!(code, 1, "non-GPT image must fail closed under --empty={mode}");
+            let msg = err.unwrap();
+            assert!(
+                msg.contains("non-zero") || msg.contains("--empty=refuse"),
+                "unexpected error for --empty={mode}: {msg}"
+            );
+            // Verify first 6 bytes were NOT clobbered!
+            let mut f = fs::File::open(&non_gpt_img).unwrap();
+            let mut magic = [0u8; 6];
+            f.read_exact(&mut magic).unwrap();
+            assert_eq!(&magic, b"LUKS\xba\xbe");
+        }
+
+        // Explicit `--empty=force` DOES overwrite and create valid GPT!
+        let (_, force_err, force_code) = run_with(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--image",
+                non_gpt_img.to_str().unwrap(),
+                "--empty=force",
+            ]),
+            &mut mock,
+        );
+        assert_eq!((force_err, force_code), (None, 0));
+        let mut f = fs::File::open(&non_gpt_img).unwrap();
+        assert_eq!(GptDisk::open(&mut f).unwrap().partitions().len(), 1);
+
+        // 2. Corrupt BOTH primary GPT header (LBA 1) and backup GPT header (last LBA) ->
+        //    `GptDisk::open` fails on non-zero damaged GPT -> `--empty=allow` MUST refuse!
+        let damaged_img = non_gpt_img;
+        {
+            let mut df = OpenOptions::new().read(true).write(true).open(&damaged_img).unwrap();
+            let len = df.metadata().unwrap().len();
+            df.seek(SeekFrom::Start(512)).unwrap();
+            io::Write::write_all(&mut df, &[0xFF; 512]).unwrap();
+            df.seek(SeekFrom::Start(len - 512)).unwrap();
+            io::Write::write_all(&mut df, &[0xFF; 512]).unwrap();
+            df.sync_all().unwrap();
+        }
+        let (_, dmg_err, dmg_code) = run_with(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--image",
+                damaged_img.to_str().unwrap(),
+                "--empty=allow",
+            ]),
+            &mut mock,
+        );
+        assert_eq!(dmg_code, 1, "damaged GPT must fail closed under --empty=allow");
+        assert!(dmg_err.unwrap().contains("damaged GPT"));
+
+        // 3. Truly all-zero existing file initializes cleanly under `--empty=allow` AND `--empty=require`!
+        let zero_img = root.join("blank-zeros.img");
+        fs::write(&zero_img, vec![0u8; 8 * 1024 * 1024]).unwrap();
+        let (_, z_err, z_code) = run_with(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--image",
+                zero_img.to_str().unwrap(),
+                "--empty=require",
+            ]),
+            &mut mock,
+        );
+        assert_eq!((z_err, z_code), (None, 0));
+        let mut zf = fs::File::open(&zero_img).unwrap();
+        assert_eq!(GptDisk::open(&mut zf).unwrap().partitions().len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h6_h8_h9_gpt_and_logical_encrypted_cowfs_format_copyfiles_and_grow_inner_block_store() {
+        let root = temp_dir("h8-h9");
+        let defs = root.join("repart.d");
+        let src_root = root.join("sysroot-src");
+        let keys = root.join("credstore");
+        let vols = root.join("volumes");
+        let img = root.join("disk-enc.raw");
+        fs::create_dir_all(&defs).unwrap();
+        fs::create_dir_all(src_root.join("etc/demo")).unwrap();
+        fs::create_dir_all(&keys).unwrap();
+        fs::create_dir_all(&vols).unwrap();
+
+        fs::write(src_root.join("etc/demo/hello.txt"), b"repart-copy-files-ok\n").unwrap();
+
+        let kp = HostCredKeypair::generate().unwrap();
+        fs::write(keys.join("host.mlkem1024.pub.json"), kp.public_json().unwrap()).unwrap();
+        write_file_atomic_mode(&keys.join("host.mlkem1024.key"), kp.to_json_file().unwrap().as_bytes(), 0o600).unwrap();
+
+        // 1. GPT `--image` with BOTH unencrypted + encrypted (`Encrypt=pqc`) `Format=cowfs` + `CopyFiles=`:
+        fs::write(
+            defs.join("10-root.conf"),
+            "[Partition]\nType=root\nLabel=os-root\nFormat=cowfs\nSizeMinBytes=2M\nSizeMaxBytes=4M\nCopyFiles=/etc/demo:/seeded\n",
+        )
+        .unwrap();
+        fs::write(
+            defs.join("20-var.conf"),
+            "[Partition]\nType=var\nLabel=os-var\nFormat=cowfs\nEncrypt=pqc\nSizeMinBytes=4M\nGrowFileSystem=yes\nFactoryReset=yes\nCopyFiles=/etc/demo:/var-seeded\n",
+        )
+        .unwrap();
+
+        let mut mock = MockRepartBackend::default();
+        let (_, err1, code1) = run_with(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--root",
+                src_root.to_str().unwrap(),
+                "--image",
+                img.to_str().unwrap(),
+                "--size=14M",
+                "--empty=create",
+                "--key-dir",
+                keys.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut mock,
+        );
+        assert_eq!((err1, code1), (None, 0));
+
+        // Verify BOTH partitions (unencrypted root AND encrypted PQC var) have real formatted
+        // `os-cowfs` `BlockStore`s containing the `CopyFiles=` payloads!
+        let (initial_var_store_cap, initial_var_part_len) = {
+            let mut f = fs::File::open(&img).unwrap();
+            let disk = GptDisk::open(&mut f).unwrap();
+            assert_eq!(disk.partitions().len(), 2);
+
+            // Check unencrypted partition 0 (`os-root`) has `/seeded/hello.txt`:
+            let p0 = &disk.partitions()[0];
+            let b0 = Rc::new(
+                SliceBlockBacking::new(
+                    f.try_clone().unwrap(),
+                    p0.start_byte(),
+                    p0.end_byte(),
+                    BLOCK_STORE_DEFAULT_SECTOR_SIZE,
+                    true,
+                )
+                .unwrap(),
+            );
+            futures::executor::block_on(async {
+                let st = Rc::new(open_block_store(b0).await.unwrap());
+                let fs0 = CowFs::open(
+                    Rc::clone(&st),
+                    Rc::clone(&st),
+                    st.volume_id(),
+                    CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+                )
+                .await
+                .unwrap();
+                let cred = Cred::root();
+                let dir = fs0.lookup(&cred, &fs0.root(), "seeded").await.unwrap();
+                let file = fs0.lookup(&cred, &dir.handle, "hello.txt").await.unwrap();
+                let open = fs0
+                    .open(&cred, &file.handle, VfsOpenOptions::new().read(true))
+                    .await
+                    .unwrap();
+                let mut got = vec![0u8; 64];
+                let n = fs0.read_at(&open, &mut got, 0).await.unwrap();
+                assert_eq!(&got[..n], b"repart-copy-files-ok\n");
+            });
+
+            // Check encrypted PQC partition 1 (`os-var`) unlocks, opens REAL inner `os-cowfs`
+            // `BlockStore`, and contains `/var-seeded/hello.txt`!
+            let p1 = &disk.partitions()[1];
+            let mut s1 = SliceBlockBacking::new(
+                f.try_clone().unwrap(),
+                p1.start_byte(),
+                p1.end_byte(),
+                BLOCK_STORE_DEFAULT_SECTOR_SIZE,
+                false,
+            )
+            .unwrap();
+            let tokens = read_tokens(&mut s1).unwrap();
+            let pqc_tok = tokens
+                .values()
+                .find(|t| t["type"] == LUKS2_PQC_TOKEN_TYPE)
+                .unwrap();
+            let pass = unseal_luks2_pqc_token(&kp, pqc_tok, current_unix_secs()).unwrap();
+            s1.seek(SeekFrom::Start(0)).unwrap();
+            let unlocked = open_from_reader(&mut s1, &pass, &KdfLimits::default()).unwrap();
+            let luks_b1 = open_luks2_block_backing(&f, p1.start_byte(), p1.end_byte(), &unlocked).unwrap();
+            let cap = futures::executor::block_on(async {
+                let st = Rc::new(open_block_store(luks_b1).await.unwrap());
+                let cap = st.total_bytes();
+                let fs1 = CowFs::open(
+                    Rc::clone(&st),
+                    Rc::clone(&st),
+                    st.volume_id(),
+                    CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+                )
+                .await
+                .unwrap();
+                let cred = Cred::root();
+                let dir = fs1.lookup(&cred, &fs1.root(), "var-seeded").await.unwrap();
+                let file = fs1.lookup(&cred, &dir.handle, "hello.txt").await.unwrap();
+                let open = fs1
+                    .open(&cred, &file.handle, VfsOpenOptions::new().read(true))
+                    .await
+                    .unwrap();
+                let mut got = vec![0u8; 64];
+                let n = fs1.read_at(&open, &mut got, 0).await.unwrap();
+                assert_eq!(&got[..n], b"repart-copy-files-ok\n");
+                assert_eq!(fs1.repart_size_bytes().await.unwrap(), Some(cap));
+                cap
+            });
+            (cap, p1.byte_len())
+        };
+
+        // 2. Grow GPT disk image from 14M -> 24M: encrypted PQC partition MUST grow its inner
+        //    `CowFs` `BlockStore` capacity cleanly AND retain `/var-seeded/hello.txt`!
+        let (out_grow, err_grow, code_grow) = run_with(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--image",
+                img.to_str().unwrap(),
+                "--size=24M",
+                "--key-dir",
+                keys.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut mock,
+        );
+        assert_eq!((err_grow, code_grow), (None, 0));
+        let rep_grow: Value = serde_json::from_str(&out_grow.unwrap()).unwrap();
+        assert_eq!(rep_grow["changed"], true);
+        assert_eq!(rep_grow["entries"][1]["action"], "grow");
+
+        {
+            let mut f = fs::File::open(&img).unwrap();
+            let disk = GptDisk::open(&mut f).unwrap();
+            let p1 = &disk.partitions()[1];
+            assert!(p1.byte_len() > initial_var_part_len);
+            let mut s1 = SliceBlockBacking::new(
+                f.try_clone().unwrap(),
+                p1.start_byte(),
+                p1.end_byte(),
+                BLOCK_STORE_DEFAULT_SECTOR_SIZE,
+                false,
+            )
+            .unwrap();
+            let tokens = read_tokens(&mut s1).unwrap();
+            let pqc_tok = tokens
+                .values()
+                .find(|t| t["type"] == LUKS2_PQC_TOKEN_TYPE)
+                .unwrap();
+            let pass = unseal_luks2_pqc_token(&kp, pqc_tok, current_unix_secs()).unwrap();
+            s1.seek(SeekFrom::Start(0)).unwrap();
+            let unlocked = open_from_reader(&mut s1, &pass, &KdfLimits::default()).unwrap();
+            let luks_b1 = open_luks2_block_backing(&f, p1.start_byte(), p1.end_byte(), &unlocked).unwrap();
+            futures::executor::block_on(async {
+                let st = Rc::new(open_block_store(luks_b1).await.unwrap());
+                assert!(
+                    st.total_bytes() > initial_var_store_cap,
+                    "encrypted GPT BlockStore capacity must grow ({} <= {})",
+                    st.total_bytes(),
+                    initial_var_store_cap
+                );
+                let fs1 = CowFs::open(
+                    Rc::clone(&st),
+                    Rc::clone(&st),
+                    st.volume_id(),
+                    CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+                )
+                .await
+                .unwrap();
+                assert_eq!(fs1.repart_size_bytes().await.unwrap(), Some(st.total_bytes()));
+                let cred = Cred::root();
+                let dir = fs1.lookup(&cred, &fs1.root(), "var-seeded").await.unwrap();
+                let file = fs1.lookup(&cred, &dir.handle, "hello.txt").await.unwrap();
+                let open = fs1
+                    .open(&cred, &file.handle, VfsOpenOptions::new().read(true))
+                    .await
+                    .unwrap();
+                let mut got = vec![0u8; 64];
+                let n = fs1.read_at(&open, &mut got, 0).await.unwrap();
+                assert_eq!(&got[..n], b"repart-copy-files-ok\n");
+            });
+        }
+
+        // 3. Logical encrypted volume create (`CopyFiles=`) + grow (`BlockStore::grow_to`):
+        let log_defs = root.join("logical.d");
+        fs::create_dir_all(&log_defs).unwrap();
+        fs::write(
+            log_defs.join("20-var-enc.conf"),
+            "[Partition]\nType=var\nLabel=log-var-enc\nFormat=cowfs\nEncrypt=key-file\nSizeMinBytes=4M\nGrowFileSystem=yes\nCopyFiles=/etc/demo:/log-seeded\n",
+        )
+        .unwrap();
+        let (_, lerr1, lcode1) = run_with(
+            &s(&[
+                "--definitions",
+                log_defs.to_str().unwrap(),
+                "--root",
+                src_root.to_str().unwrap(),
+                "--volume-dir",
+                vols.to_str().unwrap(),
+                "--key-dir",
+                keys.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut mock,
+        );
+        assert_eq!((lerr1, lcode1), (None, 0));
+        assert_eq!(mock.enc_format_calls, 1);
+        assert_eq!(mock.enc_copy_files_seen, 1);
+
+        let log_img = vols.join("log-var-enc.img");
+        let log_key = keys.join("log-var-enc-var.key");
+        let key_bytes = fs::read(&log_key).unwrap();
+        let initial_log_cap = {
+            let mut f = fs::File::open(&log_img).unwrap();
+            let unlocked = open_from_reader(&mut f, &key_bytes, &KdfLimits::default()).unwrap();
+            let total = f.metadata().unwrap().len();
+            let lb = open_luks2_block_backing(&f, 0, total, &unlocked).unwrap();
+            futures::executor::block_on(async {
+                let st = Rc::new(open_block_store(lb).await.unwrap());
+                let cap = st.total_bytes();
+                let fs_log = CowFs::open(
+                    Rc::clone(&st),
+                    Rc::clone(&st),
+                    st.volume_id(),
+                    CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+                )
+                .await
+                .unwrap();
+                let cred = Cred::root();
+                let dir = fs_log.lookup(&cred, &fs_log.root(), "log-seeded").await.unwrap();
+                let file = fs_log.lookup(&cred, &dir.handle, "hello.txt").await.unwrap();
+                let open = fs_log
+                    .open(&cred, &file.handle, VfsOpenOptions::new().read(true))
+                    .await
+                    .unwrap();
+                let mut got = vec![0u8; 64];
+                let n = fs_log.read_at(&open, &mut got, 0).await.unwrap();
+                assert_eq!(&got[..n], b"repart-copy-files-ok\n");
+                cap
+            })
+        };
+
+        // Grow logical encrypted volume 4M -> 8M -> inner BlockStore grows cleanly!
+        fs::write(
+            log_defs.join("20-var-enc.conf"),
+            "[Partition]\nType=var\nLabel=log-var-enc\nFormat=cowfs\nEncrypt=key-file\nSizeMinBytes=8M\nGrowFileSystem=yes\nCopyFiles=/etc/demo:/log-seeded\n",
+        )
+        .unwrap();
+        let (lout2, lerr2, lcode2) = run_with(
+            &s(&[
+                "--definitions",
+                log_defs.to_str().unwrap(),
+                "--volume-dir",
+                vols.to_str().unwrap(),
+                "--key-dir",
+                keys.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut mock,
+        );
+        assert_eq!((lerr2, lcode2), (None, 0));
+        let lrep2: Value = serde_json::from_str(&lout2.unwrap()).unwrap();
+        assert_eq!(lrep2["entries"][0]["action"], "grow");
+        assert_eq!(mock.enc_grow_calls, 1);
+        {
+            let mut f = fs::File::open(&log_img).unwrap();
+            let unlocked = open_from_reader(&mut f, &key_bytes, &KdfLimits::default()).unwrap();
+            let total = f.metadata().unwrap().len();
+            let lb = open_luks2_block_backing(&f, 0, total, &unlocked).unwrap();
+            futures::executor::block_on(async {
+                let st = Rc::new(open_block_store(lb).await.unwrap());
+                assert!(st.total_bytes() > initial_log_cap);
+            });
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

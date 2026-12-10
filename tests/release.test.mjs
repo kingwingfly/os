@@ -11636,6 +11636,19 @@ test('Phase 5 (#136): Stage 0 boot-attempt badges, Factory Reset confirmation mo
   assert.ok(clientSrc.includes("'stage0_factory_reset'"), 'STAGE0_RPCS must allow stage0_factory_reset');
   assert.ok(clientSrc.includes('kernel.stage0_factory_reset('), 'client.js must invoke kernel.stage0_factory_reset');
   assert.ok(clientSrc.includes('/api/volumes/factory-reset'), 'client.js cloudFactoryResetVolume must call POST /api/volumes/factory-reset');
+  // Phase 5 R2 H2: stage0_factory_reset must mint a transient RW cloud session scoped to [cloudVolumeId]
+  // BEFORE calling kernel.stage0_factory_reset, and clean up the transient RW session in finally.
+  const resetBranchIdx = clientSrc.indexOf("message.type === 'stage0_factory_reset'");
+  assert.ok(resetBranchIdx > 0, 'client.js must handle stage0_factory_reset');
+  const resetBranchEndIdx = clientSrc.indexOf('port.postMessage(', resetBranchIdx);
+  assert.ok(resetBranchEndIdx > resetBranchIdx, 'stage0_factory_reset branch must terminate before port.postMessage');
+  const resetBranch = clientSrc.slice(resetBranchIdx, resetBranchEndIdx);
+  const rwSignInIdx = resetBranch.indexOf('kernel.cloud_sign_in(');
+  const kernelResetIdx = resetBranch.indexOf('kernel.stage0_factory_reset(');
+  assert.ok(rwSignInIdx > 0 && kernelResetIdx > rwSignInIdx, 'stage0_factory_reset must call kernel.cloud_sign_in with RW scope before kernel.stage0_factory_reset');
+  assert.ok(resetBranch.includes('volumes_ro: false'), 'stage0_factory_reset must request RW volume scope (volumes_ro: false)');
+  assert.ok(resetBranch.includes('volume_ids: [cloudVolumeId]'), 'stage0_factory_reset must scope RW session strictly to [cloudVolumeId]');
+  assert.ok(resetBranch.includes('cleanupTransientResetSignIn'), 'stage0_factory_reset must revoke transient RW cloud session in finally');
   assert.ok(clientSrc.includes('set_boot_state_json('), 'client.js must hydrate boot_state from IDB v2');
   assert.ok(clientSrc.includes('set_security_state_json('), 'client.js must hydrate security_state from IDB v2');
   assert.ok(clientSrc.includes('kernel.take_soft_reboot_event'), 'client.js case reexec must handle in-place Stage 2 soft-reboot on the same Web Worker');

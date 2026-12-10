@@ -4,6 +4,7 @@ import {
   findBootSysroot,
   isBootOverrideRootReplaced,
   isValidCloudTenant,
+  isValidCloudVolumeId,
   matchesBootScope,
   mergeCloudEspBootScope,
   parseBootCmdline,
@@ -8345,14 +8346,141 @@ async function handle(port, message) {
         const cloudVolumeId = typeof (a?.cloud_var?.volume_id ?? a?.cloudVolumeId) === 'string'
           ? String(a?.cloud_var?.volume_id ?? a?.cloudVolumeId).trim()
           : '';
-        if (includeCloud && (!cloudTenant || !cloudVolumeId)) {
+        if (includeCloud && (!isValidCloudTenant(cloudTenant) || !isValidCloudVolumeId(cloudVolumeId))) {
           throw Object.assign(
-            new Error('Cloud /var factory reset requires cloud_var.tenant and cloud_var.volume_id.'),
+            new Error('Cloud /var factory reset requires valid cloud_var.tenant and cloud_var.volume_id.'),
             { errno: 'EINVAL' },
           );
         }
         if (typeof kernel?.stage0_factory_reset !== 'function') {
           throw Object.assign(new Error('Kernel does not support stage0_factory_reset.'), { errno: 'ENOSYS' });
+        }
+        // Phase 5 R2 H2: Authenticate a short-lived RW cloud session scoped strictly to
+        // `[cloudVolumeId]` BEFORE calling `kernel.stage0_factory_reset` so Cloud `/var`
+        // `POST /api/volumes/factory-reset` carries a valid RW `X-Process-Token`, and revoke
+        // the transient RW session in `finally` so Stage 0 never retains write authority.
+        const resetSessionGen = rpcEspSessionGen;
+        const resetFenceStale = () => portalCloudMint.getSessionGen() !== resetSessionGen;
+        let didTransientCloudResetSignIn = false;
+        let resetSignInSeq = 0;
+        let resetSignedInUid = null;
+        let resetRwScope = null;
+        const cleanupTransientResetSignIn = async () => {
+          if (!didTransientCloudResetSignIn) return;
+          didTransientCloudResetSignIn = false;
+          const post = stage0CloudStatus();
+          const newerSignInStarted = kernelCloudSignInSeq !== resetSignInSeq;
+          const clobberedNewer = Boolean(
+            newerSignInStarted
+            && post?.signed_in === true
+            && post.cloud_uid === resetSignedInUid
+            && resetRwScope
+            && matchesBootScope(post.scope, resetRwScope)
+            && (lastKernelCloudSignInUid !== resetSignedInUid
+              || !lastKernelCloudSignInScope
+              || !matchesBootScope(lastKernelCloudSignInScope, resetRwScope)),
+          );
+          if (newerSignInStarted && !clobberedNewer) return;
+          clearKernelVolumeKeyMaterial();
+          if (post?.signed_in === true) {
+            try {
+              if (typeof kernel?.cloud_sign_out === 'function') {
+                await kernel.cloud_sign_out();
+              } else if (typeof kernel?.cloud_revoke_tokens_only === 'function') {
+                await kernel.cloud_revoke_tokens_only();
+              }
+            } catch {}
+          }
+          clearStage0CloudEsps();
+        };
+        if (includeCloud) {
+          if (resetFenceStale()) {
+            throw Object.assign(
+              new Error('Cloud session changed before starting Cloud /var factory reset.'),
+              { errno: 'ESTALE' },
+            );
+          }
+          if (globalThis.navigator?.onLine === false) {
+            throw Object.assign(
+              new Error('Offline — Cloud /var factory reset requires network access.'),
+              { errno: 'ENETUNREACH' },
+            );
+          }
+          resetRwScope = {
+            cloud_fs: false,
+            volumes: true,
+            volume_ids: [cloudVolumeId],
+            volumes_ro: false,
+            devices: [],
+            containers: false,
+            relay: false,
+            registry_pull: false,
+            sysroot_ro: false,
+          };
+          if (!validStage0Scope(resetRwScope)) {
+            throw Object.assign(new Error('Invalid read-write Cloud /var factory reset scope.'), { errno: 'EINVAL' });
+          }
+          const curCloud = stage0CloudStatus();
+          if (curCloud?.signed_in !== true || !matchesBootScope(curCloud.scope, resetRwScope)) {
+            let ctx = null;
+            const res = await fetch('/api/cloud/context', { credentials: 'same-origin', redirect: 'error', cache: 'no-store' });
+            if (resetFenceStale()) {
+              throw Object.assign(
+                new Error('Cloud session changed while preparing Cloud /var factory reset.'),
+                { errno: 'ESTALE' },
+              );
+            }
+            if (res.ok) ctx = await res.json();
+            if (resetFenceStale()) {
+              throw Object.assign(
+                new Error('Cloud session changed while preparing Cloud /var factory reset.'),
+                { errno: 'ESTALE' },
+              );
+            }
+            if (ctx?.signed_in !== true) {
+              throw Object.assign(
+                new Error('Sign in to Cloud first to purge Cloud /var.'),
+                { errno: 'EACCES' },
+              );
+            }
+            const nextUser = String(ctx.username ?? 'root');
+            const nextUid = Number(ctx.uid);
+            if (curCloud?.signed_in === true && (curCloud.cloud_uid !== nextUid || curCloud.cloud_user !== nextUser)) {
+              clearKernelVolumeKeyMaterial();
+              clearStage0CloudEsps();
+            }
+            resetSignedInUid = nextUid;
+            resetSignInSeq = ++kernelCloudSignInSeq;
+            lastKernelCloudSignInUid = nextUid;
+            lastKernelCloudSignInScope = resetRwScope;
+            didTransientCloudResetSignIn = true;
+            try {
+              await kernel.cloud_sign_in(
+                nextUser,
+                nextUid,
+                Number(ctx.gid ?? ctx.uid),
+                JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
+                JSON.stringify(resetRwScope),
+              );
+            } catch (err) {
+              if (resetFenceStale()) {
+                await cleanupTransientResetSignIn();
+                throw Object.assign(
+                  new Error('Cloud session changed during Cloud /var factory reset sign-in.'),
+                  { errno: 'ESTALE' },
+                );
+              }
+              didTransientCloudResetSignIn = false;
+              throw err;
+            }
+            if (resetFenceStale()) {
+              await cleanupTransientResetSignIn();
+              throw Object.assign(
+                new Error('Cloud session changed during Cloud /var factory reset sign-in.'),
+                { errno: 'ESTALE' },
+              );
+            }
+          }
         }
         const resetReq = {
           confirm: 'FACTORY-RESET',
@@ -8360,7 +8488,12 @@ async function handle(port, message) {
           ...(includeCloud ? { cloud_var: { tenant: cloudTenant, volume_id: cloudVolumeId } } : {}),
           reboot: false,
         };
-        const rawResp = await kernel.stage0_factory_reset(cowfsStore, JSON.stringify(resetReq));
+        let rawResp;
+        try {
+          rawResp = await kernel.stage0_factory_reset(cowfsStore, JSON.stringify(resetReq));
+        } finally {
+          await cleanupTransientResetSignIn();
+        }
         const parsedResp = typeof rawResp === 'string' ? JSON.parse(rawResp) : rawResp;
         await flushPendingBootAndSecurityState(kernel);
         let refreshedEsp = stage0PausedState?.esp ?? null;
@@ -8371,7 +8504,11 @@ async function handle(port, message) {
             bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
           ));
           if (stage0PausedState) {
-            stage0PausedState = { ...stage0PausedState, esp: refreshedEsp };
+            stage0PausedState = {
+              ...stage0PausedState,
+              esp: refreshedEsp,
+              cloudEntries: getCachedCloudEspEntries(),
+            };
           }
         } catch {}
         value = { ok: true, ...parsedResp, esp: refreshedEsp };
