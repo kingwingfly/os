@@ -3599,6 +3599,7 @@ dependencies = [
  "os-varlink",
  "os-vfs",
  "pqc-auth",
+ "pqc-tunnel",
  "serde",
  "serde_json",
  "zeroize",
