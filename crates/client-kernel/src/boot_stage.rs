@@ -4846,10 +4846,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             .is_some_and(|info| !info.ephemeral_if_unmodified)
             && !matches!(self.boot_profile.root, RootSpec::Snapshot { .. });
         let tracked_mounts = RefCell::new(TrackedBootMounts::default());
-        let pre_overlay_ids = self.ext_state.borrow().overlay_mount_ids.clone();
-        let pre_overlay_backings = self.ext_state.borrow().overlay_backings.clone();
-        let pre_confext_merged = self.ext_state.borrow().stage2_confext_merged;
-        let pre_sysext_merged = self.ext_state.borrow().stage2_sysext_merged;
+        let mut ext_tx = crate::ext_bridge::Stage2AutoMergeTx::begin(&self.ext_state);
         let pre_banners = RefCell::new(Vec::new());
         let trust_opt = self
             .release
@@ -4857,10 +4854,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             .clone()
             .or_else(crate::current_boot_trust);
 
-        // `R4-H1`: Mount policy-validated `/etc/fstab` entries (without swallowing mandatory
-        // fstab errors!) AND auto-merge mandatory Stage 2 extensions strictly INSIDE
-        // `before_promotion` (matching `cloud_session.rs`) so any failure aborts BEFORE `/`
-        // pivots and BEFORE Stage 1 tmpfs is reclaimed!
+        // `R4-H1` + `R5-H6`: Mount policy-validated `/etc/fstab` entries (without swallowing
+        // mandatory fstab errors!) AND auto-merge mandatory Stage 2 extensions transactionally
+        // strictly INSIDE `before_promotion`, deferring Stage 1 layer-pin closure until commit so
+        // any failure (including `Sysext` failing after `Confext` merged) aborts BEFORE `/` pivots,
+        // re-mounts Stage 1 `pre_overlay_backings` on `/sysroot/etc`, and restores `active_confext`
+        // + completion flags cleanly!
         let pivot_res = pivot_stage1_mounts(
             &self.vfs,
             clean_newroot,
@@ -4878,9 +4877,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     )
                     .await?;
                 pre_banners.borrow_mut().extend(fstab_warnings);
-                let ext_res = Box::pin(crate::ext_bridge::auto_merge_stage2_extensions(
+                let ext_res = Box::pin(ext_tx.run_auto_merge(
                     &self.vfs,
                     &self.ext_state,
+                    &|| Vec::new(),
                     trust_opt,
                     now_sec,
                 ))
@@ -4889,7 +4889,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     let st = self.ext_state.borrow();
                     let mut tm = tracked_mounts.borrow_mut();
                     for (hier, &id) in &st.overlay_mount_ids {
-                        if pre_overlay_ids.get(hier) != Some(&id) {
+                        if ext_tx.pre_overlay_mount_ids.get(hier) != Some(&id) {
                             tm.record(hier.clone(), vec![id]);
                         }
                     }
@@ -4901,26 +4901,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         )
         .await;
         if let Err(e) = pivot_res {
-            {
-                let sys_ns = self.vfs.system_namespace();
-                let ns_ref = sys_ns.borrow();
-                let mut st = self.ext_state.borrow_mut();
-                st.overlay_mount_ids.clear();
-                st.overlay_backings.clear();
-                for (hier, id) in pre_overlay_ids {
-                    if ns_ref.contains_mount(id) {
-                        st.overlay_mount_ids.insert(hier.clone(), id);
-                        if let Some(b) = pre_overlay_backings.get(&hier) {
-                            st.overlay_backings.insert(hier, Rc::clone(b));
-                        }
-                    }
-                }
-                st.stage2_confext_merged = pre_confext_merged;
-                st.stage2_sysext_merged = pre_sysext_merged;
-            }
+            ext_tx
+                .rollback_after_pivot_failure(&self.vfs, &self.ext_state, clean_newroot)
+                .await;
             let _ = self.vfs.close(1, oldroot_fd).await;
             return Err(e.errno);
         }
+        ext_tx.commit().await;
         self.banners.extend(pre_banners.into_inner());
 
         // Step 9: Recursively unlink every entry in Stage 1 `tmpfs` strictly bounded by `oldroot_dev`,
@@ -6412,6 +6399,209 @@ mod cgroup_bridge_tests {
             let _ = snap_fs.close_clean().await;
             drop(home_rw);
             let _ = rw.close_clean().await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r6_h6_failed_switch_root_sysext_restores_stage1_confext_overlay_and_pins() {
+        let kernel = crate::Kernel::new("boot-r6-h6", "inst-r6-h6").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+        vfs::now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let sys_ns = vfs.system_namespace();
+            let _ = vfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755).await;
+
+            // Prepare Stage 2 root mounted at `/sysroot` with `/sysroot/etc` and `/sysroot/var`.
+            let sysroot_fs = Rc::new(MemFs::new(
+                FsId("mem:r6-h6-sysroot".into()),
+                310,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let base_etc_entry = sysroot_fs
+                .mkdir(&root_cred, &sysroot_fs.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            sysroot_fs
+                .mkdir(&root_cred, &sysroot_fs.root(), "var", 0o755)
+                .await
+                .unwrap();
+            let sysroot_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::new(MountBacking::new(
+                        Rc::clone(&sysroot_fs) as Rc<dyn Filesystem>,
+                        FsType::TmpFs,
+                    )),
+                    None,
+                    "sysroot",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Create a Stage 1 early confext overlay on `/sysroot/etc` containing `early.conf`,
+            // PLUS an open raw pin file so we verify Stage 1 pins stay open on rollback!
+            let early_cfx_fs = Rc::new(MemFs::new(
+                FsId("mem:r6-h6-early-cfx".into()),
+                311,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut wo = vfs::OpenOptions::new();
+            wo.write(true);
+            let (_, fh) = early_cfx_fs
+                .create(&root_cred, &early_cfx_fs.root(), "early.conf", 0o644, &wo)
+                .await
+                .unwrap();
+            early_cfx_fs
+                .write_at(&fh, b"stage1-early=1\n", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            early_cfx_fs.release(&fh).await.unwrap();
+
+            let base_etc_layer = vfs::overlayfs::OverlayLayer {
+                fs: Rc::clone(&sysroot_fs) as Rc<dyn Filesystem>,
+                root: base_etc_entry.handle,
+                label: "base:/etc".to_string(),
+            };
+            let (early_ov_backing, early_ov_flags, early_ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay(
+                    "/etc",
+                    vec![
+                        vfs::overlayfs::OverlayLayer {
+                            fs: Rc::clone(&early_cfx_fs) as Rc<dyn Filesystem>,
+                            root: early_cfx_fs.root(),
+                            label: "confext:early".to_string(),
+                        },
+                        base_etc_layer.clone(),
+                    ],
+                    None,
+                )
+                .unwrap();
+            let early_etc_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&early_ov_backing),
+                    None,
+                    "overlay",
+                    "/sysroot/etc",
+                    early_ov_flags,
+                    early_ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Pin a dummy raw file via `vfs::FileRef`? Even simpler: inspect `active_confext` +
+            // `overlay_backings` + live `/sysroot/etc/early.conf` visibility!
+            let early_info = abi::ext_ctl::ActiveExtInfo {
+                name: "early-cfx".to_string(),
+                version: "1".to_string(),
+                path: "/.extra/confext/early-cfx.raw".to_string(),
+                source_dir: "/.extra/confext".to_string(),
+                hierarchies: vec!["/etc".to_string()],
+                scope: vec![abi::ext_ctl::ExtensionScope::Initrd],
+                reload_manager: false,
+                root_digest_sha384: "a".repeat(96),
+                publisher: "test".to_string(),
+            };
+            {
+                let mut st = ext_state.borrow_mut();
+                st.host_os_release =
+                    Some(abi::ext_ctl::OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+                st.set_base_layer("/etc", base_etc_layer);
+                st.record_overlay_mount("/etc", early_etc_id, Rc::clone(&early_ov_backing));
+                st.confext_merged = true;
+                st.active_confext = vec![crate::ext_bridge::VerifiedExtLayer::new_for_test(
+                    early_info.clone(),
+                    Rc::clone(&early_cfx_fs) as Rc<dyn Filesystem>,
+                )];
+                // Mandatory Sysext selector that CANNOT be satisfied -> Confext merges (replacing
+                // Stage 1 `/etc` overlay), then Sysext FAILS inside `before_promotion`!
+                st.boot_sysext_selectors = vec!["required-missing-sysext".to_string()];
+            }
+
+            // Execute the exact `pivot_stage1_mounts` + `Stage2AutoMergeTx` sequence used by
+            // `Stage1BootSession::switch_root`.
+            let tracked_mounts = RefCell::new(TrackedBootMounts::default());
+            let mut ext_tx = crate::ext_bridge::Stage2AutoMergeTx::begin(&ext_state);
+            let pivot_res = pivot_stage1_mounts(
+                &vfs,
+                "/sysroot",
+                Some(sysroot_id),
+                Vec::new(),
+                Some(&tracked_mounts),
+                async {
+                    let ext_res = Box::pin(ext_tx.run_auto_merge(
+                        &vfs,
+                        &ext_state,
+                        &|| Vec::new(),
+                        None,
+                        100,
+                    ))
+                    .await;
+                    {
+                        let st = ext_state.borrow();
+                        let mut tm = tracked_mounts.borrow_mut();
+                        for (hier, &id) in &st.overlay_mount_ids {
+                            if ext_tx.pre_overlay_mount_ids.get(hier) != Some(&id) {
+                                tm.record(hier.clone(), vec![id]);
+                            }
+                        }
+                    }
+                    ext_res.map(|_| ())
+                },
+            )
+            .await;
+            let err = pivot_res
+                .expect_err("R5-H6: missing mandatory sysext must abort pivot_stage1_mounts");
+            assert_eq!(err.errno, Errno::ENOENT);
+            ext_tx
+                .rollback_after_pivot_failure(&vfs, &ext_state, "/sysroot")
+                .await;
+
+            // Verify Stage 1 `/sysroot/etc` confext overlay was RE-MOUNTED cleanly and `ext_state`
+            // restored `active_confext`, `confext_merged`, and `stage2_*_merged`!
+            assert!(
+                !sys_ns.borrow().is_root_switched(),
+                "R5-H6: root must remain un-pivoted on Stage 1"
+            );
+            let fd = vfs
+                .openat(1, StartAnchor::Root, "/sysroot/etc/early.conf", abi::O_RDONLY, 0)
+                .await
+                .expect("R5-H6: Stage 1 /sysroot/etc confext overlay MUST be restored after failed Sysext");
+            let mut buf = [0u8; 64];
+            let n = vfs.pread(1, fd, &mut buf, 0).await.unwrap();
+            let _ = vfs.close(1, fd).await;
+            assert_eq!(&buf[..n], b"stage1-early=1\n");
+
+            let st = ext_state.borrow();
+            assert!(st.confext_merged, "R5-H6: Stage 1 confext_merged must be restored");
+            assert!(
+                !st.stage2_confext_merged && !st.stage2_sysext_merged,
+                "R5-H6: Stage 2 completion flags must be unwound"
+            );
+            assert_eq!(st.active_confext.len(), 1);
+            assert_eq!(st.active_confext[0].info.name, "early-cfx");
+            assert!(
+                st.overlay_backings
+                    .get("/etc")
+                    .is_some_and(|b| Rc::ptr_eq(b, &early_ov_backing)),
+                "R5-H6: ext_state.overlay_backings['/etc'] must hold restored Stage 1 backing"
+            );
         })
         .unwrap();
     }

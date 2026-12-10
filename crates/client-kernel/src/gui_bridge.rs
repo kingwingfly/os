@@ -34,6 +34,59 @@ pub(crate) struct PinnedGuiFd {
     pub(crate) size: u64,
 }
 
+fn is_local_bundle_file(
+    vfs: &Vfs,
+    pid: u32,
+    rt: &crate::vfs_engine::VfsRuntime,
+    f: &vfs::FileRef,
+) -> bool {
+    let Some(pin) = f.mount_pin() else {
+        return false;
+    };
+    match pin.fstype() {
+        vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs => true,
+        vfs::FsType::Overlay => {
+            // LIVE E2E #1: Allow kernel-managed `/usr`, `/opt`, `/etc` extension/volatile overlays
+            // (which are strictly backed by local `Image`/`Cowfs`/`TmpFs` + optional ephemeral
+            // `TmpFs` volatile upper, NEVER remote `CloudFs`), OR any `OverlayFs` whose file's
+            // unmodified `underlying_lower_origin` resolves to `usr_fs_id` or a local mounted
+            // `Image | TmpFs | Cowfs` (never `Cloud`, `HostFs`, `HelperFs`, `ShareFs`, or `Opfs`).
+            let ov_fs_id = pin.fs().id();
+            if rt
+                .ext_state
+                .borrow()
+                .managed_ext_fs_ids
+                .values()
+                .any(|ids| ids.contains(ov_fs_id))
+            {
+                return true;
+            }
+            let Some((origin_fs, _)) = pin.fs().underlying_lower_origin(f.handle().node) else {
+                return false;
+            };
+            if origin_fs == rt.usr_fs_id {
+                return true;
+            }
+            let check_ns = |ns: &Rc<RefCell<vfs::MountNamespace>>| {
+                ns.borrow().mounts().values().any(|m| {
+                    m.slot.backing.fs.id() == &origin_fs
+                        && matches!(
+                            m.slot.backing.fstype,
+                            vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs
+                        )
+                })
+            };
+            if let Ok(proc_ns) = vfs.process_namespace(pid)
+                && check_ns(&proc_ns)
+            {
+                return true;
+            }
+            check_ns(&vfs.system_namespace())
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn compute_peer_grants(
     live: bool,
     unit_image: Option<&str>,
@@ -225,11 +278,14 @@ impl GuiHostSink for BrowserGuiSink {
             }
             _ => {}
         }
+        #[cfg(target_arch = "wasm32")]
         if let Ok((global, sink)) = crate::cloudfs::installed("onGuiDisplayCmd")
             && let Ok(raw) = serde_json::to_string(&cmd)
         {
             let _ = sink.call1(&global, &raw.into());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = cmd;
     }
 }
 impl Kernel {
@@ -424,12 +480,11 @@ impl Kernel {
                     (fd, Some(offset))
                 };
                 let f = vfs.get_file(pid, fd)?;
-                if f.access() != Access::Read
-                    || !matches!(
-                        f.mount_pin().map(|p| p.fstype()),
-                        Some(vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs)
-                    )
-                {
+                let bundle_allowed = {
+                    let rt = self.vfs_rt.borrow();
+                    is_local_bundle_file(vfs, pid, &rt, &f)
+                };
+                if f.access() != Access::Read || !bundle_allowed {
                     return Err(Errno::EACCES);
                 }
                 // Poll a single local page per client per seat tick. Even a cold image
@@ -1792,6 +1847,243 @@ mod tests {
                 .values()
                 .any(|m| m.source == "/dev/mapper/home-svcuser");
             assert!(has_home, "svcuser session namespace must mount /home/svcuser");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r6_e2e1_overlay_usr_allows_check_and_read_bundle_rejects_cloud_overlay() {
+        let kernel = Kernel::new("boot-r6-e2e1", "inst-r6-e2e1").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let sys_ns = vfs.system_namespace();
+            for d in ["/usr", "/mnt", "/mnt/cloud-base", "/mnt/cloud-ov"] {
+                let _ = vfs
+                    .mkdirat(crate::INIT, vfs::StartAnchor::Root, d, 0o755)
+                    .await;
+            }
+
+            // 1. Mount a base `/usr` `FsType::Image` with a terminal HTML bundle.
+            let base_usr_id = FsId("image:usr-r6-e2e1".into());
+            let base_usr = Rc::new(MemFs::new(
+                base_usr_id.clone(),
+                301,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let bundle_bytes = b"<!doctype html><title>terminal</title>";
+            let mut wo = OpenOptions::new();
+            wo.write(true);
+            let (_, fh) = base_usr
+                .create(&root_cred, &base_usr.root(), "index.html", 0o644, &wo)
+                .await
+                .unwrap();
+            base_usr
+                .write_at(&fh, bundle_bytes, vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            base_usr.release(&fh).await.unwrap();
+            kernel.vfs_rt.borrow_mut().usr_fs_id = base_usr_id;
+
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(
+                    Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                    vfs::FsType::Image,
+                )),
+                None,
+                "image:usr",
+                "/usr",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 2. Mount an `OverlayFs` over base `/usr` `ImageFs` with volatile upper
+            //    (`systemd.volatile=yes` + `sysext`) AND register in `ext_state.managed_ext_fs_ids`.
+            let vol_upper = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "usr-r6-e2e1",
+                Box::new(|| (1, 0)),
+            )
+            .await
+            .unwrap();
+            let (ov_backing, ov_flags, ov_locked) = crate::ext_bridge::build_hierarchy_overlay(
+                "/usr",
+                vec![vfs::overlayfs::OverlayLayer {
+                    fs: Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                    root: base_usr.root(),
+                    label: "base:/usr".to_string(),
+                }],
+                Some(vol_upper),
+            )
+            .unwrap();
+            let ov_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&ov_backing),
+                    None,
+                    "overlay",
+                    "/usr",
+                    ov_flags,
+                    ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .record_overlay_mount("/usr", ov_id, ov_backing);
+
+            kernel
+                .gui_registry()
+                .grant(crate::INIT, &["display".to_string()]);
+            let display_fd = kernel
+                .with_proc_scope(
+                    crate::INIT,
+                    vfs.openat(
+                        crate::INIT,
+                        vfs::StartAnchor::Root,
+                        "/dev/display",
+                        abi::O_WRONLY,
+                        0,
+                    ),
+                )
+                .await
+                .unwrap();
+
+            // CHECK_BUNDLE + READ_BUNDLE MUST succeed on `/usr` OverlayFs over ImageFs!
+            let bundle_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/usr/index.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            let size_val = kernel
+                .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(bundle_fd))
+                .await
+                .expect("LIVE E2E #1: CHECK_BUNDLE must succeed on /usr OverlayFs over ImageFs");
+            assert_eq!(size_val, json!(bundle_bytes.len()));
+            let read_val = kernel
+                .gui_ioctl(
+                    &vfs,
+                    crate::INIT,
+                    display_fd,
+                    ioc::READ_BUNDLE,
+                    json!([bundle_fd, 0u64]),
+                )
+                .await
+                .expect("LIVE E2E #1: READ_BUNDLE must succeed on /usr OverlayFs over ImageFs");
+            let read_bytes: Bytes = serde_json::from_value(read_val).unwrap();
+            assert_eq!(read_bytes.0, bundle_bytes);
+            let _ = vfs.close(crate::INIT, bundle_fd).await;
+
+            // 3. Also test an UNMANAGED OverlayFs over `FsType::Cloud`: MUST be rejected `EACCES`!
+            let cloud_fs = Rc::new(MemFs::new(
+                FsId("cloud:r6-e2e1".into()),
+                302,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (_, cfh) = cloud_fs
+                .create(&root_cred, &cloud_fs.root(), "evil.html", 0o644, &wo)
+                .await
+                .unwrap();
+            cloud_fs
+                .write_at(&cfh, b"remote-cloud", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            cloud_fs.release(&cfh).await.unwrap();
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(
+                    Rc::clone(&cloud_fs) as Rc<dyn Filesystem>,
+                    vfs::FsType::Cloud,
+                )),
+                None,
+                "cloud",
+                "/mnt/cloud-base",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let cloud_ov = Rc::new(
+                vfs::overlayfs::OverlayFs::new_ro(
+                    vec![vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&cloud_fs) as Rc<dyn Filesystem>,
+                        root: cloud_fs.root(),
+                        label: "cloud-lower".to_string(),
+                    }],
+                    vfs::overlayfs::OverlayConfig::default(),
+                )
+                .unwrap(),
+            );
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(cloud_ov, vfs::FsType::Overlay)),
+                None,
+                "overlay",
+                "/mnt/cloud-ov",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let cloud_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/mnt/cloud-ov/evil.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(cloud_fd))
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "OverlayFs backed by remote CloudFs MUST be rejected with EACCES"
+            );
+            assert_eq!(
+                kernel
+                    .gui_ioctl(
+                        &vfs,
+                        crate::INIT,
+                        display_fd,
+                        ioc::READ_BUNDLE,
+                        json!([cloud_fd, 0u64]),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "READ_BUNDLE on OverlayFs backed by remote CloudFs MUST be rejected with EACCES"
+            );
+            let _ = vfs.close(crate::INIT, cloud_fd).await;
+            let _ = vfs.close(crate::INIT, display_fd).await;
         })
         .unwrap();
     }

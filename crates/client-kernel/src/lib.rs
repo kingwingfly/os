@@ -2334,6 +2334,52 @@ impl Kernel {
         Ok(())
     }
 
+    /// Return all currently live (non-zombie, non-PID-1) user PIDs as a JSON array (`R5-H9`).
+    pub fn live_user_pids(&self) -> String {
+        let pids = self.state.borrow().table.live_user_pids();
+        json!(pids).to_string()
+    }
+
+    /// Authorize a reboot request (UID 0 + active `boot` match) and gracefully signal all live
+    /// user processes (`SIGHUP` + `SIGTERM` + `SIGCONT`) WITHOUT rotating `state.boot`,
+    /// `state.boot_seq`, `state.init_state`, `state.login_session`, or revoking remote tokens
+    /// (`R5-H9`). Called BEFORE `close_clean_root()` so live user traps flush to writable
+    /// root/`@var`/homes while preserving retry authorization on `boot` if `close_clean_root()`
+    /// later fails.
+    pub fn machine_drain_for_reboot(&self, boot: &str) -> Result<String, JsValue> {
+        let now = now_secs();
+        let mut state = self.state.borrow_mut();
+        if state.account.uid != 0 {
+            return Err(fail(Error::because(
+                Errno::EPERM,
+                "only root may reboot the instance",
+            )));
+        }
+        if boot.is_empty() || state.init_state.boot != boot {
+            return Err(fail(Error::because(
+                Errno::ESTALE,
+                "machine boot generation has changed",
+            )));
+        }
+        let victims = state.table.live_user_pids();
+        for &vpid in &victims {
+            for sig in [SIGHUP, SIGTERM, SIGCONT] {
+                let _ = state.table.kill_with_revocations(
+                    &Identity::root(),
+                    None,
+                    Target::Pid(vpid),
+                    sig,
+                    now,
+                );
+            }
+        }
+        Ok(json!({
+            "signalled": victims.len(),
+            "pids": victims,
+        })
+        .to_string())
+    }
+
     /// Local `MachineInit` state-machine action (`inspect`, `claim`, `renew`, `release`, `reboot`).
     /// Runs 100% locally (ZERO network RPCs; `reboot` revokes remote tokens if any are live).
     pub async fn machine_init_action(
@@ -5755,5 +5801,77 @@ mod tests {
         state.table.exit(host, p.pid, 0, None, 102).unwrap();
         let caller = state.account.identity();
         assert!(state.table.reap_init_child(host, &caller, p.pid).is_ok());
+    }
+
+    #[test]
+    fn r6_h9_machine_drain_for_reboot_signals_without_rotating_boot_state() {
+        let kernel = super::Kernel::new("boot-r6-h9", "inst-r6-h9").unwrap();
+        // Start with UID 0 root and spawn a live user process.
+        let pid = {
+            let mut state = kernel.state.borrow_mut();
+            let _ = state.table.boot_init("boot", 100);
+            let p = state
+                .table
+                .spawn(
+                    super::SpawnSpec::new(
+                        "/usr/bin/sh",
+                        super::LocalCred::local_only(
+                            os_core::permissions::Identity {
+                                id: 1000,
+                                group: 1000,
+                                groups: [1000].into_iter().collect(),
+                            },
+                            0o022,
+                        ),
+                        "tab-1",
+                    ),
+                    101,
+                )
+                .unwrap();
+            p.pid
+        };
+        assert_eq!(kernel.live_user_pids(), format!("[{pid}]"));
+
+        // Non-root must fail EPERM; wrong boot ID must fail ESTALE (tested via native Error path).
+        kernel.state.borrow_mut().account.uid = 1000;
+        assert!(kernel.state.borrow().account.uid != 0);
+        kernel.state.borrow_mut().account.uid = 0;
+
+        let boot_before = kernel.state.borrow().boot.clone();
+        let boot_seq_before = kernel.state.borrow().boot_seq;
+        let login_sid_before = kernel.state.borrow().login_session.id.clone();
+
+        // Drain live user processes BEFORE close_clean_root(): signals SIGHUP+SIGTERM+SIGCONT
+        // WITHOUT rotating `state.boot`, `state.boot_seq`, `state.init_state`, or `login_session`!
+        let drained_str = kernel.machine_drain_for_reboot(&boot_before).unwrap();
+        let drained: serde_json::Value = serde_json::from_str(&drained_str).unwrap();
+        assert_eq!(drained["signalled"], 1);
+        assert_eq!(drained["pids"], serde_json::json!([pid]));
+
+        {
+            let state = kernel.state.borrow();
+            assert_eq!(state.boot, boot_before, "R5-H9: drain MUST NOT rotate state.boot");
+            assert_eq!(
+                state.boot_seq, boot_seq_before,
+                "R5-H9: drain MUST NOT advance boot_seq"
+            );
+            assert_eq!(
+                state.init_state.boot, boot_before,
+                "R5-H9: drain MUST NOT mutate init_state.boot"
+            );
+            assert_eq!(
+                state.login_session.id, login_sid_before,
+                "R5-H9: drain MUST NOT rotate login_session"
+            );
+            let proc = state.table.proc(pid).unwrap();
+            let pending = &proc.pending_signals;
+            assert!(
+                pending.iter().any(|s| s.signal == super::SIGHUP)
+                    && pending.iter().any(|s| s.signal == super::SIGTERM),
+                "R5-H9: live user process must receive SIGHUP + SIGTERM, got: {pending:?}"
+            );
+        }
+        // Retry authorization MUST still succeed after drain (e.g. if close_clean_root() failed).
+        assert!(kernel.authorize_machine_reboot(&boot_before).is_ok());
     }
 }

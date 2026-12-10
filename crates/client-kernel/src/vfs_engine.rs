@@ -4677,6 +4677,13 @@ impl Kernel {
             rt.usr_fs_id = usr_fs_id;
             rt.usr_blob_paths = usr_blob_paths;
             rt.trusted_service_digests.clear();
+            // LIVE E2E #2: Reset boot-scoped policy, entry, extension, and homed state across
+            // warm reboot (`remountRootForReboot` -> `boot_vfs` -> `boot_cowfs_root`) so
+            // `boot_policy.lock(...)` never hits stale `EPERM` from the prior boot!
+            rt.boot_policy.reset_for_reboot();
+            rt.active_boot_entry = None;
+            *rt.ext_state.borrow_mut() = crate::ext_bridge::ExtManagerState::new();
+            *rt.homed_state.borrow_mut() = crate::homed_bridge::HomedManagerState::new();
             rt.active_session_id = None;
             rt.exec_tickets.clear();
             rt.proc_meta.clear();
@@ -4869,10 +4876,13 @@ impl Kernel {
 
         let existing_ns = {
             let mut rt = self.vfs_rt.borrow_mut();
+            let prev_active = rt.active_session_id.clone();
             let ns_opt = if let Some(existing) = rt.sessions.get_mut(&session_id) {
                 if existing.uid != uid {
                     return Err(Errno::EACCES);
                 }
+                let prev_gid = existing.gid;
+                let prev_groups = existing.groups.clone();
                 existing.gid = gid;
                 existing.groups = groups.iter().copied().collect();
                 existing.groups.insert(gid);
@@ -4880,6 +4890,9 @@ impl Kernel {
                     existing.mnt_ns.borrow().id().0,
                     existing.generation,
                     Rc::clone(&existing.mnt_ns),
+                    prev_gid,
+                    prev_groups,
+                    prev_active,
                 ))
             } else {
                 None
@@ -4889,12 +4902,29 @@ impl Kernel {
             }
             ns_opt
         };
-        if let Some((ns_id, generation, existing_mnt_ns)) = existing_ns {
+        if let Some((ns_id, generation, existing_mnt_ns, prev_gid, prev_groups, prev_active)) =
+            existing_ns
+        {
             let vfs = self.vfs_rt.borrow().vfs.clone();
             Self::ensure_user_runtime_dir(&vfs, uid, gid).await;
             let _ = self.ensure_cloud_fs_mounted_on(&existing_mnt_ns).await;
-            Box::pin(self.sync_active_homed_and_ext_mounts_on(&existing_mnt_ns, Some(&session_id)))
-                .await?;
+            if let Err(err) = Box::pin(
+                self.sync_active_homed_and_ext_mounts_on(&existing_mnt_ns, Some(&session_id)),
+            )
+            .await
+            {
+                // `R5-M17`: Restore prior credentials and `active_session_id` on failed resume.
+                let mut rt = self.vfs_rt.borrow_mut();
+                if let Some(existing) = rt.sessions.get_mut(&session_id) {
+                    existing.gid = prev_gid;
+                    existing.groups = prev_groups;
+                }
+                if rt.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    rt.active_session_id = prev_active
+                        .filter(|prev| prev == &session_id || rt.sessions.contains_key(prev));
+                }
+                return Err(err);
+            }
             return Ok((ns_id, generation));
         }
 
@@ -4967,21 +4997,26 @@ impl Kernel {
         if self.vfs_rt.borrow().guest_page.is_some() {
             self.session_end_core(String::new()).await;
         }
-        let raced_existing = {
+        let (raced_existing, prev_active_session_id) = {
             let mut rt = self.vfs_rt.borrow_mut();
+            let prev_active = rt.active_session_id.clone();
             if let Some(existing) = rt.sessions.get_mut(&session_id) {
                 if existing.uid != uid {
                     return Err(Errno::EACCES);
                 }
+                let prev_gid = existing.gid;
+                let prev_groups = existing.groups.clone();
                 existing.gid = gid;
                 existing.groups = group_set;
                 let out = (
                     existing.mnt_ns.borrow().id().0,
                     existing.generation,
                     Rc::clone(&existing.mnt_ns),
+                    prev_gid,
+                    prev_groups,
                 );
                 rt.active_session_id = Some(session_id.clone());
-                Some(out)
+                (Some(out), prev_active)
             } else {
                 rt.active_session_id = Some(session_id.clone());
                 rt.sessions.insert(
@@ -5005,22 +5040,42 @@ impl Kernel {
                         next_page_fd: CLIENT_PAGE_FD_BASE,
                     },
                 );
-                None
+                (None, prev_active)
             }
         };
-        if let Some((ex_ns_id, ex_gen, ex_mnt_ns)) = raced_existing {
-            Box::pin(self.sync_active_homed_and_ext_mounts_on(&ex_mnt_ns, Some(&session_id)))
-                .await?;
+        if let Some((ex_ns_id, ex_gen, ex_mnt_ns, prev_gid, prev_groups)) = raced_existing {
+            if let Err(err) =
+                Box::pin(self.sync_active_homed_and_ext_mounts_on(&ex_mnt_ns, Some(&session_id)))
+                    .await
+            {
+                let mut rt = self.vfs_rt.borrow_mut();
+                if let Some(existing) = rt.sessions.get_mut(&session_id) {
+                    existing.gid = prev_gid;
+                    existing.groups = prev_groups;
+                }
+                if rt.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    rt.active_session_id = prev_active_session_id
+                        .filter(|prev| prev == &session_id || rt.sessions.contains_key(prev));
+                }
+                return Err(err);
+            }
             return Ok((ex_ns_id, ex_gen));
         }
         // Re-check in case `cloud_sign_in`, `HOMED_IOC_ACTIVATE`, or `EXT_IOC_*` completed
-        // while awaiting setup above (`R3-H7` + `R4-M13`). Roll back the new session entry if
-        // mount reconciliation fails or does not converge!
+        // while awaiting setup above (`R3-H7` + `R4-M13` + `R5-M17`). Roll back the new session
+        // entry AND restore the predecessor `active_session_id` if mount reconciliation fails!
         let _ = self.ensure_cloud_fs_mounted_on(&sess_ns).await;
         if let Err(err) =
             Box::pin(self.sync_active_homed_and_ext_mounts_on(&sess_ns, Some(&session_id))).await
         {
             self.session_end_core(session_id).await;
+            let mut rt = self.vfs_rt.borrow_mut();
+            if rt.active_session_id.is_none()
+                && let Some(prev) = prev_active_session_id
+                && rt.sessions.contains_key(&prev)
+            {
+                rt.active_session_id = Some(prev);
+            }
             return Err(err);
         }
         emit_mounts_changed(&session_id, 1);
@@ -6965,26 +7020,42 @@ impl Kernel {
         json_to_js(&json!({ "pid": opts.pid, "nsId": ns_id }))
     }
 
-    pub fn proc_authorize_service_grant(&self, pid: u32) -> Result<(), JsValue> {
+    pub(crate) fn proc_authorize_service_grant_core(&self, pid: u32) -> Result<(), Errno> {
         let rt = self.vfs_rt.borrow();
-        let parent = rt
-            .proc_meta
-            .get(&pid)
-            .ok_or_else(|| map_errno(Errno::EPERM))?;
-        if !parent.supervisor
-            || parent
-                .login_session
-                .as_ref()
-                .is_some_and(|s| !rt.sessions.contains_key(s))
-        {
-            return Err(map_errno(Errno::EPERM));
+        let parent = rt.proc_meta.get(&pid).ok_or(Errno::EPERM)?;
+        if !parent.supervisor {
+            return Err(Errno::EPERM);
         }
-        let ctx = rt.vfs.process_fs_context(pid).map_err(map_errno)?;
-        let ns = rt.vfs.process_namespace(pid).map_err(map_errno)?;
+        if parent
+            .login_session
+            .as_ref()
+            .is_some_and(|s| !rt.sessions.contains_key(s))
+        {
+            // LIVE E2E #4: A persistent `user-session@UID` (`init --user`) keeps its prior
+            // `login_session` across `session_end(old_sid)` until `proc_apply_service_grant`
+            // rebinds it to the user's new active `login_session` (lines 6998-7045). Authorize
+            // strictly when `pid` is a live `init` service supervisor whose UID owns the active,
+            // non-shutting-down `state.login_session` (borrow-only; called under `rt` borrow).
+            let can_rebind_init = parent.unit_image == Some("init")
+                && self.is_proc_live(pid)
+                && self.kernel_peer_cred(pid).is_ok_and(|peer| {
+                    let state = self.state.borrow();
+                    state.login_session.uid == peer.uid && state.login_session.shutdown.is_none()
+                });
+            if !can_rebind_init {
+                return Err(Errno::EPERM);
+            }
+        }
+        let ctx = rt.vfs.process_fs_context(pid)?;
+        let ns = rt.vfs.process_namespace(pid)?;
         if !ctx.borrow().root.same_anchor(&ns.borrow().root_anchor()) {
-            return Err(map_errno(Errno::EPERM));
+            return Err(Errno::EPERM);
         }
         Ok(())
+    }
+
+    pub fn proc_authorize_service_grant(&self, pid: u32) -> Result<(), JsValue> {
+        self.proc_authorize_service_grant_core(pid).map_err(map_errno)
     }
 
     pub async fn proc_apply_service_grant(
@@ -9770,21 +9841,25 @@ impl Kernel {
             pid == INIT && (raw_flags & mount_flags::MS_MOVE) != 0 && target == "/";
         let target_is_var = target == "/var";
 
-        // `R3-H6` + `R4-H1`: When PID 1 invokes `switch_root`'s `MS_MOVE` onto `"/"` while `/var`
-        // is already mounted on the candidate root, execute Stage 2 extension auto-merge BEFORE
-        // pivoting `sys_ns`, and pin `cand_id` across the awaits via `move_mount_root_expected`
-        // so a mount change on `src` cannot pivot a different root than the one verified/merged!
+        // `R3-H6` + `R4-H1` + `R5-H1`: Whenever PID 1 invokes `switch_root`'s `MS_MOVE` onto `"/"`
+        // while still in `Stage1`, ALWAYS resolve and pin `expected_root_move_id = Some(cand_id)`
+        // (NEVER skipping pinning on retry!). If `/var` is mounted on the candidate root and Stage 2
+        // extension auto-merge hasn't completed yet, run it transactionally via `Stage2AutoMergeTx`
+        // BEFORE pivoting `sys_ns`, and unwind candidate overlays + Stage 2 completion flags if
+        // either merge OR `move_mount_root_expected` fails!
+        type PrePivotExtTx = (
+            MountId,
+            Vfs,
+            Rc<RefCell<crate::ext_bridge::ExtManagerState>>,
+            crate::ext_bridge::Stage2AutoMergeTx,
+            Vec<String>,
+        );
         let mut expected_root_move_id: Option<MountId> = None;
-        let should_pre_pivot_merge = move_onto_root
+        let mut pre_pivot_tx: Option<PrePivotExtTx> = None;
+        let is_stage1_root_pivot = move_onto_root
             && self.vfs_rt.borrow().boot_stage == crate::boot_stage::BootStage::Stage1
-            && !vfs.system_namespace().borrow().is_root_switched()
-            && !self
-                .vfs_rt
-                .borrow()
-                .ext_state
-                .borrow()
-                .stage2_auto_merge_complete();
-        if should_pre_pivot_merge
+            && !vfs.system_namespace().borrow().is_root_switched();
+        if is_stage1_root_pivot
             && let Ok(vfs::walk::WalkResult::Found { pin, entry, .. }) = self
                 .with_proc_scope(
                     INIT,
@@ -9811,7 +9886,13 @@ impl Kernel {
             };
             if cand_id != root_id && entry.handle.node == pin.root_node() {
                 expected_root_move_id = Some(cand_id);
-                if var_mounted_on_cand {
+                let needs_stage2_merge = !self
+                    .vfs_rt
+                    .borrow()
+                    .ext_state
+                    .borrow()
+                    .stage2_auto_merge_complete();
+                if var_mounted_on_cand && needs_stage2_merge {
                     let (open_ref, open_entry) = self
                         .with_proc_scope(
                             INIT,
@@ -9865,19 +9946,38 @@ impl Kernel {
                         .boot_trust
                         .clone()
                         .or_else(crate::current_boot_trust);
-                    let merge_res = Box::pin(
-                        crate::ext_bridge::auto_merge_stage2_extensions_dynamic(
-                            &vfs_ref,
-                            &ext_state,
-                            &|| self.collect_extra_namespaces(&vfs_ref),
-                            boot_trust,
-                            crate::now_secs(),
-                        ),
-                    )
+                    let mut ext_tx = crate::ext_bridge::Stage2AutoMergeTx::begin(&ext_state);
+                    let merge_res = Box::pin(ext_tx.run_auto_merge(
+                        &vfs_ref,
+                        &ext_state,
+                        &|| self.collect_extra_namespaces(&vfs_ref),
+                        boot_trust,
+                        crate::now_secs(),
+                    ))
                     .await;
+                    if let Err(e) = merge_res {
+                        ext_tx
+                            .rollback_in_current_root(
+                                &vfs_ref,
+                                &ext_state,
+                                &|| self.collect_extra_namespaces(&vfs_ref),
+                            )
+                            .await;
+                        let tmp_anchor = {
+                            let prev = root_guard
+                                .prev_root
+                                .take()
+                                .expect("prev_root present before explicit restore");
+                            std::mem::replace(&mut root_guard.ctx.borrow_mut().root, prev)
+                        };
+                        let _ = tmp_anchor.open.close().await;
+                        drop(tmp_anchor.pin);
+                        return Err(e.errno);
+                    }
+                    let ext_warnings = merge_res.expect("checked ok");
 
                     // Restore PID 1's root anchor and close the temporary candidate `PathAnchor`
-                    // explicitly before `move_mount_root_expected` runs (or before propagating err).
+                    // explicitly before `move_mount_root_expected` runs.
                     let tmp_anchor = {
                         let prev = root_guard
                             .prev_root
@@ -9888,19 +9988,19 @@ impl Kernel {
                     let _ = tmp_anchor.open.close().await;
                     drop(tmp_anchor.pin);
 
-                    let ext_warnings = merge_res.map_err(|e| e.errno)?;
-                    if !ext_warnings.is_empty() {
-                        self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
-                    }
-                    let live_nss = self.collect_extra_namespaces(&vfs_ref);
-                    self.notify_namespaces_changed(&vfs_ref, &live_nss);
+                    pre_pivot_tx = Some((cand_id, vfs_ref, ext_state, ext_tx, ext_warnings));
                 }
             }
         }
 
         let vfs_for_mount = vfs.clone();
-        let track_var_ids = pid == INIT && remount_target.is_none() && target_is_var;
-        let mounted_var_ids: Vec<MountId> = self
+        // `R5-H3`: Exclude `MS_MOVE` from destructive `/var` rollback unmount (`mount_returning_ids`
+        // on `MS_MOVE` returns the pre-existing moved mount ID!), while still triggering deferred
+        // Stage 2 extension discovery when `/var` arrives after `switch_root`.
+        let is_move = (raw_flags & mount_flags::MS_MOVE) != 0;
+        let triggers_var_stage2 = pid == INIT && remount_target.is_none() && target_is_var;
+        let track_var_ids = triggers_var_stage2 && !is_move;
+        let mount_res: vfs::Result<Vec<MountId>> = self
             .with_proc_scope(pid, async move {
                 if let Some(expected_id) = expected_root_move_id {
                     vfs_for_mount
@@ -9932,13 +10032,42 @@ impl Kernel {
                         .map(|_| Vec::new())
                 }
             })
-            .await?;
+            .await;
+        let mounted_var_ids: Vec<MountId> = match mount_res {
+            Ok(ids) => {
+                if let Some((_, vfs_ref, _ext_state, ext_tx, ext_warnings)) = pre_pivot_tx.take() {
+                    ext_tx.commit().await;
+                    if !ext_warnings.is_empty() {
+                        self.vfs_rt.borrow_mut().banners.extend(ext_warnings);
+                    }
+                    let live_nss = self.collect_extra_namespaces(&vfs_ref);
+                    self.notify_namespaces_changed(&vfs_ref, &live_nss);
+                }
+                ids
+            }
+            Err(err) => {
+                if let Some((cand_id, vfs_ref, ext_state, ext_tx, _)) = pre_pivot_tx.take() {
+                    let op_lock = Rc::clone(&ext_state.borrow().op_lock);
+                    let _ext_guard = op_lock.lock().await;
+                    ext_tx
+                        .rollback_after_move_failure(
+                            &vfs_ref,
+                            &ext_state,
+                            cand_id,
+                            &|| self.collect_extra_namespaces(&vfs_ref),
+                        )
+                        .await;
+                    let live_nss = self.collect_extra_namespaces(&vfs_ref);
+                    self.notify_namespaces_changed(&vfs_ref, &live_nss);
+                }
+                return Err(err);
+            }
+        };
         // `WEB-R3-P1-02` + `R2-H4` + `R3-H6` + `R4-M15`: transition `boot_stage` from `Stage1` ->
         // `Stage2` strictly AFTER PID 1 completes the real `switch_root` root pivot (`MS_MOVE` onto
         // `"/"`) AND NEVER while mandatory Stage 2 extension merges remain unexecuted (e.g. when
         // `/var` is not yet mounted). When `/var` mounts after `switch_root` (`is_root_switched()`),
-        // run Stage 2 auto-merge and undo the newly mounted `/var` on failure so retrying
-        // `mount ... /var` never stacks duplicate mounts (`R4-M15`).
+        // run Stage 2 auto-merge and undo ONLY newly created owned `/var` mounts on failure (`R5-H3`).
         if move_onto_root {
             let mut rt = self.vfs_rt.borrow_mut();
             if rt.boot_stage == crate::boot_stage::BootStage::Stage1 {
@@ -9950,7 +10079,7 @@ impl Kernel {
                     rt.boot_stage = crate::boot_stage::BootStage::Stage2;
                 }
             }
-        } else if track_var_ids
+        } else if triggers_var_stage2
             && vfs.system_namespace().borrow().is_root_switched()
             && !self
                 .vfs_rt
@@ -9983,21 +10112,32 @@ impl Kernel {
             let ext_warnings = match merge_res {
                 Ok(warnings) => warnings,
                 Err(e) => {
-                    // `R4-M15`: Undo the newly mounted `/var` so retrying `mount ... /var` does
-                    // not stack duplicate mounts.
+                    // `R4-M15` + `R5-H3`: Undo ONLY newly mounted `/var` IDs (never `MS_MOVE`),
+                    // using `umount2_expected_owned` with the exact owned ID set so foreign child
+                    // mounts created under `/var` during the async merge are NEVER detached!
+                    let owned_var_ids: std::collections::BTreeSet<MountId> =
+                        mounted_var_ids.iter().copied().collect();
                     for mid in mounted_var_ids.into_iter().rev() {
                         if let Err(um_e) = vfs_ref
-                            .umount2_expected(INIT, "/var", 0, Some(mid))
+                            .umount2_expected_owned(
+                                INIT,
+                                "/var",
+                                abi::umount_flags::UMOUNT_NOFOLLOW,
+                                mid,
+                                &owned_var_ids,
+                            )
                             .await
                             && um_e != Errno::ENOENT
                             && um_e != Errno::EINVAL
                         {
                             let _ = vfs_ref
-                                .umount2_expected(
+                                .umount2_expected_owned(
                                     INIT,
                                     "/var",
-                                    abi::umount_flags::MNT_DETACH,
-                                    Some(mid),
+                                    abi::umount_flags::MNT_DETACH
+                                        | abi::umount_flags::UMOUNT_NOFOLLOW,
+                                    mid,
+                                    &owned_var_ids,
                                 )
                                 .await;
                         }
@@ -17719,6 +17859,762 @@ mod l25c_ioctl_validation_tests {
                 kernel.vfs_rt.borrow().boot_stage,
                 crate::boot_stage::BootStage::Stage1
             );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r6_e2e2_boot_vfs_resets_boot_policy_and_double_lock_fails_without_borrow_panic() {
+        let kernel = Kernel::new("boot-r6-e2e2", "inst-r6-e2e2").unwrap();
+        let make_policy = |cmdline: &str| abi::boot::LockedBootPolicy {
+            version: 1,
+            qualified_id: "local:default.conf".to_string(),
+            source: abi::boot::BlsEntrySource::default(),
+            entry_id: "default.conf".to_string(),
+            uki_sha384: "0".repeat(96),
+            initrd_sha384: None,
+            default_cmdline: Some(cmdline.to_string()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
+            effective_cmdline: cmdline.to_string(),
+            root_target: abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@root".to_string(),
+                read_only: false,
+            },
+            volatile_mode: false,
+            init_path: "/usr/bin/init".to_string(),
+            locked_at_stage: "stage1".to_string(),
+        };
+        now_or_never(async {
+            // Boot #1: lock `boot_policy`, set `active_boot_entry`, populate `ext_state`.
+            {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                rt.boot_policy
+                    .lock(make_policy("root=cowfs:local"))
+                    .expect("boot #1 lock must succeed");
+                rt.active_boot_entry = Some(abi::boot::ActiveBootEntry {
+                    entry_id: "default.conf".to_string(),
+                    source: abi::boot::BlsEntrySource::default(),
+                    qualified_id: "local:default.conf".to_string(),
+                    title: "OS".to_string(),
+                    version: "2.0.0-os".to_string(),
+                    linux: "/boot/vmlinuz".to_string(),
+                    initrd: Vec::new(),
+                    cmdline: "root=cowfs:local".to_string(),
+                    oneshot_used: false,
+                    fallback_used: false,
+                    kernel: None,
+                });
+                rt.ext_state.borrow_mut().stage2_confext_merged = true;
+            }
+            // Verify double-lock failure path (matching `cloud_session.rs:5138` & `9593`) drops
+            // `RefMut<VfsRuntime>` BEFORE borrowing `self.vfs_rt` again (zero RefCell panic!).
+            let double_lock_res = kernel
+                .vfs_rt
+                .borrow_mut()
+                .boot_policy
+                .lock(make_policy("root=cowfs:local"))
+                .map(|_| ());
+            if let Err(e) = double_lock_res {
+                assert_eq!(e.errno, Errno::EPERM);
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                rt.stage1_failure_errno = Some("EPERM".to_string());
+                drop(rt);
+                let _ = kernel.boot_status();
+            } else {
+                panic!("double lock on already-locked boot_policy must fail EPERM");
+            }
+
+            // Warm reboot #1 (`boot_vfs`): MUST reset `boot_policy`, `active_boot_entry`,
+            // `ext_state`, and `homed_state` so boot #2's `boot_policy.lock` succeeds!
+            kernel.boot_vfs(None).await.expect("reboot #1 boot_vfs");
+            {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                assert!(!rt.boot_policy.is_locked());
+                assert!(rt.active_boot_entry.is_none());
+                assert!(!rt.ext_state.borrow().stage2_confext_merged);
+                rt.boot_policy
+                    .lock(make_policy("root=cowfs:local"))
+                    .expect("boot #2 lock after boot_vfs must succeed");
+            }
+
+            // Warm reboot #2 (`boot_vfs` twice): MUST reset cleanly a second time!
+            kernel.boot_vfs(None).await.expect("reboot #2 boot_vfs");
+            {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                assert!(!rt.boot_policy.is_locked());
+                assert!(rt.active_boot_entry.is_none());
+                rt.boot_policy
+                    .lock(make_policy("root=cowfs:local"))
+                    .expect("boot #3 lock after second boot_vfs must succeed");
+            }
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r6_e2e4_user_session_init_reauthorizes_after_session_end_and_rebind() {
+        let kernel = Kernel::new("boot-r6-e2e4", "inst-r6-e2e4").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            for dir in ["/run", "/run/user", "/mnt", "/mnt/local", "/mnt/shared", "/opt", "/opt/private"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, dir, 0o755).await;
+            }
+            let owner_uid = 60_004u32;
+            let owner_gid = 60_004u32;
+            let (init_pid, non_init_pid) = {
+                let mut state = kernel.state.borrow_mut();
+                let _ = state.table.boot_init("boot", 100);
+                let cred = crate::LocalCred::local_only(
+                    os_core::permissions::Identity {
+                        id: owner_uid,
+                        group: owner_gid,
+                        groups: [owner_gid].into_iter().collect(),
+                    },
+                    0o022,
+                );
+                let p1 = state
+                    .table
+                    .spawn(crate::SpawnSpec::new("/usr/bin/init", cred.clone(), "host"), 101)
+                    .unwrap();
+                let p2 = state
+                    .table
+                    .spawn(crate::SpawnSpec::new("/usr/bin/other", cred, "host"), 102)
+                    .unwrap();
+                (p1.pid, p2.pid)
+            };
+
+            let sid1 = "inst-r6-e2e4:s1".to_string();
+            kernel
+                .session_begin_core(sid1.clone(), owner_uid, owner_gid, vec![owner_gid])
+                .await
+                .unwrap();
+
+            // Register `user-session@60004` (`init`) AND a non-`init` supervisor, both bound to `sid1`.
+            let vfs_cred = Cred {
+                identity: os_core::permissions::Identity {
+                    id: owner_uid,
+                    group: owner_gid,
+                    groups: [owner_gid].into_iter().collect(),
+                },
+                umask: 0o022,
+                token: None,
+            };
+            vfs.spawn_process(
+                init_pid,
+                INIT,
+                vfs_cred.clone(),
+                Some(vfs.system_namespace()),
+                None,
+                None,
+            )
+            .unwrap();
+            vfs.spawn_process(
+                non_init_pid,
+                INIT,
+                vfs_cred.clone(),
+                Some(vfs.system_namespace()),
+                None,
+                None,
+            )
+            .unwrap();
+            {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                let mut init_meta = ProcessVfsMeta::with_cred(Some(sid1.clone()), false, vfs_cred.clone());
+                init_meta.supervisor = true;
+                init_meta.unit_image = Some("init");
+                rt.proc_meta.insert(init_pid, init_meta);
+
+                let mut other_meta = ProcessVfsMeta::with_cred(Some(sid1.clone()), false, vfs_cred);
+                other_meta.supervisor = true;
+                other_meta.unit_image = Some("other");
+                rt.proc_meta.insert(non_init_pid, other_meta);
+            }
+
+            // End `sid1` (simulating `owner_user -> root` switch): `init_pid`'s `login_session` is now stale!
+            kernel.session_end_core(sid1).await;
+
+            // While root (uid 0) owns `state.login_session`, `init_pid` MUST STILL be rejected!
+            {
+                let mut state = kernel.state.borrow_mut();
+                state.login_session =
+                    crate::LoginSession::new("inst-r6-e2e4:s-root".into(), 0, 99_999, 105);
+            }
+            assert_eq!(
+                kernel.proc_authorize_service_grant_core(init_pid),
+                Err(Errno::EPERM),
+                "LIVE E2E #4: stale user-session init MUST NOT authorize while another UID owns seat"
+            );
+
+            // Switch back `root -> owner_user` (`sid2`, `uid == 60004`, `shutdown == None`):
+            // `user-session@60004` (`init`) MUST be authorized so `proc_apply_service_grant` can
+            // rebind it cleanly to `sid2`, while a non-`init` supervisor stays rejected!
+            let sid2 = "inst-r6-e2e4:s2".to_string();
+            {
+                let mut state = kernel.state.borrow_mut();
+                state.login_session =
+                    crate::LoginSession::new(sid2.clone(), owner_uid, 99_999, 110);
+            }
+            assert_eq!(
+                kernel.proc_authorize_service_grant_core(init_pid),
+                Ok(()),
+                "LIVE E2E #4: live user-session init must reauthorize once its UID owns active login_session"
+            );
+            assert_eq!(
+                kernel.proc_authorize_service_grant_core(non_init_pid),
+                Err(Errno::EPERM),
+                "LIVE E2E #4: non-init supervisor with stale login_session must remain rejected"
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r6_h1_rejected_move_onto_root_unwinds_stage2_flags_and_pins_retry() {
+        use std::future::Future;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let kernel = Kernel::new("boot-r6-h1", "inst-r6-h1").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+        let op_lock = Rc::clone(&ext_state.borrow().op_lock);
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+
+            // Candidate A has `/etc` + `/var` mounted AND `host_os_release` + `base_layers["/etc"]`
+            // so pre-pivot Stage 2 auto-merge succeeds and mounts a Stage 2 `/etc` overlay + sets
+            // `stage2_confext_merged` & `stage2_sysext_merged`!
+            let cand_a = Rc::new(MemFs::new(
+                FsId("mem:r6-h1-cand-a".into()),
+                70,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let etc_a = cand_a
+                .mkdir(&root_cred, &cand_a.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            cand_a
+                .mkdir(&root_cred, &cand_a.root(), "var", 0o755)
+                .await
+                .unwrap();
+            let cand_a_id = vfs
+                .mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(
+                        Rc::clone(&cand_a) as Rc<dyn Filesystem>,
+                        vfs::FsType::TmpFs,
+                    )),
+                    None,
+                    "cand-a",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let var_a = Rc::new(MemFs::new(
+                FsId("mem:r6-h1-var-a".into()),
+                71,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(var_a, vfs::FsType::TmpFs)),
+                None,
+                "var-a",
+                "/sysroot/var",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            {
+                let mut st = ext_state.borrow_mut();
+                st.host_os_release =
+                    Some(abi::ext_ctl::OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+                st.set_base_layer(
+                    "/etc",
+                    vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&cand_a) as Rc<dyn Filesystem>,
+                        root: etc_a.handle,
+                        label: "base:/etc".to_string(),
+                    },
+                );
+            }
+            kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+
+            let hold_guard = op_lock.lock().await;
+            let mut move_fut = Box::pin(kernel.sys_mount_core(
+                INIT,
+                Some("/sysroot".to_string()),
+                "/".to_string(),
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            ));
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(move_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            // Swap `/sysroot` to unverified candidate B (with `/var` mounted) while suspended!
+            let cand_b = Rc::new(MemFs::new(
+                FsId("mem:r6-h1-cand-b".into()),
+                72,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            cand_b
+                .mkdir(&root_cred, &cand_b.root(), "var", 0o755)
+                .await
+                .unwrap();
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(cand_b, vfs::FsType::TmpFs)),
+                None,
+                "cand-b",
+                "/sysroot",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            drop(hold_guard);
+
+            // Attempt #1 MUST reject swapped candidate B (`EACCES`) AND unwind Stage 2 completion
+            // flags + candidate A's merged `/etc` overlay!
+            let err = move_fut
+                .await
+                .expect_err("R5-H1: swapped /sysroot must fail EACCES");
+            assert_eq!(err, Errno::EACCES);
+            assert!(!vfs.system_namespace().borrow().is_root_switched());
+            assert_eq!(
+                kernel.vfs_rt.borrow().boot_stage,
+                crate::boot_stage::BootStage::Stage1
+            );
+            {
+                let st = ext_state.borrow();
+                assert!(
+                    !st.stage2_confext_merged && !st.stage2_sysext_merged,
+                    "R5-H1: rejected MS_MOVE / MUST restore Stage 2 completion flags"
+                );
+                assert!(
+                    st.overlay_mount_ids.is_empty() && st.overlay_backings.is_empty(),
+                    "R5-H1: candidate A's newly merged overlays must be unwound"
+                );
+            }
+            // Confirm candidate A has NO leftover overlay child attached under `cand_a_id`.
+            let leftover_ov = vfs
+                .system_namespace()
+                .borrow()
+                .mounts()
+                .values()
+                .any(|m| {
+                    m.parent
+                        .as_ref()
+                        .is_some_and(|p| p.parent_pin.id() == cand_a_id)
+                        && m.slot.backing.fstype == vfs::FsType::Overlay
+                });
+            assert!(!leftover_ov, "R5-H1: candidate A's overlay must be detached on rollback");
+
+            // Attempt #2 (retry on candidate B with a mandatory unsatisfied selector + `/var` on B):
+            // Because Stage 2 completion flags were unwound and `expected_root_move_id` is NEVER
+            // skipped while in Stage1, retrying MUST NOT promote unverified candidate B!
+            let var_b = Rc::new(MemFs::new(
+                FsId("mem:r6-h1-var-b".into()),
+                73,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            vfs.mount_on_namespace(
+                &vfs.system_namespace(),
+                &root_cred,
+                Rc::new(MountBacking::new(var_b, vfs::FsType::TmpFs)),
+                None,
+                "var-b",
+                "/sysroot/var",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            ext_state.borrow_mut().boot_sysext_selectors = vec!["must-exist-sysext".to_string()];
+            let retry_err = kernel
+                .sys_mount_core(
+                    INIT,
+                    Some("/sysroot".to_string()),
+                    "/".to_string(),
+                    None,
+                    mount_flags::MS_MOVE,
+                    None,
+                )
+                .await
+                .expect_err("R5-H1: retry on candidate B must re-run mandatory Stage 2 check");
+            assert_eq!(retry_err, Errno::ENOENT);
+            assert!(!vfs.system_namespace().borrow().is_root_switched());
+            assert_eq!(
+                kernel.vfs_rt.borrow().boot_stage,
+                crate::boot_stage::BootStage::Stage1
+            );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r6_h3_var_rollback_skips_ms_move_and_preserves_foreign_child_mounts() {
+        use std::future::Future;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        // Part A: `MS_MOVE` onto `/var` MUST NOT destructively unmount the moved pre-existing mount
+        // when deferred Stage 2 extension discovery fails!
+        {
+            let kernel = Kernel::new("boot-r6-h3-move", "inst-r6-h3-move").unwrap();
+            let vfs = kernel.vfs_rt.borrow().vfs.clone();
+            now_or_never(async {
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+                let stage2 = Rc::new(MemFs::new(
+                    FsId("mem:r6-h3-stage2-a".into()),
+                    74,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                stage2.mkdir(&root_cred, &stage2.root(), "var", 0o755).await.unwrap();
+                stage2.mkdir(&root_cred, &stage2.root(), "mnt", 0o755).await.unwrap();
+                let mnt_e = stage2.lookup(&root_cred, &stage2.root(), "mnt").await.unwrap();
+                stage2.mkdir(&root_cred, &mnt_e.handle, "prevar", 0o755).await.unwrap();
+                vfs.mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(stage2, vfs::FsType::TmpFs)),
+                    None,
+                    "stage2",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+                {
+                    let ext_rc = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+                    let mut st = ext_rc.borrow_mut();
+                    st.host_os_release =
+                        Some(abi::ext_ctl::OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+                    st.boot_sysext_selectors = vec!["missing-ext".to_string()];
+                }
+                kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+                vfs.chdir(INIT, "/sysroot").await.unwrap();
+                kernel
+                    .sys_mount_core(
+                        INIT,
+                        Some(".".to_string()),
+                        "/".to_string(),
+                        None,
+                        mount_flags::MS_MOVE,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                vfs.chroot(INIT, ".").await.unwrap();
+                vfs.chdir(INIT, "/").await.unwrap();
+
+                let prevar_fs = Rc::new(MemFs::new(
+                    FsId("mem:r6-h3-prevar".into()),
+                    75,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                let prevar_id = vfs
+                    .mount_on_namespace(
+                        &vfs.system_namespace(),
+                        &root_cred,
+                        Rc::new(MountBacking::new(prevar_fs, vfs::FsType::TmpFs)),
+                        None,
+                        "prevar",
+                        "/mnt/prevar",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+
+                let err = kernel
+                    .sys_mount_core(
+                        INIT,
+                        Some("/mnt/prevar".to_string()),
+                        "/var".to_string(),
+                        None,
+                        mount_flags::MS_MOVE,
+                        None,
+                    )
+                    .await
+                    .expect_err("mandatory missing sysext must fail deferred Stage 2 merge");
+                assert_eq!(err, Errno::ENOENT);
+                assert!(
+                    vfs.system_namespace().borrow().contains_mount(prevar_id),
+                    "R5-H3: MS_MOVE onto /var MUST NOT destructively unmount the pre-existing moved mount!"
+                );
+            })
+            .expect("future ready");
+        }
+
+        // Part B: Ordinary new `/var` mount rollback MUST use `umount2_expected_owned` and NEVER
+        // detach a foreign child mount created under `/var` during the async Stage 2 merge!
+        {
+            let kernel = Kernel::new("boot-r6-h3-child", "inst-r6-h3-child").unwrap();
+            let vfs = kernel.vfs_rt.borrow().vfs.clone();
+            let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+            let op_lock = Rc::clone(&ext_state.borrow().op_lock);
+            now_or_never(async {
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, "/sysroot", 0o755).await;
+                let stage2 = Rc::new(MemFs::new(
+                    FsId("mem:r6-h3-stage2-b".into()),
+                    76,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                stage2.mkdir(&root_cred, &stage2.root(), "var", 0o755).await.unwrap();
+                vfs.mount_on_namespace(
+                    &vfs.system_namespace(),
+                    &root_cred,
+                    Rc::new(MountBacking::new(stage2, vfs::FsType::TmpFs)),
+                    None,
+                    "stage2",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+                {
+                    let mut st = ext_state.borrow_mut();
+                    st.host_os_release =
+                        Some(abi::ext_ctl::OsRelease::parse("ID=os\nVERSION_ID=2\n").unwrap());
+                    st.boot_sysext_selectors = vec!["missing-ext".to_string()];
+                }
+                kernel.vfs_rt.borrow_mut().boot_stage = crate::boot_stage::BootStage::Stage1;
+                vfs.chdir(INIT, "/sysroot").await.unwrap();
+                kernel
+                    .sys_mount_core(
+                        INIT,
+                        Some(".".to_string()),
+                        "/".to_string(),
+                        None,
+                        mount_flags::MS_MOVE,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                vfs.chroot(INIT, ".").await.unwrap();
+                vfs.chdir(INIT, "/").await.unwrap();
+
+                // Hold `op_lock` so `sys_mount_core` mounts `/var` then suspends right before
+                // deferred Stage 2 extension discovery!
+                let hold_guard = op_lock.lock().await;
+                let mut var_mount_fut = Box::pin(kernel.sys_mount_core(
+                    INIT,
+                    Some("var-tmpfs".to_string()),
+                    "/var".to_string(),
+                    Some("tmpfs".to_string()),
+                    0,
+                    None,
+                ));
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(matches!(var_mount_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+                // While suspended, mount a FOREIGN child mount under `/var/foreign`!
+                vfs.mkdirat(INIT, StartAnchor::Root, "/var/foreign", 0o755)
+                    .await
+                    .unwrap();
+                let foreign_fs = Rc::new(MemFs::new(
+                    FsId("mem:r6-h3-foreign".into()),
+                    77,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1, 0)),
+                ));
+                let foreign_id = vfs
+                    .mount_on_namespace(
+                        &vfs.system_namespace(),
+                        &root_cred,
+                        Rc::new(MountBacking::new(foreign_fs, vfs::FsType::TmpFs)),
+                        None,
+                        "foreign",
+                        "/var/foreign",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                drop(hold_guard);
+
+                let err = var_mount_fut
+                    .await
+                    .expect_err("missing mandatory sysext must fail");
+                assert_eq!(err, Errno::ENOENT);
+                assert!(
+                    vfs.system_namespace().borrow().contains_mount(foreign_id),
+                    "R5-H3: owned /var rollback MUST NEVER detach a foreign child mount under /var!"
+                );
+            })
+            .expect("future ready");
+        }
+    }
+
+    #[test]
+    fn r6_m17_failed_session_begin_restores_active_session_and_credentials() {
+        let kernel = Kernel::new("boot-r6-m17", "inst-r6-m17").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            for dir in ["/run", "/run/user", "/mnt", "/mnt/local", "/mnt/shared", "/opt", "/opt/private"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, dir, 0o755).await;
+            }
+            // Establish two valid sessions: `s0` and `s1` (with `s0` active).
+            kernel
+                .session_begin_core("s1".to_string(), 1000, 1000, vec![1000])
+                .await
+                .unwrap();
+            kernel
+                .session_begin_core("s0".to_string(), 1001, 1001, vec![1001])
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel.vfs_rt.borrow().active_session_id.as_deref(),
+                Some("s0")
+            );
+
+            // Inject a broken `active_mounts` target (`/nonexistent/home/alice`) so
+            // `sync_active_homed_and_ext_mounts_on` fails `ENOENT` during `session_begin_core`!
+            let dummy_home = Rc::new(MemFs::new(
+                FsId("mem:r6-m17-home".into()),
+                78,
+                1000,
+                1000,
+                0o700,
+                Box::new(|| (1, 0)),
+            ));
+            let dummy_backing = Rc::new(MountBacking::new(
+                Rc::clone(&dummy_home) as Rc<dyn Filesystem>,
+                vfs::FsType::TmpFs,
+            ));
+            {
+                let homed_state = Rc::clone(&kernel.vfs_rt.borrow().homed_state);
+                let mut hst = homed_state.borrow_mut();
+                hst.active_mounts.insert(
+                    "broken".to_string(),
+                    crate::homed_bridge::ActiveHomedMount {
+                        mount_point: "/nonexistent/home/broken".to_string(),
+                        mount_id: MountId(801),
+                        source_label: "broken".to_string(),
+                        mflags: MountFlags::default(),
+                        locked_flags: 0,
+                        backing: dummy_backing,
+                        mapper_name: None,
+                        fs: crate::homed_bridge::ActiveHomedFs::Mem {
+                            fs: dummy_home as Rc<dyn Filesystem>,
+                        },
+                    },
+                );
+                hst.mount_gen += 1;
+            }
+
+            // 1. Failing resume of existing `s1` with mutated `gid`/`groups`: MUST restore
+            //    `s1.gid == 1000`, `s1.groups == {1000}`, AND `active_session_id == Some("s0")`!
+            let resume_err = kernel
+                .session_begin_core("s1".to_string(), 1000, 2000, vec![2000, 3000])
+                .await
+                .expect_err("R5-M17: broken homed mount must fail session resume");
+            assert_eq!(resume_err, Errno::ENOENT);
+            {
+                let rt = kernel.vfs_rt.borrow();
+                assert_eq!(
+                    rt.active_session_id.as_deref(),
+                    Some("s0"),
+                    "R5-M17: failed session resume must restore prior active_session_id"
+                );
+                let s1 = rt.sessions.get("s1").expect("s1 preserved");
+                assert_eq!(s1.gid, 1000, "R5-M17: failed resume must restore prior gid");
+                assert_eq!(
+                    s1.groups,
+                    [1000].into_iter().collect(),
+                    "R5-M17: failed resume must restore prior groups"
+                );
+            }
+
+            // 2. Failing creation of brand-new `s2`: MUST clean up `s2` AND restore predecessor
+            //    `active_session_id == Some("s0")`!
+            let new_err = kernel
+                .session_begin_core("s2".to_string(), 1002, 1002, vec![1002])
+                .await
+                .expect_err("R5-M17: broken homed mount must fail new session creation");
+            assert_eq!(new_err, Errno::ENOENT);
+            {
+                let rt = kernel.vfs_rt.borrow();
+                assert!(
+                    !rt.sessions.contains_key("s2"),
+                    "R5-M17: failed new session must be removed"
+                );
+                assert_eq!(
+                    rt.active_session_id.as_deref(),
+                    Some("s0"),
+                    "R5-M17: failed new session rollback must restore predecessor active_session_id"
+                );
+            }
         })
         .expect("future ready");
     }

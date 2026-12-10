@@ -174,6 +174,17 @@ pub struct VerifiedExtLayer {
     _raw_pin: Option<FileRef>,
 }
 
+#[cfg(test)]
+impl VerifiedExtLayer {
+    pub(crate) fn new_for_test(info: ActiveExtInfo, fs: Rc<dyn Filesystem>) -> Self {
+        Self {
+            info,
+            fs,
+            _raw_pin: None,
+        }
+    }
+}
+
 /// Kernel runtime state tracking base immutable layers, active extension overlays, and trust pins.
 pub struct ExtManagerState {
     /// Immutable host `os-release` captured at boot BEFORE any overlay mounted.
@@ -2088,6 +2099,7 @@ async fn move_mount_in_namespace(
 /// namespace (`R2-H6` + `R3-H7`), preserving any session-private `/opt/private` mount via
 /// `move_mount`, propagating errors, and recording EVERY rollback restoration error rather than
 /// discarding them.
+#[cfg(test)]
 async fn propagate_overlay_swap_to_namespace(
     vfs: &Vfs,
     sns: &Rc<RefCell<MountNamespace>>,
@@ -2097,31 +2109,60 @@ async fn propagate_overlay_swap_to_namespace(
     new_mount: Option<&(Rc<MountBacking>, MountFlags, u64)>,
     hold_path: &str,
 ) -> Result<(), Error> {
-    if let Some((new_b, _, _)) = new_mount {
-        let already_new = sns
+    propagate_overlay_swap_to_namespace_checked(
+        vfs,
+        sns,
+        root_cred,
+        hierarchy,
+        old_backing,
+        None,
+        new_mount,
+        hold_path,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn propagate_overlay_swap_to_namespace_checked(
+    vfs: &Vfs,
+    sns: &Rc<RefCell<MountNamespace>>,
+    root_cred: &Cred,
+    hierarchy: &str,
+    old_backing: Option<&Rc<MountBacking>>,
+    managed_ids: Option<&BTreeSet<FsId>>,
+    new_mount: Option<&(Rc<MountBacking>, MountFlags, u64)>,
+    hold_path: &str,
+) -> Result<(), Error> {
+    // `R5-H4`: Resolve the exact `MountId` attached at `hierarchy` via `find_mount_id_at_path`
+    // rather than reverse-searching all mounts by backing pointer, so unrelated bind mounts of a
+    // managed overlay at other paths are NEVER matched as `already_new` or detached!
+    let mount_at_hierarchy = find_mount_id_at_path(sns, root_cred, hierarchy).await;
+    if let Some((new_b, _, _)) = new_mount
+        && let Some(cur_id) = mount_at_hierarchy
+        && sns
             .borrow()
-            .mounts()
-            .values()
-            .any(|m| Rc::ptr_eq(&m.slot.backing, new_b));
-        if already_new {
-            return Ok(());
-        }
+            .entry(cur_id)
+            .is_some_and(|m| Rc::ptr_eq(&m.slot.backing, new_b))
+    {
+        return Ok(());
     }
-    let old_entry_meta = old_backing.and_then(|ob| {
-        sns.borrow()
-            .mounts()
-            .iter()
-            .rev()
-            .find_map(|(&id, m)| {
-                Rc::ptr_eq(&m.slot.backing, ob).then(|| {
-                    (
-                        id,
-                        m.source.clone(),
-                        m.slot.effective_flags(),
-                        m.slot.locked_flags(),
-                    )
-                })
+    let old_entry_meta = mount_at_hierarchy.and_then(|cur_id| {
+        sns.borrow().entry(cur_id).and_then(|m| {
+            let matches_old = old_backing.is_some_and(|ob| Rc::ptr_eq(&m.slot.backing, ob))
+                || managed_ids.is_some_and(|ids| {
+                    m.slot.backing.fstype == FsType::Overlay
+                        && ids.contains(m.slot.backing.fs.id())
+                });
+            matches_old.then(|| {
+                (
+                    cur_id,
+                    Rc::clone(&m.slot.backing),
+                    m.source.clone(),
+                    m.slot.effective_flags(),
+                    m.slot.locked_flags(),
+                )
             })
+        })
     });
 
     let mut moved_priv_id: Option<MountId> = None;
@@ -2136,7 +2177,7 @@ async fn propagate_overlay_swap_to_namespace(
     }
 
     let mut detached_old = false;
-    if let Some((oid, _, _, _)) = &old_entry_meta {
+    if let Some((oid, _, _, _, _)) = &old_entry_meta {
         let detach_res = sns.borrow_mut().detach_subtree(*oid);
         if let Err(e) = detach_res
             && e != Errno::EINVAL
@@ -2180,7 +2221,7 @@ async fn propagate_overlay_swap_to_namespace(
                 // rollback failure (`R3-H7`).
                 let mut rollback_errs: Vec<String> = Vec::new();
                 if detached_old
-                    && let (Some(ob), Some((_, src, fl, lfl))) = (old_backing, &old_entry_meta)
+                    && let Some((_, ob, src, fl, lfl)) = &old_entry_meta
                     && let Err(rb_e) = vfs
                         .mount_on_namespace(
                             sns,
@@ -2228,7 +2269,7 @@ async fn propagate_overlay_swap_to_namespace(
             rollback_errs.push(format!("detach new {hierarchy} overlay: {rb_e:?}"));
         }
         if detached_old
-            && let (Some(ob), Some((_, src, fl, lfl))) = (old_backing, &old_entry_meta)
+            && let Some((_, ob, src, fl, lfl)) = &old_entry_meta
             && let Err(rb_e) = vfs
                 .mount_on_namespace(
                     sns,
@@ -2285,27 +2326,26 @@ pub(crate) async fn sync_hierarchy_overlay_to_namespace(
     let mut root_cred = Cred::root();
     root_cred.umask = 0;
 
-    if let Some(ref des_b) = desired {
-        let already = sns
+    // `R4-H3` + `R5-H4`: Check BOTH `already` and managed-overlay ownership strictly on the
+    // exact `MountId` attached at `hierarchy` — NEVER by scanning unrelated bind mounts!
+    let cur_mid = find_mount_id_at_path(sns, &root_cred, hierarchy).await;
+    if let Some(ref des_b) = desired
+        && let Some(mid) = cur_mid
+        && sns
             .borrow()
-            .mounts()
-            .values()
-            .any(|m| Rc::ptr_eq(&m.slot.backing, des_b));
-        if already {
-            return Ok(());
-        }
+            .entry(mid)
+            .is_some_and(|m| Rc::ptr_eq(&m.slot.backing, des_b))
+    {
+        return Ok(());
     }
 
-    // `R4-H3`: Match ONLY overlays whose `FsId` was created and recorded by `ExtManagerState`
-    // for this hierarchy — NEVER arbitrary user/test `FsType::Overlay` mounts!
-    let cur_overlay_backing = match find_mount_id_at_path(sns, &root_cred, hierarchy).await {
-        Some(mid) => sns.borrow().entry(mid).and_then(|e| {
+    let cur_overlay_backing = cur_mid.and_then(|mid| {
+        sns.borrow().entry(mid).and_then(|e| {
             (e.slot.backing.fstype == FsType::Overlay
                 && managed_ids.contains(e.slot.backing.fs.id()))
             .then(|| Rc::clone(&e.slot.backing))
-        }),
-        None => None,
-    };
+        })
+    });
 
     if desired.is_none() && cur_overlay_backing.is_none() {
         return Ok(());
@@ -2316,12 +2356,13 @@ pub(crate) async fn sync_hierarchy_overlay_to_namespace(
         (b, f, l)
     });
     let hold_path = "/run/.ext-opt-private-hold";
-    let res = propagate_overlay_swap_to_namespace(
+    let res = propagate_overlay_swap_to_namespace_checked(
         vfs,
         sns,
         &root_cred,
         hierarchy,
         cur_overlay_backing.as_ref(),
+        Some(&managed_ids),
         new_mount.as_ref(),
         hold_path,
     )
@@ -2341,29 +2382,18 @@ pub(crate) async fn sync_hierarchy_overlay_to_namespace(
 /// is temporarily chrooted into `/sysroot` while `sys_ns` has not yet called `switch_root_move`,
 /// so `vfs.mount_on_namespace(&sys_ns, ...)` must resolve targets under `"/sysroot"` (matching
 /// `vfs.umount2_expected(INIT, hierarchy, ...)` which resolves inside PID 1's chroot).
-async fn sys_ns_mount_prefix(vfs: &Vfs) -> Result<String, Error> {
-    let sys_ns = vfs.system_namespace();
-    let init_root = vfs.process_fs_context(INIT)?.borrow().root.clone();
-    let (ns_root, root_id, is_switched) = {
+async fn mount_path_in_sys_ns(
+    sys_ns: &Rc<RefCell<MountNamespace>>,
+    start_mount: MountId,
+    start_handle: Handle,
+) -> Result<String, Error> {
+    let (ns_root, root_id) = {
         let ns_ref = sys_ns.borrow();
-        (
-            ns_ref.root_anchor(),
-            ns_ref.root_mount_id(),
-            ns_ref.is_root_switched(),
-        )
+        (ns_ref.root_anchor(), ns_ref.root_mount_id())
     };
-    if init_root.same_anchor(&ns_root) {
-        return Ok(String::new());
-    }
-    if is_switched || init_root.handle.node != init_root.pin.root_node() {
-        return Err(Error::because(
-            Errno::ESTALE,
-            "PID 1 root anchor diverged from system mount namespace",
-        ));
-    }
     let root_cred = Cred::root();
-    let mut cur_mount = init_root.pin.id();
-    let mut cur_handle = init_root.handle.clone();
+    let mut cur_mount = start_mount;
+    let mut cur_handle = start_handle;
     let mut segments: Vec<String> = Vec::new();
     for _ in 0..64 {
         if cur_mount == root_id && cur_handle.node == ns_root.handle.node {
@@ -2404,6 +2434,25 @@ async fn sys_ns_mount_prefix(vfs: &Vfs) -> Result<String, Error> {
         }
     }
     Err(Error::from(Errno::ELOOP))
+}
+
+async fn sys_ns_mount_prefix(vfs: &Vfs) -> Result<String, Error> {
+    let sys_ns = vfs.system_namespace();
+    let init_root = vfs.process_fs_context(INIT)?.borrow().root.clone();
+    let (ns_root, is_switched) = {
+        let ns_ref = sys_ns.borrow();
+        (ns_ref.root_anchor(), ns_ref.is_root_switched())
+    };
+    if init_root.same_anchor(&ns_root) {
+        return Ok(String::new());
+    }
+    if is_switched || init_root.handle.node != init_root.pin.root_node() {
+        return Err(Error::because(
+            Errno::ESTALE,
+            "PID 1 root anchor diverged from system mount namespace",
+        ));
+    }
+    mount_path_in_sys_ns(&sys_ns, init_root.pin.id(), init_root.handle).await
 }
 
 /// Atomically swap the `OverlayFs` mount on `hierarchy` (`/etc`, `/usr`, or `/opt`) across
@@ -2665,15 +2714,22 @@ async fn atomic_swap_hierarchy_overlay(
         // `state.overlay_backings`/`mount_gen`, so concurrent `session_begin_core` calls during
         // async verification/overlay construction are never missed!
         let live_extra_nss = collect_extra_nss();
+        let managed_ids = state
+            .borrow()
+            .managed_ext_fs_ids
+            .get(hierarchy)
+            .cloned()
+            .unwrap_or_default();
         let mut applied_nss: Vec<Rc<RefCell<MountNamespace>>> = Vec::new();
         for sns in &live_extra_nss {
             if !Rc::ptr_eq(sns, &sys_ns) {
-                if let Err(err) = propagate_overlay_swap_to_namespace(
+                if let Err(err) = propagate_overlay_swap_to_namespace_checked(
                     vfs,
                     sns,
                     &root_cred,
                     hierarchy,
                     old_backing.as_ref(),
+                    Some(&managed_ids),
                     new_mount.as_ref(),
                     hold_path,
                 )
@@ -2688,12 +2744,13 @@ async fn atomic_swap_hierarchy_overlay(
                     });
                     let new_backing_ref = new_mount.as_ref().map(|(b, _, _)| b);
                     for prev_ns in applied_nss.into_iter().rev() {
-                        if let Err(rb_e) = propagate_overlay_swap_to_namespace(
+                        if let Err(rb_e) = propagate_overlay_swap_to_namespace_checked(
                             vfs,
                             &prev_ns,
                             &root_cred,
                             hierarchy,
                             new_backing_ref,
+                            None,
                             rb_spec.as_ref(),
                             hold_path,
                         )
@@ -2888,6 +2945,72 @@ pub async fn audit_composed_extension_symlinks_with_uppers(
     }
     let cred = Cred::root();
     let ddi_kind = ddi_kind_for(class);
+
+    // `R5-M16`: Pre-scan ONLY untrusted extension layers first (enforcing entry & depth caps on
+    // extension trees); if selected extension layers contain ZERO symlinks, skip walking volatile
+    // upper and base OS trees completely!
+    let mut pre_entries: usize = 0;
+    let mut any_ext_symlink = false;
+    'pre_scan: for &(hierarchy, _, ext_layers, _) in hierarchies {
+        for layer in ext_layers {
+            let mut stack: Vec<(Handle, String, usize)> =
+                vec![(layer.root.clone(), hierarchy.to_string(), 0)];
+            while let Some((dir_handle, dir_path, depth)) = stack.pop() {
+                let entries = layer
+                    .fs
+                    .read_dir(&cred, &dir_handle)
+                    .await
+                    .map_err(Error::from)?;
+                for de in entries {
+                    if de.name == "." || de.name == ".." {
+                        continue;
+                    }
+                    pre_entries += 1;
+                    if pre_entries > MAX_COMPOSED_SYMLINK_AUDIT_ENTRIES {
+                        return Err(Error::because(
+                            Errno::EFBIG,
+                            format!(
+                                "composed {class} tree exceeded {MAX_COMPOSED_SYMLINK_AUDIT_ENTRIES} entries during symlink audit"
+                            ),
+                        ));
+                    }
+                    if de.name == vfs::overlayfs::OVERLAY_WH_OPAQUE
+                        || de.name.starts_with(vfs::overlayfs::OVERLAY_WH_PREFIX)
+                    {
+                        continue;
+                    }
+                    let child_path = format!("{dir_path}/{}", de.name);
+                    let entry = layer
+                        .fs
+                        .lookup(&cred, &dir_handle, &de.name)
+                        .await
+                        .map_err(Error::from)?;
+                    match entry.metadata.file_type {
+                        FileType::Dir => {
+                            if depth + 1 > MAX_COMPOSED_SYMLINK_AUDIT_DEPTH {
+                                return Err(Error::because(
+                                    Errno::ELOOP,
+                                    format!(
+                                        "composed {class} directory depth exceeded {MAX_COMPOSED_SYMLINK_AUDIT_DEPTH} at '{child_path}'"
+                                    ),
+                                ));
+                            }
+                            stack.push((entry.handle, child_path, depth + 1));
+                        }
+                        FileType::Symlink => {
+                            any_ext_symlink = true;
+                            break 'pre_scan;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if !any_ext_symlink {
+        return Ok(());
+    }
+
     let mut volatile_symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut ext_symlinks: BTreeMap<String, String> = BTreeMap::new();
     let mut base_symlinks: BTreeMap<String, String> = BTreeMap::new();
@@ -3040,31 +3163,11 @@ pub async fn audit_composed_extension_symlinks_with_uppers(
         return Ok(());
     }
 
-    // 1. Validate ALL visible extension symlinks + extension-safe base & volatile upper symlinks
-    //    directly via `os_image::audit_extension_tree_symlinks`.
-    let mut safe_composed: BTreeMap<&str, &str> = BTreeMap::new();
-    for (k, v) in &ext_symlinks {
-        safe_composed.insert(k.as_str(), v.as_str());
-    }
-    for (k, v) in base_symlinks.iter().chain(volatile_symlinks.iter()) {
-        if !safe_composed.contains_key(k.as_str())
-            && !image::is_forbidden_extension_symlink(k, v, ddi_kind)
-        {
-            safe_composed.insert(k.as_str(), v.as_str());
-        }
-    }
-    image::audit_extension_tree_symlinks(ddi_kind, safe_composed.iter().map(|(&k, &v)| (k, v)))
-        .map_err(|e| {
-            Error::because(
-                Errno::EACCES,
-                format!("composed {class} symlink audit failed: {e}"),
-            )
-        })?;
-
-    // 2. Also expand EVERY visible extension symlink through the FULL composed symlink graph
+    // 1. Expand EVERY visible extension symlink through the FULL composed symlink graph
     //    (including base-only OS symlinks AND existing volatile upper symlinks, `R4-H9`) so
     //    extension symlinks can NEVER chain through base or volatile upper symlinks to escape or
-    //    hit protected paths!
+    //    hit protected paths, while recording ONLY the symlinks actually touched by extension
+    //    symlink chains (`R5-M16`) so unrelated volatile-upper cycles never reject valid extensions!
     let mut full_composed: BTreeMap<&str, &str> = BTreeMap::new();
     for (k, v) in &base_symlinks {
         full_composed.insert(k.as_str(), v.as_str());
@@ -3075,6 +3178,7 @@ pub async fn audit_composed_extension_symlinks_with_uppers(
     for (k, v) in &volatile_symlinks {
         full_composed.insert(k.as_str(), v.as_str());
     }
+    let mut touched_links: BTreeSet<String> = BTreeSet::new();
     for link_path in ext_symlinks.keys() {
         // Reject any extension symlink placed beneath a symlink ancestor (extension OR base).
         let mut anc = link_path.as_str();
@@ -3129,6 +3233,7 @@ pub async fn audit_composed_extension_symlinks_with_uppers(
 
             let current = format!("/{}", parts.join("/"));
             if let Some(&target) = full_composed.get(current.as_str()) {
+                touched_links.insert(current.clone());
                 hops += 1;
                 if hops > 40 {
                     return Err(Error::because(
@@ -3178,6 +3283,29 @@ pub async fn audit_composed_extension_symlinks_with_uppers(
         }
     }
 
+    // 2. Validate ALL visible extension symlinks + ONLY the base/volatile-upper symlinks actually
+    //    traversed by extension symlink chains via `os_image::audit_extension_tree_symlinks`
+    //    (`R5-M16`), so unrelated volatile-upper cycles never reject valid extensions!
+    let mut involved_composed: BTreeMap<&str, &str> = BTreeMap::new();
+    for (k, v) in &ext_symlinks {
+        involved_composed.insert(k.as_str(), v.as_str());
+    }
+    for (k, v) in base_symlinks.iter().chain(volatile_symlinks.iter()) {
+        if touched_links.contains(k)
+            && !involved_composed.contains_key(k.as_str())
+            && !image::is_forbidden_extension_symlink(k, v, ddi_kind)
+        {
+            involved_composed.insert(k.as_str(), v.as_str());
+        }
+    }
+    image::audit_extension_tree_symlinks(ddi_kind, involved_composed.iter().map(|(&k, &v)| (k, v)))
+        .map_err(|e| {
+            Error::because(
+                Errno::EACCES,
+                format!("composed {class} symlink audit failed: {e}"),
+            )
+        })?;
+
     Ok(())
 }
 
@@ -3188,6 +3316,28 @@ async fn apply_extension_layers(
     class: ExtensionClass,
     layers: Vec<VerifiedExtLayer>,
     mark_merged: bool,
+) -> Result<(), Error> {
+    apply_extension_layers_inner(
+        vfs,
+        state,
+        collect_extra_nss,
+        class,
+        layers,
+        mark_merged,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_extension_layers_inner(
+    vfs: &Vfs,
+    state: &Rc<RefCell<ExtManagerState>>,
+    collect_extra_nss: &impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    class: ExtensionClass,
+    layers: Vec<VerifiedExtLayer>,
+    mark_merged: bool,
+    defer_old_pins: Option<&mut Vec<VerifiedExtLayer>>,
 ) -> Result<(), Error> {
     let volatile_mode = state.borrow().volatile_mode;
     let cred = Cred::root();
@@ -3368,7 +3518,11 @@ async fn apply_extension_layers(
             }
         }
     };
-    close_layer_pins(old_layers).await;
+    if let Some(buf) = defer_old_pins {
+        buf.extend(old_layers);
+    } else {
+        close_layer_pins(old_layers).await;
+    }
     Ok(())
 }
 
@@ -3436,6 +3590,34 @@ pub(crate) async fn merge_or_refresh_extensions_dynamic(
     allow_already_merged: bool,
     fallback_trust: Option<Trust>,
     now: u64,
+) -> Result<(Vec<ActiveExtInfo>, Vec<ExtCandidateInfo>, bool), Error> {
+    merge_or_refresh_extensions_dynamic_inner(
+        vfs,
+        state,
+        collect_extra_nss,
+        class,
+        scope,
+        selector_override,
+        allow_already_merged,
+        fallback_trust,
+        now,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_or_refresh_extensions_dynamic_inner(
+    vfs: &Vfs,
+    state: &Rc<RefCell<ExtManagerState>>,
+    collect_extra_nss: &impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    class: ExtensionClass,
+    scope: ExtensionScope,
+    selector_override: Option<Vec<String>>,
+    allow_already_merged: bool,
+    fallback_trust: Option<Trust>,
+    now: u64,
+    defer_old_pins: Option<&mut Vec<VerifiedExtLayer>>,
 ) -> Result<(Vec<ActiveExtInfo>, Vec<ExtCandidateInfo>, bool), Error> {
     if !allow_already_merged && state.borrow().is_merged(class) {
         return Err(Error::because(
@@ -3515,13 +3697,14 @@ pub(crate) async fn merge_or_refresh_extensions_dynamic(
         .filter(|c| !c.verified)
         .collect();
 
-    Box::pin(apply_extension_layers(
+    Box::pin(apply_extension_layers_inner(
         vfs,
         state,
         collect_extra_nss,
         class,
         selected,
         !active_infos.is_empty(),
+        defer_old_pins,
     ))
     .await?;
     if scope == ExtensionScope::System {
@@ -3691,6 +3874,18 @@ pub(crate) async fn auto_merge_stage2_extensions_dynamic(
     fallback_trust: Option<Trust>,
     now: u64,
 ) -> Result<Vec<String>, Error> {
+    auto_merge_stage2_extensions_inner(vfs, state, collect_extra_nss, fallback_trust, now, None)
+        .await
+}
+
+async fn auto_merge_stage2_extensions_inner(
+    vfs: &Vfs,
+    state: &Rc<RefCell<ExtManagerState>>,
+    collect_extra_nss: &impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    fallback_trust: Option<Trust>,
+    now: u64,
+    mut defer_old_pins: Option<&mut Vec<VerifiedExtLayer>>,
+) -> Result<Vec<String>, Error> {
     let mut warnings = Vec::new();
     for class in [ExtensionClass::Confext, ExtensionClass::Sysext] {
         if state.borrow().is_stage2_merged(class) {
@@ -3717,7 +3912,7 @@ pub(crate) async fn auto_merge_stage2_extensions_dynamic(
             continue;
         }
         let early_count = state.borrow().active_for(class).len();
-        let res = Box::pin(merge_or_refresh_extensions_dynamic(
+        let res = Box::pin(merge_or_refresh_extensions_dynamic_inner(
             vfs,
             state,
             collect_extra_nss,
@@ -3727,6 +3922,7 @@ pub(crate) async fn auto_merge_stage2_extensions_dynamic(
             true,
             fallback_trust.clone(),
             now,
+            defer_old_pins.as_deref_mut(),
         ))
         .await;
         match res {
@@ -3752,6 +3948,331 @@ pub(crate) async fn auto_merge_stage2_extensions_dynamic(
         }
     }
     Ok(warnings)
+}
+
+/// Transactional guard for pre-pivot Stage 2 extension auto-merge (`R5-H1` + `R5-H6`):
+/// snapshots Stage 1 overlay backings, active layers, completion flags, and defers closing
+/// replaced Stage 1 layer pins until BOTH `Confext` + `Sysext` AND the root pivot commit!
+pub(crate) struct Stage2AutoMergeTx {
+    pub(crate) pre_overlay_mount_ids: BTreeMap<String, MountId>,
+    pub(crate) pre_overlay_backings: BTreeMap<String, Rc<MountBacking>>,
+    pre_active_confext: Vec<VerifiedExtLayer>,
+    pre_active_sysext: Vec<VerifiedExtLayer>,
+    pre_confext_merged: bool,
+    pre_sysext_merged: bool,
+    pre_stage2_confext_merged: bool,
+    pre_stage2_sysext_merged: bool,
+    deferred_old_pins: Vec<VerifiedExtLayer>,
+}
+
+fn collect_discarded_new_pins(
+    current: Vec<VerifiedExtLayer>,
+    kept: &[VerifiedExtLayer],
+) -> Vec<VerifiedExtLayer> {
+    current
+        .into_iter()
+        .filter(|cand| !kept.iter().any(|k| Rc::ptr_eq(&cand.fs, &k.fs)))
+        .collect()
+}
+
+impl Stage2AutoMergeTx {
+    pub(crate) fn begin(state: &Rc<RefCell<ExtManagerState>>) -> Self {
+        let st = state.borrow();
+        Self {
+            pre_overlay_mount_ids: st.overlay_mount_ids.clone(),
+            pre_overlay_backings: st.overlay_backings.clone(),
+            pre_active_confext: st.active_confext.clone(),
+            pre_active_sysext: st.active_sysext.clone(),
+            pre_confext_merged: st.confext_merged,
+            pre_sysext_merged: st.sysext_merged,
+            pre_stage2_confext_merged: st.stage2_confext_merged,
+            pre_stage2_sysext_merged: st.stage2_sysext_merged,
+            deferred_old_pins: Vec::new(),
+        }
+    }
+
+    pub(crate) async fn run_auto_merge(
+        &mut self,
+        vfs: &Vfs,
+        state: &Rc<RefCell<ExtManagerState>>,
+        collect_extra_nss: &impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+        fallback_trust: Option<Trust>,
+        now: u64,
+    ) -> Result<Vec<String>, Error> {
+        auto_merge_stage2_extensions_inner(
+            vfs,
+            state,
+            collect_extra_nss,
+            fallback_trust,
+            now,
+            Some(&mut self.deferred_old_pins),
+        )
+        .await
+    }
+
+    pub(crate) async fn commit(self) {
+        close_layer_pins(self.deferred_old_pins).await;
+    }
+
+    /// Roll back overlays, completion flags, and active layers while PID 1's root is still
+    /// anchored at the candidate root where `run_auto_merge` executed (`R5-H1`).
+    pub(crate) async fn rollback_in_current_root(
+        self,
+        vfs: &Vfs,
+        state: &Rc<RefCell<ExtManagerState>>,
+        collect_extra_nss: &impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    ) {
+        for &hierarchy in &["/opt", "/usr", "/etc"] {
+            let changed = {
+                let st = state.borrow();
+                st.overlay_mount_ids.get(hierarchy) != self.pre_overlay_mount_ids.get(hierarchy)
+                    || match (
+                        st.overlay_backings.get(hierarchy),
+                        self.pre_overlay_backings.get(hierarchy),
+                    ) {
+                        (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+                        (None, None) => false,
+                        _ => true,
+                    }
+            };
+            if changed {
+                let rb = self.pre_overlay_backings.get(hierarchy).map(|b| {
+                    let (f, l) = hierarchy_overlay_flags(hierarchy, b.ceiling_rdonly);
+                    (Rc::clone(b), f, l)
+                });
+                let _ = Box::pin(atomic_swap_hierarchy_overlay(
+                    vfs,
+                    state,
+                    collect_extra_nss,
+                    hierarchy,
+                    rb,
+                ))
+                .await;
+            }
+        }
+        let discarded = {
+            let mut st = state.borrow_mut();
+            let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
+            let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+            st.confext_merged = self.pre_confext_merged;
+            st.sysext_merged = self.pre_sysext_merged;
+            st.stage2_confext_merged = self.pre_stage2_confext_merged;
+            st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+            st.mount_gen = st.mount_gen.wrapping_add(1);
+            let mut d = collect_discarded_new_pins(old_cfx, &st.active_confext);
+            d.extend(collect_discarded_new_pins(old_sys, &st.active_sysext));
+            d
+        };
+        // Drop `deferred_old_pins` WITHOUT closing (clones remain live in `st.active_*`).
+        drop(self.deferred_old_pins);
+        close_layer_pins(discarded).await;
+    }
+
+    /// Roll back after `move_mount_root_expected(..., Some(cand_id))` failed (`R5-H1`), even if
+    /// `src` was swapped to another mount covering `cand_id`: detach every newly created Stage 2
+    /// overlay by exact `MountId`, restore prior overlays if `cand_id` is still visible, and
+    /// restore Stage 2 completion flags + active layers cleanly.
+    pub(crate) async fn rollback_after_move_failure(
+        self,
+        vfs: &Vfs,
+        state: &Rc<RefCell<ExtManagerState>>,
+        cand_id: MountId,
+        collect_extra_nss: &impl Fn() -> Vec<Rc<RefCell<MountNamespace>>>,
+    ) {
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let (post_ids, post_backings) = {
+            let st = state.borrow();
+            (st.overlay_mount_ids.clone(), st.overlay_backings.clone())
+        };
+        let extra_nss = collect_extra_nss();
+        let hold_path = "/run/.ext-opt-private-hold";
+
+        for &hierarchy in &["/opt", "/usr", "/etc"] {
+            if post_ids.get(hierarchy) != self.pre_overlay_mount_ids.get(hierarchy) {
+                if let Some(&pid) = post_ids.get(hierarchy) {
+                    let _ = sys_ns.borrow_mut().detach_subtree(pid);
+                }
+                let pre_spec = self.pre_overlay_backings.get(hierarchy).map(|b| {
+                    let (f, l) = hierarchy_overlay_flags(hierarchy, b.ceiling_rdonly);
+                    (Rc::clone(b), f, l)
+                });
+                let post_b = post_backings.get(hierarchy);
+                for sns in &extra_nss {
+                    if !Rc::ptr_eq(sns, &sys_ns) {
+                        let _ = propagate_overlay_swap_to_namespace_checked(
+                            vfs,
+                            sns,
+                            &root_cred,
+                            hierarchy,
+                            post_b,
+                            None,
+                            pre_spec.as_ref(),
+                            hold_path,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        let cand_visible_prefix: Option<String> = {
+            let cand_root = sys_ns.borrow().entry(cand_id).map(|e| e.root.clone());
+            if let Some(root_h) = cand_root {
+                match mount_path_in_sys_ns(&sys_ns, cand_id, root_h).await {
+                    Ok(prefix) if !prefix.is_empty() => {
+                        if find_mount_id_at_path(&sys_ns, &root_cred, &prefix).await
+                            == Some(cand_id)
+                        {
+                            Some(prefix)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        let mut restored_ids = BTreeMap::new();
+        let mut restored_backings = BTreeMap::new();
+        for (hier, old_id) in &self.pre_overlay_mount_ids {
+            if sys_ns.borrow().contains_mount(*old_id) {
+                restored_ids.insert(hier.clone(), *old_id);
+                if let Some(b) = self.pre_overlay_backings.get(hier) {
+                    restored_backings.insert(hier.clone(), Rc::clone(b));
+                }
+            } else if let (Some(prefix), Some(old_b)) =
+                (cand_visible_prefix.as_deref(), self.pre_overlay_backings.get(hier))
+            {
+                let target = format!("{prefix}{hier}");
+                let (flags, locked) = hierarchy_overlay_flags(hier, old_b.ceiling_rdonly);
+                if let Ok(remounted_id) = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        Rc::clone(old_b),
+                        None,
+                        "overlay",
+                        &target,
+                        flags,
+                        locked,
+                        None,
+                    )
+                    .await
+                {
+                    restored_ids.insert(hier.clone(), remounted_id);
+                    restored_backings.insert(hier.clone(), Rc::clone(old_b));
+                }
+            }
+        }
+
+        let discarded = {
+            let mut st = state.borrow_mut();
+            st.overlay_mount_ids = restored_ids;
+            st.overlay_backings = restored_backings;
+            let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
+            let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+            st.confext_merged = self.pre_confext_merged;
+            st.sysext_merged = self.pre_sysext_merged;
+            st.stage2_confext_merged = self.pre_stage2_confext_merged;
+            st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+            st.mount_gen = st.mount_gen.wrapping_add(1);
+            let mut d = collect_discarded_new_pins(old_cfx, &st.active_confext);
+            d.extend(collect_discarded_new_pins(old_sys, &st.active_sysext));
+            d
+        };
+        drop(self.deferred_old_pins);
+        close_layer_pins(discarded).await;
+    }
+
+    /// Roll back after `pivot_stage1_mounts` failed (`R5-H6`): `pivot_stage1_mounts` has already
+    /// unmounted newly created Stage 2 overlays and restored PID 1 to Stage 1 `/`; re-mount any
+    /// detached Stage 1 `pre_overlay_backings` back onto `{newroot_prefix}{hier}` and restore
+    /// `active_confext`/`active_sysext`/`confext_merged`/`stage2_*_merged` with Stage 1 pins intact!
+    pub(crate) async fn rollback_after_pivot_failure(
+        self,
+        vfs: &Vfs,
+        state: &Rc<RefCell<ExtManagerState>>,
+        newroot_prefix: &str,
+    ) {
+        let sys_ns = vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let (post_ids, post_backings) = {
+            let st = state.borrow();
+            (st.overlay_mount_ids.clone(), st.overlay_backings.clone())
+        };
+        let mut restored_ids = BTreeMap::new();
+        let mut restored_backings = BTreeMap::new();
+
+        for (hier, old_id) in &self.pre_overlay_mount_ids {
+            if sys_ns.borrow().contains_mount(*old_id) {
+                restored_ids.insert(hier.clone(), *old_id);
+                if let Some(b) = self.pre_overlay_backings.get(hier) {
+                    restored_backings.insert(hier.clone(), Rc::clone(b));
+                }
+            } else if let Some(&post_id) = post_ids.get(hier)
+                && sys_ns.borrow().contains_mount(post_id)
+            {
+                // Blocked rollback left the post overlay mounted; reflect live state accurately.
+                restored_ids.insert(hier.clone(), post_id);
+                if let Some(b) = post_backings.get(hier) {
+                    restored_backings.insert(hier.clone(), Rc::clone(b));
+                }
+            } else if let Some(old_b) = self.pre_overlay_backings.get(hier) {
+                let target = format!("{newroot_prefix}{hier}");
+                let (flags, locked) = hierarchy_overlay_flags(hier, old_b.ceiling_rdonly);
+                if let Ok(remounted_id) = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        Rc::clone(old_b),
+                        None,
+                        "overlay",
+                        &target,
+                        flags,
+                        locked,
+                        None,
+                    )
+                    .await
+                {
+                    restored_ids.insert(hier.clone(), remounted_id);
+                    restored_backings.insert(hier.clone(), Rc::clone(old_b));
+                }
+            }
+        }
+        // Preserve any blocked-rollback post overlay for hierarchies that had no pre-overlay.
+        for (hier, post_id) in post_ids {
+            if !restored_ids.contains_key(&hier) && sys_ns.borrow().contains_mount(post_id) {
+                restored_ids.insert(hier.clone(), post_id);
+                if let Some(b) = post_backings.get(&hier) {
+                    restored_backings.insert(hier, Rc::clone(b));
+                }
+            }
+        }
+
+        let discarded = {
+            let mut st = state.borrow_mut();
+            st.overlay_mount_ids = restored_ids;
+            st.overlay_backings = restored_backings;
+            let old_cfx = std::mem::replace(&mut st.active_confext, self.pre_active_confext);
+            let old_sys = std::mem::replace(&mut st.active_sysext, self.pre_active_sysext);
+            st.confext_merged = self.pre_confext_merged;
+            st.sysext_merged = self.pre_sysext_merged;
+            st.stage2_confext_merged = self.pre_stage2_confext_merged;
+            st.stage2_sysext_merged = self.pre_stage2_sysext_merged;
+            st.mount_gen = st.mount_gen.wrapping_add(1);
+            let mut d = collect_discarded_new_pins(old_cfx, &st.active_confext);
+            d.extend(collect_discarded_new_pins(old_sys, &st.active_sysext));
+            d
+        };
+        drop(self.deferred_old_pins);
+        close_layer_pins(discarded).await;
+    }
 }
 
 /// Capture an `OverlayLayer` for `sub_dir` (`"etc"`, `"opt"`, `"usr"`) directly from an underlying
@@ -5165,6 +5686,284 @@ mod r3_unit_tests {
                 ov.lookup(&cred, &dir_entry.handle, "safe_trap").await.unwrap_err(),
                 Errno::ENOENT
             );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r6_h4_overlay_swap_targets_hierarchy_mount_preserving_unrelated_bind_mount() {
+        let kernel = Kernel::new("boot-r6-h4", "inst-r6-h4").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let ext_state = Rc::clone(&kernel.vfs_rt.borrow().ext_state);
+        vfs::now_or_never(async {
+            for d in ["/etc", "/tmp", "/tmp/etc-bind", "/tmp/new-bind", "/run"] {
+                let _ = vfs.mkdirat(INIT, StartAnchor::Root, d, 0o755).await;
+            }
+            let sys_ns = vfs.system_namespace();
+            let (sess_ns, _) = vfs.clone_namespace(&sys_ns);
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+
+            let old_lower = Rc::new(MemFs::new(
+                FsId("r6-h4-old-lower".into()),
+                220,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let new_lower = Rc::new(MemFs::new(
+                FsId("r6-h4-new-lower".into()),
+                221,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (old_backing, old_flags, old_locked) = build_hierarchy_overlay(
+                "/etc",
+                vec![OverlayLayer {
+                    fs: Rc::clone(&old_lower) as Rc<dyn Filesystem>,
+                    root: old_lower.root(),
+                    label: "base:/etc".to_string(),
+                }],
+                None,
+            )
+            .unwrap();
+            let (new_backing, _, _) = build_hierarchy_overlay(
+                "/etc",
+                vec![OverlayLayer {
+                    fs: Rc::clone(&new_lower) as Rc<dyn Filesystem>,
+                    root: new_lower.root(),
+                    label: "new:/etc".to_string(),
+                }],
+                None,
+            )
+            .unwrap();
+
+            // Mount `old_backing` at `/etc`, THEN create an unrelated bind mount of `old_backing`
+            // at `/tmp/etc-bind` (strictly HIGHER MountId!) AND bind-mount `new_backing` at
+            // `/tmp/new-bind`!
+            let etc_old_id = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&old_backing),
+                    None,
+                    "overlay",
+                    "/etc",
+                    old_flags,
+                    old_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            let bind_old_id = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&old_backing),
+                    None,
+                    "overlay",
+                    "/tmp/etc-bind",
+                    old_flags,
+                    old_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            let bind_new_id = vfs
+                .mount_on_namespace(
+                    &sess_ns,
+                    &root_cred,
+                    Rc::clone(&new_backing),
+                    None,
+                    "overlay",
+                    "/tmp/new-bind",
+                    old_flags,
+                    old_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(bind_old_id.0 > etc_old_id.0);
+
+            {
+                let mut st = ext_state.borrow_mut();
+                st.record_overlay_mount("/etc", MountId(901), Rc::clone(&old_backing));
+                st.record_overlay_mount("/etc", MountId(902), Rc::clone(&new_backing));
+            }
+
+            // Reconcile `/etc` in `sess_ns` to `new_backing`:
+            // 1. `/tmp/new-bind` MUST NOT trick `already_new` into skipping `/etc`!
+            // 2. `/etc` (`etc_old_id`) MUST be replaced with `new_backing`!
+            // 3. `/tmp/etc-bind` (`bind_old_id`, higher MountId!) MUST NOT be detached!
+            sync_hierarchy_overlay_to_namespace(&vfs, &ext_state, &sess_ns, "/etc")
+                .await
+                .unwrap();
+            assert!(
+                sess_ns.borrow().entry(etc_old_id).is_none(),
+                "R5-H4: stale overlay at /etc must be detached"
+            );
+            assert!(
+                sess_ns.borrow().entry(bind_old_id).is_some(),
+                "R5-H4: unrelated bind mount at /tmp/etc-bind MUST NOT be detached"
+            );
+            assert!(
+                sess_ns.borrow().entry(bind_new_id).is_some(),
+                "R5-H4: unrelated bind mount at /tmp/new-bind MUST NOT be detached"
+            );
+            let new_at_etc = find_mount_id_at_path(&sess_ns, &root_cred, "/etc")
+                .await
+                .expect("/etc mount present");
+            assert!(
+                sess_ns
+                    .borrow()
+                    .entry(new_at_etc)
+                    .is_some_and(|m| Rc::ptr_eq(&m.slot.backing, &new_backing)),
+                "R5-H4: /etc must now point to new_backing"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r6_m16_skips_walk_without_ext_symlinks_and_ignores_unrelated_volatile_cycle() {
+        vfs::now_or_never(async {
+            let mut cred = Cred::root();
+            cred.umask = 0;
+
+            // Volatile upper contains an UNRELATED two-link cycle (`/etc/vol_a -> vol_b` and
+            // `/etc/vol_b -> vol_a`) PLUS deep nesting beyond `MAX_COMPOSED_SYMLINK_AUDIT_DEPTH`.
+            let vol_fs = Rc::new(MemFs::new(
+                FsId("r6-m16-vol".into()),
+                225,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            vol_fs
+                .symlink(&cred, &vol_fs.root(), "vol_a", "vol_b")
+                .await
+                .unwrap();
+            vol_fs
+                .symlink(&cred, &vol_fs.root(), "vol_b", "vol_a")
+                .await
+                .unwrap();
+            let vol_layer = OverlayLayer {
+                fs: Rc::clone(&vol_fs) as Rc<dyn Filesystem>,
+                root: vol_fs.root(),
+                label: "volatile-upper:/etc".to_string(),
+            };
+
+            // 1. Extension layer with ZERO symlinks: skips volatile/base walk completely even if
+            //    base/volatile has excessive nesting!
+            let deep_base = Rc::new(MemFs::new(
+                FsId("r6-m16-deep-base".into()),
+                226,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut cur = deep_base.root();
+            for i in 0..=MAX_COMPOSED_SYMLINK_AUDIT_DEPTH + 2 {
+                cur = deep_base
+                    .mkdir(&cred, &cur, &format!("d{i}"), 0o755)
+                    .await
+                    .unwrap()
+                    .handle;
+            }
+            let deep_base_layer = OverlayLayer {
+                fs: Rc::clone(&deep_base) as Rc<dyn Filesystem>,
+                root: deep_base.root(),
+                label: "base:/etc".to_string(),
+            };
+            let plain_ext = Rc::new(MemFs::new(
+                FsId("r6-m16-plain-ext".into()),
+                227,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let mut wo = vfs::OpenOptions::new();
+            wo.write(true);
+            let (_, fh) = plain_ext
+                .create(&cred, &plain_ext.root(), "plain.conf", 0o644, &wo)
+                .await
+                .unwrap();
+            plain_ext.release(&fh).await.unwrap();
+            let plain_ext_layer = OverlayLayer {
+                fs: Rc::clone(&plain_ext) as Rc<dyn Filesystem>,
+                root: plain_ext.root(),
+                label: "confext:plain".to_string(),
+            };
+            audit_composed_extension_symlinks_with_uppers(
+                ExtensionClass::Confext,
+                &[(
+                    "/etc",
+                    Some(&vol_layer),
+                    &[plain_ext_layer],
+                    Some(&deep_base_layer),
+                )],
+            )
+            .await
+            .expect("R5-M16: zero-symlink extension must skip volatile/base walk cleanly");
+
+            // 2. Valid extension WITH a safe symlink `/etc/ext_ok -> /etc/target`: MUST NOT be
+            //    rejected because of the unrelated volatile-upper cycle `vol_a <-> vol_b`!
+            let ok_ext = Rc::new(MemFs::new(
+                FsId("r6-m16-ok-ext".into()),
+                228,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            ok_ext
+                .symlink(&cred, &ok_ext.root(), "ext_ok", "target.conf")
+                .await
+                .unwrap();
+            let ok_ext_layer = OverlayLayer {
+                fs: Rc::clone(&ok_ext) as Rc<dyn Filesystem>,
+                root: ok_ext.root(),
+                label: "confext:ok".to_string(),
+            };
+            audit_composed_extension_symlinks_with_uppers(
+                ExtensionClass::Confext,
+                &[("/etc", Some(&vol_layer), &[ok_ext_layer], None)],
+            )
+            .await
+            .expect("R5-M16: unrelated volatile-upper cycle must NOT reject valid extension");
+
+            // 3. Extension symlink entering the volatile-upper cycle (`/etc/ext_loop -> vol_a`)
+            //    MUST STILL be rejected with `EACCES`!
+            let bad_ext = Rc::new(MemFs::new(
+                FsId("r6-m16-bad-ext".into()),
+                229,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            bad_ext
+                .symlink(&cred, &bad_ext.root(), "ext_loop", "vol_a")
+                .await
+                .unwrap();
+            let bad_ext_layer = OverlayLayer {
+                fs: Rc::clone(&bad_ext) as Rc<dyn Filesystem>,
+                root: bad_ext.root(),
+                label: "confext:bad".to_string(),
+            };
+            let err = audit_composed_extension_symlinks_with_uppers(
+                ExtensionClass::Confext,
+                &[("/etc", Some(&vol_layer), &[bad_ext_layer], None)],
+            )
+            .await
+            .expect_err("R5-M16: extension symlink entering volatile-upper cycle must fail EACCES");
+            assert_eq!(err.errno, Errno::EACCES);
         })
         .unwrap();
     }

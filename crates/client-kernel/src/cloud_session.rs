@@ -5135,7 +5135,13 @@ impl Kernel {
                 ));
             }
         };
-        if let Err(e) = self.vfs_rt.borrow_mut().boot_policy.lock(locked_policy.clone()) {
+        let lock_res = self
+            .vfs_rt
+            .borrow_mut()
+            .boot_policy
+            .lock(locked_policy.clone())
+            .map(|_| ());
+        if let Err(e) = lock_res {
             return Ok(fail_to_stage0(
                 abi::boot::Stage1FailureKind::NotBootable,
                 format!("Cannot lock Stage 1 boot policy: {e}"),
@@ -9590,7 +9596,13 @@ impl Kernel {
                 ));
             }
         };
-        if let Err(e) = self.vfs_rt.borrow_mut().boot_policy.lock(locked_policy.clone()) {
+        let lock_res = self
+            .vfs_rt
+            .borrow_mut()
+            .boot_policy
+            .lock(locked_policy.clone())
+            .map(|_| ());
+        if let Err(e) = lock_res {
             return Ok(enter_recovery(
                 &profile,
                 RecoveryReason::IoError {
