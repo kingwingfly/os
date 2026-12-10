@@ -34,6 +34,8 @@ pub mod seat_proto;
 pub mod seat_server;
 pub mod signals;
 pub mod tls;
+pub mod tpm_ctl;
+pub mod varlink_bridge;
 pub mod wasi_host;
 
 pub use attach_cli::{SeatClient, send_control_request};
@@ -47,3 +49,12 @@ pub use seat_proto::{
     ClientFrame, ControlReply, ControlRequest, ServerFrame, TokenRecord, TokenStore,
 };
 pub use seat_server::{SeatServerConfig, SeatServerHandle};
+pub use tpm_ctl::{
+    DEFAULT_TPM2_DEVICE_SPEC, NativeTpmCtlController, PreUnlockMeasurementInput,
+    Stage1EarlyConfextDigest, TPM_CTL_RDEV, TPM2_DEVICE_ENV_VAR, predict_pre_unlock_pcrs,
+    resolve_tpm2_device_spec,
+};
+pub use varlink_bridge::{
+    AsyncVarlinkHandler, NativeVarlinkTlsClient, NativeVarlinkTlsServer,
+    NativeVarlinkTlsServerConfig, NativeVarlinkTlsSession, VarlinkBridgeTarget, VarlinkIamConfig,
+};

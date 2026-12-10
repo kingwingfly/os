@@ -22,6 +22,7 @@ base64 = "0.23"
 cowtree = { package = "os-cowtree", path = "../cowtree" }
 libc = "0.2"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+os-cloud-iam = { path = "../cloud-iam" }
 os-cluster-state = { path = "../cluster-state" }
 os-core = { path = "../core" }
 os-cowfs = { path = "../cowfs" }
@@ -30,6 +31,7 @@ os-kernel = { path = "../kernel" }
 os-luks2 = { path = "../luks2" }
 os-nbd = { path = "../os-nbd" }
 os-task-sdk = { path = "../task-sdk" }
+os-varlink = { path = "../varlink" }
 pqc-common = { path = "../pqc-common" }
 pqc-tunnel.workspace = true
 serde.workspace = true
@@ -42,6 +44,7 @@ wasmtime = { version = "51.0.0", default-features = false, features = ["cranelif
 zeroize = { version = "1.9", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+os-tpm2 = { path = "../os-tpm2" }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
