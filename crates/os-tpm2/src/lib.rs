@@ -11,14 +11,15 @@ pub mod sim;
 pub mod transport;
 pub mod wire;
 
-pub use pcrlock::{PCRLOCK_STATE_FILENAME, PcrlockPolicyPlan, PcrlockStore};
+pub use pcrlock::{PCRLOCK_STATE_FILENAME, PcrlockPolicyPlan, PcrlockSignedApproval, PcrlockStore};
 pub use sim::{SimTpm2Config, SimTpm2Transport};
 pub use transport::{
     BoxedTransport, DEFAULT_TPM_RM_DEVICE, LinuxTpmRmTransport, SwtpmFraming,
     SwtpmSocketTransport, Tpm2Transport,
 };
 pub use wire::{
-    AttestQuote, PcrSelection, TpmSignature, WireError, decode_hex, encode_hex, hash_for_bank,
+    AttestQuote, PCRLOCK_POLICY_REF, PcrSelection, TpmSignature, VerifiedTicket, WireError,
+    decode_hex, encode_hex, hash_for_bank,
 };
 
 use aes_gcm::aead::{Aead, Payload};
@@ -28,10 +29,11 @@ use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use os_abi::Errno;
 use os_abi::tpm_ctl::{
-    AttestationBackend, MAX_PCR_INDEX, PRE_UNLOCK_PCRS, PcrBank, STAGE2_EXT_PCR, TpmEventLogEntry,
-    TpmEventLogResp, TpmMeasureReq, TpmMeasureResp, TpmPcrlockUpdateReq, TpmPcrlockUpdateResp,
-    TpmQuoteReq, TpmQuoteResp, TpmReadPcrsReq, TpmReadPcrsResp, TpmSealReq, TpmSealResp,
-    TpmStatusResp, TpmUnsealReq, TpmUnsealResp, validate_pcr_list, validate_pre_unlock_pcrs,
+    AttestationBackend, MAX_PCR_INDEX, PRE_UNLOCK_PCRS, PcrBank, PreUnlockMeasurementInput,
+    STAGE2_EXT_PCR, TpmEventLogEntry, TpmEventLogResp, TpmMeasureReq, TpmMeasureResp,
+    TpmPcrlockUpdateReq, TpmPcrlockUpdateResp, TpmQuoteReq, TpmQuoteResp, TpmReadPcrsReq,
+    TpmReadPcrsResp, TpmSealReq, TpmSealResp, TpmStatusResp, TpmUnsealReq, TpmUnsealResp,
+    build_pre_unlock_measurement_events, validate_pcr_list, validate_pre_unlock_pcrs,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha384;
@@ -48,6 +50,7 @@ const SEALED_DEK_LEN: usize = 32;
 const SEALED_NONCE_LEN: usize = 12;
 const SEALED_GCM_TAG_LEN: usize = 16;
 const SIM_STATE_FILENAME: &str = "tpm2-sim-state.json";
+const AUTO_SEED_PCRLOCK_POLICY_ID: &str = "boot-current";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +65,8 @@ struct SealedBlobEnvelope {
     tpm_public_b64: String,
     #[serde(default)]
     pcrlock_branches_hex: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pcrlock_authority_name_hex: Option<String>,
     payload_nonce_b64: String,
     payload_ct_b64: String,
 }
@@ -73,6 +78,8 @@ pub struct NativeTpm2Backend {
     active_bank: PcrBank,
     supported_banks: Vec<PcrBank>,
     fallback_from_sha384: bool,
+    pcrlock_authority_name: Vec<u8>,
+    pcrlock_authorize_policy: Vec<u8>,
     pcrlock: PcrlockStore,
     events: Vec<TpmEventLogEntry>,
     next_sequence: u64,
@@ -140,8 +147,28 @@ impl NativeTpm2Backend {
             }
         };
 
-        // 3. Load persistent pcrlock store (if any).
-        let pcrlock = PcrlockStore::open(active_bank, state_dir)?;
+        // 3. Derive stable TPM-bound `pcrlock` PolicyAuthorize authority identity & digest.
+        let (pcrlock_authority_name, pcrlock_authorize_policy) = {
+            let mut guard = transport_mutex.lock().map_err(|_| Errno::EIO)?;
+            let auth_key = create_pcrlock_authority_primary(&mut guard, active_bank)?;
+            let name = auth_key.name;
+            flush_handle_best_effort(&mut guard, auth_key.object_handle);
+            let policy = wire::compute_policy_authorize_digest(
+                active_bank,
+                &name,
+                wire::PCRLOCK_POLICY_REF,
+            )
+            .map_err(|_| Errno::EIO)?;
+            (name, policy)
+        };
+
+        // 4. Load persistent pcrlock store (if any).
+        let pcrlock = PcrlockStore::open_with_authority(
+            active_bank,
+            state_dir,
+            &pcrlock_authority_name,
+            &pcrlock_authorize_policy,
+        )?;
 
         let mut backend = Self {
             transport: transport_mutex,
@@ -149,13 +176,15 @@ impl NativeTpm2Backend {
             active_bank,
             supported_banks,
             fallback_from_sha384,
+            pcrlock_authority_name,
+            pcrlock_authorize_policy,
             pcrlock,
             events: Vec::new(),
             next_sequence: 1,
             state_dir: state_dir.map(Path::to_path_buf),
         };
 
-        // 4. Record bank-selection event in the measured-boot event log without mutating PCRs.
+        // 5. Record bank-selection event in the measured-boot event log without mutating PCRs.
         backend.record_bank_selection_event()?;
 
         Ok(backend)
@@ -192,6 +221,22 @@ impl NativeTpm2Backend {
         &self.pcrlock
     }
 
+    /// Return the stable TPM-bound `pcrlock` `PolicyAuthorize` authority `TPM2B_NAME`.
+    pub fn pcrlock_authority_name(&self) -> &[u8] {
+        &self.pcrlock_authority_name
+    }
+
+    /// Return the stable `TPM2_PolicyAuthorize(authority_name, b"os-pcrlock-v1")` digest bound
+    /// into every `use_pcrlock: true` sealed object on this TPM.
+    pub fn pcrlock_authorize_policy(&self) -> &[u8] {
+        &self.pcrlock_authorize_policy
+    }
+
+    /// Return the lowercase hex encoding of [`Self::pcrlock_authorize_policy`].
+    pub fn pcrlock_authorize_policy_hex(&self) -> String {
+        wire::encode_hex(&self.pcrlock_authorize_policy)
+    }
+
     /// Render the measured-boot event log as deterministic NDJSON suitable for
     /// `/run/log/systemd/tpm2-measure.log`.
     pub fn render_event_log_ndjson(&self) -> String {
@@ -215,7 +260,12 @@ impl NativeTpm2Backend {
             wire::decode_startup_response(&resp).map_err(map_wire_err)?;
         }
         if let Some(ref state_dir) = self.state_dir {
-            self.pcrlock = PcrlockStore::open(self.active_bank, Some(state_dir.as_path()))?;
+            self.pcrlock = PcrlockStore::open_with_authority(
+                self.active_bank,
+                Some(state_dir.as_path()),
+                &self.pcrlock_authority_name,
+                &self.pcrlock_authorize_policy,
+            )?;
         }
         self.events.clear();
         self.next_sequence = 1;
@@ -255,10 +305,12 @@ impl NativeTpm2Backend {
             let cmd = wire::encode_verify_signature(ak.object_handle, &attest_hash, &signature)
                 .map_err(|_| Errno::EACCES)?;
             let raw = guard.transact(&cmd).map_err(map_io_err)?;
-            wire::decode_verify_signature_response(&raw).map_err(|e| match e {
-                WireError::TpmError(rc) if wire::is_policy_or_auth_failure(rc) => Errno::EACCES,
-                other => map_wire_err(other),
-            })
+            wire::decode_verify_signature_response(&raw)
+                .map(|_| ())
+                .map_err(|e| match e {
+                    WireError::TpmError(rc) if wire::is_policy_or_auth_failure(rc) => Errno::EACCES,
+                    other => map_wire_err(other),
+                })
         })();
         flush_handle_best_effort(&mut guard, ak.object_handle);
         verify_res?;
@@ -468,14 +520,61 @@ impl AttestationBackend for NativeTpm2Backend {
                 .map_err(|_| Errno::EINVAL)?,
         );
 
-        let (auth_policy, pcrlock_branches_hex) = if req.use_pcrlock {
-            let plan = self.pcrlock.compute_policy_plan(Some(&canonical_pcrs))?;
-            let branches_hex = plan
-                .branch_digests
-                .iter()
-                .map(|b| wire::encode_hex(b))
-                .collect();
-            (plan.root_digest, branches_hex)
+        let (auth_policy, pcrlock_authority_name_hex) = if req.use_pcrlock {
+            validate_pre_unlock_pcrs(&canonical_pcrs)?;
+
+            // B2: Automatically seed an empty PcrlockStore from the current live PRE_UNLOCK_PCRS
+            // under "boot-current" so sealing on fresh TPM2 hosts never fails with ENOENT.
+            if self.pcrlock.is_empty() {
+                let live_pre_unlock = self.read_pcrs_raw(self.active_bank, &PRE_UNLOCK_PCRS)?;
+                let mut expected_pcrs = BTreeMap::new();
+                for (idx, val) in live_pre_unlock {
+                    expected_pcrs.insert(idx, wire::encode_hex(&val));
+                }
+                self.update_pcrlock(&TpmPcrlockUpdateReq {
+                    policy_id: AUTO_SEED_PCRLOCK_POLICY_ID.to_owned(),
+                    expected_pcrs,
+                    prune_others: false,
+                })?;
+            }
+
+            // Ensure a TPM-signed PolicyAuthorize approval exists for `canonical_pcrs`
+            // (verifying existing approvals first if deriving a new subset selection).
+            let bank = self.active_bank;
+            let auth_name = self.pcrlock_authority_name.clone();
+            let auth_pol = self.pcrlock_authorize_policy.clone();
+            let transport = &self.transport;
+            self.pcrlock.ensure_approval_signed(
+                &canonical_pcrs,
+                &auth_name,
+                &auth_pol,
+                |existing| {
+                    let approved_bytes =
+                        wire::decode_hex(&existing.approved_policy_hex).map_err(|_| Errno::EACCES)?;
+                    let sig_bytes = STANDARD
+                        .decode(&existing.signature_b64)
+                        .map_err(|_| Errno::EACCES)?;
+                    let sig = TpmSignature::parse(&sig_bytes).map_err(|_| Errno::EACCES)?;
+                    let mut guard = transport.lock().map_err(|_| Errno::EIO)?;
+                    verify_pcrlock_approval_ticket(
+                        &mut guard,
+                        bank,
+                        &auth_name,
+                        &approved_bytes,
+                        &sig,
+                    )
+                    .map(|_| ())
+                },
+                |a_hash| {
+                    let mut guard = transport.lock().map_err(|_| Errno::EIO)?;
+                    sign_pcrlock_a_hash(&mut guard, bank, &auth_name, a_hash)
+                },
+            )?;
+
+            (
+                self.pcrlock_authorize_policy.clone(),
+                Some(wire::encode_hex(&self.pcrlock_authority_name)),
+            )
         } else {
             let live_pcrs = self.read_pcrs_raw(self.active_bank, &canonical_pcrs)?;
             let composite = wire::compute_pcr_composite_digest(self.active_bank, &live_pcrs)
@@ -483,7 +582,7 @@ impl AttestationBackend for NativeTpm2Backend {
             let policy =
                 wire::compute_policy_pcr_digest(self.active_bank, &canonical_pcrs, &composite)
                     .map_err(|_| Errno::EIO)?;
-            (policy, Vec::new())
+            (policy, None)
         };
 
         let policy_hash_hex = wire::encode_hex(&auth_policy);
@@ -547,7 +646,8 @@ impl AttestationBackend for NativeTpm2Backend {
             policy_hash_hex: policy_hash_hex.clone(),
             tpm_private_b64: STANDARD.encode(&created.out_private),
             tpm_public_b64: STANDARD.encode(&created.out_public),
-            pcrlock_branches_hex,
+            pcrlock_branches_hex: Vec::new(),
+            pcrlock_authority_name_hex,
             payload_nonce_b64: STANDARD.encode(payload_nonce),
             payload_ct_b64: STANDARD.encode(&payload_ct),
         };
@@ -633,12 +733,72 @@ impl AttestationBackend for NativeTpm2Backend {
         let mut payload_nonce = [0u8; SEALED_NONCE_LEN];
         payload_nonce.copy_from_slice(&payload_nonce_vec);
 
-        // For pcrlock-sealed blobs, enforce that current live PCRs are authorized by the active
-        // PcrlockStore (so pruned old boot slots fail closed immediately with EACCES!).
-        let policy_or_steps: Vec<Vec<Vec<u8>>> = if env.pcrlock {
-            if self.pcrlock.is_empty() || self.pcrlock.bank() != env.bank {
+        // For pcrlock-sealed blobs, prepare dynamic `TPM2_PolicyAuthorize` steps from the active
+        // PcrlockStore: live PCRs MUST match an active branch, AND the active PolicyPCR/PolicyOR
+        // root digest MUST carry a valid TPM signature from this TPM's `pcrlock` authority key.
+        struct PcrlockAuthorizeUnsealPlan {
+            policy_or_steps: Vec<Vec<Vec<u8>>>,
+            approved_policy: Vec<u8>,
+            signature: TpmSignature,
+        }
+
+        let authorize_plan: Option<PcrlockAuthorizeUnsealPlan> = if env.pcrlock {
+            if self.pcrlock.is_empty()
+                || self.pcrlock.bank() != env.bank
+                || !self
+                    .pcrlock
+                    .matches_authority(&self.pcrlock_authority_name, &self.pcrlock_authorize_policy)
+            {
                 return Err(Errno::EACCES);
             }
+
+            let expected_auth_policy_hex = self.pcrlock_authorize_policy_hex();
+            if env.policy_hash_hex.len() != expected_auth_policy_hex.len()
+                || !bool::from(
+                    env.policy_hash_hex
+                        .as_bytes()
+                        .ct_eq(expected_auth_policy_hex.as_bytes()),
+                )
+            {
+                return Err(Errno::EACCES);
+            }
+            if let Some(ref env_auth_name_hex) = env.pcrlock_authority_name_hex {
+                let expected_name_hex = wire::encode_hex(&self.pcrlock_authority_name);
+                if env_auth_name_hex.len() != expected_name_hex.len()
+                    || !bool::from(
+                        env_auth_name_hex
+                            .as_bytes()
+                            .ct_eq(expected_name_hex.as_bytes()),
+                    )
+                {
+                    return Err(Errno::EACCES);
+                }
+            }
+
+            let plan = self
+                .pcrlock
+                .compute_policy_plan(Some(&env.pcrs))
+                .map_err(|_| Errno::EACCES)?;
+            let approval = self
+                .pcrlock
+                .approval_for_pcrs(&env.pcrs)
+                .ok_or(Errno::EACCES)?;
+            let expected_approved_hex = wire::encode_hex(&plan.root_digest);
+            if approval.approved_policy_hex.len() != expected_approved_hex.len()
+                || !bool::from(
+                    approval
+                        .approved_policy_hex
+                        .as_bytes()
+                        .ct_eq(expected_approved_hex.as_bytes()),
+                )
+            {
+                return Err(Errno::EACCES);
+            }
+            let sig_bytes = STANDARD
+                .decode(&approval.signature_b64)
+                .map_err(|_| Errno::EACCES)?;
+            let signature = TpmSignature::parse(&sig_bytes).map_err(|_| Errno::EACCES)?;
+
             let live_pcrs = self.read_pcrs_raw(env.bank, &env.pcrs)?;
             let composite = wire::compute_pcr_composite_digest(env.bank, &live_pcrs)
                 .map_err(|_| Errno::EACCES)?;
@@ -653,33 +813,40 @@ impl AttestationBackend for NativeTpm2Backend {
                 return Err(Errno::EACCES);
             }
 
-            let mut sealed_branches = Vec::with_capacity(env.pcrlock_branches_hex.len());
-            for hex in &env.pcrlock_branches_hex {
-                if !env.bank.is_valid_digest_hex(hex) {
-                    return Err(Errno::EACCES);
-                }
-                sealed_branches.push(wire::decode_hex(hex).map_err(|_| Errno::EACCES)?);
-            }
-            let expected_root = pcrlock::compute_policy_or_tree_root(env.bank, &sealed_branches)
-                .map_err(|_| Errno::EACCES)?;
-            let env_policy_bytes =
-                wire::decode_hex(&env.policy_hash_hex).map_err(|_| Errno::EACCES)?;
-            if expected_root.len() != env_policy_bytes.len()
-                || !bool::from(expected_root.as_slice().ct_eq(&env_policy_bytes))
-            {
-                return Err(Errno::EACCES);
-            }
-            pcrlock::policy_or_steps_for_leaf(env.bank, &sealed_branches, &live_branch)?
+            let policy_or_steps =
+                pcrlock::policy_or_steps_for_leaf(env.bank, &plan.branch_digests, &live_branch)?;
+            Some(PcrlockAuthorizeUnsealPlan {
+                policy_or_steps,
+                approved_policy: plan.root_digest,
+                signature,
+            })
         } else {
-            Vec::new()
+            None
         };
 
-        // Execute live TPM2 unseal sequence:
-        // CreatePrimary(SRK) -> Load -> StartAuthSession(Policy) -> PolicyPCR -> [PolicyOR*] -> Unseal.
+        // Execute live TPM2 unseal sequence (keeping at most 2 transient object slots occupied):
+        // [VerifySignature(authority) -> TPMT_TK_VERIFIED] ->
+        // CreatePrimary(SRK) -> Load -> Flush(SRK) ->
+        // StartAuthSession(Policy) -> PolicyPCR -> [PolicyOR*] -> [PolicyAuthorize] -> Unseal.
         let srk_name_alg = self.srk_name_alg();
         let dek = {
             let mut guard = self.transport.lock().map_err(|_| Errno::EIO)?;
+
+            let verified_ticket: Option<wire::VerifiedTicket> =
+                if let Some(ref plan) = authorize_plan {
+                    Some(verify_pcrlock_approval_ticket(
+                        &mut guard,
+                        env.bank,
+                        &self.pcrlock_authority_name,
+                        &plan.approved_policy,
+                        &plan.signature,
+                    )?)
+                } else {
+                    None
+                };
+
             let srk = create_srk_primary(&mut guard, srk_name_alg)?;
+            let mut srk_flushed = false;
             let mut loaded_handle: Option<u32> = None;
             let mut session_handle: Option<u32> = None;
 
@@ -689,6 +856,10 @@ impl AttestationBackend for NativeTpm2Backend {
                 let load_raw = guard.transact(&load_cmd).map_err(map_io_err)?;
                 let loaded = wire::decode_load_response(&load_raw).map_err(map_unseal_wire_err)?;
                 loaded_handle = Some(loaded.object_handle);
+
+                // Flush SRK immediately after Load to stay well within 3-slot HW TPM limits.
+                flush_handle_best_effort(&mut guard, srk.object_handle);
+                srk_flushed = true;
 
                 let mut nonce_caller = [0u8; 16];
                 getrandom::fill(&mut nonce_caller).map_err(|_| Errno::EIO)?;
@@ -707,11 +878,25 @@ impl AttestationBackend for NativeTpm2Backend {
                 let pcr_raw = guard.transact(&pcr_cmd).map_err(map_io_err)?;
                 wire::decode_policy_pcr_response(&pcr_raw).map_err(map_unseal_wire_err)?;
 
-                for step_digests in &policy_or_steps {
-                    let or_cmd = wire::encode_policy_or(sess.session_handle, step_digests)
-                        .map_err(|_| Errno::EACCES)?;
-                    let or_raw = guard.transact(&or_cmd).map_err(map_io_err)?;
-                    wire::decode_policy_or_response(&or_raw).map_err(map_unseal_wire_err)?;
+                if let Some(ref plan) = authorize_plan {
+                    for step_digests in &plan.policy_or_steps {
+                        let or_cmd = wire::encode_policy_or(sess.session_handle, step_digests)
+                            .map_err(|_| Errno::EACCES)?;
+                        let or_raw = guard.transact(&or_cmd).map_err(map_io_err)?;
+                        wire::decode_policy_or_response(&or_raw).map_err(map_unseal_wire_err)?;
+                    }
+                    let ticket = verified_ticket.as_ref().ok_or(Errno::EACCES)?;
+                    let authz_cmd = wire::encode_policy_authorize(
+                        sess.session_handle,
+                        &plan.approved_policy,
+                        wire::PCRLOCK_POLICY_REF,
+                        &self.pcrlock_authority_name,
+                        ticket,
+                    )
+                    .map_err(|_| Errno::EACCES)?;
+                    let authz_raw = guard.transact(&authz_cmd).map_err(map_io_err)?;
+                    wire::decode_policy_authorize_response(&authz_raw)
+                        .map_err(map_unseal_wire_err)?;
                 }
 
                 let auth = wire::AuthCommand::policy_session(sess.session_handle, false);
@@ -727,7 +912,9 @@ impl AttestationBackend for NativeTpm2Backend {
             if let Some(lh) = loaded_handle {
                 flush_handle_best_effort(&mut guard, lh);
             }
-            flush_handle_best_effort(&mut guard, srk.object_handle);
+            if !srk_flushed {
+                flush_handle_best_effort(&mut guard, srk.object_handle);
+            }
             unseal_res?
         };
 
@@ -823,7 +1010,14 @@ impl AttestationBackend for NativeTpm2Backend {
     }
 
     fn update_pcrlock(&mut self, req: &TpmPcrlockUpdateReq) -> Result<TpmPcrlockUpdateResp, Errno> {
-        self.pcrlock.update(req)
+        let bank = self.active_bank;
+        let auth_name = self.pcrlock_authority_name.clone();
+        let auth_pol = self.pcrlock_authorize_policy.clone();
+        let transport = &self.transport;
+        self.pcrlock.update_signed(req, &auth_name, &auth_pol, |a_hash| {
+            let mut guard = transport.lock().map_err(|_| Errno::EIO)?;
+            sign_pcrlock_a_hash(&mut guard, bank, &auth_name, a_hash)
+        })
     }
 }
 
@@ -945,6 +1139,33 @@ pub fn predict_pcr_extend(
     Ok(wire::encode_hex(&current))
 }
 
+/// Deterministically predict the resulting pre-unlock PCR 11, 12, and 13 hex digests for `bank`
+/// from canonical [`PreUnlockMeasurementInput`] events produced by
+/// [`os_abi::tpm_ctl::build_pre_unlock_measurement_events`].
+pub fn predict_pre_unlock_pcrs(
+    bank: PcrBank,
+    input: &PreUnlockMeasurementInput,
+) -> Result<BTreeMap<u8, String>, Errno> {
+    let events = build_pre_unlock_measurement_events(input);
+    let mut by_pcr: BTreeMap<u8, Vec<Vec<u8>>> = BTreeMap::new();
+    for pcr in PRE_UNLOCK_PCRS {
+        by_pcr.insert(pcr, Vec::new());
+    }
+    for ev in events {
+        let digest = wire::hash_for_bank(bank, &ev.payload);
+        by_pcr.entry(ev.pcr).or_default().push(digest);
+    }
+
+    let mut out = BTreeMap::new();
+    for pcr in PRE_UNLOCK_PCRS {
+        let digests = by_pcr.get(&pcr).map(Vec::as_slice).unwrap_or(&[]);
+        let slices: Vec<&[u8]> = digests.iter().map(Vec::as_slice).collect();
+        let predicted = predict_pcr_extend(bank, None, &slices)?;
+        out.insert(pcr, predicted);
+    }
+    Ok(out)
+}
+
 /// Offline structural, nonce, AK-identity, and PCR-digest verification of a [`TpmQuoteResp`].
 ///
 /// Fails closed with [`Errno::EACCES`] on any nonce mismatch, PCR digest mismatch, malformed
@@ -1063,6 +1284,65 @@ fn create_ak_primary(
         .map_err(|_| Errno::EINVAL)?;
     let raw = transport.transact(&cmd).map_err(map_io_err)?;
     wire::decode_create_primary_response(&raw).map_err(map_wire_err)
+}
+
+fn create_pcrlock_authority_primary(
+    transport: &mut BoxedTransport,
+    bank: PcrBank,
+) -> Result<wire::CreatePrimaryResp, Errno> {
+    let auth_pub = wire::build_pcrlock_authority_public(bank);
+    let cmd =
+        wire::encode_create_primary(wire::TPM_RH_OWNER, &auth_pub).map_err(|_| Errno::EINVAL)?;
+    let raw = transport.transact(&cmd).map_err(map_io_err)?;
+    wire::decode_create_primary_response(&raw).map_err(map_wire_err)
+}
+
+fn sign_pcrlock_a_hash(
+    transport: &mut BoxedTransport,
+    bank: PcrBank,
+    expected_authority_name: &[u8],
+    a_hash: &[u8],
+) -> Result<Vec<u8>, Errno> {
+    let auth_key = create_pcrlock_authority_primary(transport, bank)?;
+    let res = (|| -> Result<Vec<u8>, Errno> {
+        if auth_key.name.len() != expected_authority_name.len()
+            || !bool::from(auth_key.name.as_slice().ct_eq(expected_authority_name))
+        {
+            return Err(Errno::EACCES);
+        }
+        let cmd = wire::encode_sign(auth_key.object_handle, a_hash).map_err(|_| Errno::EINVAL)?;
+        let raw = transport.transact(&cmd).map_err(map_io_err)?;
+        let sig = wire::decode_sign_response(&raw).map_err(map_wire_err)?;
+        sig.marshal().map_err(|_| Errno::EIO)
+    })();
+    flush_handle_best_effort(transport, auth_key.object_handle);
+    res
+}
+
+fn verify_pcrlock_approval_ticket(
+    transport: &mut BoxedTransport,
+    bank: PcrBank,
+    expected_authority_name: &[u8],
+    approved_policy: &[u8],
+    sig: &TpmSignature,
+) -> Result<wire::VerifiedTicket, Errno> {
+    let a_hash =
+        wire::compute_policy_authorize_a_hash(bank, approved_policy, wire::PCRLOCK_POLICY_REF)
+            .map_err(|_| Errno::EACCES)?;
+    let auth_key = create_pcrlock_authority_primary(transport, bank)?;
+    let res = (|| -> Result<wire::VerifiedTicket, Errno> {
+        if auth_key.name.len() != expected_authority_name.len()
+            || !bool::from(auth_key.name.as_slice().ct_eq(expected_authority_name))
+        {
+            return Err(Errno::EACCES);
+        }
+        let cmd = wire::encode_verify_signature(auth_key.object_handle, &a_hash, sig)
+            .map_err(|_| Errno::EACCES)?;
+        let raw = transport.transact(&cmd).map_err(map_io_err)?;
+        wire::decode_verify_signature_response(&raw).map_err(map_unseal_wire_err)
+    })();
+    flush_handle_best_effort(transport, auth_key.object_handle);
+    res
 }
 
 fn flush_handle_best_effort(transport: &mut BoxedTransport, handle: u32) {

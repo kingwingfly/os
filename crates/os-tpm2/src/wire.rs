@@ -23,6 +23,8 @@ pub const TPM_ST_VERIFIED: u16 = 0x8014;
 pub const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
 /// Structure tag for `TPMT_TK_CREATION`.
 pub const TPM_ST_CREATION: u16 = 0x8021;
+/// Structure tag for `TPMT_TK_HASHCHECK`.
+pub const TPM_ST_HASHCHECK: u16 = 0x8024;
 /// Magic value prefixing every TPM-generated `TPMS_ATTEST` structure (`\xffTCG`).
 pub const TPM_GENERATED_VALUE: u32 = 0xff54_4347;
 
@@ -48,6 +50,8 @@ pub const TPM_RC_HANDLE: u32 = 0x0000_008b;
 pub const TPM_RC_AUTH_FAIL: u32 = 0x0000_008e;
 /// Invalid buffer/structure size (`TPM_RC_SIZE`, FMT1 base).
 pub const TPM_RC_SIZE: u32 = 0x0000_0095;
+/// Invalid validation ticket (`TPM_RC_TICKET`, FMT1 base).
+pub const TPM_RC_TICKET: u32 = 0x0000_009a;
 /// Signature verification failed (`TPM_RC_SIGNATURE`, FMT1 base).
 pub const TPM_RC_SIGNATURE: u32 = 0x0000_009b;
 /// Policy check failed (`TPM_RC_POLICY_FAIL`, FMT1 base).
@@ -107,6 +111,8 @@ pub const TPM2_CC_START_AUTH_SESSION: u32 = 0x0000_0176;
 pub const TPM2_CC_POLICY_PCR: u32 = 0x0000_017f;
 /// `TPM2_PolicyOR`
 pub const TPM2_CC_POLICY_OR: u32 = 0x0000_0171;
+/// `TPM2_PolicyAuthorize`
+pub const TPM2_CC_POLICY_AUTHORIZE: u32 = 0x0000_016a;
 /// `TPM2_PolicyGetDigest`
 pub const TPM2_CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 /// `TPM2_CreatePrimary`
@@ -119,10 +125,15 @@ pub const TPM2_CC_LOAD: u32 = 0x0000_0157;
 pub const TPM2_CC_UNSEAL: u32 = 0x0000_015e;
 /// `TPM2_Quote`
 pub const TPM2_CC_QUOTE: u32 = 0x0000_0158;
+/// `TPM2_Sign`
+pub const TPM2_CC_SIGN: u32 = 0x0000_015d;
 /// `TPM2_VerifySignature`
 pub const TPM2_CC_VERIFY_SIGNATURE: u32 = 0x0000_0177;
 /// `TPM2_FlushContext`
 pub const TPM2_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
+
+/// Canonical `policyRef` domain tag bound into `TPM2_PolicyAuthorize` for `pcrlock` sealing.
+pub const PCRLOCK_POLICY_REF: &[u8] = b"os-pcrlock-v1";
 
 /// `TPM_SU_CLEAR`
 pub const TPM_SU_CLEAR: u16 = 0x0000;
@@ -231,6 +242,7 @@ pub const fn is_policy_or_auth_failure(rc: u32) -> bool {
             | TPM_RC_INTEGRITY
             | TPM_RC_VALUE
             | TPM_RC_SIGNATURE
+            | TPM_RC_TICKET
     )
 }
 
@@ -756,6 +768,47 @@ pub fn compute_policy_or_digest(
     Ok(hash_chunks(bank, &chunks))
 }
 
+/// Compute the TCG `TPM2_PolicyAuthorize` signing digest `aHash = H_bank(approvedPolicy || policyRef)`.
+pub fn compute_policy_authorize_a_hash(
+    bank: PcrBank,
+    approved_policy: &[u8],
+    policy_ref: &[u8],
+) -> Result<Vec<u8>, WireError> {
+    if approved_policy.len() != bank.digest_len() {
+        return Err(WireError::MalformedField(
+            "PolicyAuthorize approvedPolicy length mismatch",
+        ));
+    }
+    if policy_ref.len() > 64 {
+        return Err(WireError::Oversized);
+    }
+    Ok(hash_chunks(bank, &[approved_policy, policy_ref]))
+}
+
+/// Compute the stable TCG `TPM2_PolicyAuthorize` session policy digest for `(key_sign, policy_ref)`.
+///
+/// Exact TCG TPM 2.0 Part 3 Section 23.16 formula:
+/// - `d1 = H_bank(0^L || TPM2_CC_POLICY_AUTHORIZE (4B BE) || key_sign)`
+/// - `authPolicy = H_bank(d1 || policy_ref)`
+pub fn compute_policy_authorize_digest(
+    bank: PcrBank,
+    key_sign: &[u8],
+    policy_ref: &[u8],
+) -> Result<Vec<u8>, WireError> {
+    if key_sign.is_empty() || key_sign.len() > 128 {
+        return Err(WireError::MalformedField(
+            "PolicyAuthorize keySign TPM2B_NAME length invalid",
+        ));
+    }
+    if policy_ref.len() > 64 {
+        return Err(WireError::Oversized);
+    }
+    let zero = vec![0u8; bank.digest_len()];
+    let cc_be = TPM2_CC_POLICY_AUTHORIZE.to_be_bytes();
+    let step1 = hash_chunks(bank, &[&zero, &cc_be, key_sign]);
+    Ok(hash_chunks(bank, &[&step1, policy_ref]))
+}
+
 // ============================================================================
 // TPMT_PUBLIC Builders & Parsers
 // ============================================================================
@@ -830,6 +883,35 @@ pub fn build_keyedhash_ak_public(bank: PcrBank) -> Vec<u8> {
     w.write_u16(alg);
     // unique: empty TPM2B_DIGEST
     w.write_u16(0);
+    w.finish_raw()
+}
+
+/// Build an unrestricted keyed-hash HMAC `pcrlock` PolicyAuthorize authority key `TPMT_PUBLIC`
+/// template derived deterministically under `TPM_RH_OWNER` with domain-separated `unique`.
+///
+/// Unrestricted (`TPMA_OBJECT_SIGN_ENCRYPT` without `TPMA_OBJECT_RESTRICTED`) so both `TPM2_Sign`
+/// (signing approved `PolicyPCR`/`PolicyOR` digests) and `TPM2_VerifySignature` (producing
+/// `TPMT_TK_VERIFIED` tickets for `TPM2_PolicyAuthorize`) succeed on real hardware TPM 2.0,
+/// `swtpm`, and `SimTpm2Transport`.
+pub fn build_pcrlock_authority_public(bank: PcrBank) -> Vec<u8> {
+    let alg = bank.tpm_alg_id();
+    let mut w = WireWriter::new();
+    w.write_u16(TPM_ALG_KEYEDHASH);
+    w.write_u16(alg);
+    let attrs = TPMA_OBJECT_FIXEDTPM
+        | TPMA_OBJECT_FIXEDPARENT
+        | TPMA_OBJECT_SENSITIVEDATAORIGIN
+        | TPMA_OBJECT_USERWITHAUTH
+        | TPMA_OBJECT_NODA
+        | TPMA_OBJECT_SIGN_ENCRYPT;
+    w.write_u32(attrs);
+    w.write_u16(0); // authPolicy (empty)
+    // TPMS_KEYEDHASH_PARMS: scheme = TPM_ALG_HMAC with hashAlg = alg
+    w.write_u16(TPM_ALG_HMAC);
+    w.write_u16(alg);
+    // unique: domain-separated digest of exact bank length for deterministic primary derivation.
+    let domain_unique = hash_for_bank(bank, b"os-pcrlock-authority-v1");
+    let _ = w.write_tpm2b(&domain_unique);
     w.finish_raw()
 }
 
@@ -1639,6 +1721,41 @@ pub fn decode_quote_response(resp: &[u8]) -> Result<QuoteResp, WireError> {
 // 14. TPM2_VerifySignature
 // ============================================================================
 
+/// Parsed `TPMT_TK_VERIFIED` validation ticket returned by `TPM2_VerifySignature` and
+/// consumed by `TPM2_PolicyAuthorize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedTicket {
+    pub tag: u16,
+    pub hierarchy: u32,
+    pub digest: Vec<u8>,
+}
+
+impl VerifiedTicket {
+    pub fn write_to(&self, w: &mut WireWriter) -> Result<(), WireError> {
+        if self.tag != TPM_ST_VERIFIED {
+            return Err(WireError::MalformedField("invalid TPMT_TK_VERIFIED tag"));
+        }
+        w.write_u16(self.tag);
+        w.write_u32(self.hierarchy);
+        w.write_tpm2b(&self.digest)?;
+        Ok(())
+    }
+
+    pub fn read_from(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let tag = r.read_u16()?;
+        if tag != TPM_ST_VERIFIED {
+            return Err(WireError::MalformedField("invalid TPMT_TK_VERIFIED tag"));
+        }
+        let hierarchy = r.read_u32()?;
+        let digest = r.read_tpm2b(64)?.to_vec();
+        Ok(Self {
+            tag,
+            hierarchy,
+            digest,
+        })
+    }
+}
+
 pub fn encode_verify_signature(
     key_handle: u32,
     digest: &[u8],
@@ -1651,14 +1768,56 @@ pub fn encode_verify_signature(
     w.finish_packet(TPM_ST_NO_SESSIONS, TPM2_CC_VERIFY_SIGNATURE)
 }
 
-pub fn decode_verify_signature_response(resp: &[u8]) -> Result<(), WireError> {
+pub fn decode_verify_signature_response(resp: &[u8]) -> Result<VerifiedTicket, WireError> {
     let mut r = decode_no_sessions_response(resp)?;
-    let tag = r.read_u16()?;
-    if tag != TPM_ST_VERIFIED {
-        return Err(WireError::MalformedField("invalid TPMT_TK_VERIFIED tag"));
-    }
-    let _hierarchy = r.read_u32()?;
-    let _digest = r.read_tpm2b(64)?;
+    let ticket = VerifiedTicket::read_from(&mut r)?;
+    r.ensure_eof()?;
+    Ok(ticket)
+}
+
+// ============================================================================
+// 14b. TPM2_Sign & TPM2_PolicyAuthorize
+// ============================================================================
+
+pub fn encode_sign(key_handle: u32, digest: &[u8]) -> Result<Vec<u8>, WireError> {
+    let mut w = WireWriter::with_header_placeholder();
+    w.write_u32(key_handle);
+    AuthCommand::password_empty().write_to(&mut w)?;
+    w.write_tpm2b(digest)?;
+    // inScheme = TPM_ALG_NULL (use signing key's default scheme)
+    w.write_u16(TPM_ALG_NULL);
+    // validation = null TPMT_TK_HASHCHECK (unrestricted signing key)
+    w.write_u16(TPM_ST_HASHCHECK);
+    w.write_u32(TPM_RH_NULL);
+    w.write_u16(0);
+    w.finish_packet(TPM_ST_SESSIONS, TPM2_CC_SIGN)
+}
+
+pub fn decode_sign_response(resp: &[u8]) -> Result<TpmSignature, WireError> {
+    let (_, mut r) = decode_sessions_response(resp, 0)?;
+    let signature = TpmSignature::read_from(&mut r)?;
+    r.ensure_eof()?;
+    Ok(signature)
+}
+
+pub fn encode_policy_authorize(
+    policy_session: u32,
+    approved_policy: &[u8],
+    policy_ref: &[u8],
+    key_sign: &[u8],
+    check_ticket: &VerifiedTicket,
+) -> Result<Vec<u8>, WireError> {
+    let mut w = WireWriter::with_header_placeholder();
+    w.write_u32(policy_session);
+    w.write_tpm2b(approved_policy)?;
+    w.write_tpm2b(policy_ref)?;
+    w.write_tpm2b(key_sign)?;
+    check_ticket.write_to(&mut w)?;
+    w.finish_packet(TPM_ST_NO_SESSIONS, TPM2_CC_POLICY_AUTHORIZE)
+}
+
+pub fn decode_policy_authorize_response(resp: &[u8]) -> Result<(), WireError> {
+    let r = decode_no_sessions_response(resp)?;
     r.ensure_eof()
 }
 

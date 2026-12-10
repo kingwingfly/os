@@ -385,7 +385,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_EXT_MANAGE,
-        opt_target(TargetKind::Extension, "extension"),
+        host_target(),
     ),
     policy(
         "io.systemd.Sysext",
@@ -426,7 +426,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_EXT_MANAGE,
-        opt_target(TargetKind::Extension, "extension"),
+        host_target(),
     ),
     policy(
         "io.systemd.Confext",
@@ -1129,6 +1129,7 @@ fn check_jwt_token_targets(
         ));
     };
 
+    const RESOURCE_KEYS: &[&str] = &["units", "users", "volumes", "entries", "extensions"];
     const ALLOWED_KEYS: &[&str] = &[
         "methods",
         "units",
@@ -1170,11 +1171,34 @@ fn check_jwt_token_targets(
         }
     }
 
-    let kind_key = target.kind.jwt_allowlist_key();
-    if kind_key != "hosts"
-        && let Some(kind_val) = obj.get(kind_key)
-    {
-        let allowed = parse_non_empty_string_list(kind_val, &format!("varlink_targets.{kind_key}"))?;
+    // Validate all present resource allowlist keys and determine whether the token carries any
+    // resource-kind restriction (orthogonal to host pinning via `hosts` or method allowlisting).
+    let mut has_resource_restriction = false;
+    for &res_key in RESOURCE_KEYS {
+        if let Some(res_val) = obj.get(res_key) {
+            parse_non_empty_string_list(res_val, &format!("varlink_targets.{res_key}"))?;
+            has_resource_restriction = true;
+        }
+    }
+
+    if has_resource_restriction {
+        let kind_key = target.kind.jwt_allowlist_key();
+        // When any resource allowlist key is set, Host-scoped methods and any resource kind
+        // absent from `varlink_targets` MUST fail closed.
+        if target.kind == TargetKind::Host {
+            return Err(VarlinkError::permission_denied(format!(
+                "JWT 'varlink_targets' restricts specific resource targets and does not permit host-scoped method '{}'",
+                policy.method
+            )));
+        }
+        let Some(kind_val) = obj.get(kind_key) else {
+            return Err(VarlinkError::permission_denied(format!(
+                "JWT 'varlink_targets' restricts resource targets and does not allow '{}' targets for '{}'",
+                kind_key, policy.method
+            )));
+        };
+        let allowed =
+            parse_non_empty_string_list(kind_val, &format!("varlink_targets.{kind_key}"))?;
         let Some(target_value) = target.value.as_deref() else {
             return Err(VarlinkError::permission_denied(format!(
                 "JWT restricts 'varlink_targets.{kind_key}', but call omitted target"
@@ -1190,4 +1214,271 @@ fn check_jwt_token_targets(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::ERR_PERMISSION_DENIED;
+    use ml_dsa::Keypair;
+    use os_cloud_iam::iam::ROLE_OWNER;
+
+    fn make_sa_and_jwt(claims: &Value) -> (BTreeMap<String, SaKeyEntry>, Vec<IamBindingRecord>, String) {
+        let seed = [77u8; 32];
+        let dsa_seed = ml_dsa::Seed::from(seed);
+        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&dsa_seed);
+        let pk_b64 = URL_SAFE_NO_PAD.encode(sk.verifying_key().encode().as_slice());
+
+        let entry = SaKeyEntry {
+            kid: "kid-h2-test".to_owned(),
+            sa_id: "sa:acme:ops".to_owned(),
+            sa_email: "ops@acme.sa.os".to_owned(),
+            principal: "serviceAccount:acme:ops".to_owned(),
+            org_id: "org:acme".to_owned(),
+            ml_dsa_87_pub_b64: pk_b64,
+            extra_principals: Vec::new(),
+            revoked: false,
+            expires_at: None,
+            sa_disabled: false,
+        };
+        let mut keys = BTreeMap::new();
+        keys.insert(entry.kid.clone(), entry.clone());
+
+        let bindings = vec![IamBindingRecord {
+            id: "bind-owner".to_owned(),
+            org_id: "org:acme".to_owned(),
+            resource_id: "org:acme".to_owned(),
+            role: ROLE_OWNER.to_owned(),
+            principal: entry.principal.clone(),
+            condition: None,
+            synthetic: false,
+            created_by: 1,
+            created_at: 1000,
+        }];
+
+        let header = json!({
+            "alg": JWT_ALG_ML_DSA_87,
+            "typ": "JWT",
+            "kid": entry.kid,
+        });
+        let hdr_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+        let pay_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+        let signing_input = format!("{hdr_b64}.{pay_b64}");
+        let sig = sk
+            .expanded_key()
+            .sign_deterministic(signing_input.as_bytes(), b"")
+            .expect("deterministic ML-DSA-87 signing");
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.encode().as_slice());
+        (keys, bindings, format!("{signing_input}.{sig_b64}"))
+    }
+
+    #[test]
+    fn sysext_and_confext_unmerge_are_host_scoped_in_authz_matrix() {
+        for method in ["io.systemd.Sysext.Unmerge", "io.systemd.Confext.Unmerge"] {
+            let pol = lookup_method_policy(method).expect("Unmerge policy must exist");
+            assert_eq!(pol.remote.target_kind, TargetKind::Host);
+            assert_eq!(pol.remote.target_param, None);
+            assert!(!pol.remote.target_required);
+        }
+    }
+
+    #[test]
+    fn varlink_targets_denies_cross_kind_and_host_scoped_methods_fail_closed() {
+        let now = 1_750_000_000u64;
+        let claims = json!({
+            "iss": "ops@acme.sa.os",
+            "sub": "ops@acme.sa.os",
+            "aud": "varlink.os.example",
+            "iat": now,
+            "nbf": now,
+            "exp": now + 300,
+            "jti": "jti-h2-unit-only",
+            "org_id": "org:acme",
+            "varlink_targets": {
+                "units": ["nginx.service"]
+            }
+        });
+        let (keys, bindings, jwt) = make_sa_and_jwt(&claims);
+        let env = RemoteAuthEnvelope {
+            bearer_jwt: jwt,
+            org_id: Some("org:acme".to_owned()),
+            target_host: Some("node-1".to_owned()),
+        };
+        let ctx = RemoteAuthContext {
+            envelope: &env,
+            expected_audience: "varlink.os.example",
+            expected_issuer: None,
+            resource_id: "org:acme",
+            host_org_id: "org:acme",
+            host_id: Some("node-1"),
+            resource_kind: None,
+            now_sec: now,
+            policy_epoch: 1,
+            key_lookup: &keys,
+            bindings: &bindings,
+            deny_policies: &[],
+            custom_roles: &[],
+            tag_bindings: &[],
+        };
+
+        // Allowed on exact listed unit.
+        assert!(
+            authorize_remote(
+                &ctx,
+                "io.systemd.Manager.RestartUnit",
+                &json!({ "unit": "nginx.service" })
+            )
+            .is_ok()
+        );
+
+        // Denied on different unit, Host-scoped methods, and EVERY other resource kind.
+        for (method, params) in [
+            ("io.systemd.Manager.RestartUnit", json!({ "unit": "sshd.service" })),
+            ("io.systemd.Manager.SoftReboot", json!({})),
+            ("io.systemd.Manager.ListUnits", json!({})),
+            ("io.systemd.Boot.FactoryReset", json!({ "confirm": "FACTORY-RESET", "volume": "var" })),
+            ("io.systemd.Boot.FactoryReset", json!({ "confirm": "FACTORY-RESET" })),
+            ("io.systemd.Sysext.Merge", json!({ "extension": "devtools" })),
+            ("io.systemd.Sysext.Merge", json!({})),
+            ("io.systemd.Sysext.Unmerge", json!({ "extension": "devtools" })),
+            ("io.systemd.Sysext.Unmerge", json!({})),
+            ("io.systemd.Confext.Unmerge", json!({ "extension": "devtools" })),
+            ("io.systemd.Home.Remove", json!({ "user": "alice" })),
+        ] {
+            let err = authorize_remote(&ctx, method, &params).unwrap_err();
+            assert_eq!(
+                err.error, ERR_PERMISSION_DENIED,
+                "unit-scoped JWT MUST be denied on {method} with {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_scoped_jwt_cannot_unmerge_host_and_hosts_pinning_remains_orthogonal() {
+        let now = 1_750_000_000u64;
+
+        // 1. Single-extension JWT can Merge that extension, CANNOT Unmerge host-wide.
+        let ext_claims = json!({
+            "iss": "ops@acme.sa.os",
+            "sub": "ops@acme.sa.os",
+            "aud": "varlink.os.example",
+            "iat": now,
+            "nbf": now,
+            "exp": now + 300,
+            "jti": "jti-h2-ext-only",
+            "org_id": "org:acme",
+            "varlink_targets": {
+                "extensions": ["dev-tools"]
+            }
+        });
+        let (keys, bindings, ext_jwt) = make_sa_and_jwt(&ext_claims);
+        let ext_env = RemoteAuthEnvelope {
+            bearer_jwt: ext_jwt,
+            org_id: Some("org:acme".to_owned()),
+            target_host: Some("node-1".to_owned()),
+        };
+        let ext_ctx = RemoteAuthContext {
+            envelope: &ext_env,
+            expected_audience: "varlink.os.example",
+            expected_issuer: None,
+            resource_id: "org:acme",
+            host_org_id: "org:acme",
+            host_id: Some("node-1"),
+            resource_kind: None,
+            now_sec: now,
+            policy_epoch: 1,
+            key_lookup: &keys,
+            bindings: &bindings,
+            deny_policies: &[],
+            custom_roles: &[],
+            tag_bindings: &[],
+        };
+        assert!(
+            authorize_remote(
+                &ext_ctx,
+                "io.systemd.Sysext.Merge",
+                &json!({ "extension": "dev-tools" })
+            )
+            .is_ok()
+        );
+        for unmerge_method in ["io.systemd.Sysext.Unmerge", "io.systemd.Confext.Unmerge"] {
+            assert_eq!(
+                authorize_remote(&ext_ctx, unmerge_method, &json!({ "extension": "dev-tools" }))
+                    .unwrap_err()
+                    .error,
+                ERR_PERMISSION_DENIED
+            );
+            assert_eq!(
+                authorize_remote(&ext_ctx, unmerge_method, &json!({}))
+                    .unwrap_err()
+                    .error,
+                ERR_PERMISSION_DENIED
+            );
+        }
+
+        // 2. Host-pinning-only JWT (`varlink_targets: { "hosts": ["node-1"] }`) stays orthogonal:
+        //    allows Host-scoped and resource-scoped calls on node-1, denies on node-2.
+        let host_claims = json!({
+            "iss": "ops@acme.sa.os",
+            "sub": "ops@acme.sa.os",
+            "aud": "varlink.os.example",
+            "iat": now,
+            "nbf": now,
+            "exp": now + 300,
+            "jti": "jti-h2-host-only",
+            "org_id": "org:acme",
+            "varlink_targets": {
+                "hosts": ["node-1"]
+            }
+        });
+        let (keys2, bindings2, host_jwt) = make_sa_and_jwt(&host_claims);
+        let host_env_ok = RemoteAuthEnvelope {
+            bearer_jwt: host_jwt.clone(),
+            org_id: Some("org:acme".to_owned()),
+            target_host: Some("node-1".to_owned()),
+        };
+        let host_ctx_ok = RemoteAuthContext {
+            envelope: &host_env_ok,
+            expected_audience: "varlink.os.example",
+            expected_issuer: None,
+            resource_id: "org:acme",
+            host_org_id: "org:acme",
+            host_id: Some("node-1"),
+            resource_kind: None,
+            now_sec: now,
+            policy_epoch: 1,
+            key_lookup: &keys2,
+            bindings: &bindings2,
+            deny_policies: &[],
+            custom_roles: &[],
+            tag_bindings: &[],
+        };
+        assert!(authorize_remote(&host_ctx_ok, "io.systemd.Manager.SoftReboot", &json!({})).is_ok());
+        assert!(authorize_remote(&host_ctx_ok, "io.systemd.Sysext.Unmerge", &json!({})).is_ok());
+        assert!(
+            authorize_remote(
+                &host_ctx_ok,
+                "io.systemd.Manager.RestartUnit",
+                &json!({ "unit": "nginx.service" })
+            )
+            .is_ok()
+        );
+
+        let host_env_bad = RemoteAuthEnvelope {
+            bearer_jwt: host_jwt,
+            org_id: Some("org:acme".to_owned()),
+            target_host: Some("node-2".to_owned()),
+        };
+        let host_ctx_bad = RemoteAuthContext {
+            envelope: &host_env_bad,
+            host_id: Some("node-2"),
+            ..host_ctx_ok
+        };
+        assert_eq!(
+            authorize_remote(&host_ctx_bad, "io.systemd.Manager.SoftReboot", &json!({}))
+                .unwrap_err()
+                .error,
+            ERR_PERMISSION_DENIED
+        );
+    }
 }

@@ -672,8 +672,8 @@ fn pcrlock_policy_or_upgrade_roundtrip_across_simulated_reboot_and_prune() {
     let pcrs_b = make_boot_pcrs(b"boot-b-v2");
     let secret = b"luks2-var-master-key-pcrlock-upgrade";
 
-    // === Boot A: measure Boot A, register {boot-a, boot-b}, seal under PolicyOR ===
-    let blob_ab = {
+    // === Boot A: measure Boot A, register {boot-a, boot-b}, seal under PolicyAuthorize ===
+    let (blob_ab, upd_ab_root_check) = {
         let mut boot_a = open_device(&spec, Some(&state_dir)).unwrap();
         measure_boot(&mut boot_a, b"boot-a-v1");
         let live_a = boot_a
@@ -716,7 +716,7 @@ fn pcrlock_policy_or_upgrade_roundtrip_across_simulated_reboot_and_prune() {
             })
             .unwrap();
         assert!(sealed.pcrlock);
-        assert_eq!(sealed.policy_hash_hex, upd_ab.policy_hash_hex);
+        assert_eq!(sealed.policy_hash_hex, boot_a.pcrlock_authorize_policy_hex());
 
         // Unseal works immediately under Boot A.
         let out_a = boot_a
@@ -724,7 +724,7 @@ fn pcrlock_policy_or_upgrade_roundtrip_across_simulated_reboot_and_prune() {
             .unwrap();
         assert_eq!(STANDARD.decode(&out_a.plaintext_b64).unwrap(), secret);
         assert!(out_a.pcrlock_used);
-        sealed
+        (sealed, upd_ab.policy_hash_hex)
     };
 
     // === Simulated Reboot #1 into predicted Boot B (reopen persistent state_file + state_dir) ===
@@ -770,9 +770,9 @@ fn pcrlock_policy_or_upgrade_roundtrip_across_simulated_reboot_and_prune() {
             .unwrap();
         assert_eq!(pruned.active_policies, vec!["boot-b"]);
         assert_eq!(pruned.pruned_policies, vec!["boot-a"]);
-        assert_ne!(pruned.policy_hash_hex, blob_ab.policy_hash_hex);
+        assert_ne!(pruned.policy_hash_hex, upd_ab_root_check);
 
-        // Pre-prune blob still unseals on blessed Boot B (zero lockout before re-seal).
+        // Pre-prune blob still unseals on blessed Boot B (zero lockout without re-seal).
         let still_ok = boot_b
             .unseal_secret(
                 &Luks2Tpm2Token::from_seal_resp(0, &blob_ab)
@@ -781,7 +781,7 @@ fn pcrlock_policy_or_upgrade_roundtrip_across_simulated_reboot_and_prune() {
             .unwrap();
         assert_eq!(STANDARD.decode(&still_ok.plaintext_b64).unwrap(), secret);
 
-        // Re-seal blob bound strictly to Boot B.
+        // Newly sealed blob carries the exact same stable PolicyAuthorize digest.
         let resealed = boot_b
             .seal_secret(&TpmSealReq {
                 pcrs: PRE_UNLOCK_PCRS.to_vec(),
@@ -791,7 +791,8 @@ fn pcrlock_policy_or_upgrade_roundtrip_across_simulated_reboot_and_prune() {
                 use_pcrlock: true,
             })
             .unwrap();
-        assert_eq!(resealed.policy_hash_hex, pruned.policy_hash_hex);
+        assert_eq!(resealed.policy_hash_hex, boot_b.pcrlock_authorize_policy_hex());
+        assert_eq!(resealed.policy_hash_hex, blob_ab.policy_hash_hex);
         resealed
     };
 
@@ -1092,4 +1093,329 @@ fn open_device_spec_parsing_and_honest_auto_fail_closed() {
     if !Path::new(DEFAULT_TPM_RM_DEVICE).exists() {
         assert_eq!(open_device("auto", None).err(), Some(Errno::ENODEV));
     }
+}
+
+#[test]
+fn pcrlock_auto_seed_and_dynamic_policy_authorize_upgrade_without_reseal() {
+    use os_abi::tpm_ctl::{PreUnlockExtraSidecar, PreUnlockMeasurementInput};
+
+    let dir = TempTestDir::new("pcrlock-policy-authorize");
+    let state_dir = dir.path().join("state");
+    let sim_state_file = dir.path().join("tpm2-hw-seed.json");
+    let spec = format!("sim:{}", sim_state_file.display());
+
+    let make_input = |tag: &str| PreUnlockMeasurementInput {
+        uki_sha384: wire::encode_hex(&hash_for_bank(PcrBank::Sha384, format!("uki-{tag}").as_bytes())),
+        release_id: format!("rel-{tag}"),
+        initramfs_sha384: wire::encode_hex(&hash_for_bank(
+            PcrBank::Sha384,
+            format!("initrd-{tag}").as_bytes(),
+        )),
+        effective_cmdline: format!("ro root=cowfs:var-vol slot={tag}"),
+        committed_trust_sha384: Some("aa".repeat(48)),
+        extra_sidecars: vec![PreUnlockExtraSidecar {
+            kind: "confext".into(),
+            name: "10-base.raw".into(),
+            sha384: "11".repeat(48),
+        }],
+        stage1_early_confexts: Vec::new(),
+    };
+
+    let measure_canonical_boot =
+        |backend: &mut NativeTpm2Backend, input: &PreUnlockMeasurementInput| {
+            for ev in os_abi::tpm_ctl::build_pre_unlock_measurement_events(input) {
+                backend
+                    .measure_event(&ev.to_measure_req())
+                    .expect("canonical measure_event succeeds");
+            }
+        };
+
+    let input_v1 = make_input("v1");
+    let input_v2 = make_input("v2");
+    let input_v3 = make_input("v3-evil");
+
+    let pcrs_v1 = predict_pre_unlock_pcrs(PcrBank::Sha384, &input_v1).unwrap();
+    let pcrs_v2 = predict_pre_unlock_pcrs(PcrBank::Sha384, &input_v2).unwrap();
+    assert_ne!(pcrs_v1, pcrs_v2);
+
+    let luks_secret = b"var-luks2-master-key-dynamic-policy-authorize";
+
+    // (a) Fresh empty NativeTpm2Backend + seal_secret(use_pcrlock=true) auto-seeds "boot-current"
+    //     and succeeds with ZERO ENOENT!
+    let original_v1_token = {
+        let mut boot_v1 = open_device(&spec, Some(&state_dir)).unwrap();
+        assert!(boot_v1.pcrlock_store().is_empty());
+        assert!(!state_dir.join(PCRLOCK_STATE_FILENAME).exists());
+
+        measure_canonical_boot(&mut boot_v1, &input_v1);
+        let live_v1 = boot_v1
+            .read_pcrs(&TpmReadPcrsReq {
+                pcrs: PRE_UNLOCK_PCRS.to_vec(),
+                bank: Some(PcrBank::Sha384),
+            })
+            .unwrap()
+            .pcrs;
+        assert_eq!(live_v1, pcrs_v1);
+
+        let sealed_v1 = boot_v1
+            .seal_secret(&TpmSealReq {
+                pcrs: PRE_UNLOCK_PCRS.to_vec(),
+                pre_unlock_only: true,
+                purpose: "luks2-var".into(),
+                plaintext_b64: STANDARD.encode(luks_secret),
+                use_pcrlock: true,
+            })
+            .expect("fresh empty pcrlock store MUST auto-seed on seal_secret(use_pcrlock=true)");
+        assert!(sealed_v1.pcrlock);
+        assert_eq!(
+            boot_v1.pcrlock_store().policy_ids(),
+            vec!["boot-current".to_owned()]
+        );
+        assert!(state_dir.join(PCRLOCK_STATE_FILENAME).is_file());
+
+        let token = Luks2Tpm2Token::from_seal_resp(0, &sealed_v1);
+        token.validate(true).unwrap();
+
+        // Unseals cleanly on v1 right after auto-seed.
+        let out_v1 = boot_v1
+            .unseal_secret(&token.to_unseal_req(Some("luks2-var".into())))
+            .unwrap();
+        assert_eq!(STANDARD.decode(&out_v1.plaintext_b64).unwrap(), luks_secret);
+
+        // (b) Stage upgrade v2 via update_pcrlock WITHOUT re-sealing the v1 token!
+        let upd = boot_v1
+            .update_pcrlock(&TpmPcrlockUpdateReq {
+                policy_id: "staged:os-v2.conf".into(),
+                expected_pcrs: pcrs_v2.clone(),
+                prune_others: false,
+            })
+            .unwrap();
+        assert_eq!(upd.active_policies, vec!["boot-current", "staged:os-v2.conf"]);
+
+        // Original v1 token STILL unseals on v1 after adding v2!
+        let still_v1 = boot_v1
+            .unseal_secret(&token.to_unseal_req(Some("luks2-var".into())))
+            .unwrap();
+        assert_eq!(STANDARD.decode(&still_v1.plaintext_b64).unwrap(), luks_secret);
+
+        token
+    };
+
+    // (b cont.) Simulated reboot into v2 -> unseals the ORIGINAL v1 blob cleanly WITHOUT re-sealing!
+    {
+        let mut boot_v2 = open_device(&spec, Some(&state_dir)).unwrap();
+        measure_canonical_boot(&mut boot_v2, &input_v2);
+        let out_v2 = boot_v2
+            .unseal_secret(&original_v1_token.to_unseal_req(Some("luks2-var".into())))
+            .expect("ORIGINAL v1 blob MUST unseal under staged v2 via PolicyAuthorize");
+        assert_eq!(STANDARD.decode(&out_v2.plaintext_b64).unwrap(), luks_secret);
+        assert!(out_v2.pcrlock_used);
+    }
+
+    // (c) Simulated reboot into unpredicted v3 -> fails closed with EACCES!
+    {
+        let mut boot_v3 = open_device(&spec, Some(&state_dir)).unwrap();
+        measure_canonical_boot(&mut boot_v3, &input_v3);
+        assert_eq!(
+            boot_v3.unseal_secret(&original_v1_token.to_unseal_req(Some("luks2-var".into()))),
+            Err(Errno::EACCES)
+        );
+    }
+
+    // (d) Bless boot v2 (`prune_others: true`) -> original v1 blob STILL unseals on v2,
+    //     then simulated reboot back into v1 -> fails closed with EACCES!
+    {
+        let mut boot_v2 = open_device(&spec, Some(&state_dir)).unwrap();
+        measure_canonical_boot(&mut boot_v2, &input_v2);
+        let pruned = boot_v2
+            .update_pcrlock(&TpmPcrlockUpdateReq {
+                policy_id: "staged:os-v2.conf".into(),
+                expected_pcrs: pcrs_v2,
+                prune_others: true,
+            })
+            .unwrap();
+        assert_eq!(pruned.active_policies, vec!["staged:os-v2.conf"]);
+        assert_eq!(pruned.pruned_policies, vec!["boot-current"]);
+
+        // Original v1 blob STILL unseals on blessed v2 (zero re-sealing required!).
+        let blessed_out = boot_v2
+            .unseal_secret(&original_v1_token.to_unseal_req(Some("luks2-var".into())))
+            .unwrap();
+        assert_eq!(
+            STANDARD.decode(&blessed_out.plaintext_b64).unwrap(),
+            luks_secret
+        );
+
+        // Simulated reboot back into pruned v1 -> EACCES!
+        boot_v2.reset_sim_for_reboot().unwrap();
+        measure_canonical_boot(&mut boot_v2, &input_v1);
+        assert_eq!(
+            boot_v2.unseal_secret(&original_v1_token.to_unseal_req(Some("luks2-var".into()))),
+            Err(Errno::EACCES)
+        );
+    }
+}
+
+#[test]
+fn policy_authorize_wire_trial_session_ticket_verification_and_pcrlock_file_tamper_rejection() {
+    // 1. Trial session TPM2_PolicyAuthorize matches offline compute_policy_authorize_digest
+    //    on BOTH SHA-384 and SHA-256, and forged TPMT_TK_VERIFIED fails closed!
+    for bank in [PcrBank::Sha384, PcrBank::Sha256] {
+        let mut sim = SimTpm2Transport::new(SimTpm2Config::default()).unwrap();
+        wire::decode_startup_response(
+            &sim.transact(&wire::encode_startup(wire::TPM_SU_CLEAR).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let auth_pub = wire::build_pcrlock_authority_public(bank);
+        let auth_key = wire::decode_create_primary_response(
+            &sim.transact(&wire::encode_create_primary(wire::TPM_RH_OWNER, &auth_pub).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let approved_policy = hash_for_bank(bank, b"approved-policy-root");
+        let a_hash =
+            wire::compute_policy_authorize_a_hash(bank, &approved_policy, wire::PCRLOCK_POLICY_REF)
+                .unwrap();
+        let sig = wire::decode_sign_response(
+            &sim.transact(&wire::encode_sign(auth_key.object_handle, &a_hash).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let valid_ticket = wire::decode_verify_signature_response(
+            &sim.transact(
+                &wire::encode_verify_signature(auth_key.object_handle, &a_hash, &sig).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(valid_ticket.tag, wire::TPM_ST_VERIFIED);
+        assert_eq!(valid_ticket.hierarchy, wire::TPM_RH_OWNER);
+        assert!(!valid_ticket.digest.is_empty());
+
+        // Trial session verifies exact PolicyAuthorize digest formula.
+        let sess = wire::decode_start_auth_session_response(
+            &sim.transact(
+                &wire::encode_start_auth_session(wire::TPM_SE_TRIAL, bank, &[0x55u8; 16]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        wire::decode_policy_authorize_response(
+            &sim.transact(
+                &wire::encode_policy_authorize(
+                    sess.session_handle,
+                    &approved_policy,
+                    wire::PCRLOCK_POLICY_REF,
+                    &auth_key.name,
+                    &valid_ticket,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let trial_digest = wire::decode_policy_get_digest_response(
+            &sim.transact(&wire::encode_policy_get_digest(sess.session_handle).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let offline_digest =
+            wire::compute_policy_authorize_digest(bank, &auth_key.name, wire::PCRLOCK_POLICY_REF)
+                .unwrap();
+        assert_eq!(trial_digest, offline_digest);
+
+        // Live POLICY session MUST reject a forged TPMT_TK_VERIFIED ticket with TPM_RC_TICKET.
+        let sel = wire::PcrSelection::from_bank_and_pcrs(bank, &[PCR_UKI]).unwrap();
+        let live_sess = wire::decode_start_auth_session_response(
+            &sim.transact(
+                &wire::encode_start_auth_session(wire::TPM_SE_POLICY, bank, &[0x77u8; 16]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        wire::decode_policy_pcr_response(
+            &sim.transact(&wire::encode_policy_pcr(live_sess.session_handle, &[], &[sel]).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let live_pcr_policy = wire::decode_policy_get_digest_response(
+            &sim.transact(&wire::encode_policy_get_digest(live_sess.session_handle).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut forged_ticket = valid_ticket;
+        forged_ticket.digest[0] ^= 0xff;
+        let err = wire::decode_policy_authorize_response(
+            &sim.transact(
+                &wire::encode_policy_authorize(
+                    live_sess.session_handle,
+                    &live_pcr_policy,
+                    wire::PCRLOCK_POLICY_REF,
+                    &auth_key.name,
+                    &forged_ticket,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, WireError::TpmError(wire::TPM_RC_TICKET));
+        assert!(wire::is_policy_or_auth_failure(wire::TPM_RC_TICKET));
+    }
+
+    // 2. Offline tampering with `$STATE/tpm2-pcrlock.json` (adding an unauthorized boot PCR or
+    //    mutating signature_b64) MUST fail closed with EACCES!
+    let dir = TempTestDir::new("pcrlock-tamper");
+    let state_dir = dir.path().join("state");
+    let sim_state = dir.path().join("sim-seed.json");
+    let spec = format!("sim:{}", sim_state.display());
+
+    let sealed = {
+        let mut b = open_device(&spec, Some(&state_dir)).unwrap();
+        measure_data(&mut b, PCR_UKI, "uki", "v1", b"v1");
+        measure_data(&mut b, PCR_CMDLINE_TRUST, "cmd", "ro", b"ro");
+        measure_data(&mut b, PCR_EXTRA_SIDECARS, "ext", "none", b"none");
+        b.seal_secret(&TpmSealReq {
+            pcrs: PRE_UNLOCK_PCRS.to_vec(),
+            pre_unlock_only: true,
+            purpose: "luks2-var".into(),
+            plaintext_b64: STANDARD.encode(b"tamper-proof-secret"),
+            use_pcrlock: true,
+        })
+        .unwrap()
+    };
+
+    // Flip a bit in signature_b64 inside `$STATE/tpm2-pcrlock.json`.
+    let pcrlock_path = state_dir.join(PCRLOCK_STATE_FILENAME);
+    let mut file_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pcrlock_path).unwrap()).unwrap();
+    {
+        let sig_str = file_json["approvals"]["11,12,13"]["signature_b64"]
+            .as_str()
+            .unwrap();
+        let mut sig_bytes = STANDARD.decode(sig_str).unwrap();
+        let last = sig_bytes.len() - 1;
+        sig_bytes[last] ^= 0x01;
+        file_json["approvals"]["11,12,13"]["signature_b64"] =
+            serde_json::Value::String(STANDARD.encode(&sig_bytes));
+    }
+    fs::write(
+        &pcrlock_path,
+        serde_json::to_string_pretty(&file_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut rebooted = open_device(&spec, Some(&state_dir)).unwrap();
+    measure_data(&mut rebooted, PCR_UKI, "uki", "v1", b"v1");
+    measure_data(&mut rebooted, PCR_CMDLINE_TRUST, "cmd", "ro", b"ro");
+    measure_data(&mut rebooted, PCR_EXTRA_SIDECARS, "ext", "none", b"none");
+    assert_eq!(
+        rebooted.unseal_secret(
+            &Luks2Tpm2Token::from_seal_resp(0, &sealed).to_unseal_req(Some("luks2-var".into())),
+        ),
+        Err(Errno::EACCES)
+    );
 }

@@ -61,6 +61,231 @@ pub const SOFTWARE_VAULT_BACKEND: &str = "software-vault";
 /// LUKS2 JSON token `"type"` discriminator for systemd-compatible TPM2 tokens.
 pub const LUKS2_TPM2_TOKEN_TYPE: &str = "systemd-tpm2";
 
+const MAX_MEASURE_DESCRIPTION_BYTES: usize = 1024;
+
+// ============================================================================
+// Canonical Pre-Unlock Measured Boot Events (Zero Crypto Dependencies)
+// ============================================================================
+
+/// Canonical `<entry>.extra.d/` sidecar descriptor measured into [`PCR_EXTRA_SIDECARS`] (PCR 13).
+///
+/// Field order `(kind, name, sha384)` defines deterministic measurement ordering.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreUnlockExtraSidecar {
+    pub kind: String,
+    pub name: String,
+    pub sha384: String,
+}
+
+impl From<&crate::boot::ExtraSidecarEntry> for PreUnlockExtraSidecar {
+    fn from(entry: &crate::boot::ExtraSidecarEntry) -> Self {
+        Self {
+            kind: entry.kind.clone(),
+            name: entry.name.clone(),
+            sha384: entry.sha384.clone(),
+        }
+    }
+}
+
+/// Canonical Stage 1 early `confext` descriptor measured into [`PCR_EXTRA_SIDECARS`] (PCR 13)
+/// strictly before `/var` LUKS2 unlock.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreUnlockStage1Confext {
+    pub name: String,
+    pub version: String,
+    pub root_digest_sha384: String,
+}
+
+impl From<&crate::ext_ctl::ActiveExtInfo> for PreUnlockStage1Confext {
+    fn from(info: &crate::ext_ctl::ActiveExtInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            version: info.version.clone(),
+            root_digest_sha384: info.root_digest_sha384.clone(),
+        }
+    }
+}
+
+/// Complete canonical inputs measured into pre-unlock PCRs 11, 12, and 13 strictly BEFORE
+/// `early_init` unlocks or mounts `/var`.
+///
+/// Shared between live boot measurement (`os-native`) and next-boot `pcrlock` prediction
+/// (`systemd-sysupdate`) so actual and predicted PCR digests are guaranteed identical.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreUnlockMeasurementInput {
+    /// PCR 11: Stage 0 UKI / kernel SHA-384 digest.
+    pub uki_sha384: String,
+    /// PCR 11: Release manifest identifier.
+    pub release_id: String,
+    /// PCR 11: Verified `initramfs` SHA-384 digest.
+    pub initramfs_sha384: String,
+    /// PCR 12: Locked effective kernel command line (`locked_policy.effective_cmdline`).
+    pub effective_cmdline: String,
+    /// PCR 12: Security anchor digest (`security_state.committed_trust_sha384`), or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_trust_sha384: Option<String>,
+    /// PCR 13: `<entry>.extra.d/` sidecars (sorted deterministically by `(kind, name, sha384)`).
+    #[serde(default)]
+    pub extra_sidecars: Vec<PreUnlockExtraSidecar>,
+    /// PCR 13: Optional Stage 1 early `confext` layers (sorted deterministically by
+    /// `(name, version, root_digest_sha384)`).
+    #[serde(default)]
+    pub stage1_early_confexts: Vec<PreUnlockStage1Confext>,
+}
+
+/// Single canonical pre-unlock measured-boot event emitted by
+/// [`build_pre_unlock_measurement_events`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreUnlockMeasurementEvent {
+    pub pcr: u8,
+    pub event_type: String,
+    pub description: String,
+    pub payload: Vec<u8>,
+}
+
+impl PreUnlockMeasurementEvent {
+    /// Convert this canonical measurement event into a validated [`TpmMeasureReq`] carrying
+    /// base64-encoded raw `payload` bytes and a control-char-sanitized `description`.
+    pub fn to_measure_req(&self) -> TpmMeasureReq {
+        TpmMeasureReq {
+            pcr: self.pcr,
+            event_type: self.event_type.clone(),
+            description: sanitize_measure_description(&self.description),
+            digest_hex: None,
+            data_b64: Some(STANDARD.encode(&self.payload)),
+        }
+    }
+}
+
+fn sanitize_measure_description(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_MEASURE_DESCRIPTION_BYTES));
+    for ch in raw.chars() {
+        let safe = if ch == '\0' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if cleaned.len() + safe.len_utf8() > MAX_MEASURE_DESCRIPTION_BYTES {
+            break;
+        }
+        cleaned.push(safe);
+    }
+    cleaned
+}
+
+/// Build the single canonical [`PreUnlockMeasurementEvent`] for one Stage 1 early `confext`
+/// measured into [`PCR_EXTRA_SIDECARS`] (PCR 13).
+pub fn build_stage1_early_confext_event(ext: &PreUnlockStage1Confext) -> PreUnlockMeasurementEvent {
+    PreUnlockMeasurementEvent {
+        pcr: PCR_EXTRA_SIDECARS,
+        event_type: "stage1-early-confext".to_owned(),
+        description: format!(
+            "stage1 early confext {}@{} sha384={}",
+            ext.name, ext.version, ext.root_digest_sha384
+        ),
+        payload: format!(
+            "os.measure.v1:pcr13:early-confext:{}:{}:{}",
+            ext.name, ext.version, ext.root_digest_sha384
+        )
+        .into_bytes(),
+    }
+}
+
+/// Build the exact canonical ordered list of pre-unlock [`PreUnlockMeasurementEvent`] entries
+/// for PCRs 11, 12, and 13 using domain-separated `"os.measure.v1:..."` payloads.
+///
+/// Both live measured boot (`os-native`) and next-boot `pcrlock` prediction (`systemd-sysupdate`)
+/// MUST consume this function so predicted PCR digests match actual booted PCRs bit-for-bit.
+pub fn build_pre_unlock_measurement_events(
+    input: &PreUnlockMeasurementInput,
+) -> Vec<PreUnlockMeasurementEvent> {
+    let mut events = Vec::with_capacity(
+        6 + input.extra_sidecars.len() + input.stage1_early_confexts.len(),
+    );
+
+    // PCR 11 (`PCR_UKI`): Stage 0 UKI digest, release manifest ID, initramfs SHA-384.
+    events.push(PreUnlockMeasurementEvent {
+        pcr: PCR_UKI,
+        event_type: "uki".to_owned(),
+        description: format!("stage0 uki sha384={}", input.uki_sha384),
+        payload: format!("os.measure.v1:pcr11:uki:{}", input.uki_sha384).into_bytes(),
+    });
+    events.push(PreUnlockMeasurementEvent {
+        pcr: PCR_UKI,
+        event_type: "release-manifest".to_owned(),
+        description: format!("release manifest id={}", input.release_id),
+        payload: format!("os.measure.v1:pcr11:release:{}", input.release_id).into_bytes(),
+    });
+    events.push(PreUnlockMeasurementEvent {
+        pcr: PCR_UKI,
+        event_type: "initramfs".to_owned(),
+        description: format!("initramfs sha384={}", input.initramfs_sha384),
+        payload: format!("os.measure.v1:pcr11:initramfs:{}", input.initramfs_sha384).into_bytes(),
+    });
+
+    // PCR 12 (`PCR_CMDLINE_TRUST`): locked effective cmdline + security trust anchor.
+    events.push(PreUnlockMeasurementEvent {
+        pcr: PCR_CMDLINE_TRUST,
+        event_type: "cmdline".to_owned(),
+        description: format!("effective cmdline={}", input.effective_cmdline),
+        payload: format!("os.measure.v1:pcr12:cmdline:{}", input.effective_cmdline).into_bytes(),
+    });
+    let anchor = input
+        .committed_trust_sha384
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    events.push(PreUnlockMeasurementEvent {
+        pcr: PCR_CMDLINE_TRUST,
+        event_type: "trust-anchor".to_owned(),
+        description: format!("security trust anchor committed_trust_sha384={anchor}"),
+        payload: format!("os.measure.v1:pcr12:trust-anchor:{anchor}").into_bytes(),
+    });
+
+    // PCR 13 (`PCR_EXTRA_SIDECARS`): sorted `<entry>.extra.d/` sidecars + Stage 1 early confexts.
+    let mut sorted_sidecars = input.extra_sidecars.clone();
+    sorted_sidecars.sort_by(|a, b| {
+        (a.kind.as_str(), a.name.as_str(), a.sha384.as_str())
+            .cmp(&(b.kind.as_str(), b.name.as_str(), b.sha384.as_str()))
+    });
+    if sorted_sidecars.is_empty() {
+        events.push(PreUnlockMeasurementEvent {
+            pcr: PCR_EXTRA_SIDECARS,
+            event_type: "extra-sidecars-none".to_owned(),
+            description: "stage0 extra.d sidecars=none".to_owned(),
+            payload: b"os.measure.v1:pcr13:extra-sidecars:none".to_vec(),
+        });
+    } else {
+        for sidecar in &sorted_sidecars {
+            events.push(PreUnlockMeasurementEvent {
+                pcr: PCR_EXTRA_SIDECARS,
+                event_type: "extra-sidecar".to_owned(),
+                description: format!(
+                    "stage0 extra.d sidecar {}/{} sha384={}",
+                    sidecar.kind, sidecar.name, sidecar.sha384
+                ),
+                payload: format!(
+                    "os.measure.v1:pcr13:extra-sidecar:{}:{}:{}",
+                    sidecar.kind, sidecar.name, sidecar.sha384
+                )
+                .into_bytes(),
+            });
+        }
+    }
+
+    let mut sorted_confexts = input.stage1_early_confexts.clone();
+    sorted_confexts.sort();
+    for confext in &sorted_confexts {
+        events.push(build_stage1_early_confext_event(confext));
+    }
+
+    events
+}
+
 /// Returns `true` if `request` is a defined `/dev/tpm-ctl` ioctl command code.
 pub const fn is_tpm_ctl_ioctl(request: u32) -> bool {
     matches!(
@@ -1038,5 +1263,165 @@ mod tests {
         let dbg = format!("{unseal_resp:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("dG9wLXNlY3JldC1rZXk"));
+    }
+
+    #[test]
+    fn canonical_pre_unlock_measurement_events_prefixes_and_deterministic_ordering() {
+        // 1. Minimal input with absent trust anchor & empty sidecars.
+        let minimal = PreUnlockMeasurementInput {
+            uki_sha384: "aa".repeat(48),
+            release_id: "rel-2026-01".into(),
+            initramfs_sha384: "bb".repeat(48),
+            effective_cmdline: "ro root=cowfs:var-vol quiet".into(),
+            committed_trust_sha384: None,
+            extra_sidecars: Vec::new(),
+            stage1_early_confexts: Vec::new(),
+        };
+        let evs = build_pre_unlock_measurement_events(&minimal);
+        assert_eq!(evs.len(), 6);
+        assert_eq!(evs[0].pcr, PCR_UKI);
+        assert_eq!(evs[0].event_type, "uki");
+        assert_eq!(
+            evs[0].payload,
+            format!("os.measure.v1:pcr11:uki:{}", "aa".repeat(48)).into_bytes()
+        );
+        assert_eq!(evs[1].pcr, PCR_UKI);
+        assert_eq!(evs[1].event_type, "release-manifest");
+        assert_eq!(evs[1].payload, b"os.measure.v1:pcr11:release:rel-2026-01");
+        assert_eq!(evs[2].pcr, PCR_UKI);
+        assert_eq!(evs[2].event_type, "initramfs");
+        assert_eq!(
+            evs[2].payload,
+            format!("os.measure.v1:pcr11:initramfs:{}", "bb".repeat(48)).into_bytes()
+        );
+        assert_eq!(evs[3].pcr, PCR_CMDLINE_TRUST);
+        assert_eq!(evs[3].event_type, "cmdline");
+        assert_eq!(
+            evs[3].payload,
+            b"os.measure.v1:pcr12:cmdline:ro root=cowfs:var-vol quiet"
+        );
+        assert_eq!(evs[4].pcr, PCR_CMDLINE_TRUST);
+        assert_eq!(evs[4].event_type, "trust-anchor");
+        assert_eq!(evs[4].payload, b"os.measure.v1:pcr12:trust-anchor:none");
+        assert_eq!(evs[5].pcr, PCR_EXTRA_SIDECARS);
+        assert_eq!(evs[5].event_type, "extra-sidecars-none");
+        assert_eq!(evs[5].payload, b"os.measure.v1:pcr13:extra-sidecars:none");
+
+        for ev in &evs {
+            assert!(ev.to_measure_req().validate().is_ok());
+        }
+
+        // 2. Unsorted sidecars & Stage 1 early confexts sort deterministically by (kind, name, sha384)
+        //    and (name, version, root_digest_sha384), independent of input order.
+        let s_cred = PreUnlockExtraSidecar {
+            kind: "credential".into(),
+            name: "10-key.cred".into(),
+            sha384: "11".repeat(48),
+        };
+        let s_conf_b = PreUnlockExtraSidecar {
+            kind: "confext".into(),
+            name: "20-beta.raw".into(),
+            sha384: "22".repeat(48),
+        };
+        let s_conf_a = PreUnlockExtraSidecar {
+            kind: "confext".into(),
+            name: "10-alpha.raw".into(),
+            sha384: "33".repeat(48),
+        };
+        let c_b = PreUnlockStage1Confext {
+            name: "net-base".into(),
+            version: "2.0".into(),
+            root_digest_sha384: "44".repeat(48),
+        };
+        let c_a = PreUnlockStage1Confext {
+            name: "audit-early".into(),
+            version: "1.0".into(),
+            root_digest_sha384: "55".repeat(48),
+        };
+
+        let input_order_1 = PreUnlockMeasurementInput {
+            committed_trust_sha384: Some("cc".repeat(48)),
+            extra_sidecars: vec![s_cred.clone(), s_conf_b.clone(), s_conf_a.clone()],
+            stage1_early_confexts: vec![c_b.clone(), c_a.clone()],
+            ..minimal.clone()
+        };
+        let input_order_2 = PreUnlockMeasurementInput {
+            committed_trust_sha384: Some("cc".repeat(48)),
+            extra_sidecars: vec![s_conf_a, s_cred, s_conf_b],
+            stage1_early_confexts: vec![c_a, c_b],
+            ..minimal
+        };
+
+        let evs1 = build_pre_unlock_measurement_events(&input_order_1);
+        let evs2 = build_pre_unlock_measurement_events(&input_order_2);
+        assert_eq!(evs1, evs2);
+        assert_eq!(evs1.len(), 10);
+        assert_eq!(
+            evs1[4].payload,
+            format!("os.measure.v1:pcr12:trust-anchor:{}", "cc".repeat(48)).into_bytes()
+        );
+        // Sorted order: (confext, 10-alpha.raw), (confext, 20-beta.raw), (credential, 10-key.cred).
+        assert_eq!(
+            evs1[5].payload,
+            format!(
+                "os.measure.v1:pcr13:extra-sidecar:confext:10-alpha.raw:{}",
+                "33".repeat(48)
+            )
+            .into_bytes()
+        );
+        assert_eq!(
+            evs1[6].payload,
+            format!(
+                "os.measure.v1:pcr13:extra-sidecar:confext:20-beta.raw:{}",
+                "22".repeat(48)
+            )
+            .into_bytes()
+        );
+        assert_eq!(
+            evs1[7].payload,
+            format!(
+                "os.measure.v1:pcr13:extra-sidecar:credential:10-key.cred:{}",
+                "11".repeat(48)
+            )
+            .into_bytes()
+        );
+        assert_eq!(
+            evs1[8].payload,
+            format!(
+                "os.measure.v1:pcr13:early-confext:audit-early:1.0:{}",
+                "55".repeat(48)
+            )
+            .into_bytes()
+        );
+        assert_eq!(
+            evs1[9].payload,
+            format!(
+                "os.measure.v1:pcr13:early-confext:net-base:2.0:{}",
+                "44".repeat(48)
+            )
+            .into_bytes()
+        );
+
+        // Conversion from ExtraSidecarEntry preserves exact fields and control-char sanitization works.
+        let boot_entry = crate::boot::ExtraSidecarEntry {
+            name: "10-alpha.raw".into(),
+            kind: "confext".into(),
+            sha384: "33".repeat(48),
+            path: "loader/entries/os-v1.extra.d/10-alpha.raw".into(),
+        };
+        let converted = PreUnlockExtraSidecar::from(&boot_entry);
+        assert_eq!(converted.kind, "confext");
+        assert_eq!(converted.name, "10-alpha.raw");
+        assert_eq!(converted.sha384, "33".repeat(48));
+
+        let with_ctrl = PreUnlockMeasurementEvent {
+            pcr: PCR_CMDLINE_TRUST,
+            event_type: "cmdline".into(),
+            description: "line1\nline2\0tab\t".into(),
+            payload: b"os.measure.v1:pcr12:cmdline:x".to_vec(),
+        };
+        let req = with_ctrl.to_measure_req();
+        assert!(req.validate().is_ok());
+        assert_eq!(req.description, "line1 line2 tab ");
     }
 }

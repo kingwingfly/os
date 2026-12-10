@@ -13,15 +13,16 @@ use crate::wire::{
     TPM_GENERATED_VALUE, TPM_PCR_COUNT, TPM_PCR_SELECT_BYTES, TPM_RC_ATTRIBUTES,
     TPM_RC_COMMAND_CODE, TPM_RC_COMMAND_SIZE, TPM_RC_FAILURE, TPM_RC_HANDLE, TPM_RC_HASH,
     TPM_RC_INTEGRITY, TPM_RC_POLICY_FAIL, TPM_RC_SIGNATURE, TPM_RC_SIZE, TPM_RC_SUCCESS,
-    TPM_RC_VALUE, TPM_RH_ENDORSEMENT, TPM_RH_NULL, TPM_RH_OWNER, TPM_RS_PW, TPM_SE_HMAC,
-    TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_ATTEST_QUOTE, TPM_ST_CREATION, TPM_ST_NO_SESSIONS,
-    TPM_ST_SESSIONS, TPM_ST_VERIFIED, TPM_SU_CLEAR, TPM_SU_STATE, TPM2_CC_CREATE,
-    TPM2_CC_CREATE_PRIMARY, TPM2_CC_FLUSH_CONTEXT, TPM2_CC_GET_CAPABILITY, TPM2_CC_LOAD,
-    TPM2_CC_PCR_EXTEND, TPM2_CC_PCR_READ, TPM2_CC_POLICY_GET_DIGEST, TPM2_CC_POLICY_OR,
-    TPM2_CC_POLICY_PCR, TPM2_CC_QUOTE, TPM2_CC_START_AUTH_SESSION, TPM2_CC_STARTUP,
-    TPM2_CC_UNSEAL, TPM2_CC_VERIFY_SIGNATURE, TPMA_OBJECT_DECRYPT, TPMA_OBJECT_RESTRICTED,
-    TPMA_OBJECT_SIGN_ENCRYPT, TPMA_OBJECT_USERWITHAUTH, TpmClockInfo, TpmSignature, WireReader,
-    WireWriter,
+    TPM_RC_TICKET, TPM_RC_VALUE, TPM_RH_ENDORSEMENT, TPM_RH_NULL, TPM_RH_OWNER, TPM_RS_PW,
+    TPM_SE_HMAC, TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_ATTEST_QUOTE, TPM_ST_CREATION,
+    TPM_ST_HASHCHECK, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS, TPM_ST_VERIFIED, TPM_SU_CLEAR,
+    TPM_SU_STATE, TPM2_CC_CREATE, TPM2_CC_CREATE_PRIMARY, TPM2_CC_FLUSH_CONTEXT,
+    TPM2_CC_GET_CAPABILITY, TPM2_CC_LOAD, TPM2_CC_PCR_EXTEND, TPM2_CC_PCR_READ,
+    TPM2_CC_POLICY_AUTHORIZE, TPM2_CC_POLICY_GET_DIGEST, TPM2_CC_POLICY_OR, TPM2_CC_POLICY_PCR,
+    TPM2_CC_QUOTE, TPM2_CC_SIGN, TPM2_CC_START_AUTH_SESSION, TPM2_CC_STARTUP, TPM2_CC_UNSEAL,
+    TPM2_CC_VERIFY_SIGNATURE, TPMA_OBJECT_DECRYPT, TPMA_OBJECT_RESTRICTED,
+    TPMA_OBJECT_SIGN_ENCRYPT, TPMA_OBJECT_USERWITHAUTH, TpmClockInfo, TpmSignature,
+    VerifiedTicket, WireReader, WireWriter,
 };
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit as AesKeyInit, Nonce};
@@ -85,6 +86,7 @@ struct SimPersistentStateFile {
 }
 
 struct LoadedObject {
+    hierarchy: u32,
     parsed: ParsedPublicArea,
     name: Vec<u8>,
     secret: Zeroizing<Vec<u8>>,
@@ -280,12 +282,14 @@ impl SimTpm2Transport {
             TPM2_CC_START_AUTH_SESSION => self.handle_start_auth_session(hdr.tag, &mut r),
             TPM2_CC_POLICY_PCR => self.handle_policy_pcr(hdr.tag, &mut r),
             TPM2_CC_POLICY_OR => self.handle_policy_or(hdr.tag, &mut r),
+            TPM2_CC_POLICY_AUTHORIZE => self.handle_policy_authorize(hdr.tag, &mut r),
             TPM2_CC_POLICY_GET_DIGEST => self.handle_policy_get_digest(hdr.tag, &mut r),
             TPM2_CC_CREATE_PRIMARY => self.handle_create_primary(hdr.tag, &mut r),
             TPM2_CC_CREATE => self.handle_create(hdr.tag, &mut r),
             TPM2_CC_LOAD => self.handle_load(hdr.tag, &mut r),
             TPM2_CC_UNSEAL => self.handle_unseal(hdr.tag, &mut r),
             TPM2_CC_QUOTE => self.handle_quote(hdr.tag, &mut r),
+            TPM2_CC_SIGN => self.handle_sign(hdr.tag, &mut r),
             TPM2_CC_VERIFY_SIGNATURE => self.handle_verify_signature(hdr.tag, &mut r),
             TPM2_CC_FLUSH_CONTEXT => self.handle_flush_context(hdr.tag, &mut r),
             _ => Err(TPM_RC_COMMAND_CODE),
@@ -573,6 +577,109 @@ impl SimTpm2Transport {
             .map_err(|_| TPM_RC_FAILURE)
     }
 
+    fn compute_verified_ticket(
+        &self,
+        hierarchy: u32,
+        digest: &[u8],
+        key_sign: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        let (seed, tag): (&[u8; SIM_SEED_LEN], &[u8]) = match hierarchy {
+            TPM_RH_OWNER => (&self.storage_seed, b"owner"),
+            TPM_RH_ENDORSEMENT => (&self.endorsement_seed, b"endorsement"),
+            _ => return Err(TPM_RC_TICKET),
+        };
+        let hk = Hkdf::<Sha384>::new(Some(tag), seed.as_slice());
+        let mut proof_key = Zeroizing::new([0u8; 48]);
+        hk.expand(b"os-tpm2-sim-ticket-proof-v1", &mut *proof_key)
+            .map_err(|_| TPM_RC_FAILURE)?;
+
+        let mut msg = Vec::with_capacity(2 + 2 + digest.len() + 2 + key_sign.len());
+        msg.extend_from_slice(&TPM_ST_VERIFIED.to_be_bytes());
+        msg.extend_from_slice(
+            &u16::try_from(digest.len())
+                .map_err(|_| TPM_RC_SIZE)?
+                .to_be_bytes(),
+        );
+        msg.extend_from_slice(digest);
+        msg.extend_from_slice(
+            &u16::try_from(key_sign.len())
+                .map_err(|_| TPM_RC_SIZE)?
+                .to_be_bytes(),
+        );
+        msg.extend_from_slice(key_sign);
+        compute_hmac(PcrBank::Sha384, proof_key.as_slice(), &msg)
+    }
+
+    fn handle_policy_authorize(
+        &mut self,
+        tag: u16,
+        r: &mut WireReader<'_>,
+    ) -> Result<Vec<u8>, u32> {
+        if tag != TPM_ST_NO_SESSIONS {
+            return Err(TPM_RC_VALUE);
+        }
+        let session_handle = r.read_u32().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+        let approved_policy = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?.to_vec();
+        let policy_ref = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?.to_vec();
+        let key_sign = r.read_tpm2b(128).map_err(|_| TPM_RC_SIZE)?.to_vec();
+        let check_ticket = VerifiedTicket::read_from(r).map_err(|_| TPM_RC_TICKET)?;
+        r.ensure_eof().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+
+        if key_sign.is_empty() {
+            return Err(TPM_RC_SIZE);
+        }
+
+        let (session_type, auth_hash, current_policy_digest) = {
+            let sess = self.sessions.get(&session_handle).ok_or(TPM_RC_HANDLE)?;
+            (sess.session_type, sess.auth_hash, sess.policy_digest.clone())
+        };
+        if session_type != TPM_SE_POLICY && session_type != TPM_SE_TRIAL {
+            return Err(TPM_RC_HANDLE);
+        }
+        if approved_policy.len() != auth_hash.digest_len() {
+            return Err(TPM_RC_SIZE);
+        }
+
+        if session_type == TPM_SE_POLICY {
+            // 1. Current session policy digest MUST match the approvedPolicy being authorized.
+            if current_policy_digest.len() != approved_policy.len()
+                || !bool::from(
+                    current_policy_digest
+                        .as_slice()
+                        .ct_eq(approved_policy.as_slice()),
+                )
+            {
+                return Err(TPM_RC_VALUE);
+            }
+            // 2. Verify checkTicket authenticates aHash = H(approvedPolicy || policyRef) under keySign.
+            let a_hash =
+                wire::compute_policy_authorize_a_hash(auth_hash, &approved_policy, &policy_ref)
+                    .map_err(|_| TPM_RC_SIZE)?;
+            let expected_ticket =
+                self.compute_verified_ticket(check_ticket.hierarchy, &a_hash, &key_sign)?;
+            if check_ticket.digest.len() != expected_ticket.len()
+                || !bool::from(
+                    check_ticket
+                        .digest
+                        .as_slice()
+                        .ct_eq(expected_ticket.as_slice()),
+                )
+            {
+                return Err(TPM_RC_TICKET);
+            }
+        }
+
+        let next_digest =
+            wire::compute_policy_authorize_digest(auth_hash, &key_sign, &policy_ref)
+                .map_err(|_| TPM_RC_FAILURE)?;
+        let sess = self.sessions.get_mut(&session_handle).ok_or(TPM_RC_HANDLE)?;
+        sess.policy_digest = next_digest;
+
+        WireWriter::with_header_placeholder()
+            .finish_packet(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS)
+            .map_err(|_| TPM_RC_FAILURE)
+    }
+
     fn handle_policy_get_digest(&self, tag: u16, r: &mut WireReader<'_>) -> Result<Vec<u8>, u32> {
         if tag != TPM_ST_NO_SESSIONS {
             return Err(TPM_RC_VALUE);
@@ -637,6 +744,7 @@ impl SimTpm2Transport {
         self.objects.insert(
             obj_handle,
             LoadedObject {
+                hierarchy: primary_handle,
                 parsed: parsed_out,
                 name: name.clone(),
                 secret: primary_secret,
@@ -783,12 +891,14 @@ impl SimTpm2Transport {
                 .map_err(|_| TPM_RC_INTEGRITY)?,
         );
 
+        let parent_hierarchy = parent.hierarchy;
         let name = wire::compute_object_name(parsed_pub.name_alg, &in_public)
             .map_err(|_| TPM_RC_FAILURE)?;
         let obj_handle = self.alloc_object_handle()?;
         self.objects.insert(
             obj_handle,
             LoadedObject {
+                hierarchy: parent_hierarchy,
                 parsed: parsed_pub,
                 name: name.clone(),
                 secret,
@@ -951,6 +1061,65 @@ impl SimTpm2Transport {
             .map_err(|_| TPM_RC_FAILURE)
     }
 
+    fn handle_sign(&self, tag: u16, r: &mut WireReader<'_>) -> Result<Vec<u8>, u32> {
+        if tag != TPM_ST_SESSIONS {
+            return Err(TPM_RC_VALUE);
+        }
+        let key_handle = r.read_u32().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+        let _auths = AuthCommand::read_area(r).map_err(|_| TPM_RC_SIZE)?;
+        let digest = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?;
+        let in_scheme = r.read_u16().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+        let in_scheme_hash = match in_scheme {
+            TPM_ALG_NULL => None,
+            TPM_ALG_HMAC => Some(r.read_u16().map_err(|_| TPM_RC_COMMAND_SIZE)?),
+            _ => return Err(TPM_RC_VALUE),
+        };
+        let val_tag = r.read_u16().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+        let _val_hierarchy = r.read_u32().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+        let _val_digest = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?;
+        r.ensure_eof().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+        if val_tag != TPM_ST_HASHCHECK {
+            return Err(TPM_RC_TICKET);
+        }
+
+        let key_obj = self.objects.get(&key_handle).ok_or(TPM_RC_HANDLE)?;
+        if key_obj.parsed.obj_type != TPM_ALG_KEYEDHASH
+            || (key_obj.parsed.object_attributes & TPMA_OBJECT_SIGN_ENCRYPT) == 0
+            || (key_obj.parsed.object_attributes & TPMA_OBJECT_RESTRICTED) != 0
+            || key_obj.parsed.scheme_alg != TPM_ALG_HMAC
+        {
+            return Err(TPM_RC_ATTRIBUTES);
+        }
+        let sign_bank = wire::pcr_bank_from_alg(key_obj.parsed.name_alg).ok_or(TPM_RC_HASH)?;
+        if let Some(req_hash) = in_scheme_hash
+            && req_hash != sign_bank.tpm_alg_id()
+        {
+            return Err(TPM_RC_VALUE);
+        }
+        if digest.len() != sign_bank.digest_len() {
+            return Err(TPM_RC_SIZE);
+        }
+
+        let hmac_digest = compute_hmac(sign_bank, &key_obj.secret, digest)?;
+        let signature = TpmSignature::Hmac {
+            hash_alg: sign_bank.tpm_alg_id(),
+            digest: hmac_digest,
+        };
+
+        let mut params = WireWriter::new();
+        signature
+            .write_to(&mut params)
+            .map_err(|_| TPM_RC_FAILURE)?;
+        let param_bytes = params.finish_raw();
+
+        let mut w = WireWriter::with_header_placeholder();
+        w.write_u32(param_bytes.len() as u32);
+        w.write_bytes(&param_bytes);
+        wire::write_empty_auth_response(&mut w);
+        w.finish_packet(TPM_ST_SESSIONS, TPM_RC_SUCCESS)
+            .map_err(|_| TPM_RC_FAILURE)
+    }
+
     fn handle_verify_signature(&self, tag: u16, r: &mut WireReader<'_>) -> Result<Vec<u8>, u32> {
         if tag != TPM_ST_NO_SESSIONS {
             return Err(TPM_RC_VALUE);
@@ -961,6 +1130,12 @@ impl SimTpm2Transport {
         r.ensure_eof().map_err(|_| TPM_RC_COMMAND_SIZE)?;
 
         let key_obj = self.objects.get(&key_handle).ok_or(TPM_RC_HANDLE)?;
+        if key_obj.parsed.obj_type != TPM_ALG_KEYEDHASH
+            || (key_obj.parsed.object_attributes & TPMA_OBJECT_SIGN_ENCRYPT) == 0
+            || key_obj.parsed.scheme_alg != TPM_ALG_HMAC
+        {
+            return Err(TPM_RC_ATTRIBUTES);
+        }
         let sign_bank = wire::pcr_bank_from_alg(key_obj.parsed.name_alg).ok_or(TPM_RC_HASH)?;
         if digest.len() != sign_bank.digest_len() {
             return Err(TPM_RC_SIZE);
@@ -983,10 +1158,21 @@ impl SimTpm2Transport {
             return Err(TPM_RC_SIGNATURE);
         }
 
+        let ticket = match key_obj.hierarchy {
+            TPM_RH_OWNER | TPM_RH_ENDORSEMENT => VerifiedTicket {
+                tag: TPM_ST_VERIFIED,
+                hierarchy: key_obj.hierarchy,
+                digest: self.compute_verified_ticket(key_obj.hierarchy, digest, &key_obj.name)?,
+            },
+            _ => VerifiedTicket {
+                tag: TPM_ST_VERIFIED,
+                hierarchy: TPM_RH_NULL,
+                digest: Vec::new(),
+            },
+        };
+
         let mut w = WireWriter::with_header_placeholder();
-        w.write_u16(TPM_ST_VERIFIED);
-        w.write_u32(TPM_RH_NULL);
-        w.write_u16(0); // ticket digest
+        ticket.write_to(&mut w).map_err(|_| TPM_RC_FAILURE)?;
         w.finish_packet(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS)
             .map_err(|_| TPM_RC_FAILURE)
     }
