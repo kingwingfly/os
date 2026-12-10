@@ -1411,10 +1411,35 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     ))?;
     ensure_eq(old_pw_switch, json!(false), "old rotated passphrase must be rejected")?;
 
+    let prev_term_sid = page
+        .evaluate(r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.surfaceId || ''"#)?
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let prev_files_sid = page
+        .evaluate(r#"document.querySelector('.surface[data-app-id="files"]')?.dataset.surfaceId || ''"#)?
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     page.evaluate_async(&format!(
         "window.osDesktop.switchLocalUser('alice', {})",
         json!(alice_pass_v2)
     ))?;
+    // Wait for `gui-session-rebind` to finish relaunching alice's Terminal and Files surfaces so
+    // neither dying root surfaces nor late Files mapping steal focus during `run_terminal`.
+    page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            r#"(() => {{
+                const t = document.querySelector('.surface[data-app-id="terminal"]')?.dataset.surfaceId || '';
+                const f = document.querySelector('.surface[data-app-id="files"]')?.dataset.surfaceId || '';
+                return Boolean(t && f && t !== {} && f !== {});
+            }})()"#,
+            json!(prev_term_sid),
+            json!(prev_files_sid),
+        ),
+    )?;
     wait_for_desktop_ready(page)?;
 
     let session_uid = exec_cmd_ok(page, &["id", "-u"], ExecOpts::default())?.stdout;
@@ -1466,6 +1491,12 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
         ),
     )?;
 
+    page.evaluate("window.osDesktop?.focusApp?.('terminal')")?;
+    page.wait_for(
+        READY,
+        POLL,
+        r#"document.querySelector('.surface[data-app-id="terminal"]')?.dataset.obscured !== 'true'"#,
+    )?;
     run_terminal(page, "id -u > /home/alice/gui-term-uid.txt", true)?;
     let gui_term_uid =
         exec_cmd_ok(page, &["cat", "/home/alice/gui-term-uid.txt"], ExecOpts::default())?.stdout;
