@@ -1501,7 +1501,57 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             != 0,
         format!("H11: prior alice desktop-shell PID {alice_shell_pid} must be stopped after switching to root"),
     )?;
-    exec_cmd_ok(page, &["homectl", "deactivate", "alice", "--json"], sudo.clone())?;
+    // Stop alice's background per-user service manager (`user-session@60001.service`:
+    // `init --user`, `mountd`, `exportd`) before deactivating her LUKS2 home so
+    // `homed_bridge` sees zero live processes owned by uid 60001.
+    exec_cmd_ok(
+        page,
+        &["service", "stop", "user-session@60001.service"],
+        sudo.clone(),
+    )?;
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let st = parse_json(
+            &exec_cmd_ok(
+                page,
+                &["service", "--json", "status", "user-session@60001.service"],
+                sudo.clone(),
+            )?
+            .stdout,
+            "user-session@60001.service status after stop",
+        )?;
+        let state = st["unit"]["state"]
+            .as_str()
+            .or_else(|| st["state"].as_str())
+            .unwrap_or("");
+        let pid = st["unit"]["pid"]
+            .as_u64()
+            .or_else(|| st["pid"].as_u64())
+            .filter(|&p| p > 0);
+        if matches!(state, "inactive" | "stopped" | "dead") && pid.is_none() {
+            break;
+        }
+        if std::time::Instant::now() >= stop_deadline {
+            return Err(fail(format!(
+                "timed out waiting for user-session@60001.service to stop before homectl deactivate: {st}"
+            )));
+        }
+        std::thread::sleep(POLL);
+    }
+    let deact_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let res = exec_cmd(page, &["homectl", "deactivate", "alice", "--json"], sudo.clone())?;
+        if res.status == 0 {
+            break;
+        }
+        if !res.stderr.contains("EBUSY") || std::time::Instant::now() >= deact_deadline {
+            return Err(fail(format!(
+                "homectl deactivate alice --json failed (status={}): stdout={:?} stderr={:?}",
+                res.status, res.stdout, res.stderr
+            )));
+        }
+        std::thread::sleep(POLL);
+    }
     exec_cmd_ok(
         page,
         &[
