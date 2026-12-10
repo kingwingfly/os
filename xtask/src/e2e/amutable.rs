@@ -1027,7 +1027,6 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
              mkdir -p /tmp/p4var-mnt/lib/extensions /tmp/p4var-mnt/lib/confexts /tmp/p4var-mnt/lib/os/services /tmp/p4var-mnt/tmp /tmp/p4var-mnt/log /tmp/p4var-mnt/cache && \
              chmod 1777 /tmp/p4var-mnt/tmp && \
              printf 'stage1-extra-var-unlocked\\n' > /tmp/p4var-mnt/p4-encrypted-var-marker && \
-             sync && \
              umount /tmp/p4var-mnt && \
              cryptsetup close p4var",
         ],
@@ -1186,7 +1185,7 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             "--uid",
             "60010",
             "--image-size-mib",
-            "2",
+            "8",
             "--signer-key",
             "/var/tmp/p4-homed-untrusted.key",
             "--password-stdin",
@@ -1217,7 +1216,7 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
                 "--uid",
                 "60011",
                 "--image-size-mib",
-                "2",
+                "8",
                 "--signer-key",
                 "/var/tmp/p4-homed-trusted.key",
                 "--password-stdin",
@@ -1248,7 +1247,7 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             "--uid",
             "60001",
             "--image-size-mib",
-            "2",
+            "8",
             "--signer-key",
             "/var/tmp/p4-homed-trusted.key",
             "--password-stdin",
@@ -1278,7 +1277,7 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             "--uid",
             "60001",
             "--image-size-mib",
-            "2",
+            "8",
             "--signer-key",
             "/var/tmp/p4-homed-trusted.key",
             "--password-stdin",
@@ -1646,7 +1645,6 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
             "mkdir -p /tmp/p4-dps-mnt && \
              mount -t cowfs volume:p4-dps-home /tmp/p4-dps-mnt && \
              printf 'dps-auto-discovered-home\\n' > /tmp/p4-dps-mnt/p4-dps-marker.txt && \
-             sync && \
              umount /tmp/p4-dps-mnt",
         ],
         sudo.clone(),
@@ -1699,7 +1697,6 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
              mount -t cowfs volume:p4-legacy-p3-root /tmp/p4-legacy-mnt && \
              mkdir -p /tmp/p4-legacy-mnt/etc && \
              printf 'root:x:0:0:root:/root:/bin/sh\\nuser:x:1000:1000:User:/home/user:/bin/sh\\n' > /tmp/p4-legacy-mnt/etc/passwd && \
-             sync && \
              umount /tmp/p4-legacy-mnt",
         ],
         sudo.clone(),
