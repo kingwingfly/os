@@ -7205,6 +7205,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_str()
         .ok_or_else(|| fail(format!("missing decoy pin id: {pin_body}")))?
         .to_owned();
+    frame_wait_enabled(&sframe, "[data-catalog-refresh]")?;
     sframe.click_selector("[data-catalog-refresh]")?;
     sframe.wait_for(
         READY,
@@ -7229,6 +7230,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         200,
         "delete decoy pin",
     )?;
+    frame_wait_enabled(&sframe, "[data-catalog-refresh]")?;
     sframe.click_selector("[data-catalog-refresh]")?;
     sframe.wait_for(
         READY,

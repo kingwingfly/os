@@ -12220,3 +12220,220 @@ test('Phase 5 R4 (#1532): client.js soft-reboot cutover terminates retired stray
     activeTimers.clear();
   }
 });
+
+test('Phase 6 R3 (#1597): compat-bridge bootInitialWithRetry preserves full 12s post-failure retry budget after long Stage 0 pause', async () => {
+  const esbuildMod = await loadEsbuild();
+  const compatBundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    stdin: {
+      contents: `
+        import { installDesktopCompatBridge } from './web/gui/compat-bridge.js';
+        globalThis.__createDesktopCompatBridge = installDesktopCompatBridge;
+      `,
+      resolveDir: ROOT,
+      loader: 'js',
+    },
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    plugins: [{
+      name: 'mock-compat-deps-p6-r3',
+      setup(build) {
+        build.onResolve({ filter: /\/kernel\/protocol\.js$/ }, () => ({ path: 'mock-protocol', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-protocol$/, namespace: 'mock' }, () => ({
+          contents: `
+            export const kernelCall = (...a) => globalThis.__mockKernelCall(...a);
+            export const kernelPort = () => globalThis.__mockKernelPort();
+          `,
+        }));
+        build.onResolve({ filter: /host-adapter\.js$/ }, () => ({ path: 'mock-adapter', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-adapter$/, namespace: 'mock' }, () => ({
+          contents: `export class HostPresentationAdapter { constructor() { this.surfaces = new Map(); } display() {} }`,
+        }));
+        build.onResolve({ filter: /media-broker\.js$/ }, () => ({ path: 'mock-media', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-media$/, namespace: 'mock' }, () => ({
+          contents: `export const createHostMediaBroker = () => ({ resetAll() {}, cleanupSurface() {}, handleMediaControl() {}, handleSessionEventsCmd() {} });`,
+        }));
+        build.onResolve({ filter: /source-registry\.js$/ }, () => ({ path: 'mock-sr', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-sr$/, namespace: 'mock' }, () => ({
+          contents: `export const savedSourceStore = { async list() { return []; } };`,
+        }));
+        build.onResolve({ filter: /pqc-auth-client\.js$/ }, () => ({ path: 'mock-pqc-auth', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-pqc-auth$/, namespace: 'mock' }, () => ({
+          contents: `export const getRecoveryKeyVerifiedAt = () => 0; export const isStrictVolatileMode = () => false;`,
+        }));
+        build.onResolve({ filter: /pqc-bootstrap-modal\.js$/ }, () => ({ path: 'mock-pqc-modal', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-pqc-modal$/, namespace: 'mock' }, () => ({
+          contents: `export const dismissOneTimeSecretDialogs = () => {};`,
+        }));
+      },
+    }],
+  });
+
+  // 1. After a 45s Stage 0 pause (e.g. cloud_auth_required + inline sign-in + CloudFS mount),
+  //    a transient ECONNRESET still retries across the full 12s post-failure window and recovers!
+  {
+    let nowMs = 1_000_000;
+    let firstFailureAt = null;
+    let startAttempts = 0;
+    const startedApps = [];
+    const handlers = new Map();
+    const activeTimers = new Set();
+    const mockPort = {
+      on(ev, fn) { handlers.set(ev, fn); },
+      async request(type, args) {
+        if (type === 'gui_start_desktop') {
+          startAttempts += 1;
+          if (startAttempts === 1) {
+            // Simulate a 45s Stage 0 boot pause before PID 1 control RPC runs and hits ECONNRESET.
+            nowMs += 45_000;
+            firstFailureAt = nowMs;
+            throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+          }
+          if (startAttempts === 2) {
+            // Still well inside the 12s post-failure budget (+11.5s after first failure).
+            nowMs = firstFailureAt + 11_500;
+            throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+          }
+          return { supported: true, seatEpoch: 1 };
+        }
+        if (type === 'gui_input' && args?.event?.op === 'seat_layout_init') {
+          handlers.get('gui-display')?.({ op: 'layout_ready' });
+          return null;
+        }
+        if (type === 'gui_start') {
+          startedApps.push(args?.program);
+          return 100 + startedApps.length;
+        }
+        return null;
+      },
+    };
+    const FakeDate = class extends Date {
+      static now() { return nowMs; }
+    };
+    const sb = {
+      Date: FakeDate,
+      crossOriginIsolated: true,
+      location: new URL('http://127.0.0.1:8787/'),
+      URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array,
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      ResizeObserver: class { observe() {} },
+      CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      Event: class Event { constructor(type) { this.type = type; } },
+      document: { title: '', documentElement: { dataset: {}, style: {} }, querySelector: () => null, addEventListener() {} },
+      addEventListener() {}, dispatchEvent() {},
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          nowMs += Math.max(0, Number(ms) || 0);
+          fn(...a);
+        }, 1);
+        t.unref?.(); activeTimers.add(t); return t;
+      },
+      clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+      __mockKernelCall: async () => null,
+      __mockKernelPort: () => mockPort,
+    };
+    sb.window = sb; sb.self = sb; sb.globalThis = sb;
+    try {
+      vm.runInNewContext(compatBundled.outputFiles[0].text, sb);
+      const bridge = sb.__createDesktopCompatBridge({});
+      bridge.start({});
+      await new Promise(resolve => {
+        const poll = setInterval(() => {
+          if (startedApps.includes('terminal') && startedApps.includes('files')) {
+            clearInterval(poll);
+            resolve();
+          }
+        }, 5);
+        setTimeout(() => { clearInterval(poll); resolve(); }, 3000).unref?.();
+      });
+      assert.equal(startAttempts, 3, 'bootInitialWithRetry must retry after a 45s Stage 0 pause and still succeed within 12s of the first transient failure');
+      assert.ok(startedApps.includes('terminal') && startedApps.includes('files'), 'terminal and files must launch after post-Stage-0 transient retry succeeds');
+    } finally {
+      for (const t of activeTimers) clearTimeout(t);
+      activeTimers.clear();
+    }
+  }
+
+  // 2. Persistent ECONNRESET after a 45s Stage 0 pause consumes the full 12_000ms post-failure
+  //    retry window and then stops cleanly at the deadline without launching an extra attempt.
+  {
+    let nowMs = 2_000_000;
+    let firstFailureAt = null;
+    let startAttempts = 0;
+    let failedWarning = null;
+    const activeTimers = new Set();
+    const mockPort = {
+      on() {},
+      async request(type) {
+        if (type === 'gui_start_desktop') {
+          startAttempts += 1;
+          if (startAttempts === 1) {
+            nowMs += 45_000;
+            firstFailureAt = nowMs;
+          }
+          throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+        }
+        return null;
+      },
+    };
+    const FakeDate = class extends Date {
+      static now() { return nowMs; }
+    };
+    const sb = {
+      Date: FakeDate,
+      crossOriginIsolated: true,
+      location: new URL('http://127.0.0.1:8787/'),
+      URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array,
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      ResizeObserver: class { observe() {} },
+      CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      Event: class Event { constructor(type) { this.type = type; } },
+      document: { title: '', documentElement: { dataset: {}, style: {} }, querySelector: () => null, addEventListener() {} },
+      addEventListener() {}, dispatchEvent() {},
+      console: {
+        log() {},
+        warn(msg) { if (String(msg).includes('desktop-shell startup failed:')) failedWarning = String(msg); },
+        error() {},
+        info() {},
+      },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          nowMs += Math.max(0, Number(ms) || 0);
+          fn(...a);
+        }, 1);
+        t.unref?.(); activeTimers.add(t); return t;
+      },
+      clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+      __mockKernelCall: async () => null,
+      __mockKernelPort: () => mockPort,
+    };
+    sb.window = sb; sb.self = sb; sb.globalThis = sb;
+    try {
+      vm.runInNewContext(compatBundled.outputFiles[0].text, sb);
+      const bridge = sb.__createDesktopCompatBridge({});
+      bridge.start({});
+      await new Promise(resolve => {
+        const poll = setInterval(() => {
+          if (failedWarning !== null) {
+            clearInterval(poll);
+            resolve();
+          }
+        }, 5);
+        setTimeout(() => { clearInterval(poll); resolve(); }, 3000).unref?.();
+      });
+      assert.ok(failedWarning !== null, 'persistent transient error must terminate once post-failure 12s budget elapses');
+      assert.equal(nowMs - firstFailureAt, 12_000, 'post-failure retry loop must consume the exact 12_000ms budget');
+      assert.ok(startAttempts >= 20, `expected full exponential backoff retries over 12s, got ${startAttempts} attempts`);
+    } finally {
+      for (const t of activeTimers) clearTimeout(t);
+      activeTimers.clear();
+    }
+  }
+});

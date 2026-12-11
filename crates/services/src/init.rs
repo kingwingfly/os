@@ -1887,6 +1887,33 @@ mod helpers {
         }
     }
 
+    /// Service every connected control client for one tick using a shared `tick_now` timestamp,
+    /// collecting all resulting `ManagerAction`s to execute AFTER every client has been dispatched
+    /// and replied to so synchronous unit spawning for one client can never expire a sibling client
+    /// accepted in the same tick (`ECONNRESET`).
+    pub fn service_control_clients<S>(
+        clients: &mut Vec<(S, ControlClient)>,
+        tick_now: Instant,
+        mut recv: impl FnMut(&S, &mut [u8]) -> Result<usize, Errno>,
+        mut send: impl FnMut(&S, &[u8]) -> Result<usize, Errno>,
+        mut dispatch: impl FnMut(PeerCred, ControlRequest) -> (ControlResponse, Vec<ManagerAction>),
+    ) -> Vec<ManagerAction> {
+        let mut pending_actions = Vec::new();
+        clients.retain_mut(|(stream, client)| {
+            client.service(
+                tick_now,
+                |buf| recv(stream, buf),
+                |buf| send(stream, buf),
+                |peer, req| {
+                    let (response, actions) = dispatch(peer, req);
+                    pending_actions.extend(actions);
+                    response
+                },
+            )
+        });
+        pending_actions
+    }
+
     /// Unmount every target in `targets`, ignoring `ENOENT`/`EINVAL` (not mounted) and recording
     /// every real unmount error (`EBUSY`, `EIO`, `EPERM`, etc.).
     pub fn unmount_shutdown_targets<F>(targets: &[&str], mut umount_fn: F) -> Vec<String>
@@ -2995,7 +3022,8 @@ mod runtime {
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
         read_enabled_overrides, read_to_string_bounded, repair_existing_system_enabled_dir,
         resolve_service_uid_gid, run_stage2_auto_merge_after_local_fstab,
-        run_stage2_auto_merge_after_netdev_fstab, setup_service_cgroup, unmount_shutdown_targets,
+        run_stage2_auto_merge_after_netdev_fstab, service_control_clients, setup_service_cgroup,
+        unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -4041,6 +4069,7 @@ mod runtime {
             }
 
             // 6. Bound both accept work and total I/O, including repeated EINTR.
+            let tick_now = Instant::now();
             for _ in 0..ACCEPTS_PER_TICK {
                 match control_sock.accept_flags(SOCK_CLOEXEC | SOCK_NONBLOCK) {
                     Ok((stream, raw))
@@ -4051,47 +4080,40 @@ mod runtime {
                             uid: raw.uid,
                             gid: raw.gid,
                         };
-                        clients.push((stream, ControlClient::new(peer, Instant::now())));
+                        clients.push((stream, ControlClient::new(peer, tick_now)));
                     }
                     Ok(_) | Err(Errno::EINTR) => {}
                     Err(_) => break,
                 }
             }
-            let mut client_outcome = ActionOutcome::Continue;
-            clients.retain_mut(|(stream, client)| {
-                if client_outcome != ActionOutcome::Continue {
-                    return false;
-                }
-                let mut actions = Vec::new();
-                let keep = client.service(
-                    Instant::now(),
-                    |buf| stream.recv(buf, MSG_DONTWAIT),
-                    |buf| stream.send(buf, MSG_DONTWAIT | MSG_NOSIGNAL),
-                    |peer, req| {
-                        let (response, pending) = dispatch_control(
-                            &mut manager,
-                            &failed,
-                            enabled_path.as_deref(),
-                            peer,
-                            req,
-                            now_ms(),
-                        );
-                        actions = pending;
-                        response
-                    },
-                );
-                if !actions.is_empty() {
-                    client_outcome = execute_actions(
-                        actions,
+            let pending_actions = service_control_clients(
+                &mut clients,
+                tick_now,
+                |stream, buf| stream.recv(buf, MSG_DONTWAIT),
+                |stream, buf| stream.send(buf, MSG_DONTWAIT | MSG_NOSIGNAL),
+                |peer, req| {
+                    dispatch_control(
                         &mut manager,
-                        &mut failed,
-                        &mut live,
-                        &mut scope,
+                        &failed,
+                        enabled_path.as_deref(),
+                        peer,
+                        req,
                         now_ms(),
-                    );
-                }
-                keep
-            });
+                    )
+                },
+            );
+            let client_outcome = if pending_actions.is_empty() {
+                ActionOutcome::Continue
+            } else {
+                execute_actions(
+                    pending_actions,
+                    &mut manager,
+                    &mut failed,
+                    &mut live,
+                    &mut scope,
+                    now_ms(),
+                )
+            };
             match client_outcome {
                 ActionOutcome::Continue => {}
                 ActionOutcome::Exit => return Ok(LoopOutcome::Exit),
@@ -7147,5 +7169,117 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             }
         ));
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn same_tick_control_clients_all_receive_replies_before_actions_execute() {
+        use os_services::control::encode_request_frame;
+        use os_services::manager::ManagerAction;
+        use std::cell::{Cell, RefCell};
+
+        struct MockStream {
+            id: usize,
+            rx: Vec<u8>,
+            rx_pos: Cell<usize>,
+        }
+
+        let graph = os_services::graph::default_boot_graph(0).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        let failed = FailedUnits::default();
+        let tick_now = Instant::now();
+        let root = PeerCred {
+            pid: 42,
+            uid: 0,
+            gid: 0,
+        };
+
+        let req0 = encode_request_frame(&ControlRequest::Start {
+            unit: "graphical.target".into(),
+        })
+        .unwrap();
+        let req1 = encode_request_frame(&ControlRequest::Start {
+            unit: "desktop-shell-root.service".into(),
+        })
+        .unwrap();
+
+        let mut replies: Vec<Vec<u8>> = vec![Vec::new(), Vec::new()];
+        let events: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let mut clients = vec![
+            (
+                MockStream {
+                    id: 0,
+                    rx: req0,
+                    rx_pos: Cell::new(0),
+                },
+                ControlClient::new(root, tick_now),
+            ),
+            (
+                MockStream {
+                    id: 1,
+                    rx: req1,
+                    rx_pos: Cell::new(0),
+                },
+                ControlClient::new(root, tick_now),
+            ),
+        ];
+
+        let pending_actions = service_control_clients(
+            &mut clients,
+            tick_now,
+            |stream, buf| {
+                let pos = stream.rx_pos.get();
+                let rem = &stream.rx[pos..];
+                if rem.is_empty() {
+                    return Err(Errno::EAGAIN);
+                }
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                stream.rx_pos.set(pos + n);
+                Ok(n)
+            },
+            |stream, buf| {
+                replies[stream.id].extend_from_slice(buf);
+                events.borrow_mut().push(format!("reply:{}", stream.id));
+                Ok(buf.len())
+            },
+            |peer, req| {
+                events.borrow_mut().push(format!("dispatch:{req:?}"));
+                dispatch_control(&mut manager, &failed, None, peer, req, 100)
+            },
+        );
+
+        assert!(
+            clients.is_empty(),
+            "both same-tick clients should finish replying and drain cleanly"
+        );
+        assert!(
+            pending_actions
+                .iter()
+                .any(|a| matches!(a, ManagerAction::SpawnService { .. })),
+            "accumulated actions must include unit spawns deferred until after replies: {pending_actions:?}"
+        );
+
+        // Execute deferred actions only AFTER every client in the tick has been replied to.
+        events.borrow_mut().push("execute_actions".into());
+
+        let resp0 = decode_response_frame(&replies[0]).expect("client 0 received valid reply");
+        let resp1 = decode_response_frame(&replies[1]).expect("client 1 received valid reply");
+        assert!(
+            matches!(resp0, ControlResponse::Ok { .. }),
+            "client 0 expected Ok, got {resp0:?}"
+        );
+        assert!(
+            matches!(resp1, ControlResponse::Ok { .. }),
+            "client 1 expected Ok, got {resp1:?}"
+        );
+
+        let events = events.into_inner();
+        let reply0_idx = events.iter().position(|e| e == "reply:0").unwrap();
+        let reply1_idx = events.iter().position(|e| e == "reply:1").unwrap();
+        let exec_idx = events.iter().position(|e| e == "execute_actions").unwrap();
+        assert!(
+            reply0_idx < exec_idx && reply1_idx < exec_idx,
+            "both control replies must be sent before actions execute: {events:?}"
+        );
     }
 }

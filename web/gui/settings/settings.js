@@ -1731,8 +1731,10 @@
     const listEl = root.querySelector('[data-catalog-list]');
     const countBadge = root.querySelector('[data-catalog-count-badge]');
     const summaryEl = root.querySelector('[data-catalog-trust-summary]');
+    const refreshBtn = root.querySelector('[data-catalog-refresh]');
     if (!listEl) return;
     const busy = Boolean(state?.busy);
+    if (refreshBtn) refreshBtn.disabled = busy || !state?.cloud?.signed_in || catalogLoading;
     const ctx = state?.cloud?.signed_in ? effectiveCloudContext(state.cloud) : null;
     if (countBadge) {
       const vCount = catalogItems.filter(isActionableVerifiedCatalogItem).length;
