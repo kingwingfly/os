@@ -1060,6 +1060,8 @@ fn handle_ext<B: VarlinkBackend>(
             Ok(VarlinkReply::ok(json!({ "extensions": extensions })))
         }
         "Merge" => {
+            // Class-wide overlay rebuild/merge requires host-scoped authorization (`TargetKind::Host`
+            // in `os_varlink::authz`), so extension-scoped JWTs can never replace unrelated layers.
             let extension = opt_str(params, "extension")?.map(|s| vec![s.to_owned()]);
             let force_refresh = opt_bool(params, "force_refresh")?.unwrap_or(false);
             let rejected = if force_refresh {
@@ -1123,6 +1125,9 @@ fn handle_ext<B: VarlinkBackend>(
             })))
         }
         "Refresh" => {
+            // Class-wide overlay rebuild/refresh requires host-scoped authorization
+            // (`TargetKind::Host` in `os_varlink::authz`), preventing extension-scoped JWTs from
+            // evicting unrelated active extensions in the class overlay.
             let extension = opt_str(params, "extension")?.map(|s| vec![s.to_owned()]);
             let resp = backend
                 .ext_refresh(&ExtRefreshReq {
@@ -1576,7 +1581,13 @@ fn handle_credentials<B: VarlinkBackend>(
                 .map_err(|_| VarlinkError::invalid_parameter("ciphertext_b64"))?;
             let name = opt_str(params, "name")?;
             let unit = opt_str(params, "unit")?;
-            let now_unix = opt_u64(params, "now_unix")?;
+            // Validate optional `now_unix` JSON type for IDL compatibility, but NEVER trust
+            // caller-supplied timestamps as authoritative expiry time (H1): ALWAYS enforce
+            // expiry strictly against the responder's own wall clock (`SystemTime::now()`).
+            let _caller_now_unix = opt_u64(params, "now_unix")?;
+            let responder_now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
             let meta = pqc_auth::creds::inspect_cred_v1(&ciphertext).ok();
 
             let mut args = vec!["decrypt".to_owned()];
@@ -1586,9 +1597,7 @@ fn handle_credentials<B: VarlinkBackend>(
             if let Some(n) = name {
                 args.push(format!("--name={n}"));
             }
-            if let Some(now) = now_unix {
-                args.push(format!("--timestamp={now}"));
-            }
+            args.push(format!("--timestamp={responder_now}"));
             args.push("-".to_owned());
             args.push("-".to_owned());
 
@@ -3365,5 +3374,110 @@ mod tests {
             .into_result()
             .unwrap();
         assert_eq!(u_conf.parameters["status"]["merged"], false);
+    }
+
+    #[test]
+    fn credentials_decrypt_ignores_caller_now_unix_and_enforces_responder_wall_clock() {
+        let hub = VarlinkDaemonHub::new(MockVarlinkBackend::new(
+            MockTpmCtlBackend::software_vault(),
+        ));
+
+        // 1. Encrypt an already-expired credential (`not_after = 100`, far in the past).
+        let expired_enc = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Encrypt",
+                    json!({
+                        "plaintext_b64": BASE64.encode(b"expired-secret"),
+                        "unit": "demo.service",
+                        "name": "tok",
+                        "not_after": 100u64,
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap();
+        let expired_ct = expired_enc.parameters["ciphertext_b64"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Caller passing `now_unix: 1` (trying to rewind the clock before `not_after: 100`)
+        // MUST fail closed because responder enforces `SystemTime::now()`!
+        let err = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Decrypt",
+                    json!({
+                        "ciphertext_b64": expired_ct,
+                        "unit": "demo.service",
+                        "name": "tok",
+                        "now_unix": 1u64,
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap_err();
+        assert_eq!(err.error, "io.systemd.Credentials.CredentialCryptoFailed");
+        assert!(
+            err.parameters["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("expired")),
+            "expected expired error when caller spoofs now_unix=1, got: {}",
+            err.parameters
+        );
+
+        // 2. Non-expired credential (`not_after = now + 3600`) decrypts cleanly.
+        let future_not_after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_add(3600);
+        let valid_enc = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Encrypt",
+                    json!({
+                        "plaintext_b64": BASE64.encode(b"still-valid-secret"),
+                        "unit": "demo.service",
+                        "name": "tok",
+                        "not_after": future_not_after,
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap();
+        let valid_ct = valid_enc.parameters["ciphertext_b64"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dec_ok = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Decrypt",
+                    json!({
+                        "ciphertext_b64": valid_ct,
+                        "unit": "demo.service",
+                        "name": "tok",
+                        "now_unix": 1u64,
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            BASE64
+                .decode(dec_ok.parameters["plaintext_b64"].as_str().unwrap())
+                .unwrap(),
+            b"still-valid-secret"
+        );
     }
 }

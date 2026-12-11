@@ -89,6 +89,7 @@ struct LoadedObject {
     hierarchy: u32,
     parsed: ParsedPublicArea,
     name: Vec<u8>,
+    qualified_name: Vec<u8>,
     secret: Zeroizing<Vec<u8>>,
 }
 
@@ -739,6 +740,12 @@ impl SimTpm2Transport {
         let parsed_out = wire::parse_public_area(&out_public).map_err(|_| TPM_RC_FAILURE)?;
         let name = wire::compute_object_name(parsed_out.name_alg, &out_public)
             .map_err(|_| TPM_RC_FAILURE)?;
+        let qualified_name = wire::compute_qualified_name(
+            parsed_out.name_alg,
+            &primary_handle.to_be_bytes(),
+            &name,
+        )
+        .map_err(|_| TPM_RC_FAILURE)?;
 
         let obj_handle = self.alloc_object_handle()?;
         self.objects.insert(
@@ -747,6 +754,7 @@ impl SimTpm2Transport {
                 hierarchy: primary_handle,
                 parsed: parsed_out,
                 name: name.clone(),
+                qualified_name,
                 secret: primary_secret,
             },
         );
@@ -892,8 +900,15 @@ impl SimTpm2Transport {
         );
 
         let parent_hierarchy = parent.hierarchy;
+        let parent_qualified_name = parent.qualified_name.clone();
         let name = wire::compute_object_name(parsed_pub.name_alg, &in_public)
             .map_err(|_| TPM_RC_FAILURE)?;
+        let qualified_name = wire::compute_qualified_name(
+            parsed_pub.name_alg,
+            &parent_qualified_name,
+            &name,
+        )
+        .map_err(|_| TPM_RC_FAILURE)?;
         let obj_handle = self.alloc_object_handle()?;
         self.objects.insert(
             obj_handle,
@@ -901,6 +916,7 @@ impl SimTpm2Transport {
                 hierarchy: parent_hierarchy,
                 parsed: parsed_pub,
                 name: name.clone(),
+                qualified_name,
                 secret,
             },
         );
@@ -1024,7 +1040,7 @@ impl SimTpm2Transport {
         let attest = AttestQuote {
             magic: TPM_GENERATED_VALUE,
             attest_type: TPM_ST_ATTEST_QUOTE,
-            qualified_signer: sign_obj.name.clone(),
+            qualified_signer: sign_obj.qualified_name.clone(),
             extra_data: qualifying_data,
             clock_info: TpmClockInfo {
                 clock: self.clock_ms,

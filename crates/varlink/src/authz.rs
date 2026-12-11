@@ -319,7 +319,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_BOOT_FACTORY_RESET,
-        opt_target(TargetKind::Volume, "volume"),
+        host_target(),
     ),
     // --- io.systemd.SysUpdate ---
     policy(
@@ -377,7 +377,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_EXT_MANAGE,
-        opt_target(TargetKind::Extension, "extension"),
+        host_target(),
     ),
     policy(
         "io.systemd.Sysext",
@@ -393,7 +393,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_EXT_MANAGE,
-        opt_target(TargetKind::Extension, "extension"),
+        host_target(),
     ),
     // --- io.systemd.Confext ---
     policy(
@@ -418,7 +418,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_EXT_MANAGE,
-        opt_target(TargetKind::Extension, "extension"),
+        host_target(),
     ),
     policy(
         "io.systemd.Confext",
@@ -434,7 +434,7 @@ pub const AUTHZ_MATRIX: &[MethodPolicy] = &[
         true,
         LocalRule::RootOnly,
         PERM_VARLINK_EXT_MANAGE,
-        opt_target(TargetKind::Extension, "extension"),
+        host_target(),
     ),
     // --- io.systemd.Home ---
     policy(
@@ -923,16 +923,14 @@ pub fn authorize_remote(
     }
 
     // 7. Extract and validate target object (`unit`, `user`, `volume`, `entry`, `extension`, `host`).
-    let target = extract_target(policy, params, ctx.envelope.target_host.as_deref(), ctx.host_id)?;
+    let target = extract_target(policy, params, ctx.host_id)?;
 
     // 8. Enforce explicit token scope & target allowlists when present in JWT claims.
+    //    NEVER fall back to untrusted caller `_auth.target_host` when `ctx.host_id` is `None`:
+    //    if the JWT specifies `varlink_targets.hosts` and the responder has no verified `host_id`,
+    //    `check_jwt_token_targets` fails closed with `PermissionDenied`!
     check_jwt_token_scopes(&parsed.claims, policy)?;
-    check_jwt_token_targets(
-        &parsed.claims,
-        policy,
-        &target,
-        ctx.host_id.or(ctx.envelope.target_host.as_deref()),
-    )?;
+    check_jwt_token_targets(&parsed.claims, policy, &target, ctx.host_id)?;
 
     // 9. Evaluate org IAM RBAC (Explicit Deny ALWAYS overrides Allow).
     let mut principals = BTreeSet::new();
@@ -994,7 +992,6 @@ fn valid_target_id(raw: &str) -> bool {
 fn extract_target(
     policy: &MethodPolicy,
     params: &Value,
-    envelope_host: Option<&str>,
     host_id: Option<&str>,
 ) -> Result<AuthorizedTarget, VarlinkError> {
     if let Some(param_name) = policy.remote.target_param {
@@ -1022,7 +1019,7 @@ fn extract_target(
     } else {
         Ok(AuthorizedTarget {
             kind: policy.remote.target_kind,
-            value: host_id.or(envelope_host).map(str::to_owned),
+            value: host_id.map(str::to_owned),
         })
     }
 }
@@ -1273,12 +1270,20 @@ mod tests {
     }
 
     #[test]
-    fn sysext_and_confext_unmerge_are_host_scoped_in_authz_matrix() {
-        for method in ["io.systemd.Sysext.Unmerge", "io.systemd.Confext.Unmerge"] {
-            let pol = lookup_method_policy(method).expect("Unmerge policy must exist");
-            assert_eq!(pol.remote.target_kind, TargetKind::Host);
-            assert_eq!(pol.remote.target_param, None);
-            assert!(!pol.remote.target_required);
+    fn host_scoped_class_and_factory_reset_methods_in_authz_matrix() {
+        for method in [
+            "io.systemd.Boot.FactoryReset",
+            "io.systemd.Sysext.Merge",
+            "io.systemd.Sysext.Unmerge",
+            "io.systemd.Sysext.Refresh",
+            "io.systemd.Confext.Merge",
+            "io.systemd.Confext.Unmerge",
+            "io.systemd.Confext.Refresh",
+        ] {
+            let pol = lookup_method_policy(method).expect("method policy must exist");
+            assert_eq!(pol.remote.target_kind, TargetKind::Host, "method={method}");
+            assert_eq!(pol.remote.target_param, None, "method={method}");
+            assert!(!pol.remote.target_required, "method={method}");
         }
     }
 
@@ -1354,10 +1359,13 @@ mod tests {
     }
 
     #[test]
-    fn extension_scoped_jwt_cannot_unmerge_host_and_hosts_pinning_remains_orthogonal() {
+    fn extension_and_volume_scoped_jwts_denied_on_host_wide_methods_and_hosts_pinning_fails_closed_without_host_id()
+    {
         let now = 1_750_000_000u64;
 
-        // 1. Single-extension JWT can Merge that extension, CANNOT Unmerge host-wide.
+        // 1. Extension-scoped JWT CANNOT call ANY class-overlay mutator (`Merge`, `Refresh`,
+        //    `Unmerge`) on `Sysext` or `Confext`, because rebuilding/replacing the class overlay
+        //    can evict unrelated active extensions!
         let ext_claims = json!({
             "iss": "ops@acme.sa.os",
             "sub": "ops@acme.sa.os",
@@ -1393,31 +1401,94 @@ mod tests {
             custom_roles: &[],
             tag_bindings: &[],
         };
-        assert!(
-            authorize_remote(
-                &ext_ctx,
-                "io.systemd.Sysext.Merge",
-                &json!({ "extension": "dev-tools" })
-            )
-            .is_ok()
-        );
-        for unmerge_method in ["io.systemd.Sysext.Unmerge", "io.systemd.Confext.Unmerge"] {
+        for ext_method in [
+            "io.systemd.Sysext.Merge",
+            "io.systemd.Sysext.Refresh",
+            "io.systemd.Sysext.Unmerge",
+            "io.systemd.Confext.Merge",
+            "io.systemd.Confext.Refresh",
+            "io.systemd.Confext.Unmerge",
+        ] {
             assert_eq!(
-                authorize_remote(&ext_ctx, unmerge_method, &json!({ "extension": "dev-tools" }))
+                authorize_remote(&ext_ctx, ext_method, &json!({ "extension": "dev-tools" }))
                     .unwrap_err()
                     .error,
-                ERR_PERMISSION_DENIED
+                ERR_PERMISSION_DENIED,
+                "extension-scoped JWT MUST be denied on {ext_method} with extension param"
             );
             assert_eq!(
-                authorize_remote(&ext_ctx, unmerge_method, &json!({}))
+                authorize_remote(&ext_ctx, ext_method, &json!({}))
                     .unwrap_err()
                     .error,
-                ERR_PERMISSION_DENIED
+                ERR_PERMISSION_DENIED,
+                "extension-scoped JWT MUST be denied on {ext_method} without extension param"
             );
         }
 
-        // 2. Host-pinning-only JWT (`varlink_targets: { "hosts": ["node-1"] }`) stays orthogonal:
-        //    allows Host-scoped and resource-scoped calls on node-1, denies on node-2.
+        // 2. Volume-scoped JWT (`varlink_targets: { "volumes": ["acme:vol-1"] }`) can grow its
+        //    allowed volume, but MUST be DENIED on `io.systemd.Boot.FactoryReset` (which always
+        //    shreds local `/var`!).
+        let vol_claims = json!({
+            "iss": "ops@acme.sa.os",
+            "sub": "ops@acme.sa.os",
+            "aud": "varlink.os.example",
+            "iat": now,
+            "nbf": now,
+            "exp": now + 300,
+            "jti": "jti-b8-vol-only",
+            "org_id": "org:acme",
+            "varlink_targets": {
+                "volumes": ["acme:vol-1"]
+            }
+        });
+        let (vol_keys, vol_bindings, vol_jwt) = make_sa_and_jwt(&vol_claims);
+        let vol_env = RemoteAuthEnvelope {
+            bearer_jwt: vol_jwt,
+            org_id: Some("org:acme".to_owned()),
+            target_host: Some("node-1".to_owned()),
+        };
+        let vol_ctx = RemoteAuthContext {
+            envelope: &vol_env,
+            expected_audience: "varlink.os.example",
+            expected_issuer: None,
+            resource_id: "org:acme",
+            host_org_id: "org:acme",
+            host_id: Some("node-1"),
+            resource_kind: None,
+            now_sec: now,
+            policy_epoch: 1,
+            key_lookup: &vol_keys,
+            bindings: &vol_bindings,
+            deny_policies: &[],
+            custom_roles: &[],
+            tag_bindings: &[],
+        };
+        assert!(
+            authorize_remote(
+                &vol_ctx,
+                "io.systemd.Repart.Grow",
+                &json!({ "volume": "acme:vol-1", "target_bytes": 16_777_216 })
+            )
+            .is_ok()
+        );
+        for reset_params in [
+            json!({ "confirm": "FACTORY-RESET", "volume": "acme:vol-1", "include_cloud": false }),
+            json!({ "confirm": "FACTORY-RESET", "volume": "acme:vol-1", "include_cloud": true }),
+            json!({ "confirm": "FACTORY-RESET" }),
+        ] {
+            assert_eq!(
+                authorize_remote(&vol_ctx, "io.systemd.Boot.FactoryReset", &reset_params)
+                    .unwrap_err()
+                    .error,
+                ERR_PERMISSION_DENIED,
+                "volume-scoped JWT MUST be denied on Boot.FactoryReset with {reset_params}"
+            );
+        }
+
+        // 3. Host-pinning-only JWT (`varlink_targets: { "hosts": ["node-1"] }`) stays orthogonal:
+        //    allows Host-scoped and resource-scoped calls on verified `host_id: Some("node-1")`,
+        //    denies on `node-2`, and FAILS CLOSED when `ctx.host_id` is `None` (NEVER falling
+        //    back to untrusted caller `_auth.target_host`!).
         let host_claims = json!({
             "iss": "ops@acme.sa.os",
             "sub": "ops@acme.sa.os",
@@ -1454,7 +1525,17 @@ mod tests {
             tag_bindings: &[],
         };
         assert!(authorize_remote(&host_ctx_ok, "io.systemd.Manager.SoftReboot", &json!({})).is_ok());
+        assert!(authorize_remote(&host_ctx_ok, "io.systemd.Sysext.Merge", &json!({})).is_ok());
+        assert!(authorize_remote(&host_ctx_ok, "io.systemd.Sysext.Refresh", &json!({})).is_ok());
         assert!(authorize_remote(&host_ctx_ok, "io.systemd.Sysext.Unmerge", &json!({})).is_ok());
+        assert!(
+            authorize_remote(
+                &host_ctx_ok,
+                "io.systemd.Boot.FactoryReset",
+                &json!({ "confirm": "FACTORY-RESET" })
+            )
+            .is_ok()
+        );
         assert!(
             authorize_remote(
                 &host_ctx_ok,
@@ -1478,6 +1559,24 @@ mod tests {
             authorize_remote(&host_ctx_bad, "io.systemd.Manager.SoftReboot", &json!({}))
                 .unwrap_err()
                 .error,
+            ERR_PERMISSION_DENIED
+        );
+
+        // CRITICAL (#7 native): When `ctx.host_id` is `None`, even if caller spoofs
+        // `_auth.target_host = Some("node-1")` matching `varlink_targets.hosts`, MUST fail closed!
+        let host_ctx_unconfigured = RemoteAuthContext {
+            envelope: &host_env_ok,
+            host_id: None,
+            ..host_ctx_ok
+        };
+        assert_eq!(
+            authorize_remote(
+                &host_ctx_unconfigured,
+                "io.systemd.Manager.SoftReboot",
+                &json!({})
+            )
+            .unwrap_err()
+            .error,
             ERR_PERMISSION_DENIED
         );
     }

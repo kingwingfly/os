@@ -22,11 +22,13 @@
 use crate::unit::{valid_credential_name, valid_unit_name};
 use abi::Errno;
 use abi::mount_flags::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_RDONLY, MS_REMOUNT};
+use abi::tpm_ctl::{PcrBank, TpmUnsealReq, TpmUnsealResp, validate_pre_unlock_pcrs};
 use abi::umount_flags::{MNT_DETACH, UMOUNT_NOFOLLOW};
 use pqc_auth::creds::{
-    CRED_MAX_BLOB_LEN, CredUnsealPolicy, HostCredKeypair, inspect_cred_v1,
-    unseal_cred_v1_with_policy,
+    CRED_MAX_BLOB_LEN, CredUnsealPolicy, HostCredKeypair, MAX_CRED_PLAINTEXT_BYTES,
+    inspect_cred_v1, unseal_cred_v1_with_policy,
 };
+use serde::Deserialize;
 use std::io;
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,11 +45,28 @@ pub const VAR_CREDSTORE_ENCRYPTED_DIR: &str = "/var/lib/credstore.encrypted";
 /// Primary host `ML-KEM-1024` credential decryption keypair path (`0o600`, `0:0`).
 pub const HOST_CRED_KEY_PATH: &str = "/var/lib/os/credstore/host.mlkem1024.key";
 
+/// Primary TPM2-sealed host `ML-KEM-1024` credential keypair path (`0o600`, `0:0`).
+pub const HOST_TPM2_CRED_KEY_PATH: &str = "/var/lib/os/credstore/tpm2.credkey.json";
+
 /// Multi-key / org-key lookup directory (`/var/lib/os/credstore/keys/<96-hex-key_id>.key`).
 pub const HOST_CRED_KEYS_DIR: &str = "/var/lib/os/credstore/keys";
 
 /// Optional early-boot host `ML-KEM-1024` keypair path (`/boot/os/credstore/host.mlkem1024.key`).
 pub const BOOT_CRED_KEY_PATH: &str = "/boot/os/credstore/host.mlkem1024.key";
+
+/// Optional early-boot TPM2-sealed host `ML-KEM-1024` keypair path (`/boot/os/credstore/tpm2.credkey.json`).
+pub const BOOT_TPM2_CRED_KEY_PATH: &str = "/boot/os/credstore/tpm2.credkey.json";
+
+/// Magic header prefix for `OSTC1` TPM2-sealed service credentials (`b"OSTC1\0"`).
+pub const TPM2_CRED_MAGIC: &[u8; 6] = b"OSTC1\0";
+/// Short 5-byte magic prefix used to detect `OSTC1` blobs before strict framing validation.
+pub const TPM2_CRED_MAGIC_PREFIX: &[u8; 5] = b"OSTC1";
+/// Canonical TPM2 seal purpose for `OSTC1` credentials (matches `systemd-creds`).
+pub const TPM2_CRED_PURPOSE: &str = "systemd-creds";
+/// Canonical TPM2 seal purpose for TPM2-sealed host `ML-KEM-1024` private keys.
+pub const TPM2_HOST_KEY_PURPOSE: &str = "systemd-creds:host-key";
+/// Canonical JSON format identifier for `tpm2.credkey.json`.
+pub const TPM2_HOST_KEY_FORMAT: &str = "os-cred-tpm2-host-key-v1";
 
 /// Mount source identifier for per-unit credential `tmpfs` mounts.
 pub const CRED_TMPFS_SOURCE: &str = "tmpfs:creds";
@@ -134,16 +153,252 @@ pub trait CredFsOps {
 
     /// Perform `umount2(target, flags)`.
     fn umount2(&mut self, target: &str, flags: u32) -> io::Result<()>;
+
+    /// Unseal a TPM2-protected secret via `/dev/tpm-ctl` `TPM_IOC_UNSEAL`.
+    ///
+    /// Defaults to failing closed (`Unsupported`) so environments without `/dev/tpm-ctl` / TPM2
+    /// hardware reject `OSTC1` credentials and TPM2-sealed host keys fail-closed.
+    fn tpm_unseal(&self, _req: &TpmUnsealReq) -> io::Result<TpmUnsealResp> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no active TPM2 hardware device (/dev/tpm-ctl unavailable)",
+        ))
+    }
 }
 
-/// Small safe zeroizing byte buffer for raw host private key JSON read from disk.
+/// Small safe zeroizing byte buffer for raw host private key JSON and decrypted secrets.
 struct ZeroizingBytes(Vec<u8>);
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl Drop for ZeroizingBytes {
     fn drop(&mut self) {
         self.0.fill(0);
         compiler_fence(Ordering::SeqCst);
     }
+}
+
+fn wipe_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    bytes.fill(0);
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let val_of = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val_of(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        let b = val_of(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return Err("invalid base64 padding".to_owned());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err("invalid base64 padding".to_owned());
+            }
+            let c = val_of(chunk[2]).ok_or_else(|| "invalid base64 character".to_owned())?;
+            if (c & 0x03) != 0 {
+                return Err("invalid base64 trailing bits".to_owned());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val_of(chunk[2]).ok_or_else(|| "invalid base64 character".to_owned())?;
+            let d = val_of(chunk[3]).ok_or_else(|| "invalid base64 character".to_owned())?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tpm2CredEnvelope {
+    format: String,
+    #[allow(dead_code)]
+    scope: String,
+    #[serde(default)]
+    unit_name: Option<String>,
+    #[serde(default)]
+    cred_name: Option<String>,
+    created_unix_s: u64,
+    #[serde(default)]
+    not_after_unix_s: Option<u64>,
+    plaintext_len: usize,
+    bank: PcrBank,
+    pcrs: Vec<u8>,
+    policy_hash_hex: String,
+    pcrlock: bool,
+    blob_b64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tpm2CredInner {
+    #[serde(default)]
+    unit_name: Option<String>,
+    #[serde(default)]
+    cred_name: Option<String>,
+    created_unix_s: u64,
+    #[serde(default)]
+    not_after_unix_s: Option<u64>,
+    plaintext_b64: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tpm2SealedHostKeyFile {
+    format: String,
+    host_key_id_hex: String,
+    #[allow(dead_code)]
+    scope: String,
+    #[allow(dead_code)]
+    created_unix_s: u64,
+    bank: PcrBank,
+    pcrs: Vec<u8>,
+    policy_hash_hex: String,
+    pcrlock: bool,
+    blob_b64: String,
+}
+
+fn unseal_ostc1_cred_with(
+    ops: &impl CredFsOps,
+    blob: &[u8],
+    unit_name: &str,
+    cred_name: &str,
+    discovered_via_unit_prefix: bool,
+    now_unix_s: u64,
+) -> Result<ZeroizingBytes, String> {
+    let payload = blob
+        .strip_prefix(TPM2_CRED_MAGIC)
+        .ok_or_else(|| "corrupt OSTC1 TPM2 credential magic header".to_owned())?;
+    let env: Tpm2CredEnvelope = serde_json::from_slice(payload)
+        .map_err(|e| format!("corrupt OSTC1 TPM2 credential envelope: {e}"))?;
+    if env.format != "os-cred-tpm2-v1" {
+        return Err(format!("unsupported TPM2 credential format '{}'", env.format));
+    }
+    validate_pre_unlock_pcrs(&env.pcrs).map_err(|e| {
+        format!(
+            "TPM2 credential violates pre-unlock PCR policy: {}",
+            e.text()
+        )
+    })?;
+    if env.plaintext_len > MAX_CRED_PLAINTEXT_BYTES {
+        return Err(format!(
+            "TPM2 credential plaintext exceeds maximum permitted size ({MAX_CRED_PLAINTEXT_BYTES} bytes)"
+        ));
+    }
+
+    let req = TpmUnsealReq {
+        blob_b64: env.blob_b64.clone(),
+        pcrs: env.pcrs.clone(),
+        bank: Some(env.bank),
+        policy_hash_hex: Some(env.policy_hash_hex.clone()),
+        pcrlock: env.pcrlock,
+        purpose: Some(TPM2_CRED_PURPOSE.to_owned()),
+    };
+    req.validate()
+        .map_err(|e| format!("invalid TPM2 credential unseal request: {}", e.text()))?;
+
+    let mut unseal_resp = ops
+        .tpm_unseal(&req)
+        .map_err(|e| format!("TPM2 unseal failed: {e}"))?;
+    let raw_inner_res = decode_base64_std(&unseal_resp.plaintext_b64);
+    wipe_string(&mut unseal_resp.plaintext_b64);
+    let raw_inner = ZeroizingBytes(
+        raw_inner_res.map_err(|e| format!("invalid base64 from TPM2 unseal: {e}"))?,
+    );
+
+    let mut inner: Tpm2CredInner = serde_json::from_slice(&raw_inner)
+        .map_err(|e| format!("corrupt unsealed TPM2 credential payload: {e}"))?;
+    if inner.unit_name != env.unit_name
+        || inner.cred_name != env.cred_name
+        || inner.created_unix_s != env.created_unix_s
+        || inner.not_after_unix_s != env.not_after_unix_s
+    {
+        wipe_string(&mut inner.plaintext_b64);
+        return Err("TPM2 credential envelope metadata mismatch (tampered envelope)".to_owned());
+    }
+
+    if discovered_via_unit_prefix && inner.unit_name.is_none() {
+        wipe_string(&mut inner.plaintext_b64);
+        return Err(format!(
+            "unit binding mismatch: unit-prefixed credential for '{unit_name}' is missing authenticated unit binding"
+        ));
+    }
+    if let Some(actual) = inner.unit_name.as_deref()
+        && actual != unit_name
+    {
+        wipe_string(&mut inner.plaintext_b64);
+        return Err(format!(
+            "unit binding mismatch: credential is bound to '{actual}', expected '{unit_name}'"
+        ));
+    }
+    if let Some(actual) = inner.cred_name.as_deref()
+        && actual != cred_name
+    {
+        wipe_string(&mut inner.plaintext_b64);
+        return Err(format!(
+            "credential name binding mismatch: bound to '{actual}', expected '{cred_name}'"
+        ));
+    }
+    if let Some(not_after) = inner.not_after_unix_s
+        && (now_unix_s == 0 || now_unix_s > not_after)
+    {
+        wipe_string(&mut inner.plaintext_b64);
+        return Err(if now_unix_s == 0 {
+            format!(
+                "credential expires at {not_after} and cannot be decrypted with zero/unknown host clock (now=0)"
+            )
+        } else {
+            format!("credential expired at {not_after} (now={now_unix_s})")
+        });
+    }
+
+    let pt_res = decode_base64_std(&inner.plaintext_b64);
+    wipe_string(&mut inner.plaintext_b64);
+    let plaintext = ZeroizingBytes(
+        pt_res.map_err(|e| format!("invalid base64 plaintext in TPM2 credential: {e}"))?,
+    );
+    if plaintext.len() != env.plaintext_len {
+        return Err("TPM2 credential plaintext length mismatch".to_owned());
+    }
+    if plaintext.len() > MAX_CRED_PLAINTEXT_BYTES {
+        return Err(format!(
+            "TPM2 credential plaintext exceeds maximum permitted size ({MAX_CRED_PLAINTEXT_BYTES} bytes)"
+        ));
+    }
+    Ok(plaintext)
 }
 
 fn is_not_found(err: &io::Error) -> bool {
@@ -361,24 +616,114 @@ pub fn load_validated_keypair_with(
     Ok(Some(kp))
 }
 
+fn load_validated_tpm2_keypair_with(
+    ops: &impl CredFsOps,
+    key_path: &str,
+) -> Result<Option<HostCredKeypair>, String> {
+    if !is_clean_abs_path(key_path) || key_path == "/" {
+        return Err(format!("invalid credential key path '{key_path}'"));
+    }
+    if !verify_ancestors(ops, key_path, true, true)? {
+        return Ok(None);
+    }
+    let Some(st) = ops
+        .lstat(key_path)
+        .map_err(|e| format!("lstat credential key '{key_path}': {e}"))?
+    else {
+        return Ok(None);
+    };
+    if !st.is_reg() {
+        return Err(format!(
+            "refusing credential key '{key_path}': must be a regular file (not symlink/non-regular)"
+        ));
+    }
+    if st.uid != 0 {
+        return Err(format!(
+            "refusing credential key '{key_path}': owner uid {} must be 0",
+            st.uid
+        ));
+    }
+    if (st.mode & 0o077) != 0 {
+        return Err(format!(
+            "refusing credential key '{key_path}': mode 0o{:o} exposes group/other permissions (must have mode & 0o077 == 0)",
+            st.perm_bits()
+        ));
+    }
+    let raw = ZeroizingBytes(
+        ops.read_file_bounded(key_path, MAX_CRED_KEY_FILE_BYTES)
+            .map_err(|e| format!("read credential key '{key_path}': {e}"))?,
+    );
+    let doc: Tpm2SealedHostKeyFile = serde_json::from_slice(&raw)
+        .map_err(|e| format!("parse TPM2 credential key '{key_path}': {e}"))?;
+    if doc.format != TPM2_HOST_KEY_FORMAT {
+        return Err(format!(
+            "unsupported TPM2 credential key format '{}' in '{key_path}'",
+            doc.format
+        ));
+    }
+    validate_pre_unlock_pcrs(&doc.pcrs).map_err(|e| {
+        format!(
+            "TPM2 credential key '{key_path}' violates pre-unlock PCR policy: {}",
+            e.text()
+        )
+    })?;
+    let req = TpmUnsealReq {
+        blob_b64: doc.blob_b64,
+        pcrs: doc.pcrs,
+        bank: Some(doc.bank),
+        policy_hash_hex: Some(doc.policy_hash_hex),
+        pcrlock: doc.pcrlock,
+        purpose: Some(TPM2_HOST_KEY_PURPOSE.to_owned()),
+    };
+    req.validate()
+        .map_err(|e| format!("invalid TPM2 host key unseal request: {}", e.text()))?;
+    let mut unseal_resp = ops
+        .tpm_unseal(&req)
+        .map_err(|e| format!("unseal TPM2 credential key '{key_path}': {e}"))?;
+    let key_bytes_res = decode_base64_std(&unseal_resp.plaintext_b64);
+    wipe_string(&mut unseal_resp.plaintext_b64);
+    let key_bytes = ZeroizingBytes(
+        key_bytes_res.map_err(|e| format!("invalid base64 from TPM2 unseal: {e}"))?,
+    );
+    let json = std::str::from_utf8(&key_bytes)
+        .map_err(|_| format!("unsealed TPM2 credential key '{key_path}' is not valid UTF-8"))?;
+    let kp = HostCredKeypair::from_json_file(json)
+        .map_err(|e| format!("parse unsealed TPM2 credential key '{key_path}': {e}"))?;
+    if kp.key_id_hex() != doc.host_key_id_hex {
+        return Err(format!(
+            "TPM2 credential key '{key_path}' metadata mismatch (host_key_id_hex)"
+        ));
+    }
+    Ok(Some(kp))
+}
+
 fn load_matching_keypair_with(
     ops: &impl CredFsOps,
     key_id: &[u8; pqc_auth::SHA384_LEN],
     key_id_hex: &str,
 ) -> Result<HostCredKeypair, String> {
-    let mut candidates = vec![HOST_CRED_KEY_PATH.to_owned()];
+    let mut candidates = vec![
+        (HOST_CRED_KEY_PATH.to_owned(), false),
+        (HOST_TPM2_CRED_KEY_PATH.to_owned(), true),
+    ];
     if key_id_hex.len() == 96
         && key_id_hex
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        candidates.push(format!("{HOST_CRED_KEYS_DIR}/{key_id_hex}.key"));
+        candidates.push((format!("{HOST_CRED_KEYS_DIR}/{key_id_hex}.key"), false));
     }
-    candidates.push(BOOT_CRED_KEY_PATH.to_owned());
+    candidates.push((BOOT_CRED_KEY_PATH.to_owned(), false));
+    candidates.push((BOOT_TPM2_CRED_KEY_PATH.to_owned(), true));
 
     let mut fallback: Option<HostCredKeypair> = None;
-    for path in candidates {
-        if let Some(kp) = load_validated_keypair_with(ops, &path)? {
+    for (path, is_tpm2) in candidates {
+        let loaded = if is_tpm2 {
+            load_validated_tpm2_keypair_with(ops, &path)?
+        } else {
+            load_validated_keypair_with(ops, &path)?
+        };
+        if let Some(kp) = loaded {
             if kp.key_id() == key_id {
                 return Ok(kp);
             }
@@ -390,7 +735,7 @@ fn load_matching_keypair_with(
 
     fallback.ok_or_else(|| {
         format!(
-            "host credential decryption key not found (checked {HOST_CRED_KEY_PATH}, {HOST_CRED_KEYS_DIR}/<key_id>.key, {BOOT_CRED_KEY_PATH})"
+            "host credential decryption key not found (checked {HOST_CRED_KEY_PATH}, {HOST_TPM2_CRED_KEY_PATH}, {HOST_CRED_KEYS_DIR}/<key_id>.key, {BOOT_CRED_KEY_PATH}, {BOOT_TPM2_CRED_KEY_PATH})"
         )
     })
 }
@@ -427,20 +772,41 @@ pub fn prepare_unit_credentials_with(
         }
         let (resolved_path, blob, discovered_via_unit_prefix) =
             discover_encrypted_cred_with(ops, unit_name, cred_name, opt_path.as_deref())?;
-        let meta = inspect_cred_v1(&blob).map_err(|e| {
-            format!("{unit_name}: invalid encrypted credential '{cred_name}' ({resolved_path}): {e}")
-        })?;
-        let kp = load_matching_keypair_with(ops, &meta.key_id, &meta.key_id_hex)?;
-        let policy = CredUnsealPolicy {
-            expected_unit: Some(unit_name),
-            require_unit_binding: discovered_via_unit_prefix || meta.unit_name.is_some(),
-            expected_name: Some(cred_name.as_str()),
-            require_cred_name: false,
-            now_unix_s,
+        let plaintext = if blob.starts_with(TPM2_CRED_MAGIC_PREFIX) {
+            unseal_ostc1_cred_with(
+                ops,
+                &blob,
+                unit_name,
+                cred_name,
+                discovered_via_unit_prefix,
+                now_unix_s,
+            )
+            .map_err(|e| {
+                format!(
+                    "{unit_name}: failed to unseal TPM2 credential '{cred_name}' ({resolved_path}): {e}"
+                )
+            })?
+        } else {
+            let meta = inspect_cred_v1(&blob).map_err(|e| {
+                format!(
+                    "{unit_name}: invalid encrypted credential '{cred_name}' ({resolved_path}): {e}"
+                )
+            })?;
+            let kp = load_matching_keypair_with(ops, &meta.key_id, &meta.key_id_hex)?;
+            let policy = CredUnsealPolicy {
+                expected_unit: Some(unit_name),
+                require_unit_binding: discovered_via_unit_prefix || meta.unit_name.is_some(),
+                expected_name: Some(cred_name.as_str()),
+                require_cred_name: false,
+                now_unix_s,
+            };
+            let pt = unseal_cred_v1_with_policy(&kp, &blob, &policy).map_err(|e| {
+                format!(
+                    "{unit_name}: failed to unseal credential '{cred_name}' ({resolved_path}): {e}"
+                )
+            })?;
+            ZeroizingBytes(pt.to_vec())
         };
-        let plaintext = unseal_cred_v1_with_policy(&kp, &blob, &policy).map_err(|e| {
-            format!("{unit_name}: failed to unseal credential '{cred_name}' ({resolved_path}): {e}")
-        })?;
         decrypted.push((cred_name.clone(), plaintext));
     }
 
@@ -778,6 +1144,68 @@ mod os_ops {
         fn umount2(&mut self, target: &str, flags: u32) -> io::Result<()> {
             os_posix::umount2(Path::new(target), flags)
         }
+
+        fn tpm_unseal(&self, req: &TpmUnsealReq) -> io::Result<TpmUnsealResp> {
+            use abi::tpm_ctl::{TPM_CTL_DEVICE, TPM_IOC_UNSEAL};
+
+            req.validate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.text()))?;
+            let arg = serde_json::to_value(req)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
+            let open_reply = os_posix::batch(&[Call::Open {
+                path: TPM_CTL_DEVICE.to_owned(),
+                flags: abi::O_RDWR | abi::O_NOFOLLOW,
+                mode: 0,
+                size: None,
+                sha256: None,
+                version: None,
+            }])?;
+            let open_val = open_reply
+                .results
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("missing /dev/tpm-ctl open result"))?
+                .into_result()
+                .map_err(|e| io::Error::other(os_posix::OsCallError(e)))?;
+            let fd = open_val["fd"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| io::Error::other("invalid /dev/tpm-ctl fd"))?;
+            let stat = serde_json::from_value::<abi::Stat>(open_val["stat"].clone());
+            let is_tpm_ctl = stat.is_ok_and(|st| {
+                (st.mode & abi::S_IFMT) == abi::S_IFCHR && st.rdev.as_deref() == Some("tpm-ctl")
+            });
+            if !is_tpm_ctl {
+                let _ = os_posix::batch(&[Call::Close { fd: fd.into() }]);
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "/dev/tpm-ctl is not the tpm-ctl character device",
+                ));
+            }
+
+            let ioctl_res = os_posix::batch(&[Call::Ioctl {
+                fd: fd.into(),
+                request: TPM_IOC_UNSEAL,
+                arg,
+            }]);
+            let _ = os_posix::batch(&[Call::Close { fd: fd.into() }]);
+            let mut val = ioctl_res?
+                .results
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("missing TPM_IOC_UNSEAL result"))?
+                .into_result()
+                .map_err(|e| io::Error::other(os_posix::OsCallError(e)))?;
+            let parsed = serde_json::from_value::<TpmUnsealResp>(val.clone())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+            if let Some(obj) = val.as_object_mut()
+                && let Some(serde_json::Value::String(s)) = obj.get_mut("plaintext_b64")
+            {
+                wipe_string(s);
+            }
+            parsed
+        }
     }
 }
 
@@ -883,6 +1311,8 @@ mod tests {
         umounts: Vec<(String, u32)>,
         fail_remount_ro: bool,
         touched_paths: Vec<String>,
+        tpm_available: bool,
+        tpm_sealed_blobs: BTreeMap<(String, String), Vec<u8>>,
     }
 
     impl MockCredFs {
@@ -894,6 +1324,8 @@ mod tests {
                 umounts: Vec::new(),
                 fail_remount_ro: false,
                 touched_paths: Vec::new(),
+                tpm_available: false,
+                tpm_sealed_blobs: BTreeMap::new(),
             };
             for dir in [
                 "/run",
@@ -1132,6 +1564,93 @@ mod tests {
             self.nodes.retain(|k, _| !k.starts_with(&prefix));
             Ok(())
         }
+
+        fn tpm_unseal(&self, req: &TpmUnsealReq) -> io::Result<TpmUnsealResp> {
+            if !self.tpm_available {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no active TPM2 hardware device (ENODEV)",
+                ));
+            }
+            let purpose = req.purpose.clone().unwrap_or_default();
+            let Some(plaintext) = self.tpm_sealed_blobs.get(&(req.blob_b64.clone(), purpose))
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "TPM2 PCR policy / blob verification failed (EACCES)",
+                ));
+            };
+            Ok(TpmUnsealResp {
+                plaintext_b64: encode_base64_std(plaintext),
+                bank: req.bank.unwrap_or(PcrBank::Sha384),
+                pcrs: req.pcrs.clone(),
+                pcrlock_used: req.pcrlock,
+            })
+        }
+    }
+
+    fn encode_base64_std(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn make_mock_ostc1_cred(
+        fs: &mut MockCredFs,
+        blob_id: &str,
+        plaintext: &[u8],
+        unit_name: Option<&str>,
+        cred_name: Option<&str>,
+        not_after_unix_s: Option<u64>,
+    ) -> Vec<u8> {
+        let inner = serde_json::json!({
+            "unit_name": unit_name,
+            "cred_name": cred_name,
+            "created_unix_s": 1_000u64,
+            "not_after_unix_s": not_after_unix_s,
+            "plaintext_b64": encode_base64_std(plaintext),
+        });
+        let inner_bytes = serde_json::to_vec(&inner).unwrap();
+        let blob_b64 = encode_base64_std(blob_id.as_bytes());
+        fs.tpm_sealed_blobs.insert(
+            (blob_b64.clone(), TPM2_CRED_PURPOSE.to_owned()),
+            inner_bytes,
+        );
+        let env = serde_json::json!({
+            "format": "os-cred-tpm2-v1",
+            "scope": "host",
+            "unit_name": unit_name,
+            "cred_name": cred_name,
+            "created_unix_s": 1_000u64,
+            "not_after_unix_s": not_after_unix_s,
+            "plaintext_len": plaintext.len(),
+            "bank": "sha384",
+            "pcrs": [11, 12, 13],
+            "policy_hash_hex": "aa".repeat(48),
+            "pcrlock": true,
+            "blob_b64": blob_b64,
+        });
+        let mut out = Vec::from(TPM2_CRED_MAGIC.as_slice());
+        out.extend_from_slice(&serde_json::to_vec(&env).unwrap());
+        out
     }
 
     fn seal_for(
@@ -1565,5 +2084,178 @@ mod tests {
         assert!(fs.active_ro_mounts.is_empty());
         assert!(fs.lstat("/run/credentials/alpha.service").unwrap().is_none());
         assert!(fs.lstat("/run/credentials/beta.service").unwrap().is_none());
+    }
+
+    #[test]
+    fn ostc1_tpm2_credential_parse_unseal_and_wrong_unit_expired_no_tpm2_rejection() {
+        let mut fs = MockCredFs::new();
+        fs.tpm_available = true;
+
+        let valid_blob = make_mock_ostc1_cred(
+            &mut fs,
+            "sealed-ostc1-valid",
+            b"tpm2-secret-value-42",
+            Some("api.service"),
+            Some("db-pass"),
+            Some(2_000),
+        );
+        fs.add_file(
+            "/var/lib/credstore.encrypted/api.service.db-pass.cred",
+            0,
+            0,
+            0o400,
+            valid_blob.clone(),
+        );
+
+        // 1. Valid OSTC1 credential unseals via TPM_IOC_UNSEAL into isolated RO tmpfs!
+        let dir = prepare_unit_credentials_with(
+            &mut fs,
+            "api.service",
+            &[("db-pass".into(), None)],
+            1000,
+            1000,
+            1_500,
+        )
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/run/credentials/api.service"));
+        assert_eq!(
+            fs.read_file_bounded("/run/credentials/api.service/db-pass", 64)
+                .unwrap(),
+            b"tpm2-secret-value-42"
+        );
+        assert_eq!(
+            fs.active_ro_mounts.get("/run/credentials/api.service"),
+            Some(&true)
+        );
+        teardown_unit_credentials_with(&mut fs, "api.service").unwrap();
+
+        // 2. Wrong unit MUST fail closed without mounting tmpfs!
+        fs.add_file(
+            "/var/lib/credstore.encrypted/other.service.db-pass.cred",
+            0,
+            0,
+            0o400,
+            valid_blob,
+        );
+        let err_unit = prepare_unit_credentials_with(
+            &mut fs,
+            "other.service",
+            &[("db-pass".into(), None)],
+            1000,
+            1000,
+            1_500,
+        )
+        .unwrap_err();
+        assert!(
+            err_unit.contains("unit binding mismatch"),
+            "expected unit mismatch, got: {err_unit}"
+        );
+        assert!(fs.active_ro_mounts.is_empty());
+
+        // 3. Expired OSTC1 credential (and zero host clock) MUST fail closed!
+        let err_exp = prepare_unit_credentials_with(
+            &mut fs,
+            "api.service",
+            &[("db-pass".into(), None)],
+            1000,
+            1000,
+            2_001,
+        )
+        .unwrap_err();
+        assert!(err_exp.contains("expired"), "expected expired, got: {err_exp}");
+
+        let err_zero = prepare_unit_credentials_with(
+            &mut fs,
+            "api.service",
+            &[("db-pass".into(), None)],
+            1000,
+            1000,
+            0,
+        )
+        .unwrap_err();
+        assert!(err_zero.contains("now=0"), "expected now=0 rejection, got: {err_zero}");
+        assert!(fs.active_ro_mounts.is_empty());
+
+        // 4. Missing /dev/tpm-ctl or no TPM2 hardware MUST fail closed!
+        fs.tpm_available = false;
+        let err_no_tpm = prepare_unit_credentials_with(
+            &mut fs,
+            "api.service",
+            &[("db-pass".into(), None)],
+            1000,
+            1000,
+            1_500,
+        )
+        .unwrap_err();
+        assert!(
+            err_no_tpm.contains("TPM2 unseal failed"),
+            "expected no-TPM2 failure, got: {err_no_tpm}"
+        );
+        assert!(fs.active_ro_mounts.is_empty());
+
+        // 5. OSCR v1 credential unseals cleanly via TPM2-sealed `tpm2.credkey.json` when no
+        //    plaintext `host.mlkem1024.key` exists on disk, and fails closed without TPM2!
+        let host_kp = HostCredKeypair::from_seed(&[0x77; 64], CredKeyScope::Host, 1_000);
+        let key_json = host_kp.to_json_file().unwrap();
+        let hk_blob_b64 = encode_base64_std(b"sealed-host-mlkem-key");
+        fs.tpm_sealed_blobs.insert(
+            (hk_blob_b64.clone(), TPM2_HOST_KEY_PURPOSE.to_owned()),
+            key_json.as_bytes().to_vec(),
+        );
+        let tpm2_key_doc = serde_json::json!({
+            "format": TPM2_HOST_KEY_FORMAT,
+            "host_key_id_hex": host_kp.key_id_hex(),
+            "scope": "host",
+            "created_unix_s": 1_000u64,
+            "bank": "sha384",
+            "pcrs": [11, 12, 13],
+            "policy_hash_hex": "bb".repeat(48),
+            "pcrlock": true,
+            "blob_b64": hk_blob_b64,
+        });
+        fs.add_file(
+            HOST_TPM2_CRED_KEY_PATH,
+            0,
+            0,
+            0o600,
+            serde_json::to_vec(&tpm2_key_doc).unwrap(),
+        );
+        fs.add_file(
+            "/var/lib/credstore.encrypted/oscr.service.tok.cred",
+            0,
+            0,
+            0o400,
+            seal_for(&host_kp, b"oscr-via-tpm2-host-key", Some("oscr.service"), Some("tok"), None),
+        );
+
+        // Fails closed while TPM2 is unavailable:
+        assert!(
+            prepare_unit_credentials_with(
+                &mut fs,
+                "oscr.service",
+                &[("tok".into(), None)],
+                0,
+                0,
+                1_500,
+            )
+            .is_err()
+        );
+
+        // Succeeds once TPM2 unseals `tpm2.credkey.json`:
+        fs.tpm_available = true;
+        prepare_unit_credentials_with(
+            &mut fs,
+            "oscr.service",
+            &[("tok".into(), None)],
+            0,
+            0,
+            1_500,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.read_file_bounded("/run/credentials/oscr.service/tok", 64)
+                .unwrap(),
+            b"oscr-via-tpm2-host-key"
+        );
     }
 }

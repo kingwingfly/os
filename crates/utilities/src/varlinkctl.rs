@@ -90,7 +90,8 @@ Options:
   --bearer-jwt-file PATH     read bearer JWT from regular file (mutually exclusive with --bearer-jwt)
   --org-id ORG_ID            target organization scope (org:<slug>) attached to _auth
   --target-host HOST         target host identifier attached to _auth
-  --peer-pk B64_OR_HEX       pinned ML-DSA-87 peer public key (base64/base64url) or 96-hex key_id (pqc-tunnel://)
+  --peer-pk B64_OR_HEX       pinned ML-DSA-87 peer public key (base64/base64url) or 96-hex key_id (REQUIRED for pqc-tunnel://)
+  --insecure-tofu            explicitly allow unauthenticated TOFU on pqc-tunnel:// (disables server key pinning)
   --channel-id ID            pqc-tunnel channel_id bound into handshake prologue (default: varlink-tcp)
   -h, --help                 display this help and exit";
 
@@ -772,6 +773,7 @@ struct CliFlags {
     org_id: Option<String>,
     target_host: Option<String>,
     peer_pk: Option<String>,
+    insecure_tofu: bool,
     channel_id: Option<String>,
     help: bool,
 }
@@ -843,6 +845,9 @@ fn split_subcommand_and_flags(args: &[String]) -> Result<(Option<String>, Vec<St
             }
             "--peer-pk" => {
                 flags.peer_pk = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--insecure-tofu" => {
+                flags.insecure_tofu = true;
             }
             "--channel-id" => {
                 flags.channel_id = Some(take_val(args, &mut i, inline, flag)?);
@@ -957,9 +962,22 @@ fn resolve_endpoint(raw_address: &str, flags: &CliFlags) -> Result<ResolvedRemot
         }
     };
 
-    let peer_auth = match flags.peer_pk.as_deref() {
-        Some(raw) => parse_peer_pk_auth(raw)?,
-        None => PeerAuth::Tofu,
+    if flags.peer_pk.is_some() && flags.insecure_tofu {
+        return Err("--peer-pk and --insecure-tofu are mutually exclusive".to_owned());
+    }
+    let peer_auth = match (&address, flags.peer_pk.as_deref()) {
+        (_, Some(raw)) => parse_peer_pk_auth(raw)?,
+        (VarlinkAddress::PqcTunnel { .. }, None) => {
+            if flags.insecure_tofu {
+                PeerAuth::Tofu
+            } else {
+                return Err(format!(
+                    "pqc-tunnel address '{}' requires --peer-pk <b64-or-hex> to pin responder ML-DSA-87 identity before transmitting Bearer JWTs (pass --insecure-tofu only to explicitly opt into unauthenticated TOFU)",
+                    address.display_label()
+                ));
+            }
+        }
+        (_, None) => PeerAuth::Tofu,
     };
     let channel_id = match flags.channel_id.as_deref() {
         Some(ch) => {
@@ -2127,6 +2145,8 @@ mod tests {
                 "io.systemd.Boot",
                 "--bearer-jwt-file",
                 jwt_file.to_str().unwrap(),
+                "--peer-pk",
+                &peer_pk_b64,
             ]),
             s(&[
                 "introspect",
@@ -2134,6 +2154,8 @@ mod tests {
                 "io.systemd.Boot",
                 "--bearer-jwt-file",
                 jwt_file.to_str().unwrap(),
+                "--peer-pk",
+                &peer_pk_b64,
             ]),
             s(&[
                 "openapi",
@@ -2141,6 +2163,8 @@ mod tests {
                 "io.systemd.Boot",
                 "--bearer-jwt-file",
                 jwt_file.to_str().unwrap(),
+                "--peer-pk",
+                &peer_pk_b64,
             ]),
         ] {
             let prev_len = transport.seen.len();
@@ -2575,5 +2599,100 @@ mod tests {
         );
 
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn pqc_tunnel_requires_peer_pk_by_default_and_allows_explicit_insecure_tofu() {
+        use os_varlink::VarlinkReply;
+
+        struct ProbeTransport {
+            seen: Vec<(VarlinkAddress, VarlinkCall, PqcTunnelClientOptions)>,
+        }
+        impl VarlinkTransport for ProbeTransport {
+            fn exchange(
+                &mut self,
+                _socket_path: &str,
+                _call: &VarlinkCall,
+            ) -> Result<Vec<VarlinkResponse>, String> {
+                unreachable!("remote test uses exchange_address")
+            }
+            fn exchange_address(
+                &mut self,
+                address: &VarlinkAddress,
+                call: &VarlinkCall,
+                tunnel_opts: &PqcTunnelClientOptions,
+            ) -> Result<Vec<VarlinkResponse>, String> {
+                self.seen
+                    .push((address.clone(), call.clone(), tunnel_opts.clone()));
+                Ok(vec![VarlinkResponse::Reply(VarlinkReply::ok(json!({ "ok": true })))])
+            }
+        }
+
+        let mut transport = ProbeTransport { seen: Vec::new() };
+        let peer_id = IdentityKeypair::generate().unwrap();
+        let peer_pk_b64 = BASE64_STD.encode(peer_id.public_key());
+
+        // 1. Omitting `--peer-pk` on `pqc-tunnel://` MUST fail closed BEFORE handshake/transport!
+        let (out, err, code) = run_with(
+            &s(&[
+                "call",
+                "pqc-tunnel://127.0.0.1:7443",
+                "io.systemd.Boot.GetStatus",
+                "--bearer-jwt",
+                "hdr.pay.sig",
+            ]),
+            &mut transport,
+        );
+        assert_eq!(code, 2);
+        assert!(out.is_none());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("--peer-pk") && e.contains("--insecure-tofu")),
+            "expected clear --peer-pk requirement error, got: {err:?}"
+        );
+        assert!(
+            transport.seen.is_empty(),
+            "transport MUST NOT be contacted (Bearer JWT must never be sent) when --peer-pk is omitted!"
+        );
+
+        // 2. Passing both `--peer-pk` and `--insecure-tofu` fails closed as mutually exclusive.
+        let (_, err_both, code_both) = run_with(
+            &s(&[
+                "call",
+                "pqc-tunnel://127.0.0.1:7443",
+                "io.systemd.Boot.GetStatus",
+                "--bearer-jwt",
+                "hdr.pay.sig",
+                "--peer-pk",
+                &peer_pk_b64,
+                "--insecure-tofu",
+            ]),
+            &mut transport,
+        );
+        assert_eq!(code_both, 2);
+        assert!(
+            err_both
+                .as_deref()
+                .is_some_and(|e| e.contains("mutually exclusive")),
+            "got: {err_both:?}"
+        );
+        assert!(transport.seen.is_empty());
+
+        // 3. Explicit `--insecure-tofu` opts into `PeerAuth::Tofu` intentionally.
+        let (out_tofu, err_tofu, code_tofu) = run_with(
+            &s(&[
+                "call",
+                "pqc-tunnel://127.0.0.1:7443",
+                "io.systemd.Boot.GetStatus",
+                "--bearer-jwt",
+                "hdr.pay.sig",
+                "--insecure-tofu",
+            ]),
+            &mut transport,
+        );
+        assert_eq!((err_tofu, code_tofu), (None, 0));
+        assert!(out_tofu.is_some());
+        assert_eq!(transport.seen.len(), 1);
+        assert_eq!(transport.seen[0].2.peer_auth, PeerAuth::Tofu);
     }
 }

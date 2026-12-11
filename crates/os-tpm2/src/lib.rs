@@ -1208,8 +1208,14 @@ pub fn verify_quote_attestation(
     let ak_parsed = wire::parse_public_area(&ak_pub_bytes).map_err(|_| Errno::EACCES)?;
     let ak_name = wire::compute_object_name(ak_parsed.name_alg, &ak_pub_bytes)
         .map_err(|_| Errno::EACCES)?;
-    if ak_name.len() != attest.qualified_signer.len()
-        || !bool::from(ak_name.as_slice().ct_eq(&attest.qualified_signer))
+    let ak_qualified_name = wire::compute_qualified_name(
+        ak_parsed.name_alg,
+        &wire::TPM_RH_ENDORSEMENT.to_be_bytes(),
+        &ak_name,
+    )
+    .map_err(|_| Errno::EACCES)?;
+    if ak_qualified_name.len() != attest.qualified_signer.len()
+        || !bool::from(ak_qualified_name.as_slice().ct_eq(&attest.qualified_signer))
     {
         return Err(Errno::EACCES);
     }

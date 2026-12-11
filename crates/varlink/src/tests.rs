@@ -890,8 +890,8 @@ fn remote_authz_allows_valid_ml_dsa_87_jwt_and_enforces_rbac_roles() {
     )
     .unwrap();
     assert_eq!(reset_ok.permission, PERM_VARLINK_BOOT_FACTORY_RESET);
-    assert_eq!(reset_ok.target.kind, TargetKind::Volume);
-    assert_eq!(reset_ok.target.value.as_deref(), Some("var"));
+    assert_eq!(reset_ok.target.kind, TargetKind::Host);
+    assert_eq!(reset_ok.target.value.as_deref(), Some("node-1"));
 }
 
 #[test]

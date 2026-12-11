@@ -1419,3 +1419,83 @@ fn policy_authorize_wire_trial_session_ticket_verification_and_pcrlock_file_tamp
         Err(Errno::EACCES)
     );
 }
+
+#[test]
+fn tpm_st_verified_matches_tcg_spec_0x8022_and_rejects_legacy_0x8014() {
+    assert_eq!(wire::TPM_ST_VERIFIED, 0x8022);
+
+    let ticket = wire::VerifiedTicket {
+        tag: wire::TPM_ST_VERIFIED,
+        hierarchy: wire::TPM_RH_OWNER,
+        digest: vec![0xab; 32],
+    };
+    let mut w = wire::WireWriter::new();
+    ticket.write_to(&mut w).unwrap();
+    let encoded = w.finish_raw();
+    assert_eq!(&encoded[..2], &[0x80, 0x22]);
+
+    let mut r = wire::WireReader::new(&encoded);
+    assert_eq!(wire::VerifiedTicket::read_from(&mut r).unwrap(), ticket);
+
+    // A ticket tagged with 0x8014 (TPM2_ST_ATTEST_NV, old bug) MUST be rejected.
+    let mut bogus = encoded;
+    bogus[0] = 0x80;
+    bogus[1] = 0x14;
+    let mut br = wire::WireReader::new(&bogus);
+    assert!(wire::VerifiedTicket::read_from(&mut br).is_err());
+}
+
+#[test]
+fn quote_qualified_signer_matches_tcg_endorsement_primary_qualified_name_not_raw_ak_name() {
+    for (bank, enable_sha384) in [(PcrBank::Sha384, true), (PcrBank::Sha256, false)] {
+        let sim = SimTpm2Transport::new(SimTpm2Config {
+            enable_sha384,
+            enable_sha256: true,
+            state_file: None,
+        })
+        .unwrap();
+        let mut backend = NativeTpm2Backend::new(sim.into(), None).unwrap();
+        assert_eq!(backend.active_bank(), bank);
+        measure_data(&mut backend, PCR_UKI, "uki", "kernel", b"vmlinuz");
+
+        let nonce = b"qualified-name-hardware-parity-nonce";
+        let quote_resp = backend
+            .quote_attestation(&TpmQuoteReq {
+                pcrs: vec![PCR_UKI],
+                nonce_b64: STANDARD.encode(nonce),
+                bank: Some(bank),
+            })
+            .unwrap();
+
+        let attest = verify_quote_attestation(&quote_resp, nonce, None).unwrap();
+        backend.verify_quote(&quote_resp, nonce, None).unwrap();
+
+        let ak_pub_bytes = STANDARD.decode(&quote_resp.ak_pub_b64).unwrap();
+        let ak_parsed = wire::parse_public_area(&ak_pub_bytes).unwrap();
+        let raw_ak_name = wire::compute_object_name(ak_parsed.name_alg, &ak_pub_bytes).unwrap();
+        let expected_ak_qualified_name = wire::compute_qualified_name(
+            ak_parsed.name_alg,
+            &wire::TPM_RH_ENDORSEMENT.to_be_bytes(),
+            &raw_ak_name,
+        )
+        .unwrap();
+
+        assert_eq!(attest.qualified_signer, expected_ak_qualified_name);
+        assert_ne!(attest.qualified_signer, raw_ak_name);
+        assert_eq!(
+            &expected_ak_qualified_name[..2],
+            &ak_parsed.name_alg.to_be_bytes()
+        );
+        assert_eq!(expected_ak_qualified_name.len(), 2 + bank.digest_len());
+
+        // Verifier MUST reject a quote whose qualifiedSigner is only the raw ordinary AK Name.
+        let mut raw_name_attest = attest;
+        raw_name_attest.qualified_signer = raw_ak_name;
+        let mut bad_signer_resp = quote_resp;
+        bad_signer_resp.quote_b64 = STANDARD.encode(raw_name_attest.marshal().unwrap());
+        assert_eq!(
+            verify_quote_attestation(&bad_signer_resp, nonce, None),
+            Err(Errno::EACCES)
+        );
+    }
+}

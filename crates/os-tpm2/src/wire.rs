@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 pub const TPM_ST_NO_SESSIONS: u16 = 0x8001;
 /// Structure tag for commands/responses with session authorization areas.
 pub const TPM_ST_SESSIONS: u16 = 0x8002;
-/// Structure tag for `TPMT_TK_VERIFIED`.
-pub const TPM_ST_VERIFIED: u16 = 0x8014;
+/// Structure tag for `TPMT_TK_VERIFIED` (`TPM2_ST_VERIFIED` per TCG TPM 2.0 Part 2).
+pub const TPM_ST_VERIFIED: u16 = 0x8022;
 /// Structure tag for `TPMS_ATTEST` quote attestation (`TPM_ST_ATTEST_QUOTE`).
 pub const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
 /// Structure tag for `TPMT_TK_CREATION`.
@@ -830,6 +830,29 @@ pub fn compute_object_name(name_alg: u16, public_area: &[u8]) -> Result<Vec<u8>,
     let bank = pcr_bank_from_alg(name_alg)
         .ok_or(WireError::MalformedField("unsupported nameAlg"))?;
     let digest = hash_for_bank(bank, public_area);
+    let mut out = Vec::with_capacity(2 + digest.len());
+    out.extend_from_slice(&name_alg.to_be_bytes());
+    out.extend_from_slice(&digest);
+    Ok(out)
+}
+
+/// Compute the TCG TPM 2.0 Part 1 Section 16 Qualified Name of an object:
+/// `QN_B = nameAlg (2B BE) || H_nameAlg(QN_parent || Name_B)`.
+///
+/// For a primary object created directly under a permanent hierarchy handle (such as the
+/// endorsement-primary AK under `TPM_RH_ENDORSEMENT = 0x4000_000B`), `parent_qualified_name` is
+/// the 4-byte big-endian hierarchy handle (`TPM_RH_ENDORSEMENT.to_be_bytes()`).
+pub fn compute_qualified_name(
+    name_alg: u16,
+    parent_qualified_name: &[u8],
+    object_name: &[u8],
+) -> Result<Vec<u8>, WireError> {
+    let bank = pcr_bank_from_alg(name_alg)
+        .ok_or(WireError::MalformedField("unsupported nameAlg"))?;
+    if parent_qualified_name.is_empty() || object_name.is_empty() {
+        return Err(WireError::MalformedField("empty qualified name input"));
+    }
+    let digest = hash_chunks(bank, &[parent_qualified_name, object_name]);
     let mut out = Vec::with_capacity(2 + digest.len());
     out.extend_from_slice(&name_alg.to_be_bytes());
     out.extend_from_slice(&digest);
