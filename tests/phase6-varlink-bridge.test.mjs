@@ -44,13 +44,14 @@ test('Varlink NUL-delimited framing codec & _auth extraction/stripping', () => {
   embedded[frame.byteLength] = 0;
   assert.throws(() => decodeVarlinkFrame(embedded), /embedded NUL/i);
 
-  // _auth stripping guarantees local handlers never see credentials.
+  // _auth stripping guarantees local handlers never see credentials, AND strips caller resource_id.
   const { auth, parameters } = extractAndStripRemoteAuth({
     unit: 'nginx.service',
     _auth: {
       bearer_jwt: 'hdr.pay.sig',
       org_id: 'org:acme',
       target_host: 'browser-1',
+      resource_id: 'ns:acme:spoofed',
     },
   });
   assert.deepEqual(auth, {
@@ -58,6 +59,7 @@ test('Varlink NUL-delimited framing codec & _auth extraction/stripping', () => {
     org_id: 'org:acme',
     target_host: 'browser-1',
   });
+  assert.equal('resource_id' in auth, false, 'caller _auth.resource_id MUST be stripped');
   assert.deepEqual(parameters, { unit: 'nginx.service' });
   assert.equal('_auth' in parameters, false);
 
@@ -130,7 +132,9 @@ test('Phase 6 Browser Remote Varlink over real pqc-tunnel Stream E2EE: allow pat
     parameters: { detail: 'full' },
     bearerJwt: 'owner.jwt.token',
     orgId: 'org:acme',
+    hostOrgId: 'org:acme',
     targetHost: 'browser-tab-1',
+    hostId: 'browser-tab-1',
     fetchFn: fakeFetch,
     onRequestCiphertext: ct => { capturedReqCt = ct.slice(); return ct; },
     onResponseCiphertext: ct => { capturedRespCt = ct.slice(); return ct; },
@@ -180,7 +184,9 @@ test('Phase 6 Browser Remote Varlink over real pqc-tunnel Stream E2EE: allow pat
     parameters: { volume: 'var' },
     bearerJwt: 'viewer.jwt.token',
     orgId: 'org:acme',
+    hostOrgId: 'org:acme',
     targetHost: 'browser-tab-1',
+    hostId: 'browser-tab-1',
     fetchFn: fakeFetch,
     dispatchLocal: async () => {
       throw new Error('SECURITY VIOLATION: dispatchLocal must NEVER run when unauthorized');
@@ -200,6 +206,8 @@ test('Phase 6 Browser Remote Varlink over real pqc-tunnel Stream E2EE: allow pat
     parameters: {},
     bearerJwt: 'tampered.jwt.token',
     orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'browser-tab-1',
     fetchFn: fakeFetch,
     dispatchLocal: async () => {
       throw new Error('SECURITY VIOLATION: dispatchLocal must NEVER run on 401');
@@ -222,6 +230,8 @@ test('Phase 6 pqc-tunnel Stream E2EE rejects tampered request/response ciphertex
       parameters: {},
       bearerJwt: 'owner.jwt.token',
       orgId: 'org:acme',
+      hostOrgId: 'org:acme',
+      hostId: 'browser-tab-1',
       authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:owner-bot' }),
       dispatchLocal: async () => {
         throw new Error('dispatchLocal must not execute on tampered ciphertext');
@@ -243,6 +253,8 @@ test('Phase 6 pqc-tunnel Stream E2EE rejects tampered request/response ciphertex
       parameters: {},
       bearerJwt: 'owner.jwt.token',
       orgId: 'org:acme',
+      hostOrgId: 'org:acme',
+      hostId: 'browser-tab-1',
       authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:owner-bot' }),
       dispatchLocal: async () => ({ ok: true, parameters: { active: true } }),
       onResponseCiphertext: ct => {
@@ -282,6 +294,7 @@ test('Phase 6 pqc-tunnel Stream E2EE rejects tampered request/response ciphertex
     peerPublicKey: initiator.publicKey,
     nonceCache: cache,
     hostOrgId: 'org:acme',
+    hostId: 'resp-b',
     authorizeFn: async () => ({ allowed: true }),
     dispatchLocal: async () => ({ ok: true, parameters: { ok: true } }),
   });
@@ -298,6 +311,7 @@ test('Phase 6 pqc-tunnel Stream E2EE rejects tampered request/response ciphertex
       peerPublicKey: initiator.publicKey,
       nonceCache: cache,
       hostOrgId: 'org:acme',
+      hostId: 'resp-b',
       authorizeFn: async () => ({ allowed: true }),
       dispatchLocal: async () => ({ ok: true, parameters: {} }),
     }),
@@ -429,6 +443,7 @@ test('Phase 6 B1: BrowserVarlinkTunnelResponder pins hostOrgId, rejects target_h
     orgId: 'org:attacker',
     hostOrgId: 'org:victim',
     targetHost: 'victim-box',
+    hostId: 'victim-box',
     authorizeFn: async () => {
       authorizeCalls += 1;
       return { allowed: true, principal: 'serviceAccount:attacker:owner' };
@@ -444,29 +459,61 @@ test('Phase 6 B1: BrowserVarlinkTunnelResponder pins hostOrgId, rejects target_h
   assert.equal(authorizeCalls, 0, 'cross-org call MUST NOT contact /api/varlink/authorize');
   assert.equal(dispatchCalls, 0, 'cross-org call MUST NOT reach dispatchLocal');
 
-  // Unconfigured / empty hostOrgId MUST also fail closed BEFORE authorize or dispatch!
-  const unconfiguredOrgRes = await callRemotePqcTunnel({
-    pqcMod,
-    method: 'io.systemd.Boot.GetStatus',
-    parameters: {},
-    bearerJwt: 'owner.jwt.token',
-    orgId: 'org:acme',
-    hostOrgId: '',
-    targetHost: 'browser-1',
-    authorizeFn: async () => {
-      authorizeCalls += 1;
-      return { allowed: true };
-    },
-    dispatchLocal: async () => {
-      dispatchCalls += 1;
-      return { ok: true, parameters: {} };
-    },
-  });
-  assert.equal(unconfiguredOrgRes.ok, false);
-  assert.equal(unconfiguredOrgRes.error, ERR_PERMISSION_DENIED);
-  assert.match(unconfiguredOrgRes.reason, /hostOrgId/i);
-  assert.equal(authorizeCalls, 0);
-  assert.equal(dispatchCalls, 0);
+  // Unconfigured / empty or omitted hostOrgId MUST fail closed BEFORE authorize or dispatch
+  // (NEVER silently defaulting to caller's `orgId`)!
+  for (const badHostOrgId of ['', undefined, null]) {
+    const unconfiguredOrgRes = await callRemotePqcTunnel({
+      pqcMod,
+      method: 'io.systemd.Boot.GetStatus',
+      parameters: {},
+      bearerJwt: 'owner.jwt.token',
+      orgId: 'org:acme',
+      ...(badHostOrgId !== undefined ? { hostOrgId: badHostOrgId } : {}),
+      targetHost: 'browser-1',
+      hostId: 'browser-1',
+      authorizeFn: async () => {
+        authorizeCalls += 1;
+        return { allowed: true };
+      },
+      dispatchLocal: async () => {
+        dispatchCalls += 1;
+        return { ok: true, parameters: {} };
+      },
+    });
+    assert.equal(unconfiguredOrgRes.ok, false);
+    assert.equal(unconfiguredOrgRes.error, ERR_PERMISSION_DENIED);
+    assert.match(unconfiguredOrgRes.reason, /hostOrgId/i);
+    assert.equal(authorizeCalls, 0);
+    assert.equal(dispatchCalls, 0);
+  }
+
+  // Unconfigured / empty or omitted hostId MUST fail closed BEFORE authorize or dispatch
+  // (NEVER silently defaulting or falling back to caller's `targetHost`)!
+  for (const badHostId of ['', undefined, null]) {
+    const unconfiguredHostRes = await callRemotePqcTunnel({
+      pqcMod,
+      method: 'io.systemd.Boot.GetStatus',
+      parameters: {},
+      bearerJwt: 'owner.jwt.token',
+      orgId: 'org:acme',
+      hostOrgId: 'org:acme',
+      targetHost: 'caller-chosen-host',
+      ...(badHostId !== undefined ? { hostId: badHostId } : {}),
+      authorizeFn: async () => {
+        authorizeCalls += 1;
+        return { allowed: true };
+      },
+      dispatchLocal: async () => {
+        dispatchCalls += 1;
+        return { ok: true, parameters: {} };
+      },
+    });
+    assert.equal(unconfiguredHostRes.ok, false);
+    assert.equal(unconfiguredHostRes.error, ERR_PERMISSION_DENIED);
+    assert.match(unconfiguredHostRes.reason, /hostId/i);
+    assert.equal(authorizeCalls, 0, 'unconfigured hostId MUST NOT contact /api/varlink/authorize');
+    assert.equal(dispatchCalls, 0, 'unconfigured hostId MUST NOT reach dispatchLocal');
+  }
 
   // (b) auth.target_host !== hostId MUST fail closed BEFORE authorize or dispatch!
   const hostMismatchRes = await callRemotePqcTunnel({
@@ -574,6 +621,146 @@ test('Phase 6 B1: BrowserVarlinkTunnelResponder pins hostOrgId, rejects target_h
   assert.equal(decryptWithUnitRes.ok, true);
   assert.equal(seenAuthPayloads.at(-1).target, 'db.service');
   assert.equal(seenAuthPayloads.at(-1).host, 'prod-box');
+  assert.equal(seenAuthPayloads.at(-1).resource_id, 'org:acme');
+
+  // (d) Caller-supplied `resourceId` / `_auth.resource_id` MUST be stripped/ignored and
+  //     NEVER forwarded to `/api/varlink/authorize`; responder pins `resource_id` strictly
+  //     to `this._hostOrgId`!
+  const spoofedResReply = await callRemotePqcTunnel({
+    pqcMod,
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    bearerJwt: 'owner.jwt.token',
+    orgId: 'org:acme',
+    hostOrgId: 'org:acme',
+    hostId: 'prod-box',
+    targetHost: 'prod-box',
+    resourceId: 'ns:acme:sandbox',
+    authorizeFn: async payload => {
+      seenAuthPayloads.push(payload);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => ({ ok: true, parameters: { active: true } }),
+  });
+  assert.equal(spoofedResReply.ok, true);
+  assert.equal(seenAuthPayloads.at(-1).org_id, 'org:acme');
+  assert.equal(seenAuthPayloads.at(-1).host, 'prod-box');
+  assert.equal(
+    seenAuthPayloads.at(-1).resource_id,
+    'org:acme',
+    'caller resourceId MUST NOT override responder pinned hostOrgId',
+  );
+
+  // Direct wire-level test: even when a raw `BrowserVarlinkTunnelInitiator` injects
+  // `_auth.resource_id` into encrypted ciphertext, `BrowserVarlinkTunnelResponder` strips
+  // it and authorizes strictly against `this._hostOrgId` (and fails closed if `hostId` unset).
+  const directNonce = new TextEncoder().encode('varlink-b1-direct16');
+  const directCache = new pqcMod.WasmNonceReplayCache(32);
+  const directRespId = pqcMod.wasm_generate_identity_keypair();
+  const directRespSeed = directRespId.seed.slice();
+  directRespId.seed.fill(0);
+  const directInit = await BrowserVarlinkTunnelInitiator.create({
+    pqcMod,
+    channelId: 'varlink-b1-direct',
+    relayNonce: directNonce,
+    initiatorId: 'init-b1',
+    responderId: 'resp-b1',
+    peerPublicKey: directRespId.public_key,
+  });
+  const directPayloads = [];
+  const directResp = await BrowserVarlinkTunnelResponder.accept(directInit.clientHelloBytes(), {
+    pqcMod,
+    channelId: 'varlink-b1-direct',
+    relayNonce: directNonce,
+    initiatorId: 'init-b1',
+    responderId: 'resp-b1',
+    identitySeed: directRespSeed.slice(),
+    peerPublicKey: directInit.publicKey,
+    nonceCache: directCache,
+    hostOrgId: 'org:acme',
+    hostId: 'pinned-host-1',
+    authorizeFn: async payload => {
+      directPayloads.push(payload);
+      return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+    },
+    dispatchLocal: async () => ({ ok: true, parameters: { ok: true } }),
+  });
+  directInit.finishHandshake(directResp.serverHelloBytes());
+  directResp.finishHandshake(directInit.takeClientFinished());
+  const spoofedWireFrame = directInit.sealCall({
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    auth: {
+      bearer_jwt: 'owner.jwt.token',
+      org_id: 'org:acme',
+      target_host: 'pinned-host-1',
+      resource_id: 'sr:acme:sandbox:evil',
+    },
+  });
+  const directHandled = await directResp.handleEncryptedCall(spoofedWireFrame);
+  assert.equal(directHandled.allowed, true);
+  assert.equal(directPayloads.length, 1);
+  assert.equal(directPayloads[0].resource_id, 'org:acme');
+  assert.equal(directPayloads[0].host, 'pinned-host-1');
+
+  // Direct wire-level test: responder without pinned `hostId` MUST fail closed BEFORE
+  // authorize/dispatch and NEVER fall back to caller `_auth.target_host`!
+  const unpinnedNonce = new TextEncoder().encode('varlink-b1-unpin16');
+  const unpinnedInit = await BrowserVarlinkTunnelInitiator.create({
+    pqcMod,
+    channelId: 'varlink-b1-unpinned',
+    relayNonce: unpinnedNonce,
+    initiatorId: 'init-b1-u',
+    responderId: 'resp-b1-u',
+    peerPublicKey: directRespId.public_key,
+  });
+  let unpinnedAuthCalls = 0;
+  let unpinnedDispatchCalls = 0;
+  const unpinnedResp = await BrowserVarlinkTunnelResponder.accept(unpinnedInit.clientHelloBytes(), {
+    pqcMod,
+    channelId: 'varlink-b1-unpinned',
+    relayNonce: unpinnedNonce,
+    initiatorId: 'init-b1-u',
+    responderId: 'resp-b1-u',
+    identitySeed: directRespSeed.slice(),
+    peerPublicKey: unpinnedInit.publicKey,
+    nonceCache: directCache,
+    hostOrgId: 'org:acme',
+    authorizeFn: async () => {
+      unpinnedAuthCalls += 1;
+      return { allowed: true };
+    },
+    dispatchLocal: async () => {
+      unpinnedDispatchCalls += 1;
+      return { ok: true, parameters: {} };
+    },
+  });
+  unpinnedInit.finishHandshake(unpinnedResp.serverHelloBytes());
+  unpinnedResp.finishHandshake(unpinnedInit.takeClientFinished());
+  const unpinnedFrame = unpinnedInit.sealCall({
+    method: 'io.systemd.Boot.GetStatus',
+    parameters: {},
+    auth: {
+      bearer_jwt: 'owner.jwt.token',
+      org_id: 'org:acme',
+      target_host: 'caller-selected-host',
+    },
+  });
+  const unpinnedHandled = await unpinnedResp.handleEncryptedCall(unpinnedFrame);
+  const unpinnedDecoded = unpinnedInit.openResponse(unpinnedHandled.ciphertext);
+  assert.equal(unpinnedHandled.allowed, false);
+  assert.equal(unpinnedDecoded.ok, false);
+  assert.equal(unpinnedDecoded.error, ERR_PERMISSION_DENIED);
+  assert.match(unpinnedDecoded.reason, /hostId/i);
+  assert.equal(unpinnedAuthCalls, 0);
+  assert.equal(unpinnedDispatchCalls, 0);
+  unpinnedInit.close();
+  unpinnedResp.close();
+
+  directRespSeed.fill(0);
+  directInit.close();
+  directResp.close();
+  directCache.free();
 });
 
 test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescription allowlist routing (local & remote)', async () => {
@@ -674,6 +861,7 @@ test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescri
     bearerJwt: 'owner.jwt.token',
     orgId: 'org:acme',
     hostOrgId: 'org:acme',
+    hostId: 'browser-local',
     authorizeFn: async payload => {
       remoteAuthMethods.push(payload.method);
       return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
@@ -696,6 +884,7 @@ test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescri
     bearerJwt: 'owner.jwt.token',
     orgId: 'org:acme',
     hostOrgId: 'org:acme',
+    hostId: 'browser-local',
     authorizeFn: async payload => {
       remoteAuthMethods.push(payload.method);
       return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
@@ -720,6 +909,7 @@ test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescri
     bearerJwt: 'owner.jwt.token',
     orgId: 'org:acme',
     hostOrgId: 'org:acme',
+    hostId: 'browser-local',
     authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:owner-bot' }),
     dispatchLocal: async (iface, method, params) => {
       remoteDispatches.push({ iface, method, params });
@@ -736,6 +926,7 @@ test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescri
     bearerJwt: 'owner.jwt.token',
     orgId: 'org:acme',
     hostOrgId: 'org:acme',
+    hostId: 'browser-local',
     authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:owner-bot' }),
     dispatchLocal: async () => {
       throw new Error('unlisted GetInterfaceDescription target must never reach dispatchLocal');

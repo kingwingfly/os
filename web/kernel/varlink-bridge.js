@@ -381,21 +381,13 @@ export function extractAndStripRemoteAuth(parameters) {
       parameter: '_auth.target_host',
     });
   }
-  const resourceId = rawAuth.resource_id === undefined || rawAuth.resource_id === null
-    ? null
-    : String(rawAuth.resource_id);
-  if (resourceId !== null && (!resourceId || resourceId.length > 256 || /[\x00-\x20\x7f]/.test(resourceId))) {
-    throw Object.assign(new Error('Invalid _auth.resource_id.'), {
-      varlinkError: ERR_INVALID_PARAMETER,
-      parameter: '_auth.resource_id',
-    });
-  }
+  // B1 invariant: NEVER extract or trust caller-supplied `_auth.resource_id`.
+  // Authorization `resource_id` is derived strictly from the responder's pinned `hostOrgId`.
   return {
     auth: {
       bearer_jwt: bearerJwt,
       ...(orgId ? { org_id: orgId } : {}),
       ...(targetHost ? { target_host: targetHost } : {}),
-      ...(resourceId ? { resource_id: resourceId } : {}),
     },
     parameters: stripped,
   };
@@ -856,8 +848,8 @@ export class BrowserVarlinkTunnelResponder {
     this._authorizeFn = authorizeFn;
     this._fetchFn = fetchFn;
     this._dispatchLocal = dispatchLocal;
-    this._hostOrgId = typeof hostOrgId === 'string' && hostOrgId.length > 0 ? hostOrgId : null;
-    this._hostId = typeof hostId === 'string' && hostId.length > 0 ? hostId : null;
+    this._hostOrgId = typeof hostOrgId === 'string' && hostOrgId.trim().length > 0 ? hostOrgId.trim() : null;
+    this._hostId = typeof hostId === 'string' && hostId.trim().length > 0 ? hostId.trim() : null;
     this._closed = false;
   }
 
@@ -1092,7 +1084,15 @@ export class BrowserVarlinkTunnelResponder {
       }, { allowed: false, authz: { allowed: false, error: ERR_PERMISSION_DENIED, reason } });
     }
 
-    if (this._hostId && auth.target_host && auth.target_host !== this._hostId) {
+    if (typeof this._hostId !== 'string' || this._hostId.length === 0) {
+      const reason = 'responder hostId is not configured (fail-closed)';
+      return sealVarlinkResponse({
+        error: ERR_PERMISSION_DENIED,
+        parameters: { reason },
+      }, { allowed: false, authz: { allowed: false, error: ERR_PERMISSION_DENIED, reason } });
+    }
+
+    if (auth.target_host && auth.target_host !== this._hostId) {
       const reason = `target host mismatch: caller target_host '${auth.target_host}' != host '${this._hostId}'`;
       return sealVarlinkResponse({
         error: ERR_PERMISSION_DENIED,
@@ -1100,7 +1100,10 @@ export class BrowserVarlinkTunnelResponder {
       }, { allowed: false, authz: { allowed: false, error: ERR_PERMISSION_DENIED, reason } });
     }
 
-    const host = this._hostId ?? auth.target_host ?? null;
+    // B1 invariant: NEVER fall back to untrusted caller `auth.target_host` or forward
+    // untrusted caller `_auth.resource_id`. Host identity and IAM `resource_id` are
+    // strictly derived from the responder's pinned `this._hostId` and `this._hostOrgId`.
+    const host = this._hostId;
     const target = extractTargetFromParams(resolved.qualifiedMethod, strippedParams, host);
     const authorizePayload = {
       bearer_jwt: auth.bearer_jwt,
@@ -1108,8 +1111,8 @@ export class BrowserVarlinkTunnelResponder {
       method: resolved.qualifiedMethod,
       parameters: strippedParams,
       ...(target ? { target } : {}),
-      ...(host ? { host } : {}),
-      ...(auth.resource_id ? { resource_id: auth.resource_id } : {}),
+      host,
+      resource_id: this._hostOrgId,
     };
 
     let authz;
@@ -1240,7 +1243,7 @@ export async function callRemotePqcTunnel(options = {}) {
     parameters = {},
     bearerJwt,
     orgId,
-    targetHost = 'browser-local',
+    targetHost = null,
     resourceId = null,
     authorizeUrl = '/api/varlink/authorize',
     authorizeFn = null,
@@ -1255,8 +1258,14 @@ export async function callRemotePqcTunnel(options = {}) {
     onRequestCiphertext = null,
     onResponseCiphertext = null,
   } = options;
-  const hostOrgId = options.hostOrgId !== undefined ? options.hostOrgId : (orgId ?? null);
-  const hostId = options.hostId !== undefined ? options.hostId : targetHost;
+  // B1 invariant: NEVER default responder `hostOrgId` / `hostId` to untrusted caller
+  // `orgId` or `targetHost`; unconfigured responder identity MUST fail closed.
+  const hostOrgId = typeof options.hostOrgId === 'string' && options.hostOrgId.trim().length > 0
+    ? options.hostOrgId.trim()
+    : null;
+  const hostId = typeof options.hostId === 'string' && options.hostId.trim().length > 0
+    ? options.hostId.trim()
+    : null;
 
   const { socketInterface, qualifiedMethod } = resolveQualifiedCall(interfaceName, method);
   if (!isPlainObject(parameters)) {
@@ -1278,7 +1287,7 @@ export async function callRemotePqcTunnel(options = {}) {
   const pqcMod = preloadedPqc ?? await loadPqcTunnel(pqcOptions);
   const relayNonce = randomBytes(16);
   const initiatorId = `browser-varlink-client-${randomUuid()}`;
-  const responderId = `browser-varlink-host-${hostId || targetHost || 'local'}`;
+  const responderId = `browser-varlink-host-${hostId || 'unconfigured'}`;
 
   // Pre-generate responder identity so the initiator pins responder's exact ML-DSA-87 PK.
   const responderIdentity = pqcMod.wasm_generate_identity_keypair();

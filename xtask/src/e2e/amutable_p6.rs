@@ -875,6 +875,7 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let provision_sa = |client: &mut HttpClient,
                             sa_slug: &str,
+                            resource_id: &str,
                             role: &str|
          -> Result<(String, pqc_auth::SaGeneratedKeypair)> {
             let (sa_st, sa_doc, sa_txt) = api_json(
@@ -899,7 +900,7 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
                 "POST",
                 &format!("/api/cloud/orgs/{org_slug}/iam/bindings"),
                 Some(&json!({
-                    "resource_id": org_id,
+                    "resource_id": resource_id,
                     "principal": sa_principal,
                     "role": role,
                 })),
@@ -908,7 +909,7 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
             ensure_eq(
                 bind_st,
                 201,
-                &format!("bind {role} to {sa_slug}: {bind_txt}"),
+                &format!("bind {role} on {resource_id} to {sa_slug}: {bind_txt}"),
             )?;
 
             let kp = generate_ml_dsa_87_sa_keypair()?;
@@ -933,9 +934,35 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
         };
 
         let (owner_sa_email, owner_kp) =
-            provision_sa(&mut owner_http, "varlink-owner", "roles/owner")?;
-        let (viewer_sa_email, viewer_kp) =
-            provision_sa(&mut owner_http, "varlink-viewer", "roles/sysroot.reader")?;
+            provision_sa(&mut owner_http, "varlink-owner", &org_id, "roles/owner")?;
+        let (viewer_sa_email, viewer_kp) = provision_sa(
+            &mut owner_http,
+            "varlink-viewer",
+            &org_id,
+            "roles/sysroot.reader",
+        )?;
+
+        // Create a narrower child namespace (`ns:<org>:sandbox`) and bind a sandbox SA ONLY to
+        // that child resource (zero org-level grant) to verify B1 `resource_id` pinning.
+        let sandbox_resource_id = format!("ns:{org_slug}:sandbox");
+        let (sandbox_ns_st, _, sandbox_ns_txt) = api_json(
+            &mut owner_http,
+            "POST",
+            &format!("/api/cloud/orgs/{org_slug}/namespaces"),
+            Some(&json!({ "slug": "sandbox" })),
+            &[],
+        )?;
+        ensure_eq(
+            sandbox_ns_st,
+            201,
+            &format!("create sandbox namespace: {sandbox_ns_txt}"),
+        )?;
+        let (sandbox_sa_email, sandbox_kp) = provision_sa(
+            &mut owner_http,
+            "varlink-sandbox",
+            &sandbox_resource_id,
+            "roles/sysroot.reader",
+        )?;
 
         let mint_sa_jwt = |sa_email: &str,
                            kp: &pqc_auth::SaGeneratedKeypair,
@@ -1064,8 +1091,119 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
             "tampered JWT allowed == false",
         )?;
 
+        // Confirm sandbox SA IS authorized by Worker when scoped directly to `ns:<org>:sandbox`
+        // (making the browser responder `resourceId`-spoofing denial below non-vacuous) and denied
+        // when authorizing against the org-level resource.
+        let sandbox_direct_jwt = mint_sa_jwt(&sandbox_sa_email, &sandbox_kp, "sandbox-direct")?;
+        let (sandbox_ns_authz_st, sandbox_ns_authz_doc, sandbox_ns_authz_txt) = api_json(
+            &mut anon,
+            "POST",
+            "/api/varlink/authorize",
+            Some(&json!({
+                "bearer_jwt": sandbox_direct_jwt,
+                "org_id": org_id,
+                "resource_id": sandbox_resource_id,
+                "method": "io.systemd.Boot.GetStatus",
+                "parameters": {},
+                "host": "browser-local",
+            })),
+            &[],
+        )?;
+        ensure_eq(
+            sandbox_ns_authz_st,
+            200,
+            &format!("sandbox SA direct authorize on sandbox resource: {sandbox_ns_authz_txt}"),
+        )?;
+        ensure_eq(
+            sandbox_ns_authz_doc["allowed"].as_bool(),
+            Some(true),
+            "sandbox SA direct authorize on sandbox resource allowed",
+        )?;
+        let (sandbox_org_authz_st, sandbox_org_authz_doc, sandbox_org_authz_txt) = api_json(
+            &mut anon,
+            "POST",
+            "/api/varlink/authorize",
+            Some(&json!({
+                "bearer_jwt": sandbox_direct_jwt,
+                "org_id": org_id,
+                "method": "io.systemd.Boot.GetStatus",
+                "parameters": {},
+                "host": "browser-local",
+            })),
+            &[],
+        )?;
+        ensure_eq(
+            sandbox_org_authz_st,
+            403,
+            &format!("sandbox SA direct authorize on org resource must be 403: {sandbox_org_authz_txt}"),
+        )?;
+        ensure_eq(
+            sandbox_org_authz_doc["allowed"].as_bool(),
+            Some(false),
+            "sandbox SA direct authorize on org resource denied",
+        )?;
+
         // 4d. Real end-to-end `window.os.varlink.callRemotePqcTunnel(...)` over lazy-loaded
         //     `dist/pqc_tunnel_bg.wasm` Stream E2EE + live `POST /api/varlink/authorize` + browser `varlinkd`!
+        //
+        // B1 invariant: BEFORE host-side `configureHost` pins `{ hostOrgId, hostId }`, remote calls
+        // MUST fail closed (`PermissionDenied`) even if caller attempts to pass `hostOrgId`/`hostId`!
+        let unpinned_jwt = mint_sa_jwt(&owner_sa_email, &owner_kp, "tunnel-unpinned")?;
+        let unpinned_reply = page.evaluate_async(&format!(
+            r#"window.os.varlink.callRemotePqcTunnel({{
+                interfaceName: 'io.systemd.Boot',
+                method: 'io.systemd.Boot.GetStatus',
+                parameters: {{}},
+                bearerJwt: {jwt},
+                orgId: {org_id},
+                hostOrgId: {org_id},
+                targetHost: 'browser-local',
+                hostId: 'browser-local',
+                authorizeUrl: '/api/varlink/authorize',
+            }})"#,
+            jwt = json!(unpinned_jwt),
+            org_id = json!(org_id),
+        ))?;
+        ensure_eq(
+            unpinned_reply["ok"].as_bool(),
+            Some(false),
+            &format!("unpinned Varlink host must fail closed: {unpinned_reply}"),
+        )?;
+        ensure_eq(
+            unpinned_reply["error"].as_str(),
+            Some("org.varlink.service.PermissionDenied"),
+            "unpinned Varlink host error",
+        )?;
+
+        // Configure the host's pinned `{ hostOrgId, hostId }` once (separate from remote calls).
+        let cfg_res = page.evaluate_async(&format!(
+            r#"window.os.varlink.configureHost({{
+                hostOrgId: {org_id},
+                hostId: 'browser-local',
+            }})"#,
+            org_id = json!(org_id),
+        ))?;
+        ensure_eq(
+            cfg_res["ok"].as_bool(),
+            Some(true),
+            &format!("window.os.varlink.configureHost ok: {cfg_res}"),
+        )?;
+        ensure_eq(
+            cfg_res["configured"].as_bool(),
+            Some(true),
+            "window.os.varlink.configureHost configured",
+        )?;
+        ensure_eq(
+            cfg_res["hostOrgId"].as_str(),
+            Some(org_id.as_str()),
+            "window.os.varlink.configureHost hostOrgId",
+        )?;
+        ensure_eq(
+            cfg_res["hostId"].as_str(),
+            Some("browser-local"),
+            "window.os.varlink.configureHost hostId",
+        )?;
+
         let call_remote_tunnel = |iface: &str,
                                   method: &str,
                                   params: Value,
@@ -1078,7 +1216,6 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
                     parameters: {params},
                     bearerJwt: {jwt},
                     orgId: {org_id},
-                    hostOrgId: {org_id},
                     targetHost: 'browser-local',
                     authorizeUrl: '/api/varlink/authorize',
                 }})"#,
@@ -1121,6 +1258,16 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
             owner_boot_reply["authz"]["org_id"].as_str(),
             Some(org_id.as_str()),
             "owner remote Boot.GetStatus authz.org_id",
+        )?;
+        ensure_eq(
+            owner_boot_reply["authz"]["resource_id"].as_str(),
+            Some(org_id.as_str()),
+            "owner remote Boot.GetStatus authz.resource_id pinned to hostOrgId",
+        )?;
+        ensure_eq(
+            owner_boot_reply["authz"]["host"].as_str(),
+            Some("browser-local"),
+            "owner remote Boot.GetStatus authz.host pinned to hostId",
         )?;
         ensure_eq(
             owner_boot_reply["tunnel"]["mode"].as_str(),
@@ -1231,34 +1378,159 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
             "viewer remote Manager.StartUnit error",
         )?;
 
-        // Cross-org isolation on BrowserVarlinkTunnelResponder: caller org_id != pinned hostOrgId
-        // MUST fail closed with `org.varlink.service.PermissionDenied` before authorize/dispatch.
+        // B1 cross-org isolation on BrowserVarlinkTunnelResponder: remote call carrying a
+        // different `orgId` (even when attempting to spoof `hostOrgId` in RPC args!) MUST fail
+        // closed with `org.varlink.service.PermissionDenied` BEFORE authorize/dispatch.
         let cross_org_jwt = mint_sa_jwt(&owner_sa_email, &owner_kp, "tunnel-cross-org")?;
-        let pinned_other_org = format!("org:other-{suffix}");
+        let other_org_id = format!("org:other-{suffix}");
         let cross_org_reply = page.evaluate_async(&format!(
             r#"window.os.varlink.callRemotePqcTunnel({{
                 interfaceName: 'io.systemd.Boot',
                 method: 'io.systemd.Boot.GetStatus',
                 parameters: {{}},
                 bearerJwt: {jwt},
-                orgId: {org_id},
-                hostOrgId: {host_org_id},
+                orgId: {other_org_id},
+                hostOrgId: {other_org_id},
                 targetHost: 'browser-local',
                 authorizeUrl: '/api/varlink/authorize',
             }})"#,
             jwt = json!(cross_org_jwt),
-            org_id = json!(org_id),
-            host_org_id = json!(pinned_other_org),
+            other_org_id = json!(other_org_id),
         ))?;
         ensure_eq(
             cross_org_reply["ok"].as_bool(),
             Some(false),
-            &format!("cross-org hostOrgId remote call must be denied: {cross_org_reply}"),
+            &format!("cross-org remote call must be denied: {cross_org_reply}"),
         )?;
         ensure_eq(
             cross_org_reply["error"].as_str(),
             Some("org.varlink.service.PermissionDenied"),
-            "cross-org hostOrgId remote call error",
+            "cross-org remote call error",
+        )?;
+        ensure(
+            cross_org_reply["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("cross-org")),
+            format!("cross-org remote call must fail before authorize: {cross_org_reply}"),
+        )?;
+
+        // B1 target_host isolation: remote call carrying a mismatched `targetHost` (even when
+        // attempting to spoof `hostId` in RPC args!) MUST fail closed BEFORE authorize/dispatch.
+        let wrong_host_jwt = mint_sa_jwt(&owner_sa_email, &owner_kp, "tunnel-wrong-host")?;
+        let wrong_host_reply = page.evaluate_async(&format!(
+            r#"window.os.varlink.callRemotePqcTunnel({{
+                interfaceName: 'io.systemd.Boot',
+                method: 'io.systemd.Boot.GetStatus',
+                parameters: {{}},
+                bearerJwt: {jwt},
+                orgId: {org_id},
+                targetHost: 'other-host',
+                hostId: 'other-host',
+                authorizeUrl: '/api/varlink/authorize',
+            }})"#,
+            jwt = json!(wrong_host_jwt),
+            org_id = json!(org_id),
+        ))?;
+        ensure_eq(
+            wrong_host_reply["ok"].as_bool(),
+            Some(false),
+            &format!("mismatched targetHost remote call must be denied: {wrong_host_reply}"),
+        )?;
+        ensure_eq(
+            wrong_host_reply["error"].as_str(),
+            Some("org.varlink.service.PermissionDenied"),
+            "mismatched targetHost remote call error",
+        )?;
+        ensure(
+            wrong_host_reply["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("target host mismatch")),
+            format!("mismatched targetHost must fail before authorize: {wrong_host_reply}"),
+        )?;
+
+        // B1 resource_id pinning: a sandbox-only SA attempting to spoof `resourceId` to its
+        // child namespace grant (`ns:<org>:sandbox`) MUST be denied because the responder
+        // ignores caller `resourceId` and authorizes strictly against pinned `hostOrgId`.
+        let sandbox_spoof_jwt = mint_sa_jwt(&sandbox_sa_email, &sandbox_kp, "tunnel-sandbox-spoof")?;
+        let sandbox_spoof_reply = page.evaluate_async(&format!(
+            r#"window.os.varlink.callRemotePqcTunnel({{
+                interfaceName: 'io.systemd.Boot',
+                method: 'io.systemd.Boot.GetStatus',
+                parameters: {{}},
+                bearerJwt: {jwt},
+                orgId: {org_id},
+                targetHost: 'browser-local',
+                resourceId: {sandbox_res},
+                authorizeUrl: '/api/varlink/authorize',
+            }})"#,
+            jwt = json!(sandbox_spoof_jwt),
+            org_id = json!(org_id),
+            sandbox_res = json!(sandbox_resource_id),
+        ))?;
+        ensure_eq(
+            sandbox_spoof_reply["ok"].as_bool(),
+            Some(false),
+            &format!("sandbox SA spoofing resourceId must be denied: {sandbox_spoof_reply}"),
+        )?;
+        ensure_eq(
+            sandbox_spoof_reply["error"].as_str(),
+            Some("org.varlink.service.PermissionDenied"),
+            "sandbox SA spoofing resourceId error",
+        )?;
+
+        // Even for an org-level owner SA, passing a spoofed `resourceId` MUST NOT override the
+        // host's pinned `hostOrgId` in the authorization decision (`authz.resource_id == org_id`).
+        let owner_spoof_res_jwt =
+            mint_sa_jwt(&owner_sa_email, &owner_kp, "tunnel-owner-spoof-res")?;
+        let owner_spoof_res_reply = page.evaluate_async(&format!(
+            r#"window.os.varlink.callRemotePqcTunnel({{
+                interfaceName: 'io.systemd.Boot',
+                method: 'io.systemd.Boot.GetStatus',
+                parameters: {{}},
+                bearerJwt: {jwt},
+                orgId: {org_id},
+                targetHost: 'browser-local',
+                resourceId: {sandbox_res},
+                authorizeUrl: '/api/varlink/authorize',
+            }})"#,
+            jwt = json!(owner_spoof_res_jwt),
+            org_id = json!(org_id),
+            sandbox_res = json!(sandbox_resource_id),
+        ))?;
+        ensure_eq(
+            owner_spoof_res_reply["ok"].as_bool(),
+            Some(true),
+            &format!("owner SA with ignored spoofed resourceId ok: {owner_spoof_res_reply}"),
+        )?;
+        ensure_eq(
+            owner_spoof_res_reply["authz"]["resource_id"].as_str(),
+            Some(org_id.as_str()),
+            "spoofed resourceId must not override pinned hostOrgId",
+        )?;
+
+        // Clearing the host pin restores fail-closed behavior.
+        let cleared_cfg = page.evaluate_async("window.os.varlink.configureHost(null)")?;
+        ensure_eq(
+            cleared_cfg["configured"].as_bool(),
+            Some(false),
+            "configureHost(null) clears host binding",
+        )?;
+        let post_clear_jwt = mint_sa_jwt(&owner_sa_email, &owner_kp, "tunnel-post-clear")?;
+        let post_clear_reply = call_remote_tunnel(
+            "io.systemd.Boot",
+            "io.systemd.Boot.GetStatus",
+            json!({}),
+            &post_clear_jwt,
+        )?;
+        ensure_eq(
+            post_clear_reply["ok"].as_bool(),
+            Some(false),
+            &format!("remote call after clearing host pin must fail closed: {post_clear_reply}"),
+        )?;
+        ensure_eq(
+            post_clear_reply["error"].as_str(),
+            Some("org.varlink.service.PermissionDenied"),
+            "remote call after clearing host pin error",
         )?;
     }
 

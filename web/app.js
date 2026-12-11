@@ -1672,6 +1672,7 @@ window.os = {
   revokeCloudTokensOnly,
   overlayDebugState,
   varlink: {
+    configureHost: (opts = {}) => kernelCall('varlink_configure_host', opts === null ? { clear: true } : opts),
     callRemotePqcTunnel: (opts = {}) => kernelCall('varlink_remote_pqc_call', opts),
     localCall: (interfaceName, method, parameters = {}) =>
       kernelCall('varlink_local_call', { interfaceName, method, parameters }),

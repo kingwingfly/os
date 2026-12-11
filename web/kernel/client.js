@@ -231,6 +231,49 @@ let overlayWakeFn = null;
 const pendingOverlayRtc = new Map();
 let nextOverlayRtcId = 1;
 let varlinkBridgeMod = null;
+const VARLINK_HOST_ORG_ID_RE = /^org:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+// Phase 6 B1: Host-owned pinned Varlink responder identity (`{ orgId, hostId }`).
+// NEVER derived from untrusted remote RPC arguments (`args.hostOrgId`, `args.hostId`,
+// `args.orgId`, `args.targetHost`, or `args.resourceId`). Cleared on cloud sign-out,
+// token revocation, instance detach, account switch, poweroff/reboot, and soft-reboot.
+let pinnedVarlinkHost = null;
+
+function resetPinnedVarlinkHost() {
+  pinnedVarlinkHost = null;
+}
+
+function normalizeVarlinkHostOrgId(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return VARLINK_HOST_ORG_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+function normalizeVarlinkHostId(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.length > 256 || /[\x00-\x20\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function resolvePinnedVarlinkHost() {
+  let sessionOrgId = null;
+  try {
+    const cloud = kernel ? JSON.parse(kernel.cloud_status()) : null;
+    if (cloud?.signed_in === true) {
+      sessionOrgId = normalizeVarlinkHostOrgId(cloud?.scope?.org_id);
+    }
+  } catch { /* fail closed */ }
+
+  if (pinnedVarlinkHost?.orgId && pinnedVarlinkHost?.hostId) {
+    // Never allow a stale manual pin to contradict an active org-scoped Cloud session.
+    if (sessionOrgId && pinnedVarlinkHost.orgId !== sessionOrgId) {
+      return null;
+    }
+    return pinnedVarlinkHost;
+  }
+  if (sessionOrgId) {
+    return { orgId: sessionOrgId, hostId: 'browser-local' };
+  }
+  return null;
+}
 
 // Read-only `AnyUid` Varlink methods safe for non-root local callers (matches `os-varlink` AUTHZ_MATRIX).
 const VARLINK_LOCAL_ANY_UID_METHODS = new Set([
@@ -1326,6 +1369,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
         if (shutdownMode === 'poweroff') {
           pendingRebootBootMenu = false;
           // Codex H5: Normal PID 1 poweroff MUST immediately zeroize volatile vault custody.
+          resetPinnedVarlinkHost();
           zeroizeVaultCustody({ broadcastType: 'vault-locked' });
           desktopActive = false;
           activeDesktopShell = null;
@@ -1341,6 +1385,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
         }
         // Honor `service reboot` / `reboot` / `reboot --factory-reset` cleanly after durable root close (Codex Finding #21, #128, #136).
         if (shutdownMode === 'reboot') {
+          resetPinnedVarlinkHost();
           clearKernelVolumeKeyMaterial();
           clearStage0CloudEsps();
           const bootMenu = Boolean(closed?.reboot_menu || pendingPowerAction?.bootMenu || pendingRebootBootMenu);
@@ -3836,6 +3881,7 @@ const portalCloudMint = createPortalCloudMintCoalescer({
   },
 });
 function resetPortalCloudSessionState({ retireAccountPortals = false } = {}) {
+  resetPinnedVarlinkHost();
   portalCloudMint.invalidate();
   vaultHost.clearPortalVaultGrants();
   clearStage0CloudEsps();
@@ -5932,6 +5978,7 @@ async function dispatch(message, host, tab, internal = false) {
       try { prevUid = JSON.parse(kernel.workspace_credentials())?.uid ?? null; } catch {}
       const value = JSON.parse(kernel.sync_account(typeof args === 'string' ? args : JSON.stringify(args)));
       if (prevUid !== null && typeof value?.uid === 'number' && value.uid !== prevUid) {
+        resetPinnedVarlinkHost();
         clearKernelVolumeKeyMaterial();
         clearStage0CloudEsps();
       }
@@ -6191,9 +6238,11 @@ async function dispatch(message, host, tab, internal = false) {
         activeDesktopShell = null;
         stopLingeringGuiJobs();
         if (action === 'poweroff') {
+          resetPinnedVarlinkHost();
           zeroizeVaultCustody({ broadcastType: 'vault-locked' });
           broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
         } else {
+          resetPinnedVarlinkHost();
           clearKernelVolumeKeyMaterial();
         }
         stage1CrypttabBroker.cancelAll('power_action');
@@ -7558,6 +7607,7 @@ async function dispatch(message, host, tab, internal = false) {
         ));
         localInitView = value;
         await preExecutor.reconcile().catch(() => {});
+        resetPinnedVarlinkHost();
         clearKernelVolumeKeyMaterial();
         clearStage0CloudEsps();
         desktopActive = false;
@@ -8172,24 +8222,82 @@ async function dispatch(message, host, tab, internal = false) {
         timeoutMs: args.timeoutMs ?? 15000,
       });
     }
+    case 'varlink_configure_host': {
+      const mod = await ensureVarlinkBridgeLoaded();
+      const activeUid = login?.current?.()?.session?.uid ?? JSON.parse(kernel.boot_status())?.account?.uid ?? 0;
+      if (activeUid !== 0) {
+        const reason = `configureHost requires uid 0 (active uid=${activeUid})`;
+        return {
+          ok: false,
+          error: mod.ERR_PERMISSION_DENIED,
+          parameters: { reason },
+          reason,
+        };
+      }
+      if (args == null || args.clear === true || args.hostOrgId === null) {
+        resetPinnedVarlinkHost();
+        return { ok: true, configured: false, hostOrgId: null, hostId: null };
+      }
+      const orgId = normalizeVarlinkHostOrgId(args.hostOrgId);
+      if (!orgId) {
+        throw { errno: 'EINVAL', detail: 'Varlink configureHost requires a valid hostOrgId (org:<slug>).' };
+      }
+      const hostId = args.hostId === undefined ? 'browser-local' : normalizeVarlinkHostId(args.hostId);
+      if (!hostId) {
+        throw { errno: 'EINVAL', detail: 'Varlink configureHost requires a valid non-empty hostId.' };
+      }
+      try {
+        const cloud = kernel ? JSON.parse(kernel.cloud_status()) : null;
+        const sessionOrgId = cloud?.signed_in === true
+          ? normalizeVarlinkHostOrgId(cloud?.scope?.org_id)
+          : null;
+        if (sessionOrgId && sessionOrgId !== orgId) {
+          const reason = `hostOrgId '${orgId}' conflicts with active host Cloud session org '${sessionOrgId}'`;
+          return {
+            ok: false,
+            error: mod.ERR_PERMISSION_DENIED,
+            parameters: { reason },
+            reason,
+          };
+        }
+      } catch {}
+      pinnedVarlinkHost = Object.freeze({ orgId, hostId });
+      return {
+        ok: true,
+        configured: true,
+        hostOrgId: pinnedVarlinkHost.orgId,
+        hostId: pinnedVarlinkHost.hostId,
+      };
+    }
     case 'varlink_remote_pqc_call': {
       const [mod, executor] = await Promise.all([
         ensureVarlinkBridgeLoaded(),
         import(asset('/executor-host.js')),
       ]);
       const authorizeUrl = validateSameOriginAuthorizeUrl(args.authorizeUrl);
-      const hostOrgId = args.hostOrgId !== undefined ? args.hostOrgId : (args.orgId ?? null);
-      const hostId = args.hostId !== undefined ? args.hostId : (args.targetHost ?? 'browser-local');
+      const pinnedHost = resolvePinnedVarlinkHost();
+      if (!pinnedHost) {
+        const reason = 'Varlink responder host identity (hostOrgId/hostId) is not configured on this host (fail-closed)';
+        return {
+          ok: false,
+          error: mod.ERR_PERMISSION_DENIED,
+          parameters: { reason },
+          reason,
+          authz: { allowed: false, error: mod.ERR_PERMISSION_DENIED, reason },
+        };
+      }
+      // B1 invariant: NEVER trust caller-supplied `args.hostOrgId`, `args.hostId`, or
+      // `args.resourceId` on the responder side. Pass ONLY the host-pinned identity into
+      // `BrowserVarlinkTunnelResponder`.
       return await mod.callRemotePqcTunnel({
         interfaceName: args.interfaceName ?? null,
         method: args.method,
         parameters: args.parameters ?? {},
         bearerJwt: args.bearerJwt,
         orgId: args.orgId,
-        hostOrgId,
-        targetHost: args.targetHost ?? 'browser-local',
-        hostId,
-        resourceId: args.resourceId ?? null,
+        hostOrgId: pinnedHost.orgId,
+        targetHost: args.targetHost ?? null,
+        hostId: pinnedHost.hostId,
         authorizeUrl,
         channelId: args.channelId,
         timeoutMs: args.timeoutMs ?? 15000,
