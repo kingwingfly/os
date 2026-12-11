@@ -1488,7 +1488,7 @@ test('Phase 6 (#137): POST /api/varlink/authorize enforces ML-DSA-87 SA JWT + Cl
   assert.equal(ownerReset.body.allowed, true);
   assert.equal(ownerReset.body.principal, ownerSa.principal);
   assert.equal(ownerReset.body.permission, 'varlink.boot.factory_reset');
-  assert.equal(ownerReset.body.target, 'var');
+  assert.equal(ownerReset.body.target, 'browser-1');
 
   // 4. Operator allowed on io.systemd.Manager.RestartUnit, denied 403 on io.systemd.Boot.FactoryReset.
   const opRestart = await edgePostJson(mf, '/api/varlink/authorize', {

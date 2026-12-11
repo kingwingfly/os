@@ -884,7 +884,7 @@ mod tests {
         assert_eq!(body["allowed"], true);
         assert_eq!(body["principal"], owner_sa.principal);
         assert_eq!(body["permission"], PERM_VARLINK_BOOT_FACTORY_RESET);
-        assert_eq!(body["target"], "var");
+        assert_eq!(body["target"], "browser-1");
 
         // 2. Operator allowed on Manager.RestartUnit (with target), denied 403 on FactoryReset.
         let op_jwt = sign_jwt(&op_sa, json!({}), now, now + 300, TEST_AUD);
