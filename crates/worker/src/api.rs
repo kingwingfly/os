@@ -498,11 +498,15 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         }
         (Method::Get, "/api/cloud-auth/status") => {
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            let registration_mode = registration_mode_from_env(env);
             run(state, move |db| {
-                cloud_auth_status_db(db, key.as_deref(), &session_secret)
+                cloud_auth_status_db(db, key.as_deref(), &session_secret, registration_mode)
             })
         }
         (Method::Post, "/api/cloud-auth/register") => {
+            if let Err(reply) = registration_mode_from_env(env).check_register() {
+                return Ok(reply);
+            }
             let https = url.scheme() == "https";
             let Ok(body) = req.json::<Value>().await else {
                 return Ok(Reply::error("Invalid cloud registration request", 400));
@@ -1735,7 +1739,92 @@ fn open_wrapped_slot(
     Ok(wrapped)
 }
 
-pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secret: &str) -> Reply {
+/// Server-side self-registration policy parsed from Worker `REGISTRATION_MODE`.
+///
+/// Defaults to [`RegistrationMode::Closed`] when unset and fails closed to `Closed`
+/// on any unrecognized value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationMode {
+    Open,
+    Invite,
+    Closed,
+}
+
+impl RegistrationMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Invite => "invite",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub(crate) const fn enabled(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    pub(crate) fn check_register(self) -> std::result::Result<(), Reply> {
+        match self {
+            Self::Open => Ok(()),
+            Self::Invite => Err(Reply::error(
+                "Account registration requires an invitation",
+                403,
+            )),
+            Self::Closed => Err(Reply::error(
+                "Account registration is currently disabled",
+                403,
+            )),
+        }
+    }
+}
+
+/// Parse `REGISTRATION_MODE` (`open` | `invite` | `closed`), trimmed and case-insensitive.
+/// Defaults to `Closed` when unset and fails closed to `Closed` on any unrecognized value.
+pub(crate) fn parse_registration_mode(raw: Option<&str>) -> RegistrationMode {
+    let Some(value) = raw else {
+        return RegistrationMode::Closed;
+    };
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("open") {
+        RegistrationMode::Open
+    } else if trimmed.eq_ignore_ascii_case("invite") {
+        RegistrationMode::Invite
+    } else {
+        RegistrationMode::Closed
+    }
+}
+
+fn registration_mode_from_env(env: &Env) -> RegistrationMode {
+    let raw = env.var("REGISTRATION_MODE").ok().map(|v| v.to_string());
+    parse_registration_mode(raw.as_deref())
+}
+
+const RESERVED_CLOUD_USERNAMES: &[&str] = &[
+    "root",
+    "admin",
+    "administrator",
+    "system",
+    "sysadmin",
+    "operator",
+    "official",
+    "support",
+    "security",
+    "guest",
+    "nobody",
+];
+
+/// Returns `true` if `name` (trimmed, case-insensitive) is reserved and cannot be self-registered.
+pub fn is_reserved_cloud_username(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    RESERVED_CLOUD_USERNAMES.contains(&normalized.as_str()) || normalized.starts_with("root-")
+}
+
+pub(crate) fn cloud_auth_status_db(
+    db: &mut Db,
+    key: Option<&str>,
+    session_secret: &str,
+    registration_mode: RegistrationMode,
+) -> Reply {
     let who = auth::identity(db, key);
     let signed_in = auth::signed_in(db, key) && !is_guest_id(who.id);
     let cloud_user = signed_in.then(|| db.username(who.id));
@@ -1755,6 +1844,7 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
         ml_dsa_87_pk_b64,
         pw_wrapped_keys,
         recovery_salt_b64,
+        recovery_pk_b64,
     ) = if let Some(ref k) = pqc {
         if !k.keyless {
             // Surface at-rest AEAD failures explicitly rather than suppressing them (L1).
@@ -1786,6 +1876,7 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
                 k.ml_dsa_87_pk_b64.clone(),
                 Some(pw_slot),
                 Some(rec_salt),
+                k.recovery_pk_b64.clone(),
             )
         } else {
             (
@@ -1796,10 +1887,11 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
                 None,
                 None,
                 None,
+                None,
             )
         }
     } else {
-        (None, None, false, None, None, None, None)
+        (None, None, false, None, None, None, None, None)
     };
     let (strict_volatile, strict_volatile_ver) = key
         .filter(|_| signed_in)
@@ -1813,6 +1905,8 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
         "groups": who.groups,
         "home": home,
         "root_bootstrapped": root_bootstrapped,
+        "registration_mode": registration_mode.as_str(),
+        "registration_enabled": registration_mode.enabled(),
         "user_id": user_id,
         "key_version": key_version,
         "keyless": keyless,
@@ -1820,6 +1914,7 @@ pub(crate) fn cloud_auth_status_db(db: &mut Db, key: Option<&str>, session_secre
         "ml_dsa_87_pk_b64": ml_dsa_87_pk_b64,
         "pw_wrapped_keys": pw_wrapped_keys,
         "recovery_salt_b64": recovery_salt_b64,
+        "recovery_pk_b64": recovery_pk_b64,
         "strict_volatile": strict_volatile,
         "strict_volatile_ver": strict_volatile_ver,
     }))
@@ -2264,6 +2359,23 @@ pub async fn login(
 /// The most cloud accounts guests may self-register, all told.
 const REGISTERED_MAX: usize = 1000;
 
+/// Enforce `REGISTRATION_MODE` before delegating to direct DB account registration.
+pub(crate) fn cloud_auth_register_db_with_mode(
+    db: &mut Db,
+    key: Option<&str>,
+    session_secret: &str,
+    https: bool,
+    registration_mode: RegistrationMode,
+    body: Value,
+) -> Reply {
+    if let Err(reply) = registration_mode.check_register() {
+        return reply;
+    }
+    cloud_auth_register_db(db, key, session_secret, https, body)
+}
+
+/// Direct DB cloud account registration. Callers handling HTTP requests MUST enforce
+/// `RegistrationMode::Open` via [`register`] or [`cloud_auth_register_db_with_mode`].
 pub(crate) fn cloud_auth_register_db(
     db: &mut Db,
     key: Option<&str>,
@@ -2301,11 +2413,20 @@ pub(crate) fn cloud_auth_register_db(
         return Reply::error("Invalid account registration request", 400);
     };
     let name = wanted.username;
+    // `os_core::permissions::valid_name` also rejects literal `"guest"` and `"guest-*"` prefixes;
+    // return HTTP 403 `"Username is reserved"` for exact `"guest"` while keeping HTTP 400 for
+    // syntactic failures (uppercase, whitespace, invalid characters) and `"guest-*"`.
     if !valid_name(&name) {
+        if name == "guest" {
+            return Reply::error("Username is reserved", 403);
+        }
         return Reply::error(
             "Username is invalid (start with a lowercase letter; up to 32 lowercase letters, digits, underscores, or hyphens)",
             400,
         );
+    }
+    if is_reserved_cloud_username(&name) {
+        return Reply::error("Username is reserved", 403);
     }
     if !auth::valid_standard_user_id(&wanted.user_id) {
         return Reply::error(
@@ -2426,6 +2547,10 @@ pub async fn register(
     https: bool,
     body: Value,
 ) -> Result<Reply> {
+    let registration_mode = registration_mode_from_env(env);
+    if let Err(reply) = registration_mode.check_register() {
+        return Ok(reply);
+    }
     if auth::limited(req, env, "register").await? {
         return Ok(Reply::error(
             "Too many attempts; please try again later",
@@ -2434,7 +2559,14 @@ pub async fn register(
     }
     let session_secret = env.secret("SESSION_SECRET")?.to_string();
     run(state, move |db| {
-        cloud_auth_register_db(db, key.as_deref(), &session_secret, https, body)
+        cloud_auth_register_db_with_mode(
+            db,
+            key.as_deref(),
+            &session_secret,
+            https,
+            registration_mode,
+            body,
+        )
     })
 }
 
@@ -4885,7 +5017,7 @@ mod cloud_auth_pqc_tests {
     #[test]
     fn bootstrap_root_one_time_lock_and_status() {
         let mut db = setup_db();
-        let st0 = cloud_auth_status_db(&mut db, None, SESSION_SECRET);
+        let st0 = cloud_auth_status_db(&mut db, None, SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st0.status, 200);
         assert_eq!(st0.body["root_bootstrapped"], json!(false));
 
@@ -4961,7 +5093,7 @@ mod cloud_auth_pqc_tests {
         let sess_key = cookie_key_from_reply(&ok);
         // H6: bootstrap MUST NOT pre-mint a server unlock_share!
         assert!(db.session_unlock_share(&sess_key, auth::now()).is_none());
-        let st1 = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET);
+        let st1 = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st1.status, 200);
         assert_eq!(st1.body["root_bootstrapped"], json!(true));
         assert_eq!(st1.body["signed_in"], json!(true));
@@ -5436,7 +5568,7 @@ mod cloud_auth_pqc_tests {
         assert!(db.session_unlock_share(&sess_key2, auth::now()).is_none());
 
         // GET /status and reauth challenge both return persisted recovery_salt_b64 (NOT new password salt!) (H2).
-        let st_after_pw = cloud_auth_status_db(&mut db, Some(&sess_key2), SESSION_SECRET);
+        let st_after_pw = cloud_auth_status_db(&mut db, Some(&sess_key2), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st_after_pw.status, 200);
         assert_eq!(st_after_pw.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
         assert_ne!(st_after_pw.body["recovery_salt_b64"], json!(rewrapped.new_kdf_params.salt_b64));
@@ -6116,7 +6248,7 @@ mod cloud_auth_pqc_tests {
         let sess_key = auth::token_hash(&tok);
 
         // First /status call MUST provision and persist a stable user_id and report keyless=true!
-        let st1 = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET);
+        let st1 = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st1.status, 200);
         assert!(st1.commit);
         assert_eq!(st1.body["keyless"], json!(true));
@@ -6125,7 +6257,7 @@ mod cloud_auth_pqc_tests {
         assert_eq!(st1.body["recovery_salt_b64"], Value::Null);
 
         // Second /status call returns the EXACT same persisted user_id!
-        let st2 = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET);
+        let st2 = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st2.status, 200);
         assert_eq!(st2.body["user_id"], json!(provisioned_uid));
         assert_eq!(st2.body["keyless"], json!(true));
@@ -6687,20 +6819,20 @@ mod cloud_auth_pqc_tests {
         let mut corrupt_pw = orig.clone();
         corrupt_pw.pw_wrapped_at_rest = Some("corrupted-aead-ciphertext".into());
         db.set_user_pqc_keys(&corrupt_pw);
-        let st_bad_pw = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET);
+        let st_bad_pw = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st_bad_pw.status, 500);
         assert_eq!(st_bad_pw.body["code"], json!("vault_storage_integrity_error"));
 
         let mut corrupt_rec = orig.clone();
         corrupt_rec.recovery_wrapped_at_rest = Some("corrupted-recovery-aead".into());
         db.set_user_pqc_keys(&corrupt_rec);
-        let st_bad_rec = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET);
+        let st_bad_rec = cloud_auth_status_db(&mut db, Some(&sess_key), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st_bad_rec.status, 500);
         assert_eq!(st_bad_rec.body["code"], json!("vault_storage_integrity_error"));
 
         // Wrong session secret (at-rest AEAD tag mismatch) ALSO surfaces HTTP 500!
         db.set_user_pqc_keys(&orig);
-        let st_wrong_secret = cloud_auth_status_db(&mut db, Some(&sess_key), "wrong-server-secret");
+        let st_wrong_secret = cloud_auth_status_db(&mut db, Some(&sess_key), "wrong-server-secret", RegistrationMode::Closed);
         assert_eq!(st_wrong_secret.status, 500);
         assert_eq!(st_wrong_secret.body["code"], json!("vault_storage_integrity_error"));
     }
@@ -6789,7 +6921,7 @@ mod cloud_auth_pqc_tests {
         db.set_user_pqc_keys(&missing_salt_pqc);
         assert!(effective_recovery_salt_b64(&missing_salt_pqc).is_none());
 
-        let st_missing = cloud_auth_status_db(&mut db, Some(&alice_sess), SESSION_SECRET);
+        let st_missing = cloud_auth_status_db(&mut db, Some(&alice_sess), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st_missing.status, 500);
         assert_eq!(st_missing.body["code"], json!("vault_storage_integrity_error"));
 
@@ -7431,7 +7563,7 @@ mod cloud_auth_pqc_tests {
         assert_eq!(unversioned_del_optout.status, 400);
         assert!(db.session_strict_volatile(&rotated_pqc_key));
         // Status endpoint exposes `strict_volatile` and `strict_volatile_ver` for fresh-tab CAS.
-        let st_strict = cloud_auth_status_db(&mut db, Some(&rotated_pqc_key), SESSION_SECRET);
+        let st_strict = cloud_auth_status_db(&mut db, Some(&rotated_pqc_key), SESSION_SECRET, RegistrationMode::Closed);
         assert_eq!(st_strict.status, 200);
         assert_eq!(st_strict.body["strict_volatile"], json!(true));
         assert_eq!(st_strict.body["strict_volatile_ver"], json!(ver1));
@@ -8544,5 +8676,317 @@ mod cloud_auth_pqc_tests {
         .err()
         .unwrap();
         assert_eq!(err_stage_old.status, 403);
+    }
+
+    #[test]
+    fn registration_mode_parsing_fails_closed() {
+        assert_eq!(parse_registration_mode(None), RegistrationMode::Closed);
+        assert_eq!(parse_registration_mode(Some("")), RegistrationMode::Closed);
+        assert_eq!(parse_registration_mode(Some("   \t\n")), RegistrationMode::Closed);
+        assert_eq!(parse_registration_mode(Some("open")), RegistrationMode::Open);
+        assert_eq!(parse_registration_mode(Some("OPEN ")), RegistrationMode::Open);
+        assert_eq!(parse_registration_mode(Some("  OpEn\t")), RegistrationMode::Open);
+        assert_eq!(parse_registration_mode(Some("invite")), RegistrationMode::Invite);
+        assert_eq!(parse_registration_mode(Some(" INVITE\n")), RegistrationMode::Invite);
+        assert_eq!(parse_registration_mode(Some("closed")), RegistrationMode::Closed);
+        assert_eq!(parse_registration_mode(Some(" CLOSED ")), RegistrationMode::Closed);
+        for invalid in ["garbage", "true", "1", "enabled", "open-beta", "invites", "off"] {
+            assert_eq!(
+                parse_registration_mode(Some(invalid)),
+                RegistrationMode::Closed,
+                "unrecognized REGISTRATION_MODE {invalid:?} must fail closed"
+            );
+        }
+
+        assert_eq!(RegistrationMode::Open.as_str(), "open");
+        assert!(RegistrationMode::Open.enabled());
+        assert_eq!(RegistrationMode::Invite.as_str(), "invite");
+        assert!(!RegistrationMode::Invite.enabled());
+        assert_eq!(RegistrationMode::Closed.as_str(), "closed");
+        assert!(!RegistrationMode::Closed.enabled());
+    }
+
+    #[test]
+    fn cloud_auth_status_exposes_registration_mode_signed_out_and_signed_in() {
+        let mut db = setup_db();
+        let (_, root_token) = auth::issue(&mut db, None, 0);
+        let root_sess = auth::token_hash(&root_token);
+
+        for (mode, expected_mode, expected_enabled) in [
+            (RegistrationMode::Closed, "closed", false),
+            (RegistrationMode::Invite, "invite", false),
+            (RegistrationMode::Open, "open", true),
+        ] {
+            let signed_out = cloud_auth_status_db(&mut db, None, SESSION_SECRET, mode);
+            assert_eq!(signed_out.status, 200);
+            assert_eq!(signed_out.body["signed_in"], json!(false));
+            assert_eq!(signed_out.body["registration_mode"], json!(expected_mode));
+            assert_eq!(signed_out.body["registration_enabled"], json!(expected_enabled));
+
+            let signed_in = cloud_auth_status_db(&mut db, Some(&root_sess), SESSION_SECRET, mode);
+            assert_eq!(signed_in.status, 200);
+            assert_eq!(signed_in.body["signed_in"], json!(true));
+            assert_eq!(signed_in.body["cloud_user"], json!("root"));
+            assert_eq!(signed_in.body["registration_mode"], json!(expected_mode));
+            assert_eq!(signed_in.body["registration_enabled"], json!(expected_enabled));
+        }
+    }
+
+    #[test]
+    fn cloud_auth_status_exposes_recovery_pk_only_when_enrolled() {
+        let mut db = setup_db();
+
+        // 1. Signed-out session: recovery_pk_b64 is null.
+        let signed_out = cloud_auth_status_db(&mut db, None, SESSION_SECRET, RegistrationMode::Closed);
+        assert_eq!(signed_out.status, 200);
+        assert_eq!(signed_out.body["signed_in"], json!(false));
+        assert!(signed_out.body["recovery_pk_b64"].is_null());
+
+        // 2. Signed-in keyless account (unbootstrapped root): recovery_pk_b64 is null.
+        let (_, root_token) = auth::issue(&mut db, None, 0);
+        let root_sess = auth::token_hash(&root_token);
+        let keyless = cloud_auth_status_db(&mut db, Some(&root_sess), SESSION_SECRET, RegistrationMode::Closed);
+        assert_eq!(keyless.status, 200);
+        assert_eq!(keyless.body["signed_in"], json!(true));
+        assert_eq!(keyless.body["keyless"], json!(true));
+        assert!(keyless.body["recovery_pk_b64"].is_null());
+
+        // 3. Signed-in PQC-enrolled account: recovery_pk_b64 matches enrolled ML-DSA-87 key.
+        let user_id = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &user_id,
+            "rec-pk-test-pw",
+            test_kdf([0xE3; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            json!({
+                "username": "recpkuser",
+                "user_id": user_id,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let uid = db.user("recpkuser").expect("registered user exists").id;
+        let (_, user_token) = auth::issue(&mut db, None, uid);
+        let user_sess = auth::token_hash(&user_token);
+        let enrolled_status = cloud_auth_status_db(&mut db, Some(&user_sess), SESSION_SECRET, RegistrationMode::Closed);
+        assert_eq!(enrolled_status.status, 200);
+        assert_eq!(enrolled_status.body["signed_in"], json!(true));
+        assert_eq!(enrolled_status.body["keyless"], json!(false));
+        assert_eq!(enrolled_status.body["recovery_pk_b64"], json!(enroll.recovery_pk_b64));
+    }
+
+    #[test]
+    fn cloud_auth_register_enforces_registration_mode() {
+        let mut db = setup_db();
+        let user_id = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &user_id,
+            "gate-pw-1",
+            test_kdf([0xD1; 32]),
+        )
+        .unwrap();
+        let payload = json!({
+            "username": "gateuser",
+            "user_id": user_id,
+            "kdf": enroll.kdf_params,
+            "recovery_salt_b64": enroll.recovery_salt_b64,
+            "auth_pk_b64": enroll.auth_pk_b64,
+            "recovery_pk_b64": enroll.recovery_pk_b64,
+            "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+            "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+            "pw_wrapped_keys": enroll.pw_wrapped_keys,
+            "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+        });
+
+        let closed = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Closed,
+            payload.clone(),
+        );
+        assert_eq!(closed.status, 403);
+        assert!(!closed.commit);
+        assert_eq!(
+            closed.body["error"],
+            json!("Account registration is currently disabled")
+        );
+        assert!(db.user("gateuser").is_none());
+
+        let closed_empty = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Closed,
+            json!({}),
+        );
+        assert_eq!(closed_empty.status, 403);
+        assert_eq!(
+            closed_empty.body["error"],
+            json!("Account registration is currently disabled")
+        );
+
+        let invite = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Invite,
+            payload.clone(),
+        );
+        assert_eq!(invite.status, 403);
+        assert!(!invite.commit);
+        assert_eq!(
+            invite.body["error"],
+            json!("Account registration requires an invitation")
+        );
+        assert!(db.user("gateuser").is_none());
+
+        let open = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            payload,
+        );
+        assert_eq!(open.status, 201);
+        assert!(open.commit);
+        assert_eq!(open.body["cloud_user"], json!("gateuser"));
+        assert!(db.user("gateuser").is_some());
+    }
+
+    #[test]
+    fn cloud_auth_register_blocks_reserved_usernames() {
+        let mut db = setup_db();
+        let reserved_exact = [
+            "root",
+            "admin",
+            "administrator",
+            "system",
+            "sysadmin",
+            "operator",
+            "official",
+            "support",
+            "security",
+            "guest",
+            "nobody",
+        ];
+        let reserved_prefix = ["root-ops", "root-1", "root-test"];
+
+        for name in reserved_exact.iter().chain(reserved_prefix.iter()) {
+            assert!(
+                is_reserved_cloud_username(name),
+                "{name:?} must be classified as reserved"
+            );
+            assert!(
+                is_reserved_cloud_username(&format!("  {} \t", name.to_ascii_uppercase())),
+                "trimmed case-insensitive variant of {name:?} must be classified as reserved"
+            );
+        }
+        assert!(is_reserved_cloud_username("root-"));
+        for allowed in ["alice", "rooter", "admin1", "my-root", "guests", "root_ops"] {
+            assert!(
+                !is_reserved_cloud_username(allowed),
+                "{allowed:?} must NOT be classified as reserved"
+            );
+        }
+
+        let probe_uid = auth::new_user_id();
+        let probe_enroll = pqc_auth::generate_enrollment_with_params(
+            &probe_uid,
+            "reserved-probe-pw",
+            test_kdf([0xD2; 32]),
+        )
+        .unwrap();
+        let make_body = |username: &str, uid: &str, enroll: &pqc_auth::EnrollmentOutput| {
+            json!({
+                "username": username,
+                "user_id": uid,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            })
+        };
+
+        // Format validation runs before reserved check (uppercase / padded names return 400).
+        for malformed in ["Admin", " admin ", "ROOT-ops"] {
+            let r = cloud_auth_register_db(
+                &mut db,
+                None,
+                SESSION_SECRET,
+                true,
+                make_body(malformed, &probe_uid, &probe_enroll),
+            );
+            assert_eq!(r.status, 400, "malformed name {malformed:?} must fail 400");
+        }
+
+        // Every reserved exact name and `root-*` name is rejected with 403 even when Open.
+        for name in reserved_exact.iter().chain(reserved_prefix.iter()) {
+            let r = cloud_auth_register_db_with_mode(
+                &mut db,
+                None,
+                SESSION_SECRET,
+                true,
+                RegistrationMode::Open,
+                make_body(name, &probe_uid, &probe_enroll),
+            );
+            assert_eq!(r.status, 403, "reserved username {name:?} must fail 403");
+            assert!(!r.commit);
+            assert_eq!(r.body["error"], json!("Username is reserved"));
+            if *name != "root" && *name != "guest" {
+                assert!(
+                    db.user(name).is_none(),
+                    "reserved username {name:?} must not be persisted"
+                );
+            }
+        }
+
+        // Non-reserved similar names (`alice`, `rooter`, `admin1`) succeed when Open.
+        for (idx, allowed) in ["alice", "rooter", "admin1"].iter().enumerate() {
+            let uid = auth::new_user_id();
+            let enroll = pqc_auth::generate_enrollment_with_params(
+                &uid,
+                &format!("allowed-pw-{idx}"),
+                test_kdf([0xD3 + idx as u8; 32]),
+            )
+            .unwrap();
+            let r = cloud_auth_register_db_with_mode(
+                &mut db,
+                None,
+                SESSION_SECRET,
+                true,
+                RegistrationMode::Open,
+                make_body(allowed, &uid, &enroll),
+            );
+            assert_eq!(
+                r.status, 201,
+                "allowed username {allowed:?} must succeed: {:?}",
+                r.body
+            );
+            assert_eq!(r.body["cloud_user"], json!(allowed));
+            assert!(db.user(allowed).is_some());
+        }
     }
 }

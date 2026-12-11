@@ -30,6 +30,8 @@ extern "C" {
     pub fn bridge_switch_local_user(username: &str, password: &str) -> js_sys::Promise;
     #[wasm_bindgen(js_namespace = osDesktop, js_name = openSettings)]
     fn bridge_open_settings(section: &str) -> js_sys::Promise;
+    #[wasm_bindgen(js_namespace = console, js_name = warn)]
+    fn console_warn(val: &JsValue);
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +44,7 @@ pub struct Desktop {
     pub restarting: RwSignal<bool>,
     pub powered_off: RwSignal<bool>,
     pub power_pending: RwSignal<Option<&'static str>>,
+    pub power_error: RwSignal<Option<String>>,
     pub loading_label: RwSignal<Option<String>>,
     pub launching_apps: RwSignal<Vec<String>>,
 }
@@ -82,6 +85,7 @@ impl Desktop {
             restarting: RwSignal::new(false),
             powered_off: RwSignal::new(false),
             power_pending: RwSignal::new(None),
+            power_error: RwSignal::new(None),
             loading_label: RwSignal::new(None),
             launching_apps: RwSignal::new(Vec::new()),
         };
@@ -137,14 +141,18 @@ impl Desktop {
         if self.power_pending.get_untracked().is_some() {
             return;
         }
+        self.power_error.set(None);
         self.power_pending.set(Some(if open_boot_menu {
             "Rebooting to Boot Menu…"
         } else {
             "Rebooting…"
         }));
         spawn_local(async move {
-            let _ = JsFuture::from(bridge_reboot_system(open_boot_menu)).await;
-            self.power_pending.set(None);
+            if let Err(err) = JsFuture::from(bridge_reboot_system(open_boot_menu)).await {
+                console_warn(&err);
+                self.power_error.set(Some(crate::js_message(err)));
+                self.power_pending.set(None);
+            }
         });
     }
 
@@ -152,12 +160,19 @@ impl Desktop {
         if self.power_pending.get_untracked().is_some() {
             return;
         }
+        self.power_error.set(None);
         self.power_pending.set(Some("Powering off…"));
         spawn_local(async move {
-            let res = JsFuture::from(bridge_poweroff_system()).await;
-            self.power_pending.set(None);
-            if res.is_ok() {
-                self.powered_off.set(true);
+            match JsFuture::from(bridge_poweroff_system()).await {
+                Ok(_) => {
+                    self.power_pending.set(None);
+                    self.powered_off.set(true);
+                }
+                Err(err) => {
+                    console_warn(&err);
+                    self.power_error.set(Some(crate::js_message(err)));
+                    self.power_pending.set(None);
+                }
             }
         });
     }
@@ -266,6 +281,7 @@ pub fn run(desktop: Desktop) {
     let on_system_poweroff = Closure::<dyn FnMut(bool)>::new(move |off: bool| {
         desktop.powered_off.set(off);
         desktop.power_pending.set(None);
+        desktop.power_error.set(None);
     });
     let _ = js_sys::Reflect::set(
         &cbs,

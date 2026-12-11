@@ -77,8 +77,50 @@ function failureHeading(kind) {
     case 'not_bootable': return 'Root Filesystem Is Not Bootable';
     case 'subvol_missing': return 'Subvolume Not Found';
     case 'volume_missing': return 'Volume Not Found';
+    case 'stage0_inspect_failed': return 'Boot Menu Inspection Failed';
     default: return 'Stage 1 Boot Halted';
   }
+}
+
+function resolveStage0Theme() {
+  try {
+    const stored = localStorage.getItem('os-theme');
+    if (stored === 'dark' || stored === 'light') return stored;
+  } catch {}
+  try {
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+  } catch {}
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'dark'
+    ? 'dark'
+    : 'light';
+}
+
+function applyStage0Theme(next, { persist = false } = {}) {
+  const normalized = next === 'dark' ? 'dark' : 'light';
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.theme = normalized;
+  }
+  if (persist) {
+    try { localStorage.setItem('os-theme', normalized); } catch {}
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('os:theme', { detail: normalized }));
+      let dockAutohide = false;
+      try { dockAutohide = localStorage.getItem('os-dock-autohide') === 'true'; } catch {}
+      window.dispatchEvent(new CustomEvent('os:preferences-changed', {
+        detail: { theme: normalized, dock_autohide: dockAutohide, source: 'stage0' },
+      }));
+    }
+  }
+  return normalized;
+}
+
+function themeToggleIconSvg(currentTheme) {
+  if (currentTheme === 'dark') {
+    return '<svg class="stage0-theme-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.6v1.6M10 15.8v1.6M2.6 10h1.6M15.8 10h1.6M4.8 4.8l1.1 1.1M14.1 14.1l1.1 1.1M15.2 4.8l-1.1 1.1M5.9 14.1l-1.1 1.1"/></svg>';
+  }
+  return '<svg class="stage0-theme-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 11.8A6.8 6.8 0 0 1 8.2 3.5a6.8 6.8 0 1 0 8.3 8.3Z"/></svg>';
 }
 
 export function installStage0BootMenu() {
@@ -95,14 +137,144 @@ export function installStage0BootMenu() {
   let busy = false;
   let statusNote = '';
   let countdown = null;
+  let countdownTotal = 0;
+  let countdownDeadlineMs = 0;
+  let countdownPaused = false;
+  let countdownPausedPct = 0;
   let countdownTimer = null;
+  let currentTheme = resolveStage0Theme();
 
-  function stopCountdown() {
+  function currentCountdownPct() {
+    if (countdownPaused) return countdownPausedPct;
+    if (countdown == null || countdownTotal <= 0) return 0;
+    const remainingMs = Math.max(0, countdownDeadlineMs - Date.now());
+    return Math.max(0, Math.min(100, (remainingMs / (countdownTotal * 1000)) * 100));
+  }
+
+  function buildCountdownHtml(active) {
+    if (countdown == null && !countdownPaused) return '';
+    const pct = currentCountdownPct();
+    const roundedPct = Math.round(pct);
+    const label = active?.title || active?.id || '';
+    if (countdownPaused) {
+      return `
+        <div class="stage0-countdown is-paused" role="status" data-stage0-countdown data-stage0-countdown-state="paused">
+          <div class="stage0-countdown-row">
+            <span class="stage0-countdown-pill" data-stage0-countdown-seconds>Paused</span>
+            <span class="stage0-countdown-text" data-stage0-countdown-text>Auto-boot paused — press Enter or click Boot Selected when ready.</span>
+          </div>
+          <div class="stage0-countdown-track" role="progressbar" aria-label="Auto-boot countdown (paused)" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${roundedPct}">
+            <div class="stage0-countdown-bar" data-stage0-countdown-bar style="width: ${pct.toFixed(1)}%"></div>
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div class="stage0-countdown is-active" role="status" aria-live="off" data-stage0-countdown data-stage0-countdown-state="active">
+        <div class="stage0-countdown-row">
+          <span class="stage0-countdown-pill" data-stage0-countdown-seconds>${countdown}s</span>
+          <span class="stage0-countdown-text" data-stage0-countdown-text>Auto-booting &ldquo;${escHtml(label)}&rdquo; in ${countdown}s &mdash; press any key or click to pause</span>
+          <button type="button" class="stage0-countdown-pause" data-stage0-countdown-pause>Pause</button>
+        </div>
+        <div class="stage0-countdown-track" role="progressbar" aria-label="Auto-boot countdown" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${roundedPct}">
+          <div class="stage0-countdown-bar" data-stage0-countdown-bar style="width: ${pct.toFixed(1)}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function syncCountdownDom() {
+    if (!rootEl) return;
+    const wrap = rootEl.querySelector('[data-stage0-countdown]');
+    if (!wrap) return;
+    const pct = currentCountdownPct();
+    const roundedPct = Math.round(pct);
+    const bar = wrap.querySelector('[data-stage0-countdown-bar]');
+    const track = wrap.querySelector('.stage0-countdown-track');
+    const pill = wrap.querySelector('[data-stage0-countdown-seconds]');
+    const text = wrap.querySelector('[data-stage0-countdown-text]');
+    const pauseBtn = wrap.querySelector('[data-stage0-countdown-pause]');
+    if (countdownPaused) {
+      wrap.classList.remove('is-active');
+      wrap.classList.add('is-paused');
+      wrap.dataset.stage0CountdownState = 'paused';
+      if (pill) pill.textContent = 'Paused';
+      if (text) text.textContent = 'Auto-boot paused — press Enter or click Boot Selected when ready.';
+      if (pauseBtn) pauseBtn.remove();
+      if (track) {
+        track.setAttribute('aria-label', 'Auto-boot countdown (paused)');
+        track.setAttribute('aria-valuenow', String(roundedPct));
+      }
+      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+      return;
+    }
+    if (countdown != null) {
+      const entries = combinedEntries();
+      const active = entries[selectedIdx] ?? null;
+      const label = active?.title || active?.id || '';
+      wrap.classList.remove('is-paused');
+      wrap.classList.add('is-active');
+      wrap.dataset.stage0CountdownState = 'active';
+      if (pill) pill.textContent = `${countdown}s`;
+      if (text) text.textContent = `Auto-booting "${label}" in ${countdown}s — press any key or click to pause`;
+      if (track) {
+        track.setAttribute('aria-label', 'Auto-boot countdown');
+        track.setAttribute('aria-valuenow', String(roundedPct));
+      }
+      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+    }
+  }
+
+  function stopCountdown({ clearPaused = true } = {}) {
     if (countdownTimer != null) {
       clearInterval(countdownTimer);
       countdownTimer = null;
     }
     countdown = null;
+    countdownDeadlineMs = 0;
+    if (clearPaused) {
+      countdownTotal = 0;
+      countdownPaused = false;
+      countdownPausedPct = 0;
+    }
+  }
+
+  function pauseCountdown({ updateDom = true } = {}) {
+    if (countdown == null) return false;
+    countdownPausedPct = currentCountdownPct();
+    stopCountdown({ clearPaused: false });
+    countdownPaused = true;
+    if (updateDom) {
+      if (rootEl?.querySelector('[data-stage0-countdown]')) {
+        syncCountdownDom();
+      } else if (state) {
+        render();
+      }
+    }
+    return true;
+  }
+
+  function onExternalThemeChange() {
+    const resolved = resolveStage0Theme();
+    if (resolved !== currentTheme) {
+      currentTheme = resolved;
+      if (rootEl && state) render();
+    }
+  }
+
+  function onStorageThemeChange(e) {
+    if (e?.key && e.key !== 'os-theme') return;
+    const resolved = resolveStage0Theme();
+    if (resolved !== currentTheme) {
+      currentTheme = applyStage0Theme(resolved, { persist: false });
+      if (rootEl && state) render();
+    }
+  }
+
+  function onRootPointerDown() {
+    if (countdown != null && !busy) {
+      pauseCountdown({ updateDom: true });
+    }
   }
 
   function combinedEntries() {
@@ -139,9 +311,12 @@ export function installStage0BootMenu() {
   }
 
   function cleanup() {
-    stopCountdown();
+    stopCountdown({ clearPaused: true });
     document.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('os:theme', onExternalThemeChange);
+    window.removeEventListener('storage', onStorageThemeChange);
     if (rootEl) {
+      rootEl.removeEventListener('pointerdown', onRootPointerDown, true);
       rootEl.remove();
       rootEl = null;
     }
@@ -417,10 +592,7 @@ export function installStage0BootMenu() {
     if (!rootEl || !state || busy) return;
     const tag = (e.target?.tagName || '').toLowerCase();
     const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
-    if (countdown != null) {
-      stopCountdown();
-      render();
-    }
+    const pausedNow = countdown != null ? pauseCountdown({ updateDom: true }) : false;
     if (inInput) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -430,6 +602,19 @@ export function installStage0BootMenu() {
       } else if (e.key === 'Enter' && e.target?.dataset?.stage0CmdlineInput) {
         e.preventDefault();
         void bootSelected();
+      }
+      return;
+    }
+    if (pausedNow && (e.key === ' ' || e.code === 'Space')) {
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (editorOpen || showSignIn) {
+        e.preventDefault();
+        editorOpen = false;
+        showSignIn = false;
+        render();
       }
       return;
     }
@@ -479,7 +664,10 @@ export function installStage0BootMenu() {
       rootEl.setAttribute('aria-modal', 'true');
       rootEl.setAttribute('aria-label', 'Stage 0 Boot Menu');
       document.body.appendChild(rootEl);
+      rootEl.addEventListener('pointerdown', onRootPointerDown, true);
       document.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('os:theme', onExternalThemeChange);
+      window.addEventListener('storage', onStorageThemeChange);
     }
 
     const entries = combinedEntries();
@@ -535,7 +723,7 @@ export function installStage0BootMenu() {
       if (entry.id === defaultId) badges.push('<span class="stage0-badge def">Default</span>');
       if (entry._source === 'one-shot' || entry.id === oneshotId) badges.push('<span class="stage0-badge oneshot">One-Shot</span>');
       return `
-        <button type="button" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(entry.id)}" ${busy ? 'disabled' : ''}>
+        <button type="button" role="option" aria-selected="${isSel ? 'true' : 'false'}" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(entry.id)}" ${busy ? 'disabled' : ''}>
           <div class="stage0-entry-main">
             <span class="stage0-entry-cursor">${isSel ? '▶' : ''}</span>
             <span class="stage0-entry-title">${escHtml(entry.title || entry.id)}</span>
@@ -578,6 +766,10 @@ export function installStage0BootMenu() {
               ? `<span class="stage0-pill cloud">Cloud: ${escHtml(cloudContextUser)}</span>`
               : `<button type="button" class="stage0-link-btn" data-stage0-load-cloud-presets ${busy ? 'disabled' : ''}>Load Cloud Presets</button>
                  <button type="button" class="stage0-link-btn" data-stage0-toggle-signin>Sign in for Cloud Presets…</button>`}
+            <button type="button" class="stage0-theme-btn" data-stage0-theme-toggle aria-label="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" aria-pressed="${currentTheme === 'dark' ? 'true' : 'false'}" title="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme">
+              ${themeToggleIconSvg(currentTheme)}
+              <span>${currentTheme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
           </div>
         </header>
 
@@ -591,7 +783,7 @@ export function installStage0BootMenu() {
         ${cloudFetchError ? `<div class="stage0-note">${escHtml(cloudFetchError)}</div>` : ''}
         ${editorHtml}
         ${statusNote ? `<div class="stage0-status" role="status" data-stage0-status>${escHtml(statusNote)}</div>` : ''}
-        ${countdown != null ? `<div class="stage0-countdown" data-stage0-countdown>Booting "${escHtml(active?.title || active?.id || '')}" in ${countdown}s… (press any key to pause)</div>` : ''}
+        ${buildCountdownHtml(active)}
 
         <footer class="stage0-footer">
           <div class="stage0-actions">
@@ -607,7 +799,7 @@ export function installStage0BootMenu() {
 
     rootEl.querySelectorAll('[data-stage0-entry-idx]').forEach(btn => {
       btn.addEventListener('click', () => {
-        stopCountdown();
+        pauseCountdown({ updateDom: false });
         const idx = Number(btn.dataset.stage0EntryIdx);
         if (Number.isInteger(idx)) {
           selectedIdx = idx;
@@ -624,6 +816,14 @@ export function installStage0BootMenu() {
       });
     });
 
+    rootEl.querySelector('[data-stage0-theme-toggle]')?.addEventListener('click', () => {
+      pauseCountdown({ updateDom: false });
+      currentTheme = applyStage0Theme(currentTheme === 'dark' ? 'light' : 'dark', { persist: true });
+      render();
+    });
+    rootEl.querySelector('[data-stage0-countdown-pause]')?.addEventListener('click', () => {
+      pauseCountdown({ updateDom: true });
+    });
     rootEl.querySelector('[data-stage0-boot-btn]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-retry]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-reset-legacy-profile]')?.addEventListener('click', () => void resetLegacyProfile());
@@ -634,7 +834,7 @@ export function installStage0BootMenu() {
       if (localEntry) void setDefaultSelected(localEntry.id);
     });
     rootEl.querySelector('[data-stage0-edit-btn]')?.addEventListener('click', () => {
-      stopCountdown();
+      pauseCountdown({ updateDom: false });
       editorOpen = !editorOpen;
       if (editorOpen && active) editorText = entryOptionsString(active);
       render();
@@ -646,12 +846,12 @@ export function installStage0BootMenu() {
     rootEl.querySelector('[data-stage0-default-btn]')?.addEventListener('click', () => void setDefaultSelected());
     rootEl.querySelector('[data-stage0-save-btn]')?.addEventListener('click', () => void saveSelectedPresetToEsp());
     rootEl.querySelector('[data-stage0-load-cloud-presets]')?.addEventListener('click', () => {
-      stopCountdown();
+      pauseCountdown({ updateDom: false });
       void fetchOnlineCloudPresets({ explicit: true });
     });
     rootEl.querySelectorAll('[data-stage0-toggle-signin]').forEach(btn => {
       btn.addEventListener('click', () => {
-        stopCountdown();
+        pauseCountdown({ updateDom: false });
         showSignIn = !showSignIn;
         render();
         rootEl.querySelector('[data-stage0-user]')?.focus();
@@ -690,23 +890,27 @@ export function installStage0BootMenu() {
     editorOpen = Boolean(state.failure) && typeof menuState.cmdlineOverride === 'string';
     if (editorOpen) editorText = menuState.cmdlineOverride;
 
-    stopCountdown();
+    currentTheme = applyStage0Theme(resolveStage0Theme(), { persist: false });
+    stopCountdown({ clearPaused: true });
     const timeoutSecs = typeof state.timeout?.seconds === 'number' ? state.timeout.seconds : 0;
     if (!state.failure && !state.forced && timeoutSecs > 0) {
+      countdownTotal = timeoutSecs;
       countdown = timeoutSecs;
+      countdownDeadlineMs = Date.now() + timeoutSecs * 1000;
       countdownTimer = setInterval(() => {
         if (countdown == null || busy) {
-          stopCountdown();
+          stopCountdown({ clearPaused: false });
           return;
         }
-        countdown -= 1;
-        if (countdown <= 0) {
-          stopCountdown();
+        const remainingMs = countdownDeadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          stopCountdown({ clearPaused: true });
           void bootSelected(null, { autoBoot: true });
-        } else {
-          render();
+          return;
         }
-      }, 1000);
+        countdown = Math.max(1, Math.ceil(remainingMs / 1000));
+        syncCountdownDom();
+      }, 100);
     }
 
     render();

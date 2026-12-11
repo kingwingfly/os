@@ -737,6 +737,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
         await releaseLocalInitOwner();
         localInitState = 'stopped';
         broadcastInitStatus();
+        rejectPendingPowerAction({ errno: 'ECANCELED', detail: 'PID 1 shutdown was aborted.' });
         if (stage1 && !stage1SwitchRootVerified) {
           settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: 'Stage 1 /init aborted before switch_root.' });
         }
@@ -764,29 +765,23 @@ async function launchLocalInit({ stage1 = false } = {}) {
           localInitError = `clean root close failed: ${closeErr?.message ?? String(closeErr)}`;
           localInitState = 'failed';
           broadcastInitStatus();
-          if (pendingPowerAction) {
-            const p = pendingPowerAction;
-            pendingPowerAction = null;
-            p.reject({ errno: failure(closeErr).errno, detail: localInitError });
-          }
+          rejectPendingPowerAction({ errno: failure(closeErr).errno, detail: localInitError });
           return;
         }
         if (closed?.shutdown?.clean === false) {
           localInitError = 'PID 1 reported unclean shutdown / unmount failure';
           localInitState = 'failed';
           broadcastInitStatus();
-          if (pendingPowerAction) {
-            const p = pendingPowerAction;
-            pendingPowerAction = null;
-            p.reject({ errno: 'EIO', detail: localInitError });
-          }
+          rejectPendingPowerAction({ errno: 'EIO', detail: localInitError });
           return;
         }
         const shutdownMode = closed?.shutdown?.mode;
         if (shutdownMode === 'poweroff') {
+          pendingRebootBootMenu = false;
           // Codex H5: Normal PID 1 poweroff MUST immediately zeroize volatile vault custody.
           zeroizeVaultCustody({ broadcastType: 'vault-locked' });
           desktopActive = false;
+          stopLingeringGuiJobs();
           broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
           if (pendingPowerAction) {
             const p = pendingPowerAction;
@@ -798,7 +793,10 @@ async function launchLocalInit({ stage1 = false } = {}) {
         // Honor `service reboot` / `reboot` cleanly after durable root close (Codex Finding #21, #128).
         if (shutdownMode === 'reboot') {
           clearKernelVolumeKeyMaterial();
-          const bootMenu = Boolean(closed?.reboot_menu || pendingPowerAction?.bootMenu);
+          const bootMenu = Boolean(closed?.reboot_menu || pendingPowerAction?.bootMenu || pendingRebootBootMenu);
+          pendingRebootBootMenu = false;
+          desktopActive = false;
+          stopLingeringGuiJobs();
           if (pendingPowerAction) {
             const p = pendingPowerAction;
             pendingPowerAction = null;
@@ -806,7 +804,6 @@ async function launchLocalInit({ stage1 = false } = {}) {
             return;
           }
           if (desktopAttached && ports.size > 0) {
-            desktopActive = false;
             broadcast({ v: VERSION, type: 'event', event: 'system-reboot', value: { clean: true, bootMenu } });
             return;
           }
@@ -875,6 +872,12 @@ async function launchLocalInit({ stage1 = false } = {}) {
             broadcastInitStatus();
           }
         }
+        if (pendingPowerAction) {
+          rejectPendingPowerAction({
+            errno: 'EIO',
+            detail: `PID 1 exited cleanly without recording ${pendingPowerAction.action} shutdown mode.`,
+          });
+        }
         return;
       }
       await releaseLocalInitOwner();
@@ -882,8 +885,10 @@ async function launchLocalInit({ stage1 = false } = {}) {
       localInitError = error.trim() || `init exited with status ${result?.status ?? 'unknown'}`;
       localInitState = 'failed';
       broadcastInitStatus();
+      const hadPendingPowerExit = Boolean(pendingPowerAction);
+      rejectPendingPowerAction({ errno: 'EIO', detail: localInitError });
       if (error.trim()) console.warn('local PID 1 init exited:', error.trim());
-      if (runId === localInitRunId && !localInitAbort && localInitFailures <= 3) {
+      if (!hadPendingPowerExit && runId === localInitRunId && !localInitAbort && localInitFailures <= 3) {
         setTimeout(() => {
           if (runId === localInitRunId && !localInitAbort) void launchLocalInit();
         }, 250);
@@ -897,13 +902,15 @@ async function launchLocalInit({ stage1 = false } = {}) {
       localInitError = String(err?.message ?? err ?? 'init launch failed');
       localInitState = 'failed';
       broadcastInitStatus();
+      const hadPendingPowerErr = Boolean(pendingPowerAction);
+      rejectPendingPowerAction({ errno: failure(err).errno, detail: localInitError });
       console.warn('local PID 1 init launch failed:', err);
       if (stage1 && !stage1SwitchRootVerified) {
         await abortUnhealthyOfflineBoot();
         settleStage1Handoff(runId, { ok: false, stage: 'stage1_recovery', error: localInitError });
         return;
       }
-      if (runId === localInitRunId && !localInitAbort && localInitFailures <= 3) {
+      if (!hadPendingPowerErr && runId === localInitRunId && !localInitAbort && localInitFailures <= 3) {
         setTimeout(() => {
           if (runId === localInitRunId && !localInitAbort) void launchLocalInit();
         }, 250);
@@ -1520,6 +1527,17 @@ async function refreshAuthenticatedBootTrustForReboot() {
 
 function boot(bootOverride = null) {
   if (starting) return starting;
+  if (bootOverride && queuedBootOverride && typeof bootOverride === 'object' && typeof queuedBootOverride === 'object') {
+    bootOverride = {
+      ...queuedBootOverride,
+      ...bootOverride,
+      forceBootMenu: Boolean(queuedBootOverride.forceBootMenu || bootOverride.forceBootMenu),
+    };
+  } else {
+    bootOverride = bootOverride ?? queuedBootOverride;
+  }
+  queuedBootOverride = null;
+  pendingRebootBootMenu = false;
   let pendingChoice = null;
   currentBootStage = 'stage0';
   lastBootRes = null;
@@ -1808,13 +1826,15 @@ function boot(bootOverride = null) {
         // any root volume (#128). 0 network RPCs offline!
         const cachedOptsJson = bootOptsCached ? JSON.stringify(bootOptsCached) : undefined;
         let espInfo = null;
+        let stage0InspectErr = null;
         try {
           espInfo = JSON.parse(await kernel.stage0_inspect(
             cowfsStore,
             profile ? JSON.stringify(profile) : undefined,
             cachedOptsJson,
           ));
-        } catch {
+        } catch (err) {
+          stage0InspectErr = err;
           espInfo = null;
         }
 
@@ -1850,12 +1870,16 @@ function boot(bootOverride = null) {
             forced: true,
           });
           if (!profile && stage0CachedProfile) profile = stage0CachedProfile;
-        } else if (shouldPauseFirst && espInfo) {
+        } else if (shouldPauseFirst && (espInfo || forceMenu)) {
           pendingChoice = await waitForStage0Choice({
             paused: true,
             esp: espInfo,
-            failure: null,
-            timeout: espInfo.loader?.timeout ?? { seconds: 0 },
+            failure: espInfo ? null : {
+              kind: 'stage0_inspect_failed',
+              message: 'Failed to inspect /boot ESP entries.',
+              detail: stage0InspectErr ? (failure(stage0InspectErr).detail || String(stage0InspectErr?.message ?? stage0InspectErr)) : '',
+            },
+            timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
             forced: forceMenu,
           });
         }
@@ -2093,6 +2117,45 @@ const guiCanvases = new Map();
 let seatEpoch = 0, inputQueue = Promise.resolve();
 let desktopStarting = null, desktopActive = false, desktopAttached = false, desktopActionsStarting = null;
 let pendingPowerAction = null;
+let pendingRebootBootMenu = false;
+let queuedBootOverride = null;
+let killReconcileQueued = false;
+const POWER_ACTION_TIMEOUT_MS = 20_000;
+
+function rejectPendingPowerAction(err) {
+  if (!pendingPowerAction) return;
+  const p = pendingPowerAction;
+  pendingPowerAction = null;
+  pendingRebootBootMenu = false;
+  p.reject(err);
+}
+
+function stopLingeringGuiJobs() {
+  try { closeDesktopActionsServer(); } catch {}
+  try { resetAllPreviewWorkers(); } catch {}
+  try { clearAllGuiLoading(); } catch {}
+  for (const entry of [...guiJobs.values()]) {
+    try { entry.job.signal(15); } catch {}
+  }
+}
+
+// PID 1 and per-user `init` deliver reverse-shutdown signals via `os_posix::batch([Call::Kill])`
+// (`proc_sys`), which otherwise waits up to 5s for the background `reconcile()` timer in
+// `executor.js`. Coalesce an immediate follow-up `reconcile()` pair so signals land right away.
+function scheduleKillReconcile() {
+  if (killReconcileQueued) return;
+  killReconcileQueued = true;
+  setTimeout(() => {
+    killReconcileQueued = false;
+    void (guiExecutor ? Promise.resolve(guiExecutor) : import(asset('/executor-host.js')))
+      .then(async exec => {
+        if (typeof exec?.reconcile !== 'function') return;
+        await exec.reconcile();
+        await exec.reconcile();
+      })
+      .catch(() => {});
+  }, 0);
+}
 let desktopActionsSrv = null, desktopActionSeq = 0, desktopActionsGen = 0, desktopActionsChain = Promise.resolve();
 const desktopActionClients = new Map();
 const textEncoder = new TextEncoder(), textDecoder = new TextDecoder();
@@ -4322,39 +4385,86 @@ async function dispatch(message, host, tab, internal = false) {
     case 'system_power_action': {
       const action = args.action === 'poweroff' ? 'poweroff' : args.action === 'reboot' ? 'reboot' : null;
       if (!action) throw { errno: 'EINVAL', detail: 'expected action reboot or poweroff' };
-      const bootMenu = Boolean(args.bootMenu);
-      guiExecutor ??= await import(asset('/executor-host.js'));
-      if (localInitState === 'running' && localInitJob) {
-        let resolveWait, rejectWait;
-        const done = new Promise((res, rej) => { resolveWait = res; rejectWait = rej; });
-        pendingPowerAction = { action, bootMenu, resolve: resolveWait, reject: rejectWait };
-        try {
-          await kernel.system_power_control_rpc(action, guiExecutor.mountSocketOp);
-        } catch (err) {
-          pendingPowerAction = null;
-          throw err;
+      const bootMenu = action === 'reboot' && Boolean(args.bootMenu);
+      if (pendingPowerAction) {
+        if (pendingPowerAction.action !== action) {
+          throw { errno: 'EBUSY', detail: `a system ${pendingPowerAction.action} is already in progress` };
         }
-        return Promise.race([
-          done,
-          new Promise((_, rej) => setTimeout(() => {
+        if (bootMenu) {
+          pendingPowerAction.bootMenu = true;
+          pendingRebootBootMenu = true;
+        }
+        return pendingPowerAction.promise;
+      }
+      if (bootMenu) pendingRebootBootMenu = true;
+      else if (action === 'poweroff') pendingRebootBootMenu = false;
+      guiExecutor ??= await import(asset('/executor-host.js'));
+      if (localInitState === 'starting') {
+        const startDeadline = Date.now() + 4000;
+        while (localInitState === 'starting' && Date.now() < startDeadline) {
+          await new Promise(r => setTimeout(r, 25));
+        }
+      }
+      if (localInitState === 'running' && localInitJob) {
+        let resolveWait, rejectWait, timer = null;
+        const done = new Promise((res, rej) => { resolveWait = res; rejectWait = rej; });
+        const tracked = new Promise((res, rej) => {
+          timer = setTimeout(() => {
             if (pendingPowerAction?.resolve === resolveWait) pendingPowerAction = null;
             rej({ errno: 'ETIMEDOUT', detail: `timed out waiting for PID 1 ${action}` });
-          }, 10000)),
-        ]);
+          }, POWER_ACTION_TIMEOUT_MS);
+          done.then(
+            val => { clearTimeout(timer); res(val); },
+            err => { clearTimeout(timer); rej(err); },
+          );
+        });
+        tracked.catch(() => {});
+        pendingPowerAction = { action, bootMenu, resolve: resolveWait, reject: rejectWait, promise: tracked };
+        let rpcAcceptedAndExited = false;
+        try {
+          const rpcRes = await kernel.system_power_control_rpc(action, guiExecutor.mountSocketOp);
+          if (rpcRes && rpcRes.status === 'error') {
+            throw {
+              errno: rpcRes.errno || 'EIO',
+              detail: rpcRes.message || `PID 1 rejected ${action}`,
+            };
+          }
+          scheduleKillReconcile();
+        } catch (err) {
+          const e = failure(err);
+          if (e.errno === 'ECONNRESET' || e.errno === 'EPIPE') {
+            // PID 1 may have accepted the request and exited immediately before draining its reply.
+            await new Promise(r => setTimeout(r, 50));
+            if (pendingPowerAction?.resolve !== resolveWait || !localInitRunning || localInitState === 'stopped') {
+              rpcAcceptedAndExited = true;
+            }
+          }
+          if (!rpcAcceptedAndExited) {
+            clearTimeout(timer);
+            if (pendingPowerAction?.resolve === resolveWait) pendingPowerAction = null;
+            pendingRebootBootMenu = false;
+            throw err;
+          }
+        }
+        return await tracked;
       }
-      // Fallback when PID 1 is not running (e.g., Stage 0 / recovery): flush & close root directly.
+      // Fallback when PID 1 is not running (e.g., Stage 0 / recovery / already stopped): flush & close root directly.
       const closed = JSON.parse(await kernel.close_clean_root());
       if (closed?.clean === false || closed?.shutdown?.clean === false) {
+        pendingRebootBootMenu = false;
         throw { errno: 'EIO', detail: 'Root volume did not close cleanly.' };
       }
+      const effectiveBootMenu = action === 'reboot' && Boolean(bootMenu || closed?.reboot_menu || pendingRebootBootMenu);
+      pendingRebootBootMenu = false;
+      desktopActive = false;
+      stopLingeringGuiJobs();
       if (action === 'poweroff') {
         zeroizeVaultCustody({ broadcastType: 'vault-locked' });
-        desktopActive = false;
         broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
       } else {
         clearKernelVolumeKeyMaterial();
       }
-      return { ok: true, action, bootMenu, clean: true, closed };
+      return { ok: true, action, bootMenu: effectiveBootMenu, clean: true, closed };
     }
     case 'flush_root': return JSON.parse(await kernel.flush_root());
     case 'flush_pending_cloud_revocations': return JSON.parse(await kernel.flush_pending_cloud_revocations());
@@ -4798,7 +4908,14 @@ async function dispatch(message, host, tab, internal = false) {
       await kernel.proc_utimensat(args.pid, args.dirfd, args.path, encodeTime(args.atime), encodeTime(args.mtime), args.follow !== false);
       return null;
     }
-    case 'proc_sys': return JSON.parse(await kernel.proc_sys(args.pid, typeof args.batch === 'string' ? args.batch : JSON.stringify(args.batch)));
+    case 'proc_sys': {
+      const batchStr = typeof args.batch === 'string' ? args.batch : JSON.stringify(args.batch);
+      const res = JSON.parse(await kernel.proc_sys(args.pid, batchStr));
+      if (batchStr.includes('"kill"')) {
+        scheduleKillReconcile();
+      }
+      return res;
+    }
     case 'kfd_read': return await kernel.kfd_read(args.pid, args.kfd, args.len);
     case 'kfd_write': return await kernel.kfd_write(args.pid, args.kfd, args.data instanceof Uint8Array ? args.data : new Uint8Array(args.data));
     case 'kfd_pread': return await kernel.kfd_pread(args.pid, args.kfd, args.len, BigInt(args.offset ?? 0));
@@ -4846,6 +4963,7 @@ const isConcurrentCall = type => (
   type.startsWith('machine_init_') ||
   [
     'boot_vfs', 'boot_status', 'flush_root', 'flush_pending_cloud_revocations',
+    'system_power_action',
     'revoke_cloud_tokens_only',
     'overlay_webrtc_port', 'overlay_debug_state',
     'set_active_session',
@@ -4896,6 +5014,16 @@ async function handle(port, message) {
         throw Object.assign(new Error(refused.detail ?? refused.errno), refused);
       });
     };
+    if (message.bootOverride && typeof message.bootOverride === 'object' && !starting) {
+      if (!queuedBootOverride || typeof queuedBootOverride !== 'object') {
+        queuedBootOverride = { ...message.bootOverride };
+      } else {
+        queuedBootOverride = {
+          ...queuedBootOverride,
+          forceBootMenu: Boolean(queuedBootOverride.forceBootMenu || message.bootOverride.forceBootMenu),
+        };
+      }
+    }
     if (VAULT_RPCS.has(message.type)) {
       const value = await vaultHost.handleRpc(message.type, message.args ?? {});
       port.postMessage({ v: VERSION, id: message.id, ok: value });

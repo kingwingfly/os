@@ -47,6 +47,144 @@ impl LocalIdentityInfo {
     }
 }
 
+/// Phase 1 (#132): Cloud sign-in authenticates your account only; `/mnt/cloud` is opt-in.
+pub const DEFAULT_SCOPE_CLOUD_FS: bool = false;
+
+/// Helper copy displayed alongside requested Cloud scopes.
+pub const CLOUD_MOUNT_EXPLICIT_NOTE: &str =
+    "Cloud sign-in authenticates your account only; mount storage explicitly.";
+
+/// Maximum byte length accepted by portal/auth passphrase validation.
+pub const MAX_PASSPHRASE_BYTES: usize = 512;
+
+/// Reserved Cloud usernames rejected during account registration (plus any `root-*` prefix).
+pub const RESERVED_CLOUD_USERNAMES: &[&str] = &[
+    "root",
+    "admin",
+    "administrator",
+    "system",
+    "sysadmin",
+    "operator",
+    "official",
+    "support",
+    "security",
+    "guest",
+    "nobody",
+];
+
+fn default_registration_mode() -> String {
+    "closed".into()
+}
+
+/// Normalize server `registration_mode` to one of `"open"`, `"invite"`, or `"closed"` (default).
+pub fn normalize_registration_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "open" => "open".into(),
+        "invite" => "invite".into(),
+        _ => "closed".into(),
+    }
+}
+
+/// Human-readable notice shown when self-service account registration is disabled.
+pub fn registration_disabled_note(mode: &str) -> &'static str {
+    if mode.trim().eq_ignore_ascii_case("invite") {
+        "Account registration currently requires an invitation."
+    } else {
+        "Account registration is currently disabled by server policy."
+    }
+}
+
+/// Return `true` when `username` matches a reserved account name or `root-*` (case-insensitive).
+pub fn is_reserved_cloud_username(username: &str) -> bool {
+    let norm = username.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    RESERVED_CLOUD_USERNAMES.contains(&norm.as_str()) || norm.starts_with("root-")
+}
+
+/// Validate POSIX/Cloud username syntax: `[a-z][a-z0-9_-]{0,31}`.
+pub fn is_valid_cloud_username_syntax(username: &str) -> bool {
+    let bytes = username.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Validate a Cloud registration username against reserved names and `[a-z][a-z0-9_-]{0,31}`.
+pub fn validate_registration_username(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a Cloud username.");
+    }
+    if is_reserved_cloud_username(trimmed) {
+        return Err("That username is reserved and cannot be registered.");
+    }
+    if !is_valid_cloud_username_syntax(trimmed) {
+        return Err(
+            "Username must start with a lowercase letter and use up to 32 lowercase letters, digits, underscores, or hyphens.",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate registration passphrase & confirmation matching the existing CNSA 2.0 passphrase policy.
+pub fn validate_registration_passwords(password: &str, confirm: &str) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Err("Enter a Cloud passphrase.");
+    }
+    if password.contains('\0') {
+        return Err("Cloud passphrase cannot contain NUL bytes.");
+    }
+    if password.len() > MAX_PASSPHRASE_BYTES {
+        return Err("Cloud passphrase must be 512 bytes or fewer.");
+    }
+    if confirm.is_empty() {
+        return Err("Confirm your Cloud passphrase.");
+    }
+    if password != confirm {
+        return Err("Passphrase confirmation does not match.");
+    }
+    Ok(())
+}
+
+/// Server-advertised Cloud registration gate from `GET /api/cloud-auth/status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRegistrationPolicy {
+    #[serde(default = "default_registration_mode")]
+    pub registration_mode: String,
+    #[serde(default)]
+    pub registration_enabled: bool,
+}
+
+impl Default for CloudRegistrationPolicy {
+    fn default() -> Self {
+        Self {
+            registration_mode: default_registration_mode(),
+            registration_enabled: false,
+        }
+    }
+}
+
+impl CloudRegistrationPolicy {
+    pub fn from_status(mode: Option<&str>, enabled: Option<bool>) -> Self {
+        Self {
+            registration_mode: normalize_registration_mode(mode.unwrap_or("closed")),
+            registration_enabled: enabled.unwrap_or(false),
+        }
+    }
+
+    pub fn disabled_note(&self) -> &'static str {
+        registration_disabled_note(&self.registration_mode)
+    }
+}
+
 /// Explicit userspace `ServiceAuth v2` cloud credential state (100% decoupled from `/etc/passwd`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudAuthState {
@@ -68,6 +206,14 @@ pub struct CloudAuthState {
 /// Explicit credentials and requested `ServiceAuth v2` scope submitted by the Cloud Sign-In form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudSignInRequest {
+    pub username: String,
+    pub password: String,
+    pub scope: RemoteScope,
+}
+
+/// Explicit credentials and requested `ServiceAuth v2` scope submitted by the Pure-PQC Create Account form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudRegisterRequest {
     pub username: String,
     pub password: String,
     pub scope: RemoteScope,
@@ -130,25 +276,30 @@ pub fn build_requested_scope(
 
 /// Top-bar Local Identity & Cloud / Cluster Sign-In popover component.
 ///
-/// Ready for direct wiring in `crates/frontend/src/lib.rs` (Wave 4B) via reactive signals and
-/// explicit callbacks (`on_sign_in`, `on_sign_out`, optional `on_switch_local_user` and
-/// `on_open_boot_profile`).
+/// Ready for direct wiring in `crates/frontend/src/lib.rs` via reactive signals and explicit
+/// callbacks (`on_sign_in`, `on_sign_out`, optional `on_register`, `registration`,
+/// `on_switch_local_user`, and `on_open_boot_profile`).
 #[component]
 pub fn CloudSignInPanel(
     local: Signal<LocalIdentityInfo>,
     cloud: Signal<CloudAuthState>,
     on_sign_in: Callback<CloudSignInRequest>,
     on_sign_out: Callback<()>,
+    #[prop(optional)] on_register: Option<Callback<CloudRegisterRequest>>,
+    #[prop(optional)] registration: Option<Signal<CloudRegistrationPolicy>>,
     #[prop(optional)] on_switch_local_user: Option<Callback<()>>,
     #[prop(optional)] on_open_boot_profile: Option<Callback<()>>,
     #[prop(optional)] on_open_change: Option<Callback<bool>>,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    let auth_tab = RwSignal::new("signin");
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let confirm_password = RwSignal::new(String::new());
+    let validation_error = RwSignal::new(Option::<String>::None);
 
-    // Explicit opt-in ServiceAuth v2 scope toggles.
-    let scope_cloud_fs = RwSignal::new(true);
+    // Explicit opt-in ServiceAuth v2 scope toggles (`/mnt/cloud` defaults to false in Phase 1).
+    let scope_cloud_fs = RwSignal::new(DEFAULT_SCOPE_CLOUD_FS);
     let scope_archive = RwSignal::new(true);
     let scope_media = RwSignal::new(true);
     let scope_snd = RwSignal::new(true);
@@ -157,6 +308,12 @@ pub fn CloudSignInPanel(
     let volume_ids = RwSignal::new(String::new());
     let volumes_ro = RwSignal::new(false);
     let scope_relay = RwSignal::new(false);
+
+    let reg_policy = move || {
+        registration
+            .map(|sig| sig.get())
+            .unwrap_or_default()
+    };
 
     let pill_label = move || {
         let local_info = local.get();
@@ -168,17 +325,8 @@ pub fn CloudSignInPanel(
         format_pill_label(&local_info.username, cloud_name.as_deref())
     };
 
-    let submit_sign_in = move || {
-        if cloud.with_untracked(|c| c.busy) {
-            return;
-        }
-        let user = username.get_untracked().trim().to_owned();
-        let secret = password.get_untracked();
-        if user.is_empty() || secret.is_empty() {
-            return;
-        }
-        password.set(String::new());
-        let scope = build_requested_scope(
+    let collect_scope = move || {
+        build_requested_scope(
             scope_cloud_fs.get_untracked(),
             scope_archive.get_untracked(),
             scope_media.get_untracked(),
@@ -190,12 +338,89 @@ pub fn CloudSignInPanel(
                 &volume_ids.get_untracked(),
                 volumes_ro.get_untracked(),
             ),
-        );
+        )
+    };
+
+    let submit_sign_in = move || {
+        if cloud.with_untracked(|c| c.busy) {
+            return;
+        }
+        validation_error.set(None);
+        let user = username.get_untracked().trim().to_owned();
+        let secret = password.get_untracked();
+        if user.is_empty() || secret.is_empty() {
+            return;
+        }
+        password.set(String::new());
+        let scope = collect_scope();
         on_sign_in.run(CloudSignInRequest {
             username: user,
             password: secret,
             scope,
         });
+    };
+
+    let submit_register = move || {
+        if cloud.with_untracked(|c| c.busy) {
+            return;
+        }
+        let policy = registration
+            .map(|sig| sig.get_untracked())
+            .unwrap_or_default();
+        if !policy.registration_enabled {
+            validation_error.set(Some(policy.disabled_note().to_owned()));
+            return;
+        }
+        let Some(register_cb) = on_register else {
+            validation_error.set(Some(
+                "Account registration handler is not configured in this panel.".into(),
+            ));
+            return;
+        };
+        let user = match validate_registration_username(&username.get_untracked()) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                validation_error.set(Some(msg.to_owned()));
+                return;
+            }
+        };
+        let secret = password.get_untracked();
+        let confirm = confirm_password.get_untracked();
+        if let Err(msg) = validate_registration_passwords(&secret, &confirm) {
+            validation_error.set(Some(msg.to_owned()));
+            return;
+        }
+        validation_error.set(None);
+        password.set(String::new());
+        confirm_password.set(String::new());
+        let scope = collect_scope();
+        register_cb.run(CloudRegisterRequest {
+            username: user,
+            password: secret,
+            scope,
+        });
+    };
+
+    let username_register_hint = move || {
+        let raw = username.get();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        validate_registration_username(trimmed).err()
+    };
+
+    let password_confirm_hint = move || {
+        let pw = password.get();
+        let confirm = confirm_password.get();
+        if confirm.is_empty() {
+            return None;
+        }
+        if pw != confirm {
+            Some("Passphrase confirmation does not match.")
+        } else {
+            None
+        }
     };
 
     // Auto-close the popover once Cloud Sign-In succeeds while keeping it open during
@@ -370,40 +595,180 @@ pub fn CloudSignInPanel(
                             when=move || cloud.get().signed_in
                             fallback=move || {
                                 view! {
+                                    <div
+                                        class="cloud-auth-tabs"
+                                        role="tablist"
+                                        aria-label="Cloud authentication mode"
+                                        style="display:flex;gap:6px;margin:0 0 10px;"
+                                    >
+                                        <button
+                                            type="button"
+                                            role="tab"
+                                            class="cloud-auth-tab"
+                                            class:active=move || auth_tab.get() == "signin"
+                                            aria-selected=move || (auth_tab.get() == "signin").to_string()
+                                            data-cloud-tab="signin"
+                                            disabled=move || cloud.get().busy
+                                            style=move || if auth_tab.get() == "signin" {
+                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
+                                            } else {
+                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
+                                            }
+                                            on:click=move |_| {
+                                                auth_tab.set("signin");
+                                                confirm_password.set(String::new());
+                                                validation_error.set(None);
+                                            }
+                                        >
+                                            "Sign in"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            role="tab"
+                                            class="cloud-auth-tab"
+                                            class:active=move || auth_tab.get() == "register"
+                                            aria-selected=move || (auth_tab.get() == "register").to_string()
+                                            data-cloud-tab="register"
+                                            disabled=move || cloud.get().busy
+                                            style=move || if auth_tab.get() == "register" {
+                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
+                                            } else {
+                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
+                                            }
+                                            on:click=move |_| {
+                                                auth_tab.set("register");
+                                                password.set(String::new());
+                                                confirm_password.set(String::new());
+                                                validation_error.set(None);
+                                            }
+                                        >
+                                            "Create account"
+                                        </button>
+                                    </div>
+
                                     <form
                                         class="cloud-signin-form"
                                         on:submit=move |event| {
                                             event.prevent_default();
-                                            submit_sign_in();
+                                            if auth_tab.get_untracked() == "register" {
+                                                submit_register();
+                                            } else {
+                                                submit_sign_in();
+                                            }
                                         }
                                     >
-                                        <label for="cloud-auth-user">"Cloud username"</label>
-                                        <input
-                                            id="cloud-auth-user"
-                                            name="cloud_username"
-                                            autocomplete="username"
-                                            required
-                                            maxlength="64"
-                                            disabled=move || cloud.get().busy
-                                            prop:value=move || username.get()
-                                            on:input=move |e| username.set(event_target_value(&e))
-                                        />
-                                        <label for="cloud-auth-pass">"Cloud password"</label>
-                                        <input
-                                            id="cloud-auth-pass"
-                                            name="cloud_password"
-                                            type="password"
-                                            autocomplete="current-password"
-                                            required
-                                            disabled=move || cloud.get().busy
-                                            prop:value=move || password.get()
-                                            on:input=move |e| password.set(event_target_value(&e))
-                                        />
+                                        <Show when=move || auth_tab.get() == "register" && !reg_policy().registration_enabled>
+                                            <p
+                                                class="cloud-panel-note cloud-register-disabled-note"
+                                                role="status"
+                                                style="margin:0 0 6px;padding:7px 9px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel-subtle);color:var(--text-secondary);"
+                                            >
+                                                {move || reg_policy().disabled_note()}
+                                            </p>
+                                        </Show>
+
+                                        <Show
+                                            when=move || auth_tab.get() == "register"
+                                            fallback=move || view! {
+                                                <label for="cloud-auth-user">"Cloud username"</label>
+                                                <input
+                                                    id="cloud-auth-user"
+                                                    name="cloud_username"
+                                                    autocomplete="username"
+                                                    required
+                                                    maxlength="64"
+                                                    disabled=move || cloud.get().busy
+                                                    prop:value=move || username.get()
+                                                    on:input=move |e| username.set(event_target_value(&e))
+                                                />
+                                                <label for="cloud-auth-pass">"Cloud password"</label>
+                                                <input
+                                                    id="cloud-auth-pass"
+                                                    name="cloud_password"
+                                                    type="password"
+                                                    autocomplete="current-password"
+                                                    required
+                                                    disabled=move || cloud.get().busy
+                                                    prop:value=move || password.get()
+                                                    on:input=move |e| password.set(event_target_value(&e))
+                                                />
+                                            }
+                                        >
+                                            <label for="cloud-reg-user">"Choose username"</label>
+                                            <input
+                                                id="cloud-reg-user"
+                                                name="cloud_reg_username"
+                                                autocomplete="username"
+                                                required
+                                                maxlength="32"
+                                                pattern="[a-z][a-z0-9_-]{0,31}"
+                                                placeholder="e.g. alice"
+                                                disabled=move || cloud.get().busy
+                                                prop:value=move || username.get()
+                                                on:input=move |e| {
+                                                    username.set(event_target_value(&e));
+                                                    validation_error.set(None);
+                                                }
+                                            />
+                                            <p class="cloud-panel-note cloud-register-hint">
+                                                "Lowercase letter followed by up to 31 lowercase letters, digits, _ or - (reserved names such as root, admin, system, guest, and root-* are disallowed)."
+                                            </p>
+                                            <Show when=move || username_register_hint().is_some()>
+                                                <p class="cloud-panel-error" role="alert">
+                                                    {move || username_register_hint().unwrap_or_default()}
+                                                </p>
+                                            </Show>
+                                            <label for="cloud-reg-pass">"Cloud password"</label>
+                                            <input
+                                                id="cloud-reg-pass"
+                                                name="cloud_reg_password"
+                                                type="password"
+                                                autocomplete="new-password"
+                                                required
+                                                maxlength="512"
+                                                placeholder="Derives local CNSA 2.0 keys (never sent)"
+                                                disabled=move || cloud.get().busy
+                                                prop:value=move || password.get()
+                                                on:input=move |e| {
+                                                    password.set(event_target_value(&e));
+                                                    validation_error.set(None);
+                                                }
+                                            />
+                                            <label for="cloud-reg-pass-confirm">"Confirm password"</label>
+                                            <input
+                                                id="cloud-reg-pass-confirm"
+                                                name="cloud_reg_password_confirm"
+                                                type="password"
+                                                autocomplete="new-password"
+                                                required
+                                                maxlength="512"
+                                                placeholder="Re-enter Cloud password"
+                                                disabled=move || cloud.get().busy
+                                                prop:value=move || confirm_password.get()
+                                                on:input=move |e| {
+                                                    confirm_password.set(event_target_value(&e));
+                                                    validation_error.set(None);
+                                                }
+                                            />
+                                            <Show when=move || password_confirm_hint().is_some()>
+                                                <p class="cloud-panel-error" role="alert">
+                                                    {move || password_confirm_hint().unwrap_or_default()}
+                                                </p>
+                                            </Show>
+                                            <p class="cloud-panel-note">
+                                                "Pure-PQC enrollment derives ML-KEM-1024 + ML-DSA-87 keys locally and shows a one-time recovery key with mandatory spot-check verification."
+                                            </p>
+                                        </Show>
+
                                         <fieldset class="cloud-scope-toggles" disabled=move || cloud.get().busy>
                                             <legend>"Requested scopes"</legend>
+                                            <p class="cloud-panel-note cloud-scope-note">
+                                                {CLOUD_MOUNT_EXPLICIT_NOTE}
+                                            </p>
                                             <label>
                                                 <input
                                                     type="checkbox"
+                                                    name="cloud_fs"
                                                     prop:checked=move || scope_cloud_fs.get()
                                                     on:change=move |e| scope_cloud_fs.set(event_target_checked(&e))
                                                 />
@@ -458,13 +823,37 @@ pub fn CloudSignInPanel(
                                             <label><input type="checkbox" disabled=move || !volumes.get() prop:checked=move || volumes_ro.get()
                                                 on:change=move |e| volumes_ro.set(event_target_checked(&e))/>"Read-only volumes"</label>
                                         </fieldset>
-                                        <button
-                                            type="submit"
-                                            class="primary cloud-btn-signin"
-                                            disabled=move || cloud.get().busy
+
+                                        <Show when=move || validation_error.get().as_deref().is_some_and(|e| !e.is_empty())>
+                                            <p class="cloud-panel-error" role="alert">
+                                                {move || validation_error.get().unwrap_or_default()}
+                                            </p>
+                                        </Show>
+
+                                        <Show
+                                            when=move || auth_tab.get() == "register"
+                                            fallback=move || view! {
+                                                <button
+                                                    type="submit"
+                                                    class="primary cloud-btn-signin"
+                                                    disabled=move || cloud.get().busy
+                                                >
+                                                    {move || if cloud.get().busy { "Signing in…" } else { "Sign in to Cloud" }}
+                                                </button>
+                                            }
                                         >
-                                            {move || if cloud.get().busy { "Signing in…" } else { "Sign in to Cloud" }}
-                                        </button>
+                                            <button
+                                                type="submit"
+                                                class="primary cloud-btn-register"
+                                                disabled=move || {
+                                                    cloud.get().busy
+                                                        || !reg_policy().registration_enabled
+                                                        || on_register.is_none()
+                                                }
+                                            >
+                                                {move || if cloud.get().busy { "Creating account…" } else { "Create Cloud account" }}
+                                            </button>
+                                        </Show>
                                     </form>
                                 }
                             }
@@ -584,5 +973,69 @@ mod tests {
             (false, "", false),
         );
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn default_scope_cloud_fs_is_opt_in_and_registration_defaults_closed() {
+        const { assert!(!DEFAULT_SCOPE_CLOUD_FS) };
+        let policy = CloudRegistrationPolicy::default();
+        assert_eq!(policy.registration_mode, "closed");
+        assert!(!policy.registration_enabled);
+        assert_eq!(
+            policy.disabled_note(),
+            "Account registration is currently disabled by server policy."
+        );
+        let invite = CloudRegistrationPolicy::from_status(Some("invite"), Some(false));
+        assert_eq!(invite.registration_mode, "invite");
+        assert!(!invite.registration_enabled);
+        assert!(invite.disabled_note().contains("requires an invitation"));
+        let open = CloudRegistrationPolicy::from_status(Some("OPEN"), Some(true));
+        assert_eq!(open.registration_mode, "open");
+        assert!(open.registration_enabled);
+    }
+
+    #[test]
+    fn reserved_and_invalid_registration_usernames_are_rejected() {
+        for name in [
+            "root",
+            "ROOT",
+            "Admin",
+            "administrator",
+            "system",
+            "sysadmin",
+            "operator",
+            "official",
+            "support",
+            "security",
+            "guest",
+            "nobody",
+            "root-0",
+            "ROOT-admin",
+            " root-backup ",
+        ] {
+            assert!(is_reserved_cloud_username(name), "expected reserved: {name}");
+            assert!(validate_registration_username(name).is_err());
+        }
+        for allowed in ["alice", "bob_42", "charlie-1", "rooter", "my-root", "a"] {
+            assert!(!is_reserved_cloud_username(allowed), "unexpected reserved: {allowed}");
+            assert_eq!(validate_registration_username(allowed), Ok(allowed.into()));
+        }
+        for bad_syntax in ["", "1alice", "_alice", "-alice", "Alice", "a.b", &"a".repeat(33)] {
+            assert!(validate_registration_username(bad_syntax).is_err(), "expected invalid syntax: {bad_syntax}");
+        }
+    }
+
+    #[test]
+    fn registration_password_validation_checks_non_empty_bounds_and_equality() {
+        assert!(validate_registration_passwords("", "").is_err());
+        assert!(validate_registration_passwords("secret", "").is_err());
+        assert!(validate_registration_passwords("secret", "other").is_err());
+        assert!(validate_registration_passwords("bad\0pw", "bad\0pw").is_err());
+        let too_long = "x".repeat(MAX_PASSPHRASE_BYTES + 1);
+        assert!(validate_registration_passwords(&too_long, &too_long).is_err());
+        assert_eq!(
+            validate_registration_passwords("Pass-1234!", "Pass-1234!"),
+            Ok(())
+        );
     }
 }
