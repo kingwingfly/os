@@ -9,6 +9,7 @@ pub mod block_store;
 pub mod fs;
 pub mod fsck;
 pub mod gc;
+pub mod gpt;
 pub mod inode;
 pub mod ioctl;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,8 +30,8 @@ pub mod send_recv;
 pub use archive_pack::{
     ArchiveHeadStore, ArchivePackStore, CowPackEntry, CowPackEntryKind, CowPackLimits,
     CowPackOptions, CowPackResult, FileRefArchiveReader, SliceArchiveReader, export_archive_pack,
-    open_archive_cowfs, pack_dir_tree_to_cowpack, pack_entries_to_cowpack,
-    pack_entries_to_cowpack_vec,
+    export_archive_pack_with_crypto, open_archive_cowfs, pack_dir_tree_to_cowpack,
+    pack_entries_to_cowpack, pack_entries_to_cowpack_vec,
 };
 pub use block_store::{
     ARENA_START_OFFSET, BLOCK_STORE_DEFAULT_SECTOR_SIZE, BLOCK_STORE_MAGIC, BLOCK_STORE_MIN_BYTES,
@@ -77,15 +78,25 @@ pub use cowtree::{
 };
 pub use fs::{
     AMUTABLE_LAYOUT_VERSION, CowFs, CowFsClock, CowFsConfig, CowFsOpenMode, DEFAULT_SUBVOL,
-    DIRTY_COMMIT_DEADLINE_SECS, ROOT_INO, VALID_COWFS_ROLES, XATTR_COWFS_ETC_SHA384,
-    XATTR_COWFS_LABEL, XATTR_COWFS_LAYOUT_VERSION, XATTR_COWFS_ROLE, is_valid_cowfs_role,
-    is_valid_sha384_hex,
+    DIRTY_COMMIT_DEADLINE_SECS, ROOT_INO, VALID_COWFS_ROLES, VALID_REPART_TYPES,
+    XATTR_COWFS_ETC_SHA384, XATTR_COWFS_LABEL, XATTR_COWFS_LAYOUT_VERSION, XATTR_COWFS_ROLE,
+    XATTR_REPART_FACTORY_RESET, XATTR_REPART_SIZE_BYTES, XATTR_REPART_TYPE, XATTR_REPART_UUID,
+    is_valid_cowfs_role, is_valid_repart_type, is_valid_sha384_hex,
 };
 pub use fsck::{
     FsckReport, verify_archive_file, verify_root_reachable, verify_snapshot, verify_volume,
     verify_volume_strict,
 };
 pub use gc::{GcReport, collect_garbage, collect_garbage_with_grace};
+pub use gpt::{
+    GPT_ALIGN_BYTES, GPT_ALIGN_LBAS, GPT_ATTR_FACTORY_RESET, GPT_ATTR_NO_AUTO, GPT_ATTR_READ_ONLY,
+    GPT_BLOCK_ALIGN_LBAS, GPT_ENTRY_ARRAY_LBAS, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE,
+    GPT_FIRST_USABLE_LBA, GPT_HEADER_SIZE, GPT_MIN_DISK_LBAS, GPT_NAME_MAX_UTF16_UNITS,
+    GPT_REVISION_1_0, GPT_SECTOR_SIZE, GPT_SIGNATURE, GPT_TYPE_ESP, GPT_TYPE_HOME,
+    GPT_TYPE_LINUX_GENERIC, GPT_TYPE_ROOT, GPT_TYPE_ROOT_ARM64, GPT_TYPE_SWAP, GPT_TYPE_USR,
+    GPT_TYPE_USR_ARM64, GPT_TYPE_VAR, GptDisk, GptGuid, GptPartition, GptPartitionSpec,
+    GptPlanAction, GptPlanEntry, SliceBlockBacking, crc32_ieee,
+};
 pub use ioctl::{CowFsVolumeDevice, cowfs_ioctl_mounted};
 pub use oci_client::{
     BearerChallenge, OciClient, OciHttpReply, OciTransport, attach_pqc_signature,
@@ -111,5 +122,5 @@ pub use reencrypt::{
 };
 pub use send_recv::{
     FileRefSink, FileRefSource, ReceiveTarget, SliceSource, StreamSink, StreamSource, VecSink,
-    receive_snapshot, send_snapshot,
+    receive_snapshot, send_snapshot, send_snapshot_with_crypto,
 };

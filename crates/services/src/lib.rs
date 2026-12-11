@@ -2,6 +2,7 @@
 pub mod associations;
 pub mod compositor;
 pub mod control;
+pub mod creds;
 pub mod desktop_shell;
 pub mod editor;
 pub mod export_proto;

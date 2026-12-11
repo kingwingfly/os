@@ -1092,6 +1092,7 @@ fn catalog_ddi_v4_transcript_and_dual_signature_tamper_rejections() {
         architecture: Some("wasm32".into()),
         size_bytes: Some(1_048_576),
         created_at: Some(1_760_000_000),
+        release_seq: None,
     };
     let manifest_json = serde_json::to_vec(&base_manifest).unwrap();
 
@@ -1463,6 +1464,7 @@ fn cold_root_delegation_v4_validation_expiry_revocation_and_official_ddi_binding
         architecture: Some("wasm32".into()),
         size_bytes: None,
         created_at: None,
+        release_seq: None,
     };
     let official_raw = serde_json::to_vec(&official_manifest).unwrap();
     let official_sig = sign_catalog_ddi_v4(&official_raw, &del_ml, &del_slh).unwrap();
@@ -2514,6 +2516,7 @@ fn phase4_verify_local_extension_manifest_v4_end_to_end() {
         architecture: Some("wasm32".into()),
         size_bytes: Some(4096),
         created_at: Some(1_500),
+        release_seq: None,
     };
     let priv_manifest_bytes = serde_json::to_vec(&priv_manifest).unwrap();
     let priv_sig = sign_catalog_ddi_v4(&priv_manifest_bytes, &priv_ml, &priv_slh).unwrap();
@@ -2722,6 +2725,7 @@ fn phase4_verify_local_extension_manifest_v4_end_to_end() {
         architecture: Some("wasm32".into()),
         size_bytes: None,
         created_at: None,
+        release_seq: None,
     };
     let off_manifest_bytes = serde_json::to_vec(&off_manifest).unwrap();
     let off_sig = sign_catalog_ddi_v4(&off_manifest_bytes, &del_ml, &del_slh).unwrap();
@@ -2768,4 +2772,52 @@ fn phase4_verify_local_extension_manifest_v4_end_to_end() {
         1_500,
     )
     .unwrap();
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn catalog_ddi_manifest_release_seq_is_cryptographically_bound_and_enforced() {
+    let ml_seed = [0x91u8; 32];
+    let slh_sk = test_slh_key(0x92);
+    let ml_pk = mldsa87_public_key_from_seed(&ml_seed);
+    let slh_pk = slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+
+    let manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: "org:acme".into(),
+        scope: CatalogScope::Org,
+        kind: DdiKind::Sysext,
+        slug: "devtools".into(),
+        version: "5.0.0".into(),
+        publisher_key_id: "pubk:acme-rel".into(),
+        key_epoch: 1,
+        root_digest_sha384: digest(b"devtools-v5-root"),
+        encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+        oci_ref: None,
+        volume_id: None,
+        tenant: Some("acme".into()),
+        description: None,
+        architecture: Some("wasm32".into()),
+        size_bytes: Some(8192),
+        created_at: Some(1_796_000_000),
+        release_seq: Some(12),
+    };
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    let sig = sign_catalog_ddi_v4(&raw, &ml_seed, &slh_sk).unwrap();
+
+    let (verified, _, _) = verify_catalog_ddi_v4(&raw, &sig, &ml_pk, &slh_pk).unwrap();
+    assert_eq!(verified.release_seq, Some(12));
+
+    let trust = Trust {
+        min_release_seq: 10,
+        ..Default::default()
+    };
+    trust.check_catalog_release_seq(&verified, 12).unwrap();
+    assert!(trust.check_catalog_release_seq(&verified, 13).is_err());
+
+    // Tampering with release_seq after signing MUST invalidate the dual v4 signature.
+    let mut tampered = manifest;
+    tampered.release_seq = Some(99);
+    let tampered_raw = serde_json::to_vec(&tampered).unwrap();
+    assert!(verify_catalog_ddi_v4(&tampered_raw, &sig, &ml_pk, &slh_pk).is_err());
 }

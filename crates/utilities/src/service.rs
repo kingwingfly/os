@@ -5,6 +5,12 @@
 //! `crates/services/src/control.rs`. Wave 4B plugs Track 1's `os_posix::socket::UnixStream`
 //! directly into `OsServiceTransport`.
 
+use crate::bless_boot::{BootCtlBackend, OsBootCtlBackend, format_boot_ctl_err};
+use crate::factory_reset::{parse_cloud_var_target, parse_scope};
+use abi::boot_ctl::{
+    BootFactoryResetReq, BootFactoryResetScope, BootSoftRebootCheckReq, BootSoftRebootCheckResp,
+    BootSoftRebootPrepareReq, BootSoftRebootPrepareResp, FACTORY_RESET_CONFIRM,
+};
 use abi::{Call, Creds, Errno};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,7 +18,7 @@ use serde_json::{Value, json};
 pub const SYSTEM_CONTROL_SOCKET: &str = "/run/init/control.sock";
 
 pub const USAGE: &str = "\
-Usage: service [--user] [--socket PATH] [--json] COMMAND [UNIT]
+Usage: service|systemctl [--user] [--socket PATH] [--json] COMMAND [UNIT]
 
 Inspect and control PID 1 or per-user Service Manager v2 units.
 Commands:
@@ -23,12 +29,14 @@ Commands:
   restart UNIT         restart UNIT
   enable UNIT          mark UNIT enabled for target activation
   disable UNIT         mark UNIT disabled
+  soft-reboot          verify kernel/initrd compatibility and switch to /run/nextroot in-place (root)
   poweroff             ordered reverse shutdown, unmount, and clean root close (root)
   reboot               ordered reverse shutdown, unmount, and reboot (root)
 
 Options:
   --user               connect to /run/user/<uid>/manager.sock
   --socket PATH        connect to an explicit AF_UNIX control socket path
+  --target QID         optional source-qualified BLS entry ID for soft-reboot
   --json               print raw JSON reply from the service manager
   -h, --help           display this help and exit";
 
@@ -41,6 +49,7 @@ pub enum ServiceCommand {
     Restart { unit: String },
     Enable { unit: String },
     Disable { unit: String },
+    SoftReboot { target: Option<String> },
     Poweroff,
     Reboot,
 }
@@ -57,6 +66,7 @@ impl ServiceCommand {
             Self::Restart { unit } => json!({ "op": "restart", "unit": unit }),
             Self::Enable { unit } => json!({ "op": "enable", "unit": unit }),
             Self::Disable { unit } => json!({ "op": "disable", "unit": unit }),
+            Self::SoftReboot { .. } => json!({ "op": "soft_reboot" }),
             Self::Poweroff => json!({ "op": "poweroff" }),
             Self::Reboot => json!({ "op": "reboot" }),
         }
@@ -80,6 +90,7 @@ pub struct ServiceOptions {
 pub fn parse_args(args: &[String]) -> Result<ServiceAction, (String, i32)> {
     let mut user_manager = false;
     let mut socket: Option<String> = None;
+    let mut target: Option<String> = None;
     let mut json_out = false;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
@@ -103,6 +114,21 @@ pub fn parse_args(args: &[String]) -> Result<ServiceAction, (String, i32)> {
                 socket = Some(path.clone());
                 i += 2;
             }
+            s if s.starts_with("--socket=") => {
+                socket = Some(s["--socket=".len()..].to_owned());
+                i += 1;
+            }
+            "--target" => {
+                let Some(qid) = args.get(i + 1) else {
+                    return Err(("service: --target requires a qualified BLS entry ID".into(), 2));
+                };
+                target = Some(qid.clone());
+                i += 2;
+            }
+            s if s.starts_with("--target=") => {
+                target = Some(s["--target=".len()..].to_owned());
+                i += 1;
+            }
             "--" => {
                 rest.extend(args[i + 1..].iter().cloned());
                 break;
@@ -111,8 +137,8 @@ pub fn parse_args(args: &[String]) -> Result<ServiceAction, (String, i32)> {
                 return Err((format!("service: unsupported option '{other}'"), 2));
             }
             _ => {
-                rest.extend(args[i..].iter().cloned());
-                break;
+                rest.push(arg.clone());
+                i += 1;
             }
         }
     }
@@ -144,8 +170,12 @@ pub fn parse_args(args: &[String]) -> Result<ServiceAction, (String, i32)> {
         Ok(())
     };
 
+    if target.is_some() && cmd != "soft-reboot" {
+        return Err(("service: --target is only valid with 'soft-reboot'".into(), 2));
+    }
+
     let command = match cmd {
-        "list" | "ls" => {
+        "list" | "ls" | "list-units" => {
             require_no_args(cmd)?;
             ServiceCommand::List
         }
@@ -172,6 +202,24 @@ pub fn parse_args(args: &[String]) -> Result<ServiceAction, (String, i32)> {
         "disable" => ServiceCommand::Disable {
             unit: require_unit("disable")?,
         },
+        "soft-reboot" => {
+            if rest.len() > 2 {
+                return Err((
+                    "service: 'soft-reboot' accepts at most one optional qualified BLS entry ID"
+                        .into(),
+                    2,
+                ));
+            }
+            let effective_target = target.or_else(|| rest.get(1).cloned());
+            if let Some(ref qid) = effective_target
+                && let Err(e) = abi::boot::parse_qualified_bls_id(qid)
+            {
+                return Err((format!("service: invalid soft-reboot target '{qid}': {e}"), 2));
+            }
+            ServiceCommand::SoftReboot {
+                target: effective_target,
+            }
+        }
         "poweroff" => {
             require_no_args("poweroff")?;
             ServiceCommand::Poweroff
@@ -238,11 +286,51 @@ pub trait ServiceTransport {
         socket_path: &str,
         request_frame: &[u8],
     ) -> Result<Vec<u8>, abi::Error>;
+    fn soft_reboot_check(
+        &mut self,
+        _req: &BootSoftRebootCheckReq,
+    ) -> std::io::Result<BootSoftRebootCheckResp> {
+        Ok(BootSoftRebootCheckResp {
+            eligible: true,
+            kernel_match: true,
+            initrd_match: true,
+            target_qualified_id: None,
+            reason: None,
+        })
+    }
+    fn soft_reboot_prepare(
+        &mut self,
+        _req: &BootSoftRebootPrepareReq,
+    ) -> std::io::Result<BootSoftRebootPrepareResp> {
+        Ok(BootSoftRebootPrepareResp {
+            prepared: true,
+            nextroot_path: abi::boot_ctl::SOFT_REBOOT_NEXTROOT_PATH.to_owned(),
+            target_qualified_id: "local:os-local.conf".to_owned(),
+            attempt_id: 1,
+            init_path: "/usr/bin/init".to_owned(),
+        })
+    }
 }
 
 struct OsServiceTransport;
 
 impl ServiceTransport for OsServiceTransport {
+    fn soft_reboot_check(
+        &mut self,
+        req: &BootSoftRebootCheckReq,
+    ) -> std::io::Result<BootSoftRebootCheckResp> {
+        let mut ctl = OsBootCtlBackend::new();
+        ctl.soft_reboot_check(req)
+    }
+
+    fn soft_reboot_prepare(
+        &mut self,
+        req: &BootSoftRebootPrepareReq,
+    ) -> std::io::Result<BootSoftRebootPrepareResp> {
+        let mut ctl = OsBootCtlBackend::new();
+        ctl.soft_reboot_prepare(req)
+    }
+
     fn current_uid(&mut self) -> Result<u32, abi::Error> {
         let mut reply = os_posix::batch(&[Call::Getcreds])
             .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
@@ -375,12 +463,62 @@ pub fn run_with(
 
     let socket_path = match (opts.socket, opts.user_manager) {
         (Some(explicit), _) => explicit,
-        (None, true) => match transport.current_uid() {
-            Ok(uid) => format!("/run/user/{uid}/manager.sock"),
-            Err(err) => return (None, Some(format!("service: {err}")), 1),
-        },
+        (None, true) => {
+            if matches!(opts.command, ServiceCommand::SoftReboot { .. }) {
+                return (
+                    None,
+                    Some("service: soft-reboot is not permitted on per-user managers (EPERM)".into()),
+                    1,
+                );
+            }
+            match transport.current_uid() {
+                Ok(uid) => format!("/run/user/{uid}/manager.sock"),
+                Err(err) => return (None, Some(format!("service: {err}")), 1),
+            }
+        }
         (None, false) => SYSTEM_CONTROL_SOCKET.to_owned(),
     };
+
+    // Stage 2 soft-reboot fast-fail preflight BEFORE notifying PID 1 to stop any Stage 2 services:
+    // 1. BOOT_IOC_SOFT_REBOOT_CHECK catches kernel/initrd digest mismatches (EXDEV) or missing nextroot.
+    // 2. BOOT_IOC_SOFT_REBOOT_PREPARE idempotently reuses an already-prepared plan or validates
+    //    manually staged /run/nextroot and records the kernel cutover plan.
+    if let ServiceCommand::SoftReboot { ref target } = opts.command {
+        let check_req = BootSoftRebootCheckReq {
+            target_qualified_id: target.clone(),
+            check_existing_nextroot: target.is_none(),
+        };
+        let check = match transport.soft_reboot_check(&check_req) {
+            Ok(resp) => resp,
+            Err(err) => {
+                return (None, Some(format_boot_ctl_err("systemctl soft-reboot", &err)), 1);
+            }
+        };
+        if !check.eligible {
+            let detail = check.reason.unwrap_or_else(|| {
+                if !check.kernel_match || !check.initrd_match {
+                    "kernel or initrd digest mismatch (EXDEV); full reboot required".to_owned()
+                } else {
+                    "candidate is not eligible for Stage 2 soft-reboot".to_owned()
+                }
+            });
+            return (
+                None,
+                Some(format!(
+                    "systemctl soft-reboot: ineligible (kernel_match={}, initrd_match={}): {detail}",
+                    check.kernel_match, check.initrd_match
+                )),
+                1,
+            );
+        }
+        let prep_req = BootSoftRebootPrepareReq {
+            target_qualified_id: target.clone(),
+            use_existing_nextroot: target.is_none(),
+        };
+        if let Err(err) = transport.soft_reboot_prepare(&prep_req) {
+            return (None, Some(format_boot_ctl_err("systemctl soft-reboot", &err)), 1);
+        }
+    }
 
     let mut frame = match serde_json::to_vec(&opts.command.to_request_json()) {
         Ok(v) => v,
@@ -436,23 +574,121 @@ pub fn run(args: &[String]) -> i32 {
 
 pub fn run_reboot(args: &[String]) -> i32 {
     let mut boot_menu = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut factory_reset = false;
+    let mut confirm: Option<String> = None;
+    let mut explicit_scope: Option<BootFactoryResetScope> = None;
+    let mut cloud_var = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with("--"))
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
             "-h" | "--help" => {
                 println!(
-                    "Usage: reboot [--boot-menu | --firmware-setup]\n\n\
+                    "Usage: reboot [--boot-menu | --firmware-setup] [--factory-reset [--scope local|all] [--cloud-var TENANT/VOL] [--confirm FACTORY-RESET]]\n\n\
                      Request an ordered reverse shutdown, clean root unmount, and reboot via PID 1.\n\
-                     Requires root (uid 0). Use --boot-menu to pause in the Stage 0 Boot Menu."
+                     Requires root (uid 0). Use --boot-menu to pause in the Stage 0 Boot Menu, or\n\
+                     --factory-reset to cryptographically shred /var while preserving out-of-/var security state."
                 );
                 return 0;
             }
             "--boot-menu" | "--firmware-setup" => boot_menu = true,
+            "--factory-reset" => factory_reset = true,
+            "--confirm" => {
+                let val = if let Some(v) = inline {
+                    v.to_owned()
+                } else if let Some(next) = args.get(i + 1) {
+                    i += 1;
+                    next.clone()
+                } else {
+                    eprintln!("reboot: --confirm requires '{FACTORY_RESET_CONFIRM}'");
+                    return 2;
+                };
+                confirm = Some(val);
+            }
+            "--scope" => {
+                let val = if let Some(v) = inline {
+                    v.to_owned()
+                } else if let Some(next) = args.get(i + 1) {
+                    i += 1;
+                    next.clone()
+                } else {
+                    eprintln!("reboot: --scope requires local|all");
+                    return 2;
+                };
+                match parse_scope(&val) {
+                    Ok(s) => explicit_scope = Some(s),
+                    Err(e) => {
+                        eprintln!("reboot: {e}");
+                        return 2;
+                    }
+                }
+            }
+            "--cloud-var" => {
+                let val = if let Some(v) = inline {
+                    v.to_owned()
+                } else if let Some(next) = args.get(i + 1) {
+                    i += 1;
+                    next.clone()
+                } else {
+                    eprintln!("reboot: --cloud-var requires TENANT/VOLUME_ID");
+                    return 2;
+                };
+                match parse_cloud_var_target(&val) {
+                    Ok(t) => cloud_var = Some(t),
+                    Err(e) => {
+                        eprintln!("reboot: {e}");
+                        return 2;
+                    }
+                }
+            }
             other => {
                 eprintln!("reboot: unknown option '{other}'");
                 return 2;
             }
         }
+        i += 1;
     }
+
+    if !factory_reset && (confirm.is_some() || explicit_scope.is_some() || cloud_var.is_some()) {
+        eprintln!("reboot: --confirm/--scope/--cloud-var require --factory-reset");
+        return 2;
+    }
+
+    if factory_reset {
+        let eff_confirm = confirm.unwrap_or_else(|| FACTORY_RESET_CONFIRM.to_owned());
+        if eff_confirm != FACTORY_RESET_CONFIRM {
+            eprintln!("reboot: --confirm must equal '{FACTORY_RESET_CONFIRM}'");
+            return 2;
+        }
+        let scope = match (explicit_scope, &cloud_var) {
+            (Some(s), _) => s,
+            (None, Some(_)) => BootFactoryResetScope::LocalAndCloudVar,
+            (None, None) => BootFactoryResetScope::LocalVarOnly,
+        };
+        let req = BootFactoryResetReq {
+            confirm: eff_confirm,
+            scope,
+            cloud_var,
+            reboot: true,
+        };
+        if let Err(e) = req.validate() {
+            eprintln!("reboot: {e}");
+            return 2;
+        }
+        let mut ctl = OsBootCtlBackend::new();
+        if let Err(err) = ctl.factory_reset(&req) {
+            eprintln!("{}", format_boot_ctl_err("reboot --factory-reset", &err));
+            return 1;
+        }
+        let _ = std::fs::create_dir_all("/run/os");
+        let _ = std::fs::write("/run/os/reboot-factory-reset", "1\n");
+    }
+
     if boot_menu {
         let _ = std::fs::create_dir_all("/run/os");
         let _ = std::fs::write("/run/os/reboot-menu", "1\n");
@@ -489,6 +725,27 @@ mod tests {
         last_socket: Option<String>,
         last_request: Option<Value>,
         reply: Reply,
+        check_resp: Result<BootSoftRebootCheckResp, Errno>,
+        prepare_called: bool,
+    }
+
+    impl MockTransport {
+        fn ok_with(uid: u32, reply: Reply) -> Self {
+            Self {
+                uid,
+                last_socket: None,
+                last_request: None,
+                reply,
+                check_resp: Ok(BootSoftRebootCheckResp {
+                    eligible: true,
+                    kernel_match: true,
+                    initrd_match: true,
+                    target_qualified_id: None,
+                    reason: None,
+                }),
+                prepare_called: false,
+            }
+        }
     }
 
     impl ServiceTransport for MockTransport {
@@ -507,6 +764,33 @@ mod tests {
             out.push(b'\n');
             Ok(out)
         }
+
+        fn soft_reboot_check(
+            &mut self,
+            _req: &BootSoftRebootCheckReq,
+        ) -> std::io::Result<BootSoftRebootCheckResp> {
+            match &self.check_resp {
+                Ok(r) => Ok(r.clone()),
+                Err(errno) => Err(crate::bless_boot::errno_io(*errno, "kernel mismatch")),
+            }
+        }
+
+        fn soft_reboot_prepare(
+            &mut self,
+            req: &BootSoftRebootPrepareReq,
+        ) -> std::io::Result<BootSoftRebootPrepareResp> {
+            self.prepare_called = true;
+            Ok(BootSoftRebootPrepareResp {
+                prepared: true,
+                nextroot_path: abi::boot_ctl::SOFT_REBOOT_NEXTROOT_PATH.to_owned(),
+                target_qualified_id: req
+                    .target_qualified_id
+                    .clone()
+                    .unwrap_or_else(|| "local:os-local.conf".to_owned()),
+                attempt_id: 2,
+                init_path: "/usr/bin/init".to_owned(),
+            })
+        }
     }
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -515,11 +799,9 @@ mod tests {
 
     #[test]
     fn service_cli_targets_system_or_user_socket_and_formats_replies() {
-        let mut mock = MockTransport {
-            uid: 1000,
-            last_socket: None,
-            last_request: None,
-            reply: Reply::Units {
+        let mut mock = MockTransport::ok_with(
+            1000,
+            Reply::Units {
                 units: vec![UnitView {
                     name: "multi-user.target".into(),
                     kind: "target".into(),
@@ -531,7 +813,7 @@ mod tests {
                     last_error: None,
                 }],
             },
-        };
+        );
         let (out, err, code) = run_with(&s(&["list"]), &mut mock);
         assert_eq!((err, code), (None, 0));
         assert_eq!(mock.last_socket.as_deref(), Some(SYSTEM_CONTROL_SOCKET));
@@ -563,13 +845,56 @@ mod tests {
     }
 
     #[test]
+    fn systemctl_soft_reboot_preflights_before_sending_control_request() {
+        // 1. Eligible soft-reboot runs CHECK -> PREPARE -> {"op":"soft_reboot"}.
+        let mut mock = MockTransport::ok_with(
+            0,
+            Reply::Ok {
+                message: Some("initiating soft-reboot".into()),
+            },
+        );
+        let (out, err, code) = run_with(&s(&["soft-reboot"]), &mut mock);
+        assert_eq!((err, code), (None, 0));
+        assert!(out.unwrap().contains("soft-reboot"));
+        assert!(mock.prepare_called);
+        assert_eq!(mock.last_request, Some(json!({ "op": "soft_reboot" })));
+
+        // 2. EXDEV mismatch fails fast before PREPARE or sending ControlRequest::SoftReboot!
+        let mut exdev_mock = MockTransport::ok_with(0, Reply::Ok { message: None });
+        exdev_mock.check_resp = Err(Errno::EXDEV);
+        let (_, err, code) = run_with(&s(&["soft-reboot"]), &mut exdev_mock);
+        assert_eq!(code, 1);
+        assert!(err.unwrap().contains("EXDEV"));
+        assert!(!exdev_mock.prepare_called);
+        assert!(exdev_mock.last_request.is_none());
+
+        // 3. Ineligible check response fails fast without stopping services.
+        let mut inelig_mock = MockTransport::ok_with(0, Reply::Ok { message: None });
+        inelig_mock.check_resp = Ok(BootSoftRebootCheckResp {
+            eligible: false,
+            kernel_match: false,
+            initrd_match: true,
+            target_qualified_id: Some("local:os-v2.conf".into()),
+            reason: Some("kernel digest mismatch".into()),
+        });
+        let (_, err, code) =
+            run_with(&s(&["soft-reboot", "--target=local:os-v2.conf"]), &mut inelig_mock);
+        assert_eq!(code, 1);
+        assert!(err.unwrap().contains("kernel_match=false"));
+        assert!(!inelig_mock.prepare_called);
+        assert!(inelig_mock.last_request.is_none());
+
+        // 4. --user soft-reboot rejected.
+        let mut user_mock = MockTransport::ok_with(1000, Reply::Ok { message: None });
+        let (_, err, code) = run_with(&s(&["--user", "soft-reboot"]), &mut user_mock);
+        assert_eq!(code, 1);
+        assert!(err.unwrap().contains("EPERM"));
+        assert!(user_mock.last_request.is_none());
+    }
+
+    #[test]
     fn service_cli_rejects_invalid_invocations() {
-        let mut mock = MockTransport {
-            uid: 0,
-            last_socket: None,
-            last_request: None,
-            reply: Reply::Ok { message: None },
-        };
+        let mut mock = MockTransport::ok_with(0, Reply::Ok { message: None });
         assert_eq!(run_with(&s(&[]), &mut mock).2, 2);
         assert_eq!(run_with(&s(&["start"]), &mut mock).2, 2);
         assert_eq!(run_with(&s(&["poweroff", "extra"]), &mut mock).2, 2);

@@ -646,6 +646,11 @@ pub mod cowfs_ioctl {
     pub const COWFS_IOC_OCI_IMPORT: u32 = 0x5457_0222;
     /// Export a pinned `cowfs` root or snapshot as a reproducible OCI tar / tar+gzip layer stream.
     pub const COWFS_IOC_OCI_EXPORT: u32 = 0x5457_0223;
+    /// List managed `os-cowfs` volumes and their declarative `systemd-repart` metadata (RO).
+    pub const COWFS_IOC_REPART_LIST: u32 = 0x5457_0701;
+    /// Grow a managed `os-cowfs` volume (or dm-crypt backing `BlockStore`) and update `repart`
+    /// metadata (RW, root `uid == 0` only).
+    pub const COWFS_IOC_REPART_GROW: u32 = 0x5457_0702;
 }
 
 /// Linux-numbered ioctl(2) constants for `/dev/loop-control` and `/dev/loopN` devices

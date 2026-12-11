@@ -1758,9 +1758,91 @@ pub struct LockedBootPolicy {
     pub volatile_mode: bool,
     pub init_path: String,
     pub locked_at_stage: String,
+    /// Monotonic per-install boot-attempt identifier bound by Stage 0 prior to Stage 1
+    /// (`None` for legacy/Phase 3-4 policies serialized before Phase 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
 }
 
 impl LockedBootPolicy {
+    /// Return the locked UKI / kernel SHA-384 digest.
+    pub fn uki_sha384(&self) -> &str {
+        &self.uki_sha384
+    }
+
+    /// Return the optional locked initrd SHA-384 digest.
+    pub fn initrd_sha384(&self) -> Option<&str> {
+        self.initrd_sha384.as_deref()
+    }
+
+    /// Return the optional Stage 0 boot-attempt identifier bound to this policy.
+    pub const fn attempt_id(&self) -> Option<u64> {
+        self.attempt_id
+    }
+
+    /// Bind a monotonic per-install boot `attempt_id` (`>= 1`) onto this policy.
+    pub fn with_attempt_id(mut self, attempt_id: u64) -> Result<Self, String> {
+        if attempt_id == 0 {
+            return Err("locked boot policy attempt_id must be >= 1".into());
+        }
+        self.attempt_id = Some(attempt_id);
+        Ok(self)
+    }
+
+    /// Compare candidate kernel (`uki_sha384`) and initrd (`initrd_sha384`) digests against this
+    /// active locked policy for Stage 2 `systemd-soft-reboot` eligibility.
+    ///
+    /// Returns `(kernel_match, initrd_match)`. Invalid digest strings always return `false`.
+    pub fn matches_kernel_and_initrd(
+        &self,
+        candidate_uki_sha384: &str,
+        candidate_initrd_sha384: Option<&str>,
+    ) -> (bool, bool) {
+        let kernel_match =
+            is_lower_hex_sha384(candidate_uki_sha384) && self.uki_sha384 == candidate_uki_sha384;
+        let initrd_match = match (self.initrd_sha384.as_deref(), candidate_initrd_sha384) {
+            (None, None) => true,
+            (Some(active), Some(cand)) => is_lower_hex_sha384(cand) && active == cand,
+            _ => false,
+        };
+        (kernel_match, initrd_match)
+    }
+
+    /// Compare a verified [`WasmKernelDescriptor`] against this active locked policy's kernel and
+    /// initrd digests for Stage 2 `systemd-soft-reboot` eligibility.
+    pub fn matches_kernel_descriptor(&self, desc: &WasmKernelDescriptor) -> (bool, bool) {
+        self.matches_kernel_and_initrd(&desc.sha384, desc.initramfs_sha384.as_deref())
+    }
+
+    /// Verify that a candidate kernel and initrd are digest-identical to this active policy so a
+    /// Stage 2 soft-reboot may proceed without a full reboot.
+    pub fn check_soft_reboot_kernel_compat(
+        &self,
+        candidate_uki_sha384: &str,
+        candidate_initrd_sha384: Option<&str>,
+    ) -> Result<(), String> {
+        let (kernel_match, initrd_match) =
+            self.matches_kernel_and_initrd(candidate_uki_sha384, candidate_initrd_sha384);
+        if !kernel_match && !initrd_match {
+            return Err(
+                "soft-reboot refused: candidate kernel (uki_sha384) and initrd (initrd_sha384) digests differ; full reboot required"
+                    .into(),
+            );
+        }
+        if !kernel_match {
+            return Err(
+                "soft-reboot refused: candidate kernel (uki_sha384) digest differs; full reboot required"
+                    .into(),
+            );
+        }
+        if !initrd_match {
+            return Err(
+                "soft-reboot refused: candidate initrd (initrd_sha384) digest differs; full reboot required"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
     /// Strictly validate every digest, source-qualified identifier, sidecar, cmdline, and flag.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != LOCKED_BOOT_POLICY_VERSION {
@@ -1870,6 +1952,9 @@ impl LockedBootPolicy {
                 "locked boot policy locked_at_stage '{}' is invalid",
                 self.locked_at_stage
             ));
+        }
+        if self.attempt_id == Some(0) {
+            return Err("locked boot policy attempt_id must be >= 1".into());
         }
         Ok(())
     }
@@ -3797,8 +3882,43 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            attempt_id: Some(7),
         };
         policy.validate().unwrap();
+        assert_eq!(policy.attempt_id(), Some(7));
+        assert_eq!(policy.uki_sha384(), uki_sha);
+        assert_eq!(policy.initrd_sha384(), policy.initrd_sha384.as_deref());
+        assert_eq!(
+            policy.matches_kernel_and_initrd(&uki_sha, policy.initrd_sha384.as_deref()),
+            (true, true)
+        );
+        assert!(
+            policy
+                .check_soft_reboot_kernel_compat(&uki_sha, policy.initrd_sha384.as_deref())
+                .is_ok()
+        );
+        let other_sha = os_sha256::sha384_hex(b"other");
+        assert_eq!(
+            policy.matches_kernel_and_initrd(&other_sha, policy.initrd_sha384.as_deref()),
+            (false, true)
+        );
+        assert!(
+            policy
+                .check_soft_reboot_kernel_compat(&other_sha, policy.initrd_sha384.as_deref())
+                .is_err()
+        );
+        assert_eq!(
+            policy.matches_kernel_and_initrd(&uki_sha, Some(&other_sha)),
+            (true, false)
+        );
+        assert!(
+            policy
+                .check_soft_reboot_kernel_compat(&uki_sha, Some(&other_sha))
+                .is_err()
+        );
+        assert_eq!(policy.matches_kernel_and_initrd(&uki_sha, None), (true, false));
+        assert!(policy.clone().with_attempt_id(0).is_err());
+        assert_eq!(policy.clone().with_attempt_id(9).unwrap().attempt_id(), Some(9));
         let json = serde_json::to_vec(&policy).unwrap();
         let rt: LockedBootPolicy = serde_json::from_slice(&json).unwrap();
         assert_eq!(rt, policy);
@@ -3829,20 +3949,27 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         silent_vol.volatile_mode = false;
         assert!(silent_vol.validate().is_ok());
 
-        // Omitting optional Phase 4 fields deserializes via #[serde(default)] and skips when empty.
+        // Omitting optional Phase 4/5 fields deserializes via #[serde(default)] and skips when empty.
         let mut min_val = serde_json::to_value(&silent_vol).unwrap();
         min_val.as_object_mut().unwrap().remove("sysext_selectors");
         min_val.as_object_mut().unwrap().remove("confext_selectors");
         min_val.as_object_mut().unwrap().remove("homed_signer_pins");
+        min_val.as_object_mut().unwrap().remove("attempt_id");
         let min_policy: LockedBootPolicy = serde_json::from_value(min_val).unwrap();
         assert!(min_policy.sysext_selectors.is_empty());
         assert!(min_policy.confext_selectors.is_empty());
         assert!(min_policy.homed_signer_pins.is_empty());
+        assert_eq!(min_policy.attempt_id, None);
         min_policy.validate().unwrap();
         let min_ser = serde_json::to_value(&min_policy).unwrap();
         assert!(min_ser.get("sysext_selectors").is_none());
         assert!(min_ser.get("confext_selectors").is_none());
         assert!(min_ser.get("homed_signer_pins").is_none());
+        assert!(min_ser.get("attempt_id").is_none());
+
+        let mut bad_attempt = policy.clone();
+        bad_attempt.attempt_id = Some(0);
+        assert!(bad_attempt.validate().is_err());
 
         // Invalid selector or homed signer pin in LockedBootPolicy MUST fail.
         let mut bad_sel = policy.clone();

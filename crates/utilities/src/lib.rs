@@ -11,15 +11,20 @@ use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+pub mod bless_boot;
 pub mod desktop_actions;
+pub mod factory_reset;
 pub mod homectl;
 pub mod login;
 pub mod newgrp;
 pub mod passwd;
+pub mod repart;
 pub mod service;
 pub mod su;
 pub mod sudo;
 pub mod sysext;
+pub mod systemd_creds;
+pub mod sysupdate;
 
 const IOCTL_TCGETS: u32 = 0x5401;
 const IOCTL_TCSETS: u32 = 0x5402;

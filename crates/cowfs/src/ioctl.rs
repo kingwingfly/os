@@ -10,7 +10,9 @@ use crate::oci_tar::{
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, SetuidPolicy,
     export_cowfs_oci_tar_layer, import_oci_tar_layers,
 };
-use crate::send_recv::{ReceiveTarget, StreamSink, StreamSource, receive_snapshot, send_snapshot};
+use crate::send_recv::{
+    ReceiveTarget, StreamSink, StreamSource, receive_snapshot, send_snapshot_with_crypto,
+};
 use abi::Errno;
 use abi::contract::{Durability, WriterModel, cowfs_ioctl};
 use abi::registry::{
@@ -18,11 +20,13 @@ use abi::registry::{
     CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp,
 };
 use os_oci::{OciReference, REGISTRY_DEFAULT_MAX_BLOB_BYTES};
+use abi::repart::RepartPartitionType;
 use abi::volume::{
     BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp,
     CowfsGcReq, CowfsGcResp, CowfsInfoResp, CowfsMkfsReq, CowfsReceiveReq, CowfsReceiveResp,
     CowfsSendReq, CowfsSendResp, CowfsSnapDeleteReq, CowfsSnapEntry, CowfsSnapListResp,
     CowfsSnapshotReq, CowfsSnapshotResp, CowfsSubvolEntry, CowfsSubvolReq, CowfsSubvolResp,
+    RepartGrowReq, RepartGrowResp, RepartListResp, RepartVolumeInfo, VolumeRole,
 };
 use cowtree::{
     BLOCK_SIZE, COWFS_FORMAT_VERSION, HeadStore, PackStore, RootObject, VolumeEncryptionMode,
@@ -144,6 +148,151 @@ async fn run_cowfs_fsck<H: HeadStore + 'static, P: PackStore + 'static>(
         orphan_inodes: report.orphan_inodes,
         errors: report.errors,
     })
+}
+
+/// Read `systemd-repart` and DPS metadata xattrs from an open [`CowFs`] volume root.
+pub async fn read_repart_volume_info_from_fs<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &CowFs<H, P>,
+    mounted: bool,
+) -> Result<RepartVolumeInfo> {
+    let root = fs.root();
+    let cred = Cred::root();
+    let label = match fs
+        .getxattr(&cred, &root, crate::fs::XATTR_COWFS_LABEL)
+        .await
+    {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(Errno::ENODATA | Errno::ENOENT) => None,
+        Err(e) => return Err(e),
+    };
+    let role = fs
+        .volume_role()
+        .await?
+        .and_then(|s| VolumeRole::parse(&s));
+    let repart_type = fs
+        .repart_type()
+        .await?
+        .and_then(|s| RepartPartitionType::parse(&s));
+    let repart_uuid = fs.repart_uuid().await?;
+    let factory_reset = fs.repart_factory_reset().await?.unwrap_or(false);
+    let size_bytes = fs.repart_size_bytes().await?.unwrap_or(0);
+    Ok(RepartVolumeInfo {
+        volume: fs.volume_id().0.clone(),
+        label,
+        role,
+        repart_type,
+        repart_uuid,
+        factory_reset,
+        size_bytes,
+        mounted,
+        read_only: fs.is_read_only(),
+    })
+}
+
+/// Apply logical `COWFS_IOC_REPART_GROW` metadata updates (`trusted.repart.*`) onto a writable
+/// mounted [`CowFs`] instance, rejecting shrinks (`new_size_bytes < old_size_bytes`) with `EINVAL`.
+pub async fn apply_repart_grow_on_fs<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &CowFs<H, P>,
+    req: &RepartGrowReq,
+) -> Result<RepartGrowResp> {
+    req.validate().map_err(|_| Errno::EINVAL)?;
+    if fs.is_read_only() {
+        return Err(Errno::EROFS);
+    }
+    let existing_size = fs.repart_size_bytes().await?;
+    let old_size = existing_size.unwrap_or(0);
+    if req.new_size_bytes < old_size {
+        return Err(Errno::EINVAL);
+    }
+    let grew = req.new_size_bytes > old_size;
+    if grew || existing_size.is_none() {
+        fs.set_repart_size_bytes(req.new_size_bytes).await?;
+    }
+    if let Some(rt) = req.repart_type {
+        fs.set_repart_type(rt.as_str()).await?;
+        if let Some(role) = rt.volume_role()
+            && fs.volume_role().await?.is_none()
+        {
+            fs.setxattr(
+                &Cred::root(),
+                &fs.root(),
+                abi::volume::XATTR_COWFS_ROLE,
+                role.as_str().as_bytes(),
+                vfs::XattrFlags::empty(),
+            )
+            .await?;
+        }
+    }
+    if let Some(ref uuid) = req.repart_uuid {
+        fs.set_repart_uuid(uuid).await?;
+    }
+    if let Some(fr) = req.factory_reset {
+        fs.set_repart_factory_reset(fr).await?;
+    }
+    fs.commit_tx_group().await?;
+    let factory_reset = fs.repart_factory_reset().await?.unwrap_or(false);
+    Ok(RepartGrowResp {
+        volume: fs.volume_id().0.clone(),
+        old_size_bytes: old_size,
+        new_size_bytes: req.new_size_bytes,
+        grew,
+        factory_reset,
+    })
+}
+
+async fn list_repart_volumes_in_store<H: HeadStore + 'static, P: PackStore + 'static>(
+    head_store: Rc<H>,
+    pack_store: Rc<P>,
+    clock: CowFsClock,
+    mounted: Option<&CowFs<H, P>>,
+) -> Result<RepartListResp> {
+    let heads = head_store.list_volumes().await?;
+    let mut volumes = Vec::with_capacity(heads.len());
+    for head in heads {
+        if let Some(fs) = mounted
+            && fs.volume_id() == &head.volume
+        {
+            volumes.push(read_repart_volume_info_from_fs(fs, true).await?);
+            continue;
+        }
+        let cfg = CowFsConfig::local_browser(Rc::clone(&clock)).with_defer_orphan_reap(true);
+        match CowFs::open(
+            Rc::clone(&head_store),
+            Rc::clone(&pack_store),
+            head.volume.clone(),
+            CowFsOpenMode::ReadOnly,
+            cfg,
+        )
+        .await
+        {
+            Ok(ro_fs) => {
+                let info = read_repart_volume_info_from_fs(&ro_fs, false).await;
+                let _ = ro_fs.close_clean().await;
+                if let Ok(mut info) = info {
+                    // `CowFs::open(..., ReadOnly)` sets `is_read_only() == true`; an unmounted
+                    // local volume itself is writable unless explicitly marked read-only.
+                    info.read_only = false;
+                    volumes.push(info);
+                }
+            }
+            Err(_) => {
+                // Skip unreadable/encrypted volumes that require external unlock keys.
+                volumes.push(RepartVolumeInfo {
+                    volume: head.volume.0,
+                    label: None,
+                    role: None,
+                    repart_type: None,
+                    repart_uuid: None,
+                    factory_reset: false,
+                    size_bytes: 0,
+                    mounted: false,
+                    read_only: false,
+                });
+            }
+        }
+    }
+    volumes.sort_by(|a, b| a.volume.cmp(&b.volume));
+    Ok(RepartListResp { volumes })
 }
 
 /// Dispatch `COWFS_IOC_*` directly against a mounted [`CowFs`] instance (non-fd ioctls).
@@ -294,6 +443,48 @@ pub async fn cowfs_ioctl_mounted<H: HeadStore + 'static, P: PackStore + 'static>
                 live_blocks: report.live_blocks,
                 live_packs: report.live_packs,
                 swept_packs: report.swept_packs.into_iter().map(|p| p.0).collect(),
+            };
+            serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+        }
+        cowfs_ioctl::COWFS_IOC_REPART_LIST => {
+            let resp = list_repart_volumes_in_store(
+                fs.head_store_rc(),
+                fs.pack_store_rc(),
+                fs.clock_rc(),
+                Some(fs),
+            )
+            .await?;
+            serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+        }
+        cowfs_ioctl::COWFS_IOC_REPART_GROW => {
+            if cred.identity.id != 0 {
+                return Err(Errno::EPERM);
+            }
+            let req: RepartGrowReq =
+                serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
+            req.validate().map_err(|_| Errno::EINVAL)?;
+            let targeting_same = req
+                .volume
+                .as_deref()
+                .is_none_or(|v| v == fs.volume_id().0.as_str());
+            let resp = if targeting_same {
+                apply_repart_grow_on_fs(fs, &req).await?
+            } else {
+                let target_vol = VolumeId(req.volume.clone().expect("checked above"));
+                let cfg = CowFsConfig::local_browser(fs.clock_rc());
+                let other = CowFs::open(
+                    fs.head_store_rc(),
+                    fs.pack_store_rc(),
+                    target_vol,
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg,
+                )
+                .await?;
+                let res = apply_repart_grow_on_fs(&other, &req).await;
+                let close_res = other.close_clean().await;
+                let resp = res?;
+                close_res?;
+                resp
             };
             serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
         }
@@ -602,6 +793,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 label: None,
                 volume: None,
                 role: None,
+                repart_factory_reset: None,
             };
             self.cowfs_mkfs(&req).await
         })
@@ -621,7 +813,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             // Refuse if another writer currently holds the volume lease (`EBUSY`).
             // On `--force`, replace the volume head, bump `incarnation`, and wipe prior snapshots
             // and receipts atomically WHILE holding the exclusive writer lease.
-            let head = match self.head_store.read_head(&target_vol).await {
+            let mut head = match self.head_store.read_head(&target_vol).await {
                 Ok(_) => {
                     let lease = self
                         .head_store
@@ -663,6 +855,26 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 }
                 Err(e) => return Err(e),
             };
+            if let Some(factory_reset) = req.repart_factory_reset {
+                let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                let fs = CowFs::open(
+                    Rc::clone(&self.head_store),
+                    Rc::clone(&self.pack_store),
+                    target_vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg,
+                )
+                .await?;
+                let stamp_res = async {
+                    fs.set_repart_factory_reset(factory_reset).await?;
+                    fs.commit_tx_group().await?;
+                    Ok::<_, Errno>(fs.current_head())
+                }
+                .await;
+                let close_res = fs.close_clean().await;
+                head = stamp_res?;
+                close_res?;
+            }
             Ok(CowfsInfoResp {
                 snapshot: None,
                 format_version: COWFS_FORMAT_VERSION,
@@ -788,15 +1000,20 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
     ) -> BoxFuture<'a, CowfsSendResp> {
         Box::pin(async move {
             let mut pinned_head = None;
+            let mut crypto = None;
             if let Some(fs) = &self.mounted {
+                if fs.crypto_is_locked() {
+                    return Err(Errno::EACCES);
+                }
                 if !fs.is_read_only() && (req.snapshot.is_empty() || req.snapshot == "@") {
                     fs.commit_tx_group().await?;
                 }
                 if fs.is_read_only() {
                     pinned_head = Some(fs.current_head());
                 }
+                crypto = fs.crypto();
             }
-            send_snapshot(
+            send_snapshot_with_crypto(
                 &*self.head_store,
                 &*self.pack_store,
                 &self.volume,
@@ -804,6 +1021,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 &req.snapshot,
                 req.parent.as_deref(),
                 req.archive,
+                crypto.as_ref(),
                 sink,
             )
             .await
@@ -1508,6 +1726,47 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 uncompressed_size: exported.uncompressed_size,
                 entries_exported: exported.entries_exported,
             })
+        })
+    }
+
+    fn cowfs_repart_list(&self) -> BoxFuture<'_, RepartListResp> {
+        Box::pin(async move {
+            list_repart_volumes_in_store(
+                Rc::clone(&self.head_store),
+                Rc::clone(&self.pack_store),
+                Rc::clone(&self.clock),
+                self.mounted.as_deref(),
+            )
+            .await
+        })
+    }
+
+    fn cowfs_repart_grow<'a>(&'a self, req: &'a RepartGrowReq) -> BoxFuture<'a, RepartGrowResp> {
+        Box::pin(async move {
+            req.validate().map_err(|_| Errno::EINVAL)?;
+            let target_vol = match &req.volume {
+                Some(explicit) => VolumeId(explicit.clone()),
+                None => self.volume.clone(),
+            };
+            if target_vol == self.volume
+                && let Some(fs) = &self.mounted
+            {
+                return apply_repart_grow_on_fs(fs, req).await;
+            }
+            let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+            let fs = CowFs::open(
+                Rc::clone(&self.head_store),
+                Rc::clone(&self.pack_store),
+                target_vol,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                cfg,
+            )
+            .await?;
+            let res = apply_repart_grow_on_fs(&fs, req).await;
+            let close_res = fs.close_clean().await;
+            let resp = res?;
+            close_res?;
+            Ok(resp)
         })
     }
 }
@@ -2340,6 +2599,586 @@ mod tests {
             drop(app_view);
             let _ = ro_primary.close_clean().await;
             let _ = primary_fs.close_clean().await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn cowfs_mkfs_persists_repart_factory_reset_and_repart_list_grow_roundtrip() {
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("var".into());
+            let dev = CowFsVolumeDevice::unmounted(
+                vol.clone(),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                test_clock(),
+            );
+
+            // 1. Format with `repart_factory_reset = Some(true)` and `role = Some(VolumeRole::Var)`.
+            let mkfs_req = CowfsMkfsReq {
+                volume: None,
+                label: Some("system-var".into()),
+                role: Some(VolumeRole::Var),
+                repart_factory_reset: Some(true),
+                force: false,
+            };
+            let mkfs_resp = dev.cowfs_mkfs(&mkfs_req).await.unwrap();
+            assert_eq!(mkfs_resp.volume, "var");
+
+            // 2. Unmounted `COWFS_IOC_REPART_LIST` reads persisted `factory_reset == true` & `role == Var`.
+            let listed = dev.cowfs_repart_list().await.unwrap();
+            assert_eq!(listed.volumes.len(), 1);
+            let entry = &listed.volumes[0];
+            assert_eq!(entry.volume, "var");
+            assert_eq!(entry.label.as_deref(), Some("system-var"));
+            assert_eq!(entry.role, Some(VolumeRole::Var));
+            assert!(entry.factory_reset, "repart_factory_reset must persist across mkfs");
+            assert_eq!(entry.size_bytes, 0);
+            assert!(!entry.mounted);
+
+            // 3. Mount RW and test `COWFS_IOC_REPART_GROW` through both `CowFsVolumeDevice` and
+            //    mounted-directory `cowfs_ioctl_mounted`.
+            let fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()),
+                )
+                .await
+                .unwrap(),
+            );
+            let mounted_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&fs));
+            let grow_req = RepartGrowReq {
+                volume: Some("var".into()),
+                new_size_bytes: 8 * 1024 * 1024,
+                repart_type: Some(RepartPartitionType::Var),
+                repart_uuid: Some("4d21b016-b534-45c2-a9fb-5c16e091fd2d".into()),
+                factory_reset: Some(true),
+            };
+            let grow_resp = mounted_dev.cowfs_repart_grow(&grow_req).await.unwrap();
+            assert_eq!(grow_resp.volume, "var");
+            assert_eq!(grow_resp.old_size_bytes, 0);
+            assert_eq!(grow_resp.new_size_bytes, 8 * 1024 * 1024);
+            assert!(grow_resp.grew);
+            assert!(grow_resp.factory_reset);
+
+            // 4. Idempotent second grow to the same size reports `grew: false`.
+            let same_resp = mounted_dev.cowfs_repart_grow(&grow_req).await.unwrap();
+            assert!(!same_resp.grew);
+            assert_eq!(same_resp.old_size_bytes, 8 * 1024 * 1024);
+            assert_eq!(same_resp.new_size_bytes, 8 * 1024 * 1024);
+
+            // 5. Shrink request is rejected with `EINVAL`.
+            let shrink_req = RepartGrowReq {
+                volume: Some("var".into()),
+                new_size_bytes: 4 * 1024 * 1024,
+                repart_type: None,
+                repart_uuid: None,
+                factory_reset: None,
+            };
+            assert_eq!(
+                mounted_dev.cowfs_repart_grow(&shrink_req).await.unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // 6. Mounted ioctl dispatch enforces root on GROW and serves LIST to unprivileged users.
+            let non_root = Cred::new(vfs::Identity {
+                id: 1000,
+                group: 1000,
+                groups: [1000].into_iter().collect(),
+            });
+            let grow_payload = serde_json::to_vec(&RepartGrowReq {
+                volume: None,
+                new_size_bytes: 16 * 1024 * 1024,
+                repart_type: None,
+                repart_uuid: None,
+                factory_reset: None,
+            })
+            .unwrap();
+            assert_eq!(
+                cowfs_ioctl_mounted(
+                    &fs,
+                    &non_root,
+                    cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                    &grow_payload,
+                )
+                .await
+                .unwrap_err(),
+                Errno::EPERM
+            );
+            let grow2_bytes = cowfs_ioctl_mounted(
+                &fs,
+                &Cred::root(),
+                cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                &grow_payload,
+            )
+            .await
+            .unwrap();
+            let grow2: RepartGrowResp = serde_json::from_slice(&grow2_bytes).unwrap();
+            assert!(grow2.grew);
+            assert_eq!(grow2.old_size_bytes, 8 * 1024 * 1024);
+            assert_eq!(grow2.new_size_bytes, 16 * 1024 * 1024);
+
+            let list_bytes = cowfs_ioctl_mounted(
+                &fs,
+                &non_root,
+                cowfs_ioctl::COWFS_IOC_REPART_LIST,
+                b"",
+            )
+            .await
+            .unwrap();
+            let list_resp: RepartListResp = serde_json::from_slice(&list_bytes).unwrap();
+            assert_eq!(list_resp.volumes.len(), 1);
+            let v = &list_resp.volumes[0];
+            assert_eq!(v.size_bytes, 16 * 1024 * 1024);
+            assert_eq!(v.repart_type, Some(RepartPartitionType::Var));
+            assert_eq!(
+                v.repart_uuid.as_deref(),
+                Some("4d21b016-b534-45c2-a9fb-5c16e091fd2d")
+            );
+            assert!(v.factory_reset);
+            assert!(v.mounted);
+            assert!(!v.read_only);
+
+            fs.close_clean().await.unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn wave_e_encrypted_cowfs_send_archive_roundtrip_and_tamper_fail_closed() {
+        use crate::archive_pack::{ArchiveHeadStore, SliceArchiveReader, open_archive_cowfs};
+        use crate::fsck::verify_archive_file;
+        use crate::send_recv::{SliceSource, send_snapshot};
+        use abi::fs::XattrFlags;
+        use cowtree::inspect_outer_envelope;
+
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("wave-e-send-archive".into());
+            let now = (test_clock())();
+
+            let lin = generate_lineage_id().unwrap();
+            let dek1 = VolumeDek::generate().unwrap();
+            let mut kr1 = LineageKeyring::new();
+            kr1.insert(lin, 1, dek1.clone()).unwrap();
+            let crypto1 = VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr1)).unwrap();
+
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                Some("wave-e-catalog"),
+                Some(&crypto1),
+            )
+            .await
+            .unwrap();
+
+            let rw_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()).with_crypto(crypto1),
+                )
+                .await
+                .unwrap(),
+            );
+            let root = Cred::root();
+            let rh = rw_fs.root();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true).truncate(true);
+
+            // Build nested directories, inline file with xattr, multi-block outline file,
+            // symlink, and 80 files to force a multi-level (level >= 1) encrypted B+tree.
+            let etc = rw_fs.mkdir(&root, &rh, "etc", 0o755).await.unwrap();
+            let etc_app = rw_fs.mkdir(&root, &etc.handle, "app", 0o755).await.unwrap();
+            let usr = rw_fs.mkdir(&root, &rh, "usr", 0o755).await.unwrap();
+            let share = rw_fs.mkdir(&root, &usr.handle, "share", 0o755).await.unwrap();
+            let share_app = rw_fs.mkdir(&root, &share.handle, "app", 0o755).await.unwrap();
+            let items = rw_fs.mkdir(&root, &rh, "items", 0o755).await.unwrap();
+
+            let inline_bytes = b"mode = \"wave-e-encrypted\"\nrelease = 42\n";
+            let (cfg_entry, cfg_fh) = rw_fs
+                .create(&root, &etc_app.handle, "config.toml", 0o644, &wopts)
+                .await
+                .unwrap();
+            rw_fs
+                .write_at(&cfg_fh, inline_bytes, WriteAt::Offset(0))
+                .await
+                .unwrap();
+            rw_fs.release(&cfg_fh).await.unwrap();
+            rw_fs
+                .setxattr(
+                    &root,
+                    &cfg_entry.handle,
+                    "user.channel",
+                    b"org-signed",
+                    XattrFlags::empty(),
+                )
+                .await
+                .unwrap();
+
+            let big_epoch1: Vec<u8> = (0..(1280 * 1024))
+                .map(|i| ((i * 31 + 7) & 0xff) as u8)
+                .collect();
+            let (_, big_fh) = rw_fs
+                .create(&root, &share_app.handle, "payload.bin", 0o644, &wopts)
+                .await
+                .unwrap();
+            rw_fs
+                .write_at(&big_fh, &big_epoch1, WriteAt::Offset(0))
+                .await
+                .unwrap();
+            rw_fs.release(&big_fh).await.unwrap();
+
+            rw_fs
+                .symlink(
+                    &root,
+                    &etc_app.handle,
+                    "current",
+                    "../../usr/share/app/payload.bin",
+                )
+                .await
+                .unwrap();
+
+            for i in 0..80u32 {
+                let name = format!("f{i:03}.dat");
+                let body = vec![(i & 0xff) as u8; 512];
+                let (_, fh) = rw_fs
+                    .create(&root, &items.handle, &name, 0o644, &wopts)
+                    .await
+                    .unwrap();
+                rw_fs.write_at(&fh, &body, WriteAt::Offset(0)).await.unwrap();
+                rw_fs.release(&fh).await.unwrap();
+            }
+            rw_fs.commit_tx_group().await.unwrap();
+
+            // Rotate live mount to key_epoch = 2 and write another multi-block outline file so the
+            // exported tree spans both epoch 1 and epoch 2 COWE/COWP objects.
+            let dek2 = VolumeDek::generate().unwrap();
+            let mut kr2 = LineageKeyring::new();
+            kr2.insert(lin, 1, dek1).unwrap();
+            kr2.insert(lin, 2, dek2).unwrap();
+            let kr2_arc = Arc::new(kr2);
+            let crypto2 = VolumeCryptoContext::encrypted_rw(lin, 2, Arc::clone(&kr2_arc)).unwrap();
+            rw_fs.set_crypto(crypto2);
+
+            let big_epoch2: Vec<u8> = (0..(96 * 1024))
+                .map(|i| ((i * 17 + 0x55) & 0xff) as u8)
+                .collect();
+            let (_, e2_fh) = rw_fs
+                .create(&root, &share_app.handle, "epoch2.bin", 0o644, &wopts)
+                .await
+                .unwrap();
+            rw_fs
+                .write_at(&e2_fh, &big_epoch2, WriteAt::Offset(0))
+                .await
+                .unwrap();
+            rw_fs.release(&e2_fh).await.unwrap();
+            let committed = rw_fs.commit_tx_group().await.unwrap();
+
+            // Confirm HeadStore carries an encrypted COWE root with a multi-level (level >= 1) tree.
+            let enc_root_digest = committed.root;
+            let enc_root_hex = digest_to_hex(&enc_root_digest);
+            let raw_root = hs.get_node(&enc_root_digest).await.unwrap();
+            assert!(is_encrypted_envelope(&raw_root));
+            let root_meta = inspect_outer_envelope(&raw_root).unwrap();
+            assert_eq!(root_meta.key_epoch, 2);
+            let subvol_child_digest = root_meta.outer_edges[0].0;
+            let subvol_child_meta =
+                inspect_outer_envelope(&hs.get_node(&subvol_child_digest).await.unwrap()).unwrap();
+            assert!(
+                subvol_child_meta.node_level >= 1,
+                "expected multi-level encrypted B+tree, got level {}",
+                subvol_child_meta.node_level
+            );
+
+            // 1. Export via RW mounted `CowFsVolumeDevice::cowfs_send(archive: true)`.
+            let rw_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&rw_fs));
+            let send_req = CowfsSendReq {
+                snapshot: "@".into(),
+                parent: None,
+                stream_fd: 0,
+                archive: true,
+            };
+            let mut rw_sink = VecSink(Vec::new());
+            let rw_resp = rw_dev.cowfs_send(&send_req, &mut rw_sink).await.unwrap();
+            assert_eq!(rw_resp.root, enc_root_hex);
+            assert!(
+                rw_resp.blocks_sent >= 3,
+                "expected >=3 outline blocks across 1280 KiB + 96 KiB files, got {}",
+                rw_resp.blocks_sent
+            );
+            assert!(rw_resp.nodes_sent >= 4);
+            rw_fs.close_clean().await.unwrap();
+
+            // 2. Export via RO encrypted mount (matching `remote:volume:{v}` `ro,tenant={t}`).
+            let ro_crypto = VolumeCryptoContext::encrypted_ro(Arc::clone(&kr2_arc));
+            let ro_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_browser(test_clock()).with_crypto(ro_crypto),
+                )
+                .await
+                .unwrap(),
+            );
+            let ro_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&ro_fs));
+            let mut ro_sink = VecSink(Vec::new());
+            let ro_resp = ro_dev.cowfs_send(&send_req, &mut ro_sink).await.unwrap();
+            assert_eq!(ro_resp.root, enc_root_hex);
+            assert_eq!(ro_sink.0, rw_sink.0, "plaintext export must be deterministic");
+
+            // 3. `verify_archive_file` passes natively on the exported plaintext archive bytes.
+            let reader = Rc::new(SliceArchiveReader(Rc::new(ro_sink.0.clone())));
+            let fsck_resp = verify_archive_file(Rc::clone(&reader), "wave-e-exported")
+                .await
+                .unwrap();
+            assert!(
+                fsck_resp.ok && fsck_resp.errors.is_empty(),
+                "exported archive failed verify_archive_file: {:?}",
+                fsck_resp.errors
+            );
+            assert_ne!(
+                fsck_resp.root, enc_root_hex,
+                "archive footer must carry plaintext RootObject digest, while CowfsSendResp.root carries encrypted COWE root"
+            );
+
+            // 4. Mounting via `open_archive_cowfs` yields exact plaintext contents, xattrs, and symlink.
+            let archive_fs = open_archive_cowfs(
+                Rc::clone(&reader),
+                "wave-e-exported".into(),
+                CowFsConfig::local_browser(test_clock()),
+            )
+            .await
+            .unwrap();
+            async fn read_file<F: Filesystem>(
+                fs: &F,
+                cred: &Cred,
+                parts: &[&str],
+                cap: usize,
+            ) -> (abi::fs::Handle, Vec<u8>) {
+                let mut ropts = OpenOptions::new();
+                ropts.read(true);
+                let mut cur = fs.root();
+                for comp in parts {
+                    cur = fs.lookup(cred, &cur, comp).await.unwrap().handle;
+                }
+                let fh = fs.open(cred, &cur, &ropts).await.unwrap();
+                let mut out = vec![0u8; cap];
+                let mut total = 0usize;
+                while total < cap {
+                    let n = fs
+                        .read_at(&fh, &mut out[total..], total as u64)
+                        .await
+                        .unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                out.truncate(total);
+                fs.release(&fh).await.unwrap();
+                (cur, out)
+            }
+
+            let (cfg_h, got_inline) =
+                read_file(&archive_fs, &root, &["etc", "app", "config.toml"], 1024).await;
+            assert_eq!(got_inline, inline_bytes);
+            assert_eq!(
+                archive_fs
+                    .getxattr(&root, &cfg_h, "user.channel")
+                    .await
+                    .unwrap(),
+                b"org-signed"
+            );
+            let (_, got_big1) = read_file(
+                &archive_fs,
+                &root,
+                &["usr", "share", "app", "payload.bin"],
+                big_epoch1.len() + 64,
+            )
+            .await;
+            assert_eq!(got_big1, big_epoch1);
+            let (_, got_big2) = read_file(
+                &archive_fs,
+                &root,
+                &["usr", "share", "app", "epoch2.bin"],
+                big_epoch2.len() + 64,
+            )
+            .await;
+            assert_eq!(got_big2, big_epoch2);
+            let etc_d = archive_fs
+                .lookup(&root, &archive_fs.root(), "etc")
+                .await
+                .unwrap();
+            let app_d = archive_fs
+                .lookup(&root, &etc_d.handle, "app")
+                .await
+                .unwrap();
+            let sym_e = archive_fs
+                .lookup(&root, &app_d.handle, "current")
+                .await
+                .unwrap();
+            assert_eq!(
+                archive_fs.read_link(&root, &sym_e.handle).await.unwrap(),
+                "../../usr/share/app/payload.bin"
+            );
+            let (_, got_f79) = read_file(&archive_fs, &root, &["items", "f079.dat"], 1024).await;
+            assert_eq!(got_f79, vec![79u8; 512]);
+
+            // 5. Native `COWFS_IOC_RECEIVE` materialization from the exported archive into a local CowFs.
+            let (arch_hs, arch_ps) =
+                ArchiveHeadStore::open(Rc::clone(&reader), "slot-a".into())
+                    .await
+                    .unwrap();
+            let arch_head = arch_hs.synthetic_head();
+            let arch_vol = arch_hs.volume().clone();
+            let mut stream_sink = crate::send_recv::VecSink::default();
+            send_snapshot(
+                &arch_hs,
+                &arch_ps,
+                &arch_vol,
+                Some(&arch_head),
+                "@",
+                None,
+                false,
+                &mut stream_sink,
+            )
+            .await
+            .unwrap();
+            let local_hs = Rc::new(MemoryHeadStore::new());
+            let local_ps = Rc::new(MemoryPackStore::new());
+            let local_vol = VolumeId("slot-a".into());
+            let local_dev = CowFsVolumeDevice::unmounted(
+                local_vol.clone(),
+                Rc::clone(&local_hs),
+                Rc::clone(&local_ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                test_clock(),
+            );
+            let mut src = SliceSource::new(&stream_sink.0);
+            let recv_resp = local_dev
+                .cowfs_receive(
+                    &CowfsReceiveReq {
+                        stream_fd: 0,
+                        snapshot_name: None,
+                        target_volume: Some("slot-a".into()),
+                    },
+                    &mut src,
+                )
+                .await
+                .unwrap();
+            assert_eq!(recv_resp.root, fsck_resp.root);
+            let local_fs = CowFs::open(
+                local_hs,
+                local_ps,
+                local_vol,
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_browser(test_clock()),
+            )
+            .await
+            .unwrap();
+            let (_, local_big1) = read_file(
+                &local_fs,
+                &root,
+                &["usr", "share", "app", "payload.bin"],
+                big_epoch1.len() + 64,
+            )
+            .await;
+            assert_eq!(local_big1, big_epoch1);
+            let (_, local_big2) = read_file(
+                &local_fs,
+                &root,
+                &["usr", "share", "app", "epoch2.bin"],
+                big_epoch2.len() + 64,
+            )
+            .await;
+            assert_eq!(local_big2, big_epoch2);
+
+            // 6. Unmounted device without crypto fails closed with `EIO`.
+            let unmounted_dev = CowFsVolumeDevice::unmounted(
+                vol.clone(),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                test_clock(),
+            );
+            let mut fail_sink = VecSink(Vec::new());
+            assert_eq!(
+                unmounted_dev
+                    .cowfs_send(&send_req, &mut fail_sink)
+                    .await
+                    .unwrap_err(),
+                Errno::EIO
+            );
+
+            // 7. Tampering with encrypted COWP block ciphertext fails closed with `EIO`.
+            let pack_ids = ps.list_packs().await.unwrap();
+            assert!(!pack_ids.is_empty());
+            assert!(ps.corrupt_pack_byte(&pack_ids[0], 32));
+            let mut tamper_pack_sink = VecSink(Vec::new());
+            assert_eq!(
+                ro_dev
+                    .cowfs_send(&send_req, &mut tamper_pack_sink)
+                    .await
+                    .unwrap_err(),
+                Errno::EIO
+            );
+            // Restore the flipped byte so subsequent node-tamper tests isolate node verification.
+            assert!(ps.corrupt_pack_byte(&pack_ids[0], 32));
+
+            // 8. Tampering with child COWE B+tree node ciphertext fails closed with `EIO`.
+            assert!(hs.corrupt_node_byte(&subvol_child_digest, 60));
+            let mut tamper_node_sink = VecSink(Vec::new());
+            assert_eq!(
+                ro_dev
+                    .cowfs_send(&send_req, &mut tamper_node_sink)
+                    .await
+                    .unwrap_err(),
+                Errno::EIO
+            );
+            assert!(hs.corrupt_node_byte(&subvol_child_digest, 60));
+
+            // 9. Tampering with root COWE envelope ciphertext fails closed with `EIO`.
+            assert!(hs.corrupt_node_byte(&enc_root_digest, 50));
+            let mut tamper_root_sink = VecSink(Vec::new());
+            assert_eq!(
+                ro_dev
+                    .cowfs_send(&send_req, &mut tamper_root_sink)
+                    .await
+                    .unwrap_err(),
+                Errno::EIO
+            );
+            assert!(hs.corrupt_node_byte(&enc_root_digest, 50));
+
+            // 10. Locking the encrypted mount fails closed with `EACCES`.
+            ro_fs.lock_and_purge_plaintext_caches();
+            let mut locked_sink = VecSink(Vec::new());
+            assert_eq!(
+                ro_dev
+                    .cowfs_send(&send_req, &mut locked_sink)
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES
+            );
         })
         .unwrap();
     }

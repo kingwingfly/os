@@ -2105,6 +2105,7 @@ fn build_sign_and_maybe_register(
         architecture: meta.arch.clone(),
         size_bytes,
         created_at: Some(current_unix_secs()),
+        release_seq: None,
     };
     manifest
         .validate()
@@ -5453,6 +5454,7 @@ fn build_and_stage_cowpack_from_entries(
         architecture,
         size_bytes: Some(raw_bytes.len() as u64),
         created_at: Some(current_unix_secs()),
+        release_seq: None,
     };
     manifest
         .validate()
@@ -6844,6 +6846,7 @@ mod tests {
             architecture: Some("wasm32".into()),
             size_bytes: Some(128),
             created_at: Some(1_700_000_000),
+            release_seq: None,
         };
         let manifest_json = serde_json::to_string(&manifest).unwrap();
         let dual_sig = sign_catalog_manifest_dual(&manifest_json, &bundle).unwrap();
@@ -10699,6 +10702,7 @@ mod tests {
                 architecture: Some(EXPECTED_EXTENSION_ARCH.into()),
                 size_bytes: Some(raw_bytes.len() as u64),
                 created_at: Some(1_700_000_000),
+                release_seq: None,
             };
             let manifest_json = serde_json::to_string(&manifest).unwrap();
             let sig = sign_catalog_manifest_dual(&manifest_json, &loaded.bundle).unwrap();

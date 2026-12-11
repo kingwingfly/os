@@ -2228,6 +2228,101 @@ button.cloud-auth-tab:focus-visible {
 }
 .stage0-badge.def { background: var(--s0-badge-def-bg); color: var(--s0-badge-def-text); }
 .stage0-badge.oneshot { background: var(--s0-badge-oneshot-bg); color: var(--s0-badge-oneshot-text); }
+.stage0-badge.blessed {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+.stage0-badge.tries {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+.stage0-badge.bad {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+}
+.stage0-autofallback-banner {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--s0-text);
+  font-size: 12.5px;
+}
+.stage0-danger-btn {
+  border-color: rgba(239, 68, 68, 0.5) !important;
+  color: #f87171 !important;
+}
+.stage0-danger-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.14) !important;
+}
+.stage0-factory-reset-modal {
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1.5px solid rgba(239, 68, 68, 0.55);
+  background: rgba(127, 29, 29, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.stage0-factory-reset-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #fca5a5;
+}
+.stage0-factory-reset-desc {
+  font-size: 12.5px;
+  color: var(--s0-text-muted);
+  line-height: 1.45;
+}
+.stage0-factory-reset-confirm-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stage0-factory-reset-confirm-row input[type="text"] {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: var(--s0-input-bg);
+  color: var(--s0-input-text);
+  font-family: var(--font-mono, monospace);
+  font-size: 13px;
+}
+.stage0-factory-reset-cloud-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.stage0-factory-reset-cloud-fields {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stage0-factory-reset-cloud-fields input {
+  flex: 1 1 160px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--s0-link-border);
+  background: var(--s0-input-bg);
+  color: var(--s0-input-text);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+.stage0-factory-reset-error {
+  font-size: 12px;
+  color: #f87171;
+  font-weight: 600;
+}
+.stage0-factory-reset-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
 .stage0-entry-sub {
   display: flex;
   align-items: center;

@@ -123,6 +123,10 @@ pub enum ManagerAction {
     CloseCleanRoot {
         reboot: bool,
     },
+    /// Emitted at the end of ordered reverse stop during `ShutdownMode::SoftReboot`, signaling
+    /// PID 1 to tear down credentials, unlink `/run/os/boot-healthy`, close control/notify
+    /// sockets, invoke `BOOT_IOC_SOFT_REBOOT_EXEC`, and `execve` the next Stage 2 init in place.
+    ExecuteSoftReboot,
     Log {
         unit: String,
         message: String,
@@ -134,6 +138,7 @@ pub enum ShutdownMode {
     None,
     Poweroff,
     Reboot,
+    SoftReboot,
 }
 
 /// Portable, transport-agnostic PID 1 / per-user Service Manager v2 state machine.
@@ -789,9 +794,16 @@ impl ServiceManager {
 
         if self.units.values().all(|rt| rt.state.is_stopped()) {
             self.shutdown_complete = true;
-            actions.push(ManagerAction::CloseCleanRoot {
-                reboot: self.shutdown_mode == ShutdownMode::Reboot,
-            });
+            match self.shutdown_mode {
+                ShutdownMode::SoftReboot => {
+                    actions.push(ManagerAction::ExecuteSoftReboot);
+                }
+                ShutdownMode::Poweroff | ShutdownMode::Reboot | ShutdownMode::None => {
+                    actions.push(ManagerAction::CloseCleanRoot {
+                        reboot: self.shutdown_mode == ShutdownMode::Reboot,
+                    });
+                }
+            }
         }
         actions
     }
@@ -1358,6 +1370,25 @@ impl ServiceManager {
                     actions,
                 )
             }
+            ControlRequest::SoftReboot => {
+                if self.shutdown_mode != ShutdownMode::None {
+                    return (
+                        ControlResponse::Error {
+                            errno: Errno::EBUSY,
+                            message: "system shutdown is already in progress".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                self.shutdown_mode = ShutdownMode::SoftReboot;
+                let actions = self.tick(now_ms);
+                (
+                    ControlResponse::Ok {
+                        message: Some("initiating ordered soft-reboot".into()),
+                    },
+                    actions,
+                )
+            }
         }
     }
 }
@@ -1402,6 +1433,7 @@ mod tests {
             exec_stop: None,
             cwd: Some("/".into()),
             environment: BTreeMap::new(),
+            load_credential_encrypted: Vec::new(),
             mount: None,
             grant: CapabilityGrant::default(),
             enabled: true,
@@ -1686,6 +1718,7 @@ mod tests {
             exec_stop: None,
             cwd: None,
             environment: BTreeMap::new(),
+            load_credential_encrypted: Vec::new(),
             mount: None,
             grant: CapabilityGrant::default(),
             enabled: true,
@@ -2134,6 +2167,7 @@ mod tests {
             exec_stop: Some(vec!["/usr/bin/graceful".into(), "--stop".into()]),
             cwd: None,
             environment: Default::default(),
+            load_credential_encrypted: Vec::new(),
             readiness: Readiness::Immediate,
             ready_timeout_ms: 5_000,
             stop_timeout_ms: 1_000,
@@ -2235,5 +2269,153 @@ mod tests {
             mgr2.unit_state("graceful.service"),
             Some(UnitState::Inactive)
         );
+    }
+
+    #[test]
+    fn boot_complete_target_activates_after_multi_user_and_soft_reboot_stops_in_reverse_order() {
+        let mut graph = default_boot_graph(1000).unwrap();
+        let mut app = make_service(
+            "graceful-app.service",
+            vec!["multi-user.target"],
+            vec!["local-fs.target"],
+            vec!["boot-complete.target"],
+        );
+        app.exec_stop = Some(vec!["/usr/bin/graceful-app".into(), "--stop".into()]);
+        app.stop_timeout_ms = 1_000;
+        graph.register_unit(app).unwrap();
+
+        let mut mgr = ServiceManager::new_system(graph).unwrap();
+        let plan = mgr.boot_target("multi-user.target").unwrap();
+        assert!(
+            plan.contains(&"boot-complete.target".to_owned()),
+            "default boot target must include boot-complete.target"
+        );
+        let pos = |u: &str| plan.iter().position(|n| n == u).unwrap();
+        assert!(pos("multi-user.target") < pos("boot-complete.target"));
+
+        // Bring up all required system services before multi-user.target.
+        let _ = mgr.tick(0);
+        for (unit, pid, uid) in [
+            ("mountd.service", 61, 0),
+            ("exportd.service", 62, 998),
+            ("user-session@1000.service", 10, 1000),
+        ] {
+            mgr.on_spawned(unit, pid, 0).unwrap();
+            mgr.on_notify(PeerCred { pid, uid, gid: uid }, b"READY=1\n", 1)
+                .unwrap();
+            let _ = mgr.tick(2);
+        }
+        // `graceful-app.service` (required + wanted_by boot-complete.target) must spawn before
+        // MarkBootHealthy fires!
+        assert_eq!(mgr.unit_state("multi-user.target"), Some(UnitState::Active));
+        assert_eq!(
+            mgr.unit_state("graceful-app.service"),
+            Some(UnitState::Starting)
+        );
+        assert!(!mgr.is_boot_healthy());
+
+        mgr.on_spawned("graceful-app.service", 70, 5).unwrap();
+        mgr.on_notify(
+            PeerCred {
+                pid: 70,
+                uid: 0,
+                gid: 0,
+            },
+            b"READY=1\n",
+            6,
+        )
+        .unwrap();
+        let actions = mgr.tick(10);
+        assert!(actions.contains(&ManagerAction::MarkBootHealthy));
+        assert_eq!(
+            mgr.unit_state("boot-complete.target"),
+            Some(UnitState::Active)
+        );
+        assert!(mgr.is_boot_healthy());
+
+        // Non-root SoftReboot fails EPERM.
+        let unpriv = PeerCred {
+            pid: 99,
+            uid: 1000,
+            gid: 1000,
+        };
+        let (resp, _) = mgr.handle_control(unpriv, ControlRequest::SoftReboot, 100);
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::EPERM,
+                ..
+            }
+        ));
+        assert_eq!(mgr.shutdown_mode(), ShutdownMode::None);
+
+        // Root SoftReboot enters ShutdownMode::SoftReboot and stops `graceful-app.service`
+        // via ExecStop FIRST, BEFORE `user-session@1000.service`!
+        let (resp, actions) = mgr.handle_control(root_cred(), ControlRequest::SoftReboot, 100);
+        assert!(matches!(resp, ControlResponse::Ok { .. }));
+        assert_eq!(mgr.shutdown_mode(), ShutdownMode::SoftReboot);
+        assert!(!mgr.is_boot_healthy());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ManagerAction::ExecStop { unit, pid: 70, .. } if unit == "graceful-app.service"
+        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, ManagerAction::SignalUnit { unit, .. } if unit == "user-session@1000.service")),
+            "user-session must wait until graceful-app (ordered after multi-user) stops"
+        );
+
+        // Duplicate SoftReboot while already stopping returns EBUSY.
+        let (dup, _) = mgr.handle_control(root_cred(), ControlRequest::SoftReboot, 110);
+        assert!(matches!(
+            dup,
+            ControlResponse::Error {
+                errno: Errno::EBUSY,
+                ..
+            }
+        ));
+
+        // ExecStop finishes without killing PID 70 -> falls back to SIGTERM -> timeout -> SIGKILL!
+        let follow = mgr.on_exec_stop_finished("graceful-app.service", 0, 150);
+        assert_eq!(
+            follow,
+            vec![ManagerAction::SignalUnit {
+                unit: "graceful-app.service".into(),
+                pid: 70,
+                signal: SIGTERM,
+            }]
+        );
+        let kill = mgr.tick(100 + 1_000);
+        assert_eq!(
+            kill,
+            vec![ManagerAction::SignalUnit {
+                unit: "graceful-app.service".into(),
+                pid: 70,
+                signal: SIGKILL,
+            }]
+        );
+        let _ = mgr.on_exited(70, 137, 1_110);
+
+        // Remaining Stage 2 services stop in reverse order.
+        for (unit, pid) in [
+            ("exportd.service", 62),
+            ("mountd.service", 61),
+            ("user-session@1000.service", 10),
+        ] {
+            let _ = mgr.tick(1_200);
+            assert_eq!(mgr.unit_state(unit), Some(UnitState::Stopping));
+            let _ = mgr.on_exited(pid, 0, 1_210);
+        }
+
+        // Final tick emits `ExecuteSoftReboot` (NEVER `CloseCleanRoot`)!
+        let final_actions = mgr.tick(1_300);
+        assert!(final_actions.contains(&ManagerAction::ExecuteSoftReboot));
+        assert!(
+            !final_actions
+                .iter()
+                .any(|a| matches!(a, ManagerAction::CloseCleanRoot { .. }))
+        );
+        assert!(mgr.is_shutdown_complete());
     }
 }

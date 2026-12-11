@@ -17,7 +17,8 @@ use abi::volume::{
     BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp,
     CowfsGcReq, CowfsGcResp, CowfsInfoResp, CowfsMkfsReq, CowfsReceiveReq, CowfsReceiveResp,
     CowfsSendReq, CowfsSendResp, CowfsSnapDeleteReq, CowfsSnapListResp, CowfsSnapshotReq,
-    CowfsSnapshotResp, CowfsSubvolReq, CowfsSubvolResp,
+    CowfsSnapshotResp, CowfsSubvolReq, CowfsSubvolResp, RepartGrowReq, RepartGrowResp,
+    RepartListResp,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -78,6 +79,8 @@ pub const fn is_cowfs_or_blk_ioctl(request: u32) -> bool {
             | cowfs_ioctl::COWFS_IOC_OCI_PULL
             | cowfs_ioctl::COWFS_IOC_OCI_IMPORT
             | cowfs_ioctl::COWFS_IOC_OCI_EXPORT
+            | cowfs_ioctl::COWFS_IOC_REPART_LIST
+            | cowfs_ioctl::COWFS_IOC_REPART_GROW
     )
 }
 
@@ -349,6 +352,12 @@ pub trait VolumeDevice {
         _req: &'a CowfsOciExportReq,
         _sink: &'a mut dyn StreamSink,
     ) -> BoxFuture<'a, CowfsOciExportResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+    fn cowfs_repart_list(&self) -> BoxFuture<'_, RepartListResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+    fn cowfs_repart_grow<'a>(&'a self, _req: &'a RepartGrowReq) -> BoxFuture<'a, RepartGrowResp> {
         Box::pin(async { Err(Errno::ENOTTY) })
     }
 }
@@ -1098,6 +1107,30 @@ impl VblkRegistry {
                 let resp = dev.cowfs_oci_export(&req, endpoint).await?;
                 serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
             }
+            cowfs_ioctl::COWFS_IOC_REPART_LIST => {
+                if !fd_readable && cred.identity.id != 0 {
+                    return Err(Errno::EBADF);
+                }
+                let resp = dev.cowfs_repart_list().await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
+            cowfs_ioctl::COWFS_IOC_REPART_GROW => {
+                if cred.identity.id != 0 {
+                    return Err(Errno::EPERM);
+                }
+                let req: RepartGrowReq =
+                    serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
+                req.validate().map_err(|_| Errno::EINVAL)?;
+                let targeting_same = req
+                    .volume
+                    .as_deref()
+                    .is_none_or(|v| v == dev.volume_id());
+                if effective_rdonly && targeting_same {
+                    return Err(Errno::EROFS);
+                }
+                let resp = dev.cowfs_repart_grow(&req).await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
             _ => Err(Errno::ENOTTY),
         }
     }
@@ -1223,6 +1256,13 @@ impl VblkRegistry {
                     serde_json::from_slice::<CowfsSubvolReq>(payload),
                     Ok(CowfsSubvolReq::Create { .. } | CowfsSubvolReq::Delete { .. })
                 ),
+                cowfs_ioctl::COWFS_IOC_REPART_GROW => {
+                    serde_json::from_slice::<RepartGrowReq>(payload).is_ok_and(|req| {
+                        req.volume
+                            .as_deref()
+                            .is_none_or(|v| v == dev.volume_id())
+                    })
+                }
                 cowfs_ioctl::COWFS_IOC_SNAPSHOT
                 | cowfs_ioctl::COWFS_IOC_SNAP_DELETE
                 | cowfs_ioctl::COWFS_IOC_GC => true,
@@ -1441,6 +1481,186 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err, Errno::E2BIG);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn repart_list_and_grow_ioctl_access_gates() {
+        assert!(is_cowfs_or_blk_ioctl(cowfs_ioctl::COWFS_IOC_REPART_LIST));
+        assert!(is_cowfs_or_blk_ioctl(cowfs_ioctl::COWFS_IOC_REPART_GROW));
+
+        struct RepartStubDev;
+        impl VolumeDevice for RepartStubDev {
+            fn volume_id(&self) -> &str {
+                "vol-repart"
+            }
+            fn blk_info<'a>(&'a self, _dev_name: &'a str) -> BoxFuture<'a, BlkInfoResp> {
+                Box::pin(async { Err(Errno::EOPNOTSUPP) })
+            }
+            fn blk_lease(&self) -> BoxFuture<'_, BlkLeaseResp> {
+                Box::pin(async { Err(Errno::EOPNOTSUPP) })
+            }
+            fn cowfs_info(&self) -> BoxFuture<'_, CowfsInfoResp> {
+                Box::pin(async { Err(Errno::EOPNOTSUPP) })
+            }
+            fn mkfs(&self, _force: bool) -> BoxFuture<'_, CowfsInfoResp> {
+                Box::pin(async { Err(Errno::EOPNOTSUPP) })
+            }
+            fn cowfs_snapshot<'a>(
+                &'a self,
+                _req: &'a CowfsSnapshotReq,
+            ) -> BoxFuture<'a, CowfsSnapshotResp> {
+                Box::pin(async { Err(Errno::EOPNOTSUPP) })
+            }
+            fn cowfs_fork<'a>(&'a self, _req: &'a CowfsForkReq) -> BoxFuture<'a, CowfsForkResp> {
+                Box::pin(async { Err(Errno::EOPNOTSUPP) })
+            }
+            fn cowfs_repart_list(&self) -> BoxFuture<'_, RepartListResp> {
+                Box::pin(async { Ok(RepartListResp::default()) })
+            }
+            fn cowfs_repart_grow<'a>(
+                &'a self,
+                req: &'a RepartGrowReq,
+            ) -> BoxFuture<'a, RepartGrowResp> {
+                let sz = req.new_size_bytes;
+                let fr = req.factory_reset.unwrap_or(false);
+                Box::pin(async move {
+                    Ok(RepartGrowResp {
+                        volume: "vol-repart".into(),
+                        old_size_bytes: 0,
+                        new_size_bytes: sz,
+                        grew: true,
+                        factory_reset: fr,
+                    })
+                })
+            }
+        }
+
+        let dev = RepartStubDev;
+        let user_cred = Cred {
+            identity: os_core::permissions::Identity {
+                id: 1000,
+                group: 1000,
+                groups: [1000].into_iter().collect(),
+            },
+            umask: 0o022,
+            token: None,
+        };
+        let grow_payload = serde_json::to_vec(&RepartGrowReq {
+            volume: None,
+            new_size_bytes: 8 * 1024 * 1024,
+            repart_type: None,
+            repart_uuid: None,
+            factory_reset: Some(true),
+        })
+        .unwrap();
+
+        crate::now_or_never(async {
+            // LIST requires readable fd for non-root.
+            assert_eq!(
+                VblkRegistry::dispatch_volume_ioctl(
+                    &dev,
+                    Some("vd0"),
+                    None,
+                    &user_cred,
+                    false,
+                    false,
+                    cowfs_ioctl::COWFS_IOC_REPART_LIST,
+                    b"",
+                )
+                .await
+                .unwrap_err(),
+                Errno::EBADF
+            );
+            let list_raw = VblkRegistry::dispatch_volume_ioctl(
+                &dev,
+                Some("vd0"),
+                None,
+                &user_cred,
+                true,
+                true,
+                cowfs_ioctl::COWFS_IOC_REPART_LIST,
+                b"",
+            )
+            .await
+            .unwrap();
+            let list: RepartListResp = serde_json::from_slice(&list_raw).unwrap();
+            assert!(list.volumes.is_empty());
+
+            // GROW rejects non-root (EPERM), read-only (EROFS), and zero size (EINVAL).
+            assert_eq!(
+                VblkRegistry::dispatch_volume_ioctl(
+                    &dev,
+                    Some("vd0"),
+                    None,
+                    &user_cred,
+                    true,
+                    false,
+                    cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                    &grow_payload,
+                )
+                .await
+                .unwrap_err(),
+                Errno::EPERM
+            );
+            assert_eq!(
+                VblkRegistry::dispatch_volume_ioctl(
+                    &dev,
+                    Some("vd0"),
+                    None,
+                    &Cred::root(),
+                    true,
+                    true,
+                    cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                    &grow_payload,
+                )
+                .await
+                .unwrap_err(),
+                Errno::EROFS
+            );
+            let bad_zero = serde_json::to_vec(&RepartGrowReq {
+                volume: None,
+                new_size_bytes: 0,
+                repart_type: None,
+                repart_uuid: None,
+                factory_reset: None,
+            })
+            .unwrap();
+            assert_eq!(
+                VblkRegistry::dispatch_volume_ioctl(
+                    &dev,
+                    Some("vd0"),
+                    None,
+                    &Cred::root(),
+                    true,
+                    false,
+                    cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                    &bad_zero,
+                )
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // Root RW GROW succeeds.
+            let grown_raw = VblkRegistry::dispatch_volume_ioctl(
+                &dev,
+                Some("vd0"),
+                None,
+                &Cred::root(),
+                true,
+                false,
+                cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                &grow_payload,
+            )
+            .await
+            .unwrap();
+            let grown: RepartGrowResp = serde_json::from_slice(&grown_raw).unwrap();
+            assert_eq!(grown.volume, "vol-repart");
+            assert_eq!(grown.new_size_bytes, 8 * 1024 * 1024);
+            assert!(grown.grew);
+            assert!(grown.factory_reset);
         })
         .unwrap();
     }

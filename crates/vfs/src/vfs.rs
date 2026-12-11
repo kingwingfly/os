@@ -26,7 +26,7 @@ use abi::Errno;
 use abi::contract::{mount_flags, statfs_flags, umount_flags, unshare_flags};
 use os_core::inode;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
@@ -1114,6 +1114,103 @@ impl Vfs {
             .flush_scoped(caller_uid, &providers)
             .await;
         Ok(())
+    }
+
+    /// Retire and drop all non-system mount namespaces and detach all non-PID-1 process handles,
+    /// leaving `system_ns` and PID 1 intact (Stage 2 `soft-reboot` cutover primitive).
+    ///
+    /// Returns the number of live non-system mount namespaces retired.
+    pub fn retire_non_system_namespaces(&self) -> usize {
+        let sys_ns_id = self.inner.system_ns.borrow().id();
+
+        let mut doomed_ns: BTreeMap<NamespaceId, Rc<RefCell<MountNamespace>>> = BTreeMap::new();
+        {
+            let map = self.inner.namespaces.borrow();
+            for (&id, weak) in map.iter() {
+                if id != sys_ns_id
+                    && let Some(rc) = weak.upgrade()
+                {
+                    doomed_ns.insert(id, rc);
+                }
+            }
+        }
+
+        let removed_procs: Vec<ProcessCtx> = {
+            let mut procs = self.inner.processes.borrow_mut();
+            if let Some(p1) = procs.get_mut(&1) {
+                p1.fs_ctx.unshare();
+                p1.fds.unshare();
+                if !Rc::ptr_eq(&p1.mnt_ns, &self.inner.system_ns) {
+                    let p1_ns_id = p1.mnt_ns.borrow().id();
+                    if p1_ns_id != sys_ns_id {
+                        doomed_ns.insert(p1_ns_id, Rc::clone(&p1.mnt_ns));
+                    }
+                    p1.mnt_ns = Rc::clone(&self.inner.system_ns);
+                    let sys_root = self.inner.system_ns.borrow().root_anchor();
+                    let mut ctx = p1.fs_ctx.borrow_mut();
+                    ctx.root = sys_root.clone();
+                    ctx.cwd = sys_root;
+                }
+            }
+            let non_init_pids: Vec<u32> = procs.keys().copied().filter(|&pid| pid != 1).collect();
+            let mut removed = Vec::with_capacity(non_init_pids.len());
+            for pid in non_init_pids {
+                if let Some(p) = procs.remove(&pid) {
+                    let ns_id = p.mnt_ns.borrow().id();
+                    if ns_id != sys_ns_id {
+                        doomed_ns
+                            .entry(ns_id)
+                            .or_insert_with(|| Rc::clone(&p.mnt_ns));
+                    }
+                    removed.push(p);
+                }
+            }
+            removed
+        };
+
+        // Drop non-PID-1 process handles first so MountPins and FdTables release before
+        // retired namespaces tear down their MountEntries and MountBackings.
+        drop(removed_procs);
+
+        let retired = doomed_ns.len();
+        for ns in doomed_ns.into_values() {
+            ns.borrow_mut().retire_all_mounts();
+        }
+        {
+            let mut map = self.inner.namespaces.borrow_mut();
+            map.retain(|&id, _| id == sys_ns_id);
+            map.entry(sys_ns_id)
+                .or_insert_with(|| Rc::downgrade(&self.inner.system_ns));
+        }
+        retired
+    }
+
+    /// Close all open file descriptors `fd > 2` on `pid` (preserving stdin/stdout/stderr `0..=2`)
+    /// and flush `self.releases()` so no old-root open file descriptions survive soft-reboot cutover.
+    pub async fn close_non_stdio_fds(&self, pid: u32) -> Result<usize> {
+        let fds = {
+            let mut procs = self.inner.processes.borrow_mut();
+            let proc_ctx = procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+            proc_ctx.fds.unshare();
+            proc_ctx.fds.clone()
+        };
+        let doomed: Vec<FileRef> = {
+            let mut tbl = fds.borrow_mut();
+            let high_fds: Vec<Fd> = tbl.fds().filter(|&fd| fd > 2).collect();
+            let mut taken = Vec::with_capacity(high_fds.len());
+            for fd in high_fds {
+                if let Ok(file) = tbl.take(fd) {
+                    taken.push(file);
+                }
+            }
+            taken
+        };
+        let closed = doomed.len();
+        for file in doomed {
+            let _ = file.close().await;
+        }
+        let _ = self.inner.releases.flush().await;
+        Ok(closed)
     }
 
     /// A host service grant applies only to a direct child with an unrestricted inherited root.
@@ -2340,6 +2437,248 @@ impl Vfs {
         )
         .await
         .map(|ids| ids[0])
+    }
+
+    /// Stage 2 PID 1 cycle-free `soft-reboot` root-switch transition.
+    ///
+    /// Resolves `nextroot_path` (e.g. `"/run/nextroot"`) as a distinct mountpoint in `system_ns`,
+    /// detaches `nextroot_id` from its current parent (e.g. `/run`) BEFORE moving any mount in
+    /// `preserve_mounts` (preventing mount-tree cycles), moves each currently mounted path in
+    /// `preserve_mounts` (skipping unmounted entries cleanly) onto `nextroot_id`, promotes
+    /// `nextroot_id` to namespace root, re-anchors PID 1's `root` and `cwd` to the new root,
+    /// unmounts + drops the old `/` + old `/usr` + old `sysext`/`confext` overlay subtree, and
+    /// flushes `self.releases()`.
+    pub async fn soft_reboot_move(
+        &self,
+        nextroot_path: &str,
+        preserve_mounts: &[&str],
+    ) -> Result<MountId> {
+        let norm_nextroot = normalize_soft_reboot_path(nextroot_path)?;
+        let mut norm_preserves = Vec::with_capacity(preserve_mounts.len());
+        let mut seen_paths = HashSet::with_capacity(preserve_mounts.len());
+        for raw in preserve_mounts {
+            let norm = normalize_soft_reboot_path(raw)?;
+            if seen_paths.insert(norm.clone()) {
+                norm_preserves.push(norm);
+            }
+        }
+
+        self.with_caller(1, async move {
+            let (cred, ns, fds) = {
+                let procs = self.inner.processes.borrow();
+                let p1 = procs.get(&1).ok_or(Errno::ESRCH)?;
+                if p1.cred.identity.id != 0 {
+                    return Err(Errno::EPERM);
+                }
+                if !Rc::ptr_eq(&p1.mnt_ns, &self.inner.system_ns) {
+                    return Err(Errno::EINVAL);
+                }
+                let mut root_cred = p1.cred.clone();
+                root_cred.umask = 0;
+                (root_cred, Rc::clone(&p1.mnt_ns), p1.fds.clone())
+            };
+
+            let (start_gen, old_root_id, old_root_anchor) = {
+                let ns_ref = ns.borrow();
+                (
+                    ns_ref.generation(),
+                    ns_ref.root_mount_id(),
+                    ns_ref.root_anchor(),
+                )
+            };
+            let old_walk_ctx = crate::context::FsContext {
+                root: old_root_anchor.clone(),
+                cwd: old_root_anchor,
+                umask: 0,
+            };
+
+            // 1. Resolve `nextroot_path` strictly (no symlinks) and verify it is a distinct mountpoint.
+            let (nextroot_pin, nextroot_entry, _) = self
+                .walk_mount_target_no_symlinks(
+                    &cred,
+                    &ns,
+                    &old_walk_ctx,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    &norm_nextroot,
+                    true,
+                    false,
+                )
+                .await?;
+            let nextroot_id = nextroot_pin.id();
+            if nextroot_entry.handle.node != nextroot_pin.root_node()
+                || nextroot_id == old_root_id
+                || !ns.borrow().contains_mount(nextroot_id)
+            {
+                return Err(Errno::EINVAL);
+            }
+
+            let nextroot_anchor = {
+                let ns_ref = ns.borrow();
+                let e = ns_ref.entry(nextroot_id).ok_or(Errno::ENOENT)?;
+                PathAnchor {
+                    pin: e.slot.pin(),
+                    handle: e.root.clone(),
+                    open: e.root_open.clone(),
+                }
+            };
+            let nextroot_walk_ctx = crate::context::FsContext {
+                root: nextroot_anchor.clone(),
+                cwd: nextroot_anchor,
+                umask: 0,
+            };
+
+            // 2. Resolve each requested `preserve_mounts` entry on the old root, skipping
+            //    unmounted paths or entries already inside `nextroot_id`.
+            let mut candidates: Vec<(String, MountId, bool)> = Vec::new();
+            let mut seen_src_ids: HashSet<MountId> = HashSet::new();
+            for path in &norm_preserves {
+                match self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &old_walk_ctx,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        path,
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    Ok((src_pin, src_entry, _)) => {
+                        let src_id = src_pin.id();
+                        if src_entry.handle.node != src_pin.root_node() || src_id == old_root_id {
+                            continue;
+                        }
+                        if ns.borrow().is_mount_ancestor(nextroot_id, src_id) {
+                            continue;
+                        }
+                        if seen_src_ids.insert(src_id) {
+                            candidates.push((path.clone(), src_id, src_entry.metadata.is_dir()));
+                        }
+                    }
+                    Err(Errno::ENOENT | Errno::ENOTDIR) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // Omit descendant candidates whose mount-tree ancestor is already moving
+            // (moving `/dev` automatically carries `/dev/pts`).
+            let all_candidate_ids: Vec<MountId> = candidates.iter().map(|(_, id, _)| *id).collect();
+            {
+                let ns_ref = ns.borrow();
+                candidates.retain(|(_, id, _)| {
+                    !all_candidate_ids
+                        .iter()
+                        .any(|&anc| anc != *id && ns_ref.is_mount_ancestor(anc, *id))
+                });
+            }
+
+            // 3. Pre-resolve target mountpoints inside `nextroot_id` and pre-build every
+            //    `MountAttachment` BEFORE mutating `system_ns` so failures remain atomic.
+            let mut preserve_moves: Vec<(MountId, MountAttachment)> =
+                Vec::with_capacity(candidates.len());
+            for (path, src_id, src_is_dir) in candidates {
+                let target_res = self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &nextroot_walk_ctx,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        &path,
+                        false,
+                        false,
+                    )
+                    .await;
+                let (dst_pin, dst_entry, dst_last_step) = match target_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        close_attachments(preserve_moves.into_iter().map(|(_, a)| a)).await;
+                        return Err(e);
+                    }
+                };
+                if dst_entry.metadata.is_dir() != src_is_dir {
+                    close_attachments(preserve_moves.into_iter().map(|(_, a)| a)).await;
+                    return Err(Errno::ENOTDIR);
+                }
+                let dst_last_step = self
+                    .resolve_fallback_last_step(
+                        &cred,
+                        &ns,
+                        &nextroot_walk_ctx,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        &path,
+                        &dst_pin,
+                        &dst_entry,
+                        dst_last_step,
+                    )
+                    .await;
+                let att = match self
+                    .build_attachment(&cred, dst_pin, &dst_entry, dst_last_step)
+                    .await
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        close_attachments(preserve_moves.into_iter().map(|(_, a)| a)).await;
+                        return Err(e);
+                    }
+                };
+                preserve_moves.push((src_id, att));
+            }
+
+            // Drop local pins on the old root before executing the atomic pivot.
+            drop(old_walk_ctx);
+            drop(nextroot_walk_ctx);
+            drop(nextroot_pin);
+
+            // 4. Atomic, cycle-free pivot inside `system_ns` (sync block keeps RefMut off await points).
+            let pivot_res = {
+                let mut ns_mut = ns.borrow_mut();
+                if ns_mut.generation() != start_gen {
+                    Err((
+                        Errno::EAGAIN,
+                        preserve_moves.into_iter().map(|(_, a)| a).collect(),
+                    ))
+                } else {
+                    match ns_mut.soft_reboot_move(nextroot_id, preserve_moves) {
+                        Ok(old_atts) => Ok((old_atts, ns_mut.root_anchor())),
+                        Err(boxed) => Err(*boxed),
+                    }
+                }
+            };
+            let (old_attachments, new_root_anchor) = match pivot_res {
+                Ok(pair) => pair,
+                Err((err, unused_atts)) => {
+                    close_attachments(unused_atts).await;
+                    return Err(err);
+                }
+            };
+
+            // 5. Release old attachment `parent_pin`s and re-anchor PID 1's `root` & `cwd` to the
+            //    new root so `DetachedGroup` drops old `/`, old `/usr`, and old overlays immediately.
+            let old_opens: Vec<FileRef> = old_attachments
+                .into_iter()
+                .map(|att| att.mountpoint_open)
+                .collect();
+            {
+                let mut procs = self.inner.processes.borrow_mut();
+                if let Some(p1) = procs.get_mut(&1) {
+                    p1.fs_ctx.unshare();
+                    let mut ctx = p1.fs_ctx.borrow_mut();
+                    ctx.root = new_root_anchor.clone();
+                    ctx.cwd = new_root_anchor;
+                }
+            }
+            for open in old_opens {
+                let _ = open.close().await;
+            }
+            let _ = self.inner.releases.flush().await;
+            Ok(nextroot_id)
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5954,6 +6293,23 @@ fn parse_shebang(header: &[u8], buffer_was_full: bool) -> Result<(String, Option
     Ok((interp, opt_arg))
 }
 
+fn normalize_soft_reboot_path(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.contains('\0') || !raw.starts_with('/') {
+        return Err(Errno::EINVAL);
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn close_attachments(atts: impl IntoIterator<Item = MountAttachment>) {
+    for att in atts {
+        let _ = att.mountpoint_open.close().await;
+    }
+}
+
 fn trim_shebang_ws_start(mut s: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = s.split_first() {
         if first == b' ' || first == b'\t' {
@@ -6830,5 +7186,535 @@ mod r3_mount_tests {
         );
         assert_eq!(ns.borrow().root_mount_id(), sysroot_id);
         assert!(ns.borrow().is_root_switched());
+    }
+
+    fn tracked_memfs_backing(
+        id: &str,
+        fstype: FsType,
+    ) -> (Rc<MountBacking>, Rc<Cell<bool>>) {
+        let dropped = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&dropped);
+        let fs = Rc::new(MemFs::new(
+            FsId(id.to_string()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_700_000_000, 0)),
+        ));
+        let backing = Rc::new(MountBacking::new(fs, fstype).with_on_release(move || {
+            flag.set(true);
+        }));
+        (backing, dropped)
+    }
+
+    fn write_file(vfs: &Vfs, pid: u32, path: &str, data: &[u8], mode: u16) {
+        let fd = run(vfs.openat(
+            pid,
+            StartAnchor::Root,
+            path,
+            abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+            mode,
+        ))
+        .unwrap();
+        let n = run(vfs.write(pid, fd, data)).unwrap();
+        assert_eq!(n, data.len());
+        run(vfs.close(pid, fd)).unwrap();
+    }
+
+    fn read_file_str(vfs: &Vfs, pid: u32, path: &str) -> String {
+        let fd = run(vfs.openat(pid, StartAnchor::Root, path, abi::O_RDONLY, 0)).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = run(vfs.read(pid, fd, &mut buf)).unwrap();
+        run(vfs.close(pid, fd)).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn soft_reboot_move_cycle_free_preserves_mounts_and_drops_old_root_and_usr() {
+        let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+        let (old_root_backing, old_root_dropped) = tracked_memfs_backing("root-v1", FsType::Cowfs);
+        let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock)));
+        let vfs = run(Vfs::boot("inst-sr", old_root_backing, "cowfs:root-v1", factory)).unwrap();
+        let sys_ns = vfs.system_namespace();
+        let root_cred = Cred::root();
+
+        // Populate old `/` mountpoints + plain non-mount dir.
+        for d in [
+            "/usr",
+            "/etc",
+            "/proc",
+            "/dev",
+            "/run",
+            "/boot",
+            "/var",
+            "/plain_dir",
+        ] {
+            run(vfs.mkdirat(1, StartAnchor::Root, d, 0o755)).unwrap();
+        }
+        write_file(&vfs, 1, "/etc/os-release", b"VERSION=v1", 0o644);
+
+        // Attach tracked old `/usr`, old sysext overlay on `/usr`, and old confext overlay on `/etc`.
+        let (old_usr_backing, old_usr_dropped) = tracked_memfs_backing("usr-v1", FsType::Cowfs);
+        run(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            old_usr_backing,
+            None,
+            "cowfs:usr-v1",
+            "/usr",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        let (old_sysext_backing, old_sysext_dropped) =
+            tracked_memfs_backing("sysext-v1", FsType::Overlay);
+        run(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            old_sysext_backing,
+            None,
+            "overlay:sysext-v1",
+            "/usr",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        let (old_confext_backing, old_confext_dropped) =
+            tracked_memfs_backing("confext-v1", FsType::Overlay);
+        run(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            old_confext_backing,
+            None,
+            "overlay:confext-v1",
+            "/etc",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        // Mount preserved filesystems: `/proc`, `/dev` + `/dev/pts`, `/run`, `/boot`, `/var`.
+        // Intentionally leave `/sys`, `/home`, `/tmp` unmounted to verify clean skipping.
+        let proc_id = run(vfs.mount_returning_id(1, "proc", "/proc", Some("tmpfs"), 0, None)).unwrap();
+        let dev_id = run(vfs.mount_returning_id(1, "devtmpfs", "/dev", Some("tmpfs"), 0, None)).unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/dev/pts", 0o755)).unwrap();
+        let devpts_id =
+            run(vfs.mount_returning_id(1, "devpts", "/dev/pts", Some("tmpfs"), 0, None)).unwrap();
+        let run_id = run(vfs.mount_returning_id(1, "tmpfs", "/run", Some("tmpfs"), 0, None)).unwrap();
+        let boot_id = run(vfs.mount_returning_id(1, "boot", "/boot", Some("tmpfs"), 0, None)).unwrap();
+        let var_id = run(vfs.mount_returning_id(1, "var", "/var", Some("tmpfs"), 0, None)).unwrap();
+
+        write_file(&vfs, 1, "/var/state.txt", b"persisted-var", 0o644);
+        write_file(&vfs, 1, "/run/alive.txt", b"persisted-run", 0o644);
+        write_file(&vfs, 1, "/boot/loader.conf", b"default v2", 0o644);
+        write_file(&vfs, 1, "/dev/pts/0", b"pty0", 0o600);
+        write_file(&vfs, 1, "/proc/uptime", b"42.0 42.0", 0o444);
+
+        // Stage v2 root under `/run/nextroot` (INSIDE `/run` -> cycle hazard if not detached first!).
+        run(vfs.mkdirat(1, StartAnchor::Root, "/run/nextroot", 0o755)).unwrap();
+        let (v2_root_backing, v2_root_dropped) = tracked_memfs_backing("root-v2", FsType::Cowfs);
+        let v2_root_id = run(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            v2_root_backing,
+            None,
+            "cowfs:root-v2",
+            "/run/nextroot",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        for d in [
+            "/run/nextroot/usr",
+            "/run/nextroot/etc",
+            "/run/nextroot/proc",
+            "/run/nextroot/dev",
+            "/run/nextroot/run",
+            "/run/nextroot/sys",
+            "/run/nextroot/boot",
+            "/run/nextroot/var",
+            "/run/nextroot/home",
+            "/run/nextroot/tmp",
+        ] {
+            run(vfs.mkdirat(1, StartAnchor::Root, d, 0o755)).unwrap();
+        }
+        write_file(&vfs, 1, "/run/nextroot/etc/os-release", b"VERSION=v2", 0o644);
+        let (v2_usr_backing, _v2_usr_dropped) = tracked_memfs_backing("usr-v2", FsType::Cowfs);
+        let v2_usr_id = run(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            v2_usr_backing,
+            None,
+            "cowfs:usr-v2",
+            "/run/nextroot/usr",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        write_file(&vfs, 1, "/run/nextroot/usr/version", b"usr-v2", 0o644);
+
+        // Invalid soft_reboot_move requests fail cleanly without mutating the namespace.
+        assert_eq!(run(vfs.soft_reboot_move("/", &[])), Err(Errno::EINVAL));
+        assert_eq!(
+            run(vfs.soft_reboot_move("/plain_dir", &[])),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            run(vfs.soft_reboot_move("/run/does-not-exist", &[])),
+            Err(Errno::ENOENT)
+        );
+        assert!(!old_root_dropped.get());
+
+        // Execute Stage 2 cycle-free soft-reboot cutover (including duplicate + nested `/dev/pts`).
+        let preserve = [
+            "/proc", "/dev", "/dev/pts", "/run", "/sys", "/boot", "/var", "/home", "/tmp",
+        ];
+        let new_root_id = run(vfs.soft_reboot_move("/run/nextroot", &preserve)).unwrap();
+        assert_eq!(new_root_id, v2_root_id);
+        assert_eq!(sys_ns.borrow().root_mount_id(), v2_root_id);
+        assert!(sys_ns.borrow().is_root_switched());
+
+        // Old `/`, old `/usr`, old sysext overlay, and old confext overlay are ALL dropped!
+        assert!(old_root_dropped.get(), "old root backing must be dropped");
+        assert!(old_usr_dropped.get(), "old /usr backing must be dropped");
+        assert!(
+            old_sysext_dropped.get(),
+            "old sysext overlay must be dropped"
+        );
+        assert!(
+            old_confext_dropped.get(),
+            "old confext overlay must be dropped"
+        );
+        assert!(!v2_root_dropped.get());
+
+        // PID 1 root and cwd both point to the new root mount.
+        {
+            let ctx = vfs.process_fs_context(1).unwrap();
+            let c = ctx.borrow();
+            assert_eq!(c.root.pin.id(), v2_root_id);
+            assert_eq!(c.cwd.pin.id(), v2_root_id);
+        }
+
+        // New root & new `/usr` are live, and all preserved mounts survived intact!
+        assert_eq!(read_file_str(&vfs, 1, "/etc/os-release"), "VERSION=v2");
+        assert_eq!(read_file_str(&vfs, 1, "/usr/version"), "usr-v2");
+        assert_eq!(read_file_str(&vfs, 1, "/var/state.txt"), "persisted-var");
+        assert_eq!(read_file_str(&vfs, 1, "/run/alive.txt"), "persisted-run");
+        assert_eq!(read_file_str(&vfs, 1, "/boot/loader.conf"), "default v2");
+        assert_eq!(read_file_str(&vfs, 1, "/dev/pts/0"), "pty0");
+        assert_eq!(read_file_str(&vfs, 1, "/proc/uptime"), "42.0 42.0");
+
+        // Verify exact mount table topology (zero cycles, all preserved IDs kept, no `/run/nextroot`).
+        let ns_ref = sys_ns.borrow();
+        for id in [v2_root_id, v2_usr_id, proc_id, dev_id, devpts_id, run_id, boot_id, var_id] {
+            assert!(ns_ref.contains_mount(id), "expected mount {id:?} to survive");
+        }
+        assert_eq!(ns_ref.len(), 8);
+        drop(ns_ref);
+
+        let info = read_mountinfo(&vfs, 1);
+        let mps: HashSet<&str> = info
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(4))
+            .collect();
+        for expected in ["/", "/usr", "/proc", "/dev", "/dev/pts", "/run", "/boot", "/var"] {
+            assert!(mps.contains(expected), "missing {expected} in mountinfo:\n{info}");
+        }
+        assert!(
+            !mps.contains("/run/nextroot"),
+            "/run/nextroot must be detached:\n{info}"
+        );
+
+        // Second consecutive Stage 2 soft-reboot (v2 -> v3) works seamlessly as well!
+        let (v3_root_backing, _v3_dropped) = tracked_memfs_backing("root-v3", FsType::Cowfs);
+        let v3_root_id = run(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            v3_root_backing,
+            None,
+            "cowfs:root-v3",
+            "/run/nextroot",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        for d in [
+            "/run/nextroot/etc",
+            "/run/nextroot/proc",
+            "/run/nextroot/dev",
+            "/run/nextroot/run",
+            "/run/nextroot/boot",
+            "/run/nextroot/var",
+        ] {
+            run(vfs.mkdirat(1, StartAnchor::Root, d, 0o755)).unwrap();
+        }
+        write_file(&vfs, 1, "/run/nextroot/etc/os-release", b"VERSION=v3", 0o644);
+        assert_eq!(
+            run(vfs.soft_reboot_move("/run/nextroot", &preserve)).unwrap(),
+            v3_root_id
+        );
+        assert!(v2_root_dropped.get(), "v2 root must drop on second soft-reboot");
+        assert_eq!(read_file_str(&vfs, 1, "/etc/os-release"), "VERSION=v3");
+        assert_eq!(read_file_str(&vfs, 1, "/var/state.txt"), "persisted-var");
+    }
+
+    #[test]
+    fn close_non_stdio_fds_closes_high_fds_preserves_stdio_and_flushes_releases() {
+        let vfs = new_tmpfs_vfs();
+        write_file(&vfs, 1, "/f0", b"stdin", 0o644);
+        write_file(&vfs, 1, "/f1", b"stdout", 0o644);
+        write_file(&vfs, 1, "/f2", b"stderr", 0o644);
+        write_file(&vfs, 1, "/f3", b"extra3", 0o644);
+        write_file(&vfs, 1, "/f4", b"extra4", 0o644);
+        write_file(&vfs, 1, "/f5", b"extra5", 0o644);
+
+        let fd0 = run(vfs.openat(1, StartAnchor::Root, "/f0", abi::O_RDONLY, 0)).unwrap();
+        let fd1 = run(vfs.openat(1, StartAnchor::Root, "/f1", abi::O_RDONLY, 0)).unwrap();
+        let fd2 = run(vfs.openat(1, StartAnchor::Root, "/f2", abi::O_RDONLY, 0)).unwrap();
+        let fd3 = run(vfs.openat(1, StartAnchor::Root, "/f3", abi::O_RDONLY, 0)).unwrap();
+        let fd4 = run(vfs.openat(1, StartAnchor::Root, "/f4", abi::O_RDONLY, 0)).unwrap();
+        let fd5 = run(vfs.openat(1, StartAnchor::Root, "/f5", abi::O_RDONLY, 0)).unwrap();
+        assert_eq!((fd0, fd1, fd2, fd3, fd4, fd5), (0, 1, 2, 3, 4, 5));
+
+        assert_eq!(run(vfs.close_non_stdio_fds(1)).unwrap(), 3);
+        assert!(vfs.releases().is_empty());
+
+        // Stdio FDs 0, 1, 2 remain open and readable.
+        for (fd, expected) in [(0u32, b"stdin".as_slice()), (1, b"stdout"), (2, b"stderr")] {
+            let mut buf = [0u8; 16];
+            let n = run(vfs.read(1, fd, &mut buf)).unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
+        // High FDs 3, 4, 5 are closed (EBADF).
+        for fd in [3u32, 4, 5] {
+            let mut buf = [0u8; 16];
+            assert_eq!(run(vfs.read(1, fd, &mut buf)), Err(Errno::EBADF));
+        }
+
+        // Calling again is idempotent (0 closed) and unknown PID returns ESRCH.
+        assert_eq!(run(vfs.close_non_stdio_fds(1)).unwrap(), 0);
+        assert_eq!(run(vfs.close_non_stdio_fds(9999)), Err(Errno::ESRCH));
+    }
+
+    #[test]
+    fn retire_non_system_namespaces_drops_cloned_namespaces_and_non_init_procs() {
+        let vfs = new_tmpfs_vfs();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/priv", 0o755)).unwrap();
+
+        // Fork PID 2 in an isolated mount namespace and attach a tracked private mount inside it.
+        vfs.fork_process(1, 2, unshare_flags::CLONE_NEWNS).unwrap();
+        let ns2 = vfs.process_namespace(2).unwrap();
+        let (priv_backing, priv_dropped) = tracked_memfs_backing("priv-ns2", FsType::TmpFs);
+        run(vfs.mount_on_namespace(
+            &ns2,
+            &Cred::root(),
+            priv_backing,
+            None,
+            "tmpfs:priv",
+            "/priv",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        // Spawn PID 3 in system_ns and clone an additional standalone namespace.
+        vfs.fork_process(1, 3, 0).unwrap();
+        let (ns_extra, _) = vfs.clone_namespace(&vfs.system_namespace());
+        assert!(!priv_dropped.get());
+
+        // Drop our local `ns2` handle so only PID 2 + namespace registry hold it, while keeping
+        // `ns_extra` alive to verify its mounts are detached even if an external `Rc` lingers.
+        drop(ns2);
+        let retired = vfs.retire_non_system_namespaces();
+        assert_eq!(retired, 2);
+
+        assert!(
+            priv_dropped.get(),
+            "private mount in retired namespace must be dropped"
+        );
+        assert!(ns_extra.borrow().is_empty());
+        assert_eq!(vfs.process_namespace(2).err(), Some(Errno::ESRCH));
+        assert_eq!(vfs.process_namespace(3).err(), Some(Errno::ESRCH));
+        assert!(vfs.process_namespace(1).is_ok());
+        assert!(!vfs.system_namespace().borrow().is_empty());
+
+        // Idempotent second call returns 0.
+        assert_eq!(vfs.retire_non_system_namespaces(), 0);
+    }
+
+    #[test]
+    fn tmpfs_supports_read_only_mount_and_remount_for_0400_credentials() {
+        let vfs = new_tmpfs_vfs();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/ro_direct", 0o755)).unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/run", 0o755)).unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/run/credentials", 0o711)).unwrap();
+        run(vfs.mkdirat(
+            1,
+            StartAnchor::Root,
+            "/run/credentials/demo.service",
+            0o700,
+        ))
+        .unwrap();
+
+        // 1. Direct MS_RDONLY tmpfs mount immediately refuses mutations with EROFS.
+        run(vfs.mount(
+            1,
+            "tmpfs:ro-direct",
+            "/ro_direct",
+            Some("tmpfs"),
+            mount_flags::MS_RDONLY
+                | mount_flags::MS_NODEV
+                | mount_flags::MS_NOSUID
+                | mount_flags::MS_NOEXEC,
+            Some("mode=0500,size=4m"),
+        ))
+        .unwrap();
+        assert_eq!(
+            run(vfs.openat(
+                1,
+                StartAnchor::Root,
+                "/ro_direct/nope",
+                abi::O_WRONLY | abi::O_CREAT,
+                0o400,
+            )),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(
+            run(vfs.mkdirat(1, StartAnchor::Root, "/ro_direct/sub", 0o700)),
+            Err(Errno::EROFS)
+        );
+
+        // 2. systemd-creds lifecycle: mount RW tmpfs -> populate 0400 secret -> close fd ->
+        //    MS_REMOUNT | MS_RDONLY -> verify 0400 read succeeds and all writes fail with EROFS.
+        let cred_dir = "/run/credentials/demo.service";
+        run(vfs.mount(
+            1,
+            "tmpfs:creds",
+            cred_dir,
+            Some("tmpfs"),
+            mount_flags::MS_NODEV | mount_flags::MS_NOSUID | mount_flags::MS_NOEXEC,
+            Some("mode=0700,size=4m"),
+        ))
+        .unwrap();
+
+        let secret_path = "/run/credentials/demo.service/db-pass";
+        let wfd = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            secret_path,
+            abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
+            0o400,
+        ))
+        .unwrap();
+        assert_eq!(
+            run(vfs.write(1, wfd, b"super-secret-pqc-value")).unwrap(),
+            22
+        );
+        run(vfs.setattrat(
+            1,
+            StartAnchor::Root,
+            secret_path,
+            &SetAttr {
+                mode: Some(0o400),
+                ..SetAttr::default()
+            },
+            false,
+        ))
+        .unwrap();
+
+        // While a writable FD is still open, MS_REMOUNT | MS_RDONLY fails with EBUSY.
+        assert_eq!(
+            run(vfs.mount(
+                1,
+                "",
+                cred_dir,
+                None,
+                mount_flags::MS_REMOUNT
+                    | mount_flags::MS_RDONLY
+                    | mount_flags::MS_NODEV
+                    | mount_flags::MS_NOSUID
+                    | mount_flags::MS_NOEXEC,
+                None,
+            )),
+            Err(Errno::EBUSY)
+        );
+
+        run(vfs.close(1, wfd)).unwrap();
+        run(vfs.setattrat(
+            1,
+            StartAnchor::Root,
+            cred_dir,
+            &SetAttr {
+                mode: Some(0o500),
+                ..SetAttr::default()
+            },
+            false,
+        ))
+        .unwrap();
+        run(vfs.mount(
+            1,
+            "",
+            cred_dir,
+            None,
+            mount_flags::MS_REMOUNT
+                | mount_flags::MS_RDONLY
+                | mount_flags::MS_NODEV
+                | mount_flags::MS_NOSUID
+                | mount_flags::MS_NOEXEC,
+            None,
+        ))
+        .unwrap();
+
+        // Verify 0400 mode & read access succeed after RO remount.
+        let st = run(vfs.statat(1, StartAnchor::Root, secret_path, false)).unwrap();
+        assert_eq!(st.mode & 0o777, 0o400);
+        assert_eq!(read_file_str(&vfs, 1, secret_path), "super-secret-pqc-value");
+
+        // All mutating operations on the RO credential mount return EROFS.
+        assert_eq!(
+            run(vfs.openat(
+                1,
+                StartAnchor::Root,
+                secret_path,
+                abi::O_WRONLY,
+                0,
+            )),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(
+            run(vfs.openat(
+                1,
+                StartAnchor::Root,
+                "/run/credentials/demo.service/injected",
+                abi::O_WRONLY | abi::O_CREAT,
+                0o400,
+            )),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(
+            run(vfs.unlinkat(1, StartAnchor::Root, secret_path, false)),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(
+            run(vfs.setattrat(
+                1,
+                StartAnchor::Root,
+                secret_path,
+                &SetAttr {
+                    mode: Some(0o644),
+                    ..SetAttr::default()
+                },
+                false,
+            )),
+            Err(Errno::EROFS)
+        );
     }
 }

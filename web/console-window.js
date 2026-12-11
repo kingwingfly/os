@@ -1882,6 +1882,34 @@ async function runStandaloneOfflineBoot(params) {
           const sourceBadge = isCloud
             ? el('span', { className: 'standalone-badge cloud-esp' }, `Cloud ESP${tenant && volumeId ? ` · ${tenant}/${volumeId}` : ''}`)
             : el('span', { className: 'standalone-badge local' }, 'Local');
+          const attemptMap = bootMenuData?.boot_attempts && typeof bootMenuData.boot_attempts === 'object'
+            ? bootMenuData.boot_attempts
+            : {};
+          const attemptRec = attemptMap[qid] ?? attemptMap[entry.id] ?? null;
+          let attemptBadge = null;
+          if (attemptRec && typeof attemptRec === 'object') {
+            const st = String(attemptRec.status || '').toLowerCase();
+            const left = Number.isFinite(Number(attemptRec.tries_left)) ? Math.max(0, Number(attemptRec.tries_left)) : 0;
+            if (st === 'good') {
+              attemptBadge = el('span', {
+                className: 'stage0-badge blessed',
+                'data-stage0-attempt-status': 'good',
+                'data-stage0-tries-left': String(left),
+              }, 'Good');
+            } else if (st === 'bad' || (st && left === 0)) {
+              attemptBadge = el('span', {
+                className: 'stage0-badge bad',
+                'data-stage0-attempt-status': 'bad',
+                'data-stage0-tries-left': '0',
+              }, 'Bad');
+            } else if (st === 'unblessed' || st === 'indeterminate') {
+              attemptBadge = el('span', {
+                className: 'stage0-badge tries',
+                'data-stage0-attempt-status': st,
+                'data-stage0-tries-left': String(left),
+              }, `Tries: ${left}/3`);
+            }
+          }
           const li = el('li', {
             className: `standalone-boot-entry${isSel ? ' selected' : ''}`,
             'data-bls-entry-id': qid,
@@ -1898,6 +1926,7 @@ async function runStandaloneOfflineBoot(params) {
               el('div', { className: 'standalone-boot-entry-title-row' },
                 el('span', {}, `${isSel ? '▸ ' : '  '}${entry.title || entry.id}${tags.length ? ` [${tags.join(', ')}]` : ''}`),
                 sourceBadge,
+                attemptBadge,
               ),
               el('div', { className: 'standalone-boot-entry-meta' }, `${qid} · linux ${entry.linux}${entry.version ? ` · v${entry.version}` : ''}`),
             ),
@@ -1952,6 +1981,33 @@ async function runStandaloneOfflineBoot(params) {
           ...(stage === 'stage0_menu' ? { disabled: 'disabled' } : {}),
           onClick: () => { bootMenuVisible = false; render(); },
         }, 'Close (Esc)'),
+        ...(typeof api.stage0FactoryReset === 'function' ? [
+          el('button', {
+            className: 'standalone-btn stage0-danger-btn',
+            type: 'button',
+            'data-stage0-factory-reset': '1',
+            ...(bootMenuBusy ? { disabled: 'disabled' } : {}),
+            onClick: () => {
+              const typed = typeof window !== 'undefined' && typeof window.prompt === 'function'
+                ? window.prompt('Type FACTORY-RESET to cryptographically shred /var (preserves min_release_seq & revocations):', '')
+                : '';
+              if (typed !== 'FACTORY-RESET') return;
+              void (async () => {
+                bootMenuBusy = true;
+                render();
+                try {
+                  const res = await api.stage0FactoryReset({ confirm: 'FACTORY-RESET', scope: 'local_var_only' });
+                  transcriptLines.push(`[stage0] Factory reset completed: ${JSON.stringify(res)}`);
+                } catch (err) {
+                  transcriptLines.push(`[stage0] Factory reset failed: ${err?.message ?? err}`);
+                } finally {
+                  bootMenuBusy = false;
+                  render();
+                }
+              })();
+            },
+          }, 'Factory Reset…'),
+        ] : []),
       );
       menuBox.append(menuActions);
       menuBox.append(el('div', { className: 'standalone-boot-hint' }, 'Keys: ↑/↓ select entry · Enter boot · e edit kernel options · d set default (local only) · Esc close'));

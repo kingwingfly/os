@@ -44,7 +44,22 @@ import {
   verifyPqcDetached,
   verifyTrustRotationV3,
 } from '../web/kernel/offline-installer.js';
-import { createBootProfileStore, defaultBootProfile } from '../web/kernel/boot-profile.js';
+import {
+  BOOT_PROFILE_DB_VERSION,
+  BOOT_PROFILE_STORE,
+  BOOT_STATE_STORE,
+  SECURITY_STATE_STORE,
+  createBootProfileStore,
+  defaultBootProfile,
+  defaultBootState,
+  defaultSecurityState,
+  mergeSecurityStateMonotonic,
+} from '../web/kernel/boot-profile.js';
+import {
+  STAGE0_FACTORY_RESET_CONFIRM,
+  formatBootAttemptBadge,
+  isFactoryResetConfirmValid,
+} from '../web/stage0-menu.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(ROOT, 'dist');
@@ -11372,5 +11387,836 @@ test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-chi
       finishPid1?.({ status: 0 });
       h.dispose();
     }
+  }
+});
+
+// ============================================================================
+// Phase 5 (#136): IDB v2 boot_state / security_state, Stage 0 Factory Reset Modal,
+// and in-place Stage 2 soft-reboot contracts
+// ============================================================================
+
+test('Phase 5 (#136): boot-profile.js IDB v2 non-destructive upgrade, navigator.locks serialization, and monotonic boot_state/security_state', async () => {
+  assert.equal(BOOT_PROFILE_DB_VERSION, 2, 'BOOT_PROFILE_DB_VERSION must be 2');
+
+  // Build a multi-store fake IndexedDB starting at v1 with an existing profile record so we
+  // prove non-destructive v1 -> v2 schema upgrade preserves `profile` and creates `boot_state`
+  // and `security_state`.
+  let dbVersion = 1;
+  const stores = new Map([
+    [
+      BOOT_PROFILE_STORE,
+      new Map([
+        [
+          'default',
+          {
+            version: 1,
+            root: { cow_fs: { volume_uuid: 'vol-existing-v1', writer_mode: 'fork_on_busy' } },
+            default_user: 'root',
+            generation: null,
+            recovery: false,
+          },
+        ],
+      ]),
+    ],
+  ]);
+  const upgradeVersions = [];
+  const fakeIdbV2 = {
+    open(_name, requestedVersion) {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: {
+            contains: storeName => stores.has(storeName),
+          },
+          createObjectStore(storeName) {
+            if (!stores.has(storeName)) stores.set(storeName, new Map());
+          },
+          transaction(storeName, mode, opts) {
+            if (!stores.has(storeName)) {
+              throw new Error(`Object store not found: ${storeName}`);
+            }
+            const map = stores.get(storeName);
+            const tx = {
+              durability: opts?.durability ?? 'default',
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              abort() {},
+            };
+            return {
+              get durability() { return tx.durability; },
+              set oncomplete(fn) { tx.oncomplete = fn; },
+              set onerror(fn) { tx.onerror = fn; },
+              set onabort(fn) { tx.onabort = fn; },
+              abort() { tx.abort(); },
+              objectStore() {
+                return {
+                  get(key) {
+                    const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      g.result = map.has(key) ? structuredClone(map.get(key)) : undefined;
+                      g.onsuccess?.();
+                      if (mode === 'readonly') tx.oncomplete?.();
+                    });
+                    return g;
+                  },
+                  put(val, key) {
+                    map.set(key, structuredClone(val));
+                    queueMicrotask(() => tx.oncomplete?.());
+                  },
+                };
+              },
+            };
+          },
+          close() {},
+        };
+        req.result = db;
+        if (requestedVersion > dbVersion) {
+          upgradeVersions.push([dbVersion, requestedVersion]);
+          dbVersion = requestedVersion;
+          req.onupgradeneeded?.();
+        }
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const acquiredLocks = [];
+  const baseLocks = createMockWebLocks();
+  const trackingLocks = {
+    request(name, opts, cb) {
+      acquiredLocks.push({ name, mode: opts?.mode ?? 'exclusive' });
+      return baseLocks.request(name, opts, cb);
+    },
+  };
+
+  const store = createBootProfileStore({
+    dbName: 'os-boot-profile-p5-test',
+    idb: fakeIdbV2,
+    locks: trackingLocks,
+  });
+
+  // 1. Existing v1 profile survives upgrade intact; new v2 stores exist.
+  const loadedProfile = await store.load();
+  assert.equal(loadedProfile.root.cow_fs.volume_uuid, 'vol-existing-v1');
+  assert.deepEqual(upgradeVersions, [[1, 2]]);
+  assert.ok(stores.has(BOOT_STATE_STORE), 'boot_state store must be created on v1->v2 upgrade');
+  assert.ok(stores.has(SECURITY_STATE_STORE), 'security_state store must be created on v1->v2 upgrade');
+
+  // 2. Defaults & boot_state monotonic next_attempt_id serialized via navigator.locks.
+  assert.deepEqual(await store.loadBootState(), defaultBootState());
+  const savedBoot = await store.saveBootState({
+    version: 1,
+    next_attempt_id: 7,
+    entries: {
+      'local:os-v2.conf': {
+        qualified_id: 'local:os-v2.conf',
+        tries_left: 2,
+        tries_done: 1,
+        status: 'unblessed',
+        release_seq: 5,
+        last_attempt_id: 6,
+        updated_at_sec: 1700000000,
+      },
+    },
+  });
+  assert.equal(savedBoot.next_attempt_id, 7);
+  // Attempt to regress next_attempt_id must clamp monotonically at 7.
+  const regressedBoot = await store.saveBootState({
+    version: 1,
+    next_attempt_id: 2,
+    entries: {},
+  });
+  assert.equal(regressedBoot.next_attempt_id, 7);
+  assert.ok(
+    acquiredLocks.some(l => l.name === 'os-boot-state:os-boot-profile-p5-test' && l.mode === 'exclusive'),
+    'boot_state writes must be serialized via navigator.locks',
+  );
+
+  // 3. security_state strict monotonic merge + survival across profileStore.reset().
+  const k1 = 'a'.repeat(96);
+  const k2 = 'b'.repeat(96);
+  const t1 = 'c'.repeat(96);
+  const t2 = 'd'.repeat(96);
+  assert.deepEqual(await store.loadSecurityState(), defaultSecurityState());
+  const sec1 = await store.saveSecurityState({
+    version: 1,
+    min_release_seq: 5,
+    min_delegation_revocation_seq: 2,
+    trust_epoch: 3,
+    revoked_keys: [k1],
+    revoked_delegations: ['del-1'],
+    committed_trust_sha384: t1,
+    updated_at_sec: 1700000100,
+  });
+  assert.equal(sec1.min_release_seq, 5);
+  assert.deepEqual(sec1.revoked_keys, [k1]);
+
+  // Lower floor / older epoch cannot roll back security_state, while new revocations union in!
+  const sec2 = await store.saveSecurityState({
+    version: 1,
+    min_release_seq: 1,
+    min_delegation_revocation_seq: 0,
+    trust_epoch: 1,
+    revoked_keys: [k2],
+    revoked_delegations: ['del-2'],
+    committed_trust_sha384: t2,
+    updated_at_sec: 1600000000,
+  });
+  assert.equal(sec2.min_release_seq, 5);
+  assert.equal(sec2.min_delegation_revocation_seq, 2);
+  assert.equal(sec2.trust_epoch, 3);
+  assert.equal(sec2.committed_trust_sha384, t1);
+  assert.deepEqual(sec2.revoked_keys, [k1, k2]);
+  assert.deepEqual(sec2.revoked_delegations, ['del-1', 'del-2']);
+  assert.ok(
+    acquiredLocks.some(l => l.name === 'os-security-state:os-boot-profile-p5-test' && l.mode === 'exclusive'),
+    'security_state writes must be serialized via navigator.locks',
+  );
+
+  // Resetting boot profile MUST NOT erase boot_state or security_state!
+  await store.reset();
+  const afterResetSec = await store.loadSecurityState();
+  assert.equal(afterResetSec.min_release_seq, 5);
+  assert.deepEqual(afterResetSec.revoked_keys, [k1, k2]);
+  const afterResetBoot = await store.loadBootState();
+  assert.equal(afterResetBoot.next_attempt_id, 7);
+
+  // Pure helper verification.
+  const merged = mergeSecurityStateMonotonic(sec2, {
+    version: 1,
+    min_release_seq: 9,
+    min_delegation_revocation_seq: 4,
+    trust_epoch: 4,
+    revoked_keys: [],
+    revoked_delegations: [],
+    committed_trust_sha384: t2,
+    updated_at_sec: 1700000200,
+  });
+  assert.equal(merged.min_release_seq, 9);
+  assert.equal(merged.committed_trust_sha384, t2);
+  assert.deepEqual(merged.revoked_keys, [k1, k2]);
+});
+
+test('Phase 5 (#136): Stage 0 boot-attempt badges, Factory Reset confirmation modal, and in-place soft-reboot wiring', async () => {
+  // 1. Exact confirmation token gate.
+  assert.equal(STAGE0_FACTORY_RESET_CONFIRM, 'FACTORY-RESET');
+  assert.equal(isFactoryResetConfirmValid(''), false);
+  assert.equal(isFactoryResetConfirmValid('factory-reset'), false);
+  assert.equal(isFactoryResetConfirmValid('FACTORY-RESET '), false);
+  assert.equal(isFactoryResetConfirmValid('FACTORY-RESE'), false);
+  assert.equal(isFactoryResetConfirmValid('FACTORY-RESET'), true);
+
+  // 2. Per-entry boot-attempt badge formatting (Good / Tries: N/3 / Bad / Blocked < min_release_seq).
+  const goodBadges = formatBootAttemptBadge({ status: 'good', tries_left: 3, release_seq: 5 }, { min_release_seq: 3 });
+  assert.equal(goodBadges.length, 1);
+  assert.equal(goodBadges[0].label, 'Good');
+  assert.equal(goodBadges[0].status, 'good');
+
+  const triesBadges = formatBootAttemptBadge({ status: 'unblessed', tries_left: 2, release_seq: 5 }, { min_release_seq: 3 });
+  assert.equal(triesBadges.length, 1);
+  assert.equal(triesBadges[0].label, 'Tries: 2/3');
+  assert.equal(triesBadges[0].triesLeft, 2);
+
+  const badAndBlocked = formatBootAttemptBadge({ status: 'bad', tries_left: 0, release_seq: 1 }, { min_release_seq: 3 });
+  assert.equal(badAndBlocked.length, 2);
+  assert.equal(badAndBlocked[0].label, 'Bad');
+  assert.equal(badAndBlocked[1].rollbackBlocked, true);
+
+  // 3. Stage 0 menu & client.js wiring verification.
+  const stage0Src = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset'), 'Stage 0 menu must render Factory Reset button');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset-dialog="1"'), 'Stage 0 menu must render confirmation modal');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset-confirm-input'), 'Stage 0 menu must require typed confirmation input');
+  assert.ok(stage0Src.includes('data-stage0-factory-reset-confirm'), 'Stage 0 menu must expose confirm submit button');
+  assert.ok(stage0Src.includes("kernelPort().request('stage0_factory_reset'"), 'Stage 0 confirmation modal must invoke stage0_factory_reset RPC');
+
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes("'stage0_factory_reset'"), 'STAGE0_RPCS must allow stage0_factory_reset');
+  assert.ok(clientSrc.includes('kernel.stage0_factory_reset('), 'client.js must invoke kernel.stage0_factory_reset');
+  assert.ok(clientSrc.includes('/api/volumes/factory-reset'), 'client.js cloudFactoryResetVolume must call POST /api/volumes/factory-reset');
+  // Phase 5 R2 H2: stage0_factory_reset must mint a transient RW cloud session scoped to [cloudVolumeId]
+  // BEFORE calling kernel.stage0_factory_reset, and clean up the transient RW session in finally.
+  const resetBranchIdx = clientSrc.indexOf("message.type === 'stage0_factory_reset'");
+  assert.ok(resetBranchIdx > 0, 'client.js must handle stage0_factory_reset');
+  const resetBranchEndIdx = clientSrc.indexOf('port.postMessage(', resetBranchIdx);
+  assert.ok(resetBranchEndIdx > resetBranchIdx, 'stage0_factory_reset branch must terminate before port.postMessage');
+  const resetBranch = clientSrc.slice(resetBranchIdx, resetBranchEndIdx);
+  const rwSignInIdx = resetBranch.indexOf('kernel.cloud_sign_in(');
+  const kernelResetIdx = resetBranch.indexOf('kernel.stage0_factory_reset(');
+  assert.ok(rwSignInIdx > 0 && kernelResetIdx > rwSignInIdx, 'stage0_factory_reset must call kernel.cloud_sign_in with RW scope before kernel.stage0_factory_reset');
+  assert.ok(resetBranch.includes('volumes_ro: false'), 'stage0_factory_reset must request RW volume scope (volumes_ro: false)');
+  assert.ok(resetBranch.includes('volume_ids: [cloudVolumeId]'), 'stage0_factory_reset must scope RW session strictly to [cloudVolumeId]');
+  assert.ok(resetBranch.includes('cleanupTransientResetSignIn'), 'stage0_factory_reset must revoke transient RW cloud session in finally');
+  assert.ok(clientSrc.includes('set_boot_state_json('), 'client.js must hydrate boot_state from IDB v2');
+  assert.ok(clientSrc.includes('set_security_state_json('), 'client.js must hydrate security_state from IDB v2');
+  assert.ok(clientSrc.includes('kernel.take_soft_reboot_event'), 'client.js case reexec must handle in-place Stage 2 soft-reboot on the same Web Worker');
+  assert.ok(clientSrc.includes('workerInstanceId: kernelId'), 'client.js must expose identical workerInstanceId across soft-reboot');
+
+  const bridgeSrc = await readFile(join(ROOT, 'web/gui/compat-bridge.js'), 'utf8');
+  assert.ok(bridgeSrc.includes("port.on('system-soft-reboot'"), 'compat-bridge.js must handle system-soft-reboot without full page reload');
+  assert.ok(!bridgeSrc.includes("typeof restartGraphical === 'function'"), 'compat-bridge.js must not check non-existent local restartGraphical binding');
+});
+
+test('Phase 5 R4 (#1532): compat-bridge.js system-soft-reboot invokes actual restartGraphical method across active and post-seat_reset states', async () => {
+  const esbuildMod = await loadEsbuild();
+  const compatBundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    stdin: {
+      contents: `
+        import { installDesktopCompatBridge } from './web/gui/compat-bridge.js';
+        globalThis.__createDesktopCompatBridge = installDesktopCompatBridge;
+      `,
+      resolveDir: ROOT,
+      loader: 'js',
+    },
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    plugins: [{
+      name: 'mock-compat-deps-p5-r4',
+      setup(build) {
+        build.onResolve({ filter: /\/kernel\/protocol\.js$/ }, () => ({ path: 'mock-protocol', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-protocol$/, namespace: 'mock' }, () => ({
+          contents: `
+            export const kernelCall = (...a) => globalThis.__mockKernelCall(...a);
+            export const kernelPort = () => globalThis.__mockKernelPort();
+          `,
+        }));
+        build.onResolve({ filter: /host-adapter\.js$/ }, () => ({ path: 'mock-adapter', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-adapter$/, namespace: 'mock' }, () => ({
+          contents: `export class HostPresentationAdapter { constructor() { this.surfaces = new Map(); } display() {} }`,
+        }));
+        build.onResolve({ filter: /media-broker\.js$/ }, () => ({ path: 'mock-media', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-media$/, namespace: 'mock' }, () => ({
+          contents: `export const createHostMediaBroker = () => ({ resetAll() {}, cleanupSurface() {}, handleMediaControl() {}, handleSessionEventsCmd() {} });`,
+        }));
+        build.onResolve({ filter: /source-registry\.js$/ }, () => ({ path: 'mock-sr', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-sr$/, namespace: 'mock' }, () => ({
+          contents: `export const savedSourceStore = { async list() { return []; } };`,
+        }));
+        build.onResolve({ filter: /pqc-auth-client\.js$/ }, () => ({ path: 'mock-pqc-auth', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-pqc-auth$/, namespace: 'mock' }, () => ({
+          contents: `export const getRecoveryKeyVerifiedAt = () => 0; export const isStrictVolatileMode = () => false;`,
+        }));
+        build.onResolve({ filter: /pqc-bootstrap-modal\.js$/ }, () => ({ path: 'mock-pqc-modal', namespace: 'mock' }));
+        build.onLoad({ filter: /^mock-pqc-modal$/, namespace: 'mock' }, () => ({
+          contents: `export const dismissOneTimeSecretDialogs = () => {};`,
+        }));
+      },
+    }],
+  });
+
+  const handlers = new Map();
+  const dispatchedEvents = [];
+  const graphicalEndedHistory = [];
+  const startedApps = [];
+  let startDesktopCalls = 0;
+  let restartDesktopCalls = 0;
+  let failNextRestartTransient = false;
+  const activeTimers = new Set();
+
+  const mockPort = {
+    on(ev, fn) { handlers.set(ev, fn); },
+    async request(type, args) {
+      if (type === 'gui_start_desktop') {
+        startDesktopCalls += 1;
+        return { supported: true, seatEpoch: 1 };
+      }
+      if (type === 'gui_restart_desktop') {
+        restartDesktopCalls += 1;
+        if (failNextRestartTransient) {
+          failNextRestartTransient = false;
+          throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+        }
+        return { supported: true, seatEpoch: 1 + restartDesktopCalls };
+      }
+      if (type === 'gui_host_event' || type === 'gui_input') {
+        if (args?.event?.op === 'seat_layout_init') {
+          handlers.get('gui-display')?.({ op: 'layout_ready' });
+        }
+        return null;
+      }
+      if (type === 'gui_start') {
+        startedApps.push(args?.program);
+        return 300 + startedApps.length;
+      }
+      return null;
+    },
+  };
+
+  const sb = {
+    crossOriginIsolated: true,
+    location: new URL('http://127.0.0.1:8787/'),
+    URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array,
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    ResizeObserver: class { observe() {} },
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    Event: class Event { constructor(type) { this.type = type; } },
+    document: { title: '', documentElement: { dataset: {}, style: {} }, querySelector: () => null, addEventListener() {} },
+    addEventListener() {},
+    dispatchEvent(ev) { dispatchedEvents.push({ type: ev.type, detail: ev.detail }); },
+    console: { log() {}, warn() {}, error() {}, info() {} },
+    setTimeout: (fn, ms, ...a) => {
+      const t = setTimeout(() => { activeTimers.delete(t); fn(...a); }, Math.min(ms, 10));
+      t.unref?.(); activeTimers.add(t); return t;
+    },
+    clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+    __mockKernelCall: async () => null,
+    __mockKernelPort: () => mockPort,
+  };
+  sb.window = sb; sb.self = sb; sb.globalThis = sb;
+
+  const waitUntil = (pred, timeoutMs = 2000) => new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const poll = setInterval(() => {
+      if (pred()) { clearInterval(poll); resolve(); }
+      else if (Date.now() >= deadline) { clearInterval(poll); reject(new Error('waitUntil timed out')); }
+    }, 10);
+    poll.unref?.();
+  });
+
+  try {
+    vm.runInNewContext(compatBundled.outputFiles[0].text, sb);
+    const bridge = sb.__createDesktopCompatBridge({});
+    let spyRestartCalls = 0;
+    const origRestartGraphical = bridge.restartGraphical.bind(bridge);
+    bridge.restartGraphical = async (...a) => {
+      spyRestartCalls += 1;
+      return origRestartGraphical(...a);
+    };
+
+    bridge.start({
+      onGraphicalEnded: ended => graphicalEndedHistory.push(ended),
+    });
+    await waitUntil(() => startDesktopCalls === 1 && startedApps.length >= 2);
+    assert.equal(restartDesktopCalls, 0);
+
+    // 1. Direct `system-soft-reboot` while desktopActive === true invokes real `bridge.restartGraphical()`.
+    startedApps.length = 0;
+    handlers.get('system-soft-reboot')?.({ soft_reboot_count: 1, attempt_id: 2, workerInstanceId: 'wk-p5', clean: true });
+    await waitUntil(() => spyRestartCalls === 1 && restartDesktopCalls === 1 && startedApps.includes('terminal') && startedApps.includes('files'));
+    assert.equal(dispatchedEvents.filter(e => e.type === 'os:soft-reboot').length, 1);
+    assert.equal(dispatchedEvents.at(-1).detail.workerInstanceId, 'wk-p5');
+
+    // 2. Real browser sequence: `seat_reset` clears `desktopActive` during PID 1 service teardown
+    //    BEFORE `system-soft-reboot` arrives, and first `gui_restart_desktop` hits transient ECONNRESET.
+    startedApps.length = 0;
+    handlers.get('gui-display')?.({ op: 'seat_reset' });
+    assert.equal(graphicalEndedHistory.at(-1), true, 'seat_reset during teardown sets graphical ended');
+    failNextRestartTransient = true;
+    handlers.get('system-soft-reboot')?.({ soft_reboot_count: 2, attempt_id: 3, workerInstanceId: 'wk-p5', clean: true });
+    await waitUntil(() => restartDesktopCalls === 3 && startedApps.includes('terminal') && startedApps.includes('files'));
+    assert.equal(spyRestartCalls, 3, 'system-soft-reboot must invoke api.restartGraphical after seat_reset and retry transient ECONNRESET');
+    assert.equal(graphicalEndedHistory.at(-1), false, 'successful soft-reboot graphical restart must clear ended overlay');
+
+    // 3. After `system-poweroff`, a spurious `system-soft-reboot` MUST NOT restart graphical.
+    handlers.get('system-poweroff')?.();
+    handlers.get('system-soft-reboot')?.({ soft_reboot_count: 3, workerInstanceId: 'wk-p5', clean: true });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(spyRestartCalls, 3, 'powered-off session must not invoke restartGraphical on soft-reboot');
+  } finally {
+    for (const t of activeTimers) clearTimeout(t);
+    activeTimers.clear();
+  }
+});
+
+test('Phase 5 R4 (#1532): client.js soft-reboot cutover terminates retired stray_pids workers, re-establishes session_begin cleanly, and preserves workerInstanceId', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const bundledClient = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('rel-p5-r4-sr'),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_SW_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_OFFLINE_INSTALLER_V__: JSON.stringify(''),
+      __OS_BOOT_STORAGE_V__: JSON.stringify(''),
+      __OS_CLOUDFS_OPFS_V__: JSON.stringify(''),
+      __OS_CONSOLE_WINDOW_V__: JSON.stringify(''),
+      __OS_RELEASE_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundledClient.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  const bundledWorkspaces = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    stdin: {
+      contents: `
+        import { currentWorkspace, mountRequest, endWorkspace, setLoginRefreshWaiter } from './web/kernel/workspaces.js';
+        globalThis.__realWorkspaces = { currentWorkspace, mountRequest, endWorkspace, setLoginRefreshWaiter };
+      `,
+      resolveDir: ROOT,
+      loader: 'js',
+    },
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+  });
+  const workspacesBundleCode = bundledWorkspaces.outputFiles[0].text;
+
+  let vmJsonParse;
+  const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+  const kernelSessions = new Map();
+  let activeSessionId = null;
+  let livePids = new Set([1, 14, 22]);
+  let bootHealthyReady = true;
+  let pendingKernelSoftRebootEvent = null;
+  let softRebootCount = 0;
+  let sessionBeginCalls = [];
+  let sessionEndCalls = [];
+  let deliverSignalCalls = [];
+  let mountHostResetCalls = 0;
+  const terminatedWorkerPids = [];
+  const events = [];
+  const activeTimers = new Set();
+  const responses = new Map();
+  let reqId = 1;
+
+  // Simulated `web/wasi/exec.mjs` `hosted` worker map reconciled via REAL `kernelRequest('sync', ...)`.
+  const hostedWorkers = new Map([
+    [1, { pid: 1, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(1); } }],
+    [14, { pid: 14, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(14); } }],
+    [22, { pid: 22, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(22); } }],
+  ]);
+
+  class MockSoftRebootKernel {
+    set_trust() {}
+    set_allow_unsigned_oci_dev() {}
+    async boot_vfs() { return JSON.stringify({ ok: true }); }
+    async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+    async boot_cowfs_root() { return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-p5-sr' } }); }
+    async init() { return JSON.stringify({ ok: true }); }
+    boot_status() { return JSON.stringify({ stage: 'stage2', soft_reboot_count: softRebootCount }); }
+    async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+    async login_session_action(reqJson) {
+      const req = JSON.parse(reqJson);
+      if (req.op === 'inspect') return JSON.stringify({ ...loginState });
+      return JSON.stringify({ ...loginState, sessions: [] });
+    }
+    workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid, groups: [0] }); }
+    cloud_status() { return JSON.stringify({ signed_in: false }); }
+    async session_begin(sid, uid, gid) {
+      sessionBeginCalls.push({ sid, uid, gid });
+      kernelSessions.set(sid, { uid, gid });
+      activeSessionId = sid;
+      return null;
+    }
+    async session_end(sid) {
+      sessionEndCalls.push(sid);
+      kernelSessions.delete(sid);
+      if (activeSessionId === sid) activeSessionId = null;
+      return null;
+    }
+    set_active_session(sid) {
+      activeSessionId = sid || null;
+    }
+    async vfs_sys(sid) {
+      // Strictly mirror Rust `rt.sessions.get(sid)` so missing/cleared session fails with EACCES!
+      if (!sid || !kernelSessions.has(sid)) {
+        throw { errno: 'EACCES', detail: `stale or missing session: ${sid}` };
+      }
+      return JSON.stringify({ results: [{ ok: { session: sid, soft_reboot_count: softRebootCount } }] });
+    }
+    async sync() {
+      return JSON.stringify([...livePids].map(pid => ({ pid, ppid: pid === 1 ? 0 : 1, pgid: pid, sid: pid, state: 'running', pending_signals: [] })));
+    }
+    take_soft_reboot_event() {
+      const ev = pendingKernelSoftRebootEvent;
+      pendingKernelSoftRebootEvent = null;
+      return ev;
+    }
+    async reexec(pid, _local, path) {
+      return JSON.stringify({ pid, path });
+    }
+    is_service_image() { return false; }
+    async proc_statat(_pid, _dirfd, path) {
+      if (path === '/run/os/boot-healthy' && !bootHealthyReady) {
+        throw { errno: 'ENOENT', detail: 'boot-healthy not ready yet' };
+      }
+      return { mode: 0o100644, uid: 0 };
+    }
+    gui_modal_active() { return false; }
+  }
+
+  const wasmBindgenFn = async () => {};
+  wasmBindgenFn.Kernel = MockSoftRebootKernel;
+  let realWs = null;
+  let finishPid1 = null;
+
+  const sandbox = {
+    location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+    crossOriginIsolated: true,
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, atob, btoa,
+    Uint32Array, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    structuredClone: v => vmJsonParse(JSON.stringify(v)),
+    console: { log() {}, warn() {}, error() {}, info() {} },
+    setTimeout: (fn, ms, ...a) => {
+      const t = setTimeout(() => { activeTimers.delete(t); fn(...a); }, Math.min(ms, 15));
+      t.unref?.(); activeTimers.add(t); return t;
+    },
+    clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+    setInterval: () => 0,
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    indexedDB: undefined,
+    navigator: {},
+    importScripts() {},
+    wasm_bindgen: wasmBindgenFn,
+    __osTestStores: {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    },
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('offline-installer.js')) {
+        return {
+          createOfflineInstaller: () => ({
+            async getState() {
+              return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+            },
+          }),
+        };
+      }
+      if (s.includes('executor-host.js')) {
+        const doReconcile = async () => {
+          // Exercise the REAL `kernelRequest('sync', ...)` path (proving zero `serially` deadlock!).
+          const rows = await sandbox.kernelRequest('sync', { acknowledged: {} });
+          const found = new Set(rows.map(r => r.pid));
+          for (const [pid, w] of [...hostedWorkers.entries()]) {
+            if (!found.has(pid)) {
+              hostedWorkers.delete(pid);
+              w.terminate();
+            }
+          }
+        };
+        return {
+          setSharingPolicy() {},
+          setLoginRefreshWaiter(fn) { realWs?.setLoginRefreshWaiter?.(fn); },
+          async resetMountHost() { mountHostResetCalls += 1; },
+          reconcile: doReconcile,
+          currentWorkspace: opts => realWs.currentWorkspace(opts),
+          endWorkspace: id => realWs.endWorkspace(id),
+          async request(type, args) {
+            if (type === 'deliver_signal') {
+              deliverSignalCalls.push(args?.pid);
+              await doReconcile();
+              return null;
+            }
+            if (type.startsWith('mount_')) return realWs.mountRequest(type, args);
+            return null;
+          },
+          mountSocketOp: async () => ({}),
+          async exec(_argv, opts) {
+            const done = new Promise(resolve => { finishPid1 = resolve; });
+            opts?.onJob?.({
+              started: true,
+              pids: [1],
+              signal: () => finishPid1({ status: 0 }),
+            });
+            return done;
+          },
+        };
+      }
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            constructor() { this.view = { ...loginState }; this.epoch = 0; }
+            async reset() {
+              this.epoch += 1;
+              this.view = { ...loginState };
+              return { connected: true, session: { ...this.view } };
+            }
+            async tick() { return { connected: true, session: { ...this.view } }; }
+            async call(req) {
+              if (req.op === 'inspect') return { ...loginState };
+              return { ...loginState };
+            }
+            current() { return { connected: true, session: { ...this.view } }; }
+          },
+        };
+      }
+      return {};
+    },
+    fetch: async () => new Response(null, { status: 404 }),
+    onmessage: null,
+    postMessage(msg) {
+      if (msg && msg.type === 'event') events.push(msg);
+      if (msg && msg.id != null && responses.has(msg.id)) {
+        const { resolve, reject } = responses.get(msg.id);
+        responses.delete(msg.id);
+        if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+        else resolve(msg.ok);
+      }
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vmJsonParse = vm.runInContext('JSON.parse', ctx);
+  vm.runInContext(workspacesBundleCode, ctx);
+  realWs = sandbox.__realWorkspaces;
+  vm.runInContext(workerBundleCode, ctx);
+
+  const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+    const id = reqId++;
+    responses.set(id, { resolve, reject });
+    sandbox.onmessage({ data: { v: 2, id, type, args } });
+  });
+
+  const waitUntil = (pred, timeoutMs = 3000) => new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const poll = setInterval(() => {
+      if (pred()) { clearInterval(poll); resolve(); }
+      else if (Date.now() >= deadline) { clearInterval(poll); reject(new Error('waitUntil timed out')); }
+    }, 10);
+    poll.unref?.();
+  });
+
+  try {
+    await rpc('init');
+    await new Promise(r => setTimeout(r, 30));
+
+    // 1. Pre-soft-reboot baseline: record workerInstanceId and materialize active session in `workspaces.js` + kernel.
+    const statusBefore = await rpc('boot_status');
+    assert.ok(typeof statusBefore.workerInstanceId === 'string' && statusBefore.workerInstanceId.length > 0);
+    const workerIdBefore = statusBefore.workerInstanceId;
+    const preVfs = await rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] });
+    assert.equal(preVfs[0].ok.session, 'sid-root');
+    assert.equal(sessionBeginCalls.length, 1);
+    assert.equal(kernelSessions.has('sid-root'), true);
+
+    // 2. Simulate `BOOT_IOC_SOFT_REBOOT_EXEC` (`execute_soft_reboot_cutover_core`):
+    //    kills & reaps stray_pids [14, 22], clears `rt.sessions`, unlinks `/run/os/boot-healthy`,
+    //    and fires `onKernelSoftReboot` + stores `pending_soft_reboot_event`.
+    softRebootCount = 1;
+    livePids = new Set([1]);
+    kernelSessions.clear();
+    activeSessionId = null;
+    bootHealthyReady = false;
+    const execPayloadJson = JSON.stringify({
+      reexec_path: '/usr/bin/init',
+      soft_reboot_count: 1,
+      attempt_id: 2,
+      stray_pids: [14, 22],
+    });
+    pendingKernelSoftRebootEvent = execPayloadJson;
+    sandbox.onKernelSoftReboot(execPayloadJson);
+
+    // 3. PID 1 invokes `reexec` -> MUST return immediately (no `serially` deadlock!).
+    const reexecImg = await rpc('reexec', {
+      pid: 1,
+      path: '/usr/bin/init',
+      argv: ['/usr/bin/init'],
+      env: ['OS_SOFT_REBOOT_COUNT=1'],
+      cwd: '/',
+    });
+    assert.equal(reexecImg.pid, 1);
+
+    // Start a concurrent VFS/exec request while new PID 1 is still coming up: it MUST wait on
+    // `softRebootCutoverPromise` instead of failing EACCES against the cleared `rt.sessions`!
+    let concurrentDone = false;
+    const concurrentVfsP = rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] }).then(res => {
+      concurrentDone = true;
+      return res;
+    });
+
+    // Retired stray_pids workers [14, 22] MUST be terminated promptly while PID 1 survives!
+    await waitUntil(() => terminatedWorkerPids.includes(14) && terminatedWorkerPids.includes(22));
+    assert.equal(hostedWorkers.has(14), false, 'stray PID 14 worker must be terminated and removed');
+    assert.equal(hostedWorkers.has(22), false, 'stray PID 22 worker must be terminated and removed');
+    assert.equal(hostedWorkers.has(1), true, 'PID 1 worker must stay alive across in-place soft-reboot');
+    assert.equal(terminatedWorkerPids.includes(1), false, 'PID 1 worker must never be terminated');
+    assert.equal(events.filter(e => e.event === 'system-soft-reboot').length, 0, 'system-soft-reboot must wait until respawned PID 1 reaches Stage 2 ready');
+    assert.equal(concurrentDone, false, 'mid-cutover VFS request must wait for session re-establishment');
+
+    // 4. Respawned PID 1 writes `/run/os/boot-healthy` -> cutover re-establishes session & broadcasts event!
+    bootHealthyReady = true;
+    const concurrentRes = await concurrentVfsP;
+    assert.equal(concurrentRes[0].ok.session, 'sid-root', 'mid-cutover VFS/exec must succeed against freshly re-established session');
+    assert.equal(concurrentRes[0].ok.soft_reboot_count, 1);
+
+    await waitUntil(() => events.filter(e => e.event === 'system-soft-reboot').length === 1);
+    const srEvent1 = events.find(e => e.event === 'system-soft-reboot');
+    assert.equal(srEvent1.value.clean, true);
+    assert.equal(srEvent1.value.soft_reboot_count, 1);
+    assert.equal(srEvent1.value.workerInstanceId, workerIdBefore, 'soft-reboot event must preserve exact workerInstanceId');
+
+    // Verify stale workspace was evicted and `session_begin` re-ran cleanly for `sid-root`!
+    assert.ok(sessionEndCalls.includes('sid-root'), 'stale pre-soft-reboot workspace must be evicted');
+    assert.equal(sessionBeginCalls.length, 2, 'session_begin must re-run after soft-reboot clears rt.sessions');
+    assert.equal(kernelSessions.has('sid-root'), true, 'rt.sessions must contain freshly re-established sid-root');
+    assert.equal(activeSessionId, 'sid-root', 'active_session_id must be restored to sid-root');
+    assert.ok(mountHostResetCalls >= 1, 'mount host must reset across soft-reboot cutover');
+    assert.deepEqual(deliverSignalCalls, [14, 22], 'explicit stray_pids must also trigger deliver_signal');
+    assert.equal(pendingKernelSoftRebootEvent, null, 'take_soft_reboot_event must be drained even when onKernelSoftReboot fired');
+
+    // Verify `boot_status` preserves identical `workerInstanceId` and marks boot healthy!
+    const statusAfter1 = await rpc('boot_status');
+    assert.equal(statusAfter1.workerInstanceId, workerIdBefore, 'workerInstanceId must remain unchanged on the same kernel Web Worker');
+    assert.equal(statusAfter1.boot_healthy, true);
+
+    // Follow-up interactive VFS/exec works immediately without stale/missing session errors.
+    const postVfs1 = await rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] });
+    assert.equal(postVfs1[0].ok.session, 'sid-root');
+
+    // 5. Second soft-reboot matching current Rust `BootSoftRebootExecResp` (no `stray_pids` field,
+    //    delivered via `take_soft_reboot_event()` only): lingering worker PID 33 MUST still be
+    //    terminated via `reconcile()`, session MUST re-initialize, and `workerInstanceId` MUST match!
+    hostedWorkers.set(33, { pid: 33, terminated: false, terminate() { this.terminated = true; terminatedWorkerPids.push(33); } });
+    softRebootCount = 2;
+    livePids = new Set([1]);
+    kernelSessions.clear();
+    activeSessionId = null;
+    pendingKernelSoftRebootEvent = JSON.stringify({
+      reexec_path: '/usr/bin/init',
+      soft_reboot_count: 2,
+      attempt_id: 3,
+    });
+    await rpc('reexec', { pid: 1, path: '/usr/bin/init', argv: ['/usr/bin/init'], env: ['OS_SOFT_REBOOT_COUNT=2'], cwd: '/' });
+    await waitUntil(() => events.filter(e => e.event === 'system-soft-reboot').length === 2);
+
+    assert.ok(terminatedWorkerPids.includes(33), 'reconcile must terminate retired stray PID 33 even without explicit stray_pids payload');
+    assert.equal(hostedWorkers.has(33), false);
+    assert.equal(hostedWorkers.has(1), true);
+    assert.equal(sessionBeginCalls.length, 3, 'session_begin must re-run on subsequent soft-reboot');
+    assert.equal(kernelSessions.has('sid-root'), true);
+    const postVfs2 = await rpc('mount_vfs_sys', { calls: [{ stat: { path: '/' } }] });
+    assert.equal(postVfs2[0].ok.session, 'sid-root');
+    assert.equal(postVfs2[0].ok.soft_reboot_count, 2);
+    const statusAfter2 = await rpc('boot_status');
+    assert.equal(statusAfter2.workerInstanceId, workerIdBefore, 'workerInstanceId must stay identical across repeated soft-reboots');
+  } finally {
+    finishPid1?.({ status: 0 });
+    for (const t of activeTimers) clearTimeout(t);
+    activeTimers.clear();
   }
 });

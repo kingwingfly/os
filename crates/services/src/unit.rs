@@ -7,8 +7,8 @@
 
 use abi::auth_v2::RemoteScope;
 use abi::{Errno, Error};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Current Service Manager unit manifest schema version (Contract v2 / `#57`).
 pub const UNIT_MANIFEST_VERSION: u32 = 2;
@@ -211,6 +211,67 @@ fn default_true() -> bool {
     true
 }
 
+/// Maximum number of `LoadCredentialEncrypted=` entries permitted on a single service unit.
+pub const MAX_LOAD_CREDENTIALS: usize = 32;
+
+/// Validate a credential name (`1..=64` ASCII `[A-Za-z0-9._-]`, no leading `.`).
+pub fn valid_credential_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parse a systemd-style `LoadCredentialEncrypted=<name>[:<path>]` entry string.
+pub fn parse_load_credential_encrypted_entry(raw: &str) -> Result<(String, Option<String>), String> {
+    if raw.is_empty() {
+        return Err("LoadCredentialEncrypted entry must not be empty".into());
+    }
+    if let Some((name, path)) = raw.split_once(':') {
+        if name.is_empty() {
+            return Err("LoadCredentialEncrypted credential name before ':' must not be empty".into());
+        }
+        if path.is_empty() {
+            return Err(format!(
+                "LoadCredentialEncrypted path after ':' for '{name}' must not be empty"
+            ));
+        }
+        Ok((name.to_owned(), Some(path.to_owned())))
+    } else {
+        Ok((raw.to_owned(), None))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LoadCredentialEncryptedEntry {
+    Tuple(String, Option<String>),
+    Shorthand(String),
+}
+
+fn deserialize_load_credential_encrypted<'de, D>(
+    deserializer: D,
+) -> Result<Vec<(String, Option<String>)>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Vec::<LoadCredentialEncryptedEntry>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        match entry {
+            LoadCredentialEncryptedEntry::Tuple(name, path) => out.push((name, path)),
+            LoadCredentialEncryptedEntry::Shorthand(s) => {
+                let parsed =
+                    parse_load_credential_encrypted_entry(&s).map_err(serde::de::Error::custom)?;
+                out.push(parsed);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Version 2 unit specification (`service`, `mount`, or `target`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,6 +307,13 @@ pub struct UnitSpec {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub environment: BTreeMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "LoadCredentialEncrypted",
+        deserialize_with = "deserialize_load_credential_encrypted"
+    )]
+    pub load_credential_encrypted: Vec<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<MountUnitSpec>,
     #[serde(default)]
@@ -402,6 +470,11 @@ impl UnitSpec {
             .into_iter()
             .map(|(k, v)| (k, sub(&v)))
             .collect();
+        out.load_credential_encrypted = out
+            .load_credential_encrypted
+            .into_iter()
+            .map(|(name, path)| (sub(&name), path.map(|p| sub(&p))))
+            .collect();
         out.mount = out.mount.map(|m| MountUnitSpec {
             source: sub(&m.source),
             target: sub(&m.target),
@@ -544,6 +617,7 @@ impl UnitSpec {
                     || k.contains('=')
                     || k == "OS_READY_FD"
                     || k == "NOTIFY_SOCKET"
+                    || k == "CREDENTIALS_DIRECTORY"
                     || !valid_text(k)
                     || !valid_text(v)
             })
@@ -552,6 +626,57 @@ impl UnitSpec {
         }
 
         let is_template = self.is_template();
+        if !self.load_credential_encrypted.is_empty() {
+            if self.kind != UnitKind::Service {
+                return Err(format!(
+                    "{}: load_credential_encrypted is only permitted on service units",
+                    self.name
+                ));
+            }
+            if self.load_credential_encrypted.len() > MAX_LOAD_CREDENTIALS {
+                return Err(format!(
+                    "{}: too many load_credential_encrypted entries (max {MAX_LOAD_CREDENTIALS})",
+                    self.name
+                ));
+            }
+            let mut seen_creds = BTreeSet::new();
+            for (cred_name, opt_path) in &self.load_credential_encrypted {
+                let name_check = if is_template {
+                    cred_name.replace("%i", "0")
+                } else {
+                    cred_name.clone()
+                };
+                if cred_name.contains(':')
+                    || cred_name.contains('/')
+                    || cred_name.contains('\0')
+                    || !valid_credential_name(&name_check)
+                {
+                    return Err(format!(
+                        "{}: invalid load_credential_encrypted name '{cred_name}'",
+                        self.name
+                    ));
+                }
+                if !seen_creds.insert(cred_name.as_str()) {
+                    return Err(format!(
+                        "{}: duplicate load_credential_encrypted name '{cred_name}'",
+                        self.name
+                    ));
+                }
+                if let Some(path) = opt_path {
+                    let path_check = if is_template {
+                        path.replace("%i", "0")
+                    } else {
+                        path.clone()
+                    };
+                    if path.contains('\0') || !clean_abs_path(&path_check) {
+                        return Err(format!(
+                            "{}: load_credential_encrypted path for '{cred_name}' must be a clean absolute path",
+                            self.name
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(user) = &self.grant.user
             && !valid_account_token(user, is_template)
         {
@@ -696,6 +821,12 @@ impl UnitSpec {
                     "per-user service manager cannot mount filesystems into root namespace",
                 ));
             }
+            if !self.load_credential_encrypted.is_empty() {
+                return Err(Error::because(
+                    Errno::EPERM,
+                    "per-user service manager cannot use load_credential_encrypted",
+                ));
+            }
         } else if self.grant.mount_namespace == MountNsPolicy::Session {
             return Err(Error::because(
                 Errno::EPERM,
@@ -729,6 +860,7 @@ mod tests {
             exec_stop: None,
             cwd: Some("/".into()),
             environment: BTreeMap::new(),
+            load_credential_encrypted: Vec::new(),
             mount: None,
             grant: CapabilityGrant::default(),
             enabled: true,
@@ -787,5 +919,88 @@ mod tests {
         bad_target.exec_start = None;
         bad_target.grant.group = Some("wheel".into());
         assert!(bad_target.validate().is_err());
+    }
+
+    #[test]
+    fn load_credential_encrypted_parses_shorthand_tuples_templates_and_rejects_invalid() {
+        // Shorthand string form + `LoadCredentialEncrypted` alias + round-trip.
+        let raw_shorthand = serde_json::to_vec(&serde_json::json!({
+            "version": UNIT_MANIFEST_VERSION,
+            "name": "vault.service",
+            "kind": "service",
+            "exec_start": ["/usr/bin/vault"],
+            "LoadCredentialEncrypted": [
+                "db-pass",
+                "tls-key:/var/lib/credstore.encrypted/tls.cred"
+            ]
+        }))
+        .unwrap();
+        let spec = UnitSpec::parse_json(&raw_shorthand).unwrap();
+        assert_eq!(
+            spec.load_credential_encrypted,
+            vec![
+                ("db-pass".to_owned(), None),
+                (
+                    "tls-key".to_owned(),
+                    Some("/var/lib/credstore.encrypted/tls.cred".to_owned())
+                ),
+            ]
+        );
+        assert!(spec.authorize_for_manager(0).is_ok());
+        assert_eq!(
+            spec.authorize_for_manager(1000).unwrap_err().errno,
+            Errno::EPERM
+        );
+
+        // Round-trip via canonical tuple JSON form.
+        let encoded = serde_json::to_vec(&spec).unwrap();
+        let round_trip = UnitSpec::parse_json(&encoded).unwrap();
+        assert_eq!(round_trip, spec);
+
+        // Template instantiation substitutes `%i` in credential name and explicit path.
+        let mut tmpl = base_service();
+        tmpl.name = "worker@.service".into();
+        tmpl.load_credential_encrypted = vec![(
+            "tok-%i".into(),
+            Some("/var/lib/credstore.encrypted/%i.cred".into()),
+        )];
+        assert!(tmpl.validate().is_ok());
+        let inst = tmpl.instantiate("alpha").unwrap();
+        assert_eq!(inst.name, "worker@alpha.service");
+        assert_eq!(
+            inst.load_credential_encrypted,
+            vec![(
+                "tok-alpha".to_owned(),
+                Some("/var/lib/credstore.encrypted/alpha.cred".to_owned())
+            )]
+        );
+
+        // Reject CREDENTIALS_DIRECTORY spoofing in environment.
+        let mut spoof_env = base_service();
+        spoof_env
+            .environment
+            .insert("CREDENTIALS_DIRECTORY".into(), "/tmp/fake".into());
+        assert!(spoof_env.validate().is_err());
+
+        // Reject duplicate credential names.
+        let mut dup = base_service();
+        dup.load_credential_encrypted = vec![("db-pass".into(), None), ("db-pass".into(), None)];
+        assert!(dup.validate().is_err());
+
+        // Reject leading dot, traversal path, and LoadCredentialEncrypted on Target/Mount.
+        let mut bad_name = base_service();
+        bad_name.load_credential_encrypted = vec![(".hidden".into(), None)];
+        assert!(bad_name.validate().is_err());
+
+        let mut bad_path = base_service();
+        bad_path.load_credential_encrypted = vec![("db-pass".into(), Some("/var/../etc/x".into()))];
+        assert!(bad_path.validate().is_err());
+
+        let mut target_with_cred = base_service();
+        target_with_cred.name = "bad-cred.target".into();
+        target_with_cred.kind = UnitKind::Target;
+        target_with_cred.exec_start = None;
+        target_with_cred.load_credential_encrypted = vec![("db-pass".into(), None)];
+        assert!(target_with_cred.validate().is_err());
     }
 }

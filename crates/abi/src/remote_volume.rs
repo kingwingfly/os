@@ -1207,6 +1207,24 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_epoch: Option<KeyEpochUpdate>,
     },
+    /// Cryptographically factory-reset a volume (Phase 5 #136): purge ALL historical
+    /// `volume_dek_wraps`, `volume_keyrings`, snapshots, pins, leases, and prior data references,
+    /// advance `incarnation`, and optionally seed a clean blank epoch-1 replacement volume with a
+    /// strictly fresh `origin_lineage_id`.
+    FactoryResetVolume {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<VolumeHead>,
+        #[serde(default)]
+        force_evict_readers: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_head: Option<VolumeHead>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        new_nodes: Vec<(Digest, Vec<u8>)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encryption_mode: Option<VolumeEncryptionMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_epoch: Option<KeyEpochUpdate>,
+    },
     /// Fetch authoritative [`VolumeEncryptionMeta`] for this volume.
     GetEncryptionMeta {},
     /// Fetch signed [`StoredDekWrap`] records for `recipient_kid_hex` (optionally filtered to one
@@ -1279,6 +1297,19 @@ pub enum Status {
     Aborted { errno: Errno },
 }
 
+/// Result returned by [`Operation::FactoryResetVolume`] summarizing purged cryptographic wraps,
+/// snapshots, keyrings, and the strictly advanced incarnation / fresh origin lineage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactoryResetResp {
+    pub purged_wraps: u64,
+    pub purged_snapshots: u64,
+    pub purged_keyrings: u64,
+    pub new_incarnation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_origin_lineage_id: Option<LineageId>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
@@ -1318,6 +1349,7 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sealed_keyring: Option<Vec<u8>>,
     },
+    FactoryReset(FactoryResetResp),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1800,6 +1832,56 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<VolumeError>(&rekey_json).unwrap(),
             rekey_err
+        );
+
+        // Phase 5 FactoryResetVolume operation & FactoryResetResp roundtrip and deny_unknown_fields.
+        let reset_op = Operation::FactoryResetVolume {
+            expected: None,
+            force_evict_readers: true,
+            new_head: None,
+            new_nodes: Vec::new(),
+            encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+            initial_epoch: None,
+        };
+        assert!(reset_op.writes());
+        let reset_req = Request {
+            version: REMOTE_VOLUME_PROTOCOL,
+            volume: VolumeId("var-vol".into()),
+            call: reset_op,
+        };
+        let reset_bytes = serde_json::to_vec(&reset_req).unwrap();
+        let decoded_req = Request::decode(&reset_bytes).unwrap();
+        assert!(matches!(
+            decoded_req.call,
+            Operation::FactoryResetVolume {
+                force_evict_readers: true,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                ..
+            }
+        ));
+        // Unknown fields on FactoryResetVolume MUST fail closed.
+        let bad_reset = r#"{"version":2,"volume":"var-vol","call":{"op":"factory_reset_volume","force_evict_readers":true,"bogus":1}}"#;
+        assert_eq!(Request::decode(bad_reset.as_bytes()).map(|_| ()), Err(Errno::EINVAL));
+
+        let fr_resp = FactoryResetResp {
+            purged_wraps: 4,
+            purged_snapshots: 2,
+            purged_keyrings: 1,
+            new_incarnation: 9,
+            new_origin_lineage_id: Some(LineageId([0x77; 16])),
+        };
+        let wrapped = Response::FactoryReset(fr_resp.clone());
+        let wrapped_json = serde_json::to_string(&wrapped).unwrap();
+        let rt_resp: Response = serde_json::from_str(&wrapped_json).unwrap();
+        match rt_resp {
+            Response::FactoryReset(inner) => assert_eq!(inner, fr_resp),
+            other => panic!("unexpected response variant: {other:?}"),
+        }
+        assert!(
+            serde_json::from_str::<FactoryResetResp>(
+                r#"{"purged_wraps":1,"purged_snapshots":0,"purged_keyrings":0,"new_incarnation":2,"extra":true}"#
+            )
+            .is_err()
         );
     }
 }

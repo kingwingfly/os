@@ -32,6 +32,19 @@ use subtle::ConstantTimeEq;
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub mod creds;
+pub use creds::{
+    CRED_AEAD_ALG_AES_256_GCM, CRED_FIXED_HEADER_LEN, CRED_FLAG_HAS_CRED_NAME,
+    CRED_FLAG_HAS_NOT_AFTER, CRED_FLAG_HAS_UNIT_BINDING, CRED_FORMAT_VERSION,
+    CRED_KDF_ALG_HKDF_SHA384, CRED_KEM_ALG_ML_KEM_1024, CRED_KEY_FILE_VERSION, CRED_KEY_ID_ALG,
+    CRED_MAGIC, CRED_MAX_BLOB_LEN, CRED_MIN_BLOB_LEN, CRED_V1_AAD_DOMAIN, CRED_V1_HKDF_SALT,
+    CredError, CredKeyScope, CredMetadata, CredSealOptions, CredUnsealPolicy, HostCredKeypair,
+    HostCredPublicKey, LUKS2_PQC_TOKEN_TYPE, LUKS2_PQC_UNIT_NAME, Luks2PqcTokenInfo,
+    MAX_CRED_NAME_LEN, MAX_CRED_PLAINTEXT_BYTES, MAX_CRED_UNIT_LEN, cred_key_id, cred_key_id_hex,
+    inspect_cred_v1, inspect_luks2_pqc_token, seal_cred_v1, seal_luks2_pqc_token, unseal_cred_v1,
+    unseal_cred_v1_with_policy, unseal_luks2_pqc_token,
+};
+
 pub mod dek_wrap;
 pub use dek_wrap::{
     CTX_VOL_DEK_WRAP_V2, DEK_WRAP_V2_VERSION, DOMAIN_VOL_DEK_COMMIT_V2, DekWrapV2,

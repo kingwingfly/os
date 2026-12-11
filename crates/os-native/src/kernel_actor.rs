@@ -543,6 +543,7 @@ pub struct KernelActor {
     pub(crate) sysroot_pin_ctx: NativeSysrootPinContext,
     pub ext: crate::ext_ctl::NativeExtController,
     pub homed: crate::homed_ctl::NativeHomedController,
+    pub boot_ctl: crate::boot_ctl::NativeBootCtlController,
     pub homed_sudo_timestamps: HashMap<(u32, u32), u64>,
     pub stage2_amutable_applied: bool,
     pub boot_volatile_mode: bool,
@@ -643,6 +644,30 @@ impl KernelActor {
         NATIVE_LOCKED_BOOT_POLICIES.with(|map| {
             map.borrow_mut().remove(&self.instance_id);
         });
+    }
+
+    /// Replace the active [`abi::boot::LockedBootPolicy`] strictly during a Stage 2 PID 1
+    /// `systemd-soft-reboot` cutover, enforcing exact kernel (`uki_sha384`) and initrd
+    /// (`initrd_sha384`) digest equality (`Errno::EXDEV` on mismatch).
+    pub fn replace_boot_policy_for_soft_reboot(
+        &self,
+        new_policy: abi::boot::LockedBootPolicy,
+    ) -> Result<(), abi::Error> {
+        new_policy
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        NATIVE_LOCKED_BOOT_POLICIES.with(|map| {
+            let mut m = map.borrow_mut();
+            if let Some(prev) = m.get(&self.instance_id) {
+                prev.check_soft_reboot_kernel_compat(
+                    new_policy.uki_sha384(),
+                    new_policy.initrd_sha384(),
+                )
+                .map_err(|e| abi::Error::because(Errno::EXDEV, e))?;
+            }
+            m.insert(self.instance_id.clone(), new_policy);
+            Ok(())
+        })
     }
 }
 
@@ -1672,6 +1697,7 @@ async fn seed_root_template_cowfs(
         (&[".extra"][..], 0o755u16),
         (&[".extra", "sysext"][..], 0o755u16),
         (&[".extra", "confext"][..], 0o755u16),
+        (&[".extra", "credentials"][..], 0o700u16),
         (&["etc"][..], 0o755u16),
         (&["etc", "cryptsetup-keys.d"][..], 0o700u16),
         (&["etc", "os"][..], 0o755u16),
@@ -1679,6 +1705,8 @@ async fn seed_root_template_cowfs(
         (&["etc", "os-trust"][..], 0o755u16),
         (&["usr"][..], 0o755u16),
         (&["usr", "lib"][..], 0o755u16),
+        (&["usr", "lib", "repart.d"][..], 0o755u16),
+        (&["usr", "lib", "sysupdate.d"][..], 0o755u16),
         (&["opt"][..], 0o755u16),
         (&["opt", "private"][..], 0o755u16),
         (&["home"][..], 0o755u16),
@@ -1908,6 +1936,7 @@ struct NativeEspReleaseBinding<'a> {
     initramfs_sha384: &'a str,
     initramfs_descriptor_sha384: Option<&'a str>,
     root_template_sha384: Option<&'a str>,
+    release_seq: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -2623,6 +2652,149 @@ struct NativeResolvedStage1Esp {
     verified_sidecars: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
     verified_homed_keys: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
     boot_esp_publisher_pins: crate::ext_ctl::BootEspPublisherPinsState,
+    boot_state: abi::boot_ctl::BootStateStore,
+    security_state: abi::boot_ctl::SecurityStateRecord,
+}
+
+async fn verify_native_esp_entry_kernel_and_initrds(
+    esp: &NativeCowFs,
+    entry: &abi::boot::BlsEntry,
+    trust: Option<&os_image::Trust>,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+    is_primary: bool,
+) -> Result<abi::boot::WasmKernelDescriptor, String> {
+    let kpath = entry.kernel_path();
+    let rel = kpath
+        .strip_prefix("/boot/")
+        .or_else(|| kpath.strip_prefix('/'))
+        .unwrap_or(&kpath);
+    let kparts: Vec<&str> = rel.split('/').collect();
+    if kparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
+        return Err(format!("invalid kernel path {kpath:?}"));
+    }
+    let kernel_raw = native_cowfs_read_file(esp, &kparts)
+        .await
+        .map_err(|e| format!("read kernel {kpath}: {e:?}"))?;
+    let kernel = if let Some(trust) = trust {
+        let mut sig_parts: Vec<String> = kparts.iter().map(|s| (*s).to_string()).collect();
+        if let Some(last) = sig_parts.last_mut() {
+            last.push_str(".sig");
+        }
+        let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
+        let sig_raw = native_cowfs_read_file(esp, &sig_refs)
+            .await
+            .map_err(|e| format!("read kernel signature {kpath}.sig: {e:?}"))?;
+        verify_native_esp_kernel(&kernel_raw, &sig_raw, trust)
+            .map_err(|e| format!("verify kernel {kpath}: {e:?}"))?
+    } else {
+        validate_native_esp_kernel(&kernel_raw)
+            .map_err(|e| format!("invalid kernel {kpath}: {e:?}"))?
+    };
+    if let Some(binding) = release_binding {
+        if is_primary
+            && trust.is_some()
+            && os_image::digest(&kernel_raw) != binding.kernel_descriptor_sha384
+        {
+            return Err(format!(
+                "ESP kernel descriptor {kpath} digest does not match selected release"
+            ));
+        }
+        if kernel.sha384 != binding.client_kernel_sha384 {
+            return Err(format!(
+                "ESP kernel descriptor {kpath} sha384 does not match selected release"
+            ));
+        }
+        if kernel.initramfs_sha384.as_deref() != Some(binding.initramfs_sha384) {
+            return Err(format!(
+                "ESP kernel descriptor {kpath} initramfs_sha384 does not match selected release initramfs"
+            ));
+        }
+        if let Some(exp_root) = binding.root_template_sha384 {
+            kernel
+                .validate_uki_binding(
+                    binding.client_kernel_sha384,
+                    binding.initramfs_sha384,
+                    Some(exp_root),
+                )
+                .map_err(|e| format!("ESP kernel descriptor {kpath} UKI binding: {e}"))?;
+        }
+    }
+    let mut initrd_paths: Vec<String> = entry
+        .initrd
+        .iter()
+        .map(|p| abi::boot::resolve_boot_artifact_path(p))
+        .collect();
+    if initrd_paths.is_empty()
+        && let Some(k_initrd) = kernel.initramfs.as_deref()
+    {
+        initrd_paths.push(abi::boot::resolve_boot_artifact_path(k_initrd));
+    }
+    if (trust.is_some() || release_binding.is_some() || kernel.initramfs_sha384.is_some())
+        && initrd_paths.is_empty()
+    {
+        return Err(
+            "selected BLS entry / kernel descriptor missing required initramfs descriptor path"
+                .to_string(),
+        );
+    }
+    for ipath in &initrd_paths {
+        let irel = ipath
+            .strip_prefix("/boot/")
+            .or_else(|| ipath.strip_prefix('/'))
+            .unwrap_or(ipath.as_str());
+        let iparts: Vec<&str> = irel.split('/').collect();
+        if iparts.is_empty() || iparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
+            return Err(format!("invalid initramfs path {ipath:?}"));
+        }
+        let initrd_raw = native_cowfs_read_file(esp, &iparts)
+            .await
+            .map_err(|e| format!("read initramfs descriptor {ipath}: {e:?}"))?;
+        let initrd = if let Some(trust) = trust {
+            let mut isig_parts: Vec<String> = iparts.iter().map(|s| (*s).to_string()).collect();
+            if let Some(last) = isig_parts.last_mut() {
+                last.push_str(".sig");
+            }
+            let isig_refs: Vec<&str> = isig_parts.iter().map(String::as_str).collect();
+            let isig_raw = native_cowfs_read_file(esp, &isig_refs)
+                .await
+                .map_err(|e| format!("read initramfs signature {ipath}.sig: {e:?}"))?;
+            verify_native_esp_initramfs(&initrd_raw, &isig_raw, trust)
+                .map_err(|e| format!("verify initramfs descriptor {ipath}: {e:?}"))?
+        } else {
+            validate_native_esp_initramfs(&initrd_raw)
+                .map_err(|e| format!("invalid initramfs descriptor {ipath}: {e:?}"))?
+        };
+        if let Some(expected_initrd) = kernel.initramfs_sha384.as_deref() {
+            initrd
+                .validate_initramfs_binding(expected_initrd)
+                .map_err(|e| {
+                    format!(
+                        "ESP initramfs descriptor {ipath} does not match kernel descriptor initramfs_sha384: {e}"
+                    )
+                })?;
+        }
+        if let Some(binding) = release_binding {
+            if is_primary && trust.is_some() {
+                let expected_desc_sha =
+                    binding.initramfs_descriptor_sha384.ok_or_else(|| {
+                        "missing release initramfs_descriptor_sha384 binding".to_string()
+                    })?;
+                if os_image::digest(&initrd_raw) != expected_desc_sha {
+                    return Err(format!(
+                        "ESP initramfs descriptor {ipath} digest does not match selected release initramfs_descriptor_sha384"
+                    ));
+                }
+            }
+            initrd
+                .validate_initramfs_binding(binding.initramfs_sha384)
+                .map_err(|e| {
+                    format!(
+                        "ESP initramfs descriptor {ipath} does not match mounted initramfs image: {e}"
+                    )
+                })?;
+        }
+    }
+    Ok(kernel)
 }
 
 /// Open/seed (and on authenticated Release v4 upgrades, atomically update default OS files on)
@@ -2657,6 +2829,7 @@ async fn resolve_native_stage1_esp(
     Ok((res.esp, res.esp_ro, res.active, res.cmdline))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn resolve_native_stage1_esp_with_policy(
     head_store: Rc<NativeSqliteHeadStore>,
@@ -2668,8 +2841,48 @@ async fn resolve_native_stage1_esp_with_policy(
     signed_initramfs: Option<(&[u8], &[u8])>,
     release_binding: Option<NativeEspReleaseBinding<'_>>,
 ) -> Result<NativeResolvedStage1Esp, String> {
+    resolve_native_stage1_esp_with_boot_state(
+        head_store,
+        pack_store,
+        boot_profile,
+        clock,
+        trust,
+        None,
+        signed_kernel,
+        signed_initramfs,
+        release_binding,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_native_stage1_esp_with_boot_state(
+    head_store: Rc<NativeSqliteHeadStore>,
+    pack_store: Rc<NativePackStore>,
+    boot_profile: &NativeBootProfile,
+    clock: Rc<dyn Fn() -> Timespec>,
+    trust: Option<&os_image::Trust>,
+    trust_raw: Option<&[u8]>,
+    signed_kernel: Option<(&[u8], &[u8])>,
+    signed_initramfs: Option<(&[u8], &[u8])>,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+    state_dir: Option<&Path>,
+) -> Result<NativeResolvedStage1Esp, String> {
+    let now_sec = (clock)().sec;
+    let mut effective_security = match state_dir {
+        Some(dir) => crate::boot_ctl::load_host_security_state(dir)?,
+        None => abi::boot_ctl::SecurityStateRecord::new(),
+    };
+    if let Some(t) = trust {
+        let trust_sec = crate::boot_ctl::security_state_from_trust(t, trust_raw, now_sec);
+        effective_security.merge_monotonic(&trust_sec);
+    }
+    let effective_trust_pre =
+        trust.map(|t| crate::boot_ctl::apply_security_state_to_trust(t, &effective_security));
+
     let version = abi::boot::boot_version_for_generation(boot_profile.generation.as_deref())?;
-    let authenticated_upgrade = if let Some(trust) = trust {
+    let authenticated_upgrade = if let Some(trust) = effective_trust_pre.as_ref() {
         match (signed_kernel, signed_initramfs) {
             (Some((k_raw, k_sig)), Some((i_raw, i_sig))) => {
                 let k_desc = verify_native_esp_kernel(k_raw, k_sig, trust)
@@ -2754,9 +2967,28 @@ async fn resolve_native_stage1_esp_with_policy(
         verified_sidecars: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
         verified_homed_keys: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
         boot_esp_publisher_pins: crate::ext_ctl::BootEspPublisherPinsState,
+        boot_state: abi::boot_ctl::BootStateStore,
+        security_state: abi::boot_ctl::SecurityStateRecord,
     }
 
     let resolved: Result<ResolvedEspPayload, String> = async {
+        // Reconcile out-of-`/var` monotonic security floor with any ESP mirror.
+        if let Some(esp_sec) = crate::boot_ctl::read_esp_security_state(&esp).await {
+            effective_security.merge_monotonic(&esp_sec);
+        }
+        let effective_trust =
+            trust.map(|t| crate::boot_ctl::apply_security_state_to_trust(t, &effective_security));
+
+        // Load per-install BootStateStore from host `$STATE/boot-state.json` (authoritative, safe
+        // on RO/contended ESP), merging any ESP mirror without lowering `next_attempt_id`.
+        let mut boot_state = match state_dir {
+            Some(dir) => crate::boot_ctl::load_host_boot_state(dir)?,
+            None => abi::boot_ctl::BootStateStore::new(),
+        };
+        if let Some(esp_boot) = crate::boot_ctl::read_esp_boot_state(&esp).await {
+            crate::boot_ctl::merge_boot_state_with_esp(&mut boot_state, &esp_boot);
+        }
+
         let loader_raw = native_cowfs_read_file(&esp, &["loader", "loader.conf"])
             .await
             .map_err(|e| format!("read {}: {e:?}", abi::boot::BOOT_LOADER_CONF))?;
@@ -2804,141 +3036,116 @@ async fn resolve_native_stage1_esp_with_policy(
             );
         }
         abi::boot::sort_bls_entries(&mut entries);
-        let selected = abi::boot::resolve_boot_entry(&entries, &loader, oneshot.as_deref())
+        let primary_entry = abi::boot::resolve_boot_entry(&entries, &loader, oneshot.as_deref())
             .ok_or_else(|| format!("no selectable BLS entry under {}", abi::boot::BOOT_ENTRIES_DIR))?
             .clone();
-        let oneshot_used = oneshot.as_deref() == Some(selected.id.as_str())
-            || oneshot.as_deref() == Some(selected.qualified_id.as_str());
+        let primary_qid = primary_entry.effective_qualified_id()?;
 
-        let kpath = selected.kernel_path();
-        let rel = kpath
-            .strip_prefix("/boot/")
-            .or_else(|| kpath.strip_prefix('/'))
-            .unwrap_or(&kpath);
-        let kparts: Vec<&str> = rel.split('/').collect();
-        if kparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
-            return Err(format!("invalid kernel path {kpath:?}"));
-        }
-        let kernel_raw = native_cowfs_read_file(&esp, &kparts)
+        // Evaluate all sorted BLS candidates so 3x unblessed exhaustion, revocation, or release
+        // floor violation can automatically fall back to the highest-priority eligible blessed
+        // entry `>= min_release_seq` within the exact same `BlsEntrySource` scope.
+        let mut verified_kernels: HashMap<String, abi::boot::WasmKernelDescriptor> = HashMap::new();
+        let mut entries_by_qid: HashMap<String, abi::boot::BlsEntry> = HashMap::new();
+        let mut candidates: Vec<abi::boot_ctl::BootCandidate> = Vec::with_capacity(entries.len());
+        let mut primary_verify_err: Option<String> = None;
+
+        for entry in &entries {
+            let qid = entry.effective_qualified_id()?;
+            let is_primary = qid == primary_qid;
+            entries_by_qid.insert(qid.clone(), entry.clone());
+            match verify_native_esp_entry_kernel_and_initrds(
+                &esp,
+                entry,
+                effective_trust.as_ref(),
+                release_binding,
+                is_primary,
+            )
             .await
-            .map_err(|e| format!("read kernel {kpath}: {e:?}"))?;
-        let kernel = if let Some(trust) = trust {
-            let mut sig_parts: Vec<String> = kparts.iter().map(|s| (*s).to_string()).collect();
-            if let Some(last) = sig_parts.last_mut() {
-                last.push_str(".sig");
-            }
-            let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
-            let sig_raw = native_cowfs_read_file(&esp, &sig_refs)
-                .await
-                .map_err(|e| format!("read kernel signature {kpath}.sig: {e:?}"))?;
-            verify_native_esp_kernel(&kernel_raw, &sig_raw, trust)
-                .map_err(|e| format!("verify kernel {kpath}: {e:?}"))?
-        } else {
-            validate_native_esp_kernel(&kernel_raw)
-                .map_err(|e| format!("invalid kernel {kpath}: {e:?}"))?
-        };
-        if let Some(binding) = release_binding {
-            if trust.is_some() && os_image::digest(&kernel_raw) != binding.kernel_descriptor_sha384
             {
-                return Err(format!(
-                    "ESP kernel descriptor {kpath} digest does not match selected release"
-                ));
-            }
-            if kernel.sha384 != binding.client_kernel_sha384 {
-                return Err(format!(
-                    "ESP kernel descriptor {kpath} sha384 does not match selected release"
-                ));
-            }
-            if kernel.initramfs_sha384.as_deref() != Some(binding.initramfs_sha384) {
-                return Err(format!(
-                    "ESP kernel descriptor {kpath} initramfs_sha384 does not match selected release initramfs"
-                ));
-            }
-            if let Some(exp_root) = binding.root_template_sha384 {
-                kernel
-                    .validate_uki_binding(
-                        binding.client_kernel_sha384,
-                        binding.initramfs_sha384,
-                        Some(exp_root),
-                    )
-                    .map_err(|e| format!("ESP kernel descriptor {kpath} UKI binding: {e}"))?;
-            }
-        }
-        let mut initrd_paths: Vec<String> = selected
-            .initrd
-            .iter()
-            .map(|p| abi::boot::resolve_boot_artifact_path(p))
-            .collect();
-        if initrd_paths.is_empty()
-            && let Some(k_initrd) = kernel.initramfs.as_deref()
-        {
-            initrd_paths.push(abi::boot::resolve_boot_artifact_path(k_initrd));
-        }
-        if (trust.is_some() || release_binding.is_some() || kernel.initramfs_sha384.is_some())
-            && initrd_paths.is_empty()
-        {
-            return Err(
-                "selected BLS entry / kernel descriptor missing required initramfs descriptor path"
-                    .to_string(),
-            );
-        }
-        for ipath in &initrd_paths {
-            let irel = ipath
-                .strip_prefix("/boot/")
-                .or_else(|| ipath.strip_prefix('/'))
-                .unwrap_or(ipath.as_str());
-            let iparts: Vec<&str> = irel.split('/').collect();
-            if iparts.is_empty() || iparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
-                return Err(format!("invalid initramfs path {ipath:?}"));
-            }
-            let initrd_raw = native_cowfs_read_file(&esp, &iparts)
-                .await
-                .map_err(|e| format!("read initramfs descriptor {ipath}: {e:?}"))?;
-            let initrd = if let Some(trust) = trust {
-                let mut isig_parts: Vec<String> = iparts.iter().map(|s| (*s).to_string()).collect();
-                if let Some(last) = isig_parts.last_mut() {
-                    last.push_str(".sig");
+                Ok(kdesc) => {
+                    let release_seq = crate::boot_ctl::resolve_candidate_release_seq(
+                        &boot_state,
+                        &qid,
+                        &entry.cmdline(),
+                        kdesc.default_cmdline.as_deref(),
+                        if is_primary {
+                            release_binding.and_then(|b| b.release_seq)
+                        } else {
+                            None
+                        },
+                    );
+                    candidates.push(abi::boot_ctl::BootCandidate {
+                        qualified_id: qid.clone(),
+                        source: entry.source.clone(),
+                        release_seq,
+                        uki_sha384: kdesc.sha384.clone(),
+                        initrd_sha384: kdesc.initramfs_sha384.clone(),
+                        signature_valid: true,
+                    });
+                    verified_kernels.insert(qid, kdesc);
                 }
-                let isig_refs: Vec<&str> = isig_parts.iter().map(String::as_str).collect();
-                let isig_raw = native_cowfs_read_file(&esp, &isig_refs)
-                    .await
-                    .map_err(|e| format!("read initramfs signature {ipath}.sig: {e:?}"))?;
-                verify_native_esp_initramfs(&initrd_raw, &isig_raw, trust)
-                    .map_err(|e| format!("verify initramfs descriptor {ipath}: {e:?}"))?
-            } else {
-                validate_native_esp_initramfs(&initrd_raw)
-                    .map_err(|e| format!("invalid initramfs descriptor {ipath}: {e:?}"))?
-            };
-            if let Some(expected_initrd) = kernel.initramfs_sha384.as_deref() {
-                initrd
-                    .validate_initramfs_binding(expected_initrd)
-                    .map_err(|e| {
-                        format!(
-                            "ESP initramfs descriptor {ipath} does not match kernel descriptor initramfs_sha384: {e}"
-                        )
-                    })?;
-            }
-            if let Some(binding) = release_binding {
-                if trust.is_some() {
-                    let expected_desc_sha =
-                        binding.initramfs_descriptor_sha384.ok_or_else(|| {
-                            "missing release initramfs_descriptor_sha384 binding".to_string()
-                        })?;
-                    if os_image::digest(&initrd_raw) != expected_desc_sha {
-                        return Err(format!(
-                            "ESP initramfs descriptor {ipath} digest does not match selected release initramfs_descriptor_sha384"
-                        ));
+                Err(err) => {
+                    if is_primary {
+                        primary_verify_err = Some(err);
                     }
+                    let release_seq = crate::boot_ctl::resolve_candidate_release_seq(
+                        &boot_state,
+                        &qid,
+                        &entry.cmdline(),
+                        None,
+                        None,
+                    );
+                    candidates.push(abi::boot_ctl::BootCandidate {
+                        qualified_id: qid,
+                        source: entry.source.clone(),
+                        release_seq,
+                        uki_sha384: abi::boot::EMPTY_SHA384.to_string(),
+                        initrd_sha384: None,
+                        signature_valid: false,
+                    });
                 }
-                initrd
-                    .validate_initramfs_binding(binding.initramfs_sha384)
-                    .map_err(|e| {
-                        format!(
-                            "ESP initramfs descriptor {ipath} does not match mounted initramfs image: {e}"
-                        )
-                    })?;
             }
         }
+
+        let selection = match boot_state.begin_attempt_or_fallback(
+            &primary_qid,
+            &candidates,
+            effective_security.min_release_seq,
+            now_sec,
+        ) {
+            Ok(sel) => sel,
+            Err(err) => {
+                // Persist exhausted `Bad` status when primary ran out of tries and no fallback was
+                // eligible so subsequent boots stay consistent.
+                if let Some(dir) = state_dir {
+                    let _ = crate::boot_ctl::save_host_boot_state(dir, &boot_state);
+                }
+                if let Some(orig) = primary_verify_err {
+                    return Err(format!("{orig} ({err})"));
+                }
+                return Err(err.to_string());
+            }
+        };
+
+        let selected = entries_by_qid
+            .remove(&selection.attempt.qualified_id)
+            .ok_or_else(|| {
+                format!(
+                    "selected boot entry '{}' missing from ESP map",
+                    selection.attempt.qualified_id
+                )
+            })?;
+        let kernel = verified_kernels
+            .remove(&selection.attempt.qualified_id)
+            .ok_or_else(|| {
+                format!(
+                    "verified kernel missing for selected entry '{}'",
+                    selection.attempt.qualified_id
+                )
+            })?;
+        let oneshot_used = !selection.fallback_used
+            && (oneshot.as_deref() == Some(selected.id.as_str())
+                || oneshot.as_deref() == Some(selected.qualified_id.as_str()));
 
         // R2-B1 / R2-H6 (#134): Share the exact UKI cmdline authority evaluator with the browser
         // kernel: never let unsigned BLS `options` replace a signed `os.wasm.uki` `default_cmdline`,
@@ -3051,6 +3258,7 @@ async fn resolve_native_stage1_esp_with_policy(
             volatile_mode,
             init_path,
             locked_at_stage: "stage1".to_string(),
+            attempt_id: Some(selection.attempt.attempt_id),
             sysext_selectors,
             confext_selectors,
             homed_signer_pins,
@@ -3081,6 +3289,22 @@ async fn resolve_native_stage1_esp_with_policy(
             }
         }
 
+        // Durably persist per-install boot state and monotonic out-of-`/var` security floor
+        // inside `$STATE` (works identically even when ESP is strictly read-only!).
+        if let Some(dir) = state_dir {
+            crate::boot_ctl::save_host_boot_state(dir, &boot_state)
+                .map_err(|e| format!("persist host boot-state.json: {e}"))?;
+            effective_security =
+                crate::boot_ctl::merge_and_save_host_security_state(dir, &effective_security)
+                    .map_err(|e| format!("persist host security-state.json: {e}"))?;
+        }
+        // Best-effort write-through to local ESP when writable (`EROFS`/`EBUSY` strictly non-fatal).
+        if !esp_ro && !volatile_mode {
+            crate::boot_ctl::try_write_esp_boot_state(&esp, &boot_state, volatile_mode).await;
+            crate::boot_ctl::try_write_esp_security_state(&esp, &effective_security, volatile_mode)
+                .await;
+        }
+
         let active = abi::boot::ActiveBootEntry {
             entry_id: selected.id.clone(),
             source: selected.source.clone(),
@@ -3091,7 +3315,7 @@ async fn resolve_native_stage1_esp_with_policy(
             initrd: selected.initrd.clone(),
             cmdline: cmdline.clone(),
             oneshot_used,
-            fallback_used: false,
+            fallback_used: selection.fallback_used,
             kernel: Some(kernel),
         };
         Ok(ResolvedEspPayload {
@@ -3101,6 +3325,8 @@ async fn resolve_native_stage1_esp_with_policy(
             verified_sidecars,
             verified_homed_keys,
             boot_esp_publisher_pins,
+            boot_state,
+            security_state: effective_security,
         })
     }
     .await;
@@ -3136,6 +3362,8 @@ async fn resolve_native_stage1_esp_with_policy(
                 verified_sidecars: payload.verified_sidecars,
                 verified_homed_keys: payload.verified_homed_keys,
                 boot_esp_publisher_pins: payload.boot_esp_publisher_pins,
+                boot_state: payload.boot_state,
+                security_state: payload.security_state,
             })
         }
         Err(err) => {
@@ -4339,33 +4567,33 @@ impl KernelActor {
                     let volatile_tmpfs = Rc::clone(&volatile_tmpfs);
                     let dev_id = tmpfs_counter.get();
                     tmpfs_counter.set(dev_id + 1);
-                    let uid = cred.identity.id;
-                    let gid = cred.identity.group;
                     Box::pin(async move {
-                        let mut mode = 0o1777u16;
-                        if let Some(opts) = data.as_deref() {
-                            for item in opts.split(',').filter(|s| !s.is_empty()) {
-                                if let Some(m) = item.strip_prefix("mode=")
-                                    && let Ok(parsed) = u16::from_str_radix(m, 8)
-                                {
-                                    mode = parsed & 0o7777;
-                                }
-                            }
-                        }
-                        let mem = Rc::new(MemFs::new(
-                            FsId(format!("tmpfs:{source}:{dev_id}")),
-                            dev_id,
-                            if source == "ephemeral" { 0 } else { uid },
-                            if source == "ephemeral" { 0 } else { gid },
-                            if source == "ephemeral" { 0o755 } else { mode },
-                            Box::new(|| {
-                                let ts = now_timespec();
-                                (ts.sec, ts.nsec)
-                            }),
-                        ));
-                        if source == "ephemeral" {
+                        let mem = if source == "ephemeral" {
+                            let mem = Rc::new(MemFs::new(
+                                FsId(format!("tmpfs:{source}:{dev_id}")),
+                                dev_id,
+                                0,
+                                0,
+                                0o755,
+                                Box::new(|| {
+                                    let ts = now_timespec();
+                                    (ts.sec, ts.nsec)
+                                }),
+                            ));
                             populate_ephemeral_root_tmpfs(&mem, &root_tpl, &blobs).await?;
-                        }
+                            mem
+                        } else {
+                            Rc::new(MemFs::from_mount_options(
+                                FsId(format!("tmpfs:{source}:{dev_id}")),
+                                dev_id,
+                                &cred,
+                                data.as_deref(),
+                                Box::new(|| {
+                                    let ts = now_timespec();
+                                    (ts.sec, ts.nsec)
+                                }),
+                            )?)
+                        };
                         let root = mem.root();
                         // `R2-H10`: Enforce RO ceiling on `--root ephemeral` unless
                         // `systemd.volatile=yes` is explicitly active.
@@ -4769,6 +4997,9 @@ impl KernelActor {
         let mut initial_locked_policy: Option<abi::boot::LockedBootPolicy> = None;
         let mut ext_ctl = crate::ext_ctl::NativeExtController::default();
         let mut homed_ctl = crate::homed_ctl::NativeHomedController::default();
+        let mut boot_ctl = crate::boot_ctl::NativeBootCtlController::new(state_dir.clone());
+        boot_ctl.trusted_anchor = release.trust.clone();
+        boot_ctl.trusted_anchor_raw = release.trust_raw.clone();
         if let Some(trust) = release.trust.as_ref() {
             homed_ctl
                 .signers
@@ -4791,12 +5022,17 @@ impl KernelActor {
                 .initramfs_descriptor_raw
                 .as_deref()
                 .zip(release.initramfs_signature_raw.as_deref());
+            let release_seq = release
+                .release
+                .effective_release_seq()
+                .map_err(|e| format!("invalid release_seq: {e}"))?;
             let release_binding = NativeEspReleaseBinding {
                 kernel_descriptor_sha384: &release.release.kernel_descriptor_sha384,
                 client_kernel_sha384: &release.release.loader.client_kernel_sha384,
                 initramfs_sha384: &release.initramfs_sha384,
                 initramfs_descriptor_sha384: release.initramfs_descriptor_sha384.as_deref(),
                 root_template_sha384: Some(&release.release.root_template),
+                release_seq,
             };
             let NativeResolvedStage1Esp {
                 esp: esp_fs,
@@ -4807,17 +5043,25 @@ impl KernelActor {
                 verified_sidecars,
                 verified_homed_keys,
                 boot_esp_publisher_pins,
-            } = resolve_native_stage1_esp_with_policy(
+                boot_state: resolved_boot_state,
+                security_state: resolved_security_state,
+            } = resolve_native_stage1_esp_with_boot_state(
                 Rc::clone(&head_store),
                 Rc::clone(&pack_store),
                 &boot_profile,
                 Rc::clone(&clock),
                 release.trust.as_ref(),
+                release.trust_raw.as_deref(),
                 signed_kernel,
                 signed_initramfs,
                 Some(release_binding),
+                Some(&state_dir),
             )
             .await?;
+            boot_ctl.boot_state = resolved_boot_state;
+            boot_ctl.security_state = resolved_security_state;
+            boot_ctl.esp_fs = Some(Rc::clone(&esp_fs));
+            boot_ctl.active_boot_entry = Some(active_entry.clone());
             boot_volatile_flag.set(locked_policy.volatile_mode);
             vfs.set_volatile_overlay_allowed(locked_policy.volatile_mode);
 
@@ -4991,10 +5235,49 @@ impl KernelActor {
                     abi::boot::ACTIVE_BOOT_ENTRY_PATH
                 ));
             }
+            if let Some(ref attempt) = boot_ctl.boot_state.active_attempt
+                && let Err(e) = crate::boot_ctl::project_boot_attempt_json(&vfs, attempt).await
+            {
+                let _ = esp_fs.close_clean().await;
+                return Err(format!(
+                    "write {}: {e:?}",
+                    abi::boot_ctl::BOOT_ATTEMPT_RUNTIME_PATH
+                ));
+            }
+            if let Err(e) =
+                crate::boot_ctl::project_security_state_json(&vfs, &boot_ctl.security_state).await
+            {
+                let _ = esp_fs.close_clean().await;
+                return Err(format!(
+                    "write {}: {e:?}",
+                    abi::boot_ctl::SECURITY_STATE_RUNTIME_PATH
+                ));
+            }
+            if let Err(e) = crate::boot_ctl::project_soft_reboot_count(&vfs, 0).await {
+                let _ = esp_fs.close_clean().await;
+                return Err(format!(
+                    "write {}: {e:?}",
+                    abi::boot_ctl::SOFT_REBOOT_COUNT_PATH
+                ));
+            }
             vfs.set_cmdline(effective_cmdline);
             initial_locked_policy = Some(locked_policy);
             *esp_cowfs_cell.borrow_mut() = Some(Rc::clone(&esp_fs));
             cowfs_mounts.borrow_mut().push(esp_fs);
+        } else {
+            boot_ctl.boot_state = crate::boot_ctl::load_host_boot_state(&state_dir)?;
+            let mut sec = crate::boot_ctl::load_host_security_state(&state_dir)?;
+            if let Some(t) = release.trust.as_ref() {
+                sec.merge_monotonic(&crate::boot_ctl::security_state_from_trust(
+                    t,
+                    release.trust_raw.as_deref(),
+                    (clock)().sec,
+                ));
+            }
+            boot_ctl.security_state = sec;
+            let _ =
+                crate::boot_ctl::project_security_state_json(&vfs, &boot_ctl.security_state).await;
+            let _ = crate::boot_ctl::project_soft_reboot_count(&vfs, 0).await;
         }
 
         let pid1_sig = SignalControl::new();
@@ -5059,6 +5342,7 @@ impl KernelActor {
             sysroot_pin_ctx,
             ext: ext_ctl,
             homed: homed_ctl,
+            boot_ctl,
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: false,
             boot_volatile_mode: boot_volatile_flag.get(),
@@ -10629,6 +10913,16 @@ impl KernelActor {
             };
         }
 
+        // Check `/dev/boot-ctl` (`BOOT_IOC_*`, `rdev == "boot-ctl"`, Phase 5 #136).
+        if crate::boot_ctl::NativeBootCtlController::is_boot_ctl_request(request)
+            || stat.rdev.as_deref() == Some(crate::boot_ctl::BOOT_CTL_RDEV)
+        {
+            return match self.handle_boot_ctl_ioctl(pid, kfd, request, arg).await {
+                Ok(v) => ret_ok(v),
+                Err(e) => ret_err(e),
+            };
+        }
+
         // Check `TUN*` ioctls on `/dev/net/tun` (`rdev == "net:tun"`).
         if matches!(
             request,
@@ -10711,7 +11005,12 @@ impl KernelActor {
                 | dm_ioctl::DM_DEV_STATUS
                 | dm_ioctl::DM_LIST_DEVICES
         ) || (stat.rdev.as_deref().is_some_and(is_dm_control_rdev)
-            && request != cowfs_ioctl::COWFS_IOC_MKFS)
+            && !matches!(
+                request,
+                cowfs_ioctl::COWFS_IOC_MKFS
+                    | cowfs_ioctl::COWFS_IOC_REPART_LIST
+                    | cowfs_ioctl::COWFS_IOC_REPART_GROW
+            ))
         {
             struct DmArgGuard(Value);
             impl Drop for DmArgGuard {
@@ -10792,6 +11091,17 @@ impl KernelActor {
                     let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                     ret_ok(val)
                 }
+                Err(e) => ret_err(e),
+            };
+        }
+
+        // Check Phase 5 `COWFS_IOC_REPART_{LIST,GROW}` (`0x5457_0701..=0x5457_0702`).
+        if matches!(
+            request,
+            cowfs_ioctl::COWFS_IOC_REPART_LIST | cowfs_ioctl::COWFS_IOC_REPART_GROW
+        ) {
+            return match self.handle_repart_ioctl(pid, kfd, &stat, request, arg).await {
+                Ok(v) => ret_ok(v),
                 Err(e) => ret_err(e),
             };
         }
@@ -10916,6 +11226,1820 @@ impl KernelActor {
         }
 
         ret_err(Errno::ENOTTY)
+    }
+
+    async fn handle_boot_ctl_ioctl(
+        &mut self,
+        pid: u32,
+        kfd: u32,
+        request: u32,
+        arg: Value,
+    ) -> Result<Value, abi::Error> {
+        crate::boot_ctl::NativeBootCtlController::check_ioctl_gate(&self.vfs, pid, kfd, request)
+            .await?;
+        let volatile_mode = self
+            .locked_boot_policy()
+            .as_ref()
+            .map(|p| p.volatile_mode)
+            .unwrap_or(self.boot_volatile_mode);
+        let now = now_secs();
+        match request {
+            abi::boot_ctl::BOOT_IOC_STATUS => {
+                let resp = self.boot_ctl.handle_status();
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_BLESS => {
+                let locked_attempt = self.locked_boot_policy().and_then(|p| p.attempt_id);
+                let resp = self
+                    .boot_ctl
+                    .handle_bless(&self.vfs, &arg, locked_attempt, volatile_mode, now)
+                    .await?;
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_REGISTER_TRIES => {
+                let resp = self
+                    .boot_ctl
+                    .handle_register_tries(&arg, volatile_mode, now)
+                    .await?;
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_GET_SECURITY_STATE => {
+                let resp = self.boot_ctl.handle_get_security_state();
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_SYNC_SECURITY_STATE => {
+                let (verified_trust, merged_sec) = self
+                    .boot_ctl
+                    .handle_sync_security_state(&self.vfs, &arg, volatile_mode, now)
+                    .await?;
+                if let Some(ref mut rel) = self.release {
+                    rel.trust = Some(verified_trust);
+                    rel.trust_raw = self.boot_ctl.trusted_anchor_raw.clone();
+                }
+                serde_json::to_value(merged_sec).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_FACTORY_RESET => {
+                let resp = self.handle_boot_factory_reset(&arg).await?;
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_SOFT_REBOOT_CHECK => {
+                let resp = self.handle_soft_reboot_check(&arg).await?;
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_SOFT_REBOOT_PREPARE => {
+                let resp = self.handle_soft_reboot_prepare(&arg).await?;
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            abi::boot_ctl::BOOT_IOC_SOFT_REBOOT_EXEC => {
+                let resp = self.handle_soft_reboot_exec().await?;
+                serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
+            }
+            _ => Err(abi::Error::new(Errno::ENOTTY)),
+        }
+    }
+
+    async fn seed_blank_var_dirs_on_vfs(&self) {
+        for (dir, mode) in [
+            ("/var/lib", 0o755u16),
+            ("/var/lib/extensions", 0o755u16),
+            ("/var/lib/confexts", 0o755u16),
+            ("/var/lib/os", 0o755u16),
+            ("/var/lib/os/services", 0o755u16),
+            ("/var/tmp", 0o1777u16),
+            ("/var/log", 0o755u16),
+        ] {
+            let _ = self.vfs.mkdirat(1, StartAnchor::Root, dir, mode).await;
+        }
+    }
+
+    async fn mount_blank_tmpfs_at_var(&self) -> Result<(), abi::Error> {
+        let sys_ns = self.vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let mem = Rc::new(MemFs::new(
+            FsId("tmpfs:var-reset".to_string()),
+            9190,
+            0,
+            0,
+            0o755,
+            Box::new(|| {
+                let ts = now_timespec();
+                (ts.sec, ts.nsec)
+            }),
+        ));
+        let backing = Rc::new(MountBacking::new(
+            mem as Rc<dyn Filesystem>,
+            FsType::TmpFs,
+        ));
+        let _ = self.vfs.mkdirat(1, StartAnchor::Root, "/var", 0o755).await;
+        self.vfs
+            .mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                backing,
+                None,
+                "tmpfs",
+                "/var",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                None,
+            )
+            .await
+            .map_err(abi::Error::from)?;
+        self.seed_blank_var_dirs_on_vfs().await;
+        Ok(())
+    }
+
+    async fn handle_boot_factory_reset(
+        &mut self,
+        arg: &Value,
+    ) -> Result<abi::boot_ctl::BootFactoryResetResp, abi::Error> {
+        let raw = crate::boot_ctl::NativeBootCtlController::decode_ioctl_arg_bytes(arg)?;
+        let req: abi::boot_ctl::BootFactoryResetReq = serde_json::from_slice(&raw).map_err(|e| {
+            abi::Error::because(Errno::EINVAL, format!("invalid BootFactoryResetReq: {e}"))
+        })?;
+        req.validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+
+        if req.scope == abi::boot_ctl::BootFactoryResetScope::LocalAndCloudVar {
+            return Err(abi::Error::because(
+                Errno::EOPNOTSUPP,
+                "local-only os-native runtime does not have a connected cloud /var transport",
+            ));
+        }
+
+        let preserved_min_release_seq = self.boot_ctl.security_state.min_release_seq;
+        let preserved_next_attempt_id = self.boot_ctl.boot_state.next_attempt_id;
+
+        // Best-effort unlink of early-boot PQC host credential keypair on ESP (while strictly
+        // preserving `security-state.json` and `boot-state.json`!).
+        if let Some(ref esp) = self.boot_ctl.esp_fs
+            && !esp.is_read_only()
+            && !self.boot_volatile_mode
+        {
+            let _ = native_cowfs_unlink_file(esp, &["os", "credstore"], "host.mlkem1024.key").await;
+            let _ = native_cowfs_unlink_file(esp, &["os", "credstore"], "host.mlkem1024.pub").await;
+            let _ = esp.commit_tx_group().await;
+        }
+
+        // Identify the active mount at `/var` (if distinct from `/`).
+        let var_mount_info: Option<(vfs::MountId, String, FsType)> = async {
+            let fd = self
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/var",
+                    abi::O_PATH | abi::O_DIRECTORY | abi::O_NOFOLLOW,
+                    0,
+                )
+                .await
+                .ok()?;
+            let mid_opt = self
+                .vfs
+                .get_file(1, fd)
+                .ok()
+                .and_then(|f| f.mount_pin().map(|p| p.id()));
+            let _ = self.vfs.close(1, fd).await;
+            let mid = mid_opt?;
+            let ns = self.vfs.system_namespace();
+            let ns_ref = ns.borrow();
+            if mid == ns_ref.root_mount_id() {
+                return None;
+            }
+            let entry = ns_ref.mounts().get(&mid)?;
+            Some((mid, entry.source.clone(), entry.slot.backing.fstype))
+        }
+        .await;
+
+        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+        let mounted_dm_name = var_mount_info
+            .as_ref()
+            .and_then(|(_, src, _)| vfs::dmcrypt::parse_dm_device_path(src).map(str::to_string))
+            .or_else(|| {
+                dm_reg
+                    .list_devices()
+                    .into_iter()
+                    .find(|st| st.name == "var" || st.label == "var" || st.label == "os-var")
+                    .map(|st| st.name)
+            });
+
+        // Unmount `/var` if it is a separate mountpoint so backing CowFs / dm-crypt guards release.
+        if var_mount_info.is_some() {
+            let _ = self.umount2_and_drain_own_detached(1, "/var", 2).await;
+        }
+
+        let mut re_provisioned_var = false;
+        let mut active_var_vol_id: Option<String> = None;
+
+        if let Some(dm_name) = mounted_dm_name {
+            let dm_status = dm_reg.status(&dm_name).map_err(abi::Error::from)?;
+            // Close & drop any tracked `DmCowFs` backed by this mapper so `DmMountGuard` drops.
+            let mut remaining = Vec::new();
+            let mut to_close = Vec::new();
+            for fs in self.dm_cowfs_mounts.borrow_mut().drain(..) {
+                let vol_matches = fs.volume_id().0 == format!("dm:{dm_name}")
+                    || fs.volume_id().0 == dm_status.uuid
+                    || Rc::strong_count(&fs) == 1;
+                if vol_matches {
+                    to_close.push(fs);
+                } else {
+                    remaining.push(fs);
+                }
+            }
+            *self.dm_cowfs_mounts.borrow_mut() = remaining;
+            for fs in to_close {
+                let _ = fs.close_clean().await;
+            }
+            // Tear down `dm-crypt` mapping (drops `XtsCipher`, zeroizing `VolumeKey`).
+            let root_cred = Cred::root();
+            dm_reg
+                .remove_mapping(&root_cred, &dm_name)
+                .await
+                .map_err(abi::Error::from)?;
+            // Cryptographically shred LUKS2 primary + secondary headers + keyslot areas with CSPRNG + fsync.
+            crate::boot_ctl::crypto_shred_vfs_luks2_backing(
+                &self.vfs,
+                &dm_status.backing_path,
+                dm_status.data_offset,
+            )
+            .await
+            .map_err(abi::Error::from)?;
+            // Re-provision blank writable `/var` mount for live operation until reboot.
+            self.mount_blank_tmpfs_at_var().await?;
+            re_provisioned_var = true;
+        } else if let Some((_, ref src, FsType::Cowfs)) = var_mount_info
+            && let Some(vol_uuid) = src.strip_prefix("volume:")
+        {
+            let root_uuid = self.root_volume_uuid.borrow().clone();
+            if root_uuid.as_deref() == Some(vol_uuid) {
+                // `/var` was mounted from the root volume's `@var` subvolume.
+                let root_cf_opt = self.root_cowfs.borrow().clone();
+                if let Some(root_cf) = root_cf_opt
+                    && !root_cf.is_read_only()
+                {
+                    let _ = root_cf.delete_subvol("@var").await;
+                    root_cf
+                        .create_subvol("@var", 0o755)
+                        .await
+                        .map_err(abi::Error::from)?;
+                    if let Ok(var_view) = root_cf.open_subvol_view("@var") {
+                        for parts in [
+                            &["lib"][..],
+                            &["lib", "extensions"][..],
+                            &["lib", "confexts"][..],
+                            &["lib", "os"][..],
+                            &["lib", "os", "services"][..],
+                            &["tmp"][..],
+                            &["log"][..],
+                        ] {
+                            let leaf_mode = if parts == ["tmp"] { 0o1777 } else { 0o755 };
+                            let _ = ensure_subvol_dir_tree(&var_view, parts, leaf_mode).await;
+                        }
+                        let _ = root_cf.commit_tx_group().await;
+                        let dev = Rc::new(cowfs_volume_device_for_subvol(
+                            Rc::clone(&root_cf),
+                            "@var",
+                        ));
+                        let backing = Rc::new(
+                            MountBacking::new(var_view, FsType::Cowfs)
+                                .with_ceilings(false, false)
+                                .with_volume_device(dev),
+                        );
+                        let sys_ns = self.vfs.system_namespace();
+                        let mut root_cred = Cred::root();
+                        root_cred.umask = 0;
+                        self.vfs
+                            .mount_on_namespace(
+                                &sys_ns,
+                                &root_cred,
+                                backing,
+                                None,
+                                &format!("volume:{vol_uuid}"),
+                                "/var",
+                                MountFlags {
+                                    nosuid: true,
+                                    nodev: true,
+                                    ..MountFlags::default()
+                                },
+                                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                                None,
+                            )
+                            .await
+                            .map_err(abi::Error::from)?;
+                        re_provisioned_var = true;
+                    }
+                }
+            } else {
+                // Dedicated local `os-cowfs` `var` volume: close, delete volume + all snapshots,
+                // re-format blank volume with DPS `role=var`, and remount at `/var`.
+                let mut kept = Vec::new();
+                let mut closed = Vec::new();
+                for fs in self.cowfs_mounts.borrow_mut().drain(..) {
+                    if fs.volume_id().0 == vol_uuid {
+                        closed.push(fs);
+                    } else {
+                        kept.push(fs);
+                    }
+                }
+                *self.cowfs_mounts.borrow_mut() = kept;
+                for fs in closed {
+                    let _ = fs.close_clean().await;
+                }
+                let vid = VolumeId(vol_uuid.to_string());
+                self.head_store
+                    .delete_volume(&vid)
+                    .await
+                    .map_err(abi::Error::from)?;
+                CowFs::format_volume_with_role(
+                    &*self.head_store,
+                    &*self.pack_store,
+                    vid.clone(),
+                    0,
+                    0,
+                    0o755,
+                    (self.clock)(),
+                    Some("var"),
+                    Some("var"),
+                )
+                .await
+                .map_err(abi::Error::from)?;
+                let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+                let new_fs = Rc::new(
+                    CowFs::open(
+                        Rc::clone(&self.head_store),
+                        Rc::clone(&self.pack_store),
+                        vid,
+                        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                        cfg,
+                    )
+                    .await
+                    .map_err(abi::Error::from)?,
+                );
+                let _ = new_fs.set_repart_type("var").await;
+                let _ = new_fs.set_repart_factory_reset(true).await;
+                let _ = new_fs.commit_tx_group().await;
+                let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&new_fs)));
+                let backing = Rc::new(
+                    MountBacking::new(Rc::clone(&new_fs) as Rc<dyn Filesystem>, FsType::Cowfs)
+                        .with_ceilings(false, false)
+                        .with_volume_device(dev),
+                );
+                let sys_ns = self.vfs.system_namespace();
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                self.vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        backing,
+                        None,
+                        &format!("volume:{vol_uuid}"),
+                        "/var",
+                        MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..MountFlags::default()
+                        },
+                        mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                        None,
+                    )
+                    .await
+                    .map_err(abi::Error::from)?;
+                self.cowfs_mounts.borrow_mut().push(new_fs);
+                self.seed_blank_var_dirs_on_vfs().await;
+                active_var_vol_id = Some(vol_uuid.to_string());
+                re_provisioned_var = true;
+            }
+        }
+
+        // Wipe any other unmounted local `os-cowfs` volumes marked `role=var` or
+        // `trusted.repart.factory_reset=yes` (strictly skipping ESP and root!).
+        let root_uuid_snap = self.root_volume_uuid.borrow().clone();
+        if let Ok(vols) = self.head_store.list_volumes().await {
+            for head in vols {
+                let vid_str = head.volume.0.as_str();
+                if vid_str == abi::boot::ESP_VOLUME_ID
+                    || root_uuid_snap.as_deref() == Some(vid_str)
+                    || active_var_vol_id.as_deref() == Some(vid_str)
+                {
+                    continue;
+                }
+                let is_mounted = self
+                    .cowfs_mounts
+                    .borrow()
+                    .iter()
+                    .any(|m| m.volume_id().0 == vid_str);
+                if is_mounted {
+                    continue;
+                }
+                let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+                let should_reset = match CowFs::open(
+                    Rc::clone(&self.head_store),
+                    Rc::clone(&self.pack_store),
+                    head.volume.clone(),
+                    CowFsOpenMode::ReadOnly,
+                    cfg,
+                )
+                .await
+                {
+                    Ok(fs) => {
+                        let role = fs.volume_role().await.ok().flatten();
+                        let fr = fs.repart_factory_reset().await.ok().flatten().unwrap_or(false);
+                        let _ = fs.abort_close().await;
+                        (fr || role.as_deref() == Some("var")).then_some(role)
+                    }
+                    Err(_) => None,
+                };
+                if let Some(role) = should_reset
+                    && self.head_store.delete_volume(&head.volume).await.is_ok()
+                {
+                    let _ = CowFs::format_volume_with_role(
+                        &*self.head_store,
+                        &*self.pack_store,
+                        head.volume.clone(),
+                        0,
+                        0,
+                        0o755,
+                        (self.clock)(),
+                        role.as_deref(),
+                        role.as_deref(),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if !re_provisioned_var {
+            self.mount_blank_tmpfs_at_var().await?;
+        }
+
+        // Security state and `boot_state.next_attempt_id` MUST remain untouched outside `/var`!
+        let _ = crate::boot_ctl::project_security_state_json(
+            &self.vfs,
+            &self.boot_ctl.security_state,
+        )
+        .await;
+        if req.reboot {
+            self.boot_ctl.factory_reset_pending = true;
+            let _ = crate::boot_ctl::write_factory_reset_reboot_marker(&self.vfs).await;
+        }
+
+        Ok(abi::boot_ctl::BootFactoryResetResp {
+            scope: req.scope,
+            local_var_shredded: true,
+            cloud_var_purged: false,
+            purged_cloud_wraps: 0,
+            purged_cloud_snapshots: 0,
+            security_state_preserved: true,
+            preserved_min_release_seq,
+            preserved_next_attempt_id,
+            reboot_armed: req.reboot,
+        })
+    }
+
+    fn effective_trust_for_boot_ctl(&self) -> Option<os_image::Trust> {
+        let base = self
+            .boot_ctl
+            .trusted_anchor
+            .as_ref()
+            .or_else(|| self.release.as_ref().and_then(|r| r.trust.as_ref()))?;
+        Some(crate::boot_ctl::apply_security_state_to_trust(
+            base,
+            &self.boot_ctl.security_state,
+        ))
+    }
+
+    async fn is_nextroot_distinct_mountpoint(&self, nextroot_path: &str) -> Result<bool, abi::Error> {
+        let nr_st = self
+            .vfs
+            .statat(1, StartAnchor::Root, nextroot_path, false)
+            .await
+            .map_err(abi::Error::from)?;
+        if !nr_st.is_dir() {
+            return Err(abi::Error::new(Errno::ENOTDIR));
+        }
+        let run_st = self
+            .vfs
+            .statat(1, StartAnchor::Root, "/run", false)
+            .await
+            .map_err(abi::Error::from)?;
+        Ok(nr_st.dev != run_st.dev)
+    }
+
+    async fn inspect_bls_soft_reboot_candidate(
+        &self,
+        qid: &str,
+        active_policy: &abi::boot::LockedBootPolicy,
+    ) -> Result<
+        (
+            abi::boot::BlsEntry,
+            abi::boot::WasmKernelDescriptor,
+            Option<u64>,
+            bool,
+            bool,
+        ),
+        abi::Error,
+    > {
+        let (source, entry_id) = abi::boot::parse_qualified_bls_id(qid)
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        if source != abi::boot::BlsEntrySource::Local {
+            return Err(abi::Error::because(
+                Errno::ENOENT,
+                format!("unsupported non-local BLS source in '{qid}'"),
+            ));
+        }
+        let esp = self
+            .boot_ctl
+            .esp_fs
+            .as_ref()
+            .ok_or_else(|| abi::Error::because(Errno::ENOENT, "ESP not mounted"))?;
+        let raw = native_cowfs_read_file(esp, &["loader", "entries", &entry_id])
+            .await
+            .map_err(abi::Error::from)?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| abi::Error::because(Errno::EINVAL, "BLS entry is not valid UTF-8"))?;
+        let entry = abi::boot::parse_bls_entry_with_source(source, &entry_id, text)
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        let eff_trust = self.effective_trust_for_boot_ctl();
+        let kdesc = verify_native_esp_entry_kernel_and_initrds(
+            esp,
+            &entry,
+            eff_trust.as_ref(),
+            None,
+            false,
+        )
+        .await
+        .map_err(|e| abi::Error::because(Errno::EACCES, e))?;
+        let release_seq = crate::boot_ctl::resolve_candidate_release_seq(
+            &self.boot_ctl.boot_state,
+            qid,
+            &entry.cmdline(),
+            kdesc.default_cmdline.as_deref(),
+            None,
+        );
+        let (kernel_match, initrd_match) = active_policy.matches_kernel_descriptor(&kdesc);
+        Ok((entry, kdesc, release_seq, kernel_match, initrd_match))
+    }
+
+    async fn handle_soft_reboot_check(
+        &self,
+        arg: &Value,
+    ) -> Result<abi::boot_ctl::BootSoftRebootCheckResp, abi::Error> {
+        let raw = crate::boot_ctl::NativeBootCtlController::decode_ioctl_arg_bytes(arg)?;
+        let req: abi::boot_ctl::BootSoftRebootCheckReq = serde_json::from_slice(&raw)
+            .map_err(|e| {
+                abi::Error::because(Errno::EINVAL, format!("invalid BootSoftRebootCheckReq: {e}"))
+            })?;
+        req.validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        let active_policy = self.locked_boot_policy().ok_or_else(|| {
+            abi::Error::because(Errno::EINVAL, "no active locked boot policy for soft-reboot")
+        })?;
+
+        if let Some(ref qid) = req.target_qualified_id {
+            let (_entry, _kdesc, release_seq, kernel_match, initrd_match) =
+                match self.inspect_bls_soft_reboot_candidate(qid, &active_policy).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                            eligible: false,
+                            kernel_match: false,
+                            initrd_match: false,
+                            target_qualified_id: Some(qid.clone()),
+                            reason: Some(e.to_string()),
+                        });
+                    }
+                };
+            if !kernel_match || !initrd_match {
+                return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                    eligible: false,
+                    kernel_match,
+                    initrd_match,
+                    target_qualified_id: Some(qid.clone()),
+                    reason: Some(
+                        "kernel or initrd SHA-384 digest mismatch; full reboot required (EXDEV)"
+                            .into(),
+                    ),
+                });
+            }
+            if !self.boot_ctl.security_state.allows_release_seq(release_seq) {
+                return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                    eligible: false,
+                    kernel_match,
+                    initrd_match,
+                    target_qualified_id: Some(qid.clone()),
+                    reason: Some(format!(
+                        "candidate release_seq {:?} is below min_release_seq {}",
+                        release_seq, self.boot_ctl.security_state.min_release_seq
+                    )),
+                });
+            }
+            return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                eligible: true,
+                kernel_match: true,
+                initrd_match: true,
+                target_qualified_id: Some(qid.clone()),
+                reason: None,
+            });
+        }
+
+        // Check pre-staged `/run/nextroot` (or already prepared plan).
+        let nextroot = abi::boot_ctl::SOFT_REBOOT_NEXTROOT_PATH;
+        if let Some(ref plan) = self.boot_ctl.soft_reboot_plan
+            && self
+                .is_nextroot_distinct_mountpoint(&plan.nextroot_path)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                eligible: true,
+                kernel_match: true,
+                initrd_match: true,
+                target_qualified_id: Some(plan.target_qualified_id.clone()),
+                reason: None,
+            });
+        }
+
+        match self.is_nextroot_distinct_mountpoint(nextroot).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                    eligible: false,
+                    kernel_match: false,
+                    initrd_match: false,
+                    target_qualified_id: Some(active_policy.qualified_id.clone()),
+                    reason: Some(format!("{nextroot} is not a distinct mountpoint")),
+                });
+            }
+            Err(e) => {
+                return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                    eligible: false,
+                    kernel_match: false,
+                    initrd_match: false,
+                    target_qualified_id: Some(active_policy.qualified_id.clone()),
+                    reason: Some(format!("{nextroot} unavailable: {e}")),
+                });
+            }
+        }
+
+        if let Some((kdesc, raw_k, sig_k)) =
+            crate::boot_ctl::read_staged_nextroot_kernel_descriptor(&self.vfs, nextroot).await?
+        {
+            if let Some(ref trust) = self.effective_trust_for_boot_ctl() {
+                let Some(sig) = sig_k.as_deref() else {
+                    return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                        eligible: false,
+                        kernel_match: false,
+                        initrd_match: false,
+                        target_qualified_id: Some(active_policy.qualified_id.clone()),
+                        reason: Some("staged kernel descriptor missing dual signature".into()),
+                    });
+                };
+                if verify_native_esp_kernel(&raw_k, sig, trust).is_err() {
+                    return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                        eligible: false,
+                        kernel_match: false,
+                        initrd_match: false,
+                        target_qualified_id: Some(active_policy.qualified_id.clone()),
+                        reason: Some("staged kernel descriptor signature verification failed".into()),
+                    });
+                }
+            }
+            let (kernel_match, initrd_match) = active_policy.matches_kernel_descriptor(&kdesc);
+            if !kernel_match || !initrd_match {
+                return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                    eligible: false,
+                    kernel_match,
+                    initrd_match,
+                    target_qualified_id: Some(active_policy.qualified_id.clone()),
+                    reason: Some(
+                        "staged /run/nextroot kernel or initrd digest mismatch; full reboot required (EXDEV)"
+                            .into(),
+                    ),
+                });
+            }
+        }
+
+        if let Err(e) =
+            crate::boot_ctl::validate_staged_nextroot_init(&self.vfs, nextroot, &active_policy.init_path)
+                .await
+        {
+            return Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+                eligible: false,
+                kernel_match: true,
+                initrd_match: true,
+                target_qualified_id: Some(active_policy.qualified_id.clone()),
+                reason: Some(e.to_string()),
+            });
+        }
+
+        Ok(abi::boot_ctl::BootSoftRebootCheckResp {
+            eligible: true,
+            kernel_match: true,
+            initrd_match: true,
+            target_qualified_id: Some(active_policy.qualified_id),
+            reason: None,
+        })
+    }
+
+    async fn prepare_existing_nextroot_plan(
+        &mut self,
+    ) -> Result<crate::boot_ctl::NativeSoftRebootPlan, abi::Error> {
+        let active_policy = self.locked_boot_policy().ok_or_else(|| {
+            abi::Error::because(Errno::EINVAL, "no active locked boot policy for soft-reboot")
+        })?;
+        let nextroot = abi::boot_ctl::SOFT_REBOOT_NEXTROOT_PATH;
+        if !self.is_nextroot_distinct_mountpoint(nextroot).await? {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!("{nextroot} must be a distinct mounted rootfs"),
+            ));
+        }
+        if let Some((kdesc, raw_k, sig_k)) =
+            crate::boot_ctl::read_staged_nextroot_kernel_descriptor(&self.vfs, nextroot).await?
+        {
+            if let Some(ref trust) = self.effective_trust_for_boot_ctl() {
+                let sig = sig_k.as_deref().ok_or_else(|| {
+                    abi::Error::because(
+                        Errno::EACCES,
+                        "staged /run/nextroot kernel descriptor missing dual signature",
+                    )
+                })?;
+                verify_native_esp_kernel(&raw_k, sig, trust).map_err(|e| {
+                    abi::Error::because(
+                        Errno::EACCES,
+                        format!("staged /run/nextroot kernel signature verification failed: {e:?}"),
+                    )
+                })?;
+            }
+            active_policy
+                .check_soft_reboot_kernel_compat(&kdesc.sha384, kdesc.initramfs_sha384.as_deref())
+                .map_err(|e| abi::Error::because(Errno::EXDEV, e))?;
+        }
+
+        let init_path = active_policy.init_path.clone();
+        let init_sha384 =
+            crate::boot_ctl::validate_staged_nextroot_init(&self.vfs, nextroot, &init_path).await?;
+        let release_seq = self
+            .boot_ctl
+            .boot_state
+            .active_attempt
+            .as_ref()
+            .and_then(|a| a.release_seq);
+        if !self.boot_ctl.security_state.allows_release_seq(release_seq) {
+            return Err(abi::Error::because(
+                Errno::EACCES,
+                format!(
+                    "soft-reboot target release_seq {:?} is below min_release_seq {}",
+                    release_seq, self.boot_ctl.security_state.min_release_seq
+                ),
+            ));
+        }
+
+        let candidate = crate::boot_ctl::candidate_from_active_policy(
+            &active_policy,
+            active_policy.qualified_id.clone(),
+            active_policy.source.clone(),
+            release_seq,
+        );
+        // Do NOT mutate `$STATE/boot-state.json` during PREPARE; keep the staged plan purely in
+        // memory and commit `record_soft_reboot_attempt` strictly at `BOOT_IOC_SOFT_REBOOT_EXEC`.
+        let attempt_id = self
+            .boot_ctl
+            .preview_soft_reboot_attempt_id(&candidate)?;
+
+        let mut new_policy = active_policy.clone();
+        new_policy.attempt_id = Some(attempt_id);
+        new_policy.locked_at_stage = "soft-reboot".to_string();
+        new_policy
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+
+        let new_active_entry = self.boot_ctl.active_boot_entry.clone().unwrap_or_else(|| {
+            abi::boot::ActiveBootEntry {
+                entry_id: new_policy.entry_id.clone(),
+                source: new_policy.source.clone(),
+                qualified_id: new_policy.qualified_id.clone(),
+                title: "OS Soft-Reboot".to_string(),
+                version: "3.0.0-os".to_string(),
+                linux: abi::boot::BOOT_DEFAULT_KERNEL_PATH.to_string(),
+                initrd: Vec::new(),
+                cmdline: new_policy.effective_cmdline.clone(),
+                oneshot_used: false,
+                fallback_used: false,
+                kernel: None,
+            }
+        });
+
+        Ok(crate::boot_ctl::NativeSoftRebootPlan {
+            nextroot_path: nextroot.to_string(),
+            target_qualified_id: new_policy.qualified_id.clone(),
+            candidate,
+            attempt_id,
+            init_path,
+            init_sha384: Some(init_sha384),
+            new_policy,
+            new_active_entry,
+            staged_cowfs: None,
+            staged_volume_uuid: None,
+        })
+    }
+
+    async fn handle_soft_reboot_prepare(
+        &mut self,
+        arg: &Value,
+    ) -> Result<abi::boot_ctl::BootSoftRebootPrepareResp, abi::Error> {
+        let raw = crate::boot_ctl::NativeBootCtlController::decode_ioctl_arg_bytes(arg)?;
+        let req: abi::boot_ctl::BootSoftRebootPrepareReq = serde_json::from_slice(&raw)
+            .map_err(|e| {
+                abi::Error::because(
+                    Errno::EINVAL,
+                    format!("invalid BootSoftRebootPrepareReq: {e}"),
+                )
+            })?;
+        req.validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+
+        let active_policy = self.locked_boot_policy().ok_or_else(|| {
+            abi::Error::because(Errno::EINVAL, "no active locked boot policy for soft-reboot")
+        })?;
+
+        if let Some(ref qid) = req.target_qualified_id {
+            let (entry, kdesc, release_seq, kernel_match, initrd_match) = self
+                .inspect_bls_soft_reboot_candidate(qid, &active_policy)
+                .await?;
+            if !kernel_match || !initrd_match {
+                return Err(abi::Error::because(
+                    Errno::EXDEV,
+                    "kernel or initrd SHA-384 digest mismatch; full reboot required",
+                ));
+            }
+            if !self.boot_ctl.security_state.allows_release_seq(release_seq) {
+                return Err(abi::Error::because(
+                    Errno::EACCES,
+                    format!(
+                        "candidate '{qid}' release_seq {:?} is below min_release_seq {}",
+                        release_seq, self.boot_ctl.security_state.min_release_seq
+                    ),
+                ));
+            }
+
+            abi::boot::check_uki_requested_root_conflict(&entry, &kdesc, None, false)
+                .map_err(|e| abi::Error::because(Errno::EPERM, e))?;
+            let cmdline =
+                abi::boot::resolve_effective_cmdline_with_kernel(&entry, Some(&kdesc), None)
+                    .map_err(|e| abi::Error::because(Errno::EPERM, e))?;
+            abi::boot::verify_uki_cmdline_authority(&kdesc, &cmdline)
+                .map_err(|e| abi::Error::because(Errno::EPERM, e))?;
+            let root_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
+                .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+            let volatile_mode = abi::boot::parse_systemd_volatile(&cmdline)
+                .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+            let init_path = abi::boot::parse_init_from_cmdline(&cmdline);
+            let sysext_selectors: Vec<String> =
+                abi::boot::parse_ext_selectors(&cmdline, "os.sysext")
+                    .map_err(|e| abi::Error::because(Errno::EINVAL, e))?
+                    .into_iter()
+                    .map(|s| s.to_token())
+                    .collect();
+            let confext_selectors: Vec<String> =
+                abi::boot::parse_ext_selectors(&cmdline, "os.confext")
+                    .map_err(|e| abi::Error::because(Errno::EINVAL, e))?
+                    .into_iter()
+                    .map(|s| s.to_token())
+                    .collect();
+
+            let nextroot = abi::boot_ctl::SOFT_REBOOT_NEXTROOT_PATH;
+            let _ = self.vfs.mkdirat(1, StartAnchor::Root, nextroot, 0o755).await;
+            if self
+                .is_nextroot_distinct_mountpoint(nextroot)
+                .await
+                .unwrap_or(false)
+            {
+                let _ = self.vfs.umount2(1, nextroot, 2).await;
+            }
+
+            let sys_ns = self.vfs.system_namespace();
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let mut staged_cowfs: Option<NativeCowFs> = None;
+            let mut staged_volume_uuid: Option<String> = None;
+
+            match &root_target {
+                abi::boot::RootTarget::CowfsLocal { volume_uuid, .. } => {
+                    let resolved_uuid = match volume_uuid.as_deref() {
+                        None | Some("auto") => self
+                            .root_volume_uuid
+                            .borrow()
+                            .clone()
+                            .ok_or_else(|| abi::Error::new(Errno::ENOENT))?,
+                        Some(explicit) => explicit.to_string(),
+                    };
+                    let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+                    let cf = Rc::new(
+                        CowFs::open(
+                            Rc::clone(&self.head_store),
+                            Rc::clone(&self.pack_store),
+                            VolumeId(resolved_uuid.clone()),
+                            CowFsOpenMode::ReadOnly,
+                            cfg,
+                        )
+                        .await
+                        .map_err(abi::Error::from)?,
+                    );
+                    if let Some(pin) = resolve_native_uki_cowtree_root_pin(
+                        kdesc.expected_root_sha384.as_deref(),
+                        kdesc.expected_root_kind.as_deref(),
+                        self.release
+                            .as_ref()
+                            .map(|r| r.release.root_template.as_str()),
+                    )
+                    .map_err(|e| abi::Error::because(Errno::EACCES, e))?
+                    {
+                        verify_native_cowfs_root_pin(&cf.current_head().root, Some(pin))
+                            .map_err(abi::Error::from)?;
+                    }
+                    let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&cf)));
+                    let backing = Rc::new(
+                        MountBacking::new(Rc::clone(&cf) as Rc<dyn Filesystem>, FsType::Cowfs)
+                            .with_ceilings(true, false)
+                            .with_volume_device(dev),
+                    );
+                    self.vfs
+                        .mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            backing,
+                            None,
+                            &format!("volume:{resolved_uuid}"),
+                            nextroot,
+                            MountFlags {
+                                rdonly: true,
+                                nodev: true,
+                                ..MountFlags::default()
+                            },
+                            mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+                            None,
+                        )
+                        .await
+                        .map_err(abi::Error::from)?;
+                    staged_cowfs = Some(cf);
+                    staged_volume_uuid = Some(resolved_uuid);
+                }
+                abi::boot::RootTarget::Ephemeral => {
+                    let rel = self.release.as_ref().ok_or_else(|| {
+                        abi::Error::because(Errno::ENOENT, "release bundle required for ephemeral nextroot")
+                    })?;
+                    let mem = Rc::new(MemFs::new(
+                        FsId("tmpfs:soft-reboot-nextroot".to_string()),
+                        9195,
+                        0,
+                        0,
+                        0o755,
+                        Box::new(|| {
+                            let ts = now_timespec();
+                            (ts.sec, ts.nsec)
+                        }),
+                    ));
+                    populate_ephemeral_root_tmpfs(&mem, &rel.root_template, &rel.blobs)
+                        .await
+                        .map_err(abi::Error::from)?;
+                    let backing = Rc::new(
+                        MountBacking::new(mem as Rc<dyn Filesystem>, FsType::TmpFs)
+                            .with_ceilings(true, false),
+                    );
+                    self.vfs
+                        .mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            backing,
+                            None,
+                            "ephemeral",
+                            nextroot,
+                            MountFlags {
+                                rdonly: true,
+                                nodev: true,
+                                ..MountFlags::default()
+                            },
+                            mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+                            None,
+                        )
+                        .await
+                        .map_err(abi::Error::from)?;
+                }
+                other => {
+                    return Err(abi::Error::because(
+                        Errno::EOPNOTSUPP,
+                        format!("unsupported soft-reboot root target {other:?} on os-native"),
+                    ));
+                }
+            }
+
+            // Best-effort ensure standard preserve-mount directories exist inside `/run/nextroot`
+            // when the staged root is writable (ignored on immutable RO roots).
+            for stub in crate::boot_ctl::SOFT_REBOOT_PRESERVE_MOUNTS {
+                let target_dir = format!("{nextroot}{stub}");
+                let _ = self
+                    .vfs
+                    .mkdirat(1, StartAnchor::Root, &target_dir, 0o755)
+                    .await;
+            }
+            let _ = self
+                .vfs
+                .mkdirat(1, StartAnchor::Root, &format!("{nextroot}/usr"), 0o755)
+                .await;
+
+            // Stage immutable `/usr` inside `/run/nextroot/usr` if init isn't already present there.
+            let next_init_full = format!("{nextroot}{init_path}");
+            if self
+                .vfs
+                .statat(1, StartAnchor::Root, &next_init_full, true)
+                .await
+                .is_err()
+                && let Some(ref rel) = self.release
+            {
+                let entries = compose_system_image_entries(&rel.base, &rel.extensions)
+                    .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+                let img_fs = ImageFs::new(
+                    FsId("image:soft-reboot-usr".to_string()),
+                    true,
+                    (self.clock)(),
+                    entries,
+                    rel.blobs.clone(),
+                )
+                .map_err(abi::Error::from)?;
+                if let Some(usr_root) = img_fs.handle_at("/usr") {
+                    let usr_backing = Rc::new(
+                        MountBacking::new(Rc::new(img_fs) as Rc<dyn Filesystem>, FsType::Image)
+                            .with_ceilings(true, false),
+                    );
+                    self.vfs
+                        .mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            usr_backing,
+                            Some((usr_root, "/usr".to_string())),
+                            "release-v2",
+                            &format!("{nextroot}/usr"),
+                            MountFlags {
+                                rdonly: true,
+                                nodev: true,
+                                ..MountFlags::default()
+                            },
+                            mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+                            None,
+                        )
+                        .await
+                        .map_err(abi::Error::from)?;
+                }
+            }
+
+            let init_sha384 = match crate::boot_ctl::validate_staged_nextroot_init(
+                &self.vfs, nextroot, &init_path,
+            )
+            .await
+            {
+                Ok(sha) => sha,
+                Err(e) => {
+                    let _ = self.vfs.umount2(1, nextroot, 2).await;
+                    if let Some(cf) = staged_cowfs {
+                        let _ = cf.close_clean().await;
+                    }
+                    return Err(e);
+                }
+            };
+
+            let candidate = abi::boot_ctl::BootCandidate {
+                qualified_id: qid.clone(),
+                source: entry.source.clone(),
+                release_seq,
+                uki_sha384: kdesc.sha384.clone(),
+                initrd_sha384: kdesc.initramfs_sha384.clone(),
+                signature_valid: true,
+            };
+            // Do NOT mutate `$STATE/boot-state.json` during PREPARE; keep the staged plan purely
+            // in memory and commit `record_soft_reboot_attempt` strictly at cutover (`EXEC`).
+            let attempt_id = self
+                .boot_ctl
+                .preview_soft_reboot_attempt_id(&candidate)?;
+
+            let new_policy = abi::boot::LockedBootPolicy {
+                version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: qid.clone(),
+                source: entry.source.clone(),
+                entry_id: entry.id.clone(),
+                uki_sha384: kdesc.sha384.clone(),
+                initrd_sha384: kdesc.initramfs_sha384.clone(),
+                default_cmdline: kdesc.default_cmdline.clone(),
+                expected_root_sha384: kdesc.expected_root_sha384.clone(),
+                extra_sidecars: active_policy.extra_sidecars.clone(),
+                effective_cmdline: cmdline.clone(),
+                root_target,
+                volatile_mode,
+                init_path: init_path.clone(),
+                locked_at_stage: "soft-reboot".to_string(),
+                attempt_id: Some(attempt_id),
+                sysext_selectors,
+                confext_selectors,
+                homed_signer_pins: active_policy.homed_signer_pins.clone(),
+            };
+            new_policy
+                .validate()
+                .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+
+            let new_active_entry = abi::boot::ActiveBootEntry {
+                entry_id: entry.id.clone(),
+                source: entry.source.clone(),
+                qualified_id: qid.clone(),
+                title: entry.title.clone(),
+                version: entry
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| "3.0.0-os".to_string()),
+                linux: entry.kernel_path(),
+                initrd: entry.initrd.clone(),
+                cmdline,
+                oneshot_used: false,
+                fallback_used: false,
+                kernel: Some(kdesc),
+            };
+
+            let resp = abi::boot_ctl::BootSoftRebootPrepareResp {
+                prepared: true,
+                nextroot_path: nextroot.to_string(),
+                target_qualified_id: qid.clone(),
+                attempt_id,
+                init_path: init_path.clone(),
+            };
+            self.boot_ctl.soft_reboot_plan = Some(crate::boot_ctl::NativeSoftRebootPlan {
+                nextroot_path: nextroot.to_string(),
+                target_qualified_id: qid.clone(),
+                candidate,
+                attempt_id,
+                init_path,
+                init_sha384: Some(init_sha384),
+                new_policy,
+                new_active_entry,
+                staged_cowfs,
+                staged_volume_uuid,
+            });
+            return Ok(resp);
+        }
+
+        // `use_existing_nextroot == true` with `target_qualified_id == None`:
+        // Idempotently reuse an already-prepared plan if `/run/nextroot` is still mounted.
+        if let Some(ref plan) = self.boot_ctl.soft_reboot_plan
+            && self
+                .is_nextroot_distinct_mountpoint(&plan.nextroot_path)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(abi::boot_ctl::BootSoftRebootPrepareResp {
+                prepared: true,
+                nextroot_path: plan.nextroot_path.clone(),
+                target_qualified_id: plan.target_qualified_id.clone(),
+                attempt_id: plan.attempt_id,
+                init_path: plan.init_path.clone(),
+            });
+        }
+
+        let plan = self.prepare_existing_nextroot_plan().await?;
+        let resp = abi::boot_ctl::BootSoftRebootPrepareResp {
+            prepared: true,
+            nextroot_path: plan.nextroot_path.clone(),
+            target_qualified_id: plan.target_qualified_id.clone(),
+            attempt_id: plan.attempt_id,
+            init_path: plan.init_path.clone(),
+        };
+        self.boot_ctl.soft_reboot_plan = Some(plan);
+        Ok(resp)
+    }
+
+    async fn handle_soft_reboot_exec(
+        &mut self,
+    ) -> Result<abi::boot_ctl::BootSoftRebootExecResp, abi::Error> {
+        let mut plan = match self.boot_ctl.soft_reboot_plan.take() {
+            Some(p) => p,
+            None => self.prepare_existing_nextroot_plan().await?,
+        };
+
+        // Defense-in-depth: re-verify kernel/initrd compatibility and mounted `/run/nextroot`
+        // before terminating stray processes or mutating `$STATE/boot-state.json`.
+        if let Some(prev) = self.locked_boot_policy() {
+            prev.check_soft_reboot_kernel_compat(
+                plan.new_policy.uki_sha384(),
+                plan.new_policy.initrd_sha384(),
+            )
+            .map_err(|e| abi::Error::because(Errno::EXDEV, e))?;
+        }
+        if !self
+            .is_nextroot_distinct_mountpoint(&plan.nextroot_path)
+            .await?
+        {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!("{} must remain a distinct mounted rootfs", plan.nextroot_path),
+            ));
+        }
+
+        // 1. Kill and reap ALL stray processes (`pid != 1`).
+        let mut other_pids: Vec<u32> = self
+            .proc_table
+            .borrow()
+            .all_pids()
+            .into_iter()
+            .filter(|&p| p != 1)
+            .collect();
+        other_pids.sort_unstable_by(|a, b| b.cmp(a));
+        for &p in &other_pids {
+            if let Some(ctrl) = self.sig_ctrls.remove(&p) {
+                ctrl.deliver(abi::SIGKILL);
+            }
+            let _ = self.vfs.exit_process(p).await;
+            self.socks.release_process(p);
+            self.exportd_pids.remove(&p);
+            self.init_pids.remove(&p);
+            self.kubelet_pids.remove(&p);
+            self.netd_pids.remove(&p);
+            self.verified_gui_images.remove(&p);
+            self.gui_unit_images.remove(&p);
+            let _ = self.proc_table.borrow_mut().exit(
+                HOST_LABEL,
+                p,
+                128 + i32::from(abi::SIGKILL),
+                Some(abi::SIGKILL),
+                now_secs(),
+            );
+        }
+        {
+            let mut tbl = self.proc_table.borrow_mut();
+            for &p in &other_pids {
+                let _ = tbl.waitpid(HOST_LABEL, 1, p as i32, 1);
+                let _ = tbl.reap_init_child(HOST_LABEL, &Identity::root(), p);
+            }
+        }
+        self.wake.notify();
+
+        // 2. Retire all non-system mount namespaces.
+        let _ = self.vfs.retire_non_system_namespaces();
+
+        // 3. Close all non-stdio FDs on PID 1 (`kfd > 2`) and flush ReleaseQueue.
+        self.vfs
+            .close_non_stdio_fds(1)
+            .await
+            .map_err(abi::Error::from)?;
+        self.rights_side_table.clear();
+        self.socks.release_process(1);
+
+        // 4. Revoke all runtime credentials, sudo caches, homed active bindings, and
+        //    `/run/credentials/*` mounts, and reset `/run/os/boot-healthy`.
+        self.homed_sudo_timestamps.clear();
+        self.accounts = LocalAccountStore::new();
+        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+        self.homed
+            .deactivate_all_for_soft_reboot(&self.vfs, &dm_reg)
+            .await;
+
+        if let Ok(entries) = self
+            .vfs
+            .readdir(1, StartAnchor::Root, "/run/credentials")
+            .await
+        {
+            for de in entries {
+                if de.name == "." || de.name == ".." {
+                    continue;
+                }
+                let unit_dir = format!("/run/credentials/{}", de.name);
+                let _ = self.vfs.umount2(1, &unit_dir, 2 /* MNT_DETACH */).await;
+                if self
+                    .vfs
+                    .unlinkat(1, StartAnchor::Root, &unit_dir, true)
+                    .await
+                    .is_err()
+                {
+                    let _ = self
+                        .vfs
+                        .unlinkat(1, StartAnchor::Root, &unit_dir, false)
+                        .await;
+                }
+            }
+        }
+        let _ = self
+            .vfs
+            .unlinkat(1, StartAnchor::Root, BOOT_HEALTHY_PATH, false)
+            .await;
+
+        // 5. Clear old root/overlay bookkeeping and execute cycle-free atomic VFS root pivot!
+        self.ext.overlay_mounts.clear();
+        self.ext.base_usr = None;
+        self.ext.base_opt = None;
+        self.ext.base_etc = None;
+        self.ext.host_os_release = None;
+        self.ext.active_sysext.clear();
+        self.ext.active_confext.clear();
+        self.ext.sysext_merged = false;
+        self.ext.confext_merged = false;
+        self.ext.stage2_auto_merge_done = false;
+        self.stage2_amutable_applied = false;
+
+        self.vfs
+            .soft_reboot_move(&plan.nextroot_path, crate::boot_ctl::SOFT_REBOOT_PRESERVE_MOUNTS)
+            .await
+            .map_err(abi::Error::from)?;
+
+        if let Some(cf) = plan.staged_cowfs {
+            *self.root_cowfs.borrow_mut() = Some(Rc::clone(&cf));
+            self.cowfs_mounts.borrow_mut().push(cf);
+            if plan.staged_volume_uuid.is_some() {
+                *self.root_volume_uuid.borrow_mut() = plan.staged_volume_uuid.clone();
+            }
+        }
+        let _ = self.ext.ensure_base_layers_captured(&self.vfs).await;
+        let _ = self.ext.load_immutable_host_os_release().await;
+        if let Some(ref base_etc) = self.ext.base_etc {
+            let _ = self.homed.load_base_etc_homed_keys(base_etc).await;
+        }
+
+        // 6. Commit the new soft-reboot attempt into `$STATE/boot-state.json` strictly at cutover,
+        //    replace LockedBootPolicy, increment soft-reboot counter, rewrite `/run/os/*` and
+        //    `/proc/cmdline`, and return re-exec plan for in-place PID 1 respawn!
+        let committed_attempt = self
+            .boot_ctl
+            .record_soft_reboot_attempt(
+                &plan.candidate,
+                plan.new_policy.volatile_mode,
+                now_secs(),
+            )
+            .await?;
+        plan.attempt_id = committed_attempt.attempt_id;
+        plan.new_policy.attempt_id = Some(committed_attempt.attempt_id);
+        plan.new_policy
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        self.replace_boot_policy_for_soft_reboot(plan.new_policy.clone())?;
+        self.vfs.set_cmdline(plan.new_policy.effective_cmdline.clone());
+        self.boot_volatile_mode = plan.new_policy.volatile_mode;
+        self.vfs
+            .set_volatile_overlay_allowed(plan.new_policy.volatile_mode);
+        self.boot_ctl.soft_reboot_count = self.boot_ctl.soft_reboot_count.saturating_add(1);
+        self.boot_ctl.active_boot_entry = Some(plan.new_active_entry.clone());
+        if let Some(sha) = plan.init_sha384 {
+            self.init_sha384 = Some(sha);
+        }
+
+        let _ = crate::boot_ctl::project_soft_reboot_count(
+            &self.vfs,
+            self.boot_ctl.soft_reboot_count,
+        )
+        .await;
+        let _ = crate::boot_ctl::project_boot_policy_and_entry(
+            &self.vfs,
+            &plan.new_policy,
+            &plan.new_active_entry,
+        )
+        .await;
+        if let Some(ref attempt) = self.boot_ctl.boot_state.active_attempt {
+            let _ = crate::boot_ctl::project_boot_attempt_json(&self.vfs, attempt).await;
+        }
+        let _ = crate::boot_ctl::project_security_state_json(
+            &self.vfs,
+            &self.boot_ctl.security_state,
+        )
+        .await;
+        self.wake.notify();
+
+        Ok(abi::boot_ctl::BootSoftRebootExecResp {
+            reexec_path: plan.init_path,
+            soft_reboot_count: self.boot_ctl.soft_reboot_count,
+            attempt_id: plan.attempt_id,
+        })
+    }
+
+    async fn read_cowfs_repart_info<H: os_cowfs::HeadStore + 'static, P: os_cowfs::PackStore + 'static>(
+        fs: &CowFs<H, P>,
+        fallback_size: u64,
+        mounted: bool,
+    ) -> abi::volume::RepartVolumeInfo {
+        let cred = Cred::root();
+        let label = fs
+            .getxattr(&cred, &fs.root(), os_cowfs::XATTR_COWFS_LABEL)
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
+        let role = fs
+            .volume_role()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| abi::volume::VolumeRole::parse(&r));
+        let repart_type = fs
+            .repart_type()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|t| abi::repart::RepartPartitionType::parse(&t));
+        let repart_uuid = fs.repart_uuid().await.ok().flatten();
+        let factory_reset = fs
+            .repart_factory_reset()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let size_bytes = fs
+            .repart_size_bytes()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(fallback_size);
+        abi::volume::RepartVolumeInfo {
+            volume: fs.volume_id().0.clone(),
+            label,
+            role,
+            repart_type,
+            repart_uuid,
+            factory_reset,
+            size_bytes,
+            mounted,
+            read_only: fs.is_read_only(),
+        }
+    }
+
+    async fn handle_repart_ioctl(
+        &mut self,
+        pid: u32,
+        kfd: u32,
+        stat: &abi::Stat,
+        request: u32,
+        arg: Value,
+    ) -> Result<Value, abi::Error> {
+        let file = self.vfs.get_file(pid, kfd).map_err(abi::Error::from)?;
+        if file.access() == vfs::Access::Path {
+            return Err(abi::Error::new(Errno::EBADF));
+        }
+        let cred = self.vfs.process_cred(pid).map_err(abi::Error::from)?;
+        if cred.identity.id != 0 {
+            return Err(abi::Error::new(Errno::EPERM));
+        }
+        let is_vblk = stat
+            .rdev
+            .as_deref()
+            .is_some_and(|r| parse_vblk_rdev(r).is_some());
+        let dm_name_opt = stat.rdev.as_deref().and_then(parse_dm_rdev).map(str::to_string);
+        let is_dm_ctl = stat.rdev.as_deref().is_some_and(is_dm_control_rdev);
+        let mounted_vol_dev = file
+            .mount_pin()
+            .and_then(|pin| pin.backing().cowfs_volume_device().map(Rc::clone));
+
+        if !is_vblk && dm_name_opt.is_none() && !is_dm_ctl && mounted_vol_dev.is_none() {
+            return Err(abi::Error::new(Errno::ENOTTY));
+        }
+
+        if request == cowfs_ioctl::COWFS_IOC_REPART_LIST {
+            if !file.access().reads() {
+                return Err(abi::Error::new(Errno::EBADF));
+            }
+            let mut volumes = Vec::new();
+            let mut seen_vols: HashSet<String> = HashSet::new();
+
+            // 1. All local `NativeSqliteHeadStore` volumes.
+            let heads = self
+                .head_store
+                .list_volumes()
+                .await
+                .map_err(abi::Error::from)?;
+            let mounted_local: Vec<NativeCowFs> = self.cowfs_mounts.borrow().clone();
+            for head in heads {
+                let vid_str = head.volume.0.clone();
+                if let Some(m) = mounted_local.iter().find(|f| f.volume_id().0 == vid_str) {
+                    volumes.push(Self::read_cowfs_repart_info(m, 0, true).await);
+                    seen_vols.insert(vid_str);
+                } else {
+                    let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+                    if let Ok(fs) = CowFs::open(
+                        Rc::clone(&self.head_store),
+                        Rc::clone(&self.pack_store),
+                        head.volume.clone(),
+                        CowFsOpenMode::ReadOnly,
+                        cfg,
+                    )
+                    .await
+                    {
+                        volumes.push(Self::read_cowfs_repart_info(&fs, 0, false).await);
+                        let _ = fs.abort_close().await;
+                        seen_vols.insert(vid_str);
+                    }
+                }
+            }
+
+            // 2. Active `dm-crypt` `BlockStore` `CowFs` volumes (mounted and unmounted).
+            let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+            let mounted_dm: Vec<crate::homed_ctl::DmCowFs> = self.dm_cowfs_mounts.borrow().clone();
+            for dm_fs in &mounted_dm {
+                let vid_str = dm_fs.volume_id().0.clone();
+                if seen_vols.insert(vid_str) {
+                    let total = dm_fs.head_store_rc().total_bytes();
+                    volumes.push(Self::read_cowfs_repart_info(dm_fs, total, true).await);
+                }
+            }
+            for st in dm_reg.list_devices() {
+                if let Ok((dm_dev, guard)) = dm_reg.acquire_mount(&st.name, false) {
+                    let backing = Rc::new(os_cowfs::DmCryptBlockBacking(Arc::clone(&dm_dev)));
+                    if let Ok(store) = os_cowfs::open_block_store(backing).await {
+                        let store = Rc::new(store);
+                        let vid = store.volume_id();
+                        if seen_vols.insert(vid.0.clone()) {
+                            let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+                            if let Ok(fs) = CowFs::open(
+                                Rc::clone(&store),
+                                Rc::clone(&store),
+                                vid,
+                                CowFsOpenMode::ReadOnly,
+                                cfg,
+                            )
+                            .await
+                            {
+                                volumes.push(
+                                    Self::read_cowfs_repart_info(&fs, store.total_bytes(), false)
+                                        .await,
+                                );
+                                let _ = fs.abort_close().await;
+                            }
+                        }
+                    }
+                    drop(guard);
+                }
+            }
+
+            return serde_json::to_value(abi::volume::RepartListResp { volumes })
+                .map_err(|_| abi::Error::new(Errno::EIO));
+        }
+
+        // `COWFS_IOC_REPART_GROW` (`0x5457_0702`, RW, root only).
+        if !file.access().writes() {
+            return Err(abi::Error::new(Errno::EBADF));
+        }
+        if is_dm_ctl {
+            return Err(abi::Error::new(Errno::ENOTBLK));
+        }
+        let payload = if arg.is_null() {
+            return Err(abi::Error::new(Errno::EINVAL));
+        } else {
+            serde_json::to_vec(&arg).map_err(|_| abi::Error::new(Errno::EINVAL))?
+        };
+        if payload.len() > vfs::vblk::VBLK_IOCTL_PAYLOAD_MAX {
+            return Err(abi::Error::new(Errno::E2BIG));
+        }
+        let req: abi::volume::RepartGrowReq = serde_json::from_slice(&payload).map_err(|e| {
+            abi::Error::because(Errno::EINVAL, format!("invalid RepartGrowReq: {e}"))
+        })?;
+        req.validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+
+        // Branch 1: `/dev/mapper/<name>` -> real `BlockStore::grow_to` + `trusted.repart.*` xattrs.
+        if let Some(dm_name) = dm_name_opt {
+            let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+            let dm_status = dm_reg.status(&dm_name).map_err(abi::Error::from)?;
+            let mounted_dm = self
+                .dm_cowfs_mounts
+                .borrow()
+                .iter()
+                .find(|f| {
+                    f.volume_id().0 == format!("dm:{dm_name}")
+                        || f.volume_id().0 == dm_status.uuid
+                        || req.volume.as_deref() == Some(f.volume_id().0.as_str())
+                })
+                .cloned();
+            if let Some(fs) = mounted_dm {
+                if fs.is_read_only() {
+                    return Err(abi::Error::new(Errno::EROFS));
+                }
+                let store = fs.head_store_rc();
+                let old_size = store.total_bytes();
+                let new_size = store
+                    .grow_to(req.new_size_bytes)
+                    .await
+                    .map_err(abi::Error::from)?;
+                fs.set_repart_size_bytes(new_size)
+                    .await
+                    .map_err(abi::Error::from)?;
+                if let Some(pt) = req.repart_type {
+                    fs.set_repart_type(pt.as_str())
+                        .await
+                        .map_err(abi::Error::from)?;
+                    if let Some(role) = pt.volume_role()
+                        && fs.volume_role().await.ok().flatten().is_none()
+                    {
+                        fs.set_volume_role(role.as_str())
+                            .await
+                            .map_err(abi::Error::from)?;
+                    }
+                }
+                if let Some(ref uuid) = req.repart_uuid {
+                    fs.set_repart_uuid(uuid).await.map_err(abi::Error::from)?;
+                }
+                if let Some(fr) = req.factory_reset {
+                    fs.set_repart_factory_reset(fr)
+                        .await
+                        .map_err(abi::Error::from)?;
+                }
+                fs.commit_tx_group().await.map_err(abi::Error::from)?;
+                let factory_reset = fs
+                    .repart_factory_reset()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                let resp = abi::volume::RepartGrowResp {
+                    volume: fs.volume_id().0.clone(),
+                    old_size_bytes: old_size,
+                    new_size_bytes: new_size,
+                    grew: new_size > old_size,
+                    factory_reset,
+                };
+                return serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO));
+            }
+
+            // Unmounted `/dev/mapper/<name>`: open `BlockStore` exclusively, grow, stamp xattrs.
+            let (dm_dev, dm_guard) = dm_reg
+                .acquire_mount(&dm_name, true)
+                .map_err(abi::Error::from)?;
+            if dm_dev.mount_count() > 1 {
+                drop(dm_guard);
+                return Err(abi::Error::new(Errno::EBUSY));
+            }
+            let grow_res: Result<abi::volume::RepartGrowResp, abi::Error> = async {
+                let backing = Rc::new(os_cowfs::DmCryptBlockBacking(Arc::clone(&dm_dev)));
+                let store = Rc::new(
+                    os_cowfs::open_block_store(backing)
+                        .await
+                        .map_err(abi::Error::from)?,
+                );
+                let old_size = store.total_bytes();
+                let new_size = store
+                    .grow_to(req.new_size_bytes)
+                    .await
+                    .map_err(abi::Error::from)?;
+                let vol_id = store.volume_id();
+                let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+                let fs = CowFs::open(
+                    Rc::clone(&store),
+                    Rc::clone(&store),
+                    vol_id.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg,
+                )
+                .await
+                .map_err(abi::Error::from)?;
+                fs.set_repart_size_bytes(new_size)
+                    .await
+                    .map_err(abi::Error::from)?;
+                if let Some(pt) = req.repart_type {
+                    fs.set_repart_type(pt.as_str())
+                        .await
+                        .map_err(abi::Error::from)?;
+                    if let Some(role) = pt.volume_role()
+                        && fs.volume_role().await.ok().flatten().is_none()
+                    {
+                        fs.set_volume_role(role.as_str())
+                            .await
+                            .map_err(abi::Error::from)?;
+                    }
+                }
+                if let Some(ref uuid) = req.repart_uuid {
+                    fs.set_repart_uuid(uuid).await.map_err(abi::Error::from)?;
+                }
+                if let Some(fr) = req.factory_reset {
+                    fs.set_repart_factory_reset(fr)
+                        .await
+                        .map_err(abi::Error::from)?;
+                }
+                let factory_reset = fs
+                    .repart_factory_reset()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                fs.close_clean().await.map_err(abi::Error::from)?;
+                dm_dev.sync_all().await.map_err(abi::Error::from)?;
+                Ok(abi::volume::RepartGrowResp {
+                    volume: vol_id.0,
+                    old_size_bytes: old_size,
+                    new_size_bytes: new_size,
+                    grew: new_size > old_size,
+                    factory_reset,
+                })
+            }
+            .await;
+            drop(dm_guard);
+            let resp = grow_res?;
+            return serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO));
+        }
+
+        // Branch 2: Logical `os-cowfs` volume via `/dev/vdN` or mounted `CowFs` fd.
+        let target_vol_id = if let Some(ref explicit) = req.volume {
+            explicit.clone()
+        } else if let Some(ref vol_dev) = mounted_vol_dev {
+            vol_dev.volume_id().to_string()
+        } else if let Some(rdev) = stat.rdev.as_deref()
+            && let Ok(dev) = self.vblk.device_for_rdev(rdev)
+        {
+            dev.volume_id().to_string()
+        } else {
+            return Err(abi::Error::new(Errno::EINVAL));
+        };
+
+        let existing_mounted = self
+            .cowfs_mounts
+            .borrow()
+            .iter()
+            .find(|f| f.volume_id().0 == target_vol_id)
+            .cloned();
+        let (fs, opened_temp) = if let Some(m) = existing_mounted {
+            if m.is_read_only() {
+                return Err(abi::Error::new(Errno::EROFS));
+            }
+            (m, false)
+        } else {
+            let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+            let opened = Rc::new(
+                CowFs::open(
+                    Rc::clone(&self.head_store),
+                    Rc::clone(&self.pack_store),
+                    VolumeId(target_vol_id.clone()),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg,
+                )
+                .await
+                .map_err(abi::Error::from)?,
+            );
+            (opened, true)
+        };
+
+        let res: Result<abi::volume::RepartGrowResp, abi::Error> = async {
+            let old_size = fs
+                .repart_size_bytes()
+                .await
+                .map_err(abi::Error::from)?
+                .unwrap_or(0);
+            if req.new_size_bytes < old_size {
+                return Err(abi::Error::because(
+                    Errno::EINVAL,
+                    format!(
+                        "cannot shrink repart volume '{target_vol_id}' ({} < {old_size})",
+                        req.new_size_bytes
+                    ),
+                ));
+            }
+            fs.set_repart_size_bytes(req.new_size_bytes)
+                .await
+                .map_err(abi::Error::from)?;
+            if let Some(pt) = req.repart_type {
+                fs.set_repart_type(pt.as_str())
+                    .await
+                    .map_err(abi::Error::from)?;
+                if let Some(role) = pt.volume_role()
+                    && fs.volume_role().await.ok().flatten().is_none()
+                {
+                    fs.set_volume_role(role.as_str())
+                        .await
+                        .map_err(abi::Error::from)?;
+                }
+            }
+            if let Some(ref uuid) = req.repart_uuid {
+                fs.set_repart_uuid(uuid).await.map_err(abi::Error::from)?;
+            }
+            if let Some(fr) = req.factory_reset {
+                fs.set_repart_factory_reset(fr)
+                    .await
+                    .map_err(abi::Error::from)?;
+            }
+            let factory_reset = fs
+                .repart_factory_reset()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            fs.commit_tx_group().await.map_err(abi::Error::from)?;
+            Ok(abi::volume::RepartGrowResp {
+                volume: target_vol_id.clone(),
+                old_size_bytes: old_size,
+                new_size_bytes: req.new_size_bytes,
+                grew: req.new_size_bytes > old_size,
+                factory_reset,
+            })
+        }
+        .await;
+
+        if opened_temp {
+            let _ = fs.close_clean().await;
+        }
+        let resp = res?;
+        serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
     }
 
     fn eval_gui_ioctl(
@@ -11298,7 +13422,7 @@ async fn mkfs_dm_cowfs(
             (None, Ok(store)) => store.volume_id(),
             (None, Err(_)) => VolumeId(format!("dm:{dm_name}")),
         };
-        let head = match existing {
+        let mut head = match existing {
             Ok(store)
                 if store.volume_id() == target_vol
                     && store.read_head(&target_vol).await.is_ok() =>
@@ -11342,6 +13466,23 @@ async fn mkfs_dm_cowfs(
                 .await?
             }
         };
+        if let Some(factory_reset) = req.repart_factory_reset {
+            let store = Rc::new(os_cowfs::open_block_store(Rc::clone(&block_backing)).await?);
+            let cfg = CowFsConfig::local_native(Rc::new(move || now));
+            let fs = CowFs::open(
+                Rc::clone(&store),
+                Rc::clone(&store),
+                head.volume.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                cfg,
+            )
+            .await?;
+            fs.set_repart_factory_reset(factory_reset).await?;
+            fs.set_repart_size_bytes(store.total_bytes()).await?;
+            fs.commit_tx_group().await?;
+            head = fs.current_head();
+            fs.close_clean().await?;
+        }
         dm_dev.sync_all().await?;
         Ok(abi::volume::CowfsInfoResp {
             snapshot: None,
@@ -11681,6 +13822,7 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 initramfs_sha384: &initramfs_img_sha,
                 initramfs_descriptor_sha384: Some(&initrd_desc_sha),
                 root_template_sha384: None,
+                release_seq: None,
             };
 
             let (esp, _, active, _) = resolve_native_stage1_esp(
@@ -11997,6 +14139,7 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 initramfs_sha384: &i_sha_a,
                 initramfs_descriptor_sha384: Some(&id_a),
                 root_template_sha384: None,
+                release_seq: None,
             };
             let bind_b = NativeEspReleaseBinding {
                 kernel_descriptor_sha384: &kd_b,
@@ -12004,6 +14147,7 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 initramfs_sha384: &i_sha_b,
                 initramfs_descriptor_sha384: Some(&id_b),
                 root_template_sha384: None,
+                release_seq: None,
             };
 
             // 1. Boot Release A -> seeds fresh ESP; add custom user BLS entry & custom kernel file.
@@ -12797,6 +14941,7 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 sysroot_pin_ctx: sysroot_pin_ctx.clone(),
                 ext: crate::ext_ctl::NativeExtController::default(),
                 homed: crate::homed_ctl::NativeHomedController::default(),
+                boot_ctl: crate::boot_ctl::NativeBootCtlController::new(dir.clone()),
                 homed_sudo_timestamps: HashMap::new(),
                 stage2_amutable_applied: false,
                 boot_volatile_mode: false,
@@ -14338,6 +16483,7 @@ mod phase4_r2_tests {
             sysroot_pin_ctx: NativeSysrootPinContext::default(),
             ext: crate::ext_ctl::NativeExtController::default(),
             homed: crate::homed_ctl::NativeHomedController::default(),
+            boot_ctl: crate::boot_ctl::NativeBootCtlController::new(dir.to_path_buf()),
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: false,
             boot_volatile_mode: false,
@@ -15525,6 +17671,7 @@ mod phase4_r2_tests {
                     architecture: Some("wasm32".into()),
                     size_bytes: Some(raw.len() as u64),
                     created_at: Some(now_u64),
+                    release_seq: None,
                 };
                 let manifest_json = serde_json::to_vec(&manifest).unwrap();
                 let sig = os_image::sign_catalog_ddi_v4(&manifest_json, &mldsa_seed, &slh_sk).unwrap();
@@ -15722,6 +17869,7 @@ mod phase4_r2_tests {
                 volatile_mode: true,
                 init_path: "/usr/bin/init".into(),
                 locked_at_stage: "stage1".into(),
+                attempt_id: None,
                 sysext_selectors: Vec::new(),
                 confext_selectors: Vec::new(),
                 homed_signer_pins: Vec::new(),
@@ -16484,6 +18632,7 @@ mod phase4_r2_tests {
                     architecture: Some("wasm32".into()),
                     size_bytes: Some(raw.len() as u64),
                     created_at: Some(now_u64),
+                    release_seq: None,
                 };
                 let manifest_json = serde_json::to_vec(&manifest).unwrap();
                 let sig = os_image::sign_catalog_ddi_v4(&manifest_json, &mldsa_seed, &slh_sk).unwrap();
@@ -16654,6 +18803,7 @@ mod phase4_r2_tests {
                 volatile_mode: false,
                 init_path: "/usr/bin/init".into(),
                 locked_at_stage: "stage1".into(),
+                attempt_id: None,
                 sysext_selectors: vec!["20-var-tool".into()],
                 confext_selectors: Vec::new(),
                 homed_signer_pins: Vec::new(),
@@ -17989,6 +20139,7 @@ mod phase4_r2_tests {
                 architecture: Some("wasm32".into()),
                 size_bytes: Some(raw.len() as u64),
                 created_at: Some(now_u64),
+                release_seq: None,
             };
             let man_json = serde_json::to_vec(&manifest).unwrap();
             let sig_json = serde_json::to_vec(
@@ -20198,6 +22349,2280 @@ mod phase4_r2_tests {
 
             dm_reg.remove_mapping(&rcred, "p4var").await.unwrap();
             dm_reg.remove_mapping(&rcred, "p4ro").await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod phase5_native_tests {
+    use super::*;
+    use abi::boot::{
+        BlsEntrySource, LockedBootPolicy, RootTarget, LOCKED_BOOT_POLICY_VERSION,
+    };
+    use abi::boot_ctl::{
+        BootAttemptStatus, BootBlessAction, BootBlessResp, BootCandidate, BootEntryAttemptRecord,
+        BootFactoryResetResp, BootFactoryResetScope, BootSoftRebootCheckResp,
+        BootSoftRebootExecResp, BootSoftRebootPrepareResp, BootStateStore, BootStatusResp,
+        SecurityStateRecord, BOOT_ATTEMPT_RUNTIME_PATH, BOOT_IOC_BLESS,
+        BOOT_IOC_FACTORY_RESET, BOOT_IOC_GET_SECURITY_STATE, BOOT_IOC_REGISTER_TRIES,
+        BOOT_IOC_SOFT_REBOOT_CHECK, BOOT_IOC_SOFT_REBOOT_EXEC, BOOT_IOC_SOFT_REBOOT_PREPARE,
+        BOOT_IOC_STATUS, BOOT_IOC_SYNC_SECURITY_STATE, FACTORY_RESET_CONFIRM,
+        SECURITY_STATE_RUNTIME_PATH, SOFT_REBOOT_COUNT_PATH,
+    };
+    use abi::repart::RepartPartitionType;
+    use abi::volume::{RepartGrowResp, RepartListResp};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use os_image::{
+        RotationSignatures, Trust, TrustRotation, TrustRotationRecord, ROTATION_VERSION,
+        SIGNING_DOMAIN_TRUST_ROTATION_V3,
+    };
+
+    fn unique_p5_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-p5-{tag}-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn build_p5_actor(
+        dir: &std::path::Path,
+        instance_id: &str,
+    ) -> (KernelActor, Rc<NativeSqliteHeadStore>, Rc<NativePackStore>) {
+        let hs = Rc::new(NativeSqliteHeadStore::open(dir).unwrap());
+        let ps = Rc::new(NativePackStore::open(dir).unwrap());
+        let clk: Rc<dyn Fn() -> Timespec> = Rc::new(now_timespec);
+        let clk_pair: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| {
+            let t = now_timespec();
+            (t.sec, t.nsec)
+        });
+        let root_mem = Rc::new(MemFs::new(
+            FsId(format!("mem:root-{instance_id}")),
+            61,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1, 0)),
+        ));
+        let root_backing = Rc::new(MountBacking::new(root_mem, FsType::TmpFs));
+        let factory = Rc::new(DefaultFilesystemFactory::new(clk_pair));
+        let vfs = Vfs::boot(instance_id, root_backing, "tmpfs", factory)
+            .await
+            .unwrap();
+
+        let wake = WakeBus::new();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
+        let hook_tx = cmd_tx.clone();
+        let hangup_tx = cmd_tx.clone();
+        let ptys = PtyTable::new(
+            Arc::new(move |pgrp, signal| {
+                let _ = hook_tx.send(KernelCmd::KillPgrp { pgrp, signal });
+            }),
+            Arc::new(move |number, pgrp, sid| {
+                let _ = hangup_tx.send(KernelCmd::PtyHangup { number, pgrp, sid });
+            }),
+        );
+        let loop_reg = LoopRegistry::new();
+        let gui_caller = Rc::new(Cell::new(None));
+        let headless_gui = Rc::new(HeadlessHostAdapter::default());
+        let (overlay, tun_sink) =
+            NativeOverlayRuntime::new(NativeOverlayConfig::default(), Arc::clone(&wake));
+        let gui_reg = GuiDeviceRegistry::new(
+            Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
+            Rc::clone(&gui_caller),
+        );
+        let tun_reg = Rc::new(TunRegistry::with_policy(
+            tun_sink,
+            Rc::clone(&gui_caller),
+            TunPolicy {
+                allow_root_open: false,
+            },
+        ));
+        let dev_backend = crate::dev_backend::build_native_dev_backend(
+            loop_reg.clone(),
+            gui_reg,
+            Rc::clone(&tun_reg),
+        );
+        let dev_fs = Rc::new(DevTmpFs::new(
+            FsId(format!("devtmpfs:{instance_id}")),
+            62,
+            Box::new(|| (1, 0)),
+            dev_backend,
+        ));
+        dev_fs.register_dm_devices().unwrap();
+        dev_fs
+            .backend()
+            .dm_reg()
+            .attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+        let gui_reg = Rc::clone(&dev_fs.backend().inner().registry);
+        let dev_pts = Rc::new(DevPtsFs::new(
+            FsId(format!("devpts:{instance_id}")),
+            63,
+            Box::new(|| (1, 0)),
+            DefaultDeviceBackend,
+        ));
+
+        let mut rcred = Cred::root();
+        rcred.umask = 0;
+        let sys_ns = vfs.system_namespace();
+        for d in [
+            "/dev", "/proc", "/run", "/sys", "/boot", "/var", "/home", "/tmp", "/etc", "/usr",
+            "/usr/bin",
+        ] {
+            let _ = vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+        }
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &rcred,
+            Rc::new(MountBacking::new(
+                Rc::clone(&dev_fs) as Rc<dyn Filesystem>,
+                FsType::DevTmpFs,
+            )),
+            None,
+            "devtmpfs",
+            "/dev",
+            MountFlags::default(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        // Open stdin/stdout/stderr (`kfd 0, 1, 2`) on `/dev/null` matching real Stage 1/2 PID 1.
+        for _ in 0..3 {
+            let _ = vfs
+                .openat(1, StartAnchor::Root, "/dev/null", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+        }
+        let run_mem = Rc::new(MemFs::new(
+            FsId(format!("tmpfs:run-{instance_id}")),
+            64,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1, 0)),
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &rcred,
+            Rc::new(MountBacking::new(run_mem, FsType::TmpFs)),
+            None,
+            "tmpfs",
+            "/run",
+            MountFlags::default(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let proc_fs = Rc::new(ProcFs::new(
+            FsId(format!("proc:{instance_id}")),
+            Timespec { sec: 1, nsec: 0 },
+            vfs::procfs::EmptyProcProvider,
+        ));
+        vfs.mount_on_namespace(
+            &sys_ns,
+            &rcred,
+            Rc::new(MountBacking::new(proc_fs, FsType::Proc)),
+            None,
+            "proc",
+            "/proc",
+            MountFlags::default(),
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
+            InstanceIdentity {
+                instance: instance_id.into(),
+                host: HOST_LABEL.into(),
+            },
+            1,
+        )));
+        proc_table.borrow_mut().boot_init(HOST_LABEL, 1).unwrap();
+
+        let actor = KernelActor {
+            instance_id: instance_id.into(),
+            state_dir: dir.to_path_buf(),
+            release: None,
+            boot_profile: NativeBootProfile::default(),
+            vfs,
+            proc_table,
+            accounts: LocalAccountStore::new(),
+            head_store: Rc::clone(&hs),
+            pack_store: Rc::clone(&ps),
+            cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+            dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+            detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(test)]
+            fail_detached_dm_close_clean: std::cell::Cell::new(None),
+            root_cowfs: Rc::new(RefCell::new(None)),
+            root_volume_uuid: Rc::new(RefCell::new(None)),
+            sysroot_pin_ctx: Default::default(),
+            ext: crate::ext_ctl::NativeExtController::default(),
+            homed: crate::homed_ctl::NativeHomedController::default(),
+            boot_ctl: crate::boot_ctl::NativeBootCtlController::new(dir.to_path_buf()),
+            homed_sudo_timestamps: HashMap::new(),
+            stage2_amutable_applied: false,
+            boot_volatile_mode: false,
+            stage1_extra_fs: None,
+            dev_fs,
+            dev_pts,
+            vblk: Rc::new(VblkRegistry::new()),
+            loop_reg,
+            gui_reg,
+            gui_caller,
+            _headless_gui: headless_gui,
+            tun_reg,
+            overlay,
+            socks: UnixSocketTable::new(),
+            mount_host: MountHostServer::new(),
+            kubelet_host: crate::kubelet::KubeletHostServer::new(),
+            netd_host: crate::netd::NetdHostServer::default(),
+            export_bridge: NativeExportBridge::default(),
+            exportd_pids: HashSet::new(),
+            exportd_sha384: None,
+            init_pids: HashSet::new(),
+            init_sha384: None,
+            kubelet_pids: HashSet::new(),
+            kubelet_sha384: None,
+            netd_pids: HashSet::new(),
+            netd_sha384: None,
+            trusted_gui_digests: HashMap::new(),
+            verified_gui_images: HashMap::new(),
+            gui_unit_images: HashMap::new(),
+            sig_ctrls: HashMap::new(),
+            rights_side_table: HashMap::new(),
+            next_rights_handle: 1,
+            wake,
+            ptys,
+            clock: clk,
+            closed: false,
+        };
+        (actor, hs, ps)
+    }
+
+    async fn write_vfs_file(vfs: &Vfs, path: &str, bytes: &[u8], mode: u16) {
+        let fd = vfs
+            .openat(
+                1,
+                StartAnchor::Root,
+                path,
+                abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC,
+                mode,
+            )
+            .await
+            .unwrap();
+        let mut off = 0u64;
+        while (off as usize) < bytes.len() {
+            let n = vfs.pwrite(1, fd, &bytes[off as usize..], off).await.unwrap();
+            off += n as u64;
+        }
+        vfs.fsync(1, fd).await.unwrap();
+        vfs.close(1, fd).await.unwrap();
+    }
+
+    #[test]
+    fn phase5_boot_counting_and_3x_fallback_on_ro_esp_respects_min_release_seq() {
+        let dir = unique_p5_dir("boot-count-fallback");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let hs = Rc::new(NativeSqliteHeadStore::open(&dir).unwrap());
+            let ps = Rc::new(NativePackStore::open(&dir).unwrap());
+            let clk: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_735_050_000,
+                nsec: 0,
+            });
+            let profile = NativeBootProfile::default();
+
+            // 1. Seed initial ESP, then populate 3 BLS entries:
+            //    - os-v3.conf (default, release_seq=3, 3 tries)
+            //    - os-v2.conf (blessed Good, release_seq=2)
+            //    - os-v1.conf (blessed Good, release_seq=1 — below min_release_seq=2!)
+            let seed = resolve_native_stage1_esp_with_boot_state(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(dir.as_path()),
+            )
+            .await
+            .unwrap();
+            let esp_rw = seed.esp;
+            assert!(!seed.esp_ro);
+
+            for (fname, title, ver, seq) in [
+                ("os-v3.conf", "OS v3", "3.0.0-os", 3u64),
+                ("os-v2.conf", "OS v2", "2.0.0-os", 2u64),
+                ("os-v1.conf", "OS v1", "1.0.0-os", 1u64),
+            ] {
+                let text = format!(
+                    "title {title}\nversion {ver}\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=auto ro os.release_seq={seq}\n"
+                );
+                native_cowfs_write_file(
+                    &esp_rw,
+                    &["loader", "entries"],
+                    fname,
+                    text.as_bytes(),
+                    0o644,
+                )
+                .await
+                .unwrap();
+            }
+            native_cowfs_write_file(
+                &esp_rw,
+                &["loader"],
+                "loader.conf",
+                b"default os-v3.conf\ntimeout 0\n",
+                0o644,
+            )
+            .await
+            .unwrap();
+            esp_rw.commit_tx_group().await.unwrap();
+
+            // Persist security floor (`min_release_seq = 2`) and initial boot state:
+            // os-v3.conf has 3 tries left; os-v2.conf & os-v1.conf are blessed Good.
+            let sec = SecurityStateRecord {
+                min_release_seq: 2,
+                trust_epoch: 2,
+                ..SecurityStateRecord::default()
+            };
+            crate::boot_ctl::merge_and_save_host_security_state(&dir, &sec).unwrap();
+
+            let mut store = BootStateStore::new();
+            store
+                .register_tries("local:os-v3.conf", 3, Some(3), 1_735_050_000)
+                .unwrap();
+            for qid in ["local:os-v2.conf", "local:os-v1.conf"] {
+                let c = BootCandidate {
+                    qualified_id: qid.into(),
+                    source: BlsEntrySource::Local,
+                    release_seq: Some(if qid.ends_with("v2.conf") { 2 } else { 1 }),
+                    uki_sha384: os_image::digest(b"seed-uki"),
+                    initrd_sha384: None,
+                    signature_valid: true,
+                };
+                let s = store
+                    .begin_attempt_or_fallback(qid, std::slice::from_ref(&c), 1, 1_735_050_000)
+                    .unwrap();
+                store
+                    .bless_attempt(BootBlessAction::Good, s.attempt.attempt_id, 1_735_050_001)
+                    .unwrap();
+            }
+            crate::boot_ctl::save_host_boot_state(&dir, &store).unwrap();
+
+            // Keep `esp_rw` open so EVERY Stage 1 boot below opens the ESP STRICTLY READ-ONLY!
+            let mut last_attempt_id = store.next_attempt_id - 1;
+            for expected_left in [2u32, 1u32, 0u32] {
+                let res = resolve_native_stage1_esp_with_boot_state(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    &profile,
+                    Rc::clone(&clk),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(dir.as_path()),
+                )
+                .await
+                .expect("unblessed boot attempt on RO ESP must persist counter to $STATE");
+                assert!(res.esp_ro, "ESP must be RO while exclusive writer lock is held");
+                assert_eq!(res.active.qualified_id, "local:os-v3.conf");
+                assert!(!res.active.fallback_used);
+                let aid = res.locked_policy.attempt_id.unwrap();
+                assert!(aid > last_attempt_id);
+                last_attempt_id = aid;
+                let persisted = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+                let ent = persisted.entries.get("local:os-v3.conf").unwrap();
+                assert_eq!(ent.tries_left, expected_left);
+                assert_eq!(ent.status, BootAttemptStatus::Unblessed);
+            }
+
+            // 4th boot after 3 unblessed crashes on RO ESP -> marks os-v3 Bad & auto-falls back
+            // to os-v2.conf (`release_seq=2 >= min_release_seq=2`), NEVER os-v1.conf!
+            let fb = resolve_native_stage1_esp_with_boot_state(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(dir.as_path()),
+            )
+            .await
+            .expect("4th boot must auto-fallback to blessed os-v2.conf");
+            assert!(fb.esp_ro);
+            assert!(fb.active.fallback_used);
+            assert_eq!(fb.active.qualified_id, "local:os-v2.conf");
+            let persisted = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(
+                persisted.entries.get("local:os-v3.conf").unwrap().status,
+                BootAttemptStatus::Bad
+            );
+
+            // If min_release_seq rises to 3 while os-v3.conf is Bad, os-v2 (seq=2) and os-v1 (seq=1)
+            // are BOTH below the floor -> MUST fail closed!
+            let sec_strict = SecurityStateRecord {
+                min_release_seq: 3,
+                trust_epoch: 3,
+                ..SecurityStateRecord::default()
+            };
+            crate::boot_ctl::merge_and_save_host_security_state(&dir, &sec_strict).unwrap();
+            let err = match resolve_native_stage1_esp_with_boot_state(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(dir.as_path()),
+            )
+            .await
+            {
+                Ok(_) => panic!("fallback below min_release_seq MUST fail closed"),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("boot-state") || err.contains("min_release_seq") || err.contains("fallback"),
+                "unexpected error: {err}"
+            );
+
+            esp_rw.close_clean().await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_boot_ctl_ioctl_gates_exact_attempt_blessing_and_dual_sig_sync() {
+        let dir = unique_p5_dir("boot-ctl-ioctls");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, _hs, _ps) = build_p5_actor(&dir, "p5-ioctl").await;
+
+            // Seed initial trust anchor (epoch 1) and active boot attempt (attempt_id=1).
+            let root_seed = [0x11u8; 32];
+            let root_slh_sk = crate::release::test_slh_secret_key(0x22);
+            let root_pk = os_image::mldsa87_public_key_from_seed(&root_seed);
+            let root_slh_pk = os_image::slh_dsa_public_key_from_secret(&root_slh_sk).unwrap();
+            let rel_seed = [0x33u8; 32];
+            let rel_slh_sk = crate::release::test_slh_secret_key(0x44);
+            let rel_pk = os_image::mldsa87_public_key_from_seed(&rel_seed);
+            let rel_slh_pk = os_image::slh_dsa_public_key_from_secret(&rel_slh_sk).unwrap();
+
+            let mut t1 = Trust {
+                epoch: 1,
+                min_release_seq: 2,
+                ..Trust::default()
+            };
+            t1.add_root_mldsa_key(&root_pk).unwrap();
+            t1.add_root_slh_key(&root_slh_pk).unwrap();
+            let rel_kid = t1.add_release_key(&rel_pk).unwrap();
+            t1.add_release_slh_key(&rel_slh_pk).unwrap();
+            let raw_t1 = serde_json::to_vec(&t1).unwrap();
+            actor.boot_ctl.trusted_anchor = Some(t1.clone());
+            actor.boot_ctl.trusted_anchor_raw = Some(raw_t1.clone());
+            actor.boot_ctl.security_state =
+                crate::boot_ctl::security_state_from_trust(&t1, Some(&raw_t1), 100);
+            crate::boot_ctl::save_host_trust_and_security_state(
+                &dir,
+                &t1,
+                &raw_t1,
+                &actor.boot_ctl.security_state,
+            )
+            .unwrap();
+
+            let cand = BootCandidate {
+                qualified_id: "local:os-local.conf".into(),
+                source: BlsEntrySource::Local,
+                release_seq: Some(2),
+                uki_sha384: os_image::digest(b"uki-live"),
+                initrd_sha384: Some(os_image::digest(b"initrd-live")),
+                signature_valid: true,
+            };
+            let sel = actor
+                .boot_ctl
+                .boot_state
+                .begin_attempt_or_fallback(&cand.qualified_id, std::slice::from_ref(&cand), 2, 100)
+                .unwrap();
+            let aid = sel.attempt.attempt_id;
+            crate::boot_ctl::save_host_boot_state(&dir, &actor.boot_ctl.boot_state).unwrap();
+            crate::boot_ctl::project_boot_attempt_json(&actor.vfs, &sel.attempt)
+                .await
+                .unwrap();
+            crate::boot_ctl::project_security_state_json(
+                &actor.vfs,
+                &actor.boot_ctl.security_state,
+            )
+            .await
+            .unwrap();
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+
+            // 1. O_PATH fd rejected with EBADF.
+            let path_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_PATH, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(path_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_STATUS,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EBADF
+            );
+            actor.vfs.close(1, path_fd).await.unwrap();
+
+            // 2. O_RDONLY fd allows RO status/security queries, rejects mutating ioctls with EBADF.
+            let ro_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let st_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ro_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_STATUS,
+                    json!(null),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let st: BootStatusResp = serde_json::from_value(st_val).unwrap();
+            assert_eq!(st.active_attempt.as_ref().unwrap().attempt_id, aid);
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ro_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": aid}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EBADF
+            );
+            actor.vfs.close(1, ro_fd).await.unwrap();
+
+            // 3. Non-root process rejected on mutating ioctl with EPERM.
+            let unpriv_pid = 99u32;
+            actor
+                .vfs
+                .spawn_process(
+                    unpriv_pid,
+                    1,
+                    Cred {
+                        identity: Identity {
+                            id: 1000,
+                            group: 1000,
+                            groups: [1000].into_iter().collect(),
+                        },
+                        umask: 0o022,
+                        token: None,
+                    },
+                    Some(actor.vfs.system_namespace()),
+                    None,
+                    None,
+                )
+                .unwrap();
+            actor
+                .vfs
+                .setattrat(
+                    1,
+                    StartAnchor::Root,
+                    "/dev/boot-ctl",
+                    &SetAttr {
+                        mode: Some(0o666),
+                        ..SetAttr::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            let unpriv_rw = actor
+                .vfs
+                .openat(unpriv_pid, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        unpriv_pid,
+                        FdRef::Fd(unpriv_rw + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": aid}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+            actor.vfs.close(unpriv_pid, unpriv_rw).await.unwrap();
+
+            // 4. Exact attempt_id blessing (`ESTALE` on mismatch, succeeds on exact match) &
+            //    `BOOT_IOC_REGISTER_TRIES`.
+            let rw_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(rw_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": aid + 10}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::ESTALE
+            );
+            let bless_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(rw_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_BLESS,
+                    json!({"action": "good", "expected_attempt_id": aid}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let bless: BootBlessResp = serde_json::from_value(bless_val).unwrap();
+            assert_eq!(bless.attempt.attempt_id, aid);
+            assert_eq!(bless.attempt.status, BootAttemptStatus::Good);
+            let attempt_json = read_vfs_file_as_root(&actor.vfs, BOOT_ATTEMPT_RUNTIME_PATH)
+                .await
+                .unwrap();
+            let projected_attempt: abi::boot_ctl::ActiveBootAttempt =
+                serde_json::from_slice(&attempt_json).unwrap();
+            assert_eq!(projected_attempt.status, BootAttemptStatus::Good);
+            let st_attempt = actor
+                .vfs
+                .statat(1, StartAnchor::Root, BOOT_ATTEMPT_RUNTIME_PATH, false)
+                .await
+                .unwrap();
+            assert_eq!(st_attempt.mode & 0o777, 0o444);
+
+            let reg_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(rw_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_REGISTER_TRIES,
+                    json!({"qualified_id": "local:os-next.conf", "tries_left": 4}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let reg: BootEntryAttemptRecord = serde_json::from_value(reg_val).unwrap();
+            assert_eq!(reg.tries_left, 4);
+            assert_eq!(
+                crate::boot_ctl::load_host_boot_state(&dir)
+                    .unwrap()
+                    .entries
+                    .get("local:os-next.conf")
+                    .unwrap()
+                    .tries_left,
+                4
+            );
+
+            // 5. Dual-sig verified `BOOT_IOC_SYNC_SECURITY_STATE` advances floor & revocations.
+            let mut t2 = t1.clone();
+            t2.epoch = 2;
+            t2.min_release_seq = 9;
+            t2.min_delegation_revocation_seq = 3;
+            t2.revoked.insert(rel_kid.clone());
+            t2.revoked_delegations.insert("del-compromised".into());
+            let raw_t2 = serde_json::to_vec(&t2).unwrap();
+
+            // Unsigned sync fails closed EACCES.
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(rw_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SYNC_SECURITY_STATE,
+                        json!({"trust_json": String::from_utf8(raw_t2.clone()).unwrap()}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+
+            let rot = TrustRotation {
+                format: "os.trust.rotation".into(),
+                version: ROTATION_VERSION,
+                epoch: 2,
+                previous_trust_sha384: os_image::digest(&raw_t1),
+                trust_b64: URL_SAFE_NO_PAD.encode(&raw_t2),
+                min_delegation_revocation_seq: Some(3),
+                revoked_delegations: vec!["del-compromised".into()],
+            };
+            let raw_rot = serde_json::to_vec(&rot).unwrap();
+            let record = TrustRotationRecord {
+                payload_b64: URL_SAFE_NO_PAD.encode(&raw_rot),
+                signature: RotationSignatures {
+                    format: "os.rotation-signatures".into(),
+                    version: ROTATION_VERSION,
+                    mldsa: os_image::sign_mldsa87(
+                        SIGNING_DOMAIN_TRUST_ROTATION_V3,
+                        &raw_rot,
+                        &root_seed,
+                    )
+                    .unwrap(),
+                    slh: os_image::sign_slh_dsa(
+                        SIGNING_DOMAIN_TRUST_ROTATION_V3,
+                        &raw_rot,
+                        &root_slh_sk,
+                    )
+                    .unwrap(),
+                },
+            };
+            let sync_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(rw_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_SYNC_SECURITY_STATE,
+                    json!({
+                        "trust_json": String::from_utf8(raw_t2).unwrap(),
+                        "rotation_json": serde_json::to_string(&record).unwrap(),
+                    }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("dual-signed TrustRotation sync must succeed");
+            let synced: SecurityStateRecord = serde_json::from_value(sync_val).unwrap();
+            assert_eq!(synced.min_release_seq, 9);
+            assert_eq!(synced.trust_epoch, 2);
+            assert!(synced.is_key_revoked(&rel_kid));
+            assert!(synced.is_delegation_revoked("del-compromised"));
+
+            let disk_sec = crate::boot_ctl::load_host_security_state(&dir).unwrap();
+            assert_eq!(disk_sec.min_release_seq, 9);
+            assert!(disk_sec.is_key_revoked(&rel_kid));
+            let rt_sec: SecurityStateRecord = serde_json::from_slice(
+                &read_vfs_file_as_root(&actor.vfs, SECURITY_STATE_RUNTIME_PATH)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rt_sec.min_release_seq, 9);
+            let get_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(rw_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_GET_SECURITY_STATE,
+                    json!(null),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let got_sec: SecurityStateRecord = serde_json::from_value(get_val).unwrap();
+            assert_eq!(got_sec.min_release_seq, 9);
+
+            actor.vfs.close(1, rw_fd).await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_boot_ctl_crypto_factory_reset_shreds_luks2_var_and_preserves_security_state() {
+        let dir = unique_p5_dir("factory-reset");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, hs, ps) = build_p5_actor(&dir, "p5-reset").await;
+
+            // 1. Seed security floor (`min_release_seq=7`, revocations) & `next_attempt_id=12`.
+            let revoked_kid = os_image::digest(b"revoked-key-1");
+            actor.boot_ctl.security_state = SecurityStateRecord {
+                min_release_seq: 7,
+                trust_epoch: 3,
+                revoked_keys: [revoked_kid.clone()].into_iter().collect(),
+                min_delegation_revocation_seq: 2,
+                revoked_delegations: ["revoked-del-1".into()].into_iter().collect(),
+                ..SecurityStateRecord::default()
+            };
+            actor.boot_ctl.boot_state.next_attempt_id = 12;
+            crate::boot_ctl::merge_and_save_host_security_state(
+                &dir,
+                &actor.boot_ctl.security_state,
+            )
+            .unwrap();
+            crate::boot_ctl::save_host_boot_state(&dir, &actor.boot_ctl.boot_state).unwrap();
+
+            // 2. Create LUKS2-encrypted `/run/var-luks2.img`, open `/dev/mapper/var`, format
+            //    `BlockStore` `os-cowfs`, mount at `/var`, and populate secret key material.
+            let mut raw_luks = vec![0u8; 3 * 1024 * 1024];
+            let luks_opts = os_luks2::FormatOptions {
+                label: "os-var".into(),
+                uuid: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
+                sector_size: 512,
+                kdf: os_luks2::kdf::KdfParams::Pbkdf2 {
+                    hash: "sha512".into(),
+                    iterations: 1_000,
+                },
+                digest_iterations: 1_000,
+                hdr_size: Some(16_384),
+                keyslots_size: Some(524_288),
+                data_offset: Some(1024 * 1024),
+                ..os_luks2::FormatOptions::default()
+            };
+            os_luks2::format_to_writer(
+                &mut std::io::Cursor::new(raw_luks.as_mut_slice()),
+                b"factory-reset-pass",
+                &luks_opts,
+            )
+            .unwrap();
+            write_vfs_file(&actor.vfs, "/run/var-luks2.img", &raw_luks, 0o600).await;
+
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            let rcred = Cred::root();
+            let bfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/run/var-luks2.img", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let backing_file = actor.vfs.get_file(1, bfd).unwrap();
+            actor.vfs.close(1, bfd).await.unwrap();
+            let unlocked = os_luks2::open_from_reader(
+                &mut std::io::Cursor::new(raw_luks.as_slice()),
+                b"factory-reset-pass",
+                &os_luks2::kdf::KdfLimits::default(),
+            )
+            .unwrap();
+            dm_reg
+                .create_mapping_from_unlocked(
+                    &rcred,
+                    backing_file,
+                    "var".into(),
+                    "/run/var-luks2.img".into(),
+                    unlocked,
+                    false,
+                )
+                .await
+                .unwrap();
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+            let dm_kfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/mapper/var", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var", "label": "os-var", "repart_factory_reset": true}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            actor.vfs.close(1, dm_kfd).await.unwrap();
+
+            // Mount `/dev/mapper/var` at `/var` and write secret credstore host key.
+            let (dm_dev, dm_guard) = dm_reg.acquire_mount("var", true).unwrap();
+            let store = os_cowfs::open_block_store(Rc::new(os_cowfs::DmCryptBlockBacking(dm_dev)))
+                .await
+                .unwrap();
+            let vid = store.volume_id();
+            let var_fs: crate::homed_ctl::DmCowFs = Rc::new(
+                CowFs::open(
+                    Rc::new(store.clone()),
+                    Rc::new(store),
+                    vid,
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                )
+                .await
+                .unwrap(),
+            );
+            let var_backing = build_dm_cowfs_mount_backing(
+                &actor.dm_cowfs_mounts,
+                &actor.detached_dm_cowfs_to_close,
+                var_fs,
+                false,
+                dm_guard,
+            );
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    var_backing,
+                    None,
+                    "/dev/mapper/var",
+                    "/var",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            for p in ["/var/lib", "/var/lib/os", "/var/lib/os/credstore"] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, p, 0o700).await;
+            }
+            write_vfs_file(
+                &actor.vfs,
+                "/var/lib/os/credstore/host.mlkem1024.key",
+                b"TOP-SECRET-HOST-KEY",
+                0o400,
+            )
+            .await;
+
+            // 3. Wrong confirm string rejected with EINVAL; `/var` & LUKS2 untouched.
+            let ctl_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_FACTORY_RESET,
+                        json!({"confirm": "NOPE", "scope": "local_var_only", "reboot": false}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL
+            );
+            assert!(dm_reg.get_device("var").is_some());
+
+            // 4. Execute Crypto Factory Reset with exact confirmation!
+            let resp_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_FACTORY_RESET,
+                    json!({
+                        "confirm": FACTORY_RESET_CONFIRM,
+                        "scope": "local_var_only",
+                        "reboot": false,
+                    }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("BOOT_IOC_FACTORY_RESET must succeed");
+            let resp: BootFactoryResetResp = serde_json::from_value(resp_val).unwrap();
+            assert_eq!(resp.scope, BootFactoryResetScope::LocalVarOnly);
+            assert!(resp.local_var_shredded);
+            assert!(resp.security_state_preserved);
+            assert_eq!(resp.preserved_min_release_seq, 7);
+            assert_eq!(resp.preserved_next_attempt_id, 12);
+
+            // `/dev/mapper/var` torn down & LUKS2 header CSPRNG-shredded!
+            assert!(dm_reg.get_device("var").is_none());
+            let shredded_img = read_vfs_file_as_root(&actor.vfs, "/run/var-luks2.img")
+                .await
+                .unwrap();
+            assert!(
+                !os_luks2::is_luks2(&mut std::io::Cursor::new(shredded_img.as_slice())).unwrap(),
+                "LUKS2 header MUST be destroyed after crypto factory reset"
+            );
+
+            // Blank `/var` re-provisioned without old secret!
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(
+                        1,
+                        StartAnchor::Root,
+                        "/var/lib/os/credstore/host.mlkem1024.key",
+                        false,
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            assert!(
+                actor
+                    .vfs
+                    .statat(1, StartAnchor::Root, "/var/lib/os", false)
+                    .await
+                    .is_ok()
+            );
+
+            // Out-of-`/var` security floor & `next_attempt_id` strictly preserved!
+            let sec_after = crate::boot_ctl::load_host_security_state(&dir).unwrap();
+            assert_eq!(sec_after.min_release_seq, 7);
+            assert_eq!(sec_after.trust_epoch, 3);
+            assert!(sec_after.is_key_revoked(&revoked_kid));
+            assert!(sec_after.is_delegation_revoked("revoked-del-1"));
+            let boot_after = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(boot_after.next_attempt_id, 12);
+
+            // 5. Also verify dedicated local `os-cowfs` `var` volume factory reset!
+            let _ = actor.vfs.umount2(1, "/var", 2).await;
+            let var_vid = VolumeId("os-var-dedicated".into());
+            CowFs::format_volume_with_role(
+                &*hs,
+                &*ps,
+                var_vid.clone(),
+                0,
+                0,
+                0o755,
+                (actor.clock)(),
+                Some("var"),
+                Some("var"),
+            )
+            .await
+            .unwrap();
+            let cf_var = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    var_vid.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&actor.clock)),
+                )
+                .await
+                .unwrap(),
+            );
+            let cf_dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&cf_var)));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(
+                        MountBacking::new(Rc::clone(&cf_var) as Rc<dyn Filesystem>, FsType::Cowfs)
+                            .with_volume_device(cf_dev),
+                    ),
+                    None,
+                    "volume:os-var-dedicated",
+                    "/var",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            actor.cowfs_mounts.borrow_mut().push(cf_var);
+            write_vfs_file(&actor.vfs, "/var/stale-secret.txt", b"wipe-me", 0o600).await;
+
+            let resp2_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                    BOOT_IOC_FACTORY_RESET,
+                    json!({
+                        "confirm": FACTORY_RESET_CONFIRM,
+                        "scope": "local_var_only",
+                        "reboot": true,
+                    }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let resp2: BootFactoryResetResp = serde_json::from_value(resp2_val).unwrap();
+            assert!(resp2.local_var_shredded);
+            assert!(resp2.reboot_armed);
+            assert_eq!(resp2.preserved_min_release_seq, 7);
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(1, StartAnchor::Root, "/var/stale-secret.txt", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            actor.vfs.close(1, ctl_fd).await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_stage2_soft_reboot_check_prepare_exec_and_kernel_mismatch_exdev() {
+        let dir = unique_p5_dir("soft-reboot");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, _hs, _ps) = build_p5_actor(&dir, "p5-soft-reboot").await;
+            let live_uki = os_image::digest(b"live-kernel-v3");
+            let live_initrd = os_image::digest(b"live-initrd-v3");
+            let mismatched_uki = os_image::digest(b"different-kernel-v4");
+
+            let live_policy = LockedBootPolicy {
+                version: LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: "local:os-local.conf".into(),
+                source: BlsEntrySource::Local,
+                entry_id: "os-local.conf".into(),
+                uki_sha384: live_uki.clone(),
+                initrd_sha384: Some(live_initrd.clone()),
+                default_cmdline: None,
+                expected_root_sha384: None,
+                extra_sidecars: Vec::new(),
+                effective_cmdline: "root=cowfs:UUID=auto ro".into(),
+                root_target: RootTarget::CowfsLocal {
+                    volume_uuid: None,
+                    subvol: "@root".into(),
+                    read_only: true,
+                },
+                volatile_mode: false,
+                init_path: "/usr/bin/init".into(),
+                locked_at_stage: "stage1".into(),
+                attempt_id: Some(1),
+                sysext_selectors: Vec::new(),
+                confext_selectors: Vec::new(),
+                homed_signer_pins: Vec::new(),
+            };
+            actor.lock_boot_policy(live_policy).unwrap();
+
+            // Mount a dedicated `/var` with persistent data, `/run/credentials/demo.service`,
+            // `/run/os/boot-healthy`, stray child PID 2, non-system mount namespace, extra FD > 2,
+            // and cached sudo timestamp.
+            let rcred = Cred::root();
+            let var_mem = Rc::new(MemFs::new(
+                FsId("tmpfs:p5-var".into()),
+                70,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(var_mem, FsType::TmpFs)),
+                    None,
+                    "tmpfs:var",
+                    "/var",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            write_vfs_file(&actor.vfs, "/var/keep.txt", b"persisted-var", 0o644).await;
+            write_vfs_file(&actor.vfs, "/etc/os-release", b"VERSION_ID=old-root\n", 0o644).await;
+
+            for d in ["/run/os", "/run/credentials", "/run/credentials/demo.service", "/run/nextroot"] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            write_vfs_file(&actor.vfs, BOOT_HEALTHY_PATH, b"ok\n", 0o444).await;
+            let cred_tmp = Rc::new(
+                MemFs::from_mount_options(
+                    FsId("tmpfs:demo-creds".into()),
+                    71,
+                    &rcred,
+                    Some("mode=0700,size=4m"),
+                    Box::new(|| (1, 0)),
+                )
+                .unwrap(),
+            );
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(cred_tmp, FsType::TmpFs)),
+                    None,
+                    "tmpfs:creds",
+                    "/run/credentials/demo.service",
+                    MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        noexec: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                    None,
+                )
+                .await
+                .unwrap();
+            write_vfs_file(
+                &actor.vfs,
+                "/run/credentials/demo.service/dbpass",
+                b"ephemeral-secret",
+                0o400,
+            )
+            .await;
+
+            // Spawn stray child PID 2 + non-system mount namespace + sudo timestamp + extra FD.
+            let mut sleep_spec = SpawnSpec::new(
+                "/usr/bin/sleep",
+                LocalCred::local_only(Identity::root(), 0o022),
+                HOST_LABEL,
+            );
+            sleep_spec.ppid = Some(1);
+            actor
+                .proc_table
+                .borrow_mut()
+                .spawn(sleep_spec, 100)
+                .unwrap();
+            let (non_sys_ns, _ns_id) = actor.vfs.clone_namespace(&actor.vfs.system_namespace());
+            actor
+                .vfs
+                .spawn_process(2, 1, Cred::root(), Some(Rc::clone(&non_sys_ns)), None, None)
+                .unwrap();
+            assert!(!non_sys_ns.borrow().mounts().is_empty());
+            actor.homed_sudo_timestamps.insert((1, 0), 999);
+
+            // Stage `/run/nextroot` as a distinct mountpoint with preserve stub dirs + valid init.
+            let nextroot_mem = Rc::new(MemFs::new(
+                FsId("tmpfs:nextroot".into()),
+                72,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(nextroot_mem, FsType::TmpFs)),
+                    None,
+                    "tmpfs:nextroot",
+                    "/run/nextroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            for d in [
+                "/run/nextroot/proc",
+                "/run/nextroot/dev",
+                "/run/nextroot/run",
+                "/run/nextroot/sys",
+                "/run/nextroot/boot",
+                "/run/nextroot/var",
+                "/run/nextroot/home",
+                "/run/nextroot/tmp",
+                "/run/nextroot/etc",
+                "/run/nextroot/usr",
+                "/run/nextroot/usr/bin",
+                "/run/nextroot/usr/lib",
+            ] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            let next_init_wasm = b"\0asm\x01\x00\x00\x00next-init-payload";
+            write_vfs_file(&actor.vfs, "/run/nextroot/usr/bin/init", next_init_wasm, 0o755).await;
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/etc/os-release",
+                b"VERSION_ID=next-soft-reboot\n",
+                0o644,
+            )
+            .await;
+
+            // A. Kernel SHA-384 mismatch -> CHECK returns eligible=false, PREPARE returns EXDEV!
+            let bad_kdesc = json!({
+                "abi_version": 1,
+                "kind": "os.wasm.uki",
+                "name": "vmlinuz-os-wasm",
+                "version": "3.0.0-os",
+                "architecture": "wasm32",
+                "wasm_path": "/vmlinuz-os-wasm",
+                "sha384": mismatched_uki,
+                "initramfs": "/initramfs.img",
+                "initramfs_sha384": live_initrd,
+            });
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/usr/lib/os-kernel.json",
+                serde_json::to_vec(&bad_kdesc).unwrap().as_slice(),
+                0o444,
+            )
+            .await;
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+            let ctl_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            let check_bad: BootSoftRebootCheckResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_CHECK,
+                        json!({"target_qualified_id": null}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!check_bad.eligible);
+            assert!(!check_bad.kernel_match);
+
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EXDEV
+            );
+
+            // B. Non-PID-1 rejected on BOOT_IOC_SOFT_REBOOT_EXEC with EPERM!
+            let pid2_ctl = actor
+                .vfs
+                .openat(2, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        2,
+                        FdRef::Fd(pid2_ctl + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_EXEC,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+            actor.vfs.close(2, pid2_ctl).await.unwrap();
+
+            // C. Matching kernel + initrd digests -> CHECK -> PREPARE (idempotent) -> EXEC!
+            let good_kdesc = json!({
+                "abi_version": 1,
+                "kind": "os.wasm.uki",
+                "name": "vmlinuz-os-wasm",
+                "version": "3.0.0-os",
+                "architecture": "wasm32",
+                "wasm_path": "/vmlinuz-os-wasm",
+                "sha384": live_uki,
+                "initramfs": "/initramfs.img",
+                "initramfs_sha384": live_initrd,
+            });
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/usr/lib/os-kernel.json",
+                serde_json::to_vec(&good_kdesc).unwrap().as_slice(),
+                0o444,
+            )
+            .await;
+
+            let check_ok: BootSoftRebootCheckResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_CHECK,
+                        json!({"target_qualified_id": null}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(check_ok.eligible);
+            assert!(check_ok.kernel_match);
+            assert!(check_ok.initrd_match);
+
+            let prep1: BootSoftRebootPrepareResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(prep1.prepared);
+            let prep2: BootSoftRebootPrepareResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prep2.attempt_id, prep1.attempt_id, "PREPARE must be idempotent");
+
+            // Open an extra non-stdio FD (`kfd > 2`) on PID 1 to verify EXEC closes it.
+            let extra_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/var/keep.txt", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            assert!(extra_fd > 2);
+
+            let exec_resp: BootSoftRebootExecResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_EXEC,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .expect("Stage 2 soft-reboot EXEC must succeed for PID 1"),
+            )
+            .unwrap();
+            assert_eq!(exec_resp.reexec_path, "/usr/bin/init");
+            assert_eq!(exec_resp.soft_reboot_count, 1);
+            assert_eq!(exec_resp.attempt_id, prep1.attempt_id);
+
+            // Verify every single soft-reboot invariant on the SAME KernelActor:
+            assert_eq!(actor.proc_table.borrow().all_pids(), vec![1]);
+            assert!(
+                non_sys_ns.borrow().mounts().is_empty(),
+                "non-system mount namespace must be retired on soft-reboot"
+            );
+            assert!(
+                matches!(actor.vfs.get_file(1, extra_fd), Err(Errno::EBADF)),
+                "non-stdio FD must be closed on soft-reboot"
+            );
+            for stdio_fd in 0..=2u32 {
+                assert!(
+                    actor.vfs.get_file(1, stdio_fd).is_ok(),
+                    "stdio fd {stdio_fd} must survive soft-reboot"
+                );
+            }
+            assert!(actor.homed_sudo_timestamps.is_empty());
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(1, StartAnchor::Root, BOOT_HEALTHY_PATH, false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(1, StartAnchor::Root, "/run/credentials/demo.service", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+
+            // New `/` is live while `/var` survived!
+            assert_eq!(
+                read_vfs_file_as_root(&actor.vfs, "/etc/os-release")
+                    .await
+                    .unwrap(),
+                b"VERSION_ID=next-soft-reboot\n"
+            );
+            assert_eq!(
+                read_vfs_file_as_root(&actor.vfs, "/var/keep.txt")
+                    .await
+                    .unwrap(),
+                b"persisted-var"
+            );
+            assert_eq!(
+                read_vfs_file_as_root(&actor.vfs, SOFT_REBOOT_COUNT_PATH)
+                    .await
+                    .unwrap(),
+                b"1\n"
+            );
+            assert_eq!(
+                actor.locked_boot_policy().unwrap().attempt_id,
+                Some(exec_resp.attempt_id)
+            );
+
+            // In-place PID 1 re-exec on the SAME KernelActor succeeds and verifies init digest!
+            let loaded = actor
+                .prepare_exec(
+                    1,
+                    &exec_resp.reexec_path,
+                    vec![exec_resp.reexec_path.clone()],
+                    vec![format!("OS_SOFT_REBOOT_COUNT={}", exec_resp.soft_reboot_count)],
+                    false,
+                )
+                .await
+                .expect("in-place PID 1 re-exec after soft-reboot must succeed");
+            assert_eq!(loaded.resolved_path, "/usr/bin/init");
+            assert_eq!(loaded.wasm_bytes.as_slice(), next_init_wasm);
+            assert!(actor.init_pids.contains(&1));
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_soft_reboot_prepare_without_exec_preserves_live_attempt_and_bless() {
+        let dir = unique_p5_dir("soft-reboot-prepare-no-exec");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, _hs, _ps) = build_p5_actor(&dir, "p5-sr-no-exec").await;
+            let live_uki = os_image::digest(b"live-kernel-h3");
+            let live_initrd = os_image::digest(b"live-initrd-h3");
+
+            // Seed a real unblessed live boot attempt (`attempt_id = 1`, `tries_left = 2`) in
+            // `$STATE/boot-state.json` and lock the matching `LockedBootPolicy`.
+            let cand = BootCandidate {
+                qualified_id: "local:os-local.conf".into(),
+                source: BlsEntrySource::Local,
+                release_seq: Some(1),
+                uki_sha384: live_uki.clone(),
+                initrd_sha384: Some(live_initrd.clone()),
+                signature_valid: true,
+            };
+            let mut store = BootStateStore::new();
+            let sel = store
+                .begin_attempt_or_fallback(
+                    &cand.qualified_id,
+                    std::slice::from_ref(&cand),
+                    1,
+                    1_735_030_000,
+                )
+                .unwrap();
+            assert_eq!(sel.attempt.attempt_id, 1);
+            assert_eq!(store.next_attempt_id, 2);
+            assert_eq!(store.entries["local:os-local.conf"].tries_left, 2);
+            assert_eq!(store.entries["local:os-local.conf"].tries_done, 1);
+            crate::boot_ctl::save_host_boot_state(&dir, &store).unwrap();
+            actor.boot_ctl.boot_state = store;
+
+            let live_policy = LockedBootPolicy {
+                version: LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: "local:os-local.conf".into(),
+                source: BlsEntrySource::Local,
+                entry_id: "os-local.conf".into(),
+                uki_sha384: live_uki.clone(),
+                initrd_sha384: Some(live_initrd.clone()),
+                default_cmdline: None,
+                expected_root_sha384: None,
+                extra_sidecars: Vec::new(),
+                effective_cmdline: "root=cowfs:UUID=auto ro".into(),
+                root_target: RootTarget::CowfsLocal {
+                    volume_uuid: None,
+                    subvol: "@root".into(),
+                    read_only: true,
+                },
+                volatile_mode: false,
+                init_path: "/usr/bin/init".into(),
+                locked_at_stage: "stage1".into(),
+                attempt_id: Some(1),
+                sysext_selectors: Vec::new(),
+                confext_selectors: Vec::new(),
+                homed_signer_pins: Vec::new(),
+            };
+            actor.lock_boot_policy(live_policy).unwrap();
+
+            // Stage `/run/nextroot` as a distinct mountpoint with matching kernel descriptor + init.
+            let rcred = Cred::root();
+            for d in ["/run/os", "/run/nextroot"] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            let nextroot_mem = Rc::new(MemFs::new(
+                FsId("tmpfs:nextroot-h3".into()),
+                73,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(nextroot_mem, FsType::TmpFs)),
+                    None,
+                    "tmpfs:nextroot",
+                    "/run/nextroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            for d in [
+                "/run/nextroot/proc",
+                "/run/nextroot/dev",
+                "/run/nextroot/run",
+                "/run/nextroot/sys",
+                "/run/nextroot/boot",
+                "/run/nextroot/var",
+                "/run/nextroot/home",
+                "/run/nextroot/tmp",
+                "/run/nextroot/etc",
+                "/run/nextroot/usr",
+                "/run/nextroot/usr/bin",
+                "/run/nextroot/usr/lib",
+            ] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/usr/bin/init",
+                b"\0asm\x01\x00\x00\x00next-init-h3",
+                0o755,
+            )
+            .await;
+            let good_kdesc = json!({
+                "abi_version": 1,
+                "kind": "os.wasm.uki",
+                "name": "vmlinuz-os-wasm",
+                "version": "3.0.0-os",
+                "architecture": "wasm32",
+                "wasm_path": "/vmlinuz-os-wasm",
+                "sha384": live_uki,
+                "initramfs": "/initramfs.img",
+                "initramfs_sha384": live_initrd,
+            });
+            write_vfs_file(
+                &actor.vfs,
+                "/run/nextroot/usr/lib/os-kernel.json",
+                serde_json::to_vec(&good_kdesc).unwrap().as_slice(),
+                0o444,
+            )
+            .await;
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+            let ctl_fd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            // 1. Run `BOOT_IOC_SOFT_REBOOT_PREPARE` without `EXEC` (even twice after aborting).
+            let prep1: BootSoftRebootPrepareResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(prep1.prepared);
+            assert_eq!(prep1.attempt_id, 2);
+
+            // Simulate an aborted prepare followed by a second fresh prepare.
+            actor.boot_ctl.soft_reboot_plan = None;
+            let prep2: BootSoftRebootPrepareResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_PREPARE,
+                        json!({"target_qualified_id": null, "use_existing_nextroot": true}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prep2.attempt_id, 2);
+
+            // Persistent `$STATE/boot-state.json`, `BOOT_IOC_STATUS`, and locked policy MUST remain
+            // untouched (live `attempt_id == 1`, zero tries burned!).
+            let persisted = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(persisted.active_attempt.as_ref().unwrap().attempt_id, 1);
+            assert_eq!(
+                persisted.active_attempt.as_ref().unwrap().status,
+                BootAttemptStatus::Unblessed
+            );
+            assert_eq!(persisted.next_attempt_id, 2);
+            assert_eq!(persisted.entries["local:os-local.conf"].tries_left, 2);
+            assert_eq!(persisted.entries["local:os-local.conf"].tries_done, 1);
+            assert_eq!(actor.locked_boot_policy().unwrap().attempt_id, Some(1));
+
+            let status: BootStatusResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_STATUS,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status.active_attempt.as_ref().unwrap().attempt_id, 1);
+            assert_eq!(status.entries["local:os-local.conf"].tries_left, 2);
+
+            // 2. Live `BOOT_IOC_BLESS` on `attempt_id = 1` MUST succeed (NO `ESTALE`!).
+            let blessed: BootBlessResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": 1}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .expect("BOOT_IOC_BLESS on live attempt must succeed after PREPARE without EXEC"),
+            )
+            .unwrap();
+            assert_eq!(blessed.attempt.attempt_id, 1);
+            assert_eq!(blessed.attempt.status, BootAttemptStatus::Good);
+            assert_eq!(blessed.entry.last_blessed_attempt_id, Some(1));
+            assert_eq!(blessed.entry.tries_left, 2);
+
+            let after_bless = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(after_bless.active_attempt.as_ref().unwrap().attempt_id, 1);
+            assert_eq!(
+                after_bless.active_attempt.as_ref().unwrap().status,
+                BootAttemptStatus::Good
+            );
+            assert_eq!(after_bless.next_attempt_id, 2);
+
+            // 3. Committing `BOOT_IOC_SOFT_REBOOT_EXEC` now advances persistent `$STATE/boot-state.json`
+            //    to `attempt_id = 2`, rejecting stale bless `1` (`ESTALE`) and accepting bless `2`.
+            let exec_resp: BootSoftRebootExecResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd + SYS_KFD_OFFSET),
+                        BOOT_IOC_SOFT_REBOOT_EXEC,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .expect("EXEC must commit prepared soft-reboot attempt"),
+            )
+            .unwrap();
+            assert_eq!(exec_resp.attempt_id, 2);
+            assert_eq!(actor.locked_boot_policy().unwrap().attempt_id, Some(2));
+
+            let after_exec = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(after_exec.active_attempt.as_ref().unwrap().attempt_id, 2);
+            assert_eq!(after_exec.next_attempt_id, 3);
+            assert_eq!(after_exec.entries["local:os-local.conf"].tries_done, 2);
+
+            let ctl_fd2 = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/boot-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd2 + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": 1}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::ESTALE
+            );
+            let blessed2: BootBlessResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(ctl_fd2 + SYS_KFD_OFFSET),
+                        BOOT_IOC_BLESS,
+                        json!({"action": "good", "expected_attempt_id": 2}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(blessed2.attempt.attempt_id, 2);
+            assert_eq!(blessed2.attempt.status, BootAttemptStatus::Good);
+            actor.vfs.close(1, ctl_fd2).await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_repart_ioctl_list_grow_and_credentials_ro_tmpfs_remount() {
+        let dir = unique_p5_dir("repart-and-tmpfs");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, hs, ps) = build_p5_actor(&dir, "p5-repart").await;
+            let rcred = Cred::root();
+
+            // 1. Test `TmpFs` `MemFs::from_mount_options` + `MS_REMOUNT | MS_RDONLY` for
+            //    `/run/credentials/demo.service/` on native!
+            actor
+                .vfs
+                .mkdirat(1, StartAnchor::Root, "/run/credentials", 0o700)
+                .await
+                .unwrap();
+            actor
+                .vfs
+                .mkdirat(1, StartAnchor::Root, "/run/credentials/demo.service", 0o700)
+                .await
+                .unwrap();
+            let cred_mem = Rc::new(
+                MemFs::from_mount_options(
+                    FsId("tmpfs:creds-test".into()),
+                    80,
+                    &rcred,
+                    Some("mode=0700,size=4m"),
+                    Box::new(|| (1, 0)),
+                )
+                .unwrap(),
+            );
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(MountBacking::new(cred_mem, FsType::TmpFs)),
+                    None,
+                    "tmpfs:creds",
+                    "/run/credentials/demo.service",
+                    MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        noexec: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                    None,
+                )
+                .await
+                .unwrap();
+            write_vfs_file(
+                &actor.vfs,
+                "/run/credentials/demo.service/api_key",
+                b"secret-value",
+                0o400,
+            )
+            .await;
+            actor
+                .vfs
+                .mount(
+                    1,
+                    "tmpfs:creds",
+                    "/run/credentials/demo.service",
+                    Some("tmpfs"),
+                    mount_flags::MS_REMOUNT
+                        | mount_flags::MS_RDONLY
+                        | mount_flags::MS_NOSUID
+                        | mount_flags::MS_NODEV
+                        | mount_flags::MS_NOEXEC,
+                    None,
+                )
+                .await
+                .expect("MS_REMOUNT | MS_RDONLY on tmpfs credentials mount must succeed");
+            assert_eq!(
+                read_vfs_file_as_root(&actor.vfs, "/run/credentials/demo.service/api_key")
+                    .await
+                    .unwrap(),
+                b"secret-value"
+            );
+            assert_eq!(
+                actor
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        "/run/credentials/demo.service/tamper",
+                        abi::O_CREAT | abi::O_RDWR,
+                        0o400,
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EROFS,
+                "writes to RO-remounted /run/credentials/<unit>/ must fail EROFS"
+            );
+
+            // 2. Test `COWFS_IOC_REPART_LIST` + `COWFS_IOC_REPART_GROW` on `/dev/mapper/repartvar`:
+            //    Format at 2 MiB (`data_size = 2 MiB`), close mapper, expand backing + reopen at
+            //    4 MiB (`data_size = 0` dynamic), then invoke `COWFS_IOC_REPART_GROW` -> `BlockStore::grow_to`!
+            let mut raw_luks = vec![0u8; 3 * 1024 * 1024]; // 1 MiB header + 2 MiB payload
+            let luks_opts = os_luks2::FormatOptions {
+                label: "repart-var".into(),
+                uuid: Some("12345678-1234-4123-8123-123456789abc".into()),
+                sector_size: 512,
+                kdf: os_luks2::kdf::KdfParams::Pbkdf2 {
+                    hash: "sha512".into(),
+                    iterations: 1_000,
+                },
+                digest_iterations: 1_000,
+                hdr_size: Some(16_384),
+                keyslots_size: Some(524_288),
+                data_offset: Some(1024 * 1024),
+                ..os_luks2::FormatOptions::default()
+            };
+            os_luks2::format_to_writer(
+                &mut std::io::Cursor::new(raw_luks.as_mut_slice()),
+                b"repart-pass",
+                &luks_opts,
+            )
+            .unwrap();
+            write_vfs_file(&actor.vfs, "/run/repart-var.img", &raw_luks, 0o600).await;
+
+            let dm_reg = Arc::clone(actor.dev_fs.backend().dm_reg());
+            let open_repart_dm = |vfs: &Vfs, dm_reg: &Arc<vfs::dmcrypt::DmCryptRegistry>| {
+                let vfs = vfs.clone();
+                let dm_reg = Arc::clone(dm_reg);
+                async move {
+                    let img = read_vfs_file_as_root(&vfs, "/run/repart-var.img")
+                        .await
+                        .unwrap();
+                    let bfd = vfs
+                        .openat(1, StartAnchor::Root, "/run/repart-var.img", abi::O_RDWR, 0)
+                        .await
+                        .unwrap();
+                    let bfile = vfs.get_file(1, bfd).unwrap();
+                    vfs.close(1, bfd).await.unwrap();
+                    let unlocked = os_luks2::open_from_reader(
+                        &mut std::io::Cursor::new(img.as_slice()),
+                        b"repart-pass",
+                        &os_luks2::kdf::KdfLimits::default(),
+                    )
+                    .unwrap();
+                    dm_reg
+                        .create_mapping_from_unlocked(
+                            &Cred::root(),
+                            bfile,
+                            "repartvar".into(),
+                            "/run/repart-var.img".into(),
+                            unlocked,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            open_repart_dm(&actor.vfs, &dm_reg).await;
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+            let dm_kfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/mapper/repartvar", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_MKFS,
+                    json!({"role": "var", "label": "repart-var", "repart_factory_reset": true}),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            actor.vfs.close(1, dm_kfd).await.unwrap();
+
+            // Tear down mapper, extend `/run/repart-var.img` from 3 MiB -> 5 MiB (4 MiB payload),
+            // reopen mapper dynamically, and grow `BlockStore` via `COWFS_IOC_REPART_GROW`!
+            dm_reg.remove_mapping(&rcred, "repartvar").await.unwrap();
+            let bfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/run/repart-var.img", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            actor.vfs.ftruncate(1, bfd, 5 * 1024 * 1024).await.unwrap();
+            actor.vfs.fsync(1, bfd).await.unwrap();
+            actor.vfs.close(1, bfd).await.unwrap();
+            open_repart_dm(&actor.vfs, &dm_reg).await;
+
+            // RO fd is rejected with EBADF on mutating COWFS_IOC_REPART_GROW.
+            let dm_ro_kfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/mapper/repartvar", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(dm_ro_kfd + SYS_KFD_OFFSET),
+                        cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                        json!({"new_size_bytes": 4 * 1024 * 1024}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EBADF
+            );
+            actor.vfs.close(1, dm_ro_kfd).await.unwrap();
+
+            let dm_kfd2 = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/mapper/repartvar", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            // Shrinking below current 2 MiB fails EINVAL.
+            assert_eq!(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(dm_kfd2 + SYS_KFD_OFFSET),
+                        cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                        json!({"new_size_bytes": 1024 * 1024}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL
+            );
+
+            // Growing 2 MiB -> 4 MiB succeeds and stamps `trusted.repart.*` xattrs!
+            let grow_val = actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(dm_kfd2 + SYS_KFD_OFFSET),
+                    cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                    json!({
+                        "new_size_bytes": 4 * 1024 * 1024,
+                        "repart_type": "var",
+                        "repart_uuid": "12345678-1234-4123-8123-123456789abc",
+                        "factory_reset": true,
+                    }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("COWFS_IOC_REPART_GROW on /dev/mapper/repartvar must succeed");
+            let grow: RepartGrowResp = serde_json::from_value(grow_val).unwrap();
+            assert_eq!(grow.old_size_bytes, 2 * 1024 * 1024);
+            assert_eq!(grow.new_size_bytes, 4 * 1024 * 1024);
+            assert!(grow.grew);
+            assert!(grow.factory_reset);
+
+            // Also add a logical `os-cowfs` volume on `/dev/vd0`, grow its logical repart quota,
+            // and verify `COWFS_IOC_REPART_LIST` reports BOTH volumes accurately!
+            let log_vid = VolumeId("repart-logical-home".into());
+            CowFs::format_volume_with_role(
+                &*hs,
+                &*ps,
+                log_vid.clone(),
+                0,
+                0,
+                0o755,
+                (actor.clock)(),
+                Some("home"),
+                Some("home"),
+            )
+            .await
+            .unwrap();
+            let log_dev = Rc::new(CowFsVolumeDevice::unmounted(
+                log_vid.clone(),
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                abi::contract::WriterModel::Local,
+                abi::contract::Durability::TreeCommit,
+                Rc::clone(&actor.clock),
+            ));
+            actor.vblk.attach_named("vd0", log_dev).unwrap();
+            let rdev = actor.vblk.registered_rdev("vd0").unwrap();
+            actor
+                .dev_fs
+                .mknod(&rcred, &actor.dev_fs.root(), "vd0", 0o660, &rdev)
+                .await
+                .unwrap();
+            let vd0_kfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/vd0", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let log_grow: RepartGrowResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(vd0_kfd + SYS_KFD_OFFSET),
+                        cowfs_ioctl::COWFS_IOC_REPART_GROW,
+                        json!({
+                            "new_size_bytes": 16 * 1024 * 1024,
+                            "repart_type": "home",
+                            "factory_reset": false,
+                        }),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(log_grow.volume, "repart-logical-home");
+            assert_eq!(log_grow.new_size_bytes, 16 * 1024 * 1024);
+            assert!(log_grow.grew);
+
+            let list: RepartListResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(dm_kfd2 + SYS_KFD_OFFSET),
+                        cowfs_ioctl::COWFS_IOC_REPART_LIST,
+                        json!(null),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            let dm_entry = list
+                .volumes
+                .iter()
+                .find(|v| v.volume == "dm:repartvar")
+                .expect("dm:repartvar must appear in COWFS_IOC_REPART_LIST");
+            assert_eq!(dm_entry.repart_type, Some(RepartPartitionType::Var));
+            assert_eq!(dm_entry.size_bytes, 4 * 1024 * 1024);
+            assert!(dm_entry.factory_reset);
+
+            let home_entry = list
+                .volumes
+                .iter()
+                .find(|v| v.volume == "repart-logical-home")
+                .expect("repart-logical-home must appear in COWFS_IOC_REPART_LIST");
+            assert_eq!(home_entry.repart_type, Some(RepartPartitionType::Home));
+            assert_eq!(home_entry.size_bytes, 16 * 1024 * 1024);
+            assert!(!home_entry.factory_reset);
+
+            actor.vfs.close(1, vd0_kfd).await.unwrap();
+            actor.vfs.close(1, dm_kfd2).await.unwrap();
+            dm_reg.remove_mapping(&rcred, "repartvar").await.unwrap();
         }));
         let _ = fs::remove_dir_all(&dir);
     }

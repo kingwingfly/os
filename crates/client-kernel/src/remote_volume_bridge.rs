@@ -3296,6 +3296,160 @@ pub(crate) async fn format_remote_cowfs_in_tenant(
     format_remote_cowfs_with_host(&store, &*vault, volume, &req).await
 }
 
+/// Execute `Operation::FactoryResetVolume` directly over a [`RemoteVolumeTransport`] (sending
+/// `POST /api/volumes/rpc`), revoking all historical `volume_dek_wraps` and purging snapshots
+/// with a cryptographic lineage break.
+pub(crate) async fn factory_reset_via_transport<T: RemoteVolumeTransport + ?Sized>(
+    transport: &T,
+    volume_id: &str,
+    force_evict_readers: bool,
+) -> vfs::Result<abi::remote_volume::FactoryResetResp> {
+    let raw = serde_json::to_vec(&abi::remote_volume::Request {
+        version: abi::remote_volume::REMOTE_VOLUME_PROTOCOL,
+        volume: VolumeId(volume_id.to_string()),
+        call: abi::remote_volume::Operation::FactoryResetVolume {
+            expected: None,
+            force_evict_readers,
+            new_head: None,
+            new_nodes: Vec::new(),
+            encryption_mode: None,
+            initial_epoch: None,
+        },
+    })
+    .map_err(|_| Errno::EINVAL)?;
+    let reply = transport
+        .fetch("POST", "/api/volumes/rpc", &[], &raw)
+        .await?;
+    if reply.status != 200 {
+        if let Ok(err) = serde_json::from_slice::<VolumeError>(&reply.body) {
+            return Err(err.errno);
+        }
+        return Err(match reply.status {
+            400 => Errno::EINVAL,
+            401 | 403 => Errno::EACCES,
+            404 => Errno::ENOENT,
+            409 => Errno::ESTALE,
+            423 => Errno::EBUSY,
+            _ => Errno::EIO,
+        });
+    }
+    match serde_json::from_slice::<abi::remote_volume::Response>(&reply.body)
+        .map_err(|_| Errno::EIO)?
+    {
+        abi::remote_volume::Response::FactoryReset(resp) => Ok(resp),
+        _ => Err(Errno::EIO),
+    }
+}
+
+/// Execute Cloud `/var` cryptographic factory reset, preferring the Worker JS coordination hook
+/// `self.cloudFactoryResetVolume` (which calls `POST /api/volumes/factory-reset`) when installed,
+/// and falling back to `Operation::FactoryResetVolume` over `BrowserVolumeTransport`
+/// (`POST /api/volumes/rpc`).
+pub(crate) async fn factory_reset_remote_volume(
+    state: Rc<RefCell<crate::State>>,
+    pid: Option<u32>,
+    cred: &Cred,
+    tenant: &str,
+    volume_id: &str,
+    test_transport: Option<Rc<dyn RemoteVolumeTransport>>,
+) -> vfs::Result<abi::remote_volume::FactoryResetResp> {
+    if !abi::auth_v2::valid_id(volume_id) || !abi::cluster_state::valid_tenant_name(tenant) {
+        return Err(Errno::EINVAL);
+    }
+    if let Some(transport) = test_transport {
+        return factory_reset_via_transport(&*transport, volume_id, true).await;
+    }
+    let transport = BrowserVolumeTransport::derive(
+        state,
+        pid,
+        cred,
+        volume_id,
+        false,
+        Some(tenant.to_string()),
+        RekeySignal::new(),
+    )
+    .await?;
+    if let Ok((global, hook)) = crate::cloudfs::installed("cloudFactoryResetVolume") {
+        let req_json = serde_json::json!({
+            "tenant": tenant,
+            "volume_id": volume_id,
+            "confirm": abi::boot_ctl::FACTORY_RESET_CONFIRM,
+            "force_evict_readers": true,
+            "process_token": transport.auth.token,
+            "instance_id": transport.auth.instance,
+        })
+        .to_string();
+        let promise = hook
+            .call1(&global, &JsValue::from_str(&req_json))
+            .map_err(|_| Errno::ENOTCONN)?;
+        let js_promise = wasm_bindgen::JsCast::dyn_into::<js_sys::Promise>(promise)
+            .map_err(|_| Errno::EIO)?;
+        let val = wasm_bindgen_futures::JsFuture::from(js_promise)
+            .await
+            .map_err(|js_err| {
+                if let Ok(err_val) = js_sys::Reflect::get(&js_err, &JsValue::from_str("errno"))
+                    && let Some(err_str) = err_val.as_string()
+                    && let Ok(errno) =
+                        serde_json::from_value::<Errno>(serde_json::Value::String(err_str))
+                {
+                    return errno;
+                }
+                if let Ok(st_val) = js_sys::Reflect::get(&js_err, &JsValue::from_str("status"))
+                    && let Some(code) = st_val.as_f64()
+                {
+                    return match code as u16 {
+                        400 => Errno::EINVAL,
+                        401 | 403 => Errno::EACCES,
+                        404 => Errno::ENOENT,
+                        409 => Errno::ESTALE,
+                        423 => Errno::EBUSY,
+                        _ => Errno::EIO,
+                    };
+                }
+                Errno::ENOTCONN
+            })?;
+        let text = val.as_string().ok_or(Errno::EIO)?;
+        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| Errno::EIO)?;
+        if let Some(err_code) = parsed.get("errno").and_then(|v| v.as_str())
+            && let Ok(errno) =
+                serde_json::from_value::<Errno>(serde_json::Value::String(err_code.to_string()))
+        {
+            return Err(errno);
+        }
+        let purged_wraps = parsed
+            .get("purged_wraps")
+            .and_then(|v| v.as_u64())
+            .ok_or(Errno::EIO)?;
+        let purged_snapshots = parsed
+            .get("purged_snapshots")
+            .and_then(|v| v.as_u64())
+            .ok_or(Errno::EIO)?;
+        let purged_keyrings = parsed
+            .get("purged_keyrings")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let new_incarnation = parsed
+            .get("new_incarnation")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        let new_origin_lineage_id = match parsed
+            .get("new_origin_lineage_id")
+            .and_then(|v| v.as_str())
+        {
+            Some(hex) => Some(LineageId::from_hex(hex).map_err(|_| Errno::EIO)?),
+            None => None,
+        };
+        return Ok(abi::remote_volume::FactoryResetResp {
+            purged_wraps,
+            purged_snapshots,
+            purged_keyrings,
+            new_incarnation,
+            new_origin_lineage_id,
+        });
+    }
+    factory_reset_via_transport(&transport, volume_id, true).await
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(

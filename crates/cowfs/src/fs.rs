@@ -53,12 +53,37 @@ pub const XATTR_COWFS_LAYOUT_VERSION: &str = abi::volume::XATTR_COWFS_LAYOUT_VER
 pub const XATTR_COWFS_ETC_SHA384: &str = abi::volume::XATTR_COWFS_ETC_SHA384;
 /// Canonical Phase 4 amutable root layout version stamped on fresh roots.
 pub const AMUTABLE_LAYOUT_VERSION: &str = abi::volume::AMUTABLE_LAYOUT_V1;
+/// Root-inode xattr recording whether `systemd-repart` marked this volume for factory reset
+/// (`"yes"` or `"no"`).
+pub const XATTR_REPART_FACTORY_RESET: &str = "trusted.repart.factory_reset";
+/// Root-inode xattr recording the logical target size in bytes managed by `systemd-repart`.
+pub const XATTR_REPART_SIZE_BYTES: &str = "trusted.repart.size_bytes";
+/// Root-inode xattr recording the `systemd-repart` partition type
+/// (`esp|root|usr|var|home|swap|linux-generic`).
+pub const XATTR_REPART_TYPE: &str = "trusted.repart.type";
+/// Root-inode xattr recording the canonical lowercase RFC 4122 UUID assigned by `systemd-repart`.
+pub const XATTR_REPART_UUID: &str = "trusted.repart.uuid";
 /// Allowed values for [`XATTR_COWFS_ROLE`] (`trusted.cowfs.role`).
 pub const VALID_COWFS_ROLES: [&str; 5] = ["esp", "root", "usr", "var", "home"];
+/// Allowed values for [`XATTR_REPART_TYPE`] (`trusted.repart.type`).
+pub const VALID_REPART_TYPES: [&str; 7] = [
+    "esp",
+    "root",
+    "usr",
+    "var",
+    "home",
+    "swap",
+    "linux-generic",
+];
 
 /// Returns `true` if `role` is one of the five DPS volume roles (`esp|root|usr|var|home`).
 pub fn is_valid_cowfs_role(role: &str) -> bool {
     VALID_COWFS_ROLES.contains(&role)
+}
+
+/// Returns `true` if `part_type` is a valid `systemd-repart` partition type.
+pub fn is_valid_repart_type(part_type: &str) -> bool {
+    VALID_REPART_TYPES.contains(&part_type)
 }
 
 /// Returns `true` if `hex` is a canonical 96-character lowercase hexadecimal SHA-384 digest.
@@ -1977,6 +2002,171 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             &root_handle,
             XATTR_COWFS_ETC_SHA384,
             hex.as_bytes(),
+            XattrFlags::empty(),
+        )
+        .await
+    }
+
+    /// Read the `systemd-repart` factory-reset flag (`trusted.repart.factory_reset`: `"yes"`/`"no"`)
+    /// stored on `ROOT_INO`. Returns `Ok(None)` when unset, or `Err(Errno::EIO)` if malformed.
+    pub async fn repart_factory_reset(&self) -> Result<Option<bool>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(
+                self.default_ctx(),
+                &Cred::root(),
+                &root_handle,
+                XATTR_REPART_FACTORY_RESET,
+            )
+            .await
+        {
+            Ok(bytes) => match bytes.as_slice() {
+                b"yes" => Ok(Some(true)),
+                b"no" => Ok(Some(false)),
+                _ => Err(Errno::EIO),
+            },
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp `trusted.repart.factory_reset` (`"yes"` or `"no"`) on `ROOT_INO`.
+    pub async fn set_repart_factory_reset(&self, factory_reset: bool) -> Result<()> {
+        let val: &[u8] = if factory_reset { b"yes" } else { b"no" };
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_REPART_FACTORY_RESET,
+            val,
+            XattrFlags::empty(),
+        )
+        .await
+    }
+
+    /// Read the `systemd-repart` logical size (`trusted.repart.size_bytes`) stored on `ROOT_INO`.
+    /// Returns `Ok(None)` when unset, or `Err(Errno::EIO)` if not a canonical base-10 `u64`.
+    pub async fn repart_size_bytes(&self) -> Result<Option<u64>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(
+                self.default_ctx(),
+                &Cred::root(),
+                &root_handle,
+                XATTR_REPART_SIZE_BYTES,
+            )
+            .await
+        {
+            Ok(bytes) => {
+                let raw = String::from_utf8(bytes).map_err(|_| Errno::EIO)?;
+                let parsed = raw.parse::<u64>().map_err(|_| Errno::EIO)?;
+                if parsed.to_string() != raw {
+                    return Err(Errno::EIO);
+                }
+                Ok(Some(parsed))
+            }
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp `trusted.repart.size_bytes` on `ROOT_INO` as a canonical base-10 integer.
+    pub async fn set_repart_size_bytes(&self, size_bytes: u64) -> Result<()> {
+        let encoded = size_bytes.to_string();
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_REPART_SIZE_BYTES,
+            encoded.as_bytes(),
+            XattrFlags::empty(),
+        )
+        .await
+    }
+
+    /// Read the `systemd-repart` partition type (`trusted.repart.type`) stored on `ROOT_INO`.
+    /// Returns `Ok(None)` when unset, or `Err(Errno::EIO)` if invalid.
+    pub async fn repart_type(&self) -> Result<Option<String>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(
+                self.default_ctx(),
+                &Cred::root(),
+                &root_handle,
+                XATTR_REPART_TYPE,
+            )
+            .await
+        {
+            Ok(bytes) => {
+                let raw = String::from_utf8(bytes).map_err(|_| Errno::EIO)?;
+                if !is_valid_repart_type(&raw) {
+                    return Err(Errno::EIO);
+                }
+                Ok(Some(raw))
+            }
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp `trusted.repart.type` (`esp|root|usr|var|home|swap|linux-generic`) on `ROOT_INO`.
+    pub async fn set_repart_type(&self, part_type: &str) -> Result<()> {
+        if !is_valid_repart_type(part_type) {
+            return Err(Errno::EINVAL);
+        }
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_REPART_TYPE,
+            part_type.as_bytes(),
+            XattrFlags::empty(),
+        )
+        .await
+    }
+
+    /// Read the `systemd-repart` partition UUID (`trusted.repart.uuid`) stored on `ROOT_INO`.
+    /// Returns `Ok(None)` when unset, or `Err(Errno::EIO)` if not a canonical lowercase RFC 4122 UUID.
+    pub async fn repart_uuid(&self) -> Result<Option<String>> {
+        let root_handle = Filesystem::root(self);
+        match self
+            .fs_getxattr(
+                self.default_ctx(),
+                &Cred::root(),
+                &root_handle,
+                XATTR_REPART_UUID,
+            )
+            .await
+        {
+            Ok(bytes) => {
+                let raw = String::from_utf8(bytes).map_err(|_| Errno::EIO)?;
+                let parsed = crate::gpt::GptGuid::parse(&raw).map_err(|_| Errno::EIO)?;
+                if parsed.is_zero() || parsed.to_uuid_string() != raw {
+                    return Err(Errno::EIO);
+                }
+                Ok(Some(raw))
+            }
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stamp canonical lowercase RFC 4122 UUID (`trusted.repart.uuid`) on `ROOT_INO`.
+    pub async fn set_repart_uuid(&self, uuid: &str) -> Result<()> {
+        let parsed = crate::gpt::GptGuid::parse(uuid)?;
+        if parsed.is_zero() || parsed.to_uuid_string() != uuid {
+            return Err(Errno::EINVAL);
+        }
+        let root_handle = Filesystem::root(self);
+        self.fs_setxattr(
+            self.default_ctx(),
+            &Cred::root(),
+            &root_handle,
+            XATTR_REPART_UUID,
+            uuid.as_bytes(),
             XattrFlags::empty(),
         )
         .await
@@ -9559,6 +9749,163 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(block_on(rw_fs.etc_sha384()), Err(Errno::EIO));
+        block_on(rw_fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn repart_root_xattr_helpers_round_trip_and_validate() {
+        use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-repart-xattrs".into());
+        let now = Timespec { sec: 500, nsec: 0 };
+        block_on(CowFs::format_volume(&*hs, &*ps, vol.clone(), 0, 0, 0o755, now)).unwrap();
+
+        let fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+
+        // Unset by default.
+        assert_eq!(block_on(fs.repart_factory_reset()).unwrap(), None);
+        assert_eq!(block_on(fs.repart_size_bytes()).unwrap(), None);
+        assert_eq!(block_on(fs.repart_type()).unwrap(), None);
+        assert_eq!(block_on(fs.repart_uuid()).unwrap(), None);
+
+        // Set & read factory_reset ("yes"/"no") and size_bytes.
+        block_on(fs.set_repart_factory_reset(true)).unwrap();
+        assert_eq!(block_on(fs.repart_factory_reset()).unwrap(), Some(true));
+        let root_h = fs.root();
+        assert_eq!(
+            block_on(fs.getxattr(&Cred::root(), &root_h, XATTR_REPART_FACTORY_RESET)).unwrap(),
+            b"yes"
+        );
+        block_on(fs.set_repart_factory_reset(false)).unwrap();
+        assert_eq!(block_on(fs.repart_factory_reset()).unwrap(), Some(false));
+        assert_eq!(
+            block_on(fs.getxattr(&Cred::root(), &root_h, XATTR_REPART_FACTORY_RESET)).unwrap(),
+            b"no"
+        );
+
+        block_on(fs.set_repart_size_bytes(64 * 1024 * 1024)).unwrap();
+        assert_eq!(
+            block_on(fs.repart_size_bytes()).unwrap(),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            block_on(fs.getxattr(&Cred::root(), &root_h, XATTR_REPART_SIZE_BYTES)).unwrap(),
+            b"67108864"
+        );
+
+        for ty in VALID_REPART_TYPES {
+            block_on(fs.set_repart_type(ty)).unwrap();
+            assert_eq!(block_on(fs.repart_type()).unwrap().as_deref(), Some(ty));
+        }
+        assert_eq!(block_on(fs.set_repart_type("bogus")), Err(Errno::EINVAL));
+
+        let uuid = "4d21b016-b534-45c2-a9fb-5c16e091fd2d";
+        block_on(fs.set_repart_uuid(uuid)).unwrap();
+        assert_eq!(block_on(fs.repart_uuid()).unwrap().as_deref(), Some(uuid));
+        assert_eq!(
+            block_on(fs.set_repart_uuid(&uuid.to_uppercase())),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            block_on(fs.set_repart_uuid("00000000-0000-0000-0000-000000000000")),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(block_on(fs.set_repart_uuid("not-a-uuid")), Err(Errno::EINVAL));
+
+        block_on(fs.set_repart_factory_reset(true)).unwrap();
+        block_on(fs.commit_tx_group()).unwrap();
+        block_on(fs.close_clean()).unwrap();
+
+        // Read-only mount reads cleanly and rejects mutations with EROFS.
+        let ro_fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+        assert_eq!(block_on(ro_fs.repart_factory_reset()).unwrap(), Some(true));
+        assert_eq!(
+            block_on(ro_fs.repart_size_bytes()).unwrap(),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            block_on(ro_fs.repart_type()).unwrap().as_deref(),
+            Some("linux-generic")
+        );
+        assert_eq!(
+            block_on(ro_fs.repart_uuid()).unwrap().as_deref(),
+            Some(uuid)
+        );
+        assert_eq!(
+            block_on(ro_fs.set_repart_factory_reset(false)),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(
+            block_on(ro_fs.set_repart_size_bytes(1024)),
+            Err(Errno::EROFS)
+        );
+        drop(ro_fs);
+
+        // Corrupted xattrs fail closed with EIO.
+        let rw_fs = block_on(CowFs::open(
+            hs,
+            ps,
+            vol,
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+        let root_h = rw_fs.root();
+        block_on(rw_fs.setxattr(
+            &Cred::root(),
+            &root_h,
+            XATTR_REPART_FACTORY_RESET,
+            b"maybe",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        assert_eq!(block_on(rw_fs.repart_factory_reset()), Err(Errno::EIO));
+
+        block_on(rw_fs.setxattr(
+            &Cred::root(),
+            &root_h,
+            XATTR_REPART_SIZE_BYTES,
+            b"+123",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        assert_eq!(block_on(rw_fs.repart_size_bytes()), Err(Errno::EIO));
+
+        block_on(rw_fs.setxattr(
+            &Cred::root(),
+            &root_h,
+            XATTR_REPART_TYPE,
+            b"invalid",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        assert_eq!(block_on(rw_fs.repart_type()), Err(Errno::EIO));
+
+        block_on(rw_fs.setxattr(
+            &Cred::root(),
+            &root_h,
+            XATTR_REPART_UUID,
+            b"not-a-uuid",
+            XattrFlags::empty(),
+        ))
+        .unwrap();
+        assert_eq!(block_on(rw_fs.repart_uuid()), Err(Errno::EIO));
         block_on(rw_fs.close_clean()).unwrap();
     }
 }
