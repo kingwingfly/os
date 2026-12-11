@@ -1450,10 +1450,40 @@ test('multi-tab flock and fcntl byte-range locks enforce EAGAIN, blocking wakeup
   tab2.close();
 });
 
-test('warmed service and mountctl run after all network access stops', { timeout: 30000 }, async t => {
+// Phase 4 boots strictly root-only (`uid 0`); per-user `user-session@<uid>.service` and
+// `exportd` publishing (`peer.uid != 0`) require an active unprivileged `homed` user session.
+async function activateHomedSession(host, username = 'alice', uid = 60001, password = 'test-homed-pass-1') {
+  const keyPath = `/tmp/${username}-homed.key`;
+  const keygen = await host.exec(['homectl', 'keygen', '--out', keyPath, '--force', '--json']);
+  assert.equal(keygen.status, 0, `homectl keygen failed: ${keygen.stderr}`);
+  const enroll = await host.exec(['homectl', 'enroll-signer', `${keyPath}.pub.json`, '--json']);
+  assert.equal(enroll.status, 0, `homectl enroll-signer failed: ${enroll.stderr}`);
+  const created = await host.exec([
+    'homectl', 'create', username,
+    '--storage=luks2',
+    '--uid', String(uid),
+    '--image-size-mib', '2',
+    '--signer-key', keyPath,
+    '--password-stdin',
+    '--pbkdf-memory', '47104',
+    '--pbkdf-force-iterations', '1',
+    '--pbkdf-parallel', '1',
+    '--activate',
+    '--json',
+  ], `${password}\n`);
+  assert.equal(created.status, 0, `homectl create failed: ${created.stderr}`);
+  const [loginRes] = await host.call('mount_sys', { calls: [{ login: { username, password } }] });
+  assert.ok('ok' in loginRes, `login ${username} failed: ${JSON.stringify(loginRes)}`);
+  await host.call('login_refresh', { fromServer: false });
+  const s = await host.call('source_session');
+  assert.equal(s.uid, uid, `expected active homed session uid ${uid}, got ${JSON.stringify(s)}`);
+  return s;
+}
+
+test('warmed service and mountctl run after all network access stops', { timeout: 60000 }, async t => {
   const host = serviceHost();
   t.after(() => host.close());
-  const s = await host.call('source_session');
+  const s = await activateHomedSession(host);
   await host.call('unix_rpc', { socket: `/run/user/${s.uid}/export.sock`, loginEpoch: s.loginEpoch, request: { op: 'list' } });
   for (const name of ['service', 'mountctl']) assert.equal((await host.exec([name, '--help'])).status, 0);
   await host.call('test_offline', { enabled: true });
@@ -1470,7 +1500,7 @@ test('packaged mountd and exportd serve offline files, retained descriptors, con
   const host = serviceHost();
   t.after(() => host.close());
   const { call } = host;
-  const s = await call('source_session');
+  const s = await activateHomedSession(host);
   const socket = (service, request, extra = {}) => call('unix_rpc', {
     loginEpoch: s.loginEpoch, socket: `/run/user/${s.uid}/${service}.sock`,
     fallbackSocket: `/run/${service}/control.sock`, request, ...extra,

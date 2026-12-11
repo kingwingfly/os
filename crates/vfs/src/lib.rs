@@ -45,8 +45,8 @@ pub mod net;
 // `vfs::fs::sysfs` / `vfs::drivers::vblk` / `vfs::net::unix_sock` or legacy `vfs::*`.
 pub use drivers::{dmcrypt, gui_headless, guidev, loopdev, tundev, vblk};
 pub use fs::{
-    cgroupfs, cloud, cloud_http, debugfs, devfs, helperfs, hostfs, imagefs, memfs, mqueue, procfs,
-    securityfs, sharefs_ipc, sysfs,
+    cgroupfs, cloud, cloud_http, debugfs, devfs, helperfs, hostfs, imagefs, memfs, mqueue,
+    overlayfs, procfs, securityfs, sharefs_ipc, sysfs,
 };
 pub use net::unix_sock;
 
@@ -63,6 +63,12 @@ pub use fs::kernfs::{Kernfs, KernfsNode, KernfsOps};
 pub use fs::libfs::PseudoFs;
 pub use fs::mqueue::{MqAttr, MqueueFs};
 pub use fs::nsfs::NsKind;
+pub use fs::overlayfs::{
+    MAX_OVERLAY_LOWERS, MAX_OVERLAY_STACK_DEPTH, OVERLAY_OPAQUE_XATTR, OVERLAY_WH_OPAQUE,
+    OVERLAY_WH_PREFIX, OVERLAY_XATTR_PREFIX, OverlayConfig, OverlayFs, OverlayLayer,
+    OverlayMountOpts, OverlayUpper, default_locked_base_paths_for_target,
+    is_locked_base_mount_target, parse_overlay_mount_options, target_shadows_locked_base_path,
+};
 pub use fs::pipefs::{PIPE_BUF, PIPE_CAPACITY, PIPE_MAX_CAPACITY, PipeChannel, PipeFile};
 pub use fs::securityfs::{SecurityFs, SecurityFsOps, new_securityfs};
 pub use fs::sockfs::{SocketFile, SocketTransport};
@@ -142,6 +148,28 @@ pub trait Filesystem {
     fn id(&self) -> &FsId;
     /// What the driver provides (contract §3); every gate is read against it.
     fn capabilities(&self) -> FsCapabilities;
+    /// Stacking depth of this filesystem (`0` for non-stacking leaf filesystems; `1 + max_child`
+    /// for [`OverlayFs`]). Enforces Linux's `FILESYSTEM_MAX_STACK_DEPTH = 2` cap.
+    fn stack_depth(&self) -> usize {
+        0
+    }
+    /// Returns `true` when `handle` resolves to (or beneath) an immutable locked base path
+    /// enforced by a stacked filesystem such as [`OverlayFs`].
+    fn is_locked_base_handle(&self, _handle: &Handle) -> bool {
+        false
+    }
+    /// Locked base paths relative to `handle` enforced beneath `handle` by a stacked filesystem
+    /// such as [`OverlayFs`]. Defaults to empty for non-stacking filesystems.
+    fn locked_base_paths_under(&self, _handle: &Handle) -> Vec<String> {
+        Vec::new()
+    }
+    /// If this filesystem is an immutable-layer union (e.g., `OverlayFs`) and `node`
+    /// is backed strictly by an unmodified read-only lower layer (never copied up or
+    /// created in a writable upper layer), returns the underlying `(FsId, NodeId)`
+    /// origin (unwrapping stacked overlays recursively). Returns `None` otherwise.
+    fn underlying_lower_origin(&self, _node: NodeId) -> Option<(FsId, NodeId)> {
+        None
+    }
     fn root(&self) -> Handle;
 
     fn lookup<'a>(&'a self, cred: &'a Cred, dir: &'a Handle, name: &'a str)

@@ -26,11 +26,11 @@ export function serviceHost() {
     else request.resolve(ok);
   });
   worker.on('error', error => { for (const request of pending.values()) request.reject(error); pending.clear(); });
-  async function exec(argv) {
+  async function exec(argv, stdin = '') {
     const run = crypto.randomUUID(), stream = { stdout: '', stderr: '' };
     output.set(run, stream);
     try {
-      const result = await call('run', { run, stages: [{ path: '/usr/bin/' + argv[0], argv }], options: { cwd: '/', stdin: '' } });
+      const result = await call('run', { run, stages: [{ path: '/usr/bin/' + argv[0], argv }], options: { cwd: '/', stdin } });
       return { status: result.status, stdout: result.stdout || stream.stdout, stderr: stream.stderr };
     } finally { output.delete(run); }
   }

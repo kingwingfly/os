@@ -13,8 +13,22 @@
 //! - Rejects 3rd-party public scopes (`"public"`, `"community"`, etc.): only `official_public`
 //!   (`root` + offline cold-root delegation), `private`, and `org` are permitted.
 
+#[path = "importctl_tar.rs"]
+mod tar_ext;
+
 use crate::sysrootctl::{format_cloud_ctl_open_error, url_encode_param, validate_segment};
+use abi::boot::{compare_vpick_version, valid_ext_selector_slug, valid_vpick_version};
 use abi::contract::cowfs_ioctl;
+use abi::ext_ctl::{
+    CONFEXT_SEARCH_DIRS, EXPECTED_EXTENSION_ARCH, ExtStatusResp, ExtensionClass, ExtensionRelease,
+    ExtensionScope, SYSEXT_SEARCH_DIRS, parse_vpick_filename,
+};
+use abi::fs::{FileType as AbiFileType, OpenOptions as VfsOpenOptions, Timespec};
+use abi::homed::{
+    HomedListReq, HomedListResp, HomedRemoveReq, HomedRemoveResp, HomedUserState,
+    valid_homed_username,
+};
+use os_utilities::homectl::{HomedBackend as _, OsHomedBackend};
 use abi::registry::{
     CowfsOciAttachSig, CowfsOciImportReq, CowfsOciImportResp, CowfsOciPushReq, CowfsOciPushResp,
 };
@@ -23,6 +37,11 @@ use abi::volume::{CowfsFsckReq, CowfsFsckResp, CowfsInfoResp};
 use abi::{Call, Errno};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use cowfs::archive_pack::{
+    CowPackEntry, CowPackEntryKind, CowPackLimits, CowPackOptions, SliceArchiveReader,
+    open_archive_cowfs, pack_entries_to_cowpack_vec,
+};
+use cowfs::fs::CowFsConfig;
 use cowfs::oci_client::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, CatalogDdiManifestV4, CatalogScope,
     DdiKind, Detached, DualSignatureV4, ENCRYPTION_MODE_ENCRYPTED,
@@ -37,12 +56,17 @@ use pqc_auth::publisher_key::{
     PUBLISHER_BUNDLE_PLAINTEXT_LEN, PublisherKeyBundle, SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
     publisher_dsa_kid_hex, publisher_slh_kid_hex, sign_dual_with_publisher_bundle_ctx,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
-use std::path::Path;
+use std::io::{self, Read as _};
+#[cfg(not(target_os = "wasi"))]
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use vfs::{Cred, Filesystem as _};
 use zeroize::Zeroizing;
 
 /// Upper bound on raw archive bytes buffered into memory for directory extraction (`512 MiB`).
@@ -67,16 +91,18 @@ const MAX_CATALOG_VOLUME_ID_LEN: usize = 128;
 
 const USAGE: &str = "\
 Usage:
-  importctl import-tar <TAR_OR_TGZ> --target <DIR_OR_COWFS_DEV>
+  importctl import-tar <TAR_OR_TGZ> [--target <DIR_OR_COWFS_DEV> | --class <CLASS> [--out <DIR>]]
       [--max-bytes N] [--max-inodes N] [--max-entries N]
       [--strip-setuid] [--rooted-symlinks] [--snapshot <SNAP>]
-      [--kind rootfs|boot|sysext|confext|home]
+      [--class|--kind rootfs|boot|sysext|confext|home]
       [--scope official_public|private|org]
-      [--slug <SLUG>] [--version <VER>]
+      [--slug|--name <SLUG>] [--version <VER>]
       [--publisher <PUB>] [--org <ORG>]
       [--publisher-key-id <ID>] [--key-epoch <N>]
       [--volume-id <VOL>] [--tenant <TENANT>] [--oci-ref <REF>]
-      [--delegation-id <ID>] [--description <TEXT>] [--arch <ARCH>]
+      [--delegation-id <ID>] [--delegation <FILE>] [--description <TEXT>] [--arch <ARCH>]
+      [--id <ID>] [--version-id <VER>] [--confext-level <LVL>] [--sysext-level <LVL>]
+      [--scope-opt initrd|system|portable] [--reload-manager]
       [--sign-key <BUNDLE_FILE>] [--release-key <BUNDLE_FILE>]
       [--trust <TRUST_JSON>] [--trust-sha384 <96_HEX>]
       [--stage-official-volume] [--stage-revision <N>]
@@ -84,13 +110,26 @@ Usage:
       [--root-sha384 <96_HEX>] [--stage-timestamp-secs <EPOCH_SECS>] [--dry-run]
       [--manifest-out <PATH>] [--sig-out <PATH>]
       [--register] [--json]
+  importctl build-confext <SRC_DIR> --name <NAME> --version <VER> --sign-key <BUNDLE>
+      [--class confext|sysext] [--out <DIR>]
+      [--id <ID>] [--version-id <VER>] [--confext-level <LVL>] [--sysext-level <LVL>]
+      [--scope-opt initrd|system|portable]... [--reload-manager]
+      [--scope private|org|official_public] [--org <ORG>] [--publisher <PUB>]
+      [--publisher-key-id <ID>] [--key-epoch <N>] [--delegation <FILE>]
+      [--description <TEXT>] [--json]
+  importctl build-sysext <SRC_DIR> --name <NAME> --version <VER> --sign-key <BUNDLE> [OPTIONS]
+  importctl list-images [--class=rootfs|boot|sysext|confext|home] [--json]
+  importctl remove <NAME> --class=rootfs|boot|sysext|confext|home
+      [--version <VER> | --all] [--dir <DIR>] [--json]
   importctl pull-oci <CATALOG_ID_OR_REF>
+      [--class|--kind rootfs|boot|sysext|confext|home]
+      [--raw-file <COWPACK>] [--out|--target <DIR>]
       [--verify-pins] [--pin <PINS_OR_TRUST_JSON>] [--trust <TRUST_JSON>]
       [--trust-sha384 <96_HEX>] [--delegation <DELEGATION_JSON>]
       [--scope-org <ORG>] [--now <UNIX_SECS>]
       [--claim-org <ORG> --claim-ns <NS> --claim-slug <SLUG>] [--json]
   importctl push-snapshot <COWFS_DEV[@SNAP]|COWPACK_FILE>
-      --kind rootfs|boot|sysext|confext|home
+      --class|--kind rootfs|boot|sysext|confext|home
       --scope official_public|private|org
       --slug <SLUG> --version <VER> [--device <COWFS_DEV>] [--snapshot <SNAP>]
       [--archive] [--root-sha384 <96_HEX>]
@@ -111,7 +150,7 @@ Usage:
   importctl verify-manifest <MANIFEST_JSON> --sig <SIG_JSON> --pin <PINS_OR_TRUST_JSON>
       [--delegation <DELEGATION_JSON>] [--trust-sha384 <96_HEX>] [--now <UNIX_SECS>] [--json]
   importctl list [--scope official_public|private|org]
-      [--kind rootfs|boot|sysext|confext|home] [--org <ORG>] [--include-revoked] [--json]
+      [--class|--kind rootfs|boot|sysext|confext|home] [--org <ORG>] [--include-revoked] [--json]
 
 Notes:
   - Only official_public (root + cold-root delegation), private, and org scopes are permitted.
@@ -440,12 +479,45 @@ fn parse_scope_strict(raw: &str) -> Result<CatalogScope, String> {
     }
 }
 
-fn parse_kind_strict(raw: &str) -> Result<DdiKind, String> {
+fn parse_kind_strict_for(flag: &str, raw: &str) -> Result<DdiKind, String> {
     DdiKind::parse(raw).map_err(|_| {
-        format!(
-            "unsupported --kind '{raw}' (expected rootfs|boot|sysext|confext|home)"
-        )
+        format!("unsupported {flag} '{raw}' (expected rootfs|boot|sysext|confext|home)")
     })
+}
+
+fn set_kind_or_class(slot: &mut Option<DdiKind>, flag: &str, raw: &str) -> Result<(), String> {
+    let parsed = parse_kind_strict_for(flag, raw)?;
+    if let Some(prev) = *slot
+        && prev != parsed
+    {
+        return Err(format!(
+            "conflicting --class/--kind values: '{}' vs '{}' ({flag})",
+            prev.as_str(),
+            parsed.as_str()
+        ));
+    }
+    *slot = Some(parsed);
+    Ok(())
+}
+
+fn split_eq_flag<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<Option<&'a str>, String> {
+    let cur = args[*idx].as_str();
+    if cur == flag {
+        *idx += 1;
+        let val = args
+            .get(*idx)
+            .map(String::as_str)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        return Ok(Some(val));
+    }
+    if let Some(rest) = cur.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        return Ok(Some(rest));
+    }
+    Ok(None)
 }
 
 fn parse_positive_u64(flag: &str, raw: &str) -> Result<u64, String> {
@@ -1880,7 +1952,20 @@ fn parse_publish_flag(
             .ok_or_else(|| format!("missing value for {flag}"))
     };
     match args[*i].as_str() {
-        "--kind" => meta.kind = Some(parse_kind_strict(&take(i, "--kind")?)?),
+        "--kind" => {
+            let v = take(i, "--kind")?;
+            set_kind_or_class(&mut meta.kind, "--kind", &v)?;
+        }
+        s if s.starts_with("--kind=") => {
+            set_kind_or_class(&mut meta.kind, "--kind", &s["--kind=".len()..])?;
+        }
+        "--class" => {
+            let v = take(i, "--class")?;
+            set_kind_or_class(&mut meta.kind, "--class", &v)?;
+        }
+        s if s.starts_with("--class=") => {
+            set_kind_or_class(&mut meta.kind, "--class", &s["--class=".len()..])?;
+        }
         "--scope" => meta.scope = Some(parse_scope_strict(&take(i, "--scope")?)?),
         "--slug" => meta.slug = Some(take(i, "--slug")?),
         "--version" => meta.version = Some(take(i, "--version")?),
@@ -2093,6 +2178,9 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
         return Err(format!("expected archive path before flag '{tar_path}'"));
     }
     let mut target: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut delegation_path: Option<String> = None;
+    let mut ext_rel_opts = ExtReleaseGenOpts::default();
     let mut max_bytes: Option<u64> = None;
     let mut max_inodes: Option<usize> = None;
     let mut max_entries: Option<usize> = None;
@@ -2110,57 +2198,116 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
             i += 1;
             continue;
         }
-        match args[i].as_str() {
-            "--target" => {
-                i += 1;
-                target = Some(args.get(i).ok_or("missing value for --target")?.clone());
+        if parse_ext_release_flag(&mut ext_rel_opts, args, &mut i)? {
+            i += 1;
+            continue;
+        }
+        if let Some(v) = split_eq_flag(args, &mut i, "--target")? {
+            target = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--out")? {
+            out_dir = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--name")? {
+            if let Some(ref existing) = meta.slug
+                && existing != v
+            {
+                return Err(format!("conflicting --slug ('{existing}') and --name ('{v}')"));
             }
-            "--max-bytes" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing value for --max-bytes")?;
-                max_bytes = Some(parse_positive_u64("--max-bytes", raw)?);
-            }
-            "--max-inodes" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing value for --max-inodes")?;
-                max_inodes = Some(parse_positive_usize("--max-inodes", raw)?);
-            }
-            "--max-entries" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing value for --max-entries")?;
-                max_entries = Some(parse_positive_usize("--max-entries", raw)?);
-            }
-            "--strip-setuid" => strip_setuid = true,
-            "--rooted-symlinks" => rooted_symlinks = true,
-            "--snapshot" => {
-                i += 1;
-                snapshot = Some(args.get(i).ok_or("missing value for --snapshot")?.clone());
-            }
-            "--root-sha384" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing value for --root-sha384")?;
-                if !is_lower_hex_96(raw) || raw.bytes().all(|b| b == b'0') {
-                    return Err(
-                        "--root-sha384 must be a non-zero 96-character lowercase hex SHA-384 digest"
-                            .into(),
-                    );
+            meta.slug = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--delegation")? {
+            delegation_path = Some(v.to_owned());
+        } else {
+            match args[i].as_str() {
+                "--max-bytes" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("missing value for --max-bytes")?;
+                    max_bytes = Some(parse_positive_u64("--max-bytes", raw)?);
                 }
-                expected_import_root = Some(raw.clone());
+                "--max-inodes" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("missing value for --max-inodes")?;
+                    max_inodes = Some(parse_positive_usize("--max-inodes", raw)?);
+                }
+                "--max-entries" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("missing value for --max-entries")?;
+                    max_entries = Some(parse_positive_usize("--max-entries", raw)?);
+                }
+                "--strip-setuid" => strip_setuid = true,
+                "--rooted-symlinks" => rooted_symlinks = true,
+                "--snapshot" => {
+                    i += 1;
+                    snapshot = Some(args.get(i).ok_or("missing value for --snapshot")?.clone());
+                }
+                "--root-sha384" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("missing value for --root-sha384")?;
+                    if !is_lower_hex_96(raw) || raw.bytes().all(|b| b == b'0') {
+                        return Err(
+                            "--root-sha384 must be a non-zero 96-character lowercase hex SHA-384 digest"
+                                .into(),
+                        );
+                    }
+                    expected_import_root = Some(raw.clone());
+                }
+                "--stage-timestamp-secs" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or("missing value for --stage-timestamp-secs")?;
+                    let secs = raw.parse::<u64>().map_err(|_| {
+                        format!(
+                            "--stage-timestamp-secs must be a non-negative integer, got '{raw}'"
+                        )
+                    })?;
+                    stage_timestamp_secs = Some(secs);
+                }
+                "--dry-run" => dry_run = true,
+                other => return Err(format!("unknown option '{other}'")),
             }
-            "--stage-timestamp-secs" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or("missing value for --stage-timestamp-secs")?;
-                let secs = raw.parse::<u64>().map_err(|_| {
-                    format!("--stage-timestamp-secs must be a non-negative integer, got '{raw}'")
-                })?;
-                stage_timestamp_secs = Some(secs);
-            }
-            "--dry-run" => dry_run = true,
-            other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
+    }
+
+    // Phase 4 (#135): When `--target` is omitted with `--class=<sysext|confext|rootfs|boot>`,
+    // safely unpack the tar archive, validate extension policy for sysext/confext, pack a
+    // deterministic `OSCOWA2\0` `.raw`, dual-sign `CatalogDdiManifestV4`, and stage the triad
+    // atomically into the class's local `vpick` directory (or `--out <DIR>`).
+    if target.is_none()
+        && let Some(class) = meta.kind
+    {
+        if class == DdiKind::Home {
+            return Err(
+                "local vpick staging is not supported for --class=home (use 'homectl import' or pass --target)"
+                    .into(),
+            );
+        }
+        if meta.register || meta.stage_official_volume || dry_run {
+            return Err(
+                "omitting --target for local vpick staging cannot be combined with --register, --stage-official-volume, or --dry-run"
+                    .into(),
+            );
+        }
+        validate_no_orphan_stage_flags(&meta)?;
+        return stage_tar_to_local_vpick(
+            tar_path,
+            class,
+            &meta,
+            &ext_rel_opts,
+            out_dir.as_deref(),
+            delegation_path.as_deref(),
+            max_bytes,
+            max_inodes,
+            max_entries,
+            strip_setuid,
+            rooted_symlinks,
+            as_json,
+        );
+    }
+    if out_dir.is_some() || delegation_path.is_some() || ext_rel_opts.any_set() {
+        return Err(
+            "--out, --delegation, and extension-release flags apply only when staging to local vpick (omit --target with --class=<CLASS>)"
+                .into(),
+        );
     }
     let target = target.ok_or("missing required --target <DIR_OR_COWFS_DEV>")?;
 
@@ -3262,6 +3409,9 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
         return Err(format!("expected catalog id or ref before flag '{id_or_ref}'"));
     }
     let mut _verify_pins = true; // Independent dual-sig verification is ALWAYS enforced.
+    let mut expected_class: Option<DdiKind> = None;
+    let mut raw_file: Option<String> = None;
+    let mut target_dir: Option<String> = None;
     let mut pin_path: Option<String> = None;
     let mut trust_path: Option<String> = None;
     let mut trust_sha384: Option<String> = None;
@@ -3274,50 +3424,73 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
-            "--verify-pins" => _verify_pins = true,
-            "--pin" => {
-                i += 1;
-                pin_path = Some(args.get(i).ok_or("missing value for --pin")?.clone());
+        if let Some(v) = split_eq_flag(args, &mut i, "--class")? {
+            set_kind_or_class(&mut expected_class, "--class", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--kind")? {
+            set_kind_or_class(&mut expected_class, "--kind", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--raw-file")? {
+            raw_file = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--out")? {
+            if let Some(ref prev) = target_dir
+                && prev != v
+            {
+                return Err(format!("conflicting --target ('{prev}') and --out ('{v}')"));
             }
-            "--trust" => {
-                i += 1;
-                trust_path = Some(args.get(i).ok_or("missing value for --trust")?.clone());
+            target_dir = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--target")? {
+            if let Some(ref prev) = target_dir
+                && prev != v
+            {
+                return Err(format!("conflicting --out ('{prev}') and --target ('{v}')"));
             }
-            "--trust-sha384" => {
-                i += 1;
-                trust_sha384 = Some(args.get(i).ok_or("missing value for --trust-sha384")?.clone());
+            target_dir = Some(v.to_owned());
+        } else {
+            match args[i].as_str() {
+                "--verify-pins" => _verify_pins = true,
+                "--pin" => {
+                    i += 1;
+                    pin_path = Some(args.get(i).ok_or("missing value for --pin")?.clone());
+                }
+                "--trust" => {
+                    i += 1;
+                    trust_path = Some(args.get(i).ok_or("missing value for --trust")?.clone());
+                }
+                "--trust-sha384" => {
+                    i += 1;
+                    trust_sha384 =
+                        Some(args.get(i).ok_or("missing value for --trust-sha384")?.clone());
+                }
+                "--delegation" => {
+                    i += 1;
+                    delegation_path =
+                        Some(args.get(i).ok_or("missing value for --delegation")?.clone());
+                }
+                "--scope-org" => {
+                    i += 1;
+                    scope_org = Some(args.get(i).ok_or("missing value for --scope-org")?.clone());
+                }
+                "--now" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("missing value for --now")?;
+                    now = Some(
+                        raw.parse::<u64>()
+                            .map_err(|_| format!("invalid --now '{raw}'"))?,
+                    );
+                }
+                "--claim-org" => {
+                    i += 1;
+                    claim_org = Some(args.get(i).ok_or("missing value for --claim-org")?.clone());
+                }
+                "--claim-ns" => {
+                    i += 1;
+                    claim_ns = Some(args.get(i).ok_or("missing value for --claim-ns")?.clone());
+                }
+                "--claim-slug" => {
+                    i += 1;
+                    claim_slug = Some(args.get(i).ok_or("missing value for --claim-slug")?.clone());
+                }
+                other => return Err(format!("unknown option '{other}'")),
             }
-            "--delegation" => {
-                i += 1;
-                delegation_path =
-                    Some(args.get(i).ok_or("missing value for --delegation")?.clone());
-            }
-            "--scope-org" => {
-                i += 1;
-                scope_org = Some(args.get(i).ok_or("missing value for --scope-org")?.clone());
-            }
-            "--now" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing value for --now")?;
-                now = Some(
-                    raw.parse::<u64>()
-                        .map_err(|_| format!("invalid --now '{raw}'"))?,
-                );
-            }
-            "--claim-org" => {
-                i += 1;
-                claim_org = Some(args.get(i).ok_or("missing value for --claim-org")?.clone());
-            }
-            "--claim-ns" => {
-                i += 1;
-                claim_ns = Some(args.get(i).ok_or("missing value for --claim-ns")?.clone());
-            }
-            "--claim-slug" => {
-                i += 1;
-                claim_slug = Some(args.get(i).ok_or("missing value for --claim-slug")?.clone());
-            }
-            other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
@@ -3356,6 +3529,15 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
         .ok_or("catalog item missing manifest_json")?;
     let manifest = CatalogDdiManifestV4::parse(manifest_json.as_bytes())
         .map_err(|e| format!("invalid signed manifest_json: {e}"))?;
+    if let Some(exp_cls) = expected_class
+        && manifest.kind != exp_cls
+    {
+        return Err(format!(
+            "requested --class '{}' disagrees with signed manifest kind '{}'",
+            exp_cls.as_str(),
+            manifest.kind.as_str()
+        ));
+    }
     let canonical_id = check_catalog_item_matches_manifest(&item, &manifest)?;
     if id_or_ref.starts_with("ddi:") {
         if canonical_id != *id_or_ref {
@@ -3373,24 +3555,33 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
 
     // Independently verify BOTH ML-DSA-87 and SLH-DSA-SHA2-256s signatures against pinned trust
     // (NEVER trusting raw pubkeys embedded in catalog metadata!).
-    let (dsa_kid, slh_kid) = if scope == CatalogScope::OfficialPublic {
+    let (dsa_kid, slh_kid, verified_sig, verified_del_bytes): (
+        String,
+        String,
+        DualSignatureV4,
+        Option<Vec<u8>>,
+    ) = if scope == CatalogScope::OfficialPublic {
         let trust_file = trust_path.as_deref().or(pin_path.as_deref()).ok_or(
             "official_public pull requires --trust <os.trust.json> (or --pin <os.trust.json>) for independent pinned verification",
         )?;
         let tbytes = read_file_capped(trust_file, MAX_META_FILE_BYTES)?;
         let trust = parse_pinned_trust(&tbytes, trust_sha384.as_deref())?;
-        let delegation: SignedColdRootDelegationV4 = if let Some(dp) = delegation_path.as_deref() {
-            let dbytes = read_file_capped(dp, MAX_META_FILE_BYTES)?;
-            SignedColdRootDelegationV4::parse(&dbytes)
-                .map_err(|e| format!("invalid delegation file: {e}"))?
-        } else if let Some(dj) = item["delegation_json"].as_str() {
-            SignedColdRootDelegationV4::parse(dj.as_bytes())
-                .map_err(|e| format!("invalid catalog delegation_json: {e}"))?
-        } else {
-            return Err(
-                "official_public entry missing delegation_json (pass --delegation <file>)".into(),
-            );
-        };
+        let (delegation, del_bytes): (SignedColdRootDelegationV4, Vec<u8>) =
+            if let Some(dp) = delegation_path.as_deref() {
+                let dbytes = read_file_capped(dp, MAX_META_FILE_BYTES)?;
+                let parsed = SignedColdRootDelegationV4::parse(&dbytes)
+                    .map_err(|e| format!("invalid delegation file: {e}"))?;
+                (parsed, dbytes)
+            } else if let Some(dj) = item["delegation_json"].as_str() {
+                let parsed = SignedColdRootDelegationV4::parse(dj.as_bytes())
+                    .map_err(|e| format!("invalid catalog delegation_json: {e}"))?;
+                (parsed, dj.as_bytes().to_vec())
+            } else {
+                return Err(
+                    "official_public entry missing delegation_json (pass --delegation <file>)"
+                        .into(),
+                );
+            };
         if let Some(outer_del_id) = item.get("delegation_id").and_then(Value::as_str)
             && outer_del_id != delegation.delegation.delegation_id
         {
@@ -3411,7 +3602,7 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
             Some(&delegation),
             now.unwrap_or_else(current_unix_secs),
         )?;
-        (dk, sk)
+        (dk, sk, dual_sig, Some(del_bytes))
     } else {
         let pins: Vec<PublisherPinEntry> = if let Some(pp) = pin_path.as_deref() {
             let pbytes = read_file_capped(pp, MAX_META_FILE_BYTES)?;
@@ -3428,7 +3619,7 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
         };
         let exp_scope = scope_org.as_deref().map(normalize_org_id);
         let mut last_err: Option<String> = None;
-        let mut verified_pair: Option<(String, String)> = None;
+        let mut verified_pair: Option<(String, String, DualSignatureV4)> = None;
         for pin in &pins {
             if pin.publisher_key_id != manifest.publisher_key_id {
                 continue;
@@ -3490,21 +3681,66 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
             let dual_sig = build_dual_sig_from_catalog_item(&item, &derived_dsa, &derived_slh)?;
             match verify_catalog_ddi_v4(manifest_json.as_bytes(), &dual_sig, &mldsa_pk, &slh_pk) {
                 Ok((_, dk, sk)) => {
-                    verified_pair = Some((dk, sk));
+                    verified_pair = Some((dk, sk, dual_sig));
                     break;
                 }
                 Err(e) => last_err = Some(format!("dual-signature verification failed: {e}")),
             }
         }
-        verified_pair.ok_or_else(|| {
+        let (dk, sk, sig) = verified_pair.ok_or_else(|| {
             last_err.unwrap_or_else(|| {
                 format!(
                     "no active independent publisher pin matched publisher '{}' / publisher_key_id '{}' (refusing to trust catalog metadata)",
                     manifest.publisher, manifest.publisher_key_id
                 )
             })
-        })?
+        })?;
+        (dk, sk, sig, None)
     };
+
+    let staged_triad: Option<StagedTriadPaths> =
+        if let Some(rf) = raw_file.as_deref() {
+            let raw_bytes = read_file_capped(rf, MAX_RAW_ARCHIVE_READ_BYTES)?;
+            let dest_dir = resolve_vpick_dest_dir(manifest.kind, &manifest.slug, target_dir.as_deref())?;
+            Some(stage_verified_cowpack_triad(
+                &manifest,
+                manifest_json.as_bytes(),
+                &verified_sig,
+                verified_del_bytes.as_deref(),
+                &raw_bytes,
+                &dest_dir,
+            )?)
+        } else if let Some(b64) = item.get("archive_b64").and_then(Value::as_str)
+            && (expected_class.is_some() || target_dir.is_some())
+        {
+            let max_b64_len = (MAX_RAW_ARCHIVE_READ_BYTES as usize)
+                .div_ceil(3)
+                .saturating_mul(4);
+            if b64.len() > max_b64_len {
+                return Err(format!(
+                    "catalog archive_b64 exceeds maximum allowed size ({MAX_RAW_ARCHIVE_READ_BYTES} bytes)"
+                ));
+            }
+            let raw_bytes = BASE64_STD
+                .decode(b64.as_bytes())
+                .map_err(|_| "invalid base64 in catalog archive_b64".to_string())?;
+            let dest_dir = resolve_vpick_dest_dir(manifest.kind, &manifest.slug, target_dir.as_deref())?;
+            Some(stage_verified_cowpack_triad(
+                &manifest,
+                manifest_json.as_bytes(),
+                &verified_sig,
+                verified_del_bytes.as_deref(),
+                &raw_bytes,
+                &dest_dir,
+            )?)
+        } else if expected_class.is_some() || target_dir.is_some() {
+            return Err(
+                "--class/--out requested local staging, but neither --raw-file nor catalog archive_b64 was provided"
+                    .into(),
+            );
+        } else {
+            None
+        };
 
     let catalog_id = canonical_id.as_str();
     let claimed = match (claim_org, claim_ns, claim_slug) {
@@ -3556,6 +3792,7 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
             "mldsa_kid_hex": dsa_kid,
             "slh_kid_hex": slh_kid,
             "claim": claimed,
+            "staged": staged_triad,
         });
         Ok(format!(
             "{}\n",
@@ -3570,6 +3807,9 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
             &dsa_kid[..16],
             &slh_kid[..16],
         );
+        if let Some(ref st) = staged_triad {
+            msg.push_str(&format!("staged verified triad at {}\n", st.raw_path));
+        }
         if let Some(ref c) = claimed {
             let sid = c["sysroot"]["id"].as_str().unwrap_or("");
             msg.push_str(&format!("claimed sysroot id={sid}\n"));
@@ -3594,7 +3834,18 @@ fn cmd_list(args: &[String], as_json: bool) -> Result<String, String> {
             "--kind" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value for --kind")?;
-                kind = Some(parse_kind_strict(raw)?);
+                set_kind_or_class(&mut kind, "--kind", raw)?;
+            }
+            s if s.starts_with("--kind=") => {
+                set_kind_or_class(&mut kind, "--kind", &s["--kind=".len()..])?;
+            }
+            "--class" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --class")?;
+                set_kind_or_class(&mut kind, "--class", raw)?;
+            }
+            s if s.starts_with("--class=") => {
+                set_kind_or_class(&mut kind, "--class", &s["--class=".len()..])?;
             }
             "--org" => {
                 i += 1;
@@ -3756,6 +4007,2460 @@ fn cmd_stage_official_volume(args: &[String], as_json: bool) -> Result<String, S
     }
 }
 
+// ============================================================================
+// Phase 4 (#135): Extension Tree Policy, `build-confext`/`build-sysext`,
+// `list-images`, `remove`, and Local `vpick` Triad Staging
+// ============================================================================
+
+/// Default local writable store directories per DDI class.
+const ROOTFS_LOCAL_DIR: &str = "/var/lib/machines";
+const BOOT_LOCAL_DIR: &str = "/boot";
+const HOME_LOCAL_DIR: &str = "/home";
+const SYSEXT_LOCAL_DIR: &str = "/var/lib/extensions";
+const CONFEXT_LOCAL_DIR: &str = "/var/lib/confexts";
+
+use cowfs::oci_client::is_forbidden_extension_entry;
+
+fn ext_parent(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p })
+}
+
+fn extension_class_of(kind: DdiKind) -> Result<ExtensionClass, String> {
+    match kind {
+        DdiKind::Sysext => Ok(ExtensionClass::Sysext),
+        DdiKind::Confext => Ok(ExtensionClass::Confext),
+        other => Err(format!(
+            "class '{}' is not an extension class (expected sysext|confext)",
+            other.as_str()
+        )),
+    }
+}
+
+fn default_writable_store_dir(class: DdiKind) -> &'static str {
+    match class {
+        DdiKind::Sysext => SYSEXT_LOCAL_DIR,
+        DdiKind::Confext => CONFEXT_LOCAL_DIR,
+        DdiKind::Rootfs => ROOTFS_LOCAL_DIR,
+        DdiKind::Boot => BOOT_LOCAL_DIR,
+        DdiKind::Home => HOME_LOCAL_DIR,
+    }
+}
+
+fn search_dirs_for_class(class: DdiKind) -> &'static [&'static str] {
+    match class {
+        DdiKind::Sysext => SYSEXT_SEARCH_DIRS,
+        DdiKind::Confext => CONFEXT_SEARCH_DIRS,
+        DdiKind::Rootfs => &[ROOTFS_LOCAL_DIR],
+        DdiKind::Boot => &[BOOT_LOCAL_DIR],
+        DdiKind::Home => &[HOME_LOCAL_DIR],
+    }
+}
+
+fn validate_vpick_slug_and_version(name: &str, version: &str) -> Result<(), String> {
+    if !valid_ext_selector_slug(name) {
+        return Err(format!(
+            "invalid image name '{name}' (expected lowercase [a-z0-9]([a-z0-9-]*[a-z0-9])?, max 64 bytes)"
+        ));
+    }
+    if !valid_vpick_version(version) || version.contains('_') {
+        return Err(format!(
+            "invalid vpick version '{version}' (expected 1..=128 ASCII [A-Za-z0-9.+-~^], leading alnum, no '..' or '_')"
+        ));
+    }
+    let raw_name = format!("{name}_{version}.raw");
+    if parse_vpick_filename(&raw_name, name).as_deref() != Some(version) {
+        return Err(format!(
+            "version '{version}' does not produce a canonical vpick filename '{raw_name}'"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_vpick_dest_dir(
+    class: DdiKind,
+    slug: &str,
+    explicit_out: Option<&str>,
+) -> Result<PathBuf, String> {
+    if class == DdiKind::Home {
+        return Err(
+            "local vpick triad staging does not apply to class 'home' (use 'homectl import')"
+                .into(),
+        );
+    }
+    if !valid_ext_selector_slug(slug) {
+        return Err(format!("invalid image slug '{slug}'"));
+    }
+    if let Some(dir) = explicit_out {
+        if dir.is_empty() || dir.contains('\0') {
+            return Err("invalid --out/--target directory path".into());
+        }
+        Ok(PathBuf::from(dir))
+    } else {
+        Ok(PathBuf::from(format!(
+            "{}/{slug}.v",
+            default_writable_store_dir(class)
+        )))
+    }
+}
+
+fn set_local_mode(path: &Path, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {:04o} '{}' failed: {e}", mode, path.display()))
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        os_posix::chmod(path, mode)
+            .map_err(|e| format!("chmod {:04o} '{}' failed: {e}", mode, path.display()))
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Ensure `dir` exists as a real non-symlink directory without modifying permissions on any
+/// pre-existing directory (preserving `0o700` private dirs and sticky `0o1777` dirs such as
+/// `/var/tmp`; only newly created directories receive `0o755`).
+fn ensure_dir_0755_nofollow(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into symlink or non-directory '{}'",
+                    dir.display()
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot stat directory '{}': {e}", dir.display())),
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != dir
+    {
+        ensure_dir_0755_nofollow(parent)?;
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("cannot stat directory '{}': {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into symlink or non-directory '{}'",
+                    dir.display()
+                ));
+            }
+            set_local_mode(dir, 0o755)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("cannot stat directory '{}': {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to write into symlink or non-directory '{}'",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("cannot create directory '{}': {e}", dir.display())),
+    }
+}
+
+fn random_hex_8() -> Result<String, String> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| format!("CSPRNG unavailable: {e}"))?;
+    let mut out = String::with_capacity(16);
+    for byte in b {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "wasi")]
+fn write_temp_file_wasi_atomic(tmp: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let abs_tmp = if tmp.is_absolute() {
+        tmp.to_path_buf()
+    } else {
+        os_posix::getcwd()
+            .map_err(|e| format!("cannot resolve working directory: {e}"))?
+            .join(tmp)
+    };
+    let tmp_str = abs_tmp
+        .to_str()
+        .ok_or_else(|| "temporary path must be valid UTF-8".to_string())?;
+    let mut open_reply = os_posix::batch(&[Call::Open {
+        path: tmp_str.to_owned(),
+        flags: abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW,
+        mode: (mode & 0o7777) as u16,
+        size: None,
+        sha256: None,
+        version: None,
+    }])
+    .map_err(|e| format!("cannot create temp file '{tmp_str}': {e}"))?;
+    let open_val = open_reply
+        .results
+        .remove(0)
+        .into_result()
+        .map_err(|e| format!("cannot create temp file '{tmp_str}': {e}"))?;
+    let fd = open_val["fd"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("invalid file descriptor creating '{tmp_str}'"))?;
+
+    let write_res: Result<(), String> = (|| {
+        for (idx, chunk) in bytes.chunks(abi::INLINE_MAX as usize).enumerate() {
+            let mut reply = os_posix::batch(&[Call::Pwrite {
+                fd: fd.into(),
+                index: idx as u64,
+                data: chunk.to_vec().into(),
+            }])
+            .map_err(|e| format!("cannot write temp file '{tmp_str}': {e}"))?;
+            let val = reply
+                .results
+                .remove(0)
+                .into_result()
+                .map_err(|e| format!("cannot write temp file '{tmp_str}': {e}"))?;
+            if val["written"].as_u64() != Some(chunk.len() as u64) {
+                return Err(format!("short write to temp file '{tmp_str}'"));
+            }
+        }
+        Ok(())
+    })();
+    let close_res = os_posix::batch(&[Call::Close { fd: fd.into() }])
+        .map_err(|e| format!("cannot close temp file '{tmp_str}': {e}"))
+        .and_then(|mut reply| {
+            reply
+                .results
+                .remove(0)
+                .into_result()
+                .map(|_| ())
+                .map_err(|e| format!("cannot close temp file '{tmp_str}': {e}"))
+        });
+    if let Err(err) = write_res.and(close_res) {
+        let _ = fs::remove_file(&abs_tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "refusing to overwrite symlink or non-regular file '{}'",
+            path.display()
+        ));
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid target filename '{}'", path.display()))?;
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", random_hex_8()?));
+
+    #[cfg(target_os = "wasi")]
+    {
+        write_temp_file_wasi_atomic(&tmp, bytes, mode)?;
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("cannot create temp file '{}': {e}", tmp.display()))?;
+        if let Err(err) = set_local_mode(&tmp, mode) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot write temp file '{}': {e}", tmp.display()));
+        }
+        drop(f);
+    }
+
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot install '{}': {e}", path.display()));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StagedTriadPaths {
+    class: String,
+    name: String,
+    version: String,
+    root_digest_sha384: String,
+    raw_bytes: u64,
+    dir: String,
+    raw_path: String,
+    manifest_path: String,
+    sig_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation_path: Option<String>,
+}
+
+struct TriadWriteSpec<'a> {
+    dest_dir: &'a Path,
+    class: DdiKind,
+    name: &'a str,
+    version: &'a str,
+    root_digest_sha384: &'a str,
+    raw_bytes: &'a [u8],
+    raw_mode: u32,
+    manifest_bytes: &'a [u8],
+    sig: &'a DualSignatureV4,
+    delegation_bytes: Option<&'a [u8]>,
+}
+
+fn write_triad_atomic(spec: &TriadWriteSpec<'_>) -> Result<StagedTriadPaths, String> {
+    let TriadWriteSpec {
+        dest_dir,
+        class,
+        name,
+        version,
+        root_digest_sha384,
+        raw_bytes,
+        raw_mode,
+        manifest_bytes,
+        sig,
+        delegation_bytes,
+    } = *spec;
+    validate_vpick_slug_and_version(name, version)?;
+    ensure_dir_0755_nofollow(dest_dir)?;
+    let stem = format!("{name}_{version}");
+    let raw_path = dest_dir.join(format!("{stem}.raw"));
+    let manifest_path = dest_dir.join(format!("{stem}.manifest.json"));
+    let sig_path = dest_dir.join(format!("{stem}.sig.json"));
+    let del_path = dest_dir.join(format!("{stem}.delegation.json"));
+    let sig_bytes = serde_json::to_vec_pretty(sig)
+        .map_err(|e| format!("cannot encode dual signature JSON: {e}"))?;
+
+    let is_replacement = match fs::symlink_metadata(&raw_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite symlink or non-regular file '{}'",
+                    raw_path.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot stat '{}': {e}", raw_path.display())),
+    };
+
+    // Phase 4 R3 (R2-M28): On same-version replacement, install `.raw` BEFORE overwriting
+    // `.manifest.json`/`.sig.json` so an I/O error writing the payload never leaves a mixed
+    // new-metadata + old-archive triad on disk, and remove any stale `.delegation.json`.
+    // On fresh creation, install companion metadata/signatures BEFORE publishing `.raw`.
+    let delegation_path = if is_replacement {
+        write_file_atomic_mode(&raw_path, raw_bytes, raw_mode)?;
+        write_file_atomic_mode(&manifest_path, manifest_bytes, 0o644)?;
+        write_file_atomic_mode(&sig_path, &sig_bytes, 0o644)?;
+        if let Some(del) = delegation_bytes {
+            write_file_atomic_mode(&del_path, del, 0o644)?;
+            Some(del_path.to_string_lossy().into_owned())
+        } else {
+            let mut cleaned = Vec::new();
+            let _ = unlink_regular_nofollow(&del_path, &mut cleaned)?;
+            None
+        }
+    } else {
+        write_file_atomic_mode(&manifest_path, manifest_bytes, 0o644)?;
+        write_file_atomic_mode(&sig_path, &sig_bytes, 0o644)?;
+        let dp = if let Some(del) = delegation_bytes {
+            write_file_atomic_mode(&del_path, del, 0o644)?;
+            Some(del_path.to_string_lossy().into_owned())
+        } else {
+            let mut cleaned = Vec::new();
+            let _ = unlink_regular_nofollow(&del_path, &mut cleaned)?;
+            None
+        };
+        write_file_atomic_mode(&raw_path, raw_bytes, raw_mode)?;
+        dp
+    };
+
+    Ok(StagedTriadPaths {
+        class: class.as_str().to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
+        root_digest_sha384: root_digest_sha384.to_string(),
+        raw_bytes: raw_bytes.len() as u64,
+        dir: dest_dir.to_string_lossy().into_owned(),
+        raw_path: raw_path.to_string_lossy().into_owned(),
+        manifest_path: manifest_path.to_string_lossy().into_owned(),
+        sig_path: sig_path.to_string_lossy().into_owned(),
+        delegation_path,
+    })
+}
+
+#[derive(Default)]
+struct ExtReleaseGenOpts {
+    id: Option<String>,
+    version_id: Option<String>,
+    confext_level: Option<String>,
+    sysext_level: Option<String>,
+    scope_opts: Vec<ExtensionScope>,
+    reload_manager: bool,
+}
+
+impl ExtReleaseGenOpts {
+    fn any_set(&self) -> bool {
+        self.id.is_some()
+            || self.version_id.is_some()
+            || self.confext_level.is_some()
+            || self.sysext_level.is_some()
+            || !self.scope_opts.is_empty()
+            || self.reload_manager
+    }
+}
+
+fn parse_scope_opt_tokens(out: &mut Vec<ExtensionScope>, raw: &str) -> Result<(), String> {
+    let mut added = 0usize;
+    for tok in raw.split([' ', ',']) {
+        if tok.is_empty() {
+            continue;
+        }
+        let sc = ExtensionScope::parse(tok).ok_or_else(|| {
+            format!("invalid --scope-opt '{tok}' (expected initrd|system|portable)")
+        })?;
+        if !out.contains(&sc) {
+            out.push(sc);
+        }
+        added += 1;
+    }
+    if added == 0 {
+        return Err("--scope-opt requires at least one of initrd|system|portable".into());
+    }
+    Ok(())
+}
+
+fn parse_ext_release_flag(
+    opts: &mut ExtReleaseGenOpts,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    if let Some(v) = split_eq_flag(args, i, "--id")? {
+        opts.id = Some(v.to_owned());
+    } else if let Some(v) = split_eq_flag(args, i, "--version-id")? {
+        opts.version_id = Some(v.to_owned());
+    } else if let Some(v) = split_eq_flag(args, i, "--confext-level")? {
+        opts.confext_level = Some(v.to_owned());
+    } else if let Some(v) = split_eq_flag(args, i, "--sysext-level")? {
+        opts.sysext_level = Some(v.to_owned());
+    } else if let Some(v) = split_eq_flag(args, i, "--scope-opt")? {
+        parse_scope_opt_tokens(&mut opts.scope_opts, v)?;
+    } else if args[*i] == "--reload-manager" {
+        opts.reload_manager = true;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "wasi")]
+fn read_path_xattrs_nofollow(
+    path: &Path,
+    limits: &CowPackLimits,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let path_str = path.to_string_lossy().into_owned();
+    let names_val = match batch_call(Call::Listxattr {
+        path: path_str.clone(),
+        nofollow: true,
+    }) {
+        Ok(v) => v,
+        Err(e) if matches!(e.errno, Errno::EOPNOTSUPP | Errno::ENOSYS) => {
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => return Err(format!("listxattr '{path_str}' failed: {e}")),
+    };
+    let names: Vec<String> = serde_json::from_value(names_val)
+        .map_err(|e| format!("invalid listxattr reply for '{path_str}': {e}"))?;
+    if names.len() > limits.max_xattrs_per_inode {
+        return Err(format!("'{path_str}' exceeds max xattrs per inode"));
+    }
+    let mut out = BTreeMap::new();
+    for name in names {
+        if !(name.starts_with("user.") || name.starts_with("trusted.")) {
+            continue;
+        }
+        let val_json = batch_call(Call::Getxattr {
+            path: path_str.clone(),
+            name: name.clone(),
+            nofollow: true,
+        })
+        .map_err(|e| format!("getxattr '{name}' on '{path_str}' failed: {e}"))?;
+        let raw: abi::Bytes = serde_json::from_value(val_json)
+            .map_err(|e| format!("invalid getxattr value for '{name}' on '{path_str}': {e}"))?;
+        if raw.0.len() > limits.max_xattr_value_bytes {
+            return Err(format!("xattr '{name}' on '{path_str}' exceeds max length"));
+        }
+        out.insert(name, raw.0);
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn read_path_xattrs_nofollow(
+    _path: &Path,
+    _limits: &CowPackLimits,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    Ok(BTreeMap::new())
+}
+
+fn dir_identity(path: &Path, meta: &fs::Metadata) -> Result<(u64, u64), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        let _ = meta;
+        let st = os_posix::stat(path, false)
+            .map_err(|e| format!("lstat '{}' failed: {e}", path.display()))?;
+        Ok((0, st.ino))
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let _ = (path, meta);
+        Ok((0, 0))
+    }
+}
+
+fn entry_mode_and_whiteout(path: &Path, meta: &fs::Metadata) -> Result<(u16, bool, bool), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let _ = path;
+        let ft = meta.file_type();
+        let mode = (meta.mode() & 0o7777) as u16;
+        if ft.is_char_device() {
+            return Ok((mode, meta.rdev() == 0, true));
+        }
+        if ft.is_block_device() || ft.is_fifo() || ft.is_socket() {
+            return Ok((mode, false, true));
+        }
+        Ok((mode, false, false))
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        let _ = meta;
+        let st = os_posix::stat(path, false)
+            .map_err(|e| format!("lstat '{}' failed: {e}", path.display()))?;
+        let mode = (st.mode & 0o7777) as u16;
+        let fmt = st.mode & abi::S_IFMT;
+        if fmt == abi::S_IFCHR {
+            return Ok((mode, st.rdev.as_deref() == Some("0:0"), true));
+        }
+        if !matches!(fmt, abi::S_IFDIR | abi::S_IFREG | abi::S_IFLNK) {
+            return Ok((mode, false, true));
+        }
+        Ok((mode, false, false))
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let _ = path;
+        Ok((if meta.is_dir() { 0o755 } else { 0o644 }, false, false))
+    }
+}
+
+fn collect_dir_entries_for_cowpack(
+    src_dir: &Path,
+    limits: &CowPackLimits,
+) -> Result<Vec<CowPackEntry>, String> {
+    let root_meta = fs::symlink_metadata(src_dir)
+        .map_err(|e| format!("cannot stat source directory '{}': {e}", src_dir.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink source directory '{}'",
+            src_dir.display()
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "source path '{}' is not a directory",
+            src_dir.display()
+        ));
+    }
+
+    let zero_time = Timespec { sec: 0, nsec: 0 };
+    let mut visited_dirs: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let root_id = dir_identity(src_dir, &root_meta)?;
+    if root_id != (0, 0) {
+        visited_dirs.insert(root_id);
+    }
+
+    let mut entries: Vec<CowPackEntry> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(src_dir.to_path_buf(), String::new(), 0)];
+
+    while let Some((cur_dir, rel_prefix, depth)) = stack.pop() {
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        let rd = fs::read_dir(&cur_dir)
+            .map_err(|e| format!("cannot read directory '{}': {e}", cur_dir.display()))?;
+        for item in rd {
+            let item = item
+                .map_err(|e| format!("directory iteration error in '{}': {e}", cur_dir.display()))?;
+            let os_name = item.file_name();
+            let name = os_name
+                .to_str()
+                .ok_or_else(|| format!("non-UTF-8 entry name inside '{}'", cur_dir.display()))?
+                .to_owned();
+            if name == "." || name == ".." {
+                continue;
+            }
+            if name.is_empty() || name.contains(['/', '\0']) || name.len() > 255 {
+                return Err(format!("invalid entry name '{name}'"));
+            }
+            children.push((name, item.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs = Vec::new();
+        for (name, child_path) in children {
+            let child_depth = depth
+                .checked_add(1)
+                .ok_or_else(|| "directory nesting depth overflow".to_string())?;
+            if child_depth > limits.max_depth {
+                return Err(format!(
+                    "source tree exceeds maximum nesting depth ({})",
+                    limits.max_depth
+                ));
+            }
+            if (entries.len() as u64) + 2 > limits.max_inodes {
+                return Err(format!(
+                    "source tree exceeds maximum inode count ({})",
+                    limits.max_inodes
+                ));
+            }
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let meta = fs::symlink_metadata(&child_path)
+                .map_err(|e| format!("cannot stat '{}': {e}", child_path.display()))?;
+            let xattrs = read_path_xattrs_nofollow(&child_path, limits)?;
+            for (xk, xv) in &xattrs {
+                total_bytes = total_bytes
+                    .checked_add((xk.len() + xv.len()) as u64)
+                    .ok_or_else(|| "source tree total byte count overflow".to_string())?;
+                if total_bytes > limits.max_total_bytes {
+                    return Err(format!(
+                        "source tree exceeds maximum total bytes ({})",
+                        limits.max_total_bytes
+                    ));
+                }
+            }
+            let (mode, is_whiteout, is_special) = entry_mode_and_whiteout(&child_path, &meta)?;
+            if mode & 0o6000 != 0 {
+                return Err(format!(
+                    "EPERM: setuid/setgid mode bits (0o{mode:04o}) are forbidden on extension entry '/{rel}'"
+                ));
+            }
+
+            let kind = if is_whiteout {
+                CowPackEntryKind::Whiteout
+            } else if is_special {
+                return Err(format!(
+                    "unsupported special file '/{rel}' in source tree (only directories, regular files, symlinks, and 0:0 whiteouts are allowed)"
+                ));
+            } else if meta.file_type().is_symlink() {
+                let target_pb = fs::read_link(&child_path)
+                    .map_err(|e| format!("cannot readlink '{}': {e}", child_path.display()))?;
+                let target = target_pb
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF-8 symlink target at '/{rel}'"))?
+                    .to_owned();
+                total_bytes = total_bytes
+                    .checked_add(target.len() as u64)
+                    .ok_or_else(|| "source tree total byte count overflow".to_string())?;
+                if total_bytes > limits.max_total_bytes {
+                    return Err(format!(
+                        "source tree exceeds maximum total bytes ({})",
+                        limits.max_total_bytes
+                    ));
+                }
+                CowPackEntryKind::Symlink(target)
+            } else if meta.is_dir() {
+                let id = dir_identity(&child_path, &meta)?;
+                if id != (0, 0) && !visited_dirs.insert(id) {
+                    return Err(format!("directory cycle detected at '/{rel}'"));
+                }
+                subdirs.push((child_path, rel.clone(), child_depth));
+                CowPackEntryKind::Directory
+            } else if meta.is_file() {
+                if meta.len() > limits.max_file_bytes {
+                    return Err(format!(
+                        "file '/{rel}' exceeds maximum file size ({} bytes)",
+                        limits.max_file_bytes
+                    ));
+                }
+                let data = read_file_capped(&child_path.to_string_lossy(), limits.max_file_bytes)?;
+                total_bytes = total_bytes
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| "source tree total byte count overflow".to_string())?;
+                if total_bytes > limits.max_total_bytes {
+                    return Err(format!(
+                        "source tree exceeds maximum total bytes ({})",
+                        limits.max_total_bytes
+                    ));
+                }
+                CowPackEntryKind::File(data)
+            } else {
+                return Err(format!("unsupported entry type at '/{rel}'"));
+            };
+
+            entries.push(CowPackEntry {
+                path: rel,
+                kind,
+                mode,
+                uid: 0,
+                gid: 0,
+                mtime: zero_time,
+                xattrs,
+            });
+        }
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+/// Defense-in-depth symlink target check (Phase 4 R2 H8): rejects symlinks that escape `/`,
+/// resolve directly to `/`, or resolve to a protected ancestor (`/etc`, `/etc/os`, `/usr`, `/usr/lib`).
+fn is_symlink_to_root_or_protected_ancestor(link_path: &str, target: &str) -> bool {
+    if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+        return true;
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        ext_parent(link_path)
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return true;
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return true;
+    }
+    let resolved = format!("/{}", parts.join("/"));
+    matches!(
+        resolved.as_str(),
+        "/" | "/etc" | "/etc/os" | "/usr" | "/usr/lib"
+    )
+}
+
+fn validate_and_prepare_extension_entries(
+    entries: &mut Vec<CowPackEntry>,
+    class: DdiKind,
+    name: &str,
+    rel_opts: &ExtReleaseGenOpts,
+) -> Result<(ExtensionRelease, bool), String> {
+    let ext_class = extension_class_of(class)?;
+    if !valid_ext_selector_slug(name) {
+        return Err(format!("invalid extension name '{name}'"));
+    }
+    if ext_class == ExtensionClass::Confext && rel_opts.sysext_level.is_some() {
+        return Err("--sysext-level cannot be used when building a confext".into());
+    }
+    if ext_class == ExtensionClass::Sysext && rel_opts.confext_level.is_some() {
+        return Err("--confext-level cannot be used when building a sysext".into());
+    }
+
+    let expected_rel_abs = ext_class.release_file_path(name);
+    let expected_rel_dir = ext_parent(&expected_rel_abs).to_string();
+    let expected_rel_no_slash = expected_rel_abs.trim_start_matches('/').to_string();
+    let mut existing_release: Option<Vec<u8>> = None;
+
+    for entry in entries.iter() {
+        let abs = if entry.path.starts_with('/') {
+            entry.path.clone()
+        } else {
+            format!("/{}", entry.path)
+        };
+        if entry.mode & 0o6000 != 0 {
+            return Err(format!(
+                "EPERM: setuid/setgid mode bits (0o{:04o}) are forbidden on {} entry '{abs}'",
+                entry.mode,
+                class.as_str()
+            ));
+        }
+        let is_dir = matches!(entry.kind, CowPackEntryKind::Directory);
+        let sym_target = match &entry.kind {
+            CowPackEntryKind::Symlink(t) => Some(t.as_str()),
+            _ => None,
+        };
+        let is_opaque = entry
+            .xattrs
+            .get("trusted.overlay.opaque")
+            .is_some_and(|v| v == b"y");
+
+        if is_forbidden_extension_entry(&abs, class, is_dir, sym_target, is_opaque)
+            || sym_target.is_some_and(|t| is_symlink_to_root_or_protected_ancestor(&abs, t))
+        {
+            return Err(format!(
+                "forbidden {} entry '{abs}' rejected (must stay strictly under {} and must not touch protected paths, os-release, whiteouts, opaque protected dirs, or escaping symlinks)",
+                class.as_str(),
+                ext_class.hierarchies().join(" or ")
+            ));
+        }
+
+        if ext_parent(&abs) == expected_rel_dir {
+            let base = abs.rsplit('/').next().unwrap_or("");
+            if base.starts_with("extension-release.") && abs != expected_rel_abs {
+                return Err(format!(
+                    "mismatched extension-release file '{abs}' (expected '{expected_rel_abs}')"
+                ));
+            }
+        }
+        if abs == expected_rel_abs {
+            match &entry.kind {
+                CowPackEntryKind::File(bytes) => existing_release = Some(bytes.clone()),
+                _ => {
+                    return Err(format!(
+                        "'{expected_rel_abs}' must be a regular file (not a symlink, directory, or whiteout)"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(bytes) = existing_release {
+        let parsed = ExtensionRelease::parse_bytes(&bytes)
+            .map_err(|e| format!("invalid '{expected_rel_abs}': {e}"))?;
+        if let Some(ref want_id) = rel_opts.id
+            && &parsed.id != want_id
+        {
+            return Err(format!(
+                "--id '{want_id}' conflicts with existing '{expected_rel_abs}' ID='{}'",
+                parsed.id
+            ));
+        }
+        if let Some(ref want_vid) = rel_opts.version_id
+            && parsed.version_id.as_deref() != Some(want_vid.as_str())
+        {
+            return Err(format!(
+                "--version-id '{want_vid}' conflicts with existing '{expected_rel_abs}' VERSION_ID={:?}",
+                parsed.version_id
+            ));
+        }
+        if let Some(ref want_cl) = rel_opts.confext_level
+            && parsed.confext_level.as_deref() != Some(want_cl.as_str())
+        {
+            return Err(format!(
+                "--confext-level '{want_cl}' conflicts with existing '{expected_rel_abs}' CONFEXT_LEVEL={:?}",
+                parsed.confext_level
+            ));
+        }
+        if let Some(ref want_sl) = rel_opts.sysext_level
+            && parsed.sysext_level.as_deref() != Some(want_sl.as_str())
+        {
+            return Err(format!(
+                "--sysext-level '{want_sl}' conflicts with existing '{expected_rel_abs}' SYSEXT_LEVEL={:?}",
+                parsed.sysext_level
+            ));
+        }
+        if !rel_opts.scope_opts.is_empty() {
+            let want_set: BTreeSet<_> = rel_opts.scope_opts.iter().copied().collect();
+            let have_set: BTreeSet<_> = parsed.sysext_scope.iter().copied().collect();
+            if want_set != have_set {
+                return Err(format!(
+                    "--scope-opt conflicts with existing '{expected_rel_abs}' SYSEXT_SCOPE"
+                ));
+            }
+        }
+        if rel_opts.reload_manager && !parsed.extension_reload_manager {
+            return Err(format!(
+                "--reload-manager conflicts with existing '{expected_rel_abs}' EXTENSION_RELOAD_MANAGER=no"
+            ));
+        }
+        return Ok((parsed, false));
+    }
+
+    let id = rel_opts.id.as_deref().unwrap_or("os");
+    let level_pair = match ext_class {
+        ExtensionClass::Confext => rel_opts
+            .confext_level
+            .as_deref()
+            .map(|l| ("CONFEXT_LEVEL", l)),
+        ExtensionClass::Sysext => rel_opts
+            .sysext_level
+            .as_deref()
+            .map(|l| ("SYSEXT_LEVEL", l)),
+    };
+    let mut doc = String::new();
+    doc.push_str(&format!("ID={id}\n"));
+    if let Some((key, lvl)) = level_pair {
+        doc.push_str(&format!("{key}={lvl}\n"));
+        if let Some(ref vid) = rel_opts.version_id {
+            doc.push_str(&format!("VERSION_ID={vid}\n"));
+        }
+    } else if let Some(ref vid) = rel_opts.version_id {
+        doc.push_str(&format!("VERSION_ID={vid}\n"));
+    } else if id != "_any" {
+        doc.push_str("VERSION_ID=3\n");
+    }
+    let scopes: Vec<&str> = if rel_opts.scope_opts.is_empty() {
+        vec!["system", "portable"]
+    } else {
+        rel_opts.scope_opts.iter().map(|s| s.as_str()).collect()
+    };
+    doc.push_str(&format!("SYSEXT_SCOPE=\"{}\"\n", scopes.join(" ")));
+    doc.push_str(&format!("ARCHITECTURE={EXPECTED_EXTENSION_ARCH}\n"));
+    if rel_opts.reload_manager {
+        doc.push_str("EXTENSION_RELOAD_MANAGER=yes\n");
+    }
+    let parsed = ExtensionRelease::parse(&doc)
+        .map_err(|e| format!("generated extension-release invalid: {e}"))?;
+    entries.push(CowPackEntry {
+        path: expected_rel_no_slash,
+        kind: CowPackEntryKind::File(doc.into_bytes()),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime: Timespec { sec: 0, nsec: 0 },
+        xattrs: BTreeMap::new(),
+    });
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((parsed, true))
+}
+
+/// Returns `true` when an archive entry (non-symlink, non-whiteout) is not world-readable
+/// (`0o004` missing for files; `0o005` read+traverse incomplete for dirs — catching `0640`,
+/// `0750`, `0600`, `0700`, etc.) so the written `.raw` archive must be restricted to `0o600`.
+fn is_restricted_archive_mode(is_dir: bool, mode: u16) -> bool {
+    if is_dir {
+        (mode & 0o005) != 0o005
+    } else {
+        (mode & 0o004) == 0
+    }
+}
+
+fn scan_cowpack_has_restricted_entry(
+    raw_bytes: &[u8],
+    class: DdiKind,
+    slug: &str,
+) -> Result<bool, String> {
+    let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+    let cowfs_fs = futures::executor::block_on(open_archive_cowfs(
+        reader,
+        format!("{}-{}", class.as_str(), slug),
+        CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+    ))
+    .map_err(|e| format!("cannot open OSCOWA2 archive for mode scan ({e:?})"))?;
+
+    let cred = Cred::root();
+    let root = cowfs_fs.root();
+    let root_meta = futures::executor::block_on(cowfs_fs.metadata(&cred, &root))
+        .map_err(|e| format!("cannot stat archive root ({e:?})"))?;
+    if is_restricted_archive_mode(true, root_meta.mode) {
+        return Ok(true);
+    }
+    let mut seen_dirs: BTreeSet<u64> = BTreeSet::from([root.node.ino]);
+    let mut stack = vec![(root, String::new(), 0usize)];
+    let limits = CowPackLimits::default();
+    let mut seen_inodes: u64 = 1;
+
+    while let Some((dir_handle, prefix, depth)) = stack.pop() {
+        let mut dirents = futures::executor::block_on(cowfs_fs.read_dir(&cred, &dir_handle))
+            .map_err(|e| format!("cannot read archive dir '{prefix}' ({e:?})"))?;
+        dirents.sort_by(|a, b| a.name.cmp(&b.name));
+        for de in dirents {
+            if de.name == "." || de.name == ".." {
+                continue;
+            }
+            let child_depth = depth + 1;
+            if child_depth > limits.max_depth {
+                return Err("archive directory depth exceeds limit".into());
+            }
+            seen_inodes = seen_inodes.saturating_add(1);
+            if seen_inodes > limits.max_inodes {
+                return Err("archive inode count exceeds limit".into());
+            }
+            let abs = if prefix.is_empty() {
+                format!("/{}", de.name)
+            } else {
+                format!("{prefix}/{}", de.name)
+            };
+            let looked =
+                futures::executor::block_on(cowfs_fs.lookup(&cred, &dir_handle, &de.name))
+                    .map_err(|e| format!("cannot lookup '{abs}' in archive ({e:?})"))?;
+            let meta = looked.metadata;
+            if !matches!(
+                meta.file_type,
+                AbiFileType::Symlink | AbiFileType::CharDevice
+            ) && is_restricted_archive_mode(meta.file_type == AbiFileType::Dir, meta.mode)
+            {
+                return Ok(true);
+            }
+            if meta.file_type == AbiFileType::Dir && seen_dirs.insert(looked.handle.node.ino) {
+                stack.push((looked.handle, abs, child_depth));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn verify_cowpack_extension_contents_inner(
+    raw_bytes: &[u8],
+    class: DdiKind,
+    slug: &str,
+) -> Result<(ExtensionRelease, bool), String> {
+    let ext_class = extension_class_of(class)?;
+    let expected_rel_abs = ext_class.release_file_path(slug);
+    let expected_rel_dir = ext_parent(&expected_rel_abs).to_string();
+    let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+    let cowfs_fs = futures::executor::block_on(open_archive_cowfs(
+        reader,
+        format!("{}-{}", class.as_str(), slug),
+        CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+    ))
+    .map_err(|e| format!("cannot open OSCOWA2 archive for extension verification ({e:?})"))?;
+
+    let cred = Cred::root();
+    let root = cowfs_fs.root();
+    let mut seen_dirs: BTreeSet<u64> = BTreeSet::from([root.node.ino]);
+    let mut found_hierarchies: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![(root, String::new(), 0usize)];
+    let mut found_release: Option<Vec<u8>> = None;
+    let limits = CowPackLimits::default();
+    let mut seen_inodes: u64 = 1;
+    let mut has_restricted_entry = false;
+
+    while let Some((dir_handle, prefix, depth)) = stack.pop() {
+        let mut dirents = futures::executor::block_on(cowfs_fs.read_dir(&cred, &dir_handle))
+            .map_err(|e| format!("cannot read archive dir '{prefix}' ({e:?})"))?;
+        dirents.sort_by(|a, b| a.name.cmp(&b.name));
+        for de in dirents {
+            if de.name == "." || de.name == ".." {
+                continue;
+            }
+            let child_depth = depth + 1;
+            if child_depth > limits.max_depth {
+                return Err("archive directory depth exceeds limit".into());
+            }
+            seen_inodes = seen_inodes.saturating_add(1);
+            if seen_inodes > limits.max_inodes {
+                return Err("archive inode count exceeds limit".into());
+            }
+            let abs = if prefix.is_empty() {
+                format!("/{}", de.name)
+            } else {
+                format!("{prefix}/{}", de.name)
+            };
+            let looked =
+                futures::executor::block_on(cowfs_fs.lookup(&cred, &dir_handle, &de.name))
+                    .map_err(|e| format!("cannot lookup '{abs}' in archive ({e:?})"))?;
+            let meta = looked.metadata;
+            if (meta.mode & 0o6000) != 0 {
+                return Err(format!(
+                    "archive contains forbidden setuid/setgid mode bits (0o{:04o}) at '{abs}'",
+                    meta.mode & 0o7777
+                ));
+            }
+            if !matches!(
+                meta.file_type,
+                AbiFileType::Symlink | AbiFileType::CharDevice
+            ) && is_restricted_archive_mode(meta.file_type == AbiFileType::Dir, meta.mode)
+            {
+                has_restricted_entry = true;
+            }
+            let is_dir = meta.file_type == AbiFileType::Dir;
+            let mut sym_target: Option<String> = None;
+            let mut is_opaque = false;
+            match meta.file_type {
+                AbiFileType::File => {}
+                AbiFileType::Dir => {
+                    is_opaque = match futures::executor::block_on(cowfs_fs.getxattr(
+                        &cred,
+                        &looked.handle,
+                        "trusted.overlay.opaque",
+                    )) {
+                        Ok(v) => v == b"y",
+                        Err(Errno::ENODATA | Errno::ENOENT | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
+                            false
+                        }
+                        Err(e) => return Err(format!("cannot read xattr on '{abs}' ({e:?})")),
+                    };
+                    if prefix.is_empty() {
+                        match (ext_class, abs.as_str()) {
+                            (ExtensionClass::Sysext, "/usr" | "/opt")
+                            | (ExtensionClass::Confext, "/etc") => {
+                                found_hierarchies.insert(abs.clone());
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "archive contains forbidden top-level directory '{abs}' for {}",
+                                    class.as_str()
+                                ));
+                            }
+                        }
+                    }
+                }
+                AbiFileType::Symlink => {
+                    sym_target = Some(
+                        futures::executor::block_on(cowfs_fs.read_link(&cred, &looked.handle))
+                            .map_err(|e| format!("cannot readlink '{abs}' in archive ({e:?})"))?,
+                    );
+                }
+                AbiFileType::CharDevice => {
+                    if meta.rdev.as_deref() != Some("0:0") {
+                        return Err(format!(
+                            "archive contains forbidden character device '{abs}' (rdev={:?})",
+                            meta.rdev
+                        ));
+                    }
+                }
+                AbiFileType::Socket | AbiFileType::Fifo => {
+                    return Err(format!(
+                        "archive contains forbidden special file type {:?} at '{abs}'",
+                        meta.file_type
+                    ));
+                }
+            }
+            if is_forbidden_extension_entry(&abs, class, is_dir, sym_target.as_deref(), is_opaque)
+                || sym_target
+                    .as_deref()
+                    .is_some_and(|t| is_symlink_to_root_or_protected_ancestor(&abs, t))
+            {
+                return Err(format!("archive contains forbidden {} entry '{abs}'", class.as_str()));
+            }
+            if ext_parent(&abs) == expected_rel_dir {
+                let base = abs.rsplit('/').next().unwrap_or("");
+                if base.starts_with("extension-release.") && abs != expected_rel_abs {
+                    return Err(format!(
+                        "archive contains mismatched extension-release file '{abs}' (expected '{expected_rel_abs}')"
+                    ));
+                }
+            }
+            if abs == expected_rel_abs {
+                if meta.file_type != AbiFileType::File {
+                    return Err(format!("'{expected_rel_abs}' in archive is not a regular file"));
+                }
+                if meta.size > abi::ext_ctl::MAX_OS_RELEASE_BYTES as u64 {
+                    return Err(format!("'{expected_rel_abs}' exceeds 64 KiB limit"));
+                }
+                let mut ro = VfsOpenOptions::new();
+                ro.read(true);
+                let oref = futures::executor::block_on(cowfs_fs.open(&cred, &looked.handle, &ro))
+                    .map_err(|e| format!("cannot open '{expected_rel_abs}' ({e:?})"))?;
+                let mut buf = vec![0u8; meta.size as usize];
+                let mut off = 0usize;
+                while off < buf.len() {
+                    let n = futures::executor::block_on(cowfs_fs.read_at(
+                        &oref,
+                        &mut buf[off..],
+                        off as u64,
+                    ))
+                    .map_err(|e| format!("cannot read '{expected_rel_abs}' ({e:?})"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    off += n;
+                }
+                buf.truncate(off);
+                found_release = Some(buf);
+            }
+            if is_dir {
+                if !seen_dirs.insert(looked.handle.node.ino) {
+                    return Err(format!("archive contains directory cycle at '{abs}'"));
+                }
+                stack.push((looked.handle, abs, child_depth));
+            }
+        }
+    }
+
+    if found_hierarchies.is_empty() {
+        return Err(format!(
+            "archive contains no permitted {} hierarchy directory",
+            class.as_str()
+        ));
+    }
+    let bytes = found_release
+        .ok_or_else(|| format!("archive missing required '{expected_rel_abs}'"))?;
+    let rel = ExtensionRelease::parse_bytes(&bytes)
+        .map_err(|e| format!("invalid '{expected_rel_abs}' in archive: {e}"))?;
+    Ok((rel, has_restricted_entry))
+}
+
+#[cfg(test)]
+fn verify_cowpack_extension_contents(
+    raw_bytes: &[u8],
+    class: DdiKind,
+    slug: &str,
+) -> Result<ExtensionRelease, String> {
+    verify_cowpack_extension_contents_inner(raw_bytes, class, slug).map(|(rel, _)| rel)
+}
+
+fn stage_verified_cowpack_triad(
+    manifest: &CatalogDdiManifestV4,
+    manifest_bytes: &[u8],
+    sig: &DualSignatureV4,
+    delegation_bytes: Option<&[u8]>,
+    raw_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<StagedTriadPaths, String> {
+    manifest
+        .validate()
+        .map_err(|e| format!("invalid manifest: {e}"))?;
+    validate_vpick_slug_and_version(&manifest.slug, &manifest.version)?;
+    if matches!(manifest.kind, DdiKind::Sysext | DdiKind::Confext)
+        && manifest.architecture.as_deref() != Some(EXPECTED_EXTENSION_ARCH)
+    {
+        return Err(format!(
+            "extension manifest architecture must be '{EXPECTED_EXTENSION_ARCH}'"
+        ));
+    }
+    if manifest.scope != CatalogScope::OfficialPublic && delegation_bytes.is_some() {
+        return Err(
+            "cold-root delegation is not permitted for private/org local triad staging".into(),
+        );
+    }
+    let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+    let report = futures::executor::block_on(cowfs::verify_archive_file(
+        reader,
+        &format!("{}_{}.raw", manifest.slug, manifest.version),
+    ))
+    .map_err(|e| format!("OSCOWA2 archive verification failed ({e:?})"))?;
+    if !ct_eq_str(&report.root, &manifest.root_digest_sha384) {
+        return Err(format!(
+            "OSCOWA2 root digest '{}' disagrees with signed manifest root_digest_sha384 '{}'",
+            report.root, manifest.root_digest_sha384
+        ));
+    }
+    let has_restricted_entry = if matches!(manifest.kind, DdiKind::Sysext | DdiKind::Confext) {
+        verify_cowpack_extension_contents_inner(raw_bytes, manifest.kind, &manifest.slug)?.1
+    } else {
+        scan_cowpack_has_restricted_entry(raw_bytes, manifest.kind, &manifest.slug)?
+    };
+    let raw_mode = if manifest.scope == CatalogScope::Private || has_restricted_entry {
+        0o600
+    } else {
+        0o644
+    };
+    write_triad_atomic(&TriadWriteSpec {
+        dest_dir,
+        class: manifest.kind,
+        name: &manifest.slug,
+        version: &manifest.version,
+        root_digest_sha384: &manifest.root_digest_sha384,
+        raw_bytes,
+        raw_mode,
+        manifest_bytes,
+        sig,
+        delegation_bytes,
+    })
+}
+
+fn resolve_local_build_scope_and_identity(
+    scope_opt: Option<CatalogScope>,
+    org: Option<&str>,
+    publisher: Option<&str>,
+    has_delegation: bool,
+) -> Result<(CatalogScope, ResolvedPublishIdentity), String> {
+    let scope = if let Some(sc) = scope_opt {
+        sc
+    } else if has_delegation || publisher.map(str::trim) == Some(OFFICIAL_PUBLISHER) {
+        CatalogScope::OfficialPublic
+    } else if let Some(o) = org.map(str::trim).filter(|s| !s.is_empty()) {
+        let slug = o.strip_prefix("org:").unwrap_or(o);
+        if is_personal_workspace_slug(slug) {
+            CatalogScope::Private
+        } else {
+            CatalogScope::Org
+        }
+    } else if let Some(p) = publisher.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = p.strip_prefix("org:") {
+            if is_personal_workspace_slug(rest) {
+                CatalogScope::Private
+            } else {
+                CatalogScope::Org
+            }
+        } else {
+            CatalogScope::Org
+        }
+    } else {
+        CatalogScope::Private
+    };
+
+    let mut meta = PublishMetaArgs {
+        scope: Some(scope),
+        org: org.map(str::to_owned),
+        publisher: publisher.map(str::to_owned),
+        ..PublishMetaArgs::default()
+    };
+    if scope == CatalogScope::Private && meta.org.is_none() && meta.publisher.is_none() {
+        meta.org = Some("personal-0".to_string());
+    }
+    let identity = resolve_publish_identity(&meta, scope, false)?;
+    Ok((scope, identity))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_and_stage_cowpack_from_entries(
+    mut entries: Vec<CowPackEntry>,
+    class: DdiKind,
+    name: &str,
+    version: &str,
+    sign_key_path: &str,
+    out_dir: Option<&str>,
+    scope_opt: Option<CatalogScope>,
+    org: Option<&str>,
+    publisher: Option<&str>,
+    publisher_key_id: Option<&str>,
+    key_epoch: Option<u32>,
+    delegation_path: Option<&str>,
+    description: Option<&str>,
+    arch_override: Option<&str>,
+    rel_opts: &ExtReleaseGenOpts,
+    as_json: bool,
+) -> Result<String, String> {
+    validate_vpick_slug_and_version(name, version)?;
+    let is_ext = matches!(class, DdiKind::Sysext | DdiKind::Confext);
+    let ext_release_info = if is_ext {
+        Some(validate_and_prepare_extension_entries(
+            &mut entries,
+            class,
+            name,
+            rel_opts,
+        )?)
+    } else {
+        if rel_opts.any_set() {
+            return Err(format!(
+                "extension-release flags only apply to sysext/confext (got --class={})",
+                class.as_str()
+            ));
+        }
+        None
+    };
+
+    let (scope, identity) = resolve_local_build_scope_and_identity(
+        scope_opt,
+        org,
+        publisher,
+        delegation_path.is_some(),
+    )?;
+    if scope != CatalogScope::OfficialPublic && delegation_path.is_some() {
+        return Err(
+            "--delegation is only permitted with --scope official_public (private/org extensions forbid cold-root delegations)"
+                .into(),
+        );
+    }
+
+    let loaded = load_sign_bundle(sign_key_path)?;
+    let pubkeys = loaded.bundle.public_keys();
+    let delegation_bytes = if let Some(dp) = delegation_path {
+        let bytes = read_file_capped(dp, MAX_META_FILE_BYTES)?;
+        let parsed = SignedColdRootDelegationV4::parse(&bytes)
+            .map_err(|e| format!("invalid delegation file '{dp}': {e}"))?;
+        if parsed.delegation.dsa_kid_hex != pubkeys.dsa_kid_hex
+            || parsed.delegation.slh_kid_hex != pubkeys.slh_kid_hex
+        {
+            return Err(
+                "signing key bundle public keys do not match --delegation dsa_kid_hex/slh_kid_hex"
+                    .into(),
+            );
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let pack_opts = CowPackOptions {
+        volume_uuid: format!("{}-{name}-{version}", class.as_str()),
+        ..CowPackOptions::default()
+    };
+    let (raw_bytes, pack_res) = pack_entries_to_cowpack_vec(&entries, &pack_opts)
+        .map_err(|e| format!("failed to pack OSCOWA2 archive ({e:?})"))?;
+    let root_digest_sha384 = cowfs::digest_to_hex(&pack_res.root_digest);
+
+    let effective_kid = publisher_key_id
+        .map(str::to_owned)
+        .or_else(|| loaded.publisher_key_id.clone())
+        .unwrap_or_else(|| pubkeys.dsa_kid_hex[..24].to_owned());
+    let effective_epoch = key_epoch.or(loaded.key_epoch).unwrap_or(1);
+    let architecture = if is_ext {
+        if let Some(a) = arch_override
+            && a != EXPECTED_EXTENSION_ARCH
+        {
+            return Err(format!(
+                "unsupported extension --arch '{a}' (must be '{EXPECTED_EXTENSION_ARCH}')"
+            ));
+        }
+        Some(EXPECTED_EXTENSION_ARCH.to_string())
+    } else {
+        Some(
+            arch_override
+                .unwrap_or(EXPECTED_EXTENSION_ARCH)
+                .to_string(),
+        )
+    };
+    let encryption_mode = if scope == CatalogScope::OfficialPublic {
+        ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.to_owned()
+    } else {
+        ENCRYPTION_MODE_ENCRYPTED.to_owned()
+    };
+
+    let manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: identity.publisher.clone(),
+        scope,
+        kind: class,
+        slug: name.to_string(),
+        version: version.to_string(),
+        publisher_key_id: effective_kid.clone(),
+        key_epoch: effective_epoch,
+        root_digest_sha384: root_digest_sha384.clone(),
+        encryption_mode: Some(encryption_mode),
+        oci_ref: None,
+        volume_id: None,
+        tenant: None,
+        description: description.map(str::to_owned),
+        architecture,
+        size_bytes: Some(raw_bytes.len() as u64),
+        created_at: Some(current_unix_secs()),
+    };
+    manifest
+        .validate()
+        .map_err(|e| format!("invalid catalog manifest: {e}"))?;
+    let manifest_json =
+        serde_json::to_string(&manifest).map_err(|e| format!("cannot encode manifest: {e}"))?;
+    let dual_sig = sign_catalog_manifest_dual(&manifest_json, &loaded.bundle)?;
+
+    let has_restricted_entry = entries.iter().any(|e| {
+        !matches!(e.kind, CowPackEntryKind::Symlink(_) | CowPackEntryKind::Whiteout)
+            && is_restricted_archive_mode(matches!(e.kind, CowPackEntryKind::Directory), e.mode)
+    });
+    let raw_mode = if scope == CatalogScope::Private || has_restricted_entry {
+        0o600
+    } else {
+        0o644
+    };
+    let dest_dir = resolve_vpick_dest_dir(class, name, out_dir)?;
+    let staged = write_triad_atomic(&TriadWriteSpec {
+        dest_dir: &dest_dir,
+        class,
+        name,
+        version,
+        root_digest_sha384: &root_digest_sha384,
+        raw_bytes: &raw_bytes,
+        raw_mode,
+        manifest_bytes: manifest_json.as_bytes(),
+        sig: &dual_sig,
+        delegation_bytes: delegation_bytes.as_deref(),
+    })?;
+
+    if as_json {
+        let out = json!({
+            "class": staged.class,
+            "name": staged.name,
+            "version": staged.version,
+            "scope": scope.as_str(),
+            "publisher": identity.publisher,
+            "publisher_key_id": effective_kid,
+            "key_epoch": effective_epoch,
+            "root_digest_sha384": staged.root_digest_sha384,
+            "raw_bytes": staged.raw_bytes,
+            "inode_count": pack_res.inode_count,
+            "allocated_bytes": pack_res.allocated_bytes,
+            "dir": staged.dir,
+            "raw_path": staged.raw_path,
+            "manifest_path": staged.manifest_path,
+            "sig_path": staged.sig_path,
+            "delegation_path": staged.delegation_path,
+            "extension_release_generated": ext_release_info.as_ref().map(|(_, g)| *g),
+            "extension_release": ext_release_info.as_ref().map(|(r, _)| r),
+            "mldsa_kid_hex": dual_sig.mldsa.key,
+            "slh_kid_hex": dual_sig.slh.key,
+        });
+        Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+        ))
+    } else {
+        let mut msg = format!(
+            "built dual-signed {} {}_{} ({} bytes, {} inodes, root={})\n  raw:      {}\n  manifest: {}\n  sig:      {}\n",
+            class.as_str(),
+            name,
+            version,
+            staged.raw_bytes,
+            pack_res.inode_count,
+            root_digest_sha384,
+            staged.raw_path,
+            staged.manifest_path,
+            staged.sig_path,
+        );
+        if let Some(ref dp) = staged.delegation_path {
+            msg.push_str(&format!("  deleg:    {dp}\n"));
+        }
+        Ok(msg)
+    }
+}
+
+fn cmd_build_ext(
+    args: &[String],
+    default_class: DdiKind,
+    as_json: bool,
+) -> Result<String, String> {
+    let sub = if default_class == DdiKind::Sysext {
+        "build-sysext"
+    } else {
+        "build-confext"
+    };
+    let Some(src_dir) = args.first() else {
+        return Err(format!(
+            "usage: importctl {sub} <SRC_DIR> --name <NAME> --version <VER> --sign-key <BUNDLE> [OPTIONS]"
+        ));
+    };
+    if src_dir.starts_with('-') {
+        return Err(format!("expected <SRC_DIR> before flag '{src_dir}'"));
+    }
+
+    let mut class_opt: Option<DdiKind> = None;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut sign_key: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut scope_opt: Option<CatalogScope> = None;
+    let mut org: Option<String> = None;
+    let mut publisher: Option<String> = None;
+    let mut publisher_key_id: Option<String> = None;
+    let mut key_epoch: Option<u32> = None;
+    let mut delegation_path: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut rel_opts = ExtReleaseGenOpts::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        if parse_ext_release_flag(&mut rel_opts, args, &mut i)? {
+            i += 1;
+            continue;
+        }
+        if let Some(v) = split_eq_flag(args, &mut i, "--class")? {
+            set_kind_or_class(&mut class_opt, "--class", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--kind")? {
+            set_kind_or_class(&mut class_opt, "--kind", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--name")? {
+            if let Some(ref prev) = name
+                && prev != v
+            {
+                return Err(format!("conflicting --name/--slug ('{prev}' vs '{v}')"));
+            }
+            name = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--slug")? {
+            if let Some(ref prev) = name
+                && prev != v
+            {
+                return Err(format!("conflicting --name/--slug ('{prev}' vs '{v}')"));
+            }
+            name = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--version")? {
+            version = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--sign-key")? {
+            sign_key = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--out")? {
+            out_dir = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--scope")? {
+            scope_opt = Some(parse_scope_strict(v)?);
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--org")? {
+            org = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--publisher")? {
+            publisher = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--publisher-key-id")? {
+            publisher_key_id = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--key-epoch")? {
+            let n = v
+                .parse::<u32>()
+                .map_err(|_| format!("invalid --key-epoch '{v}'"))?;
+            if n == 0 {
+                return Err("--key-epoch must be >= 1".into());
+            }
+            key_epoch = Some(n);
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--delegation")? {
+            delegation_path = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--description")? {
+            description = Some(v.to_owned());
+        } else {
+            return Err(format!("{sub}: unknown option '{}'", args[i]));
+        }
+        i += 1;
+    }
+
+    let class = class_opt.unwrap_or(default_class);
+    let _ = extension_class_of(class)?;
+    let name = name.ok_or_else(|| format!("{sub} requires --name <NAME>"))?;
+    let version = version.ok_or_else(|| format!("{sub} requires --version <VER>"))?;
+    let sign_key = sign_key.ok_or_else(|| format!("{sub} requires --sign-key <BUNDLE>"))?;
+
+    let entries = collect_dir_entries_for_cowpack(Path::new(src_dir), &CowPackLimits::default())?;
+    build_and_stage_cowpack_from_entries(
+        entries,
+        class,
+        &name,
+        &version,
+        &sign_key,
+        out_dir.as_deref(),
+        scope_opt,
+        org.as_deref(),
+        publisher.as_deref(),
+        publisher_key_id.as_deref(),
+        key_epoch,
+        delegation_path.as_deref(),
+        description.as_deref(),
+        None,
+        &rel_opts,
+        as_json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_tar_to_local_vpick(
+    tar_path: &str,
+    class: DdiKind,
+    meta: &PublishMetaArgs,
+    rel_opts: &ExtReleaseGenOpts,
+    out_dir: Option<&str>,
+    delegation_path: Option<&str>,
+    max_bytes: Option<u64>,
+    max_inodes: Option<usize>,
+    max_entries: Option<usize>,
+    strip_setuid: bool,
+    rooted_symlinks: bool,
+    as_json: bool,
+) -> Result<String, String> {
+    let name = meta
+        .slug
+        .as_deref()
+        .ok_or("local vpick import-tar requires --slug <NAME> (or --name <NAME>)")?;
+    let version = meta
+        .version
+        .as_deref()
+        .ok_or("local vpick import-tar requires --version <VER>")?;
+    let sign_key = meta
+        .sign_key
+        .as_deref()
+        .ok_or("local vpick import-tar requires --sign-key <BUNDLE> for mandatory v4 dual signing")?;
+    validate_vpick_slug_and_version(name, version)?;
+
+    let mut opts = OciTarImportOptions::default();
+    if let Some(b) = max_bytes {
+        opts.max_layer_uncompressed_bytes = b;
+        opts.max_total_uncompressed_bytes = b;
+        opts.max_file_bytes = opts.max_file_bytes.min(b);
+    }
+    if let Some(n) = max_inodes {
+        opts.max_inodes = n;
+    }
+    if let Some(n) = max_entries {
+        opts.max_entries = n;
+    }
+    if strip_setuid {
+        opts.setuid_policy = SetuidPolicy::Strip;
+    }
+    if rooted_symlinks {
+        opts.symlink_policy = SymlinkPolicy::RootedAbsolute;
+    }
+    let mut pack_limits = CowPackLimits::default();
+    if let Some(b) = max_bytes {
+        pack_limits.max_total_bytes = pack_limits.max_total_bytes.min(b);
+        pack_limits.max_file_bytes = pack_limits.max_file_bytes.min(b);
+    }
+    if let Some(n) = max_inodes {
+        pack_limits.max_inodes = pack_limits.max_inodes.min(n as u64);
+    }
+    let raw = read_file_capped(tar_path, MAX_RAW_ARCHIVE_READ_BYTES)?;
+    // Phase 4 R2 H8 + M31: parse tar / tar.gz directly into CowPackEntry records in memory
+    // (no temporary world-readable staging directory!), preserving valid OCI `.wh.<name>`
+    // whiteouts and `.wh..wh..opq` opaque markers while rejecting whiteouts on protected paths.
+    let entries = tar_ext::read_extension_tar_entries(&raw, class, &opts, &pack_limits)?;
+    build_and_stage_cowpack_from_entries(
+        entries,
+        class,
+        name,
+        version,
+        sign_key,
+        out_dir,
+        meta.scope,
+        meta.org.as_deref(),
+        meta.publisher.as_deref(),
+        meta.publisher_key_id.as_deref(),
+        meta.key_epoch,
+        delegation_path,
+        meta.description.as_deref(),
+        meta.arch.as_deref(),
+        rel_opts,
+        as_json,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LocalImageInfo {
+    class: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    source_dir: String,
+    path: String,
+    size_bytes: u64,
+    has_manifest: bool,
+    has_signature: bool,
+    has_delegation: bool,
+}
+
+fn is_regular_file_nofollow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn companion_flags(raw_path: &Path) -> (bool, bool, bool) {
+    let Some(stem) = raw_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_suffix(".raw"))
+    else {
+        return (false, false, false);
+    };
+    let manifest = is_regular_file_nofollow(&raw_path.with_file_name(format!("{stem}.manifest.json")));
+    let sig = is_regular_file_nofollow(&raw_path.with_file_name(format!("{stem}.sig.json")));
+    let deleg = is_regular_file_nofollow(&raw_path.with_file_name(format!("{stem}.delegation.json")));
+    (manifest, sig, deleg)
+}
+
+fn scan_vpick_store_dir(class: DdiKind, dir: &Path, out: &mut Vec<LocalImageInfo>) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<(String, PathBuf)> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str().map(|s| (s.to_owned(), e.path())))
+        .filter(|(n, _)| !n.starts_with('.'))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let source_dir = dir.to_string_lossy().into_owned();
+    for (entry_name, entry_path) in names {
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir()
+            && let Some(slug) = entry_name.strip_suffix(".v")
+            && valid_ext_selector_slug(slug)
+            && let Ok(sub_rd) = fs::read_dir(&entry_path)
+        {
+            let mut sub_items: Vec<(String, PathBuf, u64)> = Vec::new();
+            for se in sub_rd.filter_map(Result::ok) {
+                let Some(fname) = se.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let sp = se.path();
+                let Ok(smeta) = fs::symlink_metadata(&sp) else {
+                    continue;
+                };
+                if smeta.file_type().is_symlink() || !smeta.is_file() {
+                    continue;
+                }
+                if let Some(ver) = parse_vpick_filename(&fname, slug) {
+                    sub_items.push((ver, sp, smeta.len()));
+                }
+            }
+            sub_items.sort_by(|a, b| {
+                compare_vpick_version(&b.0, &a.0).then_with(|| a.1.cmp(&b.1))
+            });
+            for (ver, sp, size_bytes) in sub_items {
+                let (has_manifest, has_signature, has_delegation) = companion_flags(&sp);
+                out.push(LocalImageInfo {
+                    class: class.as_str().to_string(),
+                    name: slug.to_string(),
+                    version: (!ver.is_empty()).then_some(ver),
+                    source_dir: source_dir.clone(),
+                    path: sp.to_string_lossy().into_owned(),
+                    size_bytes,
+                    has_manifest,
+                    has_signature,
+                    has_delegation,
+                });
+            }
+        } else if meta.is_file() {
+            if let Some(slug) = entry_name.strip_suffix(".raw") {
+                let (has_manifest, has_signature, has_delegation) = companion_flags(&entry_path);
+                if valid_ext_selector_slug(slug) {
+                    out.push(LocalImageInfo {
+                        class: class.as_str().to_string(),
+                        name: slug.to_string(),
+                        version: None,
+                        source_dir: source_dir.clone(),
+                        path: entry_path.to_string_lossy().into_owned(),
+                        size_bytes: meta.len(),
+                        has_manifest,
+                        has_signature,
+                        has_delegation,
+                    });
+                } else if let Some((base_slug, _)) = slug.split_once('_')
+                    && let Some(ver) = parse_vpick_filename(&entry_name, base_slug)
+                {
+                    out.push(LocalImageInfo {
+                        class: class.as_str().to_string(),
+                        name: base_slug.to_string(),
+                        version: (!ver.is_empty()).then_some(ver),
+                        source_dir: source_dir.clone(),
+                        path: entry_path.to_string_lossy().into_owned(),
+                        size_bytes: meta.len(),
+                        has_manifest,
+                        has_signature,
+                        has_delegation,
+                    });
+                }
+            } else if class == DdiKind::Boot
+                && (entry_name.starts_with("vmlinuz-") || entry_name.starts_with("initramfs-"))
+            {
+                let has_sig = is_regular_file_nofollow(
+                    &entry_path.with_file_name(format!("{entry_name}.sig.json")),
+                );
+                out.push(LocalImageInfo {
+                    class: class.as_str().to_string(),
+                    name: entry_name,
+                    version: None,
+                    source_dir: source_dir.clone(),
+                    path: entry_path.to_string_lossy().into_owned(),
+                    size_bytes: meta.len(),
+                    has_manifest: false,
+                    has_signature: has_sig,
+                    has_delegation: false,
+                });
+            }
+        }
+    }
+}
+
+fn scan_home_store_dir(dir: &Path, out: &mut Vec<LocalImageInfo>) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<(String, PathBuf, u64)> = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(user) = fname.strip_suffix(".home") else {
+            continue;
+        };
+        if !valid_homed_username(user) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        items.push((user.to_string(), path, meta.len()));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let source_dir = dir.to_string_lossy().into_owned();
+    for (user, path, size_bytes) in items {
+        out.push(LocalImageInfo {
+            class: DdiKind::Home.as_str().to_string(),
+            name: user,
+            version: None,
+            source_dir: source_dir.clone(),
+            path: path.to_string_lossy().into_owned(),
+            size_bytes,
+            has_manifest: false,
+            has_signature: false,
+            has_delegation: false,
+        });
+    }
+}
+
+fn list_local_images_in(specs: &[(DdiKind, Vec<PathBuf>)]) -> Vec<LocalImageInfo> {
+    let mut out = Vec::new();
+    for (class, dirs) in specs {
+        for dir in dirs {
+            if *class == DdiKind::Home {
+                scan_home_store_dir(dir, &mut out);
+            } else {
+                scan_vpick_store_dir(*class, dir, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn cmd_list_images(args: &[String], as_json: bool) -> Result<String, String> {
+    let mut class_filter: Option<DdiKind> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = split_eq_flag(args, &mut i, "--class")? {
+            set_kind_or_class(&mut class_filter, "--class", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--kind")? {
+            set_kind_or_class(&mut class_filter, "--kind", v)?;
+        } else {
+            return Err(format!("list-images: unknown option '{}'", args[i]));
+        }
+        i += 1;
+    }
+
+    let classes: Vec<DdiKind> = match class_filter {
+        Some(c) => vec![c],
+        None => vec![
+            DdiKind::Sysext,
+            DdiKind::Confext,
+            DdiKind::Rootfs,
+            DdiKind::Boot,
+            DdiKind::Home,
+        ],
+    };
+    let specs: Vec<(DdiKind, Vec<PathBuf>)> = classes
+        .into_iter()
+        .map(|c| {
+            (
+                c,
+                search_dirs_for_class(c)
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect(),
+            )
+        })
+        .collect();
+    let images = list_local_images_in(&specs);
+    if as_json {
+        let out = json!({ "images": images });
+        Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+        ))
+    } else if images.is_empty() {
+        Ok("(no local images found)\n".into())
+    } else {
+        let mut out = String::new();
+        for img in &images {
+            let ver = img.version.as_deref().unwrap_or("-");
+            let triad = if img.class == "home" {
+                "luks2"
+            } else if img.has_manifest && img.has_signature {
+                "signed"
+            } else {
+                "unsigned"
+            };
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}B\t{}\n",
+                img.class, img.name, ver, triad, img.size_bytes, img.path
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn unlink_regular_nofollow(path: &Path, removed: &mut Vec<String>) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "ELOOP: refusing to follow or remove symlink '{}'",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to unlink non-regular file '{}'",
+                    path.display()
+                ));
+            }
+            fs::remove_file(path)
+                .map_err(|e| format!("cannot remove '{}': {e}", path.display()))?;
+            removed.push(path.to_string_lossy().into_owned());
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot stat '{}': {e}", path.display())),
+    }
+}
+
+fn remove_triad_for_raw(raw_path: &Path, removed: &mut Vec<String>) -> Result<(), String> {
+    let fname = raw_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid raw path '{}'", raw_path.display()))?;
+    let stem = fname
+        .strip_suffix(".raw")
+        .ok_or_else(|| format!("expected .raw filename, got '{fname}'"))?;
+    unlink_regular_nofollow(raw_path, removed)?;
+    for suffix in [".manifest.json", ".sig.json", ".delegation.json"] {
+        let sibling = raw_path.with_file_name(format!("{stem}{suffix}"));
+        let _ = unlink_regular_nofollow(&sibling, removed)?;
+    }
+    Ok(())
+}
+
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+/// Phase 4 R4 (`R3-M12`) + R5 (`R4-H6`): Canonicalize/normalize `--class=home` store directories
+/// before deciding whether removal targets managed `/home` (catching `/home/`, `/./home`,
+/// `/var/../home`, and symlinks pointing to `/home`) without ever falling through to lexical
+/// comparison when both paths canonicalize to different targets or when `..` traverses a symlink
+/// or missing component (`--dir /home/symlink_to_staging/..` or `--dir /home/missing/..`).
+fn is_managed_home_dir(store_dir: &Path, default_home_dir: &Path) -> bool {
+    match (
+        fs::canonicalize(store_dir),
+        fs::canonicalize(default_home_dir),
+    ) {
+        (Ok(c_store), Ok(c_def)) => c_store == c_def,
+        // If one side exists and canonicalizes while the other fails (missing component, dangling
+        // symlink, `..` over a missing/symlink component, etc.), never match managed `/home`.
+        (Err(_), Ok(_)) | (Ok(_), Err(_)) => false,
+        // Neither path exists on disk yet: only compare simple `.` / trailing-slash spellings;
+        // never lexically collapse `..` over unverified or missing components.
+        (Err(_), Err(_)) => {
+            let has_parent_dir = |p: &Path| {
+                p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            };
+            if has_parent_dir(store_dir) || has_parent_dir(default_home_dir) {
+                return false;
+            }
+            normalize_path_lexical(store_dir) == normalize_path_lexical(default_home_dir)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_local_image_with<F, H, R>(
+    class: DdiKind,
+    name: &str,
+    version: Option<&str>,
+    all: bool,
+    store_dir: &Path,
+    managed_home: bool,
+    mut query_ext_status: F,
+    mut query_homed_list: H,
+    mut remove_homed: R,
+) -> Result<(Vec<String>, bool), String>
+where
+    F: FnMut(ExtensionClass) -> io::Result<ExtStatusResp>,
+    H: FnMut() -> io::Result<HomedListResp>,
+    R: FnMut(&HomedRemoveReq) -> io::Result<HomedRemoveResp>,
+{
+    if version.is_some() && all {
+        return Err("--version and --all are mutually exclusive".into());
+    }
+    if class == DdiKind::Home {
+        if !valid_homed_username(name) {
+            return Err(format!("invalid or reserved homed username '{name}'"));
+        }
+        if version.is_some() {
+            return Err("--version is not applicable to --class=home".into());
+        }
+    } else {
+        if !valid_ext_selector_slug(name) {
+            return Err(format!(
+                "invalid image name '{name}' (zero path traversal permitted)"
+            ));
+        }
+        if let Some(v) = version {
+            validate_vpick_slug_and_version(name, v)?;
+        }
+    }
+
+    // Fail closed if the extension is currently merged (or if `/dev/ext-ctl` status cannot confirm
+    // unmerged state).
+    if matches!(class, DdiKind::Sysext | DdiKind::Confext) {
+        let ext_class = extension_class_of(class)?;
+        let status = query_ext_status(ext_class).map_err(|e| {
+            format!(
+                "cannot verify active {} status via /dev/ext-ctl (failing closed): {e}",
+                ext_class.as_str()
+            )
+        })?;
+        for active in &status.active {
+            if active.name == name {
+                let busy = match version {
+                    Some(v) => active.version == v,
+                    None => true,
+                };
+                if busy {
+                    return Err(format!(
+                        "EBUSY: {} '{}' (version '{}') is currently merged; run 'systemd-{} unmerge' or 'refresh' first",
+                        ext_class.as_str(),
+                        name,
+                        active.version,
+                        ext_class.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Phase 4 R3 (R2-M36) + R4 (R3-M12): For managed `--class=home` (default `/home`, including
+    // alternate spellings like `/home/`, `/./home`, `/var/../home`, or symlinks to `/home`), route
+    // removal atomically through `HOMED_IOC_REMOVE` under the kernel's `op_lock` (no
+    // `HOMED_IOC_LIST` + `unlink` race window). For non-default `--dir <DIR>`, fail closed against
+    // `HOMED_IOC_LIST` before unlinking the staging image.
+    let effective_managed_home = class == DdiKind::Home
+        && (managed_home
+            || is_managed_home_dir(store_dir, Path::new(default_writable_store_dir(DdiKind::Home))));
+    if class == DdiKind::Home && effective_managed_home {
+        let resp = remove_homed(&HomedRemoveReq {
+            user_name: name.to_owned(),
+            purge_storage: true,
+        })
+        .map_err(|e| {
+            if os_posix::errno_of(&e) == Some(Errno::EBUSY) || e.to_string().contains("EBUSY") {
+                format!(
+                    "EBUSY: home '{}' is currently active/mounted; run 'homectl deactivate {}' first ({e})",
+                    name, name
+                )
+            } else {
+                format!(
+                    "cannot remove managed home '{}' via /dev/homed-ctl (failing closed): {e}",
+                    name
+                )
+            }
+        })?;
+        let removed = if resp.removed_storage {
+            vec![store_dir.join(format!("{name}.home")).to_string_lossy().into_owned()]
+        } else {
+            vec![format!("homed:{name}")]
+        };
+        return Ok((removed, false));
+    }
+
+    if class == DdiKind::Home {
+        let listed = query_homed_list().map_err(|e| {
+            format!(
+                "cannot verify active homed session status via /dev/homed-ctl (failing closed): {e}"
+            )
+        })?;
+        if let Some(active) = listed
+            .users
+            .iter()
+            .find(|u| u.user_name == name && u.state == HomedUserState::Active)
+        {
+            return Err(format!(
+                "EBUSY: home '{}' (uid {}) is currently active/mounted; run 'homectl deactivate {}' or 'homectl remove {} --purge' first",
+                name, active.uid, name, name
+            ));
+        }
+    }
+
+    let store_meta = fs::symlink_metadata(store_dir)
+        .map_err(|e| format!("cannot access store '{}': {e}", store_dir.display()))?;
+    if store_meta.file_type().is_symlink() || !store_meta.is_dir() {
+        return Err(format!(
+            "ELOOP: store '{}' is a symlink or not a directory",
+            store_dir.display()
+        ));
+    }
+
+    let mut removed = Vec::new();
+    if class == DdiKind::Home {
+        let home_img = store_dir.join(format!("{name}.home"));
+        if !unlink_regular_nofollow(&home_img, &mut removed)? {
+            return Err(format!(
+                "home image '{}' not found in '{}'",
+                name,
+                store_dir.display()
+            ));
+        }
+        return Ok((removed, false));
+    }
+
+    let vdir = store_dir.join(format!("{name}.v"));
+    let flat_raw = store_dir.join(format!("{name}.raw"));
+    let mut candidates: Vec<(Option<String>, PathBuf)> = Vec::new();
+
+    if let Ok(fm) = fs::symlink_metadata(&flat_raw) {
+        if fm.file_type().is_symlink() {
+            return Err(format!(
+                "ELOOP: refusing to follow symlink '{}'",
+                flat_raw.display()
+            ));
+        }
+        if fm.is_file() {
+            candidates.push((None, flat_raw));
+        }
+    }
+
+    // M27: Also discover flat versioned `<name>_<version>.raw` artifacts in `store_dir` (e.g.
+    // staged via `--out <DIR>`), rejecting symlinks with `ELOOP`.
+    let flat_prefix = format!("{name}_");
+    let store_rd = fs::read_dir(store_dir)
+        .map_err(|e| format!("cannot read '{}': {e}", store_dir.display()))?;
+    for entry in store_rd {
+        let entry = entry.map_err(|e| format!("read_dir error: {e}"))?;
+        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !fname.starts_with(&flat_prefix) || !fname.ends_with(".raw") {
+            continue;
+        }
+        let p = entry.path();
+        let em = fs::symlink_metadata(&p)
+            .map_err(|e| format!("cannot stat '{}': {e}", p.display()))?;
+        if em.file_type().is_symlink() {
+            return Err(format!("ELOOP: refusing symlink '{}'", p.display()));
+        }
+        if em.is_file()
+            && let Some(ver) = parse_vpick_filename(&fname, name)
+        {
+            candidates.push(((!ver.is_empty()).then_some(ver), p));
+        }
+    }
+
+    let mut vdir_present = false;
+    match fs::symlink_metadata(&vdir) {
+        Ok(vm) => {
+            if vm.file_type().is_symlink() {
+                return Err(format!(
+                    "ELOOP: refusing to follow symlink directory '{}'",
+                    vdir.display()
+                ));
+            }
+            if !vm.is_dir() {
+                return Err(format!("'{}' is not a directory", vdir.display()));
+            }
+            vdir_present = true;
+            let rd = fs::read_dir(&vdir)
+                .map_err(|e| format!("cannot read '{}': {e}", vdir.display()))?;
+            for entry in rd {
+                let entry = entry.map_err(|e| format!("read_dir error: {e}"))?;
+                let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                let em = fs::symlink_metadata(&p)
+                    .map_err(|e| format!("cannot stat '{}': {e}", p.display()))?;
+                if em.file_type().is_symlink() {
+                    return Err(format!("ELOOP: refusing symlink '{}'", p.display()));
+                }
+                if em.is_file()
+                    && let Some(ver) = parse_vpick_filename(&fname, name)
+                {
+                    candidates.push(((!ver.is_empty()).then_some(ver), p));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot stat '{}': {e}", vdir.display())),
+    }
+
+    let targets: Vec<PathBuf> = if let Some(want_ver) = version {
+        candidates
+            .into_iter()
+            .filter(|(v, _)| v.as_deref() == Some(want_ver))
+            .map(|(_, p)| p)
+            .collect()
+    } else if all || candidates.len() <= 1 {
+        candidates.into_iter().map(|(_, p)| p).collect()
+    } else {
+        let vers: Vec<String> = candidates
+            .iter()
+            .map(|(v, _)| v.clone().unwrap_or_else(|| "<flat>".to_string()))
+            .collect();
+        return Err(format!(
+            "multiple versions of '{}' exist ({}); pass --version <VER> or --all",
+            name,
+            vers.join(", ")
+        ));
+    };
+
+    if targets.is_empty() {
+        return Err(match version {
+            Some(v) => format!(
+                "{} '{}' version '{v}' not found in '{}'",
+                class.as_str(),
+                name,
+                store_dir.display()
+            ),
+            None => format!(
+                "{} '{}' not found in '{}'",
+                class.as_str(),
+                name,
+                store_dir.display()
+            ),
+        });
+    }
+
+    for raw_path in targets {
+        remove_triad_for_raw(&raw_path, &mut removed)?;
+    }
+
+    let mut removed_dir = false;
+    if vdir_present
+        && let Ok(mut rd) = fs::read_dir(&vdir)
+        && rd.next().is_none()
+    {
+        fs::remove_dir(&vdir)
+            .map_err(|e| format!("cannot remove empty directory '{}': {e}", vdir.display()))?;
+        removed_dir = true;
+    }
+
+    Ok((removed, removed_dir))
+}
+
+fn cmd_remove(args: &[String], as_json: bool) -> Result<String, String> {
+    let Some(name) = args.first() else {
+        return Err(
+            "usage: importctl remove <NAME> --class=<rootfs|boot|sysext|confext|home> [--version <VER> | --all] [--dir <DIR>] [--json]"
+                .into(),
+        );
+    };
+    if name.starts_with('-') {
+        return Err(format!("expected image <NAME> before flag '{name}'"));
+    }
+
+    let mut class_opt: Option<DdiKind> = None;
+    let mut version: Option<String> = None;
+    let mut all = false;
+    let mut custom_dir: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if let Some(v) = split_eq_flag(args, &mut i, "--class")? {
+            set_kind_or_class(&mut class_opt, "--class", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--kind")? {
+            set_kind_or_class(&mut class_opt, "--kind", v)?;
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--version")? {
+            version = Some(v.to_owned());
+        } else if let Some(v) = split_eq_flag(args, &mut i, "--dir")? {
+            custom_dir = Some(v.to_owned());
+        } else if args[i] == "--all" {
+            all = true;
+        } else {
+            return Err(format!("remove: unknown option '{}'", args[i]));
+        }
+        i += 1;
+    }
+
+    let class = class_opt
+        .ok_or("remove requires --class <rootfs|boot|sysext|confext|home>")?;
+    let store_dir = PathBuf::from(
+        custom_dir
+            .as_deref()
+            .unwrap_or_else(|| default_writable_store_dir(class)),
+    );
+    let managed_home = class == DdiKind::Home
+        && (custom_dir.is_none()
+            || is_managed_home_dir(&store_dir, Path::new(default_writable_store_dir(DdiKind::Home))));
+    let (removed_files, removed_vdir) = remove_local_image_with(
+        class,
+        name,
+        version.as_deref(),
+        all,
+        &store_dir,
+        managed_home,
+        os_utilities::sysext::query_status,
+        || OsHomedBackend::new().list(&HomedListReq {}),
+        |req| OsHomedBackend::new().remove(req),
+    )?;
+
+    if as_json {
+        let out = json!({
+            "class": class.as_str(),
+            "name": name,
+            "version": version,
+            "all": all,
+            "removed_files": removed_files,
+            "removed_vdir": removed_vdir,
+        });
+        Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+        ))
+    } else {
+        let mut msg = format!(
+            "removed {} file(s) for {} '{}'\n",
+            removed_files.len(),
+            class.as_str(),
+            name
+        );
+        if removed_vdir {
+            msg.push_str(&format!("removed empty directory {}/{name}.v\n", store_dir.display()));
+        }
+        Ok(msg)
+    }
+}
+
 fn run_inner(args: &[String]) -> Result<String, (String, i32)> {
     let mut as_json = false;
     let mut rest = Vec::with_capacity(args.len());
@@ -3771,6 +6476,10 @@ fn run_inner(args: &[String]) -> Result<String, (String, i32)> {
     }
     let res = match rest[0].as_str() {
         "import-tar" => cmd_import_tar(&rest[1..], as_json),
+        "build-confext" => cmd_build_ext(&rest[1..], DdiKind::Confext, as_json),
+        "build-sysext" => cmd_build_ext(&rest[1..], DdiKind::Sysext, as_json),
+        "list-images" => cmd_list_images(&rest[1..], as_json),
+        "remove" => cmd_remove(&rest[1..], as_json),
         "pull-oci" => cmd_pull_oci(&rest[1..], as_json),
         "push-snapshot" => cmd_push_snapshot(&rest[1..], as_json),
         "stage-official-volume" => cmd_stage_official_volume(&rest[1..], as_json),
@@ -4013,55 +6722,92 @@ mod tests {
         let spoof_ml = URL_SAFE_NO_PAD.encode(&wpks.ml_dsa_87_pk);
         let spoof_slh = URL_SAFE_NO_PAD.encode(&wpks.slh_dsa_sha2_256s_pk);
 
+        let item_body = json!({
+            "item": {
+                "id": "ddi:acme:my-rootfs:1.0.0",
+                "publisher": "org:acme",
+                "scope": "org",
+                "kind": "rootfs",
+                "slug": "my-rootfs",
+                "version": "1.0.0",
+                "publisher_org_id": "org:acme",
+                "publisher_key_id": "pk-acme-1",
+                "key_epoch": 2,
+                "root_digest_sha384": root_hex,
+                "encryption_mode": "encrypted",
+                "tenant": null,
+                "volume_id": null,
+                "oci_ref": null,
+                "manifest_json": manifest_json,
+                "mldsa_sig_b64": mldsa_b64,
+                "slh_sig_b64": slh_b64,
+                // Spoofed attacker pubkeys embedded in catalog metadata MUST be ignored:
+                "ml_dsa_87_pk_b64": spoof_ml,
+                "slh_dsa_sha2_256s_pk_b64": spoof_slh,
+                "revoked_at": null,
+            }
+        });
+        let pins_body = json!({
+            "pins": [{
+                "publisher_key_id": "pk-acme-1",
+                "subject_org_id": "org:acme",
+                "ml_dsa_87_pk_b64": good_pin_ml,
+                "slh_dsa_sha2_256s_pk_b64": good_pin_slh,
+                "revoked_at": null
+            }]
+        });
         let pulled = with_mock(
-            move |method, path, _body| match (method, path) {
-                ("GET", p) if p.starts_with("/api/cloud/catalog/") => Ok(CloudApiIoctlResp {
-                    status: 200,
-                    body: json!({
-                        "item": {
-                            "id": "ddi:acme:my-rootfs:1.0.0",
-                            "publisher": "org:acme",
-                            "scope": "org",
-                            "kind": "rootfs",
-                            "slug": "my-rootfs",
-                            "version": "1.0.0",
-                            "publisher_org_id": "org:acme",
-                            "publisher_key_id": "pk-acme-1",
-                            "key_epoch": 2,
-                            "root_digest_sha384": root_hex,
-                            "encryption_mode": "encrypted",
-                            "tenant": null,
-                            "volume_id": null,
-                            "oci_ref": null,
-                            "manifest_json": manifest_json,
-                            "mldsa_sig_b64": mldsa_b64,
-                            "slh_sig_b64": slh_b64,
-                            // Spoofed attacker pubkeys embedded in catalog metadata MUST be ignored:
-                            "ml_dsa_87_pk_b64": spoof_ml,
-                            "slh_dsa_sha2_256s_pk_b64": spoof_slh,
-                            "revoked_at": null,
-                        }
+            {
+                let item_body = item_body.clone();
+                let pins_body = pins_body.clone();
+                move |method, path, _body| match (method, path) {
+                    ("GET", p) if p.starts_with("/api/cloud/catalog/") => Ok(CloudApiIoctlResp {
+                        status: 200,
+                        body: item_body.clone(),
                     }),
-                }),
-                ("GET", "/api/cloud/trust/publisher-pins") => Ok(CloudApiIoctlResp {
-                    status: 200,
-                    body: json!({
-                        "pins": [{
-                            "publisher_key_id": "pk-acme-1",
-                            "subject_org_id": "org:acme",
-                            "ml_dsa_87_pk_b64": good_pin_ml,
-                            "slh_dsa_sha2_256s_pk_b64": good_pin_slh,
-                            "revoked_at": null
-                        }]
+                    ("GET", "/api/cloud/trust/publisher-pins") => Ok(CloudApiIoctlResp {
+                        status: 200,
+                        body: pins_body.clone(),
                     }),
-                }),
-                _ => Err(format!("unexpected call {method} {path}")),
+                    _ => Err(format!("unexpected call {method} {path}")),
+                }
             },
             || run_inner(&sv(&["pull-oci", "ddi:acme:my-rootfs:1.0.0", "--verify-pins", "--json"])),
         )
         .unwrap();
         let pv: Value = serde_json::from_str(&pulled).unwrap();
         assert_eq!(pv["verified"], true);
+
+        // R2-M31: `pull-oci --class=<CLASS>` without `--raw-file` and without `archive_b64`
+        // MUST fail non-zero instead of exiting 0 with `"staged": null`.
+        let (m31_err, m31_code) = with_mock(
+            move |method, path, _body| match (method, path) {
+                ("GET", p) if p.starts_with("/api/cloud/catalog/") => Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: item_body.clone(),
+                }),
+                ("GET", "/api/cloud/trust/publisher-pins") => Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: pins_body.clone(),
+                }),
+                _ => Err(format!("unexpected call {method} {path}")),
+            },
+            || {
+                run_inner(&sv(&[
+                    "pull-oci",
+                    "ddi:acme:my-rootfs:1.0.0",
+                    "--verify-pins",
+                    "--class=rootfs",
+                    "--json",
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert_ne!(m31_code, 0);
+        assert!(
+            m31_err.contains("archive_b64"),
+            "R2-M31 expected archive_b64 error, got: {m31_err}"
+        );
 
         // EACCES from /dev/cloud-ctl surfaces clear sudo hint.
         let (eacces_err, _) = with_mock(
@@ -6435,5 +9181,1776 @@ mod tests {
             resolve_publish_identity(&ok_off_org, CatalogScope::OfficialPublic, false).unwrap();
         assert_eq!(resolved_off.workspace_tenant, OFFICIAL_STAGING_TENANT);
         assert!(resolved_off.org_slug.is_none());
+    }
+
+    fn make_phase4_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "os-importctl-p4-{label}-{}",
+            random_hex_8().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_publisher_bundle(dir: &Path) -> (PathBuf, String, String) {
+        let generated = pqc_auth::generate_publisher_key_offline().unwrap();
+        let path = dir.join("publisher.bundle.json");
+        let doc = json!({
+            "publisher_key_id": "test-local-key",
+            "key_epoch": 1,
+            "offline_bundle_b64": generated.offline_bundle_b64,
+        });
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        (
+            path,
+            generated.ml_dsa_87_pk_b64.clone(),
+            generated.slh_dsa_sha2_256s_pk_b64.clone(),
+        )
+    }
+
+    fn write_ustar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, typeflag: u8) {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        hdr[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        buf.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    #[test]
+    fn phase4_class_alias_accepts_matching_and_rejects_conflict() {
+        let mut slot = None;
+        set_kind_or_class(&mut slot, "--class", "confext").unwrap();
+        set_kind_or_class(&mut slot, "--kind", "confext").unwrap();
+        assert_eq!(slot, Some(DdiKind::Confext));
+
+        let err = set_kind_or_class(&mut slot, "--class", "sysext").unwrap_err();
+        assert!(err.contains("conflicting"), "err={err}");
+
+        let mut meta = PublishMetaArgs::default();
+        let args: Vec<String> = ["--class=sysext", "--kind", "confext"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut i = 0;
+        assert!(parse_publish_flag(&mut meta, &args, &mut i).unwrap());
+        assert_eq!(meta.kind, Some(DdiKind::Sysext));
+        i += 1;
+        let err2 = parse_publish_flag(&mut meta, &args, &mut i).unwrap_err();
+        assert!(err2.contains("conflicting"), "err2={err2}");
+    }
+
+    #[test]
+    fn phase4_extension_entry_policy_blocks_protected_whiteouts_opaque_and_escaping_symlinks() {
+        // Confext allowed paths.
+        assert!(!is_forbidden_extension_entry("/etc", DdiKind::Confext, true, None, false));
+        assert!(!is_forbidden_extension_entry("/etc/demo.conf", DdiKind::Confext, false, None, false));
+        assert!(!is_forbidden_extension_entry("/etc/crypttab", DdiKind::Confext, false, None, false));
+        assert!(!is_forbidden_extension_entry("/etc/fstab", DdiKind::Confext, false, None, false));
+        assert!(!is_forbidden_extension_entry("/etc/sub", DdiKind::Confext, true, None, true));
+
+        // Paths outside /etc rejected for confext.
+        for bad in ["/usr/bin/foo", "/opt/foo", "/var/foo", "/root/foo"] {
+            assert!(
+                is_forbidden_extension_entry(bad, DdiKind::Confext, false, None, false),
+                "confext must reject {bad}"
+            );
+        }
+
+        // All protected paths rejected (regular file, dir, whiteout char 0:0, .wh. marker).
+        for prot in [
+            "/etc/os-release",
+            "/etc/initrd-release",
+            "/etc/os-trust",
+            "/etc/os/homed-keys",
+            "/etc/os/homed-keys/evil.json",
+            "/etc/passwd",
+            "/etc/group",
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/wheel",
+        ] {
+            assert!(
+                is_forbidden_extension_entry(prot, DdiKind::Confext, false, None, false),
+                "must reject {prot}"
+            );
+        }
+        assert!(is_forbidden_extension_entry(
+            "/usr/lib/os-release",
+            DdiKind::Sysext,
+            false,
+            None,
+            false
+        ));
+        assert!(is_forbidden_extension_entry(
+            "/usr/lib/initrd-release",
+            DdiKind::Sysext,
+            false,
+            None,
+            false
+        ));
+
+        // Whiteouts targeting protected paths or protected ancestors.
+        for wh in [
+            "/etc/.wh.os-release",
+            "/etc/.wh.passwd",
+            "/etc/.wh.os",
+            "/etc/os/.wh.homed-keys",
+            "/etc/.wh..wh..opq",
+            "/etc/os/.wh..wh..opq",
+        ] {
+            assert!(
+                is_forbidden_extension_entry(wh, DdiKind::Confext, false, None, false),
+                "must reject whiteout/opaque {wh}"
+            );
+        }
+        assert!(is_forbidden_extension_entry(
+            "/usr/.wh.lib",
+            DdiKind::Sysext,
+            false,
+            None,
+            false
+        ));
+
+        // 0:0 char-dev whiteout replacing protected ancestor directory.
+        assert!(is_forbidden_extension_entry("/etc/os", DdiKind::Confext, false, None, false));
+        assert!(is_forbidden_extension_entry("/etc", DdiKind::Confext, false, None, false));
+        assert!(is_forbidden_extension_entry("/usr/lib", DdiKind::Sysext, false, None, false));
+
+        // Opaque dir xattr on /etc, /etc/os, /usr, /usr/lib rejected.
+        assert!(is_forbidden_extension_entry("/etc", DdiKind::Confext, true, None, true));
+        assert!(is_forbidden_extension_entry("/etc/os", DdiKind::Confext, true, None, true));
+        assert!(is_forbidden_extension_entry("/usr", DdiKind::Sysext, true, None, true));
+        assert!(is_forbidden_extension_entry("/usr/lib", DdiKind::Sysext, true, None, true));
+
+        // Escaping symlinks and symlinks pointing at protected targets rejected.
+        assert!(is_forbidden_extension_entry(
+            "/etc/link",
+            DdiKind::Confext,
+            false,
+            Some("../../etc/shadow"),
+            false
+        ));
+        assert!(is_forbidden_extension_entry(
+            "/etc/link",
+            DdiKind::Confext,
+            false,
+            Some("/etc/os-release"),
+            false
+        ));
+        assert!(is_forbidden_extension_entry(
+            "/etc/link",
+            DdiKind::Confext,
+            false,
+            Some("/usr/bin/sh"),
+            false
+        ));
+        // Safe relative symlink inside /etc is accepted.
+        assert!(!is_forbidden_extension_entry(
+            "/etc/link",
+            DdiKind::Confext,
+            false,
+            Some("demo.conf"),
+            false
+        ));
+
+        // validate_and_prepare_extension_entries rejects opaque /etc xattr and 0:0 whiteout on
+        // /etc/passwd and /etc/os, validates existing extension-release, and catches conflicts.
+        let zero = Timespec { sec: 0, nsec: 0 };
+        let mut opaque_etc = vec![CowPackEntry {
+            path: "etc".into(),
+            kind: CowPackEntryKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::from([("trusted.overlay.opaque".into(), b"y".to_vec())]),
+        }];
+        assert!(
+            validate_and_prepare_extension_entries(
+                &mut opaque_etc,
+                DdiKind::Confext,
+                "demo",
+                &ExtReleaseGenOpts::default()
+            )
+            .is_err()
+        );
+
+        let mut wh_passwd = vec![CowPackEntry {
+            path: "etc/passwd".into(),
+            kind: CowPackEntryKind::Whiteout,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        }];
+        assert!(
+            validate_and_prepare_extension_entries(
+                &mut wh_passwd,
+                DdiKind::Confext,
+                "demo",
+                &ExtReleaseGenOpts::default()
+            )
+            .is_err()
+        );
+
+        let mut wh_etc_os = vec![CowPackEntry {
+            path: "etc/os".into(),
+            kind: CowPackEntryKind::Whiteout,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        }];
+        assert!(
+            validate_and_prepare_extension_entries(
+                &mut wh_etc_os,
+                DdiKind::Confext,
+                "demo",
+                &ExtReleaseGenOpts::default()
+            )
+            .is_err()
+        );
+
+        // Existing valid extension-release is accepted; conflicting --version-id rejected;
+        // mismatched extension-release.<other> rejected.
+        let mut with_rel = vec![CowPackEntry {
+            path: "usr/lib/extension-release.d/extension-release.tools".into(),
+            kind: CowPackEntryKind::File(
+                b"ID=os\nVERSION_ID=3\nARCHITECTURE=wasm32\n".to_vec(),
+            ),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: zero,
+            xattrs: BTreeMap::new(),
+        }];
+        let (parsed_rel, generated) = validate_and_prepare_extension_entries(
+            &mut with_rel,
+            DdiKind::Sysext,
+            "tools",
+            &ExtReleaseGenOpts::default(),
+        )
+        .unwrap();
+        assert!(!generated);
+        assert_eq!(parsed_rel.version_id.as_deref(), Some("3"));
+        assert!(
+            validate_and_prepare_extension_entries(
+                &mut with_rel,
+                DdiKind::Sysext,
+                "tools",
+                &ExtReleaseGenOpts {
+                    version_id: Some("9".into()),
+                    ..ExtReleaseGenOpts::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_prepare_extension_entries(
+                &mut with_rel,
+                DdiKind::Sysext,
+                "other",
+                &ExtReleaseGenOpts::default()
+            )
+            .is_err()
+        );
+
+        // Underscore in vpick version rejected to match parse_vpick_filename strictly.
+        assert!(validate_vpick_slug_and_version("demo", "1.0_bad").is_err());
+        assert!(validate_vpick_slug_and_version("demo", "1.0.0~rc1").is_ok());
+
+        // --delegation rejected for private/org build-confext.
+        let del_err = build_and_stage_cowpack_from_entries(
+            Vec::new(),
+            DdiKind::Confext,
+            "demo",
+            "1.0.0",
+            "/nonexistent",
+            None,
+            Some(CatalogScope::Private),
+            Some("personal-0"),
+            None,
+            None,
+            None,
+            Some("/some/deleg.json"),
+            None,
+            None,
+            &ExtReleaseGenOpts::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(del_err.contains("official_public"), "del_err={del_err}");
+    }
+
+    #[test]
+    fn phase4_build_confext_list_images_remove_ebusy_and_vpick_tar_and_oci_staging() {
+        let root = make_phase4_temp_dir("roundtrip");
+        let (bundle_path, mldsa_pk_b64, slh_pk_b64) = write_test_publisher_bundle(&root);
+        let src_v1 = root.join("src-v1");
+        fs::create_dir_all(src_v1.join("etc/demo.d")).unwrap();
+        fs::write(src_v1.join("etc/demo.d/10-net.conf"), b"mode=strict\n").unwrap();
+
+        let store = root.join("confexts");
+        let out_vdir = store.join("netcfg.v");
+        let build_args: Vec<String> = [
+            "build-confext",
+            src_v1.to_str().unwrap(),
+            "--name",
+            "netcfg",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_vdir.to_str().unwrap(),
+            "--scope-opt",
+            "initrd,system",
+            "--reload-manager",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let build_out = run_inner(&build_args).unwrap();
+        let bjson: Value = serde_json::from_str(&build_out).unwrap();
+        assert_eq!(bjson["class"], "confext");
+        assert_eq!(bjson["name"], "netcfg");
+        assert_eq!(bjson["version"], "1.0.0");
+        assert_eq!(bjson["extension_release_generated"], true);
+        let root_hex = bjson["root_digest_sha384"].as_str().unwrap();
+        assert_eq!(root_hex.len(), 96);
+
+        // Verify raw `.cowpack` magic, full Merkle check, generated extension-release, and dual sig.
+        let raw_bytes = fs::read(out_vdir.join("netcfg_1.0.0.raw")).unwrap();
+        assert_eq!(&raw_bytes[..8], b"OSCOWA2\0");
+        let manifest_bytes = fs::read(out_vdir.join("netcfg_1.0.0.manifest.json")).unwrap();
+        let sig_bytes = fs::read(out_vdir.join("netcfg_1.0.0.sig.json")).unwrap();
+        let sig = DualSignatureV4::parse(&sig_bytes).unwrap();
+        let mldsa_pk = URL_SAFE_NO_PAD.decode(&mldsa_pk_b64).unwrap();
+        let slh_pk = URL_SAFE_NO_PAD.decode(&slh_pk_b64).unwrap();
+        let (verified_manifest, _, _) =
+            verify_catalog_ddi_v4(&manifest_bytes, &sig, &mldsa_pk, &slh_pk).unwrap();
+        assert_eq!(verified_manifest.kind, DdiKind::Confext);
+        assert_eq!(verified_manifest.architecture.as_deref(), Some("wasm32"));
+        assert_eq!(verified_manifest.root_digest_sha384, root_hex);
+
+        let ext_rel =
+            verify_cowpack_extension_contents(&raw_bytes, DdiKind::Confext, "netcfg").unwrap();
+        assert_eq!(ext_rel.id, "os");
+        assert_eq!(ext_rel.version_id.as_deref(), Some("3"));
+        assert_eq!(ext_rel.architecture, "wasm32");
+        assert!(ext_rel.extension_reload_manager);
+        assert_eq!(
+            ext_rel.sysext_scope,
+            vec![ExtensionScope::Initrd, ExtensionScope::System]
+        );
+
+        // Build v1 again into a second dir and prove deterministic identical root digest & bytes.
+        let det_dir = root.join("det");
+        let det_args: Vec<String> = [
+            "build-confext",
+            src_v1.to_str().unwrap(),
+            "--name=netcfg",
+            "--version=1.0.0",
+            &format!("--sign-key={}", bundle_path.to_str().unwrap()),
+            &format!("--out={}", det_dir.to_str().unwrap()),
+            "--scope-opt=initrd system",
+            "--reload-manager",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let det_out = run_inner(&det_args).unwrap();
+        let djson: Value = serde_json::from_str(&det_out).unwrap();
+        assert_eq!(djson["root_digest_sha384"].as_str().unwrap(), root_hex);
+        assert_eq!(fs::read(det_dir.join("netcfg_1.0.0.raw")).unwrap(), raw_bytes);
+
+        // Reject forbidden /etc/os-release inside build-confext.
+        let bad_src = root.join("src-bad");
+        fs::create_dir_all(bad_src.join("etc")).unwrap();
+        fs::write(bad_src.join("etc/os-release"), b"ID=spoof\nVERSION_ID=9\n").unwrap();
+        let bad_args: Vec<String> = [
+            "build-confext",
+            bad_src.to_str().unwrap(),
+            "--name",
+            "spoof",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            root.join("bad-out").to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (bad_err, _) = run_inner(&bad_args).unwrap_err();
+        assert!(bad_err.contains("forbidden"), "bad_err={bad_err}");
+
+        // Reject files outside /etc in build-confext.
+        let outside_src = root.join("src-outside");
+        fs::create_dir_all(outside_src.join("usr/bin")).unwrap();
+        fs::write(outside_src.join("usr/bin/x"), b"hi").unwrap();
+        let out_args: Vec<String> = [
+            "build-confext",
+            outside_src.to_str().unwrap(),
+            "--name",
+            "outside",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            root.join("bad-out2").to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(run_inner(&out_args).is_err());
+
+        // Stage verified triad (pull-oci helper) succeeds for authentic bytes, rejects tampered bytes.
+        let staged_oci_dir = root.join("oci-staged");
+        stage_verified_cowpack_triad(
+            &verified_manifest,
+            &manifest_bytes,
+            &sig,
+            None,
+            &raw_bytes,
+            &staged_oci_dir,
+        )
+        .unwrap();
+        assert!(staged_oci_dir.join("netcfg_1.0.0.raw").is_file());
+        let mut tampered = raw_bytes.clone();
+        tampered[20] ^= 0xff;
+        assert!(
+            stage_verified_cowpack_triad(
+                &verified_manifest,
+                &manifest_bytes,
+                &sig,
+                None,
+                &tampered,
+                &root.join("oci-tampered"),
+            )
+            .is_err()
+        );
+
+        // import-tar with --class=confext and omitted --target stages v2.0.0 triad into --out.
+        let mut tar_bytes = Vec::new();
+        write_ustar_entry(&mut tar_bytes, "etc/", &[], 0o755, b'5');
+        write_ustar_entry(&mut tar_bytes, "etc/from-tar.conf", b"ok=1\n", 0o644, b'0');
+        tar_bytes.extend(std::iter::repeat_n(0u8, 1024));
+        let tar_path = root.join("ext.tar");
+        fs::write(&tar_path, &tar_bytes).unwrap();
+        let tar_args: Vec<String> = [
+            "import-tar",
+            tar_path.to_str().unwrap(),
+            "--class=confext",
+            "--name",
+            "netcfg",
+            "--version",
+            "2.0.0",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_vdir.to_str().unwrap(),
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let tar_out = run_inner(&tar_args).unwrap();
+        let tjson: Value = serde_json::from_str(&tar_out).unwrap();
+        assert_eq!(tjson["version"], "2.0.0");
+
+        // list-images sees both v2.0.0 and v1.0.0 sorted descending, plus a .home image.
+        let homes = root.join("homes");
+        fs::create_dir_all(&homes).unwrap();
+        fs::write(homes.join("alice.home"), b"fake-home").unwrap();
+        let listed = list_local_images_in(&[
+            (DdiKind::Confext, vec![store.clone()]),
+            (DdiKind::Home, vec![homes]),
+        ]);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].version.as_deref(), Some("2.0.0"));
+        assert_eq!(listed[1].version.as_deref(), Some("1.0.0"));
+        assert!(listed[0].has_manifest && listed[0].has_signature);
+        assert_eq!(listed[2].class, "home");
+        assert_eq!(listed[2].name, "alice");
+
+        let no_homed = || Ok(HomedListResp::default());
+        let no_homed_rm = |_: &HomedRemoveReq| -> io::Result<HomedRemoveResp> { unreachable!() };
+
+        // remove rejects path traversal.
+        assert!(
+            remove_local_image_with(
+                DdiKind::Confext,
+                "../evil",
+                None,
+                true,
+                &store,
+                false,
+                |_| unreachable!(),
+                no_homed,
+                no_homed_rm,
+            )
+            .is_err()
+        );
+
+        // remove fails closed with EBUSY when extension is currently merged.
+        let busy_err = remove_local_image_with(
+            DdiKind::Confext,
+            "netcfg",
+            Some("2.0.0"),
+            false,
+            &store,
+            false,
+            |cls| {
+                Ok(ExtStatusResp {
+                    class: cls,
+                    merged: true,
+                    hierarchies: vec!["/etc".into()],
+                    volatile: false,
+                    active: vec![abi::ext_ctl::ActiveExtInfo {
+                        name: "netcfg".into(),
+                        version: "2.0.0".into(),
+                        path: out_vdir.join("netcfg_2.0.0.raw").to_string_lossy().into(),
+                        source_dir: store.to_string_lossy().into(),
+                        hierarchies: vec!["/etc".into()],
+                        scope: vec![ExtensionScope::System],
+                        reload_manager: false,
+                        root_digest_sha384: "a".repeat(96),
+                        publisher: "org:personal-0".into(),
+                    }],
+                    host_os_release: None,
+                })
+            },
+            no_homed,
+            no_homed_rm,
+        )
+        .unwrap_err();
+        assert!(busy_err.contains("EBUSY"), "busy_err={busy_err}");
+
+        // remove fails closed when multiple versions exist without --version or --all.
+        let unmerged_status = |cls| {
+            Ok(ExtStatusResp {
+                class: cls,
+                merged: false,
+                hierarchies: vec!["/etc".into()],
+                volatile: false,
+                active: vec![],
+                host_os_release: None,
+            })
+        };
+        assert!(
+            remove_local_image_with(
+                DdiKind::Confext,
+                "netcfg",
+                None,
+                false,
+                &store,
+                false,
+                unmerged_status,
+                no_homed,
+                no_homed_rm,
+            )
+            .is_err()
+        );
+
+        // Removing v1.0.0 deletes its triad while keeping netcfg.v/ for v2.0.0.
+        let (rem1, rdir1) = remove_local_image_with(
+            DdiKind::Confext,
+            "netcfg",
+            Some("1.0.0"),
+            false,
+            &store,
+            false,
+            unmerged_status,
+            no_homed,
+            no_homed_rm,
+        )
+        .unwrap();
+        assert_eq!(rem1.len(), 3);
+        assert!(!rdir1);
+        assert!(out_vdir.is_dir());
+
+        // Removing --all deletes v2.0.0 triad AND empty netcfg.v/.
+        let (rem2, rdir2) = remove_local_image_with(
+            DdiKind::Confext,
+            "netcfg",
+            None,
+            true,
+            &store,
+            false,
+            unmerged_status,
+            no_homed,
+            no_homed_rm,
+        )
+        .unwrap();
+        assert_eq!(rem2.len(), 3);
+        assert!(rdir2);
+        assert!(!out_vdir.exists());
+
+        // M27: removing flat versioned `<name>_<version>.raw` staged via `--out <dir>` succeeds.
+        let (rem_flat, _) = remove_local_image_with(
+            DdiKind::Confext,
+            "netcfg",
+            Some("1.0.0"),
+            false,
+            &det_dir,
+            false,
+            unmerged_status,
+            no_homed,
+            no_homed_rm,
+        )
+        .unwrap();
+        assert_eq!(rem_flat.len(), 3);
+        assert!(!det_dir.join("netcfg_1.0.0.raw").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h8_rejects_setuid_special_nodes_and_preserves_valid_oci_tar_whiteouts() {
+        let root = std::env::temp_dir().join(format!(
+            "os-importctl-h8-{}",
+            random_hex_8().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let (bundle_path, _mldsa_pk_b64, _slh_pk_b64) = write_test_publisher_bundle(&root);
+        let zero = Timespec { sec: 0, nsec: 0 };
+
+        // 1. validate_and_prepare_extension_entries rejects S_ISUID (04755) and S_ISGID (02755).
+        for bad_mode in [0o4755u16, 0o2755u16, 0o6755u16] {
+            let mut entries = vec![CowPackEntry {
+                path: "usr/bin/helper".into(),
+                kind: CowPackEntryKind::File(b"bin".to_vec()),
+                mode: bad_mode,
+                uid: 0,
+                gid: 0,
+                mtime: zero,
+                xattrs: BTreeMap::new(),
+            }];
+            let err = validate_and_prepare_extension_entries(
+                &mut entries,
+                DdiKind::Sysext,
+                "tools",
+                &ExtReleaseGenOpts::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("setuid/setgid"),
+                "expected setuid/setgid rejection for mode {bad_mode:04o}, got: {err}"
+            );
+        }
+
+        // 2. Symlink resolving to "/" or protected ancestor is rejected.
+        for (link_path, target) in [
+            ("etc/esc-root", ".."),
+            ("etc/esc-abs-root", "/"),
+            ("etc/sub/esc-etc", ".."),
+            ("etc/esc-etc-os", "/etc/os"),
+        ] {
+            let mut entries = vec![CowPackEntry {
+                path: link_path.into(),
+                kind: CowPackEntryKind::Symlink(target.into()),
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                mtime: zero,
+                xattrs: BTreeMap::new(),
+            }];
+            assert!(
+                validate_and_prepare_extension_entries(
+                    &mut entries,
+                    DdiKind::Confext,
+                    "demo",
+                    &ExtReleaseGenOpts::default(),
+                )
+                .is_err(),
+                "symlink {link_path} -> {target} must be rejected"
+            );
+        }
+
+        // 3. verify_cowpack_extension_contents rejects setuid, non-0:0 char device, FIFO, and socket
+        //    even inside an already-packed OSCOWA2 archive!
+        let packed_suid = pack_entries_to_cowpack_vec(
+            &[
+                CowPackEntry {
+                    path: "usr".into(),
+                    kind: CowPackEntryKind::Directory,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    mtime: zero,
+                    xattrs: BTreeMap::new(),
+                },
+                CowPackEntry {
+                    path: "usr/lib/extension-release.d/extension-release.suid".into(),
+                    kind: CowPackEntryKind::File(
+                        b"ID=os\nVERSION_ID=3\nARCHITECTURE=wasm32\n".to_vec(),
+                    ),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    mtime: zero,
+                    xattrs: BTreeMap::new(),
+                },
+                CowPackEntry {
+                    path: "usr/bin/suidbin".into(),
+                    kind: CowPackEntryKind::File(b"x".to_vec()),
+                    mode: 0o4755,
+                    uid: 0,
+                    gid: 0,
+                    mtime: zero,
+                    xattrs: BTreeMap::new(),
+                },
+            ],
+            &CowPackOptions {
+                allow_setid_bits: true,
+                ..CowPackOptions::default()
+            },
+        )
+        .unwrap();
+        let suid_err =
+            verify_cowpack_extension_contents(&packed_suid.0, DdiKind::Sysext, "suid").unwrap_err();
+        assert!(
+            suid_err.contains("setuid/setgid"),
+            "expected verify_cowpack setuid rejection, got: {suid_err}"
+        );
+
+        // Build an OSCOWA2 archive containing a non-0:0 char device via in-memory CowFs + export_archive_pack.
+        {
+            use cowfs::archive_pack::export_archive_pack;
+            use cowfs::fs::{CowFs, CowFsOpenMode};
+            use cowfs::send_recv::VecSink;
+            use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+            use cowtree::store::{VolumeId, WriterMode};
+            let heads = Rc::new(MemoryHeadStore::new());
+            let packs = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("h8-bad-dev".into());
+            futures::executor::block_on(CowFs::format_volume(
+                &*heads,
+                &*packs,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                zero,
+            ))
+            .unwrap();
+            let fs = futures::executor::block_on(CowFs::open(
+                Rc::clone(&heads),
+                Rc::clone(&packs),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+            ))
+            .unwrap();
+            let cred = Cred::root();
+            let root_h = fs.root();
+            let etc = futures::executor::block_on(fs.mkdir(&cred, &root_h, "etc", 0o755)).unwrap();
+            let extd = futures::executor::block_on(fs.mkdir(
+                &cred,
+                &etc.handle,
+                "extension-release.d",
+                0o755,
+            ))
+            .unwrap();
+            let mut wo = VfsOpenOptions::new();
+            wo.write(true).create(true);
+            let rel_f = futures::executor::block_on(fs.create(
+                &cred,
+                &extd.handle,
+                "extension-release.baddev",
+                0o644,
+                &wo,
+            ))
+            .unwrap();
+            futures::executor::block_on(fs.write_at(
+                &rel_f.1,
+                b"ID=os\nVERSION_ID=3\nARCHITECTURE=wasm32\n",
+                vfs::WriteAt::Offset(0),
+            ))
+            .unwrap();
+            futures::executor::block_on(fs.mknod(
+                &cred,
+                &etc.handle,
+                "fake-ctl",
+                0o666,
+                "homed-ctl",
+            ))
+            .unwrap();
+            let head = futures::executor::block_on(fs.commit_tx_group()).unwrap();
+            let mut sink = VecSink(Vec::new());
+            futures::executor::block_on(export_archive_pack(
+                &*heads,
+                &*packs,
+                &vol,
+                "baddev",
+                head.root,
+                &mut sink,
+            ))
+            .unwrap();
+            let buf = sink.0;
+            let dev_err = verify_cowpack_extension_contents(&buf, DdiKind::Confext, "baddev")
+                .unwrap_err();
+            assert!(
+                dev_err.contains("character device"),
+                "expected non-0:0 char device rejection, got: {dev_err}"
+            );
+        }
+
+        // 4. import-tar --class=confext preserves valid OCI `.wh.<name>` and `.wh..wh..opq`,
+        //    and rejects whiteouts targeting protected paths (`/etc/.wh.os-release`, `/etc/.wh..wh..opq`).
+        let mut good_tar = Vec::new();
+        write_ustar_entry(&mut good_tar, "etc/", &[], 0o755, b'5');
+        write_ustar_entry(&mut good_tar, "etc/.wh.obsolete.conf", &[], 0o644, b'0');
+        write_ustar_entry(&mut good_tar, "etc/sub/", &[], 0o755, b'5');
+        write_ustar_entry(&mut good_tar, "etc/sub/.wh..wh..opq", &[], 0o644, b'0');
+        write_ustar_entry(&mut good_tar, "etc/sub/new.conf", b"fresh=1\n", 0o644, b'0');
+        good_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let good_tar_path = root.join("good-wh.tar");
+        fs::write(&good_tar_path, &good_tar).unwrap();
+        let out_wh = root.join("wh-out");
+        let good_args: Vec<String> = [
+            "import-tar",
+            good_tar_path.to_str().unwrap(),
+            "--class=confext",
+            "--name",
+            "whdemo",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_wh.to_str().unwrap(),
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        run_inner(&good_args).unwrap();
+
+        // Open the packed .raw archive and verify BOTH the 0:0 whiteout AND trusted.overlay.opaque survived!
+        let packed_raw = fs::read(out_wh.join("whdemo_1.0.0.raw")).unwrap();
+        verify_cowpack_extension_contents(&packed_raw, DdiKind::Confext, "whdemo").unwrap();
+        let reader = Rc::new(SliceArchiveReader(Rc::new(packed_raw)));
+        let cfs = futures::executor::block_on(open_archive_cowfs(
+            reader,
+            "wh-verify".into(),
+            CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+        ))
+        .unwrap();
+        let cred = Cred::root();
+        let etc_h = futures::executor::block_on(cfs.lookup(&cred, &cfs.root(), "etc"))
+            .unwrap()
+            .handle;
+        let wh_node = futures::executor::block_on(cfs.lookup(&cred, &etc_h, "obsolete.conf"))
+            .unwrap();
+        assert_eq!(wh_node.metadata.file_type, AbiFileType::CharDevice);
+        assert_eq!(wh_node.metadata.rdev.as_deref(), Some("0:0"));
+        let sub_h = futures::executor::block_on(cfs.lookup(&cred, &etc_h, "sub"))
+            .unwrap()
+            .handle;
+        let opq = futures::executor::block_on(cfs.getxattr(&cred, &sub_h, "trusted.overlay.opaque"))
+            .unwrap();
+        assert_eq!(opq, b"y");
+
+        // Protected-path whiteouts and opaque `/etc` in tar MUST be rejected!
+        for bad_entry_path in [
+            "etc/.wh.os-release",
+            "etc/.wh.passwd",
+            "etc/.wh.os",
+            "etc/.wh..wh..opq",
+        ] {
+            let mut bad_tar = Vec::new();
+            write_ustar_entry(&mut bad_tar, "etc/", &[], 0o755, b'5');
+            write_ustar_entry(&mut bad_tar, bad_entry_path, &[], 0o644, b'0');
+            bad_tar.extend(std::iter::repeat_n(0u8, 1024));
+            let p = root.join("bad-wh.tar");
+            fs::write(&p, &bad_tar).unwrap();
+            let args: Vec<String> = [
+                "import-tar",
+                p.to_str().unwrap(),
+                "--class=confext",
+                "--name",
+                "badwh",
+                "--version",
+                "1.0.0",
+                "--sign-key",
+                bundle_path.to_str().unwrap(),
+                "--out",
+                root.join("bad-wh-out").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert!(
+                run_inner(&args).is_err(),
+                "hostile tar whiteout '{bad_entry_path}' must be rejected"
+            );
+        }
+
+        // Setuid tar entry rejected by default, allowed (stripped) with --strip-setuid.
+        let mut suid_tar = Vec::new();
+        write_ustar_entry(&mut suid_tar, "usr/", &[], 0o755, b'5');
+        write_ustar_entry(&mut suid_tar, "usr/bin/", &[], 0o755, b'5');
+        write_ustar_entry(&mut suid_tar, "usr/bin/app", b"hi", 0o4755, b'0');
+        suid_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let suid_tar_path = root.join("suid.tar");
+        fs::write(&suid_tar_path, &suid_tar).unwrap();
+        let suid_reject_args: Vec<String> = [
+            "import-tar",
+            suid_tar_path.to_str().unwrap(),
+            "--class=sysext",
+            "--name",
+            "suidtar",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            root.join("suid-tar-out").to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(run_inner(&suid_reject_args).is_err());
+
+        // Real flate2-compressed `.tar.gz` generated by `export_cowfs_oci_tar_layer` decodes cleanly!
+        {
+            use cowfs::fs::{CowFs, CowFsOpenMode};
+            use cowfs::oci_tar::{OciTarExportOptions, export_cowfs_oci_tar_layer};
+            use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+            use cowtree::store::{VolumeId, WriterMode};
+            let heads = Rc::new(MemoryHeadStore::new());
+            let packs = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("h8-gz".into());
+            futures::executor::block_on(CowFs::format_volume(
+                &*heads,
+                &*packs,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                zero,
+            ))
+            .unwrap();
+            let fs = futures::executor::block_on(CowFs::open(
+                Rc::clone(&heads),
+                Rc::clone(&packs),
+                vol,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(Rc::new(|| Timespec { sec: 0, nsec: 0 })),
+            ))
+            .unwrap();
+            let cred = Cred::root();
+            let etc = futures::executor::block_on(fs.mkdir(&cred, &fs.root(), "etc", 0o755)).unwrap();
+            let mut wo = VfsOpenOptions::new();
+            wo.write(true).create(true);
+            let f = futures::executor::block_on(fs.create(&cred, &etc.handle, "gz.conf", 0o644, &wo))
+                .unwrap();
+            let body = "repeated-gzip-dynamic-huffman-payload-0123456789\n".repeat(120);
+            futures::executor::block_on(fs.write_at(
+                &f.1,
+                body.as_bytes(),
+                vfs::WriteAt::Offset(0),
+            ))
+            .unwrap();
+            futures::executor::block_on(fs.commit_tx_group()).unwrap();
+            let exported = futures::executor::block_on(export_cowfs_oci_tar_layer(
+                &fs,
+                &OciTarExportOptions {
+                    compress: true,
+                    ..OciTarExportOptions::default()
+                },
+            ))
+            .unwrap();
+            let gz_path = root.join("ext.tar.gz");
+            fs::write(&gz_path, &exported.bytes).unwrap();
+            let gz_out = root.join("gz-out");
+            let gz_args: Vec<String> = [
+                "import-tar",
+                gz_path.to_str().unwrap(),
+                "--class=confext",
+                "--name",
+                "gzdemo",
+                "--version",
+                "1.0.0",
+                "--sign-key",
+                bundle_path.to_str().unwrap(),
+                "--out",
+                gz_out.to_str().unwrap(),
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            run_inner(&gz_args).unwrap();
+            let gz_raw = fs::read(gz_out.join("gzdemo_1.0.0.raw")).unwrap();
+            verify_cowpack_extension_contents(&gz_raw, DdiKind::Confext, "gzdemo").unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h12_remove_home_queries_homed_ctl_fail_closed_and_returns_ebusy_when_active() {
+        let root = std::env::temp_dir().join(format!(
+            "os-importctl-h12-{}",
+            random_hex_8().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let home_file = root.join("alice.home");
+        fs::write(&home_file, b"luks2-home-image").unwrap();
+
+        let make_summary = |state: HomedUserState| abi::homed::HomedUserSummary {
+            user_name: "alice".into(),
+            uid: 60001,
+            gid: 60001,
+            real_name: "Alice".into(),
+            home_directory: "/home/alice".into(),
+            shell: "/bin/sh".into(),
+            member_of: vec![],
+            storage_kind: "luks2".into(),
+            state,
+            revision: 1,
+            signer_key_id: "0".repeat(96),
+        };
+
+        // 1. Custom `--dir` non-managed home: Active home -> EBUSY, file untouched!
+        let err_busy = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            &root,
+            false,
+            |_| unreachable!(),
+            || {
+                Ok(HomedListResp {
+                    users: vec![make_summary(HomedUserState::Active)],
+                })
+            },
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err_busy.contains("EBUSY"), "err_busy={err_busy}");
+        assert!(home_file.exists(), "active home image must not be unlinked");
+
+        // 2. `/dev/homed-ctl` error -> fail closed, file untouched!
+        let err_ctl = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            &root,
+            false,
+            |_| unreachable!(),
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "EACCES")),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err_ctl.contains("failing closed"), "err_ctl={err_ctl}");
+        assert!(home_file.exists(), "home image must not be unlinked on ctl error");
+
+        // 3. Managed `/home` (R2-M36): routes atomically through `HOMED_IOC_REMOVE` without
+        //    calling `HOMED_IOC_LIST` or direct `unlink`.
+        let mut saw_remove_req: Option<HomedRemoveReq> = None;
+        let err_managed_busy = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            Path::new("/home"),
+            true,
+            |_| unreachable!(),
+            || unreachable!("managed home removal must not do list-then-unlink"),
+            |_| Err(io::Error::other("EBUSY: active")),
+        )
+        .unwrap_err();
+        assert!(err_managed_busy.contains("EBUSY"), "err={err_managed_busy}");
+
+        let (managed_removed, _) = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            Path::new("/home"),
+            true,
+            |_| unreachable!(),
+            || unreachable!("managed home removal must not do list-then-unlink"),
+            |req| {
+                saw_remove_req = Some(req.clone());
+                Ok(HomedRemoveResp {
+                    user_name: req.user_name.clone(),
+                    removed_storage: true,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saw_remove_req,
+            Some(HomedRemoveReq {
+                user_name: "alice".into(),
+                purge_storage: true,
+            })
+        );
+        assert_eq!(managed_removed, vec!["/home/alice.home".to_string()]);
+
+        // 4. Custom `--dir` inactive home -> succeeds and unlinks `<dir>/alice.home`!
+        let (removed, _) = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            &root,
+            false,
+            |_| unreachable!(),
+            || {
+                Ok(HomedListResp {
+                    users: vec![make_summary(HomedUserState::Inactive)],
+                })
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(!home_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_h16_m27_m28_m31_m34_hardening() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "os-importctl-r3-{}",
+            random_hex_8().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (bundle_path, _mldsa_pk_b64, _slh_pk_b64) = write_test_publisher_bundle(&root);
+
+        // 1. R2-H16: Pre-existing 0o700 `--out` dir keeps 0o700 (never chmodded to 0o755), and
+        //    private scope / 0o600-containing archives produce 0o600 `.raw` while org public-mode
+        //    archives produce 0o644 `.raw`.
+        let priv_out = root.join("priv-out");
+        fs::create_dir(&priv_out).unwrap();
+        fs::set_permissions(&priv_out, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let src_sec = root.join("src-sec");
+        fs::create_dir_all(src_sec.join("etc/keys")).unwrap();
+        fs::write(src_sec.join("etc/keys/disk.key"), b"secret-key-material").unwrap();
+        fs::set_permissions(
+            src_sec.join("etc/keys/disk.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        run_inner(&sv(&[
+            "build-confext",
+            src_sec.to_str().unwrap(),
+            "--name",
+            "secbox",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            priv_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&priv_out).unwrap().permissions().mode() & 0o7777,
+            0o700,
+            "R2-H16: pre-existing 0o700 --out dir must not be widened to 0o755"
+        );
+        assert_eq!(
+            fs::symlink_metadata(priv_out.join("secbox_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R2-H16: archive containing 0o600 secret file must be written 0o600"
+        );
+
+        // Private scope with 0o644 contents still writes `.raw` as 0o600.
+        let src_pub = root.join("src-pub");
+        fs::create_dir_all(src_pub.join("etc/app")).unwrap();
+        fs::write(src_pub.join("etc/app/a.conf"), b"k=v\n").unwrap();
+        fs::set_permissions(
+            src_pub.join("etc/app/a.conf"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let priv_scope_out = root.join("priv-scope-out");
+        run_inner(&sv(&[
+            "build-confext",
+            src_pub.to_str().unwrap(),
+            "--name",
+            "privext",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "private",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            priv_scope_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(priv_scope_out.join("privext_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R2-H16: --scope private .raw must be 0o600"
+        );
+
+        // Org scope with only world-readable files writes `.raw` as 0o644.
+        let org_out = root.join("org-out");
+        run_inner(&sv(&[
+            "build-confext",
+            src_pub.to_str().unwrap(),
+            "--name",
+            "orgext",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            org_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(org_out.join("orgext_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644
+        );
+
+        // 2. R2-M28: Same-version replacement cleans stale `.delegation.json`.
+        let stale_del = org_out.join("orgext_1.0.0.delegation.json");
+        fs::write(&stale_del, b"{\"stale\":true}").unwrap();
+        assert!(stale_del.exists());
+        run_inner(&sv(&[
+            "build-confext",
+            src_pub.to_str().unwrap(),
+            "--name",
+            "orgext",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            org_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert!(
+            !stale_del.exists(),
+            "R2-M28: stale .delegation.json must be removed on same-version replacement"
+        );
+
+        // 3. R2-M27: `.wh..wh..opq` appearing AFTER same-layer entries preserves those entries,
+        //    and Rootfs/Boot tars allow whiteouts (extension-only check scoped to Sysext/Confext).
+        let mut opq_after_tar = Vec::new();
+        write_ustar_entry(&mut opq_after_tar, "etc/app/", &[], 0o755, b'5');
+        write_ustar_entry(&mut opq_after_tar, "etc/app/first.conf", b"keep=1\n", 0o644, b'0');
+        write_ustar_entry(&mut opq_after_tar, "etc/app/.wh..wh..opq", &[], 0o644, b'0');
+        write_ustar_entry(&mut opq_after_tar, "etc/app/second.conf", b"keep=2\n", 0o644, b'0');
+        opq_after_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let opq_entries = tar_ext::read_extension_tar_entries(
+            &opq_after_tar,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            opq_entries.iter().any(|e| e.path == "etc/app/first.conf"),
+            "R2-M27: same-layer file before .wh..wh..opq must be preserved"
+        );
+        assert!(
+            opq_entries.iter().any(|e| e.path == "etc/app/second.conf"),
+            "R2-M27: same-layer file after .wh..wh..opq must be preserved"
+        );
+        let app_dir = opq_entries.iter().find(|e| e.path == "etc/app").unwrap();
+        assert_eq!(
+            app_dir.xattrs.get("trusted.overlay.opaque").map(Vec::as_slice),
+            Some(&b"y"[..])
+        );
+
+        let mut rootfs_wh_tar = Vec::new();
+        write_ustar_entry(&mut rootfs_wh_tar, "var/cache/", &[], 0o755, b'5');
+        write_ustar_entry(&mut rootfs_wh_tar, "var/cache/.wh.old", &[], 0o644, b'0');
+        write_ustar_entry(&mut rootfs_wh_tar, "var/cache/.wh..wh..opq", &[], 0o644, b'0');
+        rootfs_wh_tar.extend(std::iter::repeat_n(0u8, 1024));
+        for kind in [DdiKind::Rootfs, DdiKind::Boot] {
+            let entries = tar_ext::read_extension_tar_entries(
+                &rootfs_wh_tar,
+                kind,
+                &OciTarImportOptions::default(),
+                &CowPackLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.path == "var/cache/old" && matches!(e.kind, CowPackEntryKind::Whiteout)),
+                "R2-M27: {kind:?} whiteouts must not be rejected by extension-only root check"
+            );
+        }
+
+        // 4. R2-M34: Crafted PAX record length causing `pos + rec_len` overflow fails cleanly
+        //    without panicking.
+        let mut overflow_tar = Vec::new();
+        let pax_payload = format!("6 a=b\n{} c=d\n", usize::MAX);
+        write_ustar_entry(
+            &mut overflow_tar,
+            "PaxHeader",
+            pax_payload.as_bytes(),
+            0o644,
+            b'x',
+        );
+        overflow_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let pax_err = tar_ext::read_extension_tar_entries(
+            &overflow_tar,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            pax_err.contains("PAX record length out of bounds"),
+            "R2-M34: unexpected pax_err={pax_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r4_h12_and_m12_restricted_modes_and_canonical_home_remove() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "os-importctl-r4-{}",
+            random_hex_8().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (bundle_path, _, _) = write_test_publisher_bundle(&root);
+        let loaded = load_sign_bundle(bundle_path.to_str().unwrap()).unwrap();
+
+        // 1. R3-H12 predicate: catches 0640/0750/0600/0700/0751/0754 while allowing 0644/0755.
+        assert!(is_restricted_archive_mode(false, 0o640));
+        assert!(is_restricted_archive_mode(false, 0o600));
+        assert!(!is_restricted_archive_mode(false, 0o644));
+        assert!(!is_restricted_archive_mode(false, 0o755));
+        assert!(is_restricted_archive_mode(true, 0o750));
+        assert!(is_restricted_archive_mode(true, 0o700));
+        assert!(is_restricted_archive_mode(true, 0o751));
+        assert!(is_restricted_archive_mode(true, 0o754));
+        assert!(!is_restricted_archive_mode(true, 0o755));
+
+        // 2. Local build with 0640 file OR 0750 dir -> `.raw` gets 0o600 even under --scope org!
+        let src_0640 = root.join("src-0640");
+        fs::create_dir_all(src_0640.join("etc/app")).unwrap();
+        fs::write(src_0640.join("etc/app/group.key"), b"group-secret").unwrap();
+        fs::set_permissions(
+            src_0640.join("etc/app/group.key"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let out_0640 = root.join("out-0640");
+        run_inner(&sv(&[
+            "build-confext",
+            src_0640.to_str().unwrap(),
+            "--name",
+            "grpfile",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_0640.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(out_0640.join("grpfile_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: local build containing 0640 file must write .raw as 0600"
+        );
+
+        let src_0750 = root.join("src-0750");
+        fs::create_dir_all(src_0750.join("etc/privdir")).unwrap();
+        fs::set_permissions(
+            src_0750.join("etc/privdir"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        fs::write(src_0750.join("etc/privdir/a.conf"), b"x=1\n").unwrap();
+        fs::set_permissions(
+            src_0750.join("etc/privdir/a.conf"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let out_0750 = root.join("out-0750");
+        run_inner(&sv(&[
+            "build-confext",
+            src_0750.to_str().unwrap(),
+            "--name",
+            "grpdir",
+            "--version",
+            "1.0.0",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--sign-key",
+            bundle_path.to_str().unwrap(),
+            "--out",
+            out_0750.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(out_0750.join("grpdir_1.0.0.raw"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: local build containing 0750 dir must write .raw as 0600"
+        );
+
+        // 3. Pulled `rootfs` & `boot` archives MUST be scanned (not hardcoded false!), so inner
+        //    0600/0640/0750 entries yield 0o600 `.raw` while world-readable ones yield 0o644.
+        let stage_pulled = |kind: DdiKind, slug: &str, entries: Vec<CowPackEntry>, out: &Path| {
+            let (raw_bytes, pack_res) =
+                pack_entries_to_cowpack_vec(&entries, &CowPackOptions::default()).unwrap();
+            let root_digest = cowfs::digest_to_hex(&pack_res.root_digest);
+            let manifest = CatalogDdiManifestV4 {
+                schema_version: CATALOG_DDI_VERSION,
+                publisher: "org:acme".into(),
+                scope: CatalogScope::Org,
+                kind,
+                slug: slug.into(),
+                version: "1.0.0".into(),
+                publisher_key_id: loaded.publisher_key_id.clone().unwrap_or_else(|| "k1".into()),
+                key_epoch: 1,
+                root_digest_sha384: root_digest,
+                encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+                oci_ref: None,
+                volume_id: None,
+                tenant: None,
+                description: None,
+                architecture: Some(EXPECTED_EXTENSION_ARCH.into()),
+                size_bytes: Some(raw_bytes.len() as u64),
+                created_at: Some(1_700_000_000),
+            };
+            let manifest_json = serde_json::to_string(&manifest).unwrap();
+            let sig = sign_catalog_manifest_dual(&manifest_json, &loaded.bundle).unwrap();
+            stage_verified_cowpack_triad(
+                &manifest,
+                manifest_json.as_bytes(),
+                &sig,
+                None,
+                &raw_bytes,
+                out,
+            )
+            .unwrap()
+        };
+
+        let ts = Timespec { sec: 0, nsec: 0 };
+        let rootfs_secret_entries = vec![
+            CowPackEntry {
+                path: "etc".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "etc/shadow".into(),
+                kind: CowPackEntryKind::File(b"root:*:0:0:99999:7:::\n".to_vec()),
+                mode: 0o640,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let pulled_rootfs = stage_pulled(
+            DdiKind::Rootfs,
+            "secroot",
+            rootfs_secret_entries,
+            &root.join("pulled-rootfs-sec"),
+        );
+        assert_eq!(
+            fs::symlink_metadata(&pulled_rootfs.raw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: pulled rootfs containing 0640 file must be written 0600"
+        );
+
+        let boot_secret_entries = vec![
+            CowPackEntry {
+                path: "boot".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o700,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "boot/secret.key".into(),
+                kind: CowPackEntryKind::File(b"boot-secret".to_vec()),
+                mode: 0o600,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let pulled_boot = stage_pulled(
+            DdiKind::Boot,
+            "secboot",
+            boot_secret_entries,
+            &root.join("pulled-boot-sec"),
+        );
+        assert_eq!(
+            fs::symlink_metadata(&pulled_boot.raw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "R3-H12: pulled boot archive containing 0700/0600 entries must be written 0600"
+        );
+
+        let rootfs_public_entries = vec![
+            CowPackEntry {
+                path: "usr".into(),
+                kind: CowPackEntryKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+            CowPackEntry {
+                path: "usr/readme.txt".into(),
+                kind: CowPackEntryKind::File(b"public\n".to_vec()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: ts,
+                xattrs: BTreeMap::new(),
+            },
+        ];
+        let pulled_pub_rootfs = stage_pulled(
+            DdiKind::Rootfs,
+            "pubroot",
+            rootfs_public_entries,
+            &root.join("pulled-rootfs-pub"),
+        );
+        assert_eq!(
+            fs::symlink_metadata(&pulled_pub_rootfs.raw_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644,
+            "R3-H12: pulled org rootfs with only world-readable entries stays 0644"
+        );
+
+        // 4. R3-M12: Canonicalized/normalized alternate spellings of `/home` route through
+        //    `HOMED_IOC_REMOVE` rather than falling back to `HOMED_IOC_LIST` + direct `unlink`.
+        let default_home = Path::new("/home");
+        for spelling in ["/home/", "/./home", "/var/../home", "/home/."] {
+            assert!(
+                is_managed_home_dir(Path::new(spelling), default_home),
+                "R3-M12: '{spelling}' must match managed /home"
+            );
+            let mut routed = false;
+            let (removed, _) = remove_local_image_with(
+                DdiKind::Home,
+                "alice",
+                None,
+                false,
+                Path::new(spelling),
+                false,
+                |_| unreachable!(),
+                || unreachable!("R3-M12: '{spelling}' must route through HOMED_IOC_REMOVE"),
+                |req| {
+                    routed = true;
+                    Ok(HomedRemoveResp {
+                        user_name: req.user_name.clone(),
+                        removed_storage: true,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(routed);
+            assert!(!removed.is_empty());
+        }
+        let target_home = root.join("real-home");
+        let link_home = root.join("link-home");
+        fs::create_dir_all(&target_home).unwrap();
+        std::os::unix::fs::symlink(&target_home, &link_home).unwrap();
+        assert!(
+            is_managed_home_dir(&link_home, &target_home),
+            "R3-M12: symlink to managed home dir must match via canonicalize"
+        );
+        assert!(!is_managed_home_dir(&root.join("other-home"), &target_home));
+
+        // 5. R4-H6: `is_managed_home_dir` MUST NOT fall through to lexical matching when
+        //    canonicalize yields a different directory (`--dir /home/symlink_to_staging/..`)
+        //    or when `store_dir` does not exist (`--dir /home/missing/..`, dangling symlink).
+        let staging_dir = root.join("staging");
+        let staging_sub = staging_dir.join("sub");
+        fs::create_dir_all(&staging_sub).unwrap();
+        let symlink_to_staging = target_home.join("symlink_to_staging");
+        std::os::unix::fs::symlink(&staging_sub, &symlink_to_staging).unwrap();
+        let symlink_dotdot = symlink_to_staging.join("..");
+        assert!(
+            !is_managed_home_dir(&symlink_dotdot, &target_home),
+            "R4-H6: symlink_to_staging/.. resolves to staging dir and MUST NOT match managed home"
+        );
+
+        let real_sub = target_home.join("real-sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        assert!(
+            is_managed_home_dir(&real_sub.join(".."), &target_home),
+            "real_sub/.. legitimately canonicalizes to managed home"
+        );
+
+        let missing_dotdot = target_home.join("missing").join("..");
+        assert!(
+            !is_managed_home_dir(&missing_dotdot, &target_home),
+            "R4-H6: missing/.. MUST NOT lexically match managed home"
+        );
+
+        let dangling_link = target_home.join("dangling_symlink");
+        std::os::unix::fs::symlink(root.join("does-not-exist/sub"), &dangling_link).unwrap();
+        assert!(
+            !is_managed_home_dir(&dangling_link.join(".."), &target_home),
+            "R4-H6: dangling_symlink/.. MUST NOT lexically match managed home"
+        );
+
+        let nonexistent_home = root.join("nonexistent-home");
+        assert!(
+            !is_managed_home_dir(&nonexistent_home.join("missing").join(".."), &nonexistent_home),
+            "R4-H6: nonexistent-home/missing/.. MUST NOT lexically collapse .."
+        );
+        assert!(
+            is_managed_home_dir(&nonexistent_home.join("."), &nonexistent_home),
+            "nonexistent-home/. still matches nonexistent-home without .. traversal"
+        );
+
+        // End-to-end `remove_local_image_with`: `/home/missing-r4-h6/..` MUST NOT route to
+        // `HOMED_IOC_REMOVE { purge_storage: true }`!
+        let mut queried_list = false;
+        let err = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            Path::new("/home/nonexistent-r4-h6-staging/.."),
+            false,
+            |_| unreachable!(),
+            || {
+                queried_list = true;
+                Ok(HomedListResp { users: vec![] })
+            },
+            |_| unreachable!("R4-H6: /home/nonexistent/.. must NEVER invoke HOMED_IOC_REMOVE"),
+        )
+        .unwrap_err();
+        assert!(
+            queried_list && err.contains("cannot access store"),
+            "R4-H6: expected store access failure after HOMED_IOC_LIST check, got: {err}"
+        );
+
+        // End-to-end `remove_local_image_with`: custom staging dir via symlink/.. only removes
+        // the staging copy and never invokes `HOMED_IOC_REMOVE` or touches `target_home/alice.home`.
+        let staged_alice = staging_dir.join("alice.home");
+        let managed_alice = target_home.join("alice.home");
+        fs::write(&staged_alice, b"staged").unwrap();
+        fs::write(&managed_alice, b"managed").unwrap();
+        let (removed_staged, _) = remove_local_image_with(
+            DdiKind::Home,
+            "alice",
+            None,
+            false,
+            &symlink_dotdot,
+            false,
+            |_| unreachable!(),
+            || Ok(HomedListResp { users: vec![] }),
+            |_| unreachable!("R4-H6: staging symlink/.. must NEVER invoke HOMED_IOC_REMOVE"),
+        )
+        .unwrap();
+        assert_eq!(removed_staged.len(), 1);
+        assert!(!staged_alice.exists(), "staged copy should be removed");
+        assert!(managed_alice.exists(), "managed home image must remain intact");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

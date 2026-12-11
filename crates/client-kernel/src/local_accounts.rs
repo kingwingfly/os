@@ -12,13 +12,14 @@
 //! - Privilege drops (`su <non-root>`, `login <other>`, `newgrp`, `ServiceGrant.user`) clear
 //!   ambient `remote` credentials and immediately revoke dropped `ServiceAuth v2` tokens.
 
+use crate::homed_bridge::HomedRegistry;
 use crate::vfs_engine::SCOPED_PAGE_PID_BASE;
 use crate::{INIT, Kernel, LocalAccount, now_secs, random_hex, revoke_remote_tokens_state};
 use abi::{Call, Creds, Errno, Error};
 use kernel::accounts::{
-    AccountFs, DEFAULT_GROUP, DEFAULT_PASSWD, DEFAULT_SUDOERS, GROUP_MODE, GroupEntry,
-    LocalAccountStore, PASSWD_MODE, PasswdEntry, SHADOW_MODE, SUDOERS_MODE, SudoCheck, UseraddReq,
-    UsermodReq, parse_group, parse_passwd, parse_shadow,
+    AccountFs, DEFAULT_SUDOERS, GROUP_MODE, GroupEntry, LocalAccountStore, PASSWD_MODE,
+    PasswdEntry, SHADOW_MODE, SUDOERS_MODE, SudoCheck, UseraddReq, UsermodReq, parse_group,
+    parse_passwd, parse_shadow,
 };
 use os_core::permissions::Identity;
 use serde_json::{Value, json};
@@ -30,9 +31,85 @@ const PASSWD_PATH: &str = "/etc/passwd";
 const GROUP_PATH: &str = "/etc/group";
 const SHADOW_PATH: &str = "/etc/shadow";
 const SUDOERS_PATH: &str = "/etc/sudoers";
-/// First-boot `/etc/shadow`: `root` is locked (`!`), while `user` is explicitly passwordless
-/// unlocked (`""`) until configured via `passwd` or locked via `passwd -l`.
-const FIRST_BOOT_SHADOW: &str = "root:!:0:0:99999:7:::\nuser::0:0:99999:7:::\n";
+/// Unified canonical host `os-release(5)` seeded at both `/etc/os-release` and
+/// `/usr/lib/os-release` (Phase 4 #135).
+pub(crate) const UNIFIED_OS_RELEASE: &str =
+    "NAME=\"OS\"\nID=\"os\"\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n";
+/// Root-only first-boot `/etc/passwd`, `/etc/group`, and `/etc/shadow` (no pre-created
+/// `user:1000`; passwordless `root::0:0:99999:7:::` for trusted local TTY/seat bootstrap only).
+pub(crate) use kernel::accounts::{
+    DEFAULT_GROUP as FIRST_BOOT_GROUP, DEFAULT_PASSWD as FIRST_BOOT_PASSWD,
+};
+use kernel::accounts::DEFAULT_SHADOW as FIRST_BOOT_SHADOW;
+
+/// Authenticate a trusted local TTY/seat bootstrap login, permitting an empty password
+/// **strictly** when `uid == 0 && shadow.password_hash.is_empty()` and the account/password
+/// is unexpired at `now_secs`. NEVER use for remote auth!
+pub(crate) fn authenticate_local_bootstrap_at(
+    fs: &dyn AccountFs,
+    username: &str,
+    password: &str,
+    now_secs: u64,
+) -> Result<Identity, Error> {
+    kernel::accounts::authenticate_local_bootstrap_at(fs, username, password, now_secs)
+}
+
+fn merge_tables_with_homed(
+    passwd: &mut Vec<PasswdEntry>,
+    groups: &mut Vec<GroupEntry>,
+    homed: Option<&HomedRegistry>,
+) {
+    let Some(reg) = homed else {
+        return;
+    };
+    let mut seen_users: HashSet<String> = passwd.iter().map(|p| p.name.clone()).collect();
+    let mut seen_uids: HashSet<u32> = passwd.iter().map(|p| p.uid).collect();
+    let mut seen_groups: HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
+    let mut seen_gids: HashSet<u32> = groups.iter().map(|g| g.gid).collect();
+
+    let mut accepted: Vec<&abi::homed::HomedRecord> = Vec::new();
+    for active in reg.list() {
+        let r = active.record();
+        if !abi::homed::valid_homed_username(&r.user_name)
+            || !abi::homed::valid_homed_uid(r.uid)
+            || !abi::homed::valid_homed_uid(r.gid)
+        {
+            continue;
+        }
+        if seen_users.contains(&r.user_name) || seen_uids.contains(&r.uid) {
+            continue;
+        }
+        seen_users.insert(r.user_name.clone());
+        seen_uids.insert(r.uid);
+        passwd.push(PasswdEntry {
+            name: r.user_name.clone(),
+            uid: r.uid,
+            gid: r.gid,
+            gecos: r.real_name.clone(),
+            home: r.home_directory.clone(),
+            shell: r.shell.clone(),
+        });
+        if !seen_groups.contains(&r.user_name) && !seen_gids.contains(&r.gid) {
+            seen_groups.insert(r.user_name.clone());
+            seen_gids.insert(r.gid);
+            groups.push(GroupEntry {
+                name: r.user_name.clone(),
+                gid: r.gid,
+                members: vec![r.user_name.clone()],
+            });
+        }
+        accepted.push(r);
+    }
+    for r in accepted {
+        for grp_name in &r.member_of {
+            if let Some(g) = groups.iter_mut().find(|g| &g.name == grp_name)
+                && !g.members.iter().any(|m| m == &r.user_name)
+            {
+                g.members.push(r.user_name.clone());
+            }
+        }
+    }
+}
 
 const SUDO_TTL_SECS: u64 = 300;
 /// Hard ceiling for reading local `/etc/{passwd,group,shadow,sudoers}` files without truncation.
@@ -152,7 +229,7 @@ impl VfsSnapshotAccountFs {
                 Err(e) => return Err(Error::from(e)),
             }
         }
-        for &path in &["/etc", "/home", "/home/user", "/root"] {
+        for &path in &["/etc", "/home", "/root"] {
             stat_with_parent_dev(vfs, path, &mut existing, &mut stats, &mut parent_devs).await?;
         }
         for &path in extra_paths {
@@ -723,13 +800,17 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
     let root = mem.root();
 
     let dirs: &[(&str, u32, u32, u16)] = &[
+        ("/.extra", 0, 0, 0o755),
+        ("/.extra/sysext", 0, 0, 0o755),
+        ("/.extra/confext", 0, 0, 0o755),
         ("/boot", 0, 0, 0o755),
         ("/dev", 0, 0, 0o755),
         ("/dev/pts", 0, 0, 0o755),
         ("/etc", 0, 0, 0o755),
         ("/etc/cryptsetup-keys.d", 0, 0, 0o700),
+        ("/etc/os", 0, 0, 0o755),
+        ("/etc/os/homed-keys", 0, 0, 0o755),
         ("/home", 0, 0, 0o755),
-        ("/home/user", 1000, 1000, 0o750),
         ("/mnt", 0, 0, 0o755),
         ("/mnt/cloud", 0, 0, 0o755),
         ("/mnt/local", 0, 0, 0o755),
@@ -747,9 +828,14 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
         ("/sysroot", 0, 0, 0o755),
         ("/tmp", 0, 0, 0o1777),
         ("/usr", 0, 0, 0o755),
+        ("/usr/lib", 0, 0, 0o755),
         ("/var", 0, 0, 0o755),
         ("/var/cache", 0, 0, 0o755),
         ("/var/lib", 0, 0, 0o755),
+        ("/var/lib/extensions", 0, 0, 0o755),
+        ("/var/lib/confexts", 0, 0, 0o755),
+        ("/var/lib/os", 0, 0, 0o755),
+        ("/var/lib/os/services", 0, 0, 0o755),
         ("/var/log", 0, 0, 0o755),
         ("/var/tmp", 0, 0, 0o1777),
     ];
@@ -797,16 +883,12 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
 
     let etc = mem.lookup(&root_cred, &root, "etc").await?.handle;
     let defaults: &[(&str, u16, &[u8])] = &[
-        ("passwd", 0o644, DEFAULT_PASSWD.as_bytes()),
-        ("group", 0o644, DEFAULT_GROUP.as_bytes()),
+        ("passwd", 0o644, FIRST_BOOT_PASSWD.as_bytes()),
+        ("group", 0o644, FIRST_BOOT_GROUP.as_bytes()),
         ("shadow", 0o600, FIRST_BOOT_SHADOW.as_bytes()),
         ("sudoers", 0o440, DEFAULT_SUDOERS.as_bytes()),
         ("hostname", 0o644, b"os\n"),
-        (
-            "os-release",
-            0o644,
-            b"NAME=\"OS\"\nID=os\nVERSION_ID=\"2\"\nPRETTY_NAME=\"OS Release v2\"\n",
-        ),
+        ("os-release", 0o644, UNIFIED_OS_RELEASE.as_bytes()),
     ];
     for &(name, mode, bytes) in defaults {
         match mem.lookup(&root_cred, &etc, name).await {
@@ -821,23 +903,40 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
             Err(e) => return Err(e),
         }
     }
+    let usr = mem.lookup(&root_cred, &root, "usr").await?.handle;
+    let usr_lib = mem.lookup(&root_cred, &usr, "lib").await?.handle;
+    if matches!(mem.lookup(&root_cred, &usr_lib, "os-release").await, Err(Errno::ENOENT)) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let (_, open) = mem
+            .create(&root_cred, &usr_lib, "os-release", 0o644, &opts)
+            .await?;
+        let _ = mem
+            .write_at(&open, UNIFIED_OS_RELEASE.as_bytes(), WriteAt::Offset(0))
+            .await?;
+        let _ = mem.release(&open).await;
+    }
     Ok(())
 }
 
-/// Seed a freshly provisioned `CowFs` root volume on first boot with Contract v2 defaults.
+/// Seed a freshly provisioned `CowFs` root volume on first boot with Phase 4 root-only defaults.
 pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<()> {
     let mut root_cred = Cred::root();
     root_cred.umask = 0;
     let root = fs.root();
 
     let dirs: &[(&str, u32, u32, u16)] = &[
+        ("/.extra", 0, 0, 0o755),
+        ("/.extra/sysext", 0, 0, 0o755),
+        ("/.extra/confext", 0, 0, 0o755),
         ("/boot", 0, 0, 0o755),
         ("/dev", 0, 0, 0o755),
         ("/dev/pts", 0, 0, 0o755),
         ("/etc", 0, 0, 0o755),
         ("/etc/cryptsetup-keys.d", 0, 0, 0o700),
+        ("/etc/os", 0, 0, 0o755),
+        ("/etc/os/homed-keys", 0, 0, 0o755),
         ("/home", 0, 0, 0o755),
-        ("/home/user", 1000, 1000, 0o750),
         ("/mnt", 0, 0, 0o755),
         ("/mnt/cloud", 0, 0, 0o755),
         ("/mnt/local", 0, 0, 0o755),
@@ -853,9 +952,14 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
         ("/sys", 0, 0, 0o555),
         ("/tmp", 0, 0, 0o1777),
         ("/usr", 0, 0, 0o755),
+        ("/usr/lib", 0, 0, 0o755),
         ("/var", 0, 0, 0o755),
         ("/var/cache", 0, 0, 0o755),
         ("/var/lib", 0, 0, 0o755),
+        ("/var/lib/extensions", 0, 0, 0o755),
+        ("/var/lib/confexts", 0, 0, 0o755),
+        ("/var/lib/os", 0, 0, 0o755),
+        ("/var/lib/os/services", 0, 0, 0o755),
         ("/var/log", 0, 0, 0o755),
         ("/var/tmp", 0, 0, 0o1777),
     ];
@@ -903,18 +1007,14 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
     let default_crypttab = abi::boot::default_crypttab();
     let etc = fs.lookup(&root_cred, &root, "etc").await?.handle;
     let defaults: &[(&str, u16, &[u8])] = &[
-        ("passwd", 0o644, DEFAULT_PASSWD.as_bytes()),
-        ("group", 0o644, DEFAULT_GROUP.as_bytes()),
+        ("passwd", 0o644, FIRST_BOOT_PASSWD.as_bytes()),
+        ("group", 0o644, FIRST_BOOT_GROUP.as_bytes()),
         ("shadow", 0o600, FIRST_BOOT_SHADOW.as_bytes()),
         ("sudoers", 0o440, DEFAULT_SUDOERS.as_bytes()),
         ("fstab", 0o644, default_fstab.as_bytes()),
         ("crypttab", 0o600, default_crypttab.as_bytes()),
         ("hostname", 0o644, b"os\n"),
-        (
-            "os-release",
-            0o644,
-            b"NAME=\"OS\"\nID=os\nVERSION_ID=\"2\"\nPRETTY_NAME=\"OS Release v2\"\n",
-        ),
+        ("os-release", 0o644, UNIFIED_OS_RELEASE.as_bytes()),
     ];
     for &(name, mode, bytes) in defaults {
         match fs.lookup(&root_cred, &etc, name).await {
@@ -928,6 +1028,19 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
             }
             Err(e) => return Err(e),
         }
+    }
+    let usr = fs.lookup(&root_cred, &root, "usr").await?.handle;
+    let usr_lib = fs.lookup(&root_cred, &usr, "lib").await?.handle;
+    if matches!(fs.lookup(&root_cred, &usr_lib, "os-release").await, Err(Errno::ENOENT)) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let (_, open) = fs
+            .create(&root_cred, &usr_lib, "os-release", 0o644, &opts)
+            .await?;
+        let _ = fs
+            .write_at(&open, UNIFIED_OS_RELEASE.as_bytes(), WriteAt::Offset(0))
+            .await?;
+        let _ = fs.release(&open).await;
     }
     Ok(())
 }
@@ -1043,6 +1156,9 @@ trait LocalAccountHost {
         &'a self,
         vfs: &'a Vfs,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+    fn homed_registry_snapshot(&self) -> Option<HomedRegistry> {
+        None
+    }
 }
 
 impl LocalAccountHost for Kernel {
@@ -1080,6 +1196,9 @@ impl LocalAccountHost for Kernel {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
         Box::pin(self.refresh_local_account_caches(vfs))
     }
+    fn homed_registry_snapshot(&self) -> Option<HomedRegistry> {
+        Some(self.vfs_rt.borrow().homed_state.borrow().registry.clone())
+    }
 }
 
 fn page_sudo_sid_for_state(state: &std::rc::Rc<std::cell::RefCell<crate::State>>) -> u32 {
@@ -1087,8 +1206,45 @@ fn page_sudo_sid_for_state(state: &std::rc::Rc<std::cell::RefCell<crate::State>>
     0x8000_0000 | ((seq as u32) & 0x7fff_ffff).max(1)
 }
 
-async fn resolve_local_user_account_vfs(vfs: &Vfs, user_spec: &str) -> Result<LocalAccount, Errno> {
-    resolve_user_at(vfs, "", user_spec).await
+async fn resolve_local_user_account_with_homed(
+    vfs: &Vfs,
+    user_spec: &str,
+    homed: Option<&HomedRegistry>,
+) -> Result<LocalAccount, Errno> {
+    if user_spec.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let raw_pw = read_vfs_file_as_root(vfs, PASSWD_PATH).await?;
+    let mut passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
+        .map_err(|e| e.errno)?;
+    let raw_gr = read_vfs_file_as_root(vfs, GROUP_PATH)
+        .await
+        .map_err(|e| if e == Errno::ENOENT { Errno::EIO } else { e })?;
+    let mut groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
+        .map_err(|e| e.errno)?;
+    merge_tables_with_homed(&mut passwd, &mut groups, homed);
+    let rec = if let Ok(num_uid) = user_spec.parse::<u32>() {
+        passwd.iter().find(|u| u.uid == num_uid)
+    } else {
+        passwd.iter().find(|u| u.name == user_spec)
+    }
+    .ok_or(Errno::ENOENT)?;
+    let (_, gid_vec, _) = identity_for_passwd(rec, &groups);
+    let group = groups
+        .iter()
+        .find(|g| g.gid == rec.gid)
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| rec.gid.to_string());
+    Ok(LocalAccount {
+        uid: rec.uid,
+        gid: rec.gid,
+        groups: gid_vec,
+        user: rec.name.clone(),
+        group,
+        home: rec.home.clone(),
+        shell: rec.shell.clone(),
+        signed_in: true,
+    })
 }
 
 pub(crate) async fn resolve_user_at(
@@ -1100,8 +1256,15 @@ pub(crate) async fn resolve_user_at(
         return Err(Errno::ENOENT);
     }
     let raw_pw = read_vfs_file_as_root(vfs, &format!("{prefix}{PASSWD_PATH}")).await?;
-    let passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
-        .map_err(|e| e.errno)?;
+    let pw_str = std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?;
+    let _ = parse_passwd(pw_str).map_err(|e| e.errno)?;
+    let dyn_pw = read_vfs_file_as_root(vfs, &format!("{prefix}{}", abi::homed::HOMED_USERDB_PASSWD))
+        .await
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    let merged_pw = os_core::userdb::merge_passwd(pw_str, &dyn_pw);
+    let passwd = parse_passwd(&merged_pw).map_err(|e| e.errno)?;
     let rec = if let Ok(num_uid) = user_spec.parse::<u32>() {
         passwd.iter().find(|u| u.uid == num_uid)
     } else {
@@ -1111,8 +1274,15 @@ pub(crate) async fn resolve_user_at(
     let raw_gr = read_vfs_file_as_root(vfs, &format!("{prefix}{GROUP_PATH}"))
         .await
         .map_err(|e| if e == Errno::ENOENT { Errno::EIO } else { e })?;
-    let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
-        .map_err(|e| e.errno)?;
+    let gr_str = std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?;
+    let _ = parse_group(gr_str).map_err(|e| e.errno)?;
+    let dyn_gr = read_vfs_file_as_root(vfs, &format!("{prefix}{}", abi::homed::HOMED_USERDB_GROUP))
+        .await
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    let merged_gr = os_core::userdb::merge_group(gr_str, &dyn_gr);
+    let groups = parse_group(&merged_gr).map_err(|e| e.errno)?;
     let (_, gid_vec, _) = identity_for_passwd(rec, &groups);
     let group = groups
         .iter()
@@ -1147,24 +1317,39 @@ fn is_login_eligible(entry: &PasswdEntry) -> bool {
         && entry.home != "/nonexistent"
 }
 
-/// Inspect the local lock-screen state for `(uid, fallback_user)` against `/etc/passwd` + `/etc/shadow`.
-/// Returns `(username, uid, has_password, accounts)` where `has_password` is `true` iff the user has
-/// an active (unlocked, non-empty) password hash in `/etc/shadow`, and `accounts` lists all
-/// login-eligible local accounts (active account first, then ascending UID).
+/// Inspect the local lock-screen state for `(uid, fallback_user)` against `/etc/passwd` +
+/// `/etc/shadow` AND active verified `HomedRegistry` accounts (`60001..=60513`).
+#[allow(dead_code)]
 pub(crate) async fn local_lock_status_vfs(
     vfs: &Vfs,
     uid: u32,
     fallback_user: &str,
 ) -> Result<(String, u32, bool, Vec<LocalLoginAccount>), Errno> {
+    local_lock_status_with_homed(vfs, uid, fallback_user, None).await
+}
+
+pub(crate) async fn local_lock_status_with_homed(
+    vfs: &Vfs,
+    uid: u32,
+    fallback_user: &str,
+    homed: Option<&HomedRegistry>,
+) -> Result<(String, u32, bool, Vec<LocalLoginAccount>), Errno> {
     let snap = VfsSnapshotAccountFs::load(vfs, &[])
         .await
         .map_err(|e| e.errno)?;
-    let passwd_rows = snap
+    let mut passwd_rows = snap
         .read_file(PASSWD_PATH)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| parse_passwd(&text).ok())
         .unwrap_or_default();
+    let mut group_rows = snap
+        .read_file(GROUP_PATH)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| parse_group(&text).ok())
+        .unwrap_or_default();
+    merge_tables_with_homed(&mut passwd_rows, &mut group_rows, homed);
     let shadow_rows = snap
         .read_file(SHADOW_PATH)
         .ok()
@@ -1172,6 +1357,9 @@ pub(crate) async fn local_lock_status_vfs(
         .and_then(|text| parse_shadow(&text).ok())
         .unwrap_or_default();
     let has_pw_for = |name: &str| {
+        if let Some(active) = homed.and_then(|h| h.get_by_name(name)) {
+            return active.has_password_hashes();
+        }
         shadow_rows
             .iter()
             .find(|s| s.name == name)
@@ -1197,14 +1385,25 @@ pub(crate) async fn local_lock_status_vfs(
     Ok((username, uid, has_password, accounts))
 }
 
-/// The desktop permits an explicitly empty shadow field only for the active account.
+/// Authenticate a trusted local desktop/seat unlock or user switch against `HomedRegistry`
+/// (for active `60001..=60513` accounts) or local `/etc/shadow` (permitting empty password
+/// strictly for unexpired passwordless `root` `uid == 0` bootstrap, or `same_uid` empty shadow).
 fn authenticate_desktop(
     snap: &VfsSnapshotAccountFs,
+    homed: Option<&HomedRegistry>,
     user: &str,
     password: &str,
     same_uid: bool,
 ) -> Result<(), Error> {
     let denied = || Error::because(Errno::EACCES, "Incorrect password or locked account.");
+    if let Some(reg) = homed
+        && reg.get_by_name(user).is_some()
+    {
+        return match reg.authenticate_password(user, password.as_bytes()) {
+            Ok(true) => Ok(()),
+            _ => Err(denied()),
+        };
+    }
     let raw = snap.read_file(SHADOW_PATH).map_err(|_| denied())?;
     let rows =
         parse_shadow(std::str::from_utf8(&raw).map_err(|_| denied())?).map_err(|_| denied())?;
@@ -1213,21 +1412,22 @@ fn authenticate_desktop(
         .find(|row| row.name == user)
         .ok_or_else(denied)?;
     let now = now_secs();
-    // parse_shadow groups empty fields with non-password logins. An actual lock
-    // marker (!, *, or a prefixed hash) is always nonempty.
-    if same_uid && password.is_empty() && row.password_hash.is_empty() {
-        let aging = row.aging();
-        let today = now / 86_400;
-        if aging.is_account_expired(today) || aging.is_password_expired(today) {
-            return Err(denied());
-        }
-        return Ok(());
+    // Trusted local bootstrap: passwordless `root` (uid 0 with empty shadow field, unexpired).
+    if user == "root" && row.password_hash.is_empty() {
+        return authenticate_local_bootstrap_at(snap, user, password, now)
+            .map(|_| ())
+            .map_err(|_| denied());
     }
-    if !same_uid && (row.locked || row.password_hash.is_empty()) {
-        return Err(Error::because(
-            Errno::EACCES,
-            format!("Set an active password with sudo passwd {user}."),
-        ));
+    // R2-M14: Never accept an empty password for non-root static accounts (even on `same_uid`
+    // unlock); require an explicit active password hash in `/etc/shadow`.
+    if row.locked || row.password_hash.is_empty() {
+        if !same_uid {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!("Set an active password with passwd {user}."),
+            ));
+        }
+        return Err(denied());
     }
     LocalAccountStore::new()
         .authenticate_at(snap, user, password, now)
@@ -1235,12 +1435,31 @@ fn authenticate_desktop(
         .map_err(|_| denied())
 }
 
+#[allow(dead_code)]
 pub(crate) async fn local_unlock_verify_vfs(
+    vfs: &Vfs,
+    uid: u32,
+    fallback_user: &str,
+    password: &str,
+) -> Result<(), Errno> {
+    local_unlock_verify_with_homed(vfs, uid, fallback_user, password, None).await
+}
+
+pub(crate) async fn local_unlock_verify_with_homed(
     vfs: &Vfs,
     uid: u32,
     _fallback_user: &str,
     password: &str,
+    homed: Option<&HomedRegistry>,
 ) -> Result<(), Errno> {
+    if let Some(reg) = homed
+        && let Some(active) = reg.get_by_uid(uid)
+    {
+        return match reg.authenticate_password(&active.record().user_name, password.as_bytes()) {
+            Ok(true) => Ok(()),
+            _ => Err(Errno::EACCES),
+        };
+    }
     let snap = VfsSnapshotAccountFs::load(vfs, &[])
         .await
         .map_err(|e| e.errno)?;
@@ -1248,11 +1467,12 @@ pub(crate) async fn local_unlock_verify_vfs(
     let rows = parse_passwd(std::str::from_utf8(&raw).map_err(|_| Errno::EACCES)?)
         .map_err(|_| Errno::EACCES)?;
     let account = rows.iter().find(|r| r.uid == uid).ok_or(Errno::EACCES)?;
-    authenticate_desktop(&snap, &account.name, password, true).map_err(|e| e.errno)
+    authenticate_desktop(&snap, homed, &account.name, password, true).map_err(|e| e.errno)
 }
 
 /// Authenticate and switch the desktop session's active local OS account (`st.account`) against
-/// local `/etc/passwd`, `/etc/group`, and `/etc/shadow` with zero network RPCs.
+/// local `/etc/passwd`, `/etc/group`, `/etc/shadow`, and active `HomedRegistry` (`60001..=60513`)
+/// with zero network RPCs.
 async fn local_switch_desktop_user_on<H: LocalAccountHost>(
     host: &H,
     vfs: &Vfs,
@@ -1260,13 +1480,15 @@ async fn local_switch_desktop_user_on<H: LocalAccountHost>(
     password: &str,
 ) -> Result<LocalAccount, Error> {
     let _guard = host.account_lock().lock().await;
+    let homed = host.homed_registry_snapshot();
     let snap = VfsSnapshotAccountFs::load(vfs, &[]).await?;
     let raw_pw = snap.read_file(PASSWD_PATH)?;
     let raw_gr = snap.read_file(GROUP_PATH)?;
-    let passwd =
+    let mut passwd =
         parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?)?;
-    let groups =
+    let mut groups =
         parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
+    merge_tables_with_homed(&mut passwd, &mut groups, homed.as_ref());
     let target_rec = passwd.iter().find(|u| u.name == username).ok_or_else(|| {
         Error::because(
             Errno::ENOENT,
@@ -1281,7 +1503,7 @@ async fn local_switch_desktop_user_on<H: LocalAccountHost>(
     }
 
     let cur_uid = host.state().borrow().account.uid;
-    authenticate_desktop(&snap, username, password, target_rec.uid == cur_uid)?;
+    authenticate_desktop(&snap, homed.as_ref(), username, password, target_rec.uid == cur_uid)?;
 
     let (_, gid_vec, _) = identity_for_passwd(target_rec, &groups);
     let target_group = groups
@@ -1316,6 +1538,68 @@ impl Kernel {
     }
 }
 
+struct HomedMergedAccountFs<'a> {
+    base: &'a VfsSnapshotAccountFs,
+    merged_passwd: Vec<u8>,
+    merged_group: Vec<u8>,
+}
+
+impl<'a> HomedMergedAccountFs<'a> {
+    fn from_tables(
+        base: &'a VfsSnapshotAccountFs,
+        passwd: &[PasswdEntry],
+        groups: &[GroupEntry],
+    ) -> Result<Self, Error> {
+        let merged_passwd = kernel::accounts::format_passwd(passwd)?.into_bytes();
+        let merged_group = kernel::accounts::format_group(groups)?.into_bytes();
+        Ok(Self {
+            base,
+            merged_passwd,
+            merged_group,
+        })
+    }
+}
+
+impl AccountFs for HomedMergedAccountFs<'_> {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, Error> {
+        if path == PASSWD_PATH {
+            Ok(self.merged_passwd.clone())
+        } else if path == GROUP_PATH {
+            Ok(self.merged_group.clone())
+        } else {
+            self.base.read_file(path)
+        }
+    }
+
+    fn write_file(&mut self, _: &str, _: &[u8], _: u16, _: u32, _: u32) -> Result<(), Error> {
+        Err(Error::from(Errno::EROFS))
+    }
+
+    fn rename(&mut self, _: &str, _: &str) -> Result<(), Error> {
+        Err(Error::from(Errno::EROFS))
+    }
+
+    fn remove_file(&mut self, _: &str) -> Result<(), Error> {
+        Err(Error::from(Errno::EROFS))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        path == PASSWD_PATH || path == GROUP_PATH || self.base.exists(path)
+    }
+
+    fn mkdir_p(&mut self, _: &str, _: u16, _: u32, _: u32) -> Result<(), Error> {
+        Err(Error::from(Errno::EROFS))
+    }
+
+    fn remove_dir_all(&mut self, _: &str) -> Result<(), Error> {
+        Err(Error::from(Errno::EROFS))
+    }
+
+    fn validate_removable_home(&self, _: &str, _: u32) -> Result<(), Error> {
+        Err(Error::from(Errno::EROFS))
+    }
+}
+
 async fn check_local_sudo_for_sid_on<H: LocalAccountHost>(
     host: &H,
     vfs: &Vfs,
@@ -1330,20 +1614,24 @@ async fn check_local_sudo_for_sid_on<H: LocalAccountHost>(
         .await
         .map_err(|e| e.errno)?;
     let store = LocalAccountStore::new();
+    let homed = host.homed_registry_snapshot();
     let raw_pw = snap.read_file(PASSWD_PATH).map_err(|e| e.errno)?;
     let raw_gr = snap.read_file(GROUP_PATH).map_err(|e| e.errno)?;
-    let passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
+    let mut passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
         .map_err(|e| e.errno)?;
-    let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
+    let mut groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
         .map_err(|e| e.errno)?;
+    merge_tables_with_homed(&mut passwd, &mut groups, homed.as_ref());
     let Some(rec) = passwd.iter().find(|u| u.uid == uid) else {
         return Ok((false, false));
     };
     let (_, gvec, _) = identity_for_passwd(rec, &groups);
+    let merged_fs =
+        HomedMergedAccountFs::from_tables(&snap, &passwd, &groups).map_err(|e| e.errno)?;
     let check = {
         let st = host.state().borrow();
         store
-            .check_sudo_with_timestamps(&snap, uid, &gvec, sid, now, &st.sudo_timestamps)
+            .check_sudo_with_timestamps(&merged_fs, uid, &gvec, sid, now, &st.sudo_timestamps)
             .map_err(|e| e.errno)?
     };
     let can_sudo = !matches!(check, SudoCheck::Denied);
@@ -1415,22 +1703,25 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             "/etc/passwd is missing on live root volume",
         ));
     }
+    let homed = host.homed_registry_snapshot();
     let mut store = LocalAccountStore::new();
 
     match call {
         Call::Getcreds => {
             let raw_pw = snap.read_file(PASSWD_PATH)?;
             let raw_gr = snap.read_file(GROUP_PATH)?;
-            let passwd = parse_passwd(
+            let mut passwd = parse_passwd(
                 std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?,
             )?;
-            let groups =
+            let mut groups =
                 parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
+            merge_tables_with_homed(&mut passwd, &mut groups, homed.as_ref());
+            let merged_fs = HomedMergedAccountFs::from_tables(&snap, &passwd, &groups)?;
             let gvec: Vec<u32> = caller_identity.groups.iter().copied().collect();
             let check = {
                 let st = host.state().borrow();
                 store.check_sudo_with_timestamps(
-                    &snap,
+                    &merged_fs,
                     caller_identity.id,
                     &gvec,
                     caller_sid,
@@ -1460,11 +1751,20 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
                     .remove(&(caller_identity.id, caller_sid));
                 return Ok(json!({ "sudo_active": false }));
             }
+            let raw_pw = snap.read_file(PASSWD_PATH)?;
+            let raw_gr = snap.read_file(GROUP_PATH)?;
+            let mut passwd = parse_passwd(
+                std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?,
+            )?;
+            let mut groups =
+                parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
+            merge_tables_with_homed(&mut passwd, &mut groups, homed.as_ref());
+            let merged_fs = HomedMergedAccountFs::from_tables(&snap, &passwd, &groups)?;
             let gvec: Vec<u32> = caller_identity.groups.iter().copied().collect();
             let check = {
                 let st = host.state().borrow();
                 store.check_sudo_with_timestamps(
-                    &snap,
+                    &merged_fs,
                     caller_identity.id,
                     &gvec,
                     caller_sid,
@@ -1481,15 +1781,29 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
                 }
                 SudoCheck::AllowedNoPassword => {}
                 SudoCheck::RequiresPassword => {
-                    let raw_pw = snap.read_file(PASSWD_PATH)?;
-                    let passwd = parse_passwd(
-                        std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?,
-                    )?;
-                    let user_rec = passwd
-                        .iter()
-                        .find(|u| u.uid == caller_identity.id)
-                        .ok_or_else(|| Error::from(Errno::ENOENT))?;
-                    store.authenticate_at(&snap, &user_rec.name, &password, now)?;
+                    if let Some(ref reg) = homed
+                        && let Some(active) = reg.get_by_uid(caller_identity.id)
+                    {
+                        let ok = reg
+                            .authenticate_password(&active.record().user_name, password.as_bytes())
+                            .unwrap_or(false);
+                        if !ok {
+                            return Err(Error::because(
+                                Errno::EACCES,
+                                "invalid username or password",
+                            ));
+                        }
+                    } else {
+                        let raw_pw = snap.read_file(PASSWD_PATH)?;
+                        let passwd = parse_passwd(
+                            std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?,
+                        )?;
+                        let user_rec = passwd
+                            .iter()
+                            .find(|u| u.uid == caller_identity.id)
+                            .ok_or_else(|| Error::from(Errno::ENOENT))?;
+                        store.authenticate_at(&snap, &user_rec.name, &password, now)?;
+                    }
                 }
             }
             host.state().borrow_mut().sudo_timestamps.insert(
@@ -1545,13 +1859,34 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             }
             let raw_pw = snap.read_file(PASSWD_PATH)?;
             let raw_gr = snap.read_file(GROUP_PATH)?;
-            let passwd = parse_passwd(
+            let mut passwd = parse_passwd(
                 std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?,
             )?;
-            let groups =
+            let mut groups =
                 parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Error::from(Errno::EINVAL))?)?;
+            merge_tables_with_homed(&mut passwd, &mut groups, homed.as_ref());
             if !force {
-                store.authenticate_at(&snap, &username, &password, now)?;
+                if let Some(ref reg) = homed
+                    && reg.get_by_name(&username).is_some()
+                {
+                    let ok = reg
+                        .authenticate_password(&username, password.as_bytes())
+                        .unwrap_or(false);
+                    if !ok {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "invalid username or password",
+                        ));
+                    }
+                } else if is_page || caller_identity.id == 0 {
+                    // Trusted local seat/greeter bootstrap (`is_page`) or root (`uid == 0`)
+                    // may authenticate passwordless local `root` (empty `/etc/shadow` hash).
+                    authenticate_local_bootstrap_at(&snap, &username, &password, now)?;
+                } else {
+                    // Unprivileged non-root processes MUST NEVER escalate to `root` via an empty
+                    // `/etc/shadow` hash; require strict Argon2id password authentication.
+                    store.authenticate_at(&snap, &username, &password, now)?;
+                }
             }
             let target_rec = passwd
                 .iter()
@@ -1620,10 +1955,11 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             } else {
                 caller_sid
             };
+            let merged_fs = HomedMergedAccountFs::from_tables(&snap, &passwd, &groups)?;
             let check = {
                 let st = host.state().borrow();
                 store.check_sudo_with_timestamps(
-                    &snap,
+                    &merged_fs,
                     target_id.id,
                     &gid_vec,
                     post_sid,
@@ -1654,7 +1990,7 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             let default_user = host.default_user();
             // Propagate missing/renamed default user or parse errors cleanly — NEVER fall back
             // to a hardcoded UID 1000 `wheel` account!
-            let next = resolve_local_user_account_vfs(vfs, &default_user)
+            let next = resolve_local_user_account_with_homed(vfs, &default_user, homed.as_ref())
                 .await
                 .map_err(Error::from)?;
             let (prev_uid, prev_epoch, prev_page_sid) = {
@@ -1701,6 +2037,20 @@ async fn eval_local_account_call_on<H: LocalAccountHost>(
             current_password,
             force,
         } => {
+            let is_homed_target = if let Some(ref reg) = homed {
+                match username.as_deref() {
+                    Some(name) if !name.is_empty() => reg.get_by_name(name).is_some(),
+                    _ => reg.get_by_uid(caller_identity.id).is_some(),
+                }
+            } else {
+                false
+            };
+            if is_homed_target {
+                return Err(Error::because(
+                    Errno::EOPNOTSUPP,
+                    "homed accounts require `homectl passwd` (/dev/homed-ctl)",
+                ));
+            }
             let raw_pw = snap.read_file(PASSWD_PATH)?;
             let passwd = parse_passwd(
                 std::str::from_utf8(&raw_pw).map_err(|_| Error::from(Errno::EINVAL))?,
@@ -1890,13 +2240,18 @@ impl Kernel {
         page_sudo_sid_for_state(&self.state)
     }
 
-    /// Refresh cached `uid_names` and `gid_names` strictly from local `/etc/passwd` + `/etc/group`.
+    /// Refresh cached `uid_names` and `gid_names` strictly from local `/etc/passwd` + `/etc/group`
+    /// merged with active verified `HomedRegistry` users (`60001..=60513`).
     pub(crate) async fn refresh_local_account_caches(&self, vfs: &Vfs) {
-        let mut uids =
-            HashMap::from([(0u32, "root".to_string()), (65534u32, "nobody".to_string())]);
+        let mut uids = HashMap::from([
+            (0u32, "root".to_string()),
+            (998u32, "exportd".to_string()),
+            (65534u32, "nobody".to_string()),
+        ]);
         let mut gids = HashMap::from([
             (0u32, "root".to_string()),
             (10u32, "wheel".to_string()),
+            (998u32, "exportd".to_string()),
             (65534u32, "nogroup".to_string()),
         ]);
         if let Ok(raw) = read_vfs_file_as_root(vfs, PASSWD_PATH).await
@@ -1916,18 +2271,24 @@ impl Kernel {
             }
         }
         let mut rt = self.vfs_rt.borrow_mut();
+        for active in rt.homed_state.borrow().registry.list() {
+            let r = active.record();
+            uids.entry(r.uid).or_insert_with(|| r.user_name.clone());
+            gids.entry(r.gid).or_insert_with(|| r.user_name.clone());
+        }
         rt.uid_names = uids;
         rt.gid_names = gids;
     }
 
-    /// Look up a local user by username or numeric UID string from local `/etc/passwd` + `/etc/group`.
-    /// Never synthesizes a fallback UID 1000 identity when the user is absent or files fail to parse.
+    /// Look up a local user by username or numeric UID string from local `/etc/passwd` +
+    /// `/etc/group` merged with active `HomedRegistry` accounts.
     pub(crate) async fn resolve_local_user_account(
         &self,
         vfs: &Vfs,
         user_spec: &str,
     ) -> Result<LocalAccount, Errno> {
-        resolve_local_user_account_vfs(vfs, user_spec).await
+        let homed = self.vfs_rt.borrow().homed_state.borrow().registry.clone();
+        resolve_local_user_account_with_homed(vfs, user_spec, Some(&homed)).await
     }
 
     /// Authoritative local `(uid, sid)` sudoers + timestamp evaluator returning
@@ -1964,12 +2325,14 @@ impl Kernel {
         if uid == 0 {
             return Ok(true);
         }
+        let homed = self.vfs_rt.borrow().homed_state.borrow().registry.clone();
         let raw_pw = read_vfs_file_as_root(vfs, PASSWD_PATH).await?;
         let raw_gr = read_vfs_file_as_root(vfs, GROUP_PATH).await?;
-        let passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
+        let mut passwd = parse_passwd(std::str::from_utf8(&raw_pw).map_err(|_| Errno::EINVAL)?)
             .map_err(|e| e.errno)?;
-        let groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
+        let mut groups = parse_group(std::str::from_utf8(&raw_gr).map_err(|_| Errno::EINVAL)?)
             .map_err(|e| e.errno)?;
+        merge_tables_with_homed(&mut passwd, &mut groups, Some(&homed));
         let Some(rec) = passwd.iter().find(|u| u.uid == uid) else {
             return Ok(false);
         };
@@ -2392,6 +2755,7 @@ mod tests {
         account_lock: Rc<futures_util::lock::Mutex<()>>,
         cloud_mount: Rc<CloudMountDriver>,
         root_cowfs: Option<Rc<CowFs<FailingCommitHeadStore, TestCowPackStore>>>,
+        homed_registry: Rc<RefCell<Option<HomedRegistry>>>,
     }
 
     impl TestAccountHost {
@@ -2454,6 +2818,7 @@ mod tests {
                 account_lock: Rc::default(),
                 cloud_mount,
                 root_cowfs: None,
+                homed_registry: Rc::new(RefCell::new(None)),
             }
         }
 
@@ -2488,7 +2853,7 @@ mod tests {
             vfs: &Vfs,
             user_spec: &str,
         ) -> Result<LocalAccount, Errno> {
-            resolve_local_user_account_vfs(vfs, user_spec).await
+            resolve_local_user_account_with_homed(vfs, user_spec, None).await
         }
     }
 
@@ -2496,11 +2861,14 @@ mod tests {
         fn state(&self) -> &Rc<RefCell<State>> {
             &self.state
         }
+        fn homed_registry_snapshot(&self) -> Option<HomedRegistry> {
+            self.homed_registry.borrow().clone()
+        }
         fn account_lock(&self) -> &Rc<futures_util::lock::Mutex<()>> {
             &self.account_lock
         }
         fn default_user(&self) -> String {
-            "user".into()
+            "root".into()
         }
         fn apply_account_update_host(&self, account: LocalAccount) {
             self.state.borrow_mut().sync_account(account);
@@ -2546,8 +2914,6 @@ mod tests {
             let (_fs, vfs) = seeded_faulty_vfs().await;
             let kernel = TestAccountHost::new("inst-f3");
             let root_pid = spawn_proc(&kernel, Identity::root(), 10);
-            let user_id = kernel.state.borrow().account.identity();
-            let user_pid = spawn_proc(&kernel, user_id, 20);
 
             // Create `alice` with password and `lockedbob` (locked `!`).
             kernel
@@ -2568,6 +2934,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let alice_acc = kernel
+                .resolve_local_user_account(&vfs, "alice")
+                .await
+                .unwrap();
+            let user_pid = spawn_proc(&kernel, alice_acc.identity(), 20);
             kernel
                 .eval_local_account_call(
                     &vfs,
@@ -2621,8 +2992,25 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.errno, Errno::EACCES);
 
-            // Root with `force: false` on a LOCKED account (`lockedbob` / `root`) MUST fail with EACCES!
-            for locked in ["lockedbob", "root"] {
+            // Phase 4 (#135): Local bootstrap passwordless `root` succeeds with `""` on local TTY,
+            // rejects non-empty password, and rejects locked `lockedbob` (`EACCES`)!
+            let root_boot_pid = spawn_proc(&kernel, Identity::root(), 25);
+            let root_ok = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_boot_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(root_ok["user"], "root");
+            for (uname, pw) in [("lockedbob", "anything"), ("root", "wrong-nonempty")] {
                 let err = kernel
                     .eval_local_account_call(
                         &vfs,
@@ -2630,8 +3018,8 @@ mod tests {
                         None,
                         false,
                         Call::Login {
-                            username: locked.into(),
-                            password: "anything".into(),
+                            username: uname.into(),
+                            password: pw.into(),
                             force: false,
                         },
                     )
@@ -2640,7 +3028,7 @@ mod tests {
                 assert_eq!(
                     err.errno,
                     Errno::EACCES,
-                    "locked account {locked} admitted!"
+                    "account {uname} with pw={pw:?} admitted!"
                 );
             }
 
@@ -3552,7 +3940,7 @@ mod tests {
                         None,
                         false,
                         Call::Passwd {
-                            username: Some("user".into()),
+                            username: Some("root".into()),
                             password: "strong-password-commit".into(),
                             current_password: None,
                             force: false,
@@ -3684,7 +4072,31 @@ mod tests {
             let kernel = TestAccountHost::new("inst-f22");
             let root_pid = spawn_proc(&kernel, Identity::root(), 1);
 
-            // Switch sudoers to password-required `%wheel` + named non-wheel NOPASSWD user `bob`.
+            // Create wheel user `user` (uid 1000) and non-wheel NOPASSWD user `bob` (uid 1001).
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Useradd {
+                        name: "user".into(),
+                        create_home: false,
+                        home: None,
+                        group: None,
+                        groups: Some("wheel".into()),
+                        password: None,
+                        short_password: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let user_acc = kernel
+                .resolve_local_user_account(&vfs, "user")
+                .await
+                .unwrap();
+            assert_eq!(user_acc.uid, 1000);
+            kernel.apply_account_update_host(user_acc.clone());
             kernel
                 .eval_local_account_call(
                     &vfs,
@@ -4077,21 +4489,15 @@ mod tests {
             let kernel = TestAccountHost::new("inst-f24");
             let root_pid = spawn_proc(&kernel, Identity::root(), 1);
 
-            // Delete default `user` and create non-wheel `replacement` which takes UID 1000.
-            kernel
-                .eval_local_account_call(
-                    &vfs,
-                    root_pid,
-                    None,
-                    false,
-                    Call::Userdel {
-                        name: "user".into(),
-                        remove: false,
-                        password: None,
-                    },
-                )
-                .await
-                .unwrap();
+            // Phase 4 (#135): Clean bootstrap has NO pre-created `user` (uid 1000); creating
+            // non-wheel `replacement` allocates UID 1000 cleanly.
+            assert_eq!(
+                kernel
+                    .resolve_local_user_account(&vfs, "user")
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
             let rep = kernel
                 .eval_local_account_call(
                     &vfs,
@@ -4112,10 +4518,21 @@ mod tests {
                 .unwrap();
             assert_eq!(rep["uid"], 1000);
 
-            // `resolve_local_user_account("user")` and `Call::Logout` MUST return ENOENT!
+            // If `/etc/passwd` lacks the configured `default_user` ("root"), `Call::Logout` MUST
+            // return ENOENT rather than fabricating UID 1000 `wheel`!
+            write_vfs_file_as_root(
+                &vfs,
+                PASSWD_PATH,
+                b"replacement:x:1000:1000:replacement:/home/replacement:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n",
+                PASSWD_MODE,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 kernel
-                    .resolve_local_user_account(&vfs, "user")
+                    .resolve_local_user_account(&vfs, "root")
                     .await
                     .unwrap_err(),
                 Errno::ENOENT
@@ -4187,6 +4604,24 @@ mod tests {
         block_on(async {
             let (_, vfs) = seeded_faulty_vfs().await;
             let host = TestAccountHost::new("desktop-auth");
+            let root_pid = spawn_proc(&host, Identity::root(), 1);
+            host.eval_local_account_call(
+                &vfs,
+                root_pid,
+                None,
+                false,
+                Call::Useradd {
+                    name: "user".into(),
+                    create_home: true,
+                    home: None,
+                    group: None,
+                    groups: None,
+                    password: None,
+                    short_password: false,
+                },
+            )
+            .await
+            .unwrap();
             host.state.borrow_mut().account.uid = 1000;
             for row in [
                 "root:!:",
@@ -4211,17 +4646,37 @@ mod tests {
                     Errno::EACCES
                 );
             }
-            write_vfs_file_as_root(&vfs, SHADOW_PATH, b"user::0:0:99999:7:::", 0o600, 0, 0)
-                .await
-                .unwrap();
-            local_unlock_verify_vfs(&vfs, 1000, "user", "")
-                .await
-                .unwrap();
-            local_switch_desktop_user_on(&host, &vfs, "user", "")
-                .await
-                .unwrap();
+            write_vfs_file_as_root(
+                &vfs,
+                SHADOW_PATH,
+                b"root::0:0:99999:7:::\nuser::0:0:99999:7:::\n",
+                0o600,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            // R2-M14: Non-root static accounts with empty shadow hashes MUST NOT unlock or switch
+            // with an empty password (even on `same_uid`).
+            assert_eq!(
+                local_unlock_verify_vfs(&vfs, 1000, "user", "").await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                local_switch_desktop_user_on(&host, &vfs, "user", "")
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
             assert_eq!(
                 local_unlock_verify_vfs(&vfs, 1000, "user", "wrong").await,
+                Err(Errno::EACCES)
+            );
+            // Passwordless local bootstrap `root` unlocks with `""` and rejects non-empty password.
+            local_unlock_verify_vfs(&vfs, 0, "root", "").await.unwrap();
+            assert_eq!(
+                local_unlock_verify_vfs(&vfs, 0, "root", "wrong").await,
                 Err(Errno::EACCES)
             );
         });
@@ -4233,19 +4688,19 @@ mod tests {
             let (_fs, vfs) = seeded_faulty_vfs().await;
             let kernel = TestAccountHost::new("lock-test");
 
-            // 1. Fresh first-boot `/etc/shadow` seeds `user::` (unlocked passwordless) and
-            //    `root:!:` (locked): lock status reports `has_password == false`, and empty
-            //    password unlocks the active `user` session while `root` remains locked.
+            // 1. Phase 4 (#135): Fresh first-boot `/etc/shadow` seeds passwordless `root::` only
+            //    (ZERO pre-created `user:1000`!). Lock status reports `has_password == false`, and
+            //    empty password unlocks the local bootstrap `root` session.
             let (user, uid, has_pw, accounts) =
-                local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
-            assert_eq!(user, "user");
-            assert_eq!(uid, 1000);
+                local_lock_status_vfs(&vfs, 0, "root").await.unwrap();
+            assert_eq!(user, "root");
+            assert_eq!(uid, 0);
             assert!(!has_pw);
-            assert_eq!(accounts.first().map(|a| a.username.as_str()), Some("user"));
-            assert!(accounts.iter().any(|a| a.username == "root" && !a.has_password));
-            local_unlock_verify_vfs(&vfs, 1000, "user", "").await.unwrap();
+            assert_eq!(accounts.first().map(|a| a.username.as_str()), Some("root"));
+            assert!(!accounts.iter().any(|a| a.username == "user"));
+            local_unlock_verify_vfs(&vfs, 0, "root", "").await.unwrap();
 
-            // 2. Set a real PBKDF2 password for `user` via `Call::Passwd` (as root / sudo).
+            // 2. Set a real PBKDF2 password for `root` via `Call::Passwd`.
             kernel
                 .eval_local_account_call(
                     &vfs,
@@ -4253,7 +4708,7 @@ mod tests {
                     Some("page-1"),
                     true,
                     Call::Passwd {
-                        username: Some("user".into()),
+                        username: Some("root".into()),
                         current_password: None,
                         password: "correct-horse-battery".into(),
                         force: false,
@@ -4264,37 +4719,55 @@ mod tests {
 
             // 3. Lock status now reports `has_password == true`; empty or wrong password MUST fail
             //    with `EACCES`, while the correct password unlocks cleanly!
-            let (user2, uid2, has_pw2, accounts2) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
-            assert_eq!(user2, "user");
-            assert_eq!(uid2, 1000);
+            let (user2, uid2, has_pw2, accounts2) =
+                local_lock_status_vfs(&vfs, 0, "root").await.unwrap();
+            assert_eq!(user2, "root");
+            assert_eq!(uid2, 0);
             assert!(has_pw2);
-            assert!(accounts2.iter().any(|a| a.username == "user" && a.has_password));
+            assert!(accounts2.iter().any(|a| a.username == "root" && a.has_password));
             assert_eq!(
-                local_unlock_verify_vfs(&vfs, 1000, "user", "")
+                local_unlock_verify_vfs(&vfs, 0, "root", "")
                     .await
                     .unwrap_err(),
                 Errno::EACCES
             );
             assert_eq!(
-                local_unlock_verify_vfs(&vfs, 1000, "user", "wrong-password")
+                local_unlock_verify_vfs(&vfs, 0, "root", "wrong-password")
                     .await
                     .unwrap_err(),
                 Errno::EACCES
             );
-            local_unlock_verify_vfs(&vfs, 1000, "user", "correct-horse-battery")
+            local_unlock_verify_vfs(&vfs, 0, "root", "correct-horse-battery")
                 .await
                 .unwrap();
 
             // 4. Desktop account switching (`local_switch_desktop_user_on`):
-            //    - Rejects switching to locked `root` with an actionable hint.
-            let root_err = local_switch_desktop_user_on(&kernel, &vfs, "root", "")
+            //    - Create locked `lockedroot` and passworded `alice`; verify locked account fails
+            //      with `EACCES`, wrong password fails, and valid password switches host account!
+            let root_pid = spawn_proc(&kernel, Identity::root(), 1);
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Useradd {
+                        name: "lockedacct".into(),
+                        create_home: false,
+                        home: None,
+                        group: None,
+                        groups: None,
+                        password: None,
+                        short_password: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let locked_err = local_switch_desktop_user_on(&kernel, &vfs, "lockedacct", "")
                 .await
                 .unwrap_err();
-            assert_eq!(root_err.errno, Errno::EACCES);
-            assert!(root_err.to_string().contains("sudo passwd root"));
+            assert_eq!(locked_err.errno, Errno::EACCES);
 
-            //    - Create `alice` with a password; verify wrong password fails and valid password switches host account!
-            let root_pid = spawn_proc(&kernel, Identity::root(), 1);
             kernel
                 .eval_local_account_call(
                     &vfs,
@@ -4313,7 +4786,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let (_, _, _, accounts3) = local_lock_status_vfs(&vfs, 1000, "user").await.unwrap();
+            let (_, _, _, accounts3) = local_lock_status_vfs(&vfs, 0, "root").await.unwrap();
             assert!(accounts3.iter().any(|a| a.username == "alice" && a.has_password));
 
             let bad_pw = local_switch_desktop_user_on(&kernel, &vfs, "alice", "wrong")
@@ -4321,9 +4794,10 @@ mod tests {
                 .unwrap_err();
             assert_eq!(bad_pw.errno, Errno::EACCES);
 
-            let switched = local_switch_desktop_user_on(&kernel, &vfs, "alice", "alice-desktop-secret-99")
-                .await
-                .unwrap();
+            let switched =
+                local_switch_desktop_user_on(&kernel, &vfs, "alice", "alice-desktop-secret-99")
+                    .await
+                    .unwrap();
             assert_eq!(switched.user, "alice");
             assert_eq!(kernel.state.borrow().account.user, "alice");
         });
@@ -4335,6 +4809,24 @@ mod tests {
             let (_fs, vfs) = seeded_faulty_vfs().await;
             let kernel = TestAccountHost::new("shadow-expiry-test");
             let root_pid = spawn_proc(&kernel, Identity::root(), 1);
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Useradd {
+                        name: "user".into(),
+                        create_home: true,
+                        home: None,
+                        group: None,
+                        groups: Some("wheel".into()),
+                        password: None,
+                        short_password: false,
+                    },
+                )
+                .await
+                .unwrap();
             let user_pid = spawn_proc(
                 &kernel,
                 Identity {
@@ -4497,6 +4989,487 @@ mod tests {
                     .unwrap_err()
                     .errno,
                 Errno::EACCES
+            );
+        });
+    }
+
+    #[test]
+    fn phase4_root_only_bootstrap_os_release_and_homed_registry_integration() {
+        block_on(async {
+            // 1. Default LocalAccount is root-only (`uid 0`, `gid 0`, `/root`).
+            let def = LocalAccount::default();
+            assert_eq!(def.uid, 0);
+            assert_eq!(def.gid, 0);
+            assert_eq!(def.user, "root");
+            assert_eq!(def.home, "/root");
+
+            // 2. Stage 1 MemFs seeding is clean root-only (zero `user:1000`, zero `/home/user`),
+            //    unified `os-release` (`ID="os"`, `VERSION_ID="3"`), and Phase 4 empty dirs.
+            let (_fs, vfs) = seeded_faulty_vfs().await;
+            let passwd = String::from_utf8(
+                read_vfs_file_as_root(&vfs, PASSWD_PATH).await.unwrap(),
+            )
+            .unwrap();
+            assert!(passwd.contains("root:x:0:0:"));
+            assert!(!passwd.contains("\nuser:"));
+            assert_eq!(
+                vfs.statat(INIT, StartAnchor::Root, "/home/user", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            let etc_os = String::from_utf8(
+                read_vfs_file_as_root(&vfs, "/etc/os-release").await.unwrap(),
+            )
+            .unwrap();
+            let usr_os = String::from_utf8(
+                read_vfs_file_as_root(&vfs, "/usr/lib/os-release")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(etc_os, usr_os);
+            assert!(etc_os.contains("ID=\"os\""));
+            assert!(etc_os.contains("VERSION_ID=\"3\""));
+            for dir in [
+                "/.extra",
+                "/.extra/sysext",
+                "/.extra/confext",
+                "/etc/os/homed-keys",
+                "/var/lib/extensions",
+                "/var/lib/confexts",
+                "/var/lib/os/services",
+            ] {
+                assert!(
+                    vfs.statat(INIT, StartAnchor::Root, dir, false).await.is_ok(),
+                    "expected seeded Phase 4 directory {dir}"
+                );
+            }
+
+            // 3. Passwordless `root` is strictly allowed ONLY on trusted local TTY/seat bootstrap
+            //    (`authenticate_local_bootstrap_at`), NEVER via generic/remote `LocalAccountStore::authenticate_at`!
+            let snap = VfsSnapshotAccountFs::load(&vfs, &[]).await.unwrap();
+            assert_eq!(
+                authenticate_local_bootstrap_at(&snap, "root", "", now_secs())
+                    .expect("trusted local bootstrap admits passwordless root")
+                    .id,
+                0
+            );
+            assert_eq!(
+                authenticate_local_bootstrap_at(&snap, "root", "wrong", now_secs())
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+            assert_eq!(
+                LocalAccountStore::new()
+                    .authenticate_at(&snap, "root", "", now_secs())
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES,
+                "generic/remote authenticate_at must reject passwordless root"
+            );
+
+            // 4. Active `HomedRegistry` user (`alice`, uid 60001, member of `wheel`) integrates
+            //    across resolve, Getcreds, Login, Sudo, unlock, desktop switch, and `Passwd` EOPNOTSUPP.
+            let static_passwd = parse_passwd(&passwd).unwrap();
+            let group_raw = String::from_utf8(
+                read_vfs_file_as_root(&vfs, GROUP_PATH).await.unwrap(),
+            )
+            .unwrap();
+            let static_group = parse_group(&group_raw).unwrap();
+            let kernel = TestAccountHost::new("inst-phase4-homed");
+            let alice_hash =
+                kernel::accounts::hash_password("alice-homed-passphrase-123", [0x5Au8; 16]);
+            let alice_priv = abi::homed::HomedPrivileged {
+                hashed_password: vec![alice_hash],
+            };
+            let priv_sha = image::digest(&abi::homed::encode_homed_privileged(&alice_priv).unwrap());
+            let alice_rec = abi::homed::HomedRecord {
+                format: abi::homed::HOMED_RECORD_FORMAT.into(),
+                version: abi::homed::HOMED_RECORD_VERSION,
+                user_name: "alice".into(),
+                uid: 60_001,
+                gid: 60_001,
+                real_name: "Alice Homed".into(),
+                home_directory: "/home/alice".into(),
+                shell: "/bin/sh".into(),
+                member_of: vec!["wheel".into()],
+                environment: Vec::new(),
+                quota_bytes: None,
+                storage: abi::homed::HomedStorage::Luks2 {
+                    image_path: "/home/alice.home".into(),
+                    luks_uuid: "11111111-2222-3333-4444-555555555555".into(),
+                    luks_cipher: abi::homed::HOMED_LUKS_CIPHER.into(),
+                    luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                },
+                pqc_pubkey_b64: None,
+                revision: 1,
+                last_change_usec: 1_735_000_000_000_000,
+                privileged_hash_sha384: priv_sha,
+            };
+            let alice_signed = abi::homed::SignedHomedRecord {
+                record: alice_rec,
+                signature: abi::homed::HomedSignature {
+                    alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.into(),
+                    signer_key_id: "0".repeat(96),
+                    sig_b64: image::b64url_encode(&vec![0x11u8; abi::homed::HOMED_ML_DSA_87_SIG_LEN]),
+                },
+                privileged: Some(alice_priv),
+            };
+            let mut reg = HomedRegistry::new();
+            reg.register_active(alice_signed, &static_passwd, &static_group, "/home/alice")
+                .expect("register active homed user alice in registry");
+            *kernel.homed_registry.borrow_mut() = Some(reg.clone());
+
+            let resolved = resolve_local_user_account_with_homed(&vfs, "alice", Some(&reg))
+                .await
+                .unwrap();
+            assert_eq!(resolved.uid, 60_001);
+            assert_eq!(resolved.gid, 60_001);
+            assert_eq!(resolved.home, "/home/alice");
+            assert!(resolved.groups.contains(&10)); // wheel
+
+            let alice_pid = spawn_proc(
+                &kernel,
+                Identity {
+                    id: 60_001,
+                    group: 60_001,
+                    groups: [60_001, 10].into_iter().collect(),
+                },
+                61,
+            );
+            let creds = kernel
+                .eval_local_account_call(&vfs, alice_pid, None, false, Call::Getcreds)
+                .await
+                .unwrap();
+            assert_eq!(creds["uid"], 60_001);
+            assert_eq!(creds["user"], "alice");
+
+            // Login succeeds with correct homed passphrase and fails with wrong passphrase.
+            let login_pid = spawn_proc(&kernel, Identity::root(), 62);
+            let logged = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    login_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "alice".into(),
+                        password: "alice-homed-passphrase-123".into(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(logged["uid"], 60_001);
+            assert_eq!(logged["user"], "alice");
+            assert_eq!(
+                kernel
+                    .eval_local_account_call(
+                        &vfs,
+                        login_pid,
+                        None,
+                        false,
+                        Call::Login {
+                            username: "alice".into(),
+                            password: "wrong".into(),
+                            force: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+
+            // Sudo succeeds for `wheel` member `alice` with correct passphrase.
+            kernel
+                .eval_local_account_call(
+                    &vfs,
+                    alice_pid,
+                    None,
+                    false,
+                    Call::Sudo {
+                        password: "alice-homed-passphrase-123".into(),
+                        revoke: false,
+                    },
+                )
+                .await
+                .expect("homed wheel member sudo");
+
+            // Lock status & unlock verification honor `HomedRegistry`.
+            let (lock_user, lock_uid, can_unlock, _users) =
+                local_lock_status_with_homed(&vfs, 60_001, "alice", Some(&reg))
+                    .await
+                    .unwrap();
+            assert_eq!(lock_user, "alice");
+            assert_eq!(lock_uid, 60_001);
+            assert!(can_unlock);
+            assert!(
+                local_unlock_verify_with_homed(
+                    &vfs,
+                    60_001,
+                    "alice",
+                    "alice-homed-passphrase-123",
+                    Some(&reg),
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(
+                local_unlock_verify_with_homed(&vfs, 60_001, "alice", "wrong", Some(&reg)).await,
+                Err(Errno::EACCES)
+            );
+
+            // Desktop switch to `alice` runs GUI session unprivileged as uid 60001.
+            let switched = local_switch_desktop_user_on(
+                &kernel,
+                &vfs,
+                "alice",
+                "alice-homed-passphrase-123",
+            )
+            .await
+            .expect("switch desktop user to active homed alice");
+            assert_eq!(switched.uid, 60_001);
+            assert_eq!(switched.gid, 60_001);
+            assert_eq!(switched.user, "alice");
+            assert_eq!(switched.home, "/home/alice");
+
+            // `Passwd` for an active `homed` user fails with `EOPNOTSUPP` (must use `homectl passwd`).
+            let passwd_err = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    alice_pid,
+                    None,
+                    false,
+                    Call::Passwd {
+                        username: Some("alice".into()),
+                        current_password: Some("alice-homed-passphrase-123".into()),
+                        password: "new-password-456".into(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(passwd_err.errno, Errno::EOPNOTSUPP);
+        });
+    }
+
+    #[test]
+    fn phase4_r2_b1_unprivileged_non_root_cannot_passwordless_login_root_and_homed_login_checks() {
+        block_on(async {
+            let (_fs, vfs) = seeded_faulty_vfs().await;
+            let kernel = TestAccountHost::new("inst-p4-r2-b1");
+
+            // Seed Phase 4 root-only `/etc/{passwd,group,shadow}` (`root::0:0:99999:7:::`).
+            write_vfs_file_as_root(
+                &vfs,
+                PASSWD_PATH,
+                kernel::accounts::DEFAULT_PASSWD.as_bytes(),
+                0o644,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            write_vfs_file_as_root(
+                &vfs,
+                GROUP_PATH,
+                kernel::accounts::DEFAULT_GROUP.as_bytes(),
+                0o644,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            write_vfs_file_as_root(
+                &vfs,
+                SHADOW_PATH,
+                kernel::accounts::DEFAULT_SHADOW.as_bytes(),
+                0o600,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+
+            // Register two active `homed` users: `alice` (60001, member_of `["wheel", "bob"]`)
+            // and `bob` (60002) — also tests L2 cross-homed `member_of` two-pass merge and M2
+            // post-login `can_sudo` evaluation against merged homed tables.
+            let pw_hash = kernel::accounts::hash_password("alice-secret-pw-1", [0x51u8; 16]);
+            let alice_priv = abi::homed::HomedPrivileged {
+                hashed_password: vec![pw_hash.clone()],
+            };
+            let alice_priv_sha = image::digest(
+                &abi::homed::encode_homed_privileged(&alice_priv).unwrap(),
+            );
+            let make_signed = |name: &str, uid: u32, member_of: Vec<String>| {
+                abi::homed::SignedHomedRecord {
+                    record: abi::homed::HomedRecord {
+                        format: abi::homed::HOMED_RECORD_FORMAT.into(),
+                        version: abi::homed::HOMED_RECORD_VERSION,
+                        user_name: name.into(),
+                        uid,
+                        gid: uid,
+                        real_name: name.into(),
+                        home_directory: format!("/home/{name}"),
+                        shell: "/bin/sh".into(),
+                        member_of,
+                        environment: Vec::new(),
+                        quota_bytes: None,
+                        storage: abi::homed::HomedStorage::Luks2 {
+                            image_path: format!("/home/{name}.home"),
+                            luks_uuid: format!("11111111-2222-3333-4444-{uid:012}"),
+                            luks_cipher: abi::homed::HOMED_LUKS_CIPHER.into(),
+                            luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                        },
+                        pqc_pubkey_b64: None,
+                        revision: 1,
+                        last_change_usec: 1_735_000_000_000_000,
+                        privileged_hash_sha384: alice_priv_sha.clone(),
+                    },
+                    signature: abi::homed::HomedSignature {
+                        alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.into(),
+                        signer_key_id: "0".repeat(96),
+                        sig_b64: image::b64url_encode(&vec![0u8; abi::homed::HOMED_ML_DSA_87_SIG_LEN]),
+                    },
+                    privileged: Some(alice_priv.clone()),
+                }
+            };
+            let mut reg = HomedRegistry::new();
+            let static_pw = parse_passwd(kernel::accounts::DEFAULT_PASSWD).unwrap();
+            let static_gr = parse_group(kernel::accounts::DEFAULT_GROUP).unwrap();
+            reg.register_active(
+                make_signed("alice", 60_001, vec!["wheel".into(), "bob".into()]),
+                &static_pw,
+                &static_gr,
+                "/home/alice",
+            )
+            .unwrap();
+            reg.register_active(
+                make_signed("bob", 60_002, Vec::new()),
+                &static_pw,
+                &static_gr,
+                "/home/bob",
+            )
+            .unwrap();
+            *kernel.homed_registry.borrow_mut() = Some(reg);
+
+            // B1: Unprivileged non-root process (`uid 60001`, `is_page == false`) MUST BE REJECTED
+            // with `EACCES` on `Call::Login { username: "root", password: "", force: false }`!
+            let unpriv_pid = spawn_proc(
+                &kernel,
+                Identity {
+                    id: 60_001,
+                    group: 60_001,
+                    groups: [60_001].into_iter().collect(),
+                },
+                70,
+            );
+            let esc_err = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    unpriv_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                esc_err.errno,
+                Errno::EACCES,
+                "unprivileged uid 60001 must not escalate to root via passwordless Call::Login"
+            );
+            assert_eq!(
+                kernel.state.borrow().table.proc(unpriv_pid).unwrap().cred.identity.id,
+                60_001,
+                "caller process UID must remain unprivileged after rejected login"
+            );
+
+            // Unprivileged `force: true` is rejected with `EPERM`.
+            let force_err = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    unpriv_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: true,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(force_err.errno, Errno::EPERM);
+
+            // Trusted root caller (`uid 0`) and trusted seat/page bootstrap (`page_sid: Some(...)`)
+            // still authenticate passwordless local `root` bootstrap cleanly.
+            let root_pid = spawn_proc(&kernel, Identity::root(), 71);
+            let root_ok = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(root_ok["uid"], 0);
+            let page_ok = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    SCOPED_PAGE_PID_BASE,
+                    Some("seat-greeter"),
+                    false,
+                    Call::Login {
+                        username: "root".into(),
+                        password: String::new(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page_ok["uid"], 0);
+
+            // M2 + L2: Logging into `alice` (`uid 60001`, in `wheel` and `bob`) reports
+            // `can_sudo == true` and includes `bob`'s higher-UID private group (60002)!
+            let alice_login = kernel
+                .eval_local_account_call(
+                    &vfs,
+                    root_pid,
+                    None,
+                    false,
+                    Call::Login {
+                        username: "alice".into(),
+                        password: "alice-secret-pw-1".into(),
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(alice_login["uid"], 60_001);
+            assert_eq!(alice_login["can_sudo"], true);
+            let gids: Vec<u64> = alice_login["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|g| g.as_u64())
+                .collect();
+            assert!(
+                gids.contains(&60_002),
+                "L2 cross-homed member_of must include bob's gid 60002: {gids:?}"
             );
         });
     }

@@ -112,7 +112,7 @@ pub fn parse_args(args: &[String]) -> Result<SudoAction, (String, i32)> {
 pub trait SudoBackend {
     fn getcreds(&mut self) -> Result<Creds, abi::Error>;
     fn read_passwd(&mut self) -> io::Result<String> {
-        std::fs::read_to_string("/etc/passwd")
+        crate::read_merged_passwd()
     }
     fn prompt_password(&mut self, prompt: &str) -> Result<String, String>;
     fn sudo_call(&mut self, password: &str, revoke: bool) -> Result<(), abi::Error>;

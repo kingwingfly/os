@@ -161,6 +161,7 @@ function failureHeading(failureOrKind) {
     return failureHeading(failureOrKind.kind);
   }
   switch (failureOrKind) {
+    case 'amutable_legacy_etc_reset_required': return 'Legacy Mutable /etc Root Incompatible (Amutable v1)';
     case 'legacy_profile': return 'Legacy Pre-PQC Profile Detected';
     case 'cloud_auth_required': return 'Cloud Sign-In Required';
     case 'cloud_offline': return 'Cloud Sysroot Unreachable';
@@ -1071,6 +1072,29 @@ export function installStage0BootMenu() {
     }
   }
 
+  async function resetLegacyRootVolume() {
+    if (busy || !state) return;
+    stopCountdown();
+    busy = true;
+    statusNote = 'Resetting legacy mutable /etc root volume for clean Amutable v1 cutover…';
+    render();
+    try {
+      const volumeUuid = typeof state.failure?.volume_uuid === 'string' ? state.failure.volume_uuid : '';
+      await kernelPort().request('stage0_reset_legacy_root', { volumeUuid });
+      const fresh = await kernelPort().request('stage0_status');
+      if (fresh?.esp) state.esp = fresh.esp;
+      if (Array.isArray(fresh?.cloudEntries)) state.cloudEntries = fresh.cloudEntries;
+      state.failure = fresh?.failure ?? null;
+      busy = false;
+      statusNote = 'Legacy root volume reset. Select a boot entry to provision a clean immutable amutable-v1 root (passwordless local root bootstrap).';
+      render();
+    } catch (err) {
+      busy = false;
+      statusNote = `Failed to reset legacy root volume: ${err?.detail || err?.message || err}`;
+      render();
+    }
+  }
+
   async function saveSelectedPresetToEsp() {
     if (busy || !state) return;
     stopCountdown();
@@ -1344,6 +1368,7 @@ export function installStage0BootMenu() {
           ${failure.detail ? `<div class="stage0-alert-detail">${escHtml(failure.detail)}</div>` : ''}
           ${enoexecHint}
           <div class="stage0-alert-actions">
+            ${failure.kind === 'amutable_legacy_etc_reset_required' ? `<button type="button" class="primary" data-stage0-reset-legacy-root ${busy ? 'disabled' : ''}>Reset Legacy Root Volume</button>` : ''}
             ${failure.kind === 'legacy_profile' ? `<button type="button" class="primary" data-stage0-reset-legacy-profile ${busy ? 'disabled' : ''}>Reset Legacy Profile</button>` : ''}
             ${failure.kind === 'cloud_auth_required' ? `<button type="button" class="primary" data-stage0-toggle-signin>Sign in to Cloud</button>` : ''}
             <button type="button" data-stage0-retry ${busy ? 'disabled' : ''}>Retry Selected</button>
@@ -1541,6 +1566,7 @@ export function installStage0BootMenu() {
     rootEl.querySelector('[data-stage0-boot-btn]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-retry]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-reset-legacy-profile]')?.addEventListener('click', () => void resetLegacyProfile());
+    rootEl.querySelector('[data-stage0-reset-legacy-root]')?.addEventListener('click', () => void resetLegacyRootVolume());
     rootEl.querySelector('[data-stage0-boot-local]')?.addEventListener('click', () => {
       if (localEntry) void bootSelected(localEntry);
     });

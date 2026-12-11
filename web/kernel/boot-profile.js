@@ -15,12 +15,55 @@ export const BOOT_PROFILE_VERSION = 1;
 const HEX96 = /^[a-f0-9]{96}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const VALID_WRITER_MODES = new Set(['fork_on_busy', 'exclusive']);
-const VALID_USERS = new Set(['user', 'root']);
+const POSIX_ACCOUNT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+// Must match `abi::homed::HOMED_RESERVED_NAMES` & `HOMED_RESERVED_PREFIXES` (`crates/abi/src/homed.rs`).
+const HOMED_RESERVED_NAMES = new Set([
+  'root',
+  'nobody',
+  'exportd',
+  'wheel',
+  'nogroup',
+  'guest',
+  'admin',
+  'administrator',
+  'system',
+  'sysadmin',
+  'operator',
+  'official',
+  'support',
+  'security',
+  'daemon',
+  'bin',
+  'sys',
+  'sync',
+  'mail',
+  'www-data',
+  'sshd',
+]);
+const HOMED_RESERVED_PREFIXES = ['root-', 'guest-', 'systemd-'];
+
+/**
+ * Returns `true` when `name` is a valid non-reserved POSIX `homed` username
+ * (`[a-z][a-z0-9_-]{0,31}`), matching `abi::homed::valid_homed_username`.
+ */
+export function isValidHomedUsername(name) {
+  if (typeof name !== 'string' || !POSIX_ACCOUNT_RE.test(name)) return false;
+  if (HOMED_RESERVED_NAMES.has(name)) return false;
+  return !HOMED_RESERVED_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
+/**
+ * Returns `true` when `name` is accepted as `BootProfile.default_user`:
+ * `'root'` (local bootstrap) or any valid non-reserved POSIX `homed` username.
+ */
+export function isValidDefaultUser(name) {
+  return name === 'root' || isValidHomedUsername(name);
+}
 
 /**
  * Returns the default standalone offline boot profile:
  * local `os-cowfs` root volume (`volume_uuid: null` until first boot mints & persists one),
- * `fork_on_busy` second-tab O(1) persistent fork mode, and zero-friction local `user`.
+ * `fork_on_busy` second-tab O(1) persistent fork mode, and passwordless local `root` bootstrap.
  */
 export function defaultBootProfile() {
   return {
@@ -31,7 +74,7 @@ export function defaultBootProfile() {
         writer_mode: 'fork_on_busy',
       },
     },
-    default_user: 'user',
+    default_user: 'root',
     generation: null,
     recovery: false,
   };
@@ -134,8 +177,8 @@ export function validateBootProfile(input) {
     throw new Error('Unknown boot profile root kind.');
   }
 
-  const defaultUser = input.default_user ?? 'user';
-  if (typeof defaultUser !== 'string' || !VALID_USERS.has(defaultUser)) {
+  const defaultUser = input.default_user ?? 'root';
+  if (!isValidDefaultUser(defaultUser)) {
     throw new Error(`Invalid default_user: ${defaultUser}`);
   }
   const generation = input.generation ?? null;

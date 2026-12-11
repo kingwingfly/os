@@ -228,7 +228,7 @@ async function main() {
     "--",
     "/bin/sh",
     "-c",
-    "mkdir -p /home/user && printf 'podman-offline-persist\\n' > /home/user/podman.txt && chown 1000:1000 /home/user/podman.txt && cat /home/user/podman.txt",
+    "mkdir -p /home/podman-test && printf 'podman-offline-persist\\n' > /home/podman-test/podman.txt && cat /home/podman-test/podman.txt",
   ]);
   assert.equal(writeOut.trim(), "podman-offline-persist");
 
@@ -263,7 +263,7 @@ async function main() {
     "--",
     "/bin/sh",
     "-c",
-    "cat /home/user/podman.txt && printf 'podman-survived-sigkill\\n' > /home/user/sigkill.txt",
+    "cat /home/podman-test/podman.txt && printf 'podman-survived-sigkill\\n' > /home/podman-test/sigkill.txt",
   ]);
   assert.equal(writeCrash.trim(), "podman-offline-persist");
   // Wait for Contract §2.15 5s dirty-commit deadline to advance root_epoch durably before SIGKILL.
@@ -308,7 +308,7 @@ async function main() {
       "--state",
       "/state",
       "--uid",
-      "1000",
+      "0",
       "--label",
       "nat06-remote",
       "--json",
@@ -327,13 +327,13 @@ async function main() {
       "--",
       "/bin/sh",
       "-c",
-      "id -u && cat /home/user/podman.txt && cat /home/user/sigkill.txt",
+      "id -u && cat /home/podman-test/podman.txt && cat /home/podman-test/sigkill.txt",
     ],
     { encoding: "utf8" },
   );
   assert.equal(
     wsOut.trim().split("\n").join("|"),
-    "1000|podman-offline-persist|podman-survived-sigkill",
+    "0|podman-offline-persist|podman-survived-sigkill",
   );
 
   // Remote exec over raw TCP JSON-lines (`tcp://`) from the HOST into the container.

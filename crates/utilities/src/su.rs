@@ -119,8 +119,8 @@ impl SuBackend for OsSuBackend {
     }
 
     fn read_passwd(&mut self) -> Result<String, abi::Error> {
-        std::fs::read_to_string("/etc/passwd")
-            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))
+        crate::read_merged_passwd()
+            .map_err(|e| abi::Error::because(os_posix::errno_of(&e).unwrap_or(Errno::EIO), e.to_string()))
     }
 
     fn prompt_password(&mut self, prompt: &str) -> Result<String, String> {
@@ -149,21 +149,35 @@ fn find_passwd_user(passwd: &str, name: &str) -> Option<LocalPasswdRecord> {
         .find(|u| u.name == name)
 }
 
-fn restricted_shell(shell: &str) -> bool {
+fn restricted_shell_from(shell: &str, etc_shells: Option<&str>) -> bool {
     if matches!(
         Path::new(shell).file_name().and_then(|s| s.to_str()),
         Some("nologin" | "false" | "rbash" | "rksh" | "rzsh" | "rsh")
     ) {
         return true;
     }
-    match std::fs::read_to_string("/etc/shells") {
-        Ok(shells) => !shells
+    match etc_shells {
+        Some(shells) => !shells
             .lines()
             .any(|line| line.split('#').next().unwrap_or("").trim() == shell),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => !matches!(
+        None => !matches!(
             shell,
-            "/bin/sh" | "/usr/bin/sh" | "/bin/dash" | "/usr/bin/dash"
+            "/bin/sh"
+                | "/usr/bin/sh"
+                | "/bin/dash"
+                | "/usr/bin/dash"
+                | "/bin/osh"
+                | "/usr/bin/osh"
+                | "/bin/bash"
+                | "/usr/bin/bash"
         ),
+    }
+}
+
+fn restricted_shell(shell: &str) -> bool {
+    match std::fs::read_to_string("/etc/shells") {
+        Ok(shells) => restricted_shell_from(shell, Some(&shells)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => restricted_shell_from(shell, None),
         Err(_) => true,
     }
 }
@@ -221,7 +235,7 @@ pub fn run_with(
             return (
                 None,
                 Some(format!(
-                    "su: {err} (root has no password by default; use 'sudo -i' or run 'sudo passwd root')"
+                    "su: {err} (root has no password on an immutable root; use 'sudo sh' or 'sudo <command>')"
                 )),
                 1,
             );
@@ -445,5 +459,39 @@ mod tests {
         assert_eq!(run_with(&s(&["ghost"]), &mut mock).2, 1);
         assert_eq!(run_with(&s(&["--bogus"]), &mut mock).2, 2);
         assert_eq!(run_with(&s(&["-c"]), &mut mock).2, 2);
+    }
+
+    #[test]
+    fn r2_m32_allowlisted_homed_shells_and_root_hint() {
+        let root_template_shells =
+            "/bin/sh\n/usr/bin/sh\n/bin/dash\n/usr/bin/dash\n/bin/osh\n/usr/bin/osh\n/bin/bash\n/usr/bin/bash\n";
+        for shell in [
+            "/bin/sh",
+            "/usr/bin/sh",
+            "/bin/dash",
+            "/usr/bin/dash",
+            "/bin/osh",
+            "/usr/bin/osh",
+            "/bin/bash",
+            "/usr/bin/bash",
+        ] {
+            assert!(!restricted_shell_from(shell, Some(root_template_shells)));
+            assert!(!restricted_shell_from(shell, None));
+        }
+        assert!(restricted_shell_from("/sbin/nologin", Some(root_template_shells)));
+
+        let mut mock = MockSu {
+            uid: 60001,
+            passwd: "root:x:0:0:root:/root:/bin/sh\n".into(),
+            prompted_password: Some("wrong".into()),
+            login_err: Some(Errno::EACCES),
+            steps: Vec::new(),
+            env: Vec::new(),
+        };
+        let (_, err, code) = run_with(&s(&["root"]), &mut mock);
+        assert_eq!(code, 1);
+        let msg = err.unwrap();
+        assert!(msg.contains("sudo sh"), "msg={msg}");
+        assert!(!msg.contains("sudo -i") && !msg.contains("passwd root"), "msg={msg}");
     }
 }

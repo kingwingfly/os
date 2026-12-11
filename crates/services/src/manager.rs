@@ -201,8 +201,16 @@ impl ServiceManager {
         &self.graph
     }
 
+    /// True iff `multi-user.target` AND every currently desired `Required` unit have reached
+    /// `Active` and remain live `Active` right now (`R5-M18`), and shutdown is not in progress.
     pub fn is_boot_healthy(&self) -> bool {
         self.boot_healthy_marked
+            && self.shutdown_mode == ShutdownMode::None
+            && self
+                .units
+                .get("multi-user.target")
+                .is_some_and(|rt| rt.state == UnitState::Active)
+            && self.all_desired_required_units_active()
     }
 
     pub fn is_shutdown_complete(&self) -> bool {

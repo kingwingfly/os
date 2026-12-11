@@ -11,6 +11,7 @@ pub mod inode;
 pub mod permissions;
 pub mod shell;
 pub mod text;
+pub mod userdb;
 pub mod xattr;
 
 pub use os_sha256 as sha256;

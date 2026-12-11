@@ -1196,8 +1196,9 @@ async fn pump_port(
                         .ok()
                         .and_then(|s| serde_json::from_str::<OsfsFrame>(&String::from(s)).ok())
                         .and_then(|f| encode_frame(&f).ok());
+                    let qlen = queue.borrow().len();
                     if let Some(bytes) = parsed
-                        && bytes.len() <= QUEUE_LIMIT - queue.borrow().len()
+                        && bytes.len() <= QUEUE_LIMIT - qlen
                     {
                         queue.borrow_mut().extend(bytes);
                     } else {
@@ -1253,8 +1254,9 @@ async fn pump_port(
             }
             // An ordered close can follow acknowledged writes in the same
             // turn. Deliver all received bytes before reporting transport loss.
+            let queue_empty = queue.borrow().is_empty();
             if let Some(errno) = terminal.get()
-                && queue.borrow().is_empty()
+                && queue_empty
             {
                 // EOF preserves a truncated final frame on an interrupted
                 // stream so its receiver can classify each outstanding call.

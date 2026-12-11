@@ -569,7 +569,7 @@
     if (sidebarStatus) {
       sidebarStatus.textContent = signedIn
         ? `Cloud: ${cloud.cloud_user || 'Connected'}`
-        : `Local: ${local.username || 'user'} · Offline`;
+        : `Local: ${local.username || 'root'} · Offline`;
       sidebarStatus.classList.toggle('online', signedIn);
     }
 
@@ -665,8 +665,8 @@
     const localSummary = root.querySelector('[data-local-summary]');
     if (localSummary) {
       const rows = [
-        ['Account', `${local.username || 'user'} (uid=${local.uid ?? 1000}, gid=${local.gid ?? 1000})`],
-        ['Home', local.home || '/home/user'],
+        ['Account', `${local.username || 'root'} (uid=${local.uid ?? 0}, gid=${local.gid ?? 0})`],
+        ['Home', local.home || '/root'],
       ];
       if (local.root_volume_uuid) {
         rows.push(['Root volume', shortUuid(local.root_volume_uuid), local.root_volume_uuid]);
@@ -677,8 +677,8 @@
     const systemDetails = root.querySelector('[data-system-details]');
     if (systemDetails) {
       renderMeta(systemDetails, [
-        ['Local account', `${local.username || 'user'} (uid=${local.uid ?? 1000}, gid=${local.gid ?? 1000})`],
-        ['Home directory', local.home || '/home/user'],
+        ['Local account', `${local.username || 'root'} (uid=${local.uid ?? 0}, gid=${local.gid ?? 0})`],
+        ['Home directory', local.home || '/root'],
         ['Local sudo', local.can_sudo ? 'Enabled (wheel)' : 'Standard user'],
         ['Root filesystem', local.root_fstype || 'cowfs'],
         ['Root volume UUID', local.root_volume_uuid || '—'],

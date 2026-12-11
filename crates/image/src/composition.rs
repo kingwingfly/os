@@ -1,5 +1,6 @@
 use crate::{
-    Entry, Error, Image, Kind, Node, Release, Result, parent, protected, require, valid_path,
+    Entry, Error, Image, Kind, Node, Release, Result, below, is_protected_ancestor, parent,
+    protected, require, valid_path,
 };
 use std::collections::BTreeMap;
 
@@ -171,8 +172,17 @@ impl Composition {
             for entry in &image.entries {
                 if matches!(entry.node, Node::Symlink { .. }) {
                     let physical = composition.resolve(&entry.path)?;
+                    let target_is_dir = composition
+                        .entries
+                        .get(&physical)
+                        .is_some_and(|e| matches!(e.node, Node::Directory));
                     require(
-                        !protected(&physical) && image.allows(&physical, false),
+                        physical != "/"
+                            && !protected(&physical)
+                            && image.allows(&physical, target_is_dir)
+                            && (image.kind != Kind::Base || !below(&physical, "/etc"))
+                            && (!matches!(image.kind, Kind::Sysext | Kind::Confext)
+                                || !is_protected_ancestor(&physical)),
                         "image symlink escapes its roots",
                     )?;
                 }

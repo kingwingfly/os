@@ -9221,6 +9221,7 @@ pub(super) mod tests {
             min_delegation_revocation_seq: 7,
             revoked_delegations: BTreeSet::new(),
             delegations: Vec::new(),
+            homed_keys: BTreeMap::new(),
         };
         img_trust
             .root_mldsa_keys

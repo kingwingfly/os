@@ -2077,3 +2077,695 @@ fn release_initramfs_descriptor_sha384_and_binding_fail_closed() {
         .is_err()
     );
 }
+
+#[test]
+fn phase4_protected_paths_whiteouts_opaque_dirs_and_symlinks() {
+    // Extended protected() covers OS-release, initrd-release, trust stores, homed-keys, and identity files.
+    for p in [
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/etc/sudoers.d/wheel",
+        "/etc/os-trust",
+        "/etc/os-trust/publisher-pins.json",
+        "/etc/os/homed-keys",
+        "/etc/os/homed-keys/local.json",
+        "/etc/os-release",
+        "/usr/lib/os-release",
+        "/etc/initrd-release",
+        "/usr/lib/initrd-release",
+    ] {
+        assert!(protected(p), "expected protected: {p}");
+    }
+    assert!(!protected("/etc/motd"));
+    assert!(!protected("/etc/fstab"));
+    assert!(!protected("/etc/crypttab"));
+    assert!(!protected("/etc/os-release.bak"));
+    assert!(!protected("/usr/lib/extension-release.d/extension-release.demo"));
+
+    // Kind::Base is the signed immutable OS `/usr` image: baked file `/usr/lib/os-release`
+    // is permitted, while `/etc/*`, `/usr/lib/initrd-release`, whiteouts, opaque markers,
+    // non-dir protected ancestors, and symlinks targeting protected paths are strictly rejected.
+    let base_img = image(Kind::Base, vec![]);
+    assert!(base_img.allows("/usr/lib/os-release", false));
+    assert!(!base_img.allows("/usr/lib/os-release", true));
+    for p in [
+        "/usr/lib/initrd-release",
+        "/etc/os-release",
+        "/etc/initrd-release",
+        "/etc/os-trust",
+        "/etc/os/homed-keys",
+        "/etc/passwd",
+        "/usr/lib/.wh.os-release",
+        "/usr/lib/.wh.initrd-release",
+        "/usr/lib/.wh..wh..opq",
+        "/usr/.wh.lib",
+        "/usr/.wh..wh..opq",
+        "/usr/share/.wh.old",
+        "/usr/lib",
+        "/usr",
+    ] {
+        assert!(!base_img.allows(p, false), "Base must reject {p}");
+    }
+    assert!(base_img.allows("/usr/lib", true));
+    assert!(base_img.allows("/usr/bin/echo", false));
+    assert!(base_img.allows("/etc", true));
+    assert!(
+        image(
+            Kind::Base,
+            vec![dir("/"), dir("/usr"), dir("/usr/lib"), file("/usr/lib/os-release")],
+        )
+        .validate()
+        .is_ok()
+    );
+    // Base must reject symlinks at `/usr/lib/os-release` or targeting protected/out-of-root paths.
+    for bad_base in [
+        vec![dir("/"), dir("/usr"), dir("/usr/lib"), link("/usr/lib/os-release", "/usr/bin/echo")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/leak", "/etc/os-release")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/leak", "../lib/os-release")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/esc", "../../../etc/os-trust")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/root", "../..")],
+        vec![dir("/"), dir("/usr"), dir("/usr/bin"), link("/usr/bin/etc-alias", "/etc")],
+        vec![dir("/"), dir("/usr"), file("/usr/lib")],
+        vec![dir("/"), dir("/usr"), dir("/usr/lib"), file("/usr/lib/.wh.os-release")],
+        vec![dir("/"), dir("/usr"), dir("/usr/lib"), file("/usr/lib/.wh..wh..opq")],
+    ] {
+        assert!(
+            image(Kind::Base, bad_base).validate().is_err(),
+            "Base must reject B12 violation"
+        );
+    }
+    // Standard usr-merge symlinks in Base (`/lib -> usr/lib`, `/lib64 -> usr/lib`, `/usr/lib64 -> lib`) remain valid!
+    let usr_merge_base = image(
+        Kind::Base,
+        vec![
+            dir("/"),
+            link("/bin", "usr/bin"),
+            link("/lib", "usr/lib"),
+            link("/lib64", "usr/lib"),
+            dir("/usr"),
+            dir("/usr/bin"),
+            file("/usr/bin/echo"),
+            dir("/usr/lib"),
+            file("/usr/lib/os-release"),
+            link("/usr/lib64", "lib"),
+        ],
+    );
+    assert!(usr_merge_base.validate().is_ok());
+    assert!(Composition::new(&usr_merge_base, &[]).is_ok());
+
+    let sysext_img = image(Kind::Sysext, vec![]);
+    assert!(!sysext_img.allows("/usr/lib/os-release", false));
+    assert!(!sysext_img.allows("/usr/lib/initrd-release", false));
+    assert!(!sysext_img.allows("/usr/lib/.wh.os-release", false));
+    assert!(!sysext_img.allows("/usr/lib/.wh..wh..opq", false));
+    assert!(!sysext_img.allows("/usr/.wh.lib", false));
+    assert!(!sysext_img.allows("/usr/lib", false)); // non-dir replacing protected ancestor
+    assert!(sysext_img.allows("/usr/lib", true));
+    assert!(sysext_img.allows("/usr/bin/tool", false));
+    assert!(sysext_img.allows("/opt/app/bin", false));
+    assert!(sysext_img.allows("/usr/share/doc/.wh.old", false));
+
+    let confext_img = image(Kind::Confext, vec![]);
+    for p in [
+        "/etc/os-release",
+        "/etc/initrd-release",
+        "/etc/os-trust",
+        "/etc/os-trust/pins.json",
+        "/etc/os/homed-keys",
+        "/etc/os/homed-keys/k.json",
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/group",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d/x",
+        "/etc/.wh.os-release",
+        "/etc/.wh.initrd-release",
+        "/etc/.wh.passwd",
+        "/etc/.wh.os-trust",
+        "/etc/.wh.os",
+        "/etc/os/.wh.homed-keys",
+        "/etc/.wh..wh..opq",
+        "/etc/os/.wh..wh..opq",
+        "/etc/conf.d/.wh..wh.plnk",
+        "/etc/.wh.foo/bar",
+        "/etc/.wh.",
+        "/etc/.wh..",
+        "/etc/.wh...",
+        "/etc/.wh..wh.nested",
+        "/usr/bin/x",
+    ] {
+        assert!(!confext_img.allows(p, false), "Confext must reject {p}");
+        assert!(
+            is_forbidden_extension_path(p, DdiKind::Confext),
+            "is_forbidden_extension_path must reject {p}"
+        );
+    }
+    assert!(!confext_img.allows("/etc/os", false));
+    assert!(confext_img.allows("/etc/os", true));
+    assert!(confext_img.allows("/etc/conf.d/app.conf", false));
+    assert!(confext_img.allows("/etc/conf.d/.wh.legacy.conf", false));
+    assert!(confext_img.allows("/etc/conf.d/.wh..wh..opq", false));
+    assert!(is_forbidden_extension_path("/etc/motd", DdiKind::Rootfs));
+
+    // Opaque directory checks (for trusted.overlay.opaque xattr on dirs).
+    assert!(is_forbidden_extension_opaque_dir("/etc", DdiKind::Confext));
+    assert!(is_forbidden_extension_opaque_dir("/etc/os", DdiKind::Confext));
+    assert!(is_forbidden_extension_opaque_dir("/usr", DdiKind::Sysext));
+    assert!(is_forbidden_extension_opaque_dir("/usr/lib", DdiKind::Sysext));
+    assert!(!is_forbidden_extension_opaque_dir("/etc/conf.d", DdiKind::Confext));
+    assert!(!is_forbidden_extension_opaque_dir("/usr/share/demo", DdiKind::Sysext));
+
+    // Symlink checks: targeting protected paths, escaping roots, or replacing ancestors forbidden.
+    for (link_path, target, class) in [
+        ("/etc/alias", "/etc/os-release", DdiKind::Confext),
+        ("/etc/alias", "os-release", DdiKind::Confext),
+        ("/etc/sub/alias", "../passwd", DdiKind::Confext),
+        ("/etc/sub/alias", "../../usr/lib/os-release", DdiKind::Confext),
+        ("/etc/alias", "/etc/os/homed-keys/local.json", DdiKind::Confext),
+        ("/etc/alias", "/var/evil", DdiKind::Confext),
+        ("/etc/alias", "../../../etc/shadow", DdiKind::Confext),
+        ("/etc/os", "/etc/fake-os", DdiKind::Confext),
+        ("/usr/lib", "/usr/fake-lib", DdiKind::Sysext),
+        ("/usr/lib/alias", "os-release", DdiKind::Sysext),
+        ("/usr/bin/alias", "/etc/os-release", DdiKind::Sysext),
+        // H8: symlinks resolving to `/` or protected ancestor directories (`/etc`, `/etc/os`, `/usr`, `/usr/lib`).
+        ("/etc/root", "/", DdiKind::Confext),
+        ("/etc/root", "..", DdiKind::Confext),
+        ("/etc/root-etc", "/etc", DdiKind::Confext),
+        ("/etc/sub/up", "..", DdiKind::Confext),
+        ("/etc/os-alias", "/etc/os", DdiKind::Confext),
+        ("/etc/sub/os-alias", "../os", DdiKind::Confext),
+        ("/etc/out-and-back", "/var/../etc/ok", DdiKind::Confext),
+        ("/usr/bin/root", "/", DdiKind::Sysext),
+        ("/usr/bin/root", "../..", DdiKind::Sysext),
+        ("/usr/bin/up", "..", DdiKind::Sysext),
+        ("/usr/lib-alias", "/usr/lib", DdiKind::Sysext),
+        ("/usr/bin/lib-alias", "../lib", DdiKind::Sysext),
+        ("/usr/out-and-back", "/var/../usr/bin/x", DdiKind::Sysext),
+        ("/etc/wh-link", "/etc/conf.d/.wh.foo", DdiKind::Confext),
+    ] {
+        assert!(
+            is_forbidden_extension_symlink(link_path, target, class),
+            "expected forbidden symlink {link_path} -> {target} ({class})"
+        );
+    }
+    assert!(!is_forbidden_extension_symlink(
+        "/etc/conf.d/cur",
+        "v2.conf",
+        DdiKind::Confext
+    ));
+    assert!(!is_forbidden_extension_symlink(
+        "/usr/bin/tool",
+        "../lib/tool/main",
+        DdiKind::Sysext
+    ));
+    assert!(
+        image(Kind::Confext, vec![link("/etc/x", "/etc/os-release")])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        image(Kind::Sysext, vec![link("/usr/lib/x", "os-release")])
+            .validate()
+            .is_err()
+    );
+    assert!(is_forbidden_extension_entry(
+        "/etc/os",
+        DdiKind::Confext,
+        false,
+        None,
+        false
+    ));
+    assert!(is_forbidden_extension_entry(
+        "/etc",
+        DdiKind::Confext,
+        true,
+        None,
+        true
+    ));
+    assert!(!is_forbidden_extension_entry(
+        "/etc/conf.d",
+        DdiKind::Confext,
+        true,
+        None,
+        true
+    ));
+
+    // RootTemplate may still bake /etc/os-release, /etc/passwd, and /etc/os/homed-keys (not /etc/os-trust).
+    let rt_img = image(Kind::RootTemplate, vec![]);
+    assert!(rt_img.allows("/etc/os-release", false));
+    assert!(rt_img.allows("/etc/passwd", false));
+    assert!(rt_img.allows("/etc/os/homed-keys/host.json", false));
+    assert!(!rt_img.allows("/etc/os-trust", false));
+
+    // R2-H14: multi-hop symlink chain audit rejects physical escapes, protected targets, and loops.
+    // 1. Shallower intermediate link allows relative `..` chain to escape `/etc` into `/var`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [
+                ("/etc/a/b/c/l1", "/etc/x"),
+                ("/etc/a/b/c/l2", "l1/../../var/evil"),
+            ]
+        )
+        .is_err()
+    );
+    // 2. Intermediate link into `/etc/os/sub` + `..` reaches protected `/etc/os/homed-keys`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [
+                ("/etc/l1", "/etc/os/sub"),
+                ("/etc/l2", "/etc/l1/../homed-keys"),
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [
+                ("/etc/l1", "/etc/os/sub"),
+                ("/etc/l2", "l1/../homed-keys/local.json"),
+            ]
+        )
+        .is_err()
+    );
+    // 3. Intermediate link resolves to protected ancestor `/etc/os`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [("/etc/l1", "/etc/os/sub"), ("/etc/l2", "/etc/l1/..")]
+        )
+        .is_err()
+    );
+    // 4. Sysext multi-hop chain resolving to `/usr/lib/os-release`.
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Sysext,
+            [
+                ("/usr/a/l1", "/usr/lib/sub"),
+                ("/usr/a/l2", "l1/../os-release"),
+            ]
+        )
+        .is_err()
+    );
+    // 5. Symlink loop rejected via hop limit (> 40).
+    assert!(
+        os_image::audit_extension_tree_symlinks(
+            DdiKind::Confext,
+            [("/etc/a", "b"), ("/etc/b", "a")]
+        )
+        .is_err()
+    );
+    // 6. Image::validate also rejects multi-hop symlink escapes directly.
+    assert!(
+        image(
+            Kind::Confext,
+            vec![
+                link("/etc/l1", "/etc/os/sub"),
+                link("/etc/l2", "/etc/l1/../homed-keys"),
+            ]
+        )
+        .validate()
+        .is_err()
+    );
+    // 7. Legitimate multi-hop chain strictly within extension roots succeeds.
+    os_image::audit_extension_tree_symlinks(
+        DdiKind::Confext,
+        [
+            ("/etc/conf.d/cur", "next"),
+            ("/etc/conf.d/next", "/etc/conf.d/v2.conf"),
+        ],
+    )
+    .unwrap();
+    os_image::audit_extension_tree_symlinks(
+        DdiKind::Sysext,
+        [
+            ("/usr/bin/alias1", "alias2"),
+            ("/usr/bin/alias2", "../lib/tool/main"),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn phase4_trust_homed_keys_and_publisher_pin_verify_only() {
+    // Empty homed_keys is omitted from serialized JSON and defaults empty on older bundles.
+    let mut trust = Trust::default();
+    let val = serde_json::to_value(&trust).unwrap();
+    assert!(val.get("homed_keys").is_none());
+    let roundtrip: Trust = serde_json::from_value(val).unwrap();
+    assert!(roundtrip.homed_keys.is_empty());
+
+    let fake_pk = vec![0x5Au8; ML_DSA_87_PUBLIC_KEY_LEN];
+    let kid = trust.add_homed_key(&fake_pk).unwrap();
+    trust.validate().unwrap();
+    let raw = serde_json::to_vec(&trust).unwrap();
+    let parsed = Trust::parse(&raw).unwrap();
+    assert_eq!(parsed.homed_keys.len(), 1);
+    assert!(parsed.homed_keys.contains_key(&kid));
+
+    // Mismatched algorithm / key id in homed_keys fails Trust::validate().
+    let mut bad_trust = trust.clone();
+    bad_trust.homed_keys.get_mut(&kid).unwrap().alg = ALG_SLH_DSA_SHA2_256S.into();
+    assert!(bad_trust.validate().is_err());
+
+    // PublisherPin structure validation (strictly verify-only, works under --no-default-features).
+    let pin = PublisherPin {
+        key_id: "pubk:local-admin".into(),
+        mldsa_87_pk_b64: b64url_encode(&vec![0x11u8; ML_DSA_87_PUBLIC_KEY_LEN]),
+        slh_dsa_sha2_256s_pk_b64: b64url_encode(&[0x22u8; SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN]),
+        scope: CatalogScope::Private,
+        publisher: "admin-local".into(),
+        revoked: false,
+    };
+    let pins_json = serde_json::to_vec(&vec![pin.clone()]).unwrap();
+    assert_eq!(PublisherPin::parse_list(&pins_json).unwrap(), vec![pin.clone()]);
+
+    // official_public is forbidden on PublisherPin (must use cold-root delegation).
+    let mut bad_scope = pin.clone();
+    bad_scope.scope = CatalogScope::OfficialPublic;
+    assert!(bad_scope.validate_and_decode().is_err());
+
+    // Bad base64 length rejected.
+    let mut bad_len = pin;
+    bad_len.slh_dsa_sha2_256s_pk_b64 = b64url_encode(&[0u8; 32]);
+    assert!(bad_len.validate_and_decode().is_err());
+
+    // vpick version characters (~ and ^) accepted inside valid_catalog_version (not leading).
+    assert!(valid_catalog_version("1.0~rc1"));
+    assert!(valid_catalog_version("1.0^git20261209"));
+    assert!(!valid_catalog_version("~1.0"));
+    assert!(!valid_catalog_version("^1.0"));
+    assert!(!valid_catalog_version(".1.0"));
+    assert!(!valid_catalog_version("1..0"));
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn phase4_verify_local_extension_manifest_v4_end_to_end() {
+    let root_ml = [0x81u8; 32];
+    let root_slh = test_slh_key(0x82);
+    let del_ml = [0x83u8; 32];
+    let del_slh = test_slh_key(0x84);
+    let priv_ml = [0x85u8; 32];
+    let priv_slh = test_slh_key(0x86);
+    let alt_ml = [0x87u8; 32];
+    let alt_slh = test_slh_key(0x88);
+
+    let del_ml_pk = mldsa87_public_key_from_seed(&del_ml);
+    let del_slh_pk = slh_dsa_public_key_from_secret(&del_slh).unwrap();
+    let priv_ml_pk = mldsa87_public_key_from_seed(&priv_ml);
+    let priv_slh_pk = slh_dsa_public_key_from_secret(&priv_slh).unwrap();
+    let alt_ml_pk = mldsa87_public_key_from_seed(&alt_ml);
+    let alt_slh_pk = slh_dsa_public_key_from_secret(&alt_slh).unwrap();
+
+    let mut trust = Trust::default();
+    trust
+        .add_root_mldsa_key(&mldsa87_public_key_from_seed(&root_ml))
+        .unwrap();
+    trust
+        .add_root_slh_key(&slh_dsa_public_key_from_secret(&root_slh).unwrap())
+        .unwrap();
+
+    // 1. Private confext verified via PublisherPin (including vpick pre-release version `1.0~rc1`).
+    let root_digest = digest(b"confext-cowpack-root");
+    let priv_manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: "local-admin".into(),
+        scope: CatalogScope::Private,
+        kind: DdiKind::Confext,
+        slug: "netcfg".into(),
+        version: "1.0~rc1".into(),
+        publisher_key_id: "pubk:local-1".into(),
+        key_epoch: 1,
+        root_digest_sha384: root_digest.clone(),
+        encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+        oci_ref: None,
+        volume_id: None,
+        tenant: None,
+        description: Some("Local network confext".into()),
+        architecture: Some("wasm32".into()),
+        size_bytes: Some(4096),
+        created_at: Some(1_500),
+    };
+    let priv_manifest_bytes = serde_json::to_vec(&priv_manifest).unwrap();
+    let priv_sig = sign_catalog_ddi_v4(&priv_manifest_bytes, &priv_ml, &priv_slh).unwrap();
+    let priv_sig_bytes = serde_json::to_vec(&priv_sig).unwrap();
+
+    let priv_pin = PublisherPin {
+        key_id: "pubk:local-1".into(),
+        mldsa_87_pk_b64: b64url_encode(&priv_ml_pk),
+        slh_dsa_sha2_256s_pk_b64: b64url_encode(&priv_slh_pk),
+        scope: CatalogScope::Private,
+        publisher: "local-admin".into(),
+        revoked: false,
+    };
+    let (verified, dsa_kid, slh_kid) = verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "netcfg",
+        &root_digest,
+        &trust,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(verified, priv_manifest);
+    assert_eq!(dsa_kid, key_id_hex(ALG_ML_DSA_87, &priv_ml_pk));
+    assert_eq!(slh_kid, key_id_hex(ALG_SLH_DSA_SHA2_256S, &priv_slh_pk));
+
+    // Wrong kind, slug, root digest, or non-extension kind fail closed.
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Sysext,
+        "netcfg",
+        &root_digest,
+        &trust,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "other",
+        &root_digest,
+        &trust,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "netcfg",
+        &digest(b"tampered-root"),
+        &trust,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Home,
+        "netcfg",
+        &root_digest,
+        &trust,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+
+    // Revoked pin MUST reject even if duplicated alongside an unrevoked entry.
+    let mut revoked_pin = priv_pin.clone();
+    revoked_pin.revoked = true;
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "netcfg",
+        &root_digest,
+        &trust,
+        None,
+        &[priv_pin.clone(), revoked_pin],
+        1_500,
+    )
+    .is_err());
+
+    // Revocation inside Trust.revoked MUST also reject pinned private extensions.
+    let mut trust_revoked = trust.clone();
+    trust_revoked.revoked.insert(dsa_kid);
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "netcfg",
+        &root_digest,
+        &trust_revoked,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+
+    // Never mix ML-DSA key from pin A with SLH-DSA key from pin B.
+    let split_a = PublisherPin {
+        key_id: "pubk:local-1".into(),
+        mldsa_87_pk_b64: b64url_encode(&priv_ml_pk),
+        slh_dsa_sha2_256s_pk_b64: b64url_encode(&alt_slh_pk),
+        scope: CatalogScope::Private,
+        publisher: "local-admin".into(),
+        revoked: false,
+    };
+    let split_b = PublisherPin {
+        key_id: "pubk:local-1".into(),
+        mldsa_87_pk_b64: b64url_encode(&alt_ml_pk),
+        slh_dsa_sha2_256s_pk_b64: b64url_encode(&priv_slh_pk),
+        scope: CatalogScope::Private,
+        publisher: "local-admin".into(),
+        revoked: false,
+    };
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "netcfg",
+        &root_digest,
+        &trust,
+        None,
+        &[split_a, split_b],
+        1_500,
+    )
+    .is_err());
+
+    // Legacy single-signature payload rejected.
+    let legacy_sig = serde_json::to_vec(&priv_sig.mldsa).unwrap();
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &legacy_sig,
+        DdiKind::Confext,
+        "netcfg",
+        &root_digest,
+        &trust,
+        None,
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+
+    // 2. OfficialPublic sysext verified via sibling AND embedded ColdRootDelegationV4.
+    let delegation = ColdRootDelegationV4 {
+        version: DELEGATION_VERSION,
+        delegation_id: "del-ext-1".into(),
+        scope: "official_public".into(),
+        publisher: "root".into(),
+        publisher_key_id: "pubk:root-ext".into(),
+        key_epoch: 1,
+        ml_dsa_87_pk_b64: b64url_encode(&del_ml_pk),
+        dsa_kid_hex: key_id_hex(ALG_ML_DSA_87, &del_ml_pk),
+        slh_dsa_sha2_256s_pk_b64: b64url_encode(&del_slh_pk),
+        slh_kid_hex: key_id_hex(ALG_SLH_DSA_SHA2_256S, &del_slh_pk),
+        not_before: 1_000,
+        expires_at: 2_000,
+        revocation_seq: 1,
+    };
+    let signed_del = sign_cold_root_delegation_v4(delegation, &root_ml, &root_slh).unwrap();
+    let del_bytes = serde_json::to_vec(&signed_del).unwrap();
+
+    // Private manifest must reject unexpected delegation_json.
+    assert!(verify_local_extension_manifest_v4(
+        &priv_manifest_bytes,
+        &priv_sig_bytes,
+        DdiKind::Confext,
+        "netcfg",
+        &root_digest,
+        &trust,
+        Some(&del_bytes),
+        std::slice::from_ref(&priv_pin),
+        1_500,
+    )
+    .is_err());
+
+    let off_root = digest(b"sysext-official-root");
+    let off_manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: "root".into(),
+        scope: CatalogScope::OfficialPublic,
+        kind: DdiKind::Sysext,
+        slug: "devtools".into(),
+        version: "2.0^git1".into(),
+        publisher_key_id: "pubk:root-ext".into(),
+        key_epoch: 1,
+        root_digest_sha384: off_root.clone(),
+        encryption_mode: Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into()),
+        oci_ref: None,
+        volume_id: None,
+        tenant: None,
+        description: None,
+        architecture: Some("wasm32".into()),
+        size_bytes: None,
+        created_at: None,
+    };
+    let off_manifest_bytes = serde_json::to_vec(&off_manifest).unwrap();
+    let off_sig = sign_catalog_ddi_v4(&off_manifest_bytes, &del_ml, &del_slh).unwrap();
+    let off_sig_bytes = serde_json::to_vec(&off_sig).unwrap();
+
+    // Sibling delegation succeeds inside window, fails after expiry.
+    verify_local_extension_manifest_v4(
+        &off_manifest_bytes,
+        &off_sig_bytes,
+        DdiKind::Sysext,
+        "devtools",
+        &off_root,
+        &trust,
+        Some(&del_bytes),
+        &[],
+        1_500,
+    )
+    .unwrap();
+    assert!(verify_local_extension_manifest_v4(
+        &off_manifest_bytes,
+        &off_sig_bytes,
+        DdiKind::Sysext,
+        "devtools",
+        &off_root,
+        &trust,
+        Some(&del_bytes),
+        &[],
+        2_000,
+    )
+    .is_err());
+
+    // Embedded delegation succeeds without sibling file.
+    let mut trust_embedded = trust;
+    trust_embedded.delegations.push(signed_del);
+    verify_local_extension_manifest_v4(
+        &off_manifest_bytes,
+        &off_sig_bytes,
+        DdiKind::Sysext,
+        "devtools",
+        &off_root,
+        &trust_embedded,
+        None,
+        &[],
+        1_500,
+    )
+    .unwrap();
+}

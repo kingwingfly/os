@@ -159,6 +159,15 @@ test -f /etc/passwd
 test -f /etc/group
 test -f /etc/shadow
 test -f /etc/sudoers
+grep -q 'VERSION_ID=\"3\"' /etc/os-release
+if grep -q '^user:' /etc/passwd; then
+  echo 'UNEXPECTED_LEGACY_USER'
+  exit 1
+fi
+if echo bad > /etc/ro-check 2>/dev/null; then
+  echo 'ETC_NOT_RO'
+  exit 1
+fi
 stat -c '%a %n' /etc/shadow /etc/sudoers
 ",
     );
@@ -214,7 +223,7 @@ stat -c '%a %n' /etc/shadow /etc/sudoers
 fn nat02_clean_restart_and_sigkill_crash_recovery() {
     let state = TempDir::new("nat02-state");
 
-    // Phase 1: Initial boot, write user + system files, clean shutdown.
+    // Phase 1: Initial boot, assert RO `/etc`, write persistent `/home` + `/var` files, clean shutdown.
     let vol_uuid = {
         let host = boot_host(state.path(), false);
         let vol = host
@@ -225,10 +234,13 @@ fn nat02_clean_restart_and_sigkill_crash_recovery() {
             &host,
             0,
             "set -e
-mkdir -p /home/user
-printf 'persisted-across-clean-restart\\n' > /home/user/clean.txt
-chown 1000:1000 /home/user/clean.txt
-printf 'native-host-config=1\\n' > /etc/native-test.conf
+if printf 'should-fail\\n' > /etc/native-test.conf 2>/dev/null; then
+  echo 'ETC_NOT_RO'
+  exit 91
+fi
+printf 'persisted-across-clean-restart\\n' > /home/clean.txt
+mkdir -p /var/lib/os
+printf 'native-host-config=1\\n' > /var/lib/os/native-test.conf
 ",
         );
         assert_eq!(
@@ -248,10 +260,10 @@ printf 'native-host-config=1\\n' > /etc/native-test.conf
         assert_eq!(info.root_volume.as_deref(), Some(vol_uuid.as_str()));
         let out = exec_sh(
             &host,
-            1000,
+            0,
             "set -e
-cat /home/user/clean.txt
-cat /etc/native-test.conf
+cat /home/clean.txt
+cat /var/lib/os/native-test.conf
 ",
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -336,7 +348,7 @@ cat /etc/native-test.conf
             "--",
             "/bin/sh",
             "-c",
-            "printf 'survived-real-sigkill\\n' > /home/user/crash.txt",
+            "printf 'survived-real-sigkill\\n' > /home/crash.txt",
         ])
         .output()
         .expect("run os-native exec");
@@ -395,8 +407,8 @@ cat /etc/native-test.conf
             &host,
             0,
             "set -e
-cat /home/user/clean.txt
-cat /home/user/crash.txt
+cat /home/clean.txt
+cat /home/crash.txt
 /bin/cowfs info /
 ",
         );
@@ -417,16 +429,14 @@ cat /home/user/crash.txt
 fn nat04_format_version_mismatch_fails_without_data_loss() {
     let state = TempDir::new("nat04-state");
 
-    // 1. Boot cleanly and store precious user data.
+    // 1. Boot cleanly and store precious data on persistent `/home` (`@home` subvolume).
     {
         let host = boot_host(state.path(), false);
         let out = exec_sh(
             &host,
             0,
             "set -e
-mkdir -p /home/user
-printf 'precious-user-data-v1\\n' > /home/user/precious.txt
-chown 1000:1000 /home/user/precious.txt
+printf 'precious-user-data-v1\\n' > /home/precious.txt
 ",
         );
         assert_eq!(
@@ -516,7 +526,7 @@ chown 1000:1000 /home/user/precious.txt
 
     {
         let host = boot_host(state.path(), false);
-        let out = exec_sh(&host, 1000, "cat /home/user/precious.txt");
+        let out = exec_sh(&host, 0, "cat /home/precious.txt");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(
             out.exit_code,

@@ -63,13 +63,13 @@ impl NewgrpBackend for OsNewgrpBackend {
     }
 
     fn read_passwd(&mut self) -> Result<String, abi::Error> {
-        std::fs::read_to_string("/etc/passwd")
-            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))
+        crate::read_merged_passwd()
+            .map_err(|e| abi::Error::because(os_posix::errno_of(&e).unwrap_or(Errno::EIO), e.to_string()))
     }
 
     fn read_group(&mut self) -> Result<String, abi::Error> {
-        std::fs::read_to_string("/etc/group")
-            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))
+        crate::read_merged_group()
+            .map_err(|e| abi::Error::because(os_posix::errno_of(&e).unwrap_or(Errno::EIO), e.to_string()))
     }
 
     fn set_primary_gid(&mut self, gid: u32) -> Result<(), abi::Error> {
@@ -252,5 +252,39 @@ mod tests {
 
         // Missing group fails cleanly.
         assert_eq!(run_with(&s(&["nosuchgroup"]), &mut mock).2, 1);
+    }
+
+    #[test]
+    fn r2_m30_newgrp_allows_homed_user_in_merged_static_supplementary_group() {
+        let static_pw = "root:x:0:0:root:/root:/bin/sh\n";
+        let dyn_pw = "alice:x:60001:60001:Alice:/home/alice:/bin/osh\n";
+        let static_gr = "root:x:0:\nwheel:x:10:root\n";
+        let dyn_gr = "alice:x:60001:alice\nwheel:x:10:alice\nroot:x:0:alice\n";
+        let merged_pw = os_core::userdb::merge_passwd(static_pw, dyn_pw);
+        let merged_gr =
+            crate::merge_group_with_supplementary(static_gr, dyn_gr, static_pw, dyn_pw);
+
+        let mut mock = MockNewgrp {
+            creds: Creds {
+                uid: 60001,
+                gid: 60001,
+                groups: vec![60001],
+                user: "alice".into(),
+                ..Creds::default()
+            },
+            passwd: merged_pw,
+            group: merged_gr,
+            steps: Vec::new(),
+        };
+
+        let (_, err, code) = run_with(&s(&["wheel"]), &mut mock);
+        assert_eq!((err, code), (None, 0));
+        assert_eq!(mock.steps, vec!["setgid:10", "exec:/bin/osh:/bin/osh"]);
+
+        // Reserved `root` group injection must still be denied.
+        mock.steps.clear();
+        let (_, err, code) = run_with(&s(&["root"]), &mut mock);
+        assert_eq!(code, 1);
+        assert!(err.unwrap().contains("permission denied"));
     }
 }

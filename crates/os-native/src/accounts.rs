@@ -12,6 +12,7 @@ use vfs::{SetAttr, StartAnchor, Vfs};
 
 const MAX_ACCOUNT_FILE_BYTES: usize = 16 * 1024 * 1024;
 const INIT_PID: u32 = 1;
+const HOSTNAME_PATH: &str = "/etc/hostname";
 
 enum FsMutation {
     WriteFile {
@@ -232,6 +233,32 @@ fn remove_dir_all_as_root<'a>(
     })
 }
 
+/// Read and merge `/etc/passwd` + optional `/run/systemd/userdb/passwd` (`ENOENT` ignored)
+/// using [`os_core::userdb::merge_passwd`] (stripping any hashes to `"x"`).
+pub async fn read_merged_passwd_as_root(vfs: &Vfs) -> Result<String, Errno> {
+    let static_raw = read_vfs_file_as_root(vfs, PASSWD_PATH).await?;
+    let static_text = std::str::from_utf8(&static_raw).map_err(|_| Errno::EIO)?;
+    let dyn_text = match read_vfs_file_as_root(vfs, abi::homed::HOMED_USERDB_PASSWD).await {
+        Ok(raw) => String::from_utf8(raw).unwrap_or_default(),
+        Err(Errno::ENOENT | Errno::ENOTDIR) => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(os_core::userdb::merge_passwd(static_text, &dyn_text))
+}
+
+/// Read and merge `/etc/group` + optional `/run/systemd/userdb/group` (`ENOENT` ignored)
+/// using [`os_core::userdb::merge_group`].
+pub async fn read_merged_group_as_root(vfs: &Vfs) -> Result<String, Errno> {
+    let static_raw = read_vfs_file_as_root(vfs, GROUP_PATH).await?;
+    let static_text = std::str::from_utf8(&static_raw).map_err(|_| Errno::EIO)?;
+    let dyn_text = match read_vfs_file_as_root(vfs, abi::homed::HOMED_USERDB_GROUP).await {
+        Ok(raw) => String::from_utf8(raw).unwrap_or_default(),
+        Err(Errno::ENOENT | Errno::ENOTDIR) => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(os_core::userdb::merge_group(static_text, &dyn_text))
+}
+
 /// Sync `AccountFs` snapshot over async `os_vfs::Vfs`.
 pub struct VfsAccountFs {
     files: HashMap<String, Vec<u8>>,
@@ -250,7 +277,15 @@ impl VfsAccountFs {
         let mut stats = HashMap::new();
         let mut parent_devs = HashMap::new();
 
-        for &path in &[PASSWD_PATH, GROUP_PATH, SHADOW_PATH, SUDOERS_PATH] {
+        // `R3-M20`: Include `/etc/hostname` so host-qualified `/etc/sudoers` grants and denies
+        // evaluate against the real host name instead of treating hostname as unknown.
+        for &path in &[
+            PASSWD_PATH,
+            GROUP_PATH,
+            SHADOW_PATH,
+            SUDOERS_PATH,
+            HOSTNAME_PATH,
+        ] {
             match read_vfs_file_as_root(vfs, path).await {
                 Ok(bytes) => {
                     existing.insert(path.to_string());
@@ -262,12 +297,7 @@ impl VfsAccountFs {
             }
         }
 
-        let mut to_stat: Vec<String> = vec![
-            "/etc".into(),
-            "/home".into(),
-            "/home/user".into(),
-            "/root".into(),
-        ];
+        let mut to_stat: Vec<String> = vec!["/etc".into(), "/home".into(), "/root".into()];
         for &p in extra_paths {
             if !p.is_empty() {
                 to_stat.push(p.to_string());

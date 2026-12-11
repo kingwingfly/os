@@ -89,3 +89,23 @@ strip = "debuginfo"
 
 [profile.size.package.sha2]
 opt-level = 3
+[profile.size.package.aes]
+opt-level = 3
+[profile.size.package.xts-mode]
+opt-level = 3
+[profile.size.package.argon2]
+opt-level = 3
+[profile.size.package.blake2]
+opt-level = 3
+[profile.size.package.aes-gcm]
+opt-level = 3
+[profile.size.package.ghash]
+opt-level = 3
+[profile.size.package.polyval]
+opt-level = 3
+[profile.size.package.ctr]
+opt-level = 3
+[profile.size.package.hmac]
+opt-level = 3
+[profile.size.package.pbkdf2]
+opt-level = 3

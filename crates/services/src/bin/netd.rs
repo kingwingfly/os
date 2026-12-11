@@ -11,6 +11,43 @@
 //! - NEVER calls `std::process::id()`.
 //! - Ignores `SIGPIPE` (`SIG_IGN`) and installs `SA_RESTART` on `SIGHUP`/`SIGINT`/`SIGTERM`.
 
+#[cfg(any(target_os = "wasi", test))]
+fn ensure_runtime_dir<S, M>(
+    dir: &std::path::Path,
+    stat_fn: S,
+    mkdir_fn: M,
+) -> Result<(), abi::Error>
+where
+    S: Fn(&std::path::Path) -> Result<abi::Stat, abi::Error>,
+    M: FnOnce(&std::path::Path, u32) -> Result<(), abi::Error>,
+{
+    match stat_fn(dir) {
+        Ok(st) if st.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(abi::Error::because(
+                abi::Errno::ENOTDIR,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+        Err(e) if e.errno == abi::Errno::ENOENT => {}
+        Err(e) => return Err(e),
+    }
+    match mkdir_fn(dir, 0o755) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.errno, abi::Errno::EEXIST | abi::Errno::EROFS) => {
+            match stat_fn(dir) {
+                Ok(st) if st.is_dir() => Ok(()),
+                Ok(_) => Err(abi::Error::because(
+                    abi::Errno::ENOTDIR,
+                    format!("{} is not a directory", dir.display()),
+                )),
+                Err(_) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(target_os = "wasi")]
 mod runtime {
     use abi::net_ctl::{NET_HOST_SOCK, NETD_SOCK};
@@ -181,11 +218,11 @@ mod runtime {
         }
 
         let dir = Path::new(NETD_SOCK).parent().unwrap();
-        match os_posix::mkdir(dir, 0o755) {
-            Ok(()) => (),
-            Err(e) if os_posix::errno_of(&e) == Some(Errno::EEXIST) => (),
-            Err(e) => return Err(io_errno(e)),
-        }
+        super::ensure_runtime_dir(
+            dir,
+            |p| os_posix::stat(p, false).map_err(io_errno),
+            |p, mode| os_posix::mkdir(p, mode).map_err(io_errno),
+        )?;
         if let Ok(stat) = os_posix::stat(Path::new(NETD_SOCK), false) {
             if stat.mode & abi::S_IFMT != abi::S_IFSOCK || stat.uid != 0 {
                 return Err(Errno::EADDRINUSE.into());
@@ -248,5 +285,99 @@ fn main() {
     if let Err(err) = result {
         eprintln!("netd: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_runtime_dir;
+    use abi::{Errno, Error, Stat};
+    use std::cell::Cell;
+    use std::path::Path;
+
+    fn dir_stat() -> Stat {
+        Stat {
+            mode: abi::S_IFDIR | 0o755,
+            ..Stat::default()
+        }
+    }
+
+    fn file_stat() -> Stat {
+        Stat {
+            mode: abi::S_IFREG | 0o644,
+            ..Stat::default()
+        }
+    }
+
+    #[test]
+    fn existing_run_dir_succeeds_on_strictly_ro_root_without_calling_mkdir() {
+        let mkdir_called = Cell::new(false);
+        let res = ensure_runtime_dir(
+            Path::new("/run"),
+            |_| Ok(dir_stat()),
+            |_, _| {
+                mkdir_called.set(true);
+                Err(Error::new(Errno::EROFS))
+            },
+        );
+        assert!(res.is_ok(), "existing /run must succeed on RO /: {res:?}");
+        assert!(
+            !mkdir_called.get(),
+            "mkdir must not be called when /run already exists"
+        );
+    }
+
+    #[test]
+    fn missing_dir_creates_via_mkdir_and_tolerates_eexist_race() {
+        let calls = Cell::new(0usize);
+        let res = ensure_runtime_dir(
+            Path::new("/run"),
+            |_| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    Err(Error::new(Errno::ENOENT))
+                } else {
+                    Ok(dir_stat())
+                }
+            },
+            |_, mode| {
+                assert_eq!(mode, 0o755);
+                Err(Error::new(Errno::EEXIST))
+            },
+        );
+        assert!(res.is_ok());
+
+        let created = Cell::new(false);
+        let res2 = ensure_runtime_dir(
+            Path::new("/run"),
+            |_| Err(Error::new(Errno::ENOENT)),
+            |_, mode| {
+                assert_eq!(mode, 0o755);
+                created.set(true);
+                Ok(())
+            },
+        );
+        assert!(res2.is_ok());
+        assert!(created.get());
+    }
+
+    #[test]
+    fn missing_dir_on_ro_root_returns_erofs_and_non_dir_returns_enotdir() {
+        let ro_err = ensure_runtime_dir(
+            Path::new("/run"),
+            |_| Err(Error::new(Errno::ENOENT)),
+            |_, _| Err(Error::new(Errno::EROFS)),
+        )
+        .unwrap_err();
+        assert_eq!(ro_err.errno, Errno::EROFS);
+
+        let notdir_err = ensure_runtime_dir(
+            Path::new("/run"),
+            |_| Ok(file_stat()),
+            |_, _| unreachable!("mkdir should not be called"),
+        )
+        .unwrap_err();
+        assert_eq!(notdir_err.errno, Errno::ENOTDIR);
     }
 }

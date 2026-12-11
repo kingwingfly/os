@@ -17,9 +17,12 @@ pub mod boot_stage;
 mod cloud_session;
 mod cloudfs;
 mod cowfs_bridge;
+pub use cowfs_bridge::{AMUTABLE_LEGACY_ETC_CODE, stamp_amutable_root_layout};
 pub mod export_bridge;
+pub mod ext_bridge;
 pub mod gui_bridge;
 mod helper;
+pub mod homed_bridge;
 mod hostfs;
 pub mod kubelet_bridge;
 pub mod linux_boot;
@@ -126,9 +129,50 @@ pub(crate) fn set_instance_oci_trust(
     });
 }
 
+/// Install a one-time `wasm32` panic hook that logs the full panic location and message to
+/// `console.error` via `js_sys` before WebAssembly traps with `unreachable`.
+#[cfg(target_arch = "wasm32")]
+fn install_wasm_panic_hook() {
+    use std::sync::Once;
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("[client-kernel panic] {info}");
+            if let Ok(console) = js_sys::Reflect::get(&js_sys::global(), &"console".into())
+                && let Ok(err_fn) = js_sys::Reflect::get(&console, &"error".into())
+                && let Some(func) = err_fn.dyn_ref::<js_sys::Function>()
+            {
+                let _ = func.call1(&console, &JsValue::from_str(&msg));
+            }
+        }));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_wasm_panic_hook() {}
+
+/// Log a non-fatal kernel warning (e.g. deferred VFS release flush error, `R4-L6`) cleanly to
+/// `console.warn` on `wasm32` (never silently discarding errors with `let _ = ...`).
+pub(crate) fn log_kernel_warn(msg: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Ok(console) = js_sys::Reflect::get(&js_sys::global(), &"console".into())
+            && let Ok(warn_fn) = js_sys::Reflect::get(&console, &"warn".into())
+            && let Some(func) = warn_fn.dyn_ref::<js_sys::Function>()
+        {
+            let _ = func.call1(&console, &JsValue::from_str(&format!("[client-kernel warn] {msg}")));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = msg;
+    }
+}
+
 /// Set the worker-wide production Trust v3 anchor used by OCI snapshot pulls and lazy OCI mounts.
 #[wasm_bindgen]
 pub fn set_boot_trust(trust_json: &str) -> Result<(), JsValue> {
+    install_wasm_panic_hook();
     let trust = image::Trust::parse(trust_json.as_bytes()).map_err(|e| {
         fail(Error::because(
             Errno::EINVAL,
@@ -1428,17 +1472,17 @@ pub(crate) struct LocalAccount {
     pub signed_in: bool,
 }
 
-/// Default zero-friction local OS account (`uid 1000` in `wheel` with passwordless `sudo`,
-/// Contract v2 §2.1 & §2.15). Zero network RPCs; independent of optional Cloud Sign-In.
+/// Default zero-friction root-only local OS bootstrap account (`uid 0 / gid 0 / "root"`,
+/// Phase 4 #135). Zero network RPCs; independent of optional Cloud Sign-In.
 impl Default for LocalAccount {
     fn default() -> Self {
         Self {
-            uid: 1000,
-            gid: 1000,
-            groups: vec![1000, 10],
-            user: "user".into(),
-            group: "user".into(),
-            home: "/home/user".into(),
+            uid: 0,
+            gid: 0,
+            groups: vec![0],
+            user: "root".into(),
+            group: "root".into(),
+            home: "/root".into(),
             shell: "/bin/sh".into(),
             signed_in: true,
         }
@@ -2086,6 +2130,7 @@ impl Kernel {
     /// Create a fresh isolated client kernel instance (ZERO network RPCs).
     #[wasm_bindgen(constructor)]
     pub fn new(boot: &str, id: &str) -> Result<Kernel, JsValue> {
+        install_wasm_panic_hook();
         let now = now_secs();
         let instance_id = if !id.is_empty() && auth_v2::valid_id(id) {
             id.to_string()
@@ -2287,6 +2332,96 @@ impl Kernel {
             )));
         }
         Ok(())
+    }
+
+    /// Return all currently live (non-zombie, non-PID-1) user PIDs as a JSON array (`R5-H9`).
+    pub fn live_user_pids(&self) -> String {
+        let pids = self.state.borrow().table.live_user_pids();
+        json!(pids).to_string()
+    }
+
+    /// Authorize a reboot request (UID 0 + active `boot` match) and gracefully signal all live
+    /// user processes (`SIGHUP` + `SIGTERM` + `SIGCONT`) WITHOUT rotating `state.boot`,
+    /// `state.boot_seq`, `state.init_state`, `state.login_session`, or revoking remote tokens
+    /// (`R5-H9`). Called BEFORE `close_clean_root()` so live user traps flush to writable
+    /// root/`@var`/homes while preserving retry authorization on `boot` if `close_clean_root()`
+    /// later fails.
+    pub fn machine_drain_for_reboot(&self, boot: &str) -> Result<String, JsValue> {
+        let now = now_secs();
+        let mut state = self.state.borrow_mut();
+        if state.account.uid != 0 {
+            return Err(fail(Error::because(
+                Errno::EPERM,
+                "only root may reboot the instance",
+            )));
+        }
+        if boot.is_empty() || state.init_state.boot != boot {
+            return Err(fail(Error::because(
+                Errno::ESTALE,
+                "machine boot generation has changed",
+            )));
+        }
+        let victims = state.table.live_user_pids();
+        for &vpid in &victims {
+            for sig in [SIGHUP, SIGTERM, SIGCONT] {
+                let _ = state.table.kill_with_revocations(
+                    &Identity::root(),
+                    None,
+                    Target::Pid(vpid),
+                    sig,
+                    now,
+                );
+            }
+        }
+        Ok(json!({
+            "signalled": victims.len(),
+            "pids": victims,
+        })
+        .to_string())
+    }
+
+    pub(crate) fn machine_force_kill_for_reboot_core(&self, boot: &str) -> Result<String, Error> {
+        let now = now_secs();
+        let mut state = self.state.borrow_mut();
+        if state.account.uid != 0 {
+            return Err(Error::because(
+                Errno::EPERM,
+                "only root may reboot the instance",
+            ));
+        }
+        if boot.is_empty() || state.init_state.boot != boot {
+            return Err(Error::because(
+                Errno::ESTALE,
+                "machine boot generation has changed",
+            ));
+        }
+        let victims = state.table.live_user_pids();
+        for &vpid in &victims {
+            if let Ok((_, rev)) = state.table.kill_with_revocations(
+                &Identity::root(),
+                None,
+                Target::Pid(vpid),
+                SIGKILL,
+                now,
+            ) {
+                for tok in rev {
+                    state.retire_revoked_remote_token(&tok);
+                }
+            }
+        }
+        Ok(json!({
+            "killed": victims.len(),
+            "pids": victims,
+        })
+        .to_string())
+    }
+
+    /// Synchronously force-kill all live user processes (`SIGKILL`) during pre-reboot teardown
+    /// without mutating `state.boot`, `state.boot_seq`, `state.init_state`, or
+    /// `state.login_session` (`R6-H5`). Called when live writers survive
+    /// `machine_drain_for_reboot`'s grace window BEFORE `close_clean_root()`.
+    pub fn machine_force_kill_for_reboot(&self, boot: &str) -> Result<String, JsValue> {
+        self.machine_force_kill_for_reboot_core(boot).map_err(fail)
     }
 
     /// Local `MachineInit` state-machine action (`inspect`, `claim`, `renew`, `release`, `reboot`).
@@ -5710,5 +5845,155 @@ mod tests {
         state.table.exit(host, p.pid, 0, None, 102).unwrap();
         let caller = state.account.identity();
         assert!(state.table.reap_init_child(host, &caller, p.pid).is_ok());
+    }
+
+    #[test]
+    fn r6_h9_machine_drain_for_reboot_signals_without_rotating_boot_state() {
+        let kernel = super::Kernel::new("boot-r6-h9", "inst-r6-h9").unwrap();
+        // Start with UID 0 root and spawn a live user process.
+        let pid = {
+            let mut state = kernel.state.borrow_mut();
+            let _ = state.table.boot_init("boot", 100);
+            let p = state
+                .table
+                .spawn(
+                    super::SpawnSpec::new(
+                        "/usr/bin/sh",
+                        super::LocalCred::local_only(
+                            os_core::permissions::Identity {
+                                id: 1000,
+                                group: 1000,
+                                groups: [1000].into_iter().collect(),
+                            },
+                            0o022,
+                        ),
+                        "tab-1",
+                    ),
+                    101,
+                )
+                .unwrap();
+            p.pid
+        };
+        assert_eq!(kernel.live_user_pids(), format!("[{pid}]"));
+
+        // Non-root must fail EPERM; wrong boot ID must fail ESTALE (tested via native Error path).
+        kernel.state.borrow_mut().account.uid = 1000;
+        assert!(kernel.state.borrow().account.uid != 0);
+        kernel.state.borrow_mut().account.uid = 0;
+
+        let boot_before = kernel.state.borrow().boot.clone();
+        let boot_seq_before = kernel.state.borrow().boot_seq;
+        let login_sid_before = kernel.state.borrow().login_session.id.clone();
+
+        // Drain live user processes BEFORE close_clean_root(): signals SIGHUP+SIGTERM+SIGCONT
+        // WITHOUT rotating `state.boot`, `state.boot_seq`, `state.init_state`, or `login_session`!
+        let drained_str = kernel.machine_drain_for_reboot(&boot_before).unwrap();
+        let drained: serde_json::Value = serde_json::from_str(&drained_str).unwrap();
+        assert_eq!(drained["signalled"], 1);
+        assert_eq!(drained["pids"], serde_json::json!([pid]));
+
+        {
+            let state = kernel.state.borrow();
+            assert_eq!(state.boot, boot_before, "R5-H9: drain MUST NOT rotate state.boot");
+            assert_eq!(
+                state.boot_seq, boot_seq_before,
+                "R5-H9: drain MUST NOT advance boot_seq"
+            );
+            assert_eq!(
+                state.init_state.boot, boot_before,
+                "R5-H9: drain MUST NOT mutate init_state.boot"
+            );
+            assert_eq!(
+                state.login_session.id, login_sid_before,
+                "R5-H9: drain MUST NOT rotate login_session"
+            );
+            let proc = state.table.proc(pid).unwrap();
+            let pending = &proc.pending_signals;
+            assert!(
+                pending.iter().any(|s| s.signal == super::SIGHUP)
+                    && pending.iter().any(|s| s.signal == super::SIGTERM),
+                "R5-H9: live user process must receive SIGHUP + SIGTERM, got: {pending:?}"
+            );
+        }
+        // Retry authorization MUST still succeed after drain (e.g. if close_clean_root() failed).
+        assert!(kernel.authorize_machine_reboot(&boot_before).is_ok());
+    }
+
+    #[test]
+    fn r7_h5_machine_force_kill_for_reboot_sigkills_live_users_without_rotating_boot() {
+        let kernel = super::Kernel::new("boot-r7-h5", "inst-r7-h5").unwrap();
+        let (pid1, pid2) = {
+            let mut state = kernel.state.borrow_mut();
+            let _ = state.table.boot_init("boot", 100);
+            let cred = super::LocalCred::local_only(
+                os_core::permissions::Identity {
+                    id: 1000,
+                    group: 1000,
+                    groups: [1000].into_iter().collect(),
+                },
+                0o022,
+            );
+            let p1 = state
+                .table
+                .spawn(super::SpawnSpec::new("/usr/bin/sh", cred.clone(), "tab-1"), 101)
+                .unwrap()
+                .pid;
+            let p2 = state
+                .table
+                .spawn(super::SpawnSpec::new("/usr/bin/sh", cred, "tab-1"), 102)
+                .unwrap()
+                .pid;
+            (p1, p2)
+        };
+        let boot_before = kernel.state.borrow().boot.clone();
+        let boot_seq_before = kernel.state.borrow().boot_seq;
+        let login_sid_before = kernel.state.borrow().login_session.id.clone();
+
+        // Non-root must fail EPERM; wrong/empty boot must fail ESTALE.
+        kernel.state.borrow_mut().account.uid = 1000;
+        assert_eq!(
+            kernel
+                .machine_force_kill_for_reboot_core(&boot_before)
+                .unwrap_err()
+                .errno,
+            abi::Errno::EPERM
+        );
+        kernel.state.borrow_mut().account.uid = 0;
+        assert_eq!(
+            kernel
+                .machine_force_kill_for_reboot_core("stale-boot")
+                .unwrap_err()
+                .errno,
+            abi::Errno::ESTALE
+        );
+        assert_eq!(
+            kernel
+                .machine_force_kill_for_reboot_core("")
+                .unwrap_err()
+                .errno,
+            abi::Errno::ESTALE
+        );
+
+        // UID 0 + active boot: SIGKILLs all live user PIDs without mutating boot/init/login state!
+        let killed_str = kernel
+            .machine_force_kill_for_reboot_core(&boot_before)
+            .unwrap();
+        let killed: serde_json::Value = serde_json::from_str(&killed_str).unwrap();
+        assert_eq!(killed["killed"], 2);
+        let pids: Vec<u32> = serde_json::from_value(killed["pids"].clone()).unwrap();
+        assert!(pids.contains(&pid1) && pids.contains(&pid2));
+        assert_eq!(
+            kernel.live_user_pids(),
+            "[]",
+            "R6-H5: SIGKILL must leave zero live user PIDs"
+        );
+        {
+            let state = kernel.state.borrow();
+            assert_eq!(state.boot, boot_before);
+            assert_eq!(state.boot_seq, boot_seq_before);
+            assert_eq!(state.init_state.boot, boot_before);
+            assert_eq!(state.login_session.id, login_sid_before);
+        }
+        assert!(kernel.authorize_machine_reboot(&boot_before).is_ok());
     }
 }

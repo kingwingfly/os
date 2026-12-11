@@ -11,9 +11,11 @@ use crate::cipher::{CIPHER_AES_XTS_PLAIN64, KEYSLOT_SECTOR_SIZE, XTS_AES256_KEY_
 use crate::kdf::{KdfParams, validate_pbkdf2_hash};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use subtle::ConstantTimeEq;
 
@@ -51,6 +53,9 @@ pub const MAX_KEYSLOTS_AREA_SIZE: u64 = 128 * 1024 * 1024;
 
 /// Maximum permitted single keyslot raw area size (`4 MiB`, DoS/OOM guard).
 pub const MAX_SINGLE_KEYSLOT_AREA_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Maximum JSON object/array nesting depth accepted in LUKS2 metadata and token payloads.
+pub const MAX_JSON_NESTING_DEPTH: usize = 64;
 
 /// Standard Linux LUKS2 data offset (`16 MiB`) used for devices `>= 32 MiB`.
 pub const STANDARD_DATA_OFFSET: u64 = 16 * 1024 * 1024;
@@ -164,7 +169,7 @@ impl BinaryHeader {
             .ok_or_else(|| Luks2Error::InvalidArgument("hdr_size smaller than binary header".into()))?;
         // Spec requires at least one NUL byte terminator after JSON text.
         if json_bytes.len() >= json_area_len {
-            return Err(Luks2Error::InvalidArgument(format!(
+            return Err(Luks2Error::NoSpace(format!(
                 "LUKS2 JSON metadata ({} bytes) exceeds JSON area capacity ({} bytes)",
                 json_bytes.len(),
                 json_area_len - 1
@@ -901,6 +906,22 @@ pub fn validate_header_structure(
         }
     }
 
+    // Validate token IDs and basic LUKS2 token object structure (`"type"` string).
+    // Reject leading-zero and out-of-range IDs consistently with `validate_token_id` (`R2-L2`).
+    for (tok_id, tok_val) in &metadata.tokens {
+        if !is_decimal_id(tok_id)
+            || (tok_id.len() > 1 && tok_id.starts_with('0'))
+            || tok_id.parse::<u32>().is_err()
+        {
+            return Err(Luks2Error::InvalidHeader(format!(
+                "invalid token id '{tok_id}'"
+            )));
+        }
+        validate_token_value_inner(tok_val, false).map_err(|msg| {
+            Luks2Error::InvalidHeader(format!("invalid token '{tok_id}': {msg}"))
+        })?;
+    }
+
     Ok(())
 }
 
@@ -1110,8 +1131,194 @@ pub(crate) fn round_up_sector(len: u64, sector_size: u64) -> Result<u64, Luks2Er
     }
 }
 
-fn is_decimal_id(id: &str) -> bool {
+pub(crate) fn is_decimal_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validate a caller-supplied LUKS2 token identifier (canonical non-negative decimal integer
+/// string fitting in `u32`, e.g. `"0"`, `"1"`, rejecting negative values, leading zeros, and
+/// overflow).
+pub fn validate_token_id(id: &str) -> Result<(), Luks2Error> {
+    if !is_decimal_id(id) || (id.len() > 1 && id.starts_with('0')) || id.parse::<u32>().is_err() {
+        return Err(Luks2Error::InvalidArgument(format!(
+            "invalid LUKS2 token id '{id}' (expected canonical non-negative decimal u32 string)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a caller-supplied LUKS2 token JSON value: must be a JSON object with a non-empty,
+/// NUL-free `"type"` string, bounded nesting depth, and (when present) `"keyslots"` as an array
+/// of decimal ID strings.
+pub fn validate_token_value(value: &serde_json::Value) -> Result<(), Luks2Error> {
+    validate_token_value_inner(value, true).map_err(Luks2Error::InvalidArgument)
+}
+
+fn validate_token_value_inner(value: &serde_json::Value, strict_keyslots: bool) -> Result<(), String> {
+    check_json_value_depth(value, 0)?;
+    let Some(obj) = value.as_object() else {
+        return Err("LUKS2 token must be a JSON object".into());
+    };
+    let Some(tok_type) = obj.get("type").and_then(serde_json::Value::as_str) else {
+        return Err("LUKS2 token object missing string 'type' field".into());
+    };
+    if tok_type.is_empty() || tok_type.contains('\0') {
+        return Err("LUKS2 token 'type' field must be non-empty without NUL".into());
+    }
+    if let Some(ks_val) = obj.get("keyslots") {
+        let Some(arr) = ks_val.as_array() else {
+            return Err("LUKS2 token 'keyslots' field must be an array of strings".into());
+        };
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err("LUKS2 token 'keyslots' entries must be strings".into());
+            };
+            if strict_keyslots && (!is_decimal_id(s) || (s.len() > 1 && s.starts_with('0'))) {
+                return Err(format!("LUKS2 token 'keyslots' contains invalid id '{s}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_json_value_depth(value: &serde_json::Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_JSON_NESTING_DEPTH {
+        return Err(format!(
+            "LUKS2 token JSON nesting depth exceeds {MAX_JSON_NESTING_DEPTH}"
+        ));
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                check_json_value_depth(item, depth + 1)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                check_json_value_depth(val, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct NoDupJsonSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for NoDupJsonSeed {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if self.depth > MAX_JSON_NESTING_DEPTH {
+            return Err(serde::de::Error::custom(format!(
+                "JSON nesting depth exceeds {MAX_JSON_NESTING_DEPTH}"
+            )));
+        }
+        deserializer.deserialize_any(NoDupJsonVisitor { depth: self.depth })
+    }
+}
+
+struct NoDupJsonVisitor {
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for NoDupJsonVisitor {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _v: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(NoDupJsonSeed {
+                depth: self.depth + 1,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key '{key}'"
+                )));
+            }
+            map.next_value_seed(NoDupJsonSeed {
+                depth: self.depth + 1,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate that `raw_json` is syntactically valid JSON with no duplicate object keys (including
+/// escaped equivalents) and bounded nesting depth (`<= MAX_JSON_NESTING_DEPTH`).
+pub fn validate_json_no_duplicate_keys(raw_json: &str) -> Result<(), Luks2Error> {
+    let mut de = serde_json::Deserializer::from_str(raw_json);
+    NoDupJsonSeed { depth: 0 }
+        .deserialize(&mut de)
+        .map_err(|e| Luks2Error::InvalidHeader(format!("invalid LUKS2 JSON metadata: {e}")))?;
+    de.end()
+        .map_err(|e| Luks2Error::InvalidHeader(format!("trailing bytes in LUKS2 JSON: {e}")))
+}
+
+/// Verify an already-serialized LUKS2 header copy (binary header + NUL-padded JSON area) in
+/// memory for checksum validity, strict JSON formatting, and structural invariants.
+pub(crate) fn verify_serialized_header(
+    buf: &[u8],
+    expect_secondary: bool,
+    expected_offset: u64,
+) -> Result<(), Luks2Error> {
+    if buf.len() < LUKS2_BIN_HDR_LEN {
+        return Err(Luks2Error::InvalidHeader(
+            "serialized LUKS2 header smaller than binary header".into(),
+        ));
+    }
+    let bin_raw: &[u8; LUKS2_BIN_HDR_LEN] = buf[..LUKS2_BIN_HDR_LEN]
+        .try_into()
+        .map_err(|_| Luks2Error::InvalidHeader("invalid binary header length".into()))?;
+    let binary = BinaryHeader::parse_raw(bin_raw, expect_secondary, expected_offset)?;
+    if buf.len() as u64 != binary.hdr_size {
+        return Err(Luks2Error::InvalidHeader(
+            "serialized LUKS2 header length mismatch".into(),
+        ));
+    }
+    let json_area = &buf[LUKS2_BIN_HDR_LEN..];
+    let mut zeroed = *bin_raw;
+    zeroed[OFF_CSUM..OFF_CSUM + LEN_CSUM].fill(0);
+    let computed = binary.csum_alg.compute(&zeroed, json_area);
+    if !bool::from(computed.ct_eq(&binary.csum)) {
+        return Err(Luks2Error::ChecksumMismatch(
+            "serialized LUKS2 header self-check failed".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Read and strictly validate a single LUKS2 header copy (binary header + JSON area + checksum).
@@ -1168,6 +1375,7 @@ fn read_single_header<R: Read + Seek>(
         .map_err(|_| Luks2Error::InvalidHeader("LUKS2 JSON area is not valid UTF-8".into()))?
         .to_string();
 
+    validate_json_no_duplicate_keys(&raw_json)?;
     let metadata: Luks2Metadata = serde_json::from_str(&raw_json)
         .map_err(|e| Luks2Error::InvalidHeader(format!("invalid LUKS2 JSON metadata: {e}")))?;
 
@@ -1241,14 +1449,16 @@ pub fn load_headers_structural<R: Read + Seek>(
             }
         }
         (Ok(_), Err(Luks2Error::Io(e))) => Err(Luks2Error::Io(e)),
-        (Ok(_), Err(Luks2Error::Unsupported(msg))) => Err(Luks2Error::Unsupported(msg)),
+        // Any non-IO error from `read_single_header` (including unverified `parse_raw`
+        // `Unsupported` caused by a torn write or bit-flip in `version` or `csum_alg` before
+        // checksum verification) indicates an unverified/corrupt sibling copy; recover from the
+        // checksum-valid copy. Post-reconciliation feature checks run in `load_headers`.
         (Ok(primary), Err(_)) => Ok(LoadedHeaders {
             active: primary,
             primary_valid: true,
             secondary_valid: false,
             recovered_from_secondary: false,
         }),
-        (Err(Luks2Error::Unsupported(msg)), Ok(_)) => Err(Luks2Error::Unsupported(msg)),
         (Err(_), Ok(secondary)) => Ok(LoadedHeaders {
             active: secondary,
             primary_valid: false,
@@ -1280,7 +1490,13 @@ fn probe_secondary_header<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader
         match read_single_header(reader, offset, true) {
             Ok(hdr) => return Ok(hdr),
             Err(Luks2Error::Io(io_err)) => return Err(Luks2Error::Io(io_err)),
-            Err(err) => last_err = err,
+            Err(err) => {
+                if matches!(err, Luks2Error::Unsupported(_))
+                    || !matches!(last_err, Luks2Error::Unsupported(_))
+                {
+                    last_err = err;
+                }
+            }
         }
     }
     Err(last_err)

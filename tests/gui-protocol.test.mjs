@@ -329,6 +329,63 @@ test('Pixel key and native paste delivery requires trusted input on the focused 
   assert.equal(prevented, 2);
   assert.deepEqual(inputs.map(e => [e.op, e.surface_id, e.text ?? e.key]), [['paste', 7, 'system clipboard'], ['key', 7, 'Delete']]);
 });
+test('Phase 4 R6 (E2E #7): fullscreen Alt+F4 routes reserved shortcut when focus falls on BODY', t => {
+  const handlers = new Map(), inputs = [];
+  globalThis.window = {
+    addEventListener: (event, fn) => handlers.set(event, fn),
+    dispatchEvent() {},
+  };
+  globalThis.document = {
+    createElement: () => ({ setAttribute() {} }),
+    fullscreenElement: null,
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const adapter = new HostPresentationAdapter({ append() {} }, { input: e => inputs.push(e) });
+  const body = { tagName: 'BODY', closest: () => null };
+  const topbarBtn = { tagName: 'BUTTON', closest: sel => sel.includes('.topbar') ? topbarBtn : null };
+  adapter.surfaces.set(9, { id: 9 });
+  adapter.active = 9;
+  document.activeElement = body;
+
+  let prevented = 0;
+  const mkKey = (key, extra = {}) => ({
+    key, code: key, isTrusted: true, target: document.activeElement,
+    preventDefault: () => { prevented += 1; },
+    ...extra,
+  });
+
+  // Not fullscreen: Alt+F4 on BODY sends host_focus and does NOT route shortcut.
+  handlers.get('keydown')(mkKey('F4', { altKey: true }));
+  assert.equal(prevented, 0);
+  assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+
+  // Fullscreen active: Alt+F4 on BODY routes reserved 'close' shortcut to fullscreenSurfaceId.
+  adapter.fullscreenSurfaceId = 9;
+  handlers.get('keydown')(mkKey('F4', { altKey: true }));
+  assert.equal(prevented, 1);
+  assert.deepEqual(inputs.splice(0), [{ op: 'shortcut', surface_id: 9, key: 'close' }]);
+
+  // Fullscreen active: ordinary non-reserved key on BODY does NOT leak into surface.
+  handlers.get('keydown')(mkKey('f'));
+  assert.equal(prevented, 1);
+  assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+
+  // Fullscreen active: host control focus still wins (never routes to surface).
+  document.activeElement = topbarBtn;
+  handlers.get('keydown')(mkKey('F4', { altKey: true }));
+  assert.equal(prevented, 1);
+  assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }]);
+
+  // Phase 4 R7 (R6-M23): host modal/greeter/menu controls (`dialog[open]`,
+  // `.greeter-modal-overlay`, `[role="menu"]`) MUST also suppress fullscreen shortcut routing.
+  for (const selector of ['dialog[open]', '.greeter-modal-overlay', '[role="menu"]']) {
+    const modalEl = { tagName: 'BUTTON', closest: sel => sel.includes(selector) ? modalEl : null };
+    document.activeElement = modalEl;
+    handlers.get('keydown')(mkKey('F4', { altKey: true }));
+    assert.equal(prevented, 1, `R6-M23: Alt+F4 inside ${selector} must not preventDefault`);
+    assert.deepEqual(inputs.splice(0), [{ op: 'host_focus' }], `R6-M23: Alt+F4 inside ${selector} must not route to fullscreen surface`);
+  }
+});
 test('G-08 a lost GPU context receives a fresh software canvas and stale loss is fenced', async () => {
   const events = [], contexts = [], gpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
   let lose;
@@ -535,10 +592,11 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     }
   });
   const sys = async (op, sudo = false) => (await call('mount_sys', { calls: [op], sudo }))[0];
+  const seatSession = await call('source_session');
   for (const path of ['/dev/display', '/dev/input']) {
     const stat = (await sys({ stat: { path } })).ok;
     assert.deepEqual([stat.uid, stat.gid, stat.mode & 0o777], [0, 0, 0o600]);
-    assert.equal((await sys({ open: { path, flags: 0 } })).err.errno, 'EACCES');
+    assert.equal((await sys({ open: { path, flags: 0 } })).err.errno, seatSession.uid === 0 ? 'EPERM' : 'EACCES');
     assert.equal((await sys({ open: { path, flags: 0 } }, true)).err.errno, 'EPERM');
     const handle = (await sys({ open: { path, flags: 0o10000000 } })).ok;
     assert.ok(handle.fd >= 0);
@@ -971,10 +1029,10 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
         outcome: {
           status: 'state',
           local: {
-            username: 'user',
-            uid: 1000,
-            gid: 1000,
-            home: '/home/user',
+            username: 'root',
+            uid: 0,
+            gid: 0,
+            home: '/root',
             root_volume_uuid: '12345678-aaaa',
             forked_from: null,
             ephemeral_if_unmodified: false,

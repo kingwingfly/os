@@ -233,3 +233,24 @@ pub const DEBUGFS: FsCapabilities = PROC;
 
 /// Kernel-internal (`kern_mount`) pseudo-filesystems (`pipefs`, `sockfs`, `nsfs`, `anon_inodefs`).
 pub const KERNEL_PSEUDO: FsCapabilities = PROC;
+
+/// Read-only union/overlay filesystem (`overlay` fstype without `upperdir`): immutable writer
+/// model locks `ceiling_rdonly = true` (`MS_RDONLY`) on mount and refuses all writes with `EROFS`.
+pub const OVERLAY_RO: FsCapabilities = FsCapabilities {
+    identity: IdentityScope::Instance,
+    open_survives_unlink: Support::Refused(Errno::EROFS),
+    open_survives_rename: Support::Refused(Errno::EROFS),
+    hard_links: Support::Refused(Errno::EROFS),
+    symlinks: Support::Refused(Errno::EROFS),
+    exclusive_create: Support::Refused(Errno::EROFS),
+    atomic_rename: Support::Refused(Errno::EROFS),
+    rename_noreplace: Support::Refused(Errno::EROFS),
+    snapshots: Support::Refused(Errno::EROFS),
+    reflink: Support::Refused(Errno::EROFS),
+    writer_model: WriterModel::Immutable,
+    durability: Durability::Volatile,
+    locks: LockScope::Instance,
+};
+
+/// Ephemeral read-write union/overlay filesystem (`overlay` fstype with volatile `tmpfs` upper).
+pub const OVERLAY_RW: FsCapabilities = MEMORY;

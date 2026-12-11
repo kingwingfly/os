@@ -269,10 +269,16 @@ fn initramfs(assets: &Path, out: &Path, name: &str) -> Result<Image> {
     Ok(manifest)
 }
 /// Stage 1 first-boot `RootTemplate` image: deterministic `/etc`, `/var`, `/root`, `/home`
-/// defaults (including default local user `uid 1000` in `wheel` with passwordless `sudo`,
-/// Contract §2.1 & §2.15). Never overwrites an existing root volume.
+/// defaults (Phase 4 root-only bootstrap: `root:0`, `exportd:998`, `nobody:65534`, passwordless
+/// `root::` bootstrap, zero pre-baked `uid 1000`). Never overwrites an existing root volume.
 const RECOVERY_UKI_DEFAULT_CMDLINE: &str =
     "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+
+/// Unified immutable OS identity file shipped in BOTH `RootTemplate` (`/etc/os-release` &
+/// `/usr/lib/os-release`) AND `Kind::Base` (`/usr/lib/os-release`) so mounting `Kind::Base`
+/// over `/usr` on boot never shadows `/usr/lib/os-release`.
+const OS_RELEASE_BYTES: &[u8] =
+    b"NAME=\"OS\"\nID=\"os\"\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n";
 
 #[cfg(test)]
 fn root_template(out: &Path, name: &str) -> Result<Image> {
@@ -294,6 +300,9 @@ fn root_template_with_digests(
 ) -> Result<Image> {
     let mut entries = vec![
         directory("/"),
+        directory("/.extra"),
+        directory("/.extra/confext"),
+        directory("/.extra/sysext"),
         directory("/boot"),
         directory("/boot/loader"),
         directory("/boot/loader/entries"),
@@ -301,8 +310,9 @@ fn root_template_with_digests(
         directory("/dev/pts"),
         directory("/etc"),
         directory_mode("/etc/cryptsetup-keys.d", 0, 0, 0o700),
+        directory("/etc/os"),
+        directory("/etc/os/homed-keys"),
         directory("/home"),
-        directory_mode("/home/user", 1000, 1000, 0o750),
         directory("/mnt"),
         directory("/mnt/cloud"),
         directory("/mnt/local"),
@@ -318,9 +328,14 @@ fn root_template_with_digests(
         directory_mode("/sys", 0, 0, 0o555),
         directory_mode("/tmp", 0, 0, 0o1777),
         directory("/usr"),
+        directory("/usr/lib"),
         directory("/var"),
         directory("/var/cache"),
         directory("/var/lib"),
+        directory("/var/lib/confexts"),
+        directory("/var/lib/extensions"),
+        directory("/var/lib/os"),
+        directory("/var/lib/os/services"),
         directory("/var/log"),
         directory_mode("/var/tmp", 0, 0, 0o1777),
     ];
@@ -370,17 +385,17 @@ fn root_template_with_digests(
         (
             "/etc/passwd",
             0o644,
-            b"root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:Local User:/home/user:/bin/sh\nexportd:x:998:998:Export service:/nonexistent:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n",
+            b"root:x:0:0:root:/root:/bin/sh\nexportd:x:998:998:Export service:/nonexistent:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n",
         ),
         (
             "/etc/group",
             0o644,
-            b"root:x:0:\nwheel:x:10:root,user\nuser:x:1000:\nexportd:x:998:\nnogroup:x:65534:\n",
+            b"root:x:0:\nwheel:x:10:root\nexportd:x:998:\nnogroup:x:65534:\n",
         ),
         (
             "/etc/shadow",
             0o600,
-            b"root:!:0:0:99999:7:::\nuser:!:0:0:99999:7:::\nexportd:*:0:0:99999:7:::\nnobody:!:0:0:99999:7:::\n",
+            b"root::0:0:99999:7:::\nexportd:*:0:0:99999:7:::\nnobody:!:0:0:99999:7:::\n",
         ),
         (
             "/etc/sudoers",
@@ -389,10 +404,12 @@ fn root_template_with_digests(
         ),
         ("/etc/hostname", 0o644, b"os\n"),
         (
-            "/etc/os-release",
+            "/etc/shells",
             0o644,
-            b"NAME=\"OS\"\nID=os\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n",
+            b"/bin/sh\n/usr/bin/sh\n/bin/dash\n/usr/bin/dash\n/bin/osh\n/usr/bin/osh\n/bin/bash\n/usr/bin/bash\n",
         ),
+        ("/etc/os-release", 0o644, OS_RELEASE_BYTES),
+        ("/usr/lib/os-release", 0o644, OS_RELEASE_BYTES),
     ];
     for &(path, mode, content) in defaults {
         entries.push(Entry {
@@ -530,6 +547,13 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
             node: blob(out, &raw)?,
         });
     }
+    entries.push(Entry {
+        path: "/usr/lib/os-release".into(),
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+        node: blob(out, OS_RELEASE_BYTES)?,
+    });
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(image(Kind::Base, name, "1", entries))
 }
@@ -1366,29 +1390,6 @@ mod tests {
         let tpl = super::root_template(&out, "stage1-test").unwrap();
         let find = |p: &str| tpl.entries.iter().find(|e| e.path == p).expect(p);
 
-        let passwd = find("/etc/passwd");
-        assert_eq!((passwd.uid, passwd.gid, passwd.mode), (0, 0, 0o644));
-        let group = find("/etc/group");
-        assert_eq!((group.uid, group.gid, group.mode), (0, 0, 0o644));
-        let shadow = find("/etc/shadow");
-        assert_eq!((shadow.uid, shadow.gid, shadow.mode), (0, 0, 0o600));
-        let sudoers = find("/etc/sudoers");
-        assert_eq!((sudoers.uid, sudoers.gid, sudoers.mode), (0, 0, 0o440));
-        if let os_image::Node::File { sha384, .. } = &sudoers.node {
-            let text = fs::read_to_string(out.join("blobs").join(sha384)).unwrap();
-            assert!(text.contains("%wheel ALL=(ALL:ALL) NOPASSWD: ALL"));
-        } else {
-            panic!("expected file node for /etc/sudoers");
-        }
-        let home_user = find("/home/user");
-        assert_eq!(
-            (home_user.uid, home_user.gid, home_user.mode),
-            (1000, 1000, 0o750)
-        );
-        let root_dir = find("/root");
-        assert_eq!((root_dir.uid, root_dir.gid, root_dir.mode), (0, 0, 0o700));
-
-        // Verify newly seeded Linux boot, fstab, crypttab, and mountpoint entries & exact modes.
         let read_blob = |entry: &os_image::Entry| -> String {
             match &entry.node {
                 os_image::Node::File { sha384, .. } => {
@@ -1398,13 +1399,74 @@ mod tests {
             }
         };
 
+        let passwd = find("/etc/passwd");
+        assert_eq!((passwd.uid, passwd.gid, passwd.mode), (0, 0, 0o644));
+        let passwd_text = read_blob(passwd);
+        assert!(passwd_text.contains("root:x:0:0:root:/root:/bin/sh\n"));
+        assert!(passwd_text.contains("exportd:x:998:998:"));
+        assert!(passwd_text.contains("nobody:x:65534:65534:"));
+        assert!(
+            !passwd_text.contains("user:x:1000:"),
+            "clean root-only RootTemplate must not pre-create user:1000: {passwd_text}"
+        );
+
+        let group = find("/etc/group");
+        assert_eq!((group.uid, group.gid, group.mode), (0, 0, 0o644));
+        let group_text = read_blob(group);
+        assert!(group_text.contains("root:x:0:\n"));
+        assert!(group_text.contains("wheel:x:10:root\n"));
+        assert!(group_text.contains("exportd:x:998:\n"));
+        assert!(group_text.contains("nogroup:x:65534:\n"));
+        assert!(
+            !group_text.contains("user:x:1000:") && !group_text.contains(",user"),
+            "clean root-only RootTemplate must not pre-create group user: {group_text}"
+        );
+
+        let shadow = find("/etc/shadow");
+        assert_eq!((shadow.uid, shadow.gid, shadow.mode), (0, 0, 0o600));
+        let shadow_text = read_blob(shadow);
+        assert!(
+            shadow_text.contains("root::0:0:99999:7:::\n"),
+            "root must be passwordless for local bootstrap: {shadow_text}"
+        );
+        assert!(shadow_text.contains("exportd:*:0:0:99999:7:::\n"));
+        assert!(shadow_text.contains("nobody:!:0:0:99999:7:::\n"));
+        assert!(
+            !shadow_text.contains("\nuser:") && !shadow_text.starts_with("user:"),
+            "clean root-only RootTemplate must not seed shadow user: {shadow_text}"
+        );
+
+        let sudoers = find("/etc/sudoers");
+        assert_eq!((sudoers.uid, sudoers.gid, sudoers.mode), (0, 0, 0o440));
+        assert!(read_blob(sudoers).contains("%wheel ALL=(ALL:ALL) NOPASSWD: ALL"));
+        assert!(
+            !tpl.entries.iter().any(|e| e.path == "/home/user"),
+            "clean root-only RootTemplate must not pre-create /home/user"
+        );
+        let root_dir = find("/root");
+        assert_eq!((root_dir.uid, root_dir.gid, root_dir.mode), (0, 0, 0o700));
+
+        // Verify newly seeded Linux boot, Amutable stage1/extension dirs, fstab, crypttab, and exact modes.
         for (dir_path, expected_mode) in [
-            ("/boot", 0o755u16),
+            ("/.extra", 0o755u16),
+            ("/.extra/sysext", 0o755),
+            ("/.extra/confext", 0o755),
+            ("/boot", 0o755),
             ("/boot/loader", 0o755),
             ("/boot/loader/entries", 0o755),
             ("/etc/cryptsetup-keys.d", 0o700),
+            ("/etc/os", 0o755),
+            ("/etc/os/homed-keys", 0o755),
+            ("/home", 0o755),
             ("/mnt/public", 0o755),
             ("/mnt/sysroots", 0o755),
+            ("/opt", 0o755),
+            ("/opt/private", 0o755),
+            ("/usr/lib", 0o755),
+            ("/var/lib/extensions", 0o755),
+            ("/var/lib/confexts", 0o755),
+            ("/var/lib/os", 0o755),
+            ("/var/lib/os/services", 0o755),
         ] {
             let entry = find(dir_path);
             assert_eq!(
@@ -1431,7 +1493,13 @@ mod tests {
         let parsed_bls =
             abi::boot::parse_bls_entry("os-local.conf", &read_blob(local_entry)).unwrap();
         assert_eq!(parsed_bls.kernel_path(), abi::boot::BOOT_DEFAULT_KERNEL_PATH);
-        assert!(parsed_bls.cmdline().contains("root=cowfs:UUID=auto"));
+        let bls_cmdline = parsed_bls.cmdline();
+        let bls_tokens: Vec<&str> = bls_cmdline.split_whitespace().collect();
+        assert!(bls_tokens.contains(&"root=cowfs:UUID=auto"));
+        assert!(
+            bls_tokens.contains(&"ro") && !bls_tokens.contains(&"rw"),
+            "default BLS entry must boot ro root: {bls_cmdline}"
+        );
 
         let kernel_entry = find("/boot/vmlinuz-os-wasm");
         assert_eq!((kernel_entry.uid, kernel_entry.gid, kernel_entry.mode), (0, 0, 0o644));
@@ -1448,7 +1516,13 @@ mod tests {
         let fstab_entry = find("/etc/fstab");
         assert_eq!((fstab_entry.uid, fstab_entry.gid, fstab_entry.mode), (0, 0, 0o644));
         let fstab_rows = abi::boot::parse_fstab(&read_blob(fstab_entry));
-        assert!(fstab_rows.iter().any(|r| r.file == "/"));
+        let root_row = fstab_rows.iter().find(|r| r.file == "/").expect("/ fstab row");
+        let root_opts: Vec<&str> = root_row.options.split(',').collect();
+        assert!(
+            root_opts.contains(&"ro") && !root_opts.contains(&"rw"),
+            "default / fstab row must be ro: {}",
+            root_row.options
+        );
         assert!(fstab_rows.iter().any(|r| r.file == "/mnt/public"));
 
         let crypttab_entry = find("/etc/crypttab");
@@ -1460,7 +1534,19 @@ mod tests {
 
         let os_release = find("/etc/os-release");
         assert_eq!((os_release.uid, os_release.gid, os_release.mode), (0, 0, 0o644));
-        assert!(read_blob(os_release).contains("VERSION_ID=\"3\""));
+        let os_release_txt = read_blob(os_release);
+        assert!(os_release_txt.contains("ID=\"os\""), "os-release: {os_release_txt}");
+        assert!(os_release_txt.contains("VERSION_ID=\"3\""), "os-release: {os_release_txt}");
+        let parsed_osr = abi::ext_ctl::OsRelease::parse(&os_release_txt).unwrap();
+        assert_eq!(parsed_osr.id, "os");
+        assert_eq!(parsed_osr.version_id.as_deref(), Some("3"));
+
+        let usr_os_release = find("/usr/lib/os-release");
+        assert_eq!(
+            (usr_os_release.uid, usr_os_release.gid, usr_os_release.mode),
+            (0, 0, 0o644)
+        );
+        assert_eq!(read_blob(usr_os_release), os_release_txt);
 
         let _ = fs::remove_dir_all(&dir);
     }

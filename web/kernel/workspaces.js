@@ -49,8 +49,17 @@ class SessionHost {
 }
 
 // Fresh account-bound inspection, not cached coordinator state or a caller's claimed uid.
+let waitLoginRefresh = null;
+export function setLoginRefreshWaiter(fn) {
+  waitLoginRefresh = typeof fn === 'function' ? fn : null;
+}
+
 let inspecting = Promise.resolve();
-export function currentWorkspace() {
+export async function currentWorkspace(options = {}) {
+  if (!options?.skipLoginRefreshWait) {
+    const waiter = waitLoginRefresh ?? (typeof globalThis.__osWaitLoginRefresh === 'function' ? globalThis.__osWaitLoginRefresh : null);
+    if (waiter) await waiter();
+  }
   const next = inspecting.then(inspectWorkspace);
   inspecting = next.catch(() => {});
   return next;
@@ -68,6 +77,9 @@ async function inspectWorkspace() {
   for (const [id, entry] of [...spaces.entries()]) {
     const resolved = await Promise.resolve(entry).catch(() => null);
     if (id !== view?.id || view?.shutdown || (resolved && resolved.identity.uid !== view?.uid)) {
+      if (typeof globalThis.__osBeforeEndWorkspace === 'function') {
+        await globalThis.__osBeforeEndWorkspace(id);
+      }
       await endWorkspace(id);
     }
   }

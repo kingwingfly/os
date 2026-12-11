@@ -37,6 +37,7 @@ import {
   validateKernelDescriptorV3,
   validateReleaseV3Manifest,
   validateReleaseV4Manifest,
+  validateSystemComposition,
   validateTrustV3,
   validateTrustV4,
   verifyDualSignatureV4,
@@ -766,7 +767,7 @@ test('Legacy pre-PQC profile detection (v2 IDB state, legacy 64-hex URL, legacy 
     let stored = {
       version: 1,
       root: { cow_fs: { volume_uuid: 'vol-keep-123', writer_mode: 'fork_on_busy' } },
-      default_user: 'user',
+      default_user: 'root',
       generation: 'b'.repeat(64),
       recovery: false,
     };
@@ -1036,8 +1037,10 @@ function makeSignedReleaseV3Bundle(name, {
     entries: [
       dirEntry('/'),
       dirEntry('/etc'),
-      { path: '/etc/group', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:\nwheel:x:10:root,user\n')) },
-      { path: '/etc/passwd', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n')) },
+      { path: '/etc/group', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:\nwheel:x:10:root\nexportd:x:998:\nnogroup:x:65534:\n')) },
+      { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('NAME="OS"\nID="os"\nVERSION_ID="3"\nPRETTY_NAME="OS Release v3"\n')) },
+      { path: '/etc/passwd', uid: 0, gid: 0, mode: 0o644, node: fileNode(Buffer.from('root:x:0:0:root:/root:/bin/sh\nexportd:x:998:998::/nonexistent:/sbin/nologin\nnobody:x:65534:65534::/nonexistent:/sbin/nologin\n')) },
+      { path: '/etc/shadow', uid: 0, gid: 0, mode: 0o600, node: fileNode(Buffer.from('root::0:0:99999:7:::\nexportd:*:0:0:99999:7:::\nnobody:!:0:0:99999:7:::\n')) },
       dirEntry('/root', 0o700),
       dirEntry('/var'),
     ],
@@ -6329,7 +6332,7 @@ self.__r5Test = {
     ['snapshot', { snapshot: { volume_uuid: 'vol-snap-src', snapshot: 'snap-1' } }, 'fork_on_busy'],
     ['cloud_opt_in', { cloud_opt_in: { subpath: '/home' } }, 'exclusive'],
   ]) {
-    const initial = { version: 1, root: rootSpec, default_user: 'user', generation: null, recovery: false };
+    const initial = { version: 1, root: rootSpec, default_user: 'root', generation: null, recovery: false };
     const idb = makeMemProfileIdb(initial);
     const locks = createMockWebLocks();
     const store = createBootProfileStore({ idb, locks });
@@ -6419,7 +6422,7 @@ self.__r5Test = {
     const winnerProfile = {
       version: 1,
       root: { cow_fs: { volume_uuid: 'vol-winner-tab', writer_mode: 'exclusive' } },
-      default_user: 'user',
+      default_user: 'root',
       generation: null,
       recovery: false,
     };
@@ -6450,7 +6453,7 @@ self.__r5Test = {
     await lossSb.__r5Test.boot({
       testStores: {
         bootProfileStore: {
-          async load() { return { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false }; },
+          async load() { return { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false }; },
           async withProvisionLock(fn) { return fn(); },
           async claimVolumeUuid(uuid, opts) {
             assert.equal(uuid, 'vol-loser-tab');
@@ -6678,7 +6681,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         return JSON.stringify({
           stage: 'stage2',
           mounted_root: { volume_uuid: this.opened?.uuid ?? null, writer_mode: this.opened?.writerMode ?? 'exclusive' },
-          console_proc: { home: '/home/user', user: 'user' },
+          console_proc: { home: '/root', user: 'root' },
         });
       }
       async boot_stage1_standalone(_store, profJson, _i, _r, _b, _e, optsJson) {
@@ -6985,24 +6988,24 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
   for (const isolated of [true, false]) {
     const env = launchStandalonePair({
       isolated,
-      initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
     });
     const cold = await env.api.ready;
     assert.equal(cold.error, undefined, `cold boot (${isolated}) failed: ${cold.error}`);
     assert.equal(cold.status.mounted_root.volume_uuid, 'vol-prov-1');
-    await env.api.writeFile('/etc/r6-marker', 'persisted-across-menu-reboot');
+    await env.api.writeFile('/var/r6-marker', 'persisted-across-menu-reboot');
 
-    const cmdOverride = isolated ? 'root=cowfs:UUID=auto rw quiet' : null;
+    const cmdOverride = isolated ? 'root=cowfs:UUID=auto ro quiet' : null;
     const rb = await env.api.rebootWithBootEntry('local:os-alt.conf', cmdOverride);
     assert.equal(rb.status.mounted_root.volume_uuid, 'vol-prov-1', `R5-H20 (${isolated}): menu reboot must reopen converted volume`);
     assert.equal(env.volumes.size, 1, `R5-H20 (${isolated}): must NOT provision a second volume on menu reboot`);
-    assert.equal(await env.api.readText('/etc/r6-marker'), 'persisted-across-menu-reboot');
+    assert.equal(await env.api.readText('/var/r6-marker'), 'persisted-across-menu-reboot');
 
     const rbRpc = env.rpcLog.find(r => r.cmd === 'reboot_with_boot_entry');
     assert.equal(rbRpc?.args?.bootProfile?.root?.cow_fs?.volume_uuid, 'vol-prov-1', 'R5-H20: RPC must pass refreshed bootProfile');
     if (isolated) {
       assert.equal(env.bootLog[1].opts?.bootEntry, 'local:os-alt.conf');
-      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto rw quiet');
+      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto ro quiet');
     } else {
       assert.equal(env.bootLog[1].oneshot, 'os-alt.conf');
     }
@@ -7020,13 +7023,13 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     const winnerProfile = {
       version: 1,
       root: { cow_fs: { volume_uuid: 'vol-winner-tab', writer_mode: 'exclusive' } },
-      default_user: 'user',
+      default_user: 'root',
       generation: null,
       recovery: false,
     };
     const env = launchStandalonePair({
       isolated,
-      initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
       onClaimHook: async (uuid, opts, rawStore) => {
         if (!coldBootDone) {
           // Simulate initial cold boot leaving profile unclaimed (e.g. entered menu before converting).
@@ -7040,12 +7043,12 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     });
     await env.api.ready;
     // Reset stored profile back to ephemeral (simulating a tab that initially stayed on menu/tmpfs before menu reboot converts).
-    await env.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+    await env.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false });
     coldBootDone = true;
     env.bootLog.length = 0;
     env.closeLog.length = 0;
 
-    const cmdOverride = isolated ? 'root=cowfs:UUID=auto rw os.test=r5h20' : null;
+    const cmdOverride = isolated ? 'root=cowfs:UUID=auto ro os.test=r5h20' : null;
     const rb = await env.api.rebootWithBootEntry('local:os-target.conf', cmdOverride);
     assert.equal(rb.status.mounted_root.volume_uuid, 'vol-winner-tab', `R5-H20 CAS-loss (${isolated}): must reopen winning tab UUID`);
     assert.equal(env.bootLog.length, 2, `R5-H20 CAS-loss (${isolated}): expected losing attempt + winner retry`);
@@ -7053,7 +7056,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     assert.ok(env.closeLog.some(c => c.uuid === env.bootLog[0].uuid), `R5-H20 CAS-loss (${isolated}): losing volume must be closed/pruned`);
     if (isolated) {
       assert.equal(env.bootLog[1].opts?.bootEntry, 'local:os-target.conf', 'R5-H20: CAS-loss retry must preserve bootEntry');
-      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto rw os.test=r5h20', 'R5-H20: CAS-loss retry must preserve cmdlineOverride');
+      assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto ro os.test=r5h20', 'R5-H20: CAS-loss retry must preserve cmdlineOverride');
     } else {
       assert.equal(env.bootLog[1].oneshot, 'os-target.conf', 'R5-H20 non-COI: CAS-loss retry must preserve bootEntry via /boot/loader/oneshot');
     }
@@ -7070,7 +7073,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       // (c1) Cold boot claim failure
       const coldEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         consoleObj: quietConsole,
         onClaimHook: async () => {
           throw new Error('IDB TransactionInactiveError (cold)');
@@ -7108,7 +7111,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let failMenuClose = false;
       const menuEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         consoleObj: quietConsole,
         onClaimHook: async () => {
           if (failMenuClaim) {
@@ -7122,7 +7125,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         },
       });
       await menuEnv.api.ready;
-      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false });
       menuEnv.closeLog.length = 0;
       failMenuClaim = true;
 
@@ -7182,8 +7185,8 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       if (!isolated) {
         assert.equal(menuEnv.bootLog.at(-1).oneshot, 'os-alt.conf');
       }
-      await menuEnv.api.writeFile('/etc/recovered', 'ok');
-      assert.equal(await menuEnv.api.readText('/etc/recovered'), 'ok');
+      await menuEnv.api.writeFile('/var/recovered', 'ok');
+      assert.equal(await menuEnv.api.readText('/var/recovered'), 'ok');
     }
   }
 
@@ -7236,7 +7239,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const winEntered = deferred();
       const winEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onClaimHook: async uuid => {
           winEntered.resolve(uuid);
           await winGate.promise;
@@ -7255,15 +7258,15 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       winGate.resolve();
       const coldOk = await winEnv.api.ready;
       assert.equal(coldOk.error, undefined);
-      await winEnv.api.writeFile('/etc/after-win', 'claimed');
-      assert.equal(await winEnv.api.readText('/etc/after-win'), 'claimed');
+      await winEnv.api.writeFile('/var/after-win', 'claimed');
+      assert.equal(await winEnv.api.readText('/var/after-win'), 'claimed');
 
       // (d2) Cold boot: claim paused -> EBUSY -> claim rejects -> ENODEV (0 stranded writes)
       const failGate = deferred();
       const failEntered = deferred();
       const failEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onClaimHook: async uuid => {
           failEntered.resolve(uuid);
           await failGate.promise;
@@ -7287,13 +7290,13 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const winnerProfile = {
         version: 1,
         root: { cow_fs: { volume_uuid: 'vol-r8-winner', writer_mode: 'exclusive' } },
-        default_user: 'user',
+        default_user: 'root',
         generation: null,
         recovery: false,
       };
       const menuEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onClaimHook: async (uuid, _opts, rawStore) => {
           if (!coldDone) return null;
           menuEntered.resolve(uuid);
@@ -7303,7 +7306,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         },
       });
       await menuEnv.api.ready;
-      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false });
       coldDone = true;
 
       const rebootPromise = menuEnv.api.rebootWithBootEntry('local:os-local.conf');
@@ -7314,8 +7317,8 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const rb = await rebootPromise;
       assert.equal(rb.status.mounted_root.volume_uuid, 'vol-r8-winner');
       assert.equal(menuEnv.volumes.get(losingUuid).size, 0, 'losing candidate must remain empty after CAS-loss retry');
-      await menuEnv.api.writeFile('/etc/winner-ok', 'yes');
-      assert.equal(await menuEnv.api.readText('/etc/winner-ok'), 'yes');
+      await menuEnv.api.writeFile('/var/winner-ok', 'yes');
+      assert.equal(await menuEnv.api.readText('/var/winner-ok'), 'yes');
     }
   });
 
@@ -7332,7 +7335,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let attempt = 0;
       const errEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           attempt += 1;
           if (attempt === 1) throw Object.assign(new Error('transient flush EIO'), { errno: 'EIO' });
@@ -7364,7 +7367,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let deferAttempt = 0;
       const deferEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           deferAttempt += 1;
           return deferAttempt === 1 ? { closed: false, pruned: false } : { closed: true, pruned: false };
@@ -7393,7 +7396,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const closeStarted = deferred();
       const overlapEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           closeStarted.resolve();
           await closeGate.promise;
@@ -7427,7 +7430,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       const phStarted = deferred();
       const phEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           phStarted.resolve();
           await phGate.promise;
@@ -7455,7 +7458,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let failClaimClose = true;
       const claimRetryEnv = launchStandalonePair({
         isolated,
-        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'root', generation: null, recovery: false },
         consoleObj: { ...console, warn: (...a) => warns.push(a.join(' ')) },
         onClaimHook: async () => { throw new Error('IDB quota failure'); },
         onCloseHook: async () => {
@@ -7486,7 +7489,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       let failFirst = true;
       const oneshotEnv = launchStandalonePair({
         isolated: false,
-        initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+        initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
         onCloseHook: async () => {
           if (failFirst) {
             failFirst = false;
@@ -7534,7 +7537,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     const raceGate = deferred();
     const raceEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6-race', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r8h6-race', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onCloseHook: async () => {
         await raceGate.promise;
         return { closed: true, pruned: false };
@@ -7559,7 +7562,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let pauseTrust = true;
     const trustRaceEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w1', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w1', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onTrustVerifyHook: async () => {
         if (!pauseTrust) return;
         pauseTrust = false;
@@ -7593,7 +7596,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let holdDupClose = true;
     const dupEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-dup', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-dup', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onCloseHook: async () => {
         if (holdDupClose) {
           holdDupClose = false;
@@ -7622,7 +7625,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let failNextTrust = false;
     const writeRaceEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onOneshotWriteHook: async entry => {
         if (delayFirstWrite && entry === 'first.conf') {
           delayFirstWrite = false;
@@ -7647,7 +7650,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     );
     await assert.rejects(
       () => writeRaceEnv.callWorkerDirect('reboot_with_profile', {
-        bootProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+        bootProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w2-write', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       }),
       err => err?.errno === 'EBUSY',
       'R9-W2: concurrent reboot_with_profile must also fail with EBUSY',
@@ -7671,7 +7674,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
 
     // (f5) R9-W3: Empty-entry cleanup across `reboot_with_boot_entry('')`, `reboot_with_profile`,
     //      and `boot` passes `sudo === true` to `unlink('/boot/loader/oneshot', true)`.
-    const sudoProfile = { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w3', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false };
+    const sudoProfile = { version: 1, root: { cow_fs: { volume_uuid: 'vol-r9w3', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false };
     let failCloseSudo = false;
     const sudoEnv = launchStandalonePair({
       isolated: false,
@@ -7714,7 +7717,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     let failPostConsumeBoot = true;
     const postConsumeEnv = launchStandalonePair({
       isolated: false,
-      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r10w1', writer_mode: 'exclusive' } }, default_user: 'user', generation: null, recovery: false },
+      initialProfile: { version: 1, root: { cow_fs: { volume_uuid: 'vol-r10w1', writer_mode: 'exclusive' } }, default_user: 'root', generation: null, recovery: false },
       onOfflineBootAfterConsumeHook: async consumed => {
         bootAttempts += 1;
         if (failPostConsumeBoot && consumed === 'second.conf') {
@@ -7745,4 +7748,3629 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     assert.equal(postConsumeEnv.bootLog.length, 2);
     assert.equal(postConsumeEnv.bootLog[1].oneshot, null);
   });
+});
+
+test('Phase 4 (#135): root-only BootProfile defaults, homed username validation, and Amutable legacy /etc reset contract', async () => {
+  const {
+    validateBootProfile,
+    isValidHomedUsername,
+    isValidDefaultUser,
+  } = await import('../web/kernel/boot-profile.js');
+
+  const def = defaultBootProfile();
+  assert.equal(def.default_user, 'root');
+  assert.equal(validateBootProfile({ version: 1, root: 'ephemeral' }).default_user, 'root');
+
+  for (const good of ['root', 'alice', 'bob_1-test', 'a', 'z'.repeat(32)]) {
+    assert.equal(isValidDefaultUser(good), true, `expected valid default_user '${good}'`);
+    assert.equal(validateBootProfile({ version: 1, root: 'ephemeral', default_user: good }).default_user, good);
+  }
+  assert.equal(isValidHomedUsername('root'), false, 'root is reserved for homed');
+  assert.equal(isValidHomedUsername('alice'), true);
+
+  for (const reserved of [
+    'nobody', 'exportd', 'wheel', 'nogroup', 'guest',
+    'admin', 'administrator', 'system', 'sysadmin', 'operator',
+    'official', 'support', 'security',
+    'daemon', 'bin', 'sys', 'sync', 'mail', 'www-data', 'sshd',
+    'root-alt', 'guest-1', 'systemd-homed',
+  ]) {
+    assert.equal(isValidDefaultUser(reserved), false, `reserved name '${reserved}' must be rejected`);
+    assert.throws(() => validateBootProfile({ version: 1, root: 'ephemeral', default_user: reserved }), /Invalid default_user/);
+  }
+  for (const bad of ['', 'Alice', '0bob', '-bob', '_bob', 'a'.repeat(33), 'bad:name', 'a/b', 'alice\n']) {
+    assert.equal(isValidDefaultUser(bad), false, `malformed name ${JSON.stringify(bad)} must be rejected`);
+    assert.throws(() => validateBootProfile({ version: 1, root: 'ephemeral', default_user: bad }), /Invalid default_user/);
+  }
+
+  // Verify web host & Stage 0 legacy mutable /etc reset guidance uses safe APIs (no window.confirm).
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes('amutable_legacy_etc_reset_required'));
+  assert.ok(clientSrc.includes('stage0_reset_legacy_root'));
+  assert.ok(clientSrc.includes('boot_reset_root_volume'));
+  assert.ok(clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0'));
+  assert.ok(!clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 1000'));
+
+  const stage0Src = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
+  assert.ok(stage0Src.includes('amutable_legacy_etc_reset_required'));
+  assert.ok(stage0Src.includes('data-stage0-reset-legacy-root'));
+  assert.ok(stage0Src.includes('stage0_reset_legacy_root'));
+  assert.ok(!stage0Src.includes('window.confirm'));
+
+  const consoleWinSrc = await readFile(join(ROOT, 'web/console-window.js'), 'utf8');
+  assert.ok(consoleWinSrc.includes('amutable_legacy_etc_reset_required'));
+  assert.ok(consoleWinSrc.includes('reset_legacy_root_volume'));
+  assert.ok(!consoleWinSrc.includes('innerHTML'));
+  assert.ok(!consoleWinSrc.includes('window.confirm'));
+});
+
+test('Phase 4 R2 (#1338 #4, B9, H9, H11): offline-installer RootTemplate/Base/PROTECTED_PATHS sync, COI+non-COI legacy root cutover & H11 desktop-shell teardown', async () => {
+  const { createBootProfileStore } = await import('../web/kernel/boot-profile.js');
+  const makeMemProfileIdb = initial => {
+    let stored = structuredClone(initial);
+    return {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore() {},
+            transaction(_name, mode, opts) {
+              const tx = { oncomplete: null, onerror: null, onabort: null, error: null, _wrote: false, abort() { tx.onabort?.(); } };
+              return {
+                durability: opts?.durability ?? 'default',
+                get error() { return tx.error; },
+                set oncomplete(fn) { tx.oncomplete = fn; },
+                set onerror(fn) { tx.onerror = fn; },
+                set onabort(fn) { tx.onabort = fn; },
+                abort() { tx.abort(); },
+                objectStore() {
+                  return {
+                    get() {
+                      const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                      queueMicrotask(() => {
+                        g.result = structuredClone(stored);
+                        g.onsuccess?.();
+                        if (mode === 'readonly' || !tx._wrote) tx.oncomplete?.();
+                      });
+                      return g;
+                    },
+                    put(val) {
+                      tx._wrote = true;
+                      stored = structuredClone(val);
+                      queueMicrotask(() => tx.oncomplete?.());
+                    },
+                  };
+                },
+              };
+            },
+            close() {},
+          };
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+  };
+  const osrBytes = Buffer.from('NAME="OS"\nID="os"\nVERSION_ID="3"\nPRETTY_NAME="OS Release v3"\n');
+  const osrNode = {
+    type: 'file',
+    sha384: sha384(osrBytes),
+    size: osrBytes.length,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [sha384(osrBytes)],
+  };
+  const emptyFile = {
+    type: 'file',
+    sha384: EMPTY_SHA384,
+    size: 0,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [],
+  };
+  const baseManifest = (kind, entries) => ({
+    format: 'os.image',
+    version: 4,
+    kind,
+    name: `test-${kind}`,
+    revision: '1',
+    abi: 1,
+    features: [],
+    level: 1,
+    provenance: {},
+    entries: entries.slice().sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  });
+
+  // 1. #1338 #4: RootTemplate accepts `/.extra`, `/.extra/sysext`, `/.extra/confext`, `/usr/lib`,
+  //    and regular file `/usr/lib/os-release`.
+  validateImageV4Manifest(baseManifest('roottemplate', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/.extra', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/.extra/confext', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/.extra/sysext', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/group', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+    { path: '/etc/passwd', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/root', uid: 0, gid: 0, mode: 0o700, node: { type: 'directory' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+    { path: '/var', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+  ]), 'roottemplate');
+
+  // 2. #1338 #1 + B12: Kind::Base allows baked file `/usr/lib/os-release` and valid `/lib -> usr/lib`,
+  //    while rejecting non-file `/usr/lib/os-release`, `/usr/lib/initrd-release`, whiteouts,
+  //    non-dir `/usr/lib`, and symlinks targeting protected paths.
+  validateImageV4Manifest(baseManifest('base', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/lib', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/lib' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+  ]), 'base');
+
+  for (const badBaseEntry of [
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc/os-release' } },
+    { path: '/usr/lib/initrd-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/usr/lib/.wh.os-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/usr/bad-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc/os-release' } },
+    { path: '/usr/bad-root-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/' } },
+    { path: '/usr/bad-etc-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc' } },
+    { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+  ]) {
+    assert.throws(
+      () => validateImageV4Manifest(baseManifest('base', [
+        { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+        badBaseEntry,
+      ]), 'base'),
+      /disallowed|forbidden/i,
+      `Kind::Base must reject ${badBaseEntry.path}`,
+    );
+  }
+
+  // 3. PROTECTED_PATHS sync for sysext/confext: block os-release, initrd-release, homed-keys, whiteouts, root-escape symlinks.
+  for (const [kind, badEntry] of [
+    ['sysext', { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode }],
+    ['sysext', { path: '/usr/lib/initrd-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['sysext', { path: '/usr/lib/.wh.os-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['sysext', { path: '/usr/lib', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['sysext', { path: '/usr/esc', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/' } }],
+    ['sysext', { path: '/usr/wh-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/bin/.wh.foo' } }],
+    ['confext', { path: '/etc/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode }],
+    ['confext', { path: '/etc/initrd-release', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['confext', { path: '/etc/os/homed-keys/evil.json', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['confext', { path: '/etc/.wh..wh..opq', uid: 0, gid: 0, mode: 0o644, node: emptyFile }],
+    ['confext', { path: '/etc/esc', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '..' } }],
+  ]) {
+    assert.throws(
+      () => validateImageV4Manifest(baseManifest(kind, [
+        { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+        badEntry,
+      ]), kind),
+      /disallowed|forbidden/i,
+      `${kind} must reject ${badEntry.path}`,
+    );
+  }
+
+  // 4. B9 + H9: Real `console-window.js` worker + main API in BOTH COI & non-COI modes!
+  const esbuildMod = await loadEsbuild();
+  const cwBuild = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/console-window.js'],
+    bundle: true,
+    format: 'iife',
+    minify: false,
+    write: false,
+    external: ['./pkg/*'],
+    define: {
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const cwBundle = cwBuild.outputFiles[0].text
+    .replaceAll('createOfflineInstaller()', '__vmCreateOfflineInstaller()')
+    .replaceAll('createBootProfileStore()', '__vmCreateBootProfileStore()')
+    .replaceAll('createCowfsStore({', '__vmCreateCowfsStore({')
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  const makeDomNode = () => {
+    const node = {
+      style: {},
+      dataset: {},
+      children: [],
+      textContent: '',
+      className: '',
+      value: '',
+      scrollTop: 0,
+      scrollHeight: 0,
+      append(...xs) { this.children.push(...xs); },
+      replaceChildren(...xs) { this.children = [...xs]; },
+      setAttribute() {},
+      removeAttribute() {},
+      remove() {},
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      scrollTo() {},
+      querySelector() { return null; },
+    };
+    return node;
+  };
+
+  for (const isolated of [true, false]) {
+    // Seed a Phase 3 profile with `default_user: 'user'` pointing at legacy root volume!
+    const idb = makeMemProfileIdb({
+      version: 1,
+      root: { cow_fs: { volume_uuid: 'legacy-p3-vol', writer_mode: 'fork_on_busy' } },
+      default_user: 'user',
+      generation: null,
+      recovery: false,
+    });
+    const locks = { request: async (_n, _o, fn) => fn({}) };
+    const profileStore = createBootProfileStore({ idb, locks });
+
+    let recoveryMode = true;
+    const resetCalls = [];
+    const bootProfilesSeen = [];
+    const wasmBytes = new Uint8Array([0, 97, 115, 109]);
+    const wasmSha = createHash('sha384').update(wasmBytes).digest('hex');
+
+    const mockStatus = () => (recoveryMode
+      ? {
+          stage: 'stage1_recovery',
+          mounted_root: null,
+          recovery: {
+            volume_uuid: 'legacy-p3-vol',
+            message: 'Legacy mutable /etc detected',
+            reason: { kind: 'amutable_legacy_etc_reset_required', found_layout: 'legacy', expected_layout: 'amutable-v1' },
+            available_snapshots: [],
+          },
+        }
+      : {
+          stage: 'stage2',
+          mounted_root: { volume_uuid: 'clean-amutable-v1-vol', writer_mode: 'fork_on_busy' },
+          recovery: null,
+        });
+
+    const mockWasmBindgen = async () => {};
+    mockWasmBindgen.Kernel = class MockKernel {
+      set_trust() {}
+      async boot_stage1_standalone(_store, profileJson) {
+        bootProfilesSeen.push(JSON.parse(profileJson));
+        return JSON.stringify(mockStatus());
+      }
+      async boot_menu_inspect() {
+        return JSON.stringify({ entries: [], loader: { timeout: { seconds: 0 } } });
+      }
+      standalone_status() { return JSON.stringify(mockStatus()); }
+      async boot_reset_root_volume(uuid) {
+        resetCalls.push({ mode: 'coi', uuid });
+        recoveryMode = false;
+        return JSON.stringify({ stage: 'stage0_menu' });
+      }
+      async close_clean_root() { return JSON.stringify({ closed: true }); }
+      async flush_root() { return JSON.stringify(null); }
+    };
+    mockWasmBindgen.OfflineBootRuntime = {
+      async boot(_store, profileJson) {
+        bootProfilesSeen.push(JSON.parse(profileJson));
+        return {
+          status: () => mockStatus(),
+          async boot_menu_inspect() {
+            return { entries: [], loader: { timeout: { seconds: 0 } } };
+          },
+          async reset_legacy_root_volume(uuid) {
+            resetCalls.push({ mode: 'non-coi', uuid });
+            recoveryMode = false;
+            return mockStatus();
+          },
+          async close_clean_with_prune() { return { closed: true }; },
+          async flush_for_suspend() { return null; },
+        };
+      },
+    };
+    const mockInstaller = {
+      async resolveInstalledForBoot() {
+        return {
+          releaseId: 'rel-p4-b9',
+          rolledBack: false,
+          pinnedGeneration: false,
+          release: { loader: { client_kernel_wasm: '/client_kernel_bg.wasm', client_kernel_sha384: wasmSha } },
+          imagesRaw: ['', '{}', '{}', '{}'],
+          images: { initramfs: {}, root_template: {}, base: {}, sysext: [], confext: [] },
+        };
+      },
+      async verifyInstalledOffline() {
+        return {
+          trustText: '{}', manifestText: '{}', signatureText: '{}',
+          kernelText: '{}', kernelSigText: '{}', initramfsDescText: '{}', initramfsSigText: '{}',
+          imagesRaw: ['', '{}', '{}', '{}'],
+          images: { initramfs: {}, root_template: {}, base: {}, sysext: [], confext: [] },
+        };
+      },
+      async readVerifiedBootAsset(_boot, path) {
+        return path.endsWith('.wasm') ? wasmBytes.slice() : new TextEncoder().encode('// mock');
+      },
+      async markBootHealthy() {},
+    };
+
+    class MockWorkerGlobalScope {
+      static [Symbol.hasInstance](v) { return Boolean(v && v.WorkerGlobalScope === MockWorkerGlobalScope); }
+    }
+    let hostOnMsg = null;
+    const workerSb = Object.assign(new MockWorkerGlobalScope(), {
+      WorkerGlobalScope: MockWorkerGlobalScope,
+      crossOriginIsolated: isolated,
+      location: new URL('https://os.test/console-window.js'),
+      crypto: webcrypto,
+      TextEncoder, TextDecoder, Headers, Request, Response,
+      URL: Object.assign(function (...a) { return new URL(...a); }, URL, {
+        createObjectURL: () => 'blob:https://os.test/mock-p4',
+        revokeObjectURL: () => {},
+      }),
+      Blob: class { constructor(p) { this.parts = p; } },
+      Uint8Array, ArrayBuffer,
+      structuredClone: v => JSON.parse(JSON.stringify(v)),
+      console, setTimeout, clearTimeout,
+      addEventListener() {}, removeEventListener() {},
+      postMessage(msg) { queueMicrotask(() => hostOnMsg?.({ data: msg })); },
+      onmessage: null,
+      __vmCreateOfflineInstaller: () => mockInstaller,
+      __vmCreateBootProfileStore: () => profileStore,
+      __vmCreateCowfsStore: () => ({ async listVolumes() { return []; } }),
+      __vmDynamicImport: async () => ({ default: mockWasmBindgen, Kernel: mockWasmBindgen.Kernel, OfflineBootRuntime: mockWasmBindgen.OfflineBootRuntime }),
+    });
+    workerSb.self = workerSb;
+    workerSb.globalThis = workerSb;
+
+    let created = false;
+    class LinkedWorker {
+      constructor() {
+        this._main = !created;
+        if (this._main) {
+          created = true;
+          vm.runInNewContext(cwBundle, workerSb, { filename: `p4-b9-worker-${isolated}.js` });
+        }
+      }
+      set onmessage(fn) { if (this._main) hostOnMsg = fn; }
+      get onmessage() { return this._main ? hostOnMsg : null; }
+      postMessage(msg) { if (this._main) queueMicrotask(() => workerSb.onmessage?.({ data: msg })); }
+      terminate() {}
+    }
+    const winSb = {
+      crossOriginIsolated: isolated,
+      location: new URL('https://os.test/console.html?standalone=1'),
+      opener: null,
+      crypto: webcrypto,
+      TextEncoder, TextDecoder, URL, URLSearchParams, Uint8Array, ArrayBuffer,
+      structuredClone: v => JSON.parse(JSON.stringify(v)),
+      Worker: LinkedWorker,
+      document: {
+        documentElement: makeDomNode(),
+        body: makeDomNode(),
+        title: '',
+        createElement: () => makeDomNode(),
+        createTextNode: t => ({ textContent: String(t) }),
+        getElementById: () => makeDomNode(),
+        querySelector: () => makeDomNode(),
+        addEventListener() {},
+      },
+      addEventListener() {}, removeEventListener() {},
+      console, setTimeout, clearTimeout,
+      __vmCreateOfflineInstaller: () => mockInstaller,
+      __vmCreateBootProfileStore: () => profileStore,
+      __vmCreateCowfsStore: () => ({ async listVolumes() { return []; } }),
+      __vmDynamicImport: async () => ({}),
+    };
+    winSb.window = winSb;
+    winSb.self = winSb;
+    winSb.globalThis = winSb;
+    vm.runInNewContext(cwBundle, winSb, { filename: `p4-b9-win-${isolated}.js` });
+    const api = winSb.osStandaloneConsole;
+    await api.ready;
+
+    // H9: Mismatched volume UUID MUST be rejected with EPERM (zero deletions)!
+    await assert.rejects(
+      () => api.resetLegacyRootVolume('other-unrelated-volume'),
+      err => err?.errno === 'EPERM',
+      `H9 (${isolated}): mismatched volume UUID must fail EPERM`,
+    );
+    assert.equal(resetCalls.length, 0);
+
+    // B9: Matching legacy volume UUID succeeds in BOTH COI and non-COI modes and resets default_user -> 'root'!
+    const nextStatus = await api.resetLegacyRootVolume('legacy-p3-vol');
+    assert.equal(nextStatus.stage, 'stage2');
+    assert.equal(nextStatus.mounted_root.volume_uuid, 'clean-amutable-v1-vol');
+    assert.deepEqual(resetCalls, [{ mode: isolated ? 'coi' : 'non-coi', uuid: 'legacy-p3-vol' }]);
+    const persisted = await profileStore.load();
+    assert.equal(persisted.default_user, 'root', `B9 (${isolated}): persisted profile must reset default_user -> 'root'`);
+    assert.equal(persisted.root.cow_fs.volume_uuid, 'clean-amutable-v1-vol');
+    assert.equal(persisted.recovery, false);
+    if (isolated) {
+      assert.equal(bootProfilesSeen.at(-1).default_user, 'root', 'B9 (COI): reboot profile must pass default_user=root');
+      assert.equal(bootProfilesSeen.at(-1).root.cow_fs.volume_uuid, null);
+    }
+
+    // H9: Once out of `amutable_legacy_etc_reset_required` recovery, calling resetLegacyRootVolume MUST fail EPERM!
+    await assert.rejects(
+      () => api.resetLegacyRootVolume('clean-amutable-v1-vol'),
+      err => err?.errno === 'EPERM',
+      `H9 (${isolated}): reset outside amutable_legacy_etc_reset_required must fail EPERM`,
+    );
+  }
+
+  // 5. Verify B9, H9 & H11 contracts in `web/kernel/client.js`.
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes("p.default_user = 'root';"), 'B9: client.js must reset default_user to root');
+  assert.ok(clientSrc.includes("activeFailure?.kind !== 'amutable_legacy_etc_reset_required'"), 'H9: client.js must gate stage0_reset_legacy_root on amutable_legacy_etc_reset_required');
+  assert.ok(clientSrc.includes('stopDesktopShellForOwner'), 'H11: client.js must stop prior desktop-shell across user switches');
+  assert.ok(clientSrc.includes('skipDesktopShellSync'), 'H11: client.js must coordinate desktop-shell stop/start between greeter switch and non-greeter login_refresh');
+  assert.ok(clientSrc.includes('assertServiceControlOk'), 'R2-H15: client.js must inspect structured ControlResponse::Error replies');
+  assert.ok(clientSrc.includes('user manager control socket peer credentials mismatch'), 'R2-H15: client.js must verify fallback user manager socket peerCred');
+  assert.ok(clientSrc.includes('desktop-shell fallback helper credentials mismatch'), 'R2-H15: client.js must verify fallback helper PID uid/gid before signaling');
+  assert.ok(clientSrc.includes('remountRootForReboot'), 'E2E #15: client.js machine_reboot must remount /usr & root via remountRootForReboot');
+  assert.ok(clientSrc.includes('const nextWorkspace = await guiExecutor.currentWorkspace()'), 'E2E #4: gui_greeter_switch_user must initialize session VFS via currentWorkspace() before gui_service_control_rpc');
+});
+
+test('Phase 4 R3 (R2-B1): validateSystemComposition accepts Base /lib -> usr/lib & /lib64 -> usr/lib and enforces composition.rs parity', () => {
+  const osrBytes = Buffer.from('NAME="OS"\nID="os"\nVERSION_ID="4"\nPRETTY_NAME="OS Release v4"\n');
+  const osrNode = {
+    type: 'file',
+    sha384: sha384(osrBytes),
+    size: osrBytes.length,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [sha384(osrBytes)],
+  };
+  const emptyFile = {
+    type: 'file',
+    sha384: EMPTY_SHA384,
+    size: 0,
+    chunk_size: CHUNK_SIZE_MIN,
+    chunks: [],
+  };
+  const manifest = (kind, entries) => ({
+    format: 'os.image',
+    version: 4,
+    kind,
+    name: `r2-b1-${kind}`,
+    revision: '1',
+    abi: 1,
+    features: [],
+    level: 1,
+    provenance: {},
+    entries: entries.slice().sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  });
+
+  const base = manifest('base', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/bin', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/bin' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/lib', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/lib' } },
+    { path: '/lib64', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/lib' } },
+    { path: '/opt', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/sbin', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'usr/sbin' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/lib/os-release', uid: 0, gid: 0, mode: 0o644, node: osrNode },
+    { path: '/usr/lib64', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'lib' } },
+    { path: '/usr/sbin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+  ]);
+  validateImageV4Manifest(base, 'base');
+  const composed = validateSystemComposition(base);
+  assert.equal(composed.get('/lib')?.node?.target, 'usr/lib');
+  assert.equal(composed.get('/lib64')?.node?.target, 'usr/lib');
+  assert.equal(composed.get('/usr/lib64')?.node?.target, 'lib');
+
+  // Valid sysext & confext symlinks compose cleanly alongside Base.
+  const goodSysext = manifest('sysext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin/demo', uid: 0, gid: 0, mode: 0o755, node: emptyFile },
+    { path: '/usr/bin/demo-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'demo' } },
+  ]);
+  const goodConfext = manifest('confext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/demo', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/demo/a.conf', uid: 0, gid: 0, mode: 0o644, node: emptyFile },
+    { path: '/etc/demo/cur.conf', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: 'a.conf' } },
+  ]);
+  validateSystemComposition(base, [goodSysext, goodConfext]);
+
+  // Base symlink targeting '/' or '/etc' or protected '/usr/lib/os-release' must be rejected.
+  for (const [label, extra] of [
+    ['base -> /', { path: '/usr/root-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/' } }],
+    ['base -> /etc', { path: '/usr/etc-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc' } }],
+    ['base -> /usr/lib/os-release', { path: '/usr/osr-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/lib/os-release' } }],
+  ]) {
+    assert.throws(
+      () => validateSystemComposition(manifest('base', [...base.entries, extra])),
+      /Image symlink escapes its roots/,
+      `composition must reject ${label}`,
+    );
+  }
+
+  // Sysext / Confext symlink targeting protected ancestor dirs ('/usr/lib', '/etc', '/etc/os') must be rejected.
+  const badSysext = manifest('sysext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/usr/bin/lib-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/usr/lib' } },
+  ]);
+  assert.throws(
+    () => validateSystemComposition(base, [badSysext]),
+    /Image symlink escapes its roots/,
+    'sysext symlink to protected ancestor /usr/lib must be rejected',
+  );
+
+  const badConfext = manifest('confext', [
+    { path: '/', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/os', uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } },
+    { path: '/etc/os-dir-link', uid: 0, gid: 0, mode: 0o777, node: { type: 'symlink', target: '/etc/os' } },
+  ]);
+  assert.throws(
+    () => validateSystemComposition(base, [badConfext]),
+    /Image symlink escapes its roots/,
+    'confext symlink to protected ancestor /etc/os must be rejected',
+  );
+});
+
+test('Phase 4 R4 (R3-H11, R3-H14, machine_reboot deadlock): fail-closed desktop-shell teardown, unclean close_clean_root, and non-deadlocking Stage 1 reboot', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const bundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_BUILD_ASSET_SIZES__: JSON.stringify({}),
+      __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundled.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  async function spawnClientWorker({
+    closeCleanImpl,
+    rebootBootStage = 'stage2',
+    onStage1Exec = null,
+    controlRpcImpl = null,
+    localSwitchImpl = null,
+    lockStatusUid = () => 0,
+    loginState = { uid: 0, gid: 0, id: 'sid-0', user: 'root', generation: 1 },
+    crossOriginIsolated = true,
+  } = {}) {
+    let vmJsonParse;
+    let bootVfsCalls = 0;
+    let bootCowfsCalls = 0;
+    let localSwitchCalls = 0;
+    let loginResetCalls = 0;
+    let stage2AfterSwitch = false;
+    const rpcLog = [];
+
+    class MockKernel {
+      set_trust() {}
+      set_allow_unsigned_oci_dev() {}
+      async boot_vfs() { bootVfsCalls += 1; return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root() {
+        bootCowfsCalls += 1;
+        const stage = bootCowfsCalls === 1 ? 'stage2' : rebootBootStage;
+        return JSON.stringify({ stage, mounted_root: { volume_uuid: 'v-r4' } });
+      }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() {
+        return JSON.stringify({ stage: stage2AfterSwitch || bootCowfsCalls <= 1 ? 'stage2' : rebootBootStage });
+      }
+      authorize_machine_reboot() {}
+      async machine_init_action(reqJson) {
+        const req = JSON.parse(reqJson);
+        return JSON.stringify({ boot: req.op === 'reboot' ? 'b-2' : 'b-1', services: [] });
+      }
+      async close_clean_root() {
+        if (closeCleanImpl) return closeCleanImpl();
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+      async gui_local_lock_status() { return { uid: lockStatusUid(), username: lockStatusUid() === 0 ? 'root' : 'alice' }; }
+      async gui_local_switch_user(username, password) {
+        localSwitchCalls += 1;
+        if (localSwitchImpl) return localSwitchImpl(username, password);
+        return { username, uid: username === 'root' ? 0 : 60001, gid: username === 'root' ? 0 : 60001, home: username === 'root' ? '/root' : '/home/alice' };
+      }
+      async ensure_user_session_rpc() { return { status: 'ok' }; }
+      gui_session_helper() { return 77; }
+      async gui_service_control_rpc(isSystem, sid, reqJson) {
+        const req = JSON.parse(reqJson);
+        rpcLog.push({ isSystem, sid, op: req.op, unit: req.unit });
+        if (controlRpcImpl) return controlRpcImpl(isSystem, sid, req);
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active' } };
+        return { status: 'ok' };
+      }
+      async reexec() {
+        stage2AfterSwitch = true;
+        return JSON.stringify({ pid: 1, path: '/usr/bin/init' });
+      }
+      is_service_image() { return false; }
+      async exec() { return JSON.stringify({ pid: 1 }); }
+      async proc_statat() { return JSON.stringify({ mode: 0o100644 }); }
+      gui_modal_active() { return false; }
+    }
+
+    const wasmBindgenFn = async () => {};
+    wasmBindgenFn.Kernel = MockKernel;
+    const fakeTestStores = {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    };
+
+    const responses = new Map();
+    let reqId = 1;
+    const activeTimers = new Set();
+    const sandbox = {
+      location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+      crossOriginIsolated,
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => vmJsonParse(JSON.stringify(v)),
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      clearTimeout: t => {
+        activeTimers.delete(t);
+        clearTimeout(t);
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      indexedDB: undefined,
+      navigator: {},
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      __osTestStores: fakeTestStores,
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('offline-installer.js')) {
+          return {
+            createOfflineInstaller: () => ({
+              async getState() {
+                return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+              },
+            }),
+          };
+        }
+        if (s.includes('executor-host.js')) {
+          return {
+            async resetMountHost() {},
+            async reconcile() {},
+            async currentWorkspace() {
+              return { id: loginState.id, identity: { uid: loginState.uid, gid: loginState.gid, user: loginState.user } };
+            },
+            mountSocketOp: async req => (mountSocketOpImpl ? mountSocketOpImpl(req) : {}),
+            async exec(argv, opts) {
+              const firstBin = Array.isArray(argv?.[0]) ? argv[0][0] : argv?.[0];
+              if (firstBin === '/init' && onStage1Exec) {
+                return onStage1Exec(opts, sandbox.kernelRequest);
+              }
+              let finishPid1;
+              const done = new Promise(resolve => { finishPid1 = resolve; });
+              opts?.onJob?.({
+                started: true,
+                pids: [1],
+                signal: () => finishPid1({ status: 0 }),
+              });
+              return done;
+            },
+          };
+        }
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              constructor() { this.view = { ...loginState }; }
+              async reset() {
+                loginResetCalls += 1;
+                this.view = { ...loginState };
+                return { session: { ...this.view } };
+              }
+              async tick() {}
+              async call() { return {}; }
+              current() { return { session: { ...this.view } }; }
+            },
+          };
+        }
+        return {};
+      },
+      fetch: async () => new Response(null, { status: 404 }),
+      onmessage: null,
+      postMessage(msg) {
+        if (msg && msg.id != null && responses.has(msg.id)) {
+          const { resolve, reject } = responses.get(msg.id);
+          responses.delete(msg.id);
+          if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+          else resolve(msg.ok);
+        }
+      },
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vmJsonParse = vm.runInContext('JSON.parse', ctx);
+    vm.runInContext(workerBundleCode, ctx);
+
+    const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+      const id = reqId++;
+      responses.set(id, { resolve, reject });
+      sandbox.onmessage({ data: { v: 2, id, type, args } });
+    });
+    await rpc('init');
+    return {
+      rpc,
+      dispose: () => {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      },
+      stats: () => ({ bootVfsCalls, bootCowfsCalls, localSwitchCalls, loginResetCalls, rpcLog }),
+    };
+  }
+
+  // 1. R3-H14: machine_reboot MUST propagate close_clean_root() rejection without remounting.
+  {
+    const h = await spawnClientWorker({
+      closeCleanImpl: async () => { throw new Error('ENOSPC flushing root'); },
+    });
+    try {
+      const before = h.stats();
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => /clean root close failed/.test(err.message),
+        'R3-H14: close_clean_root rejection must fail machine_reboot',
+      );
+      const after = h.stats();
+      assert.equal(after.bootVfsCalls, before.bootVfsCalls, 'R3-H14: must not remount VFS after close_clean_root failure');
+      assert.equal(after.bootCowfsCalls, before.bootCowfsCalls, 'R3-H14: must not remount root CowFS after close_clean_root failure');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 2. R3-H14: machine_reboot MUST reject `{ shutdown: { clean: false } }` without remounting.
+  {
+    const h = await spawnClientWorker({
+      closeCleanImpl: async () => JSON.stringify({ closed: true, clean: false, shutdown: { clean: false, mode: 'reboot' } }),
+    });
+    try {
+      const before = h.stats();
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EIO' && /unclean shutdown/.test(err.message),
+        'R3-H14: unclean shutdown marker must fail machine_reboot',
+      );
+      const after = h.stats();
+      assert.equal(after.bootVfsCalls, before.bootVfsCalls, 'R3-H14: must not remount VFS after unclean shutdown marker');
+      assert.equal(after.bootCowfsCalls, before.bootCowfsCalls, 'R3-H14: must not remount root CowFS after unclean shutdown marker');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 3. svc-lifecycle-policies regression: Stage 1 reboot invoking serialized `reexec` via
+  //    `kernelRequest` MUST NOT deadlock on `serially` queue!
+  {
+    assert.ok(clientSrc.includes("'system_power_action', 'machine_reboot'"), 'machine_reboot must be in isConcurrentCall');
+    let stage1ReexecRan = false;
+    const h = await spawnClientWorker({
+      rebootBootStage: 'stage1',
+      onStage1Exec: async (_opts, kernelRequest) => {
+        // Call a `serially`-queued RPC (`reexec`) from inside Stage 1 boot during `machine_reboot`.
+        await kernelRequest('reexec', { pid: 1, path: '/usr/bin/init', argv: ['/usr/bin/init'] });
+        stage1ReexecRan = true;
+        return new Promise(() => {}); // PID 1 keeps running after switch_root handoff
+      },
+    });
+    let timer;
+    try {
+      const res = await Promise.race([
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('machine_reboot deadlocked!')), 3000);
+          timer.unref?.();
+        }),
+      ]);
+      assert.equal(stage1ReexecRan, true, 'Stage 1 reexec must run without serially deadlock during machine_reboot');
+      assert.equal(res.boot, 'b-2');
+    } finally {
+      clearTimeout(timer);
+      h.dispose();
+    }
+  }
+
+  // 4. R3-H11: gui_greeter_switch_user MUST NOT swallow stopDesktopShellForOwner failures
+  //    or proceed calling gui_local_switch_user while prior shell may still be running.
+  {
+    const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+    let failStop = false;
+    let failNextStart = false;
+    const unitStates = new Map();
+    const h = await spawnClientWorker({
+      loginState,
+      lockStatusUid: () => loginState.uid,
+      controlRpcImpl: async (_isSystem, _sid, req) => {
+        if (req.op === 'stop') {
+          if (failStop) {
+            return { status: 'error', errno: 'EPERM', message: 'stop desktop-shell denied' };
+          }
+          unitStates.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'start' && req.unit === 'graphical.target' && failNextStart) {
+          return { status: 'error', errno: 'EIO', message: 'new desktop-shell failed to start' };
+        }
+        if (req.op === 'start' || req.op === 'restart') {
+          unitStates.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            unitStates.set(_isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: unitStates.get(req.unit) ?? 'active' } };
+        }
+        return { status: 'ok' };
+      },
+      localSwitchImpl: async username => {
+        loginState.uid = username === 'root' ? 0 : 60001;
+        loginState.gid = loginState.uid;
+        loginState.id = `sid-${username}`;
+        loginState.user = username;
+        loginState.generation += 1;
+        return { username, uid: loginState.uid, gid: loginState.gid, home: username === 'root' ? '/root' : '/home/alice' };
+      },
+    });
+    await h.rpc('gui_start_desktop', {});
+
+    failStop = true;
+    await assert.rejects(
+      h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+      err => err.errno === 'EPERM',
+      'R3-H11: gui_greeter_switch_user must propagate stopDesktopShellForOwner error',
+    );
+    assert.equal(h.stats().localSwitchCalls, 0, 'R3-H11: must not call gui_local_switch_user when outgoing shell stop fails');
+
+    // Also test login_refresh when outgoing shell stop fails!
+    loginState.uid = 60001;
+    loginState.gid = 60001;
+    loginState.id = 'sid-alice';
+    loginState.user = 'alice';
+    const resetsBefore = h.stats().loginResetCalls;
+    await assert.rejects(
+      h.rpc('login_refresh', {}),
+      err => err.errno === 'EPERM',
+      'R3-H11: login_refresh must propagate stopDesktopShellForOwner error',
+    );
+    assert.equal(h.stats().loginResetCalls, resetsBefore, 'R3-H11: login_refresh must not call login.reset() after stop failure');
+
+    // Now allow stop, but fail starting alice's new shell -> activeDesktopShell must NOT be
+    // updated to alice (subsequent switch back to root must not fail trying to stop non-existent alice shell).
+    loginState.uid = 0;
+    loginState.gid = 0;
+    loginState.id = 'sid-root';
+    loginState.user = 'root';
+    failStop = false;
+    failNextStart = true;
+    await assert.rejects(
+      h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+      err => err.errno === 'EIO',
+      'R3-H11: start failure must propagate and not silently update activeDesktopShell',
+    );
+    // Outgoing shell for alice never became active, so even with failStop=true switching back to root
+    // does not attempt to stop a non-existent shell!
+    failStop = true;
+    failNextStart = false;
+    const switchedBack = await h.rpc('gui_greeter_switch_user', { username: 'root', password: '' });
+    assert.equal(switchedBack.uid, 0);
+    h.dispose();
+  }
+});
+
+test('Phase 4 R5 (R4-H10, R4-M18, R4-M19, E2E #7): activeDesktopShell recovery, reboot EBUSY & retry auth, and compat-bridge transient retry', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const bundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_BUILD_ASSET_SIZES__: JSON.stringify({}),
+      __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundled.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  async function spawnR5Worker({
+    closeCleanImpl,
+    controlRpcImpl = null,
+    localSwitchImpl = null,
+    lockStatusImpl = null,
+    mountSocketOpImpl = null,
+    loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 },
+    initialBoot = 'b-1',
+  } = {}) {
+    let vmJsonParse;
+    let currentBoot = initialBoot;
+    let bootSeq = 1;
+    let rebootActionCalls = 0;
+    let loginResetCalls = 0;
+    const rpcLog = [];
+
+    class MockKernel {
+      set_trust() {}
+      set_allow_unsigned_oci_dev() {}
+      async boot_vfs() { return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root() { return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-r5' } }); }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+      authorize_machine_reboot(boot) {
+        if (!boot || boot !== currentBoot) {
+          throw { errno: 'ESTALE', detail: `machine boot generation mismatch: got ${boot}, expected ${currentBoot}` };
+        }
+      }
+      async machine_init_action(reqJson) {
+        const req = JSON.parse(reqJson);
+        if (req.op === 'reboot') {
+          rebootActionCalls += 1;
+          if (!req.boot || req.boot !== currentBoot) {
+            throw { errno: 'ESTALE', detail: `reboot boot mismatch: got ${req.boot}, expected ${currentBoot}` };
+          }
+          bootSeq += 1;
+          currentBoot = `b-${bootSeq}`;
+        }
+        return JSON.stringify({ boot: currentBoot, services: [] });
+      }
+      async close_clean_root() {
+        if (closeCleanImpl) return closeCleanImpl();
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+      async gui_local_lock_status() {
+        if (lockStatusImpl) return lockStatusImpl();
+        return { uid: loginState.uid, username: loginState.user };
+      }
+      async gui_local_switch_user(username, password) {
+        if (localSwitchImpl) return localSwitchImpl(username, password);
+        loginState.uid = username === 'root' ? 0 : 60001;
+        loginState.gid = loginState.uid;
+        loginState.id = `sid-${username}`;
+        loginState.user = username;
+        loginState.generation += 1;
+        return { username, uid: loginState.uid, gid: loginState.gid, home: username === 'root' ? '/root' : '/home/alice' };
+      }
+      async ensure_user_session_rpc() { return { status: 'ok' }; }
+      gui_session_helper() { return 77; }
+      async gui_service_control_rpc(isSystem, sid, reqJson) {
+        const req = JSON.parse(reqJson);
+        rpcLog.push({ isSystem, sid, op: req.op, unit: req.unit });
+        if (controlRpcImpl) return controlRpcImpl(isSystem, sid, req);
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active' } };
+        return { status: 'ok' };
+      }
+      async system_power_control_rpc() { return { status: 'ok' }; }
+      async reexec() { return JSON.stringify({ pid: 1, path: '/usr/bin/init' }); }
+      is_service_image() { return false; }
+      async exec() { return JSON.stringify({ pid: 1 }); }
+      async proc_statat() { return JSON.stringify({ mode: 0o100644 }); }
+      gui_modal_active() { return false; }
+    }
+
+    const wasmBindgenFn = async () => {};
+    wasmBindgenFn.Kernel = MockKernel;
+    const fakeTestStores = {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    };
+    const responses = new Map();
+    let reqId = 1;
+    const activeTimers = new Set();
+    const sandbox = {
+      location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+      crossOriginIsolated: true,
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => vmJsonParse(JSON.stringify(v)),
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      clearTimeout: t => {
+        activeTimers.delete(t);
+        clearTimeout(t);
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      indexedDB: undefined,
+      navigator: {},
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      __osTestStores: fakeTestStores,
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('offline-installer.js')) {
+          return {
+            createOfflineInstaller: () => ({
+              async getState() {
+                return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+              },
+            }),
+          };
+        }
+        if (s.includes('executor-host.js')) {
+          return {
+            async resetMountHost() {},
+            async reconcile() {},
+            async currentWorkspace() {
+              return { id: loginState.id, identity: { uid: loginState.uid, gid: loginState.gid, user: loginState.user } };
+            },
+            mountSocketOp: async req => (mountSocketOpImpl ? mountSocketOpImpl(req) : {}),
+            async exec(_argv, opts) {
+              let finishPid1;
+              const done = new Promise(resolve => { finishPid1 = resolve; });
+              opts?.onJob?.({
+                started: true,
+                pids: [1],
+                signal: () => finishPid1({ status: 0 }),
+              });
+              return done;
+            },
+          };
+        }
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              constructor() { this.view = { ...loginState }; }
+              async reset() {
+                loginResetCalls += 1;
+                this.view = { ...loginState };
+                return { session: { ...this.view } };
+              }
+              async tick() {}
+              async call() { return {}; }
+              current() { return { session: { ...this.view } }; }
+            },
+          };
+        }
+        return {};
+      },
+      fetch: async () => new Response(null, { status: 404 }),
+      onmessage: null,
+      postMessage(msg) {
+        if (msg && msg.id != null && responses.has(msg.id)) {
+          const { resolve, reject } = responses.get(msg.id);
+          responses.delete(msg.id);
+          if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+          else resolve(msg.ok);
+        }
+      },
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vmJsonParse = vm.runInContext('JSON.parse', ctx);
+    vm.runInContext(workerBundleCode, ctx);
+
+    const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+      const id = reqId++;
+      responses.set(id, { resolve, reject });
+      sandbox.onmessage({ data: { v: 2, id, type, args } });
+    });
+    await rpc('init');
+    return {
+      rpc,
+      dispose: () => {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      },
+      stats: () => ({ currentBoot, rebootActionCalls, loginResetCalls, rpcLog }),
+    };
+  }
+
+  // 1. R4-H10 (gui_greeter_switch_user): When `start` succeeds and `waitUnitActive` fails,
+  //    if compensating `stopDesktopShellForOwner` FAILS (`{ status: 'error' }`), `activeDesktopShell`
+  //    MUST stay pointing at the running owner so subsequent switches never skip teardown!
+  {
+    const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+    let failAliceWait = false;
+    let failAliceStop = false;
+    const unitStates = new Map();
+    const h = await spawnR5Worker({
+      loginState,
+      mountSocketOpImpl: async () => {
+        if (failAliceStop) throw { errno: 'EPERM', detail: 'fallback helper stop denied' };
+        return {};
+      },
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'stop') {
+          if (!isSystem && req.unit === 'desktop-shell.service' && failAliceStop) {
+            return { status: 'error', errno: 'EPERM', message: 'cannot stop alice desktop-shell' };
+          }
+          unitStates.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'start' || req.op === 'restart') {
+          unitStates.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            unitStates.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'status' && !isSystem && req.unit === 'desktop-shell.service' && failAliceWait) {
+          return { status: 'unit', unit: { name: req.unit, state: 'failed', last_error: 'alice shell wait failed' } };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: unitStates.get(req.unit) ?? 'active' } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h.rpc('gui_start_desktop', {});
+      failAliceWait = true;
+      failAliceStop = true;
+      await assert.rejects(
+        h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+        err => err.errno === 'EIO' && /alice shell wait failed/.test(err.message),
+        'R4-H10: waitUnitActive failure must propagate',
+      );
+      // Because compensating stop for alice failed, activeDesktopShell MUST still track alice!
+      // A subsequent switch back to root MUST attempt to stop alice's shell and reject EPERM!
+      failAliceWait = false;
+      const stopsBeforeSwitch = h.stats().rpcLog.filter(r => r.op === 'stop' && r.unit === 'desktop-shell.service').length;
+      assert.equal(stopsBeforeSwitch, 1, 'R4-H10: compensating stop must run via gui_service_control_rpc');
+      await assert.rejects(
+        h.rpc('gui_greeter_switch_user', { username: 'root', password: '' }),
+        err => err.errno === 'EPERM',
+        'R4-H10: subsequent switch must not skip teardown when compensating stop failed',
+      );
+      const stopsAfterSwitch = h.stats().rpcLog.filter(r => r.op === 'stop' && r.unit === 'desktop-shell.service').length;
+      assert.equal(stopsAfterSwitch, 2, 'R4-H10: subsequent switch must retry stopping tracked alice shell');
+      // Once stopping alice's shell succeeds, switching back to root succeeds cleanly.
+      failAliceStop = false;
+      const back = await h.rpc('gui_greeter_switch_user', { username: 'root', password: '' });
+      assert.equal(back.uid, 0);
+
+      // Conversely, when waitUnitActive fails AND compensating stop SUCCEEDS, activeDesktopShell
+      // becomes null so switching back to root does NOT fail even if stop is later denied.
+      failAliceWait = true;
+      failAliceStop = false;
+      await assert.rejects(
+        h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+        err => err.errno === 'EIO',
+      );
+      failAliceWait = false;
+      failAliceStop = true;
+      const backAfterCleanStop = await h.rpc('gui_greeter_switch_user', { username: 'root', password: '' });
+      assert.equal(backAfterCleanStop.uid, 0);
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 2. R4-H10 (restore-wait failure in gui_greeter_switch_user): When `gui_local_switch_user`
+  //    rejects and restore `start` succeeds while restore `waitUnitActive` + compensating stop fail,
+  //    `activeDesktopShell` MUST preserve the restored owner (root) so next switch tears it down!
+  {
+    let failAuth = false;
+    let failRootWait = false;
+    let rootStops = 0;
+    const unitStates2 = new Map();
+    const h2 = await spawnR5Worker({
+      loginState: { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 },
+      localSwitchImpl: async username => {
+        if (failAuth) throw { errno: 'EACCES', detail: 'bad password' };
+        return { username, uid: 60001, gid: 60001, home: '/home/alice' };
+      },
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'stop' && isSystem && req.unit === 'desktop-shell-root.service') {
+          rootStops += 1;
+          if (rootStops >= 2) {
+            return { status: 'error', errno: 'EPERM', message: 'cannot stop restored root shell' };
+          }
+          unitStates2.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'stop') {
+          unitStates2.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'start' || req.op === 'restart') {
+          unitStates2.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            unitStates2.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'status' && isSystem && req.unit === 'desktop-shell-root.service' && failRootWait) {
+          return { status: 'unit', unit: { name: req.unit, state: 'failed', last_error: 'restore wait failed' } };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: unitStates2.get(req.unit) ?? 'active' } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h2.rpc('gui_start_desktop', {});
+      failAuth = true;
+      failRootWait = true;
+      await assert.rejects(
+        h2.rpc('gui_greeter_switch_user', { username: 'alice', password: 'wrong' }),
+        err => err.errno === 'EACCES',
+      );
+      assert.equal(rootStops, 2, 'R4-H10: pre-switch stop + compensating restore stop must both execute');
+      // Next switch with valid credentials MUST still see root tracked and fail on stop #3 (EPERM)!
+      failAuth = false;
+      failRootWait = false;
+      await assert.rejects(
+        h2.rpc('gui_greeter_switch_user', { username: 'alice', password: 'correct' }),
+        err => err.errno === 'EPERM',
+        'R4-H10: restored root shell must remain tracked after failed restore-wait + failed compensating stop',
+      );
+      assert.equal(rootStops, 3);
+    } finally {
+      h2.dispose();
+    }
+  }
+
+  // 3. R4-H10 (`login_refresh` gui_local_lock_status error handling before login.reset() +
+  //    waitUnitActive failure preserving activeDesktopShell):
+  {
+    const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+    let failLockStatus = false;
+    let failAliceWait = false;
+    let failAliceStop = false;
+    const unitStates3 = new Map();
+    const h = await spawnR5Worker({
+      loginState,
+      mountSocketOpImpl: async () => {
+        if (failAliceStop) throw { errno: 'EPERM', detail: 'fallback helper stop denied' };
+        return {};
+      },
+      lockStatusImpl: async () => {
+        if (failLockStatus) throw { errno: 'EIO', detail: 'passwd read error' };
+        return { uid: loginState.uid, username: loginState.user };
+      },
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'stop') {
+          if (!isSystem && req.unit === 'desktop-shell.service' && failAliceStop) {
+            return { status: 'error', errno: 'EPERM', message: 'stop alice denied' };
+          }
+          unitStates3.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'start' || req.op === 'restart') {
+          unitStates3.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            unitStates3.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'status' && !isSystem && req.unit === 'desktop-shell.service' && failAliceWait) {
+          return { status: 'unit', unit: { name: req.unit, state: 'failed', last_error: 'alice refresh wait failed' } };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: unitStates3.get(req.unit) ?? 'active' } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h.rpc('gui_start_desktop', {});
+      failLockStatus = true;
+      const resetsBefore = h.stats().loginResetCalls;
+      await assert.rejects(
+        h.rpc('login_refresh', {}),
+        err => err.errno === 'EIO',
+        'R4-H10: login_refresh must propagate gui_local_lock_status error',
+      );
+      assert.equal(h.stats().loginResetCalls, resetsBefore, 'R4-H10: login.reset() must NOT run if gui_local_lock_status fails');
+
+      // Now allow lock status (account switched to alice), fail alice wait + compensating stop ->
+      // activeDesktopShell must retain alice so a subsequent refresh back to root tries to stop alice!
+      failLockStatus = false;
+      loginState.uid = 60001;
+      loginState.gid = 60001;
+      loginState.id = 'sid-alice';
+      loginState.user = 'alice';
+      failAliceWait = true;
+      failAliceStop = true;
+      await assert.rejects(
+        h.rpc('login_refresh', {}),
+        err => err.errno === 'EIO' && /alice refresh wait failed/.test(err.message),
+      );
+      loginState.uid = 0;
+      loginState.gid = 0;
+      loginState.id = 'sid-root-2';
+      loginState.user = 'root';
+      failAliceWait = false;
+      await assert.rejects(
+        h.rpc('login_refresh', {}),
+        err => err.errno === 'EPERM',
+        'R4-H10: login_refresh must keep alice tracked when compensating stop fails',
+      );
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 4. R4-M18: Concurrent `close_clean_root`, `boot_cowfs_root`, `system_power_action`, and
+  //    second `machine_reboot` MUST reject with `EBUSY` while `machineRebootInFlight` is true!
+  {
+    let releaseClose;
+    const closeGate = new Promise(resolve => { releaseClose = resolve; });
+    let closeStarted;
+    const closeEntered = new Promise(resolve => { closeStarted = resolve; });
+    let gateUsed = false;
+    const h = await spawnR5Worker({
+      closeCleanImpl: async () => {
+        if (!gateUsed) {
+          gateUsed = true;
+          closeStarted();
+          await closeGate;
+        }
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      },
+    });
+    try {
+      const rebootP = h.rpc('machine_reboot', { boot: 'b-1' });
+      await closeEntered;
+      await assert.rejects(h.rpc('close_clean_root', {}), err => err.errno === 'EBUSY', 'R4-M18: close_clean_root must reject EBUSY mid-reboot');
+      await assert.rejects(h.rpc('boot_cowfs_root', {}), err => err.errno === 'EBUSY', 'R4-M18: boot_cowfs_root must reject EBUSY mid-reboot');
+      await assert.rejects(
+        h.rpc('system_power_action', { action: 'reboot' }),
+        err => err.errno === 'EBUSY',
+        'R4-M18: system_power_action must reject EBUSY mid-reboot',
+      );
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EBUSY',
+        'R4-M18: concurrent machine_reboot must reject EBUSY',
+      );
+      releaseClose();
+      const rebootRes = await rebootP;
+      assert.equal(rebootRes.boot, 'b-2');
+      // After reboot completes, close_clean_root succeeds again.
+      const closedAfter = await h.rpc('close_clean_root', {});
+      assert.equal(closedAfter.closed, true);
+    } finally {
+      releaseClose?.();
+      h.dispose();
+    }
+  }
+
+  // 5. R4-M19: `machine_reboot` MUST NOT rotate boot/login identity before `close_clean_root()`
+  //    succeeds, so retrying with the original `args.boot` succeeds after a transient close failure!
+  {
+    let attempt = 0;
+    const h = await spawnR5Worker({
+      closeCleanImpl: async () => {
+        attempt += 1;
+        if (attempt === 1) throw { errno: 'EIO', detail: 'transient close failure' };
+        if (attempt === 2) return JSON.stringify({ closed: false, clean: true, pruned: false });
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      },
+    });
+    try {
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => /clean root close failed/.test(err.message),
+      );
+      assert.equal(h.stats().rebootActionCalls, 0, 'R4-M19: must not call machine_init_action(reboot) when close_clean_root rejects');
+      assert.equal(h.stats().currentBoot, 'b-1', 'R4-M19: boot ID must remain b-1 for retry authorization');
+
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EIO' && /unclean shutdown/.test(err.message),
+      );
+      assert.equal(h.stats().rebootActionCalls, 0, 'R4-M19: must not rotate boot ID when close_clean_root returns closed:false');
+      assert.equal(h.stats().currentBoot, 'b-1');
+
+      // Third attempt succeeds with the original `b-1` boot token!
+      const ok = await h.rpc('machine_reboot', { boot: 'b-1' });
+      assert.equal(ok.boot, 'b-2');
+      assert.equal(h.stats().rebootActionCalls, 1);
+      assert.equal(h.stats().currentBoot, 'b-2');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 6. E2E #7: `waitUnitActive` in `client.js` recovers from transient ECONNRESET / ENOENT,
+  //    and `compat-bridge.js` retries `bootDesktopSession(false)` on transient ECONNRESET / ENOENT / EAGAIN.
+  {
+    let statusAttempts = 0;
+    const h = await spawnR5Worker({
+      controlRpcImpl: async (_isSystem, _sid, req) => {
+        if (req.op === 'status' && req.unit === 'desktop-shell-root.service') {
+          statusAttempts += 1;
+          if (statusAttempts === 1) throw { errno: 'ECONNRESET', detail: 'Connection reset by peer' };
+          if (statusAttempts === 2) throw { errno: 'ENOENT', detail: 'No such file or directory' };
+        }
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active' } };
+        return { status: 'ok' };
+      },
+    });
+    try {
+      const started = await h.rpc('gui_start_desktop', {});
+      assert.equal(started.supported, true);
+      assert.equal(statusAttempts, 3, 'waitUnitActive must retry transient ECONNRESET/ENOENT');
+    } finally {
+      h.dispose();
+    }
+
+    // Behavioral VM test of `web/gui/compat-bridge.js` transient `ECONNRESET`/`ENOENT`/`EAGAIN` retry!
+    const compatBundled = await esbuildMod.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { installDesktopCompatBridge } from './web/gui/compat-bridge.js';
+          globalThis.__createDesktopCompatBridge = installDesktopCompatBridge;
+        `,
+        resolveDir: ROOT,
+        loader: 'js',
+      },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      minify: false,
+      plugins: [{
+        name: 'mock-compat-deps',
+        setup(build) {
+          build.onResolve({ filter: /\/kernel\/protocol\.js$/ }, () => ({ path: 'mock-protocol', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-protocol$/, namespace: 'mock' }, () => ({
+            contents: `
+              export const kernelCall = (...a) => globalThis.__mockKernelCall(...a);
+              export const kernelPort = () => globalThis.__mockKernelPort();
+            `,
+          }));
+          build.onResolve({ filter: /host-adapter\.js$/ }, () => ({ path: 'mock-adapter', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-adapter$/, namespace: 'mock' }, () => ({
+            contents: `
+              export class HostPresentationAdapter {
+                constructor() { this.surfaces = new Map(); }
+                display() {}
+              }
+            `,
+          }));
+          build.onResolve({ filter: /media-broker\.js$/ }, () => ({ path: 'mock-media', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-media$/, namespace: 'mock' }, () => ({
+            contents: `
+              export const createHostMediaBroker = () => ({
+                resetAll() {}, cleanupSurface() {}, handleMediaControl() {}, handleSessionEventsCmd() {},
+              });
+            `,
+          }));
+          build.onResolve({ filter: /source-registry\.js$/ }, () => ({ path: 'mock-sr', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-sr$/, namespace: 'mock' }, () => ({
+            contents: `export const savedSourceStore = { async list() { return []; } };`,
+          }));
+          build.onResolve({ filter: /pqc-auth-client\.js$/ }, () => ({ path: 'mock-pqc-auth', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-pqc-auth$/, namespace: 'mock' }, () => ({
+            contents: `export const getRecoveryKeyVerifiedAt = () => 0; export const isStrictVolatileMode = () => false;`,
+          }));
+          build.onResolve({ filter: /pqc-bootstrap-modal\.js$/ }, () => ({ path: 'mock-pqc-modal', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-pqc-modal$/, namespace: 'mock' }, () => ({
+            contents: `export const dismissOneTimeSecretDialogs = () => {};`,
+          }));
+        },
+      }],
+    });
+    let startDesktopAttempts = 0;
+    const startedApps = [];
+    const handlers = new Map();
+    const activeCompatTimers = new Set();
+    const mockPort = {
+      on(ev, fn) { handlers.set(ev, fn); },
+      async request(type, args) {
+        if (type === 'gui_start_desktop') {
+          startDesktopAttempts += 1;
+          if (startDesktopAttempts === 1) throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+          if (startDesktopAttempts === 2) throw Object.assign(new Error('No such file or directory'), { errno: 'ENOENT' });
+          if (startDesktopAttempts === 3) throw Object.assign(new Error('Resource temporarily unavailable'), { errno: 'EAGAIN' });
+          return { supported: true, seatEpoch: 1 };
+        }
+        if (type === 'gui_input' && args?.event?.op === 'seat_layout_init') {
+          handlers.get('gui-display')?.({ op: 'layout_ready' });
+          return null;
+        }
+        if (type === 'gui_start') {
+          startedApps.push(args?.program);
+          return 100 + startedApps.length;
+        }
+        return null;
+      },
+    };
+    const compatSb = {
+      crossOriginIsolated: true,
+      location: new URL('http://127.0.0.1:8787/'),
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      ResizeObserver: class { observe() {} },
+      CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      Event: class Event { constructor(type) { this.type = type; } },
+      document: {
+        title: '',
+        documentElement: { dataset: {}, style: {} },
+        querySelector: () => null,
+        addEventListener() {},
+      },
+      addEventListener() {},
+      dispatchEvent() {},
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => { activeCompatTimers.delete(t); fn(...a); }, Math.min(ms, 10));
+        t.unref?.();
+        activeCompatTimers.add(t);
+        return t;
+      },
+      clearTimeout: t => { activeCompatTimers.delete(t); clearTimeout(t); },
+      __mockKernelCall: async () => null,
+      __mockKernelPort: () => mockPort,
+    };
+    compatSb.window = compatSb;
+    compatSb.self = compatSb;
+    compatSb.globalThis = compatSb;
+    try {
+      vm.runInNewContext(compatBundled.outputFiles[0].text, compatSb);
+      const bridge = compatSb.__createDesktopCompatBridge({});
+      bridge.start({});
+      await new Promise(resolve => {
+        const poll = setInterval(() => {
+          if (startedApps.includes('terminal') && startedApps.includes('files')) {
+            clearInterval(poll);
+            resolve();
+          }
+        }, 10);
+        setTimeout(() => { clearInterval(poll); resolve(); }, 3000).unref?.();
+      });
+      assert.equal(startDesktopAttempts, 4, 'E2E #7: bootDesktopSession(false) must retry transient ECONNRESET/ENOENT/EAGAIN until active');
+      assert.ok(startedApps.includes('terminal') && startedApps.includes('files'), 'E2E #7: terminal and files must launch after transient retry succeeds');
+    } finally {
+      for (const t of activeCompatTimers) clearTimeout(t);
+      activeCompatTimers.clear();
+    }
+  }
+});
+
+test('Phase 4 R6 (E2E #4, R5-H8, R5-H9, R5-M12, R5-M19, R5-M20, R5-L10, R5-L11): re-switch desktop-shell, wait-on-stop & restart, reboot drain ordering, sync power guard, partial-shell cleanup, and compat-bridge promise/deadline guards', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const bundled = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('rel-p4-r6'),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_SW_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_OFFLINE_INSTALLER_V__: JSON.stringify(''),
+      __OS_BOOT_STORAGE_V__: JSON.stringify(''),
+      __OS_CLOUDFS_OPFS_V__: JSON.stringify(''),
+      __OS_CONSOLE_WINDOW_V__: JSON.stringify(''),
+      __OS_RELEASE_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundled.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  async function spawnR6Worker({
+    closeCleanImpl = null,
+    controlRpcImpl = null,
+    localSwitchImpl = null,
+    lockStatusImpl = null,
+    drainImpl = null,
+    liveUserPidsImpl = null,
+    machineInitActionImpl = null,
+    executorImportGate = null,
+    reconcileImpl = null,
+    loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 },
+    initialBoot = 'b-1',
+  } = {}) {
+    let vmJsonParse;
+    let currentBoot = initialBoot;
+    let bootSeq = 1;
+    let rebootActionCalls = 0;
+    let drainCalls = 0;
+    let localSwitchCalls = 0;
+    let loginResetCalls = 0;
+    const rpcLog = [];
+    const timeline = [];
+
+    class MockKernel {
+      set_trust() {}
+      set_allow_unsigned_oci_dev() {}
+      async boot_vfs() { return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root() { return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-r6' } }); }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+      authorize_machine_reboot(boot) {
+        if (!boot || boot !== currentBoot) {
+          throw { errno: 'ESTALE', detail: `machine boot generation mismatch: got ${boot}, expected ${currentBoot}` };
+        }
+      }
+      machine_drain_for_reboot(boot) {
+        drainCalls += 1;
+        timeline.push(`drain:${boot}`);
+        if (!boot || boot !== currentBoot) {
+          throw { errno: 'ESTALE', detail: `drain boot mismatch: got ${boot}, expected ${currentBoot}` };
+        }
+        if (drainImpl) return JSON.stringify(drainImpl(boot));
+        return JSON.stringify({ signalled: 0, pids: [] });
+      }
+      live_user_pids() {
+        if (liveUserPidsImpl) return JSON.stringify(liveUserPidsImpl());
+        return JSON.stringify([]);
+      }
+      async machine_init_action(reqJson) {
+        const req = JSON.parse(reqJson);
+        if (machineInitActionImpl) {
+          return machineInitActionImpl(req, {
+            getBoot: () => currentBoot,
+            advanceBoot: () => {
+              rebootActionCalls += 1;
+              bootSeq += 1;
+              currentBoot = `b-${bootSeq}`;
+              return currentBoot;
+            },
+          });
+        }
+        if (req.op === 'reboot') {
+          timeline.push(`init_reboot:${req.boot}`);
+          rebootActionCalls += 1;
+          if (!req.boot || req.boot !== currentBoot) {
+            throw { errno: 'ESTALE', detail: `reboot boot mismatch: got ${req.boot}, expected ${currentBoot}` };
+          }
+          bootSeq += 1;
+          currentBoot = `b-${bootSeq}`;
+        }
+        return JSON.stringify({ boot: currentBoot, services: [] });
+      }
+      async close_clean_root() {
+        timeline.push('close_clean_root');
+        if (closeCleanImpl) return closeCleanImpl();
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+      async gui_local_lock_status() {
+        if (lockStatusImpl) return lockStatusImpl();
+        return { uid: loginState.uid, username: loginState.user };
+      }
+      async gui_local_switch_user(username, password) {
+        localSwitchCalls += 1;
+        timeline.push(`switch:${username}`);
+        if (localSwitchImpl) return localSwitchImpl(username, password);
+        loginState.uid = username === 'root' ? 0 : 60004;
+        loginState.gid = loginState.uid;
+        loginState.id = `sid-${username}-${loginState.generation + 1}`;
+        loginState.user = username;
+        loginState.generation += 1;
+        return { username, uid: loginState.uid, gid: loginState.gid, home: username === 'root' ? '/root' : `/home/${username}` };
+      }
+      async ensure_user_session_rpc() { return { status: 'ok' }; }
+      gui_session_helper() { return 77; }
+      async gui_service_control_rpc(isSystem, sid, reqJson) {
+        const req = JSON.parse(reqJson);
+        rpcLog.push({ isSystem, sid, op: req.op, unit: req.unit });
+        if (controlRpcImpl) return controlRpcImpl(isSystem, sid, req);
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active' } };
+        return { status: 'ok' };
+      }
+      async system_power_control_rpc() { return { status: 'ok' }; }
+      async reexec() { return JSON.stringify({ pid: 1, path: '/usr/bin/init' }); }
+      is_service_image() { return false; }
+      async exec() { return JSON.stringify({ pid: 1 }); }
+      async proc_statat() { return JSON.stringify({ mode: 0o100644 }); }
+      gui_modal_active() { return false; }
+    }
+
+    const wasmBindgenFn = async () => {};
+    wasmBindgenFn.Kernel = MockKernel;
+    const fakeTestStores = {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    };
+    const responses = new Map();
+    let reqId = 1;
+    const activeTimers = new Set();
+    const sandbox = {
+      location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+      crossOriginIsolated: true,
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => vmJsonParse(JSON.stringify(v)),
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      clearTimeout: t => {
+        activeTimers.delete(t);
+        clearTimeout(t);
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      indexedDB: undefined,
+      navigator: {},
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      __osTestStores: fakeTestStores,
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('offline-installer.js')) {
+          return {
+            createOfflineInstaller: () => ({
+              async getState() {
+                return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+              },
+            }),
+          };
+        }
+        if (s.includes('executor-host.js')) {
+          if (executorImportGate) await executorImportGate();
+          return {
+            async resetMountHost() {},
+            async reconcile() {
+              timeline.push('reconcile');
+              if (reconcileImpl) await reconcileImpl();
+            },
+            async currentWorkspace() {
+              return { id: loginState.id, identity: { uid: loginState.uid, gid: loginState.gid, user: loginState.user } };
+            },
+            mountSocketOp: async () => ({}),
+            async exec(_argv, opts) {
+              let finishPid1;
+              const done = new Promise(resolve => { finishPid1 = resolve; });
+              opts?.onJob?.({
+                started: true,
+                pids: [1],
+                signal: () => finishPid1({ status: 0 }),
+              });
+              return done;
+            },
+          };
+        }
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              constructor() { this.view = { ...loginState }; }
+              async reset() {
+                loginResetCalls += 1;
+                timeline.push('login_reset');
+                this.view = { ...loginState };
+                return { session: { ...this.view } };
+              }
+              async tick() {}
+              async call() { return {}; }
+              current() { return { session: { ...this.view } }; }
+            },
+          };
+        }
+        return {};
+      },
+      fetch: async () => new Response(null, { status: 404 }),
+      onmessage: null,
+      postMessage(msg) {
+        if (msg && msg.id != null && responses.has(msg.id)) {
+          const { resolve, reject } = responses.get(msg.id);
+          responses.delete(msg.id);
+          if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+          else resolve(msg.ok);
+        }
+      },
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vmJsonParse = vm.runInContext('JSON.parse', ctx);
+    vm.runInContext(workerBundleCode, ctx);
+
+    const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+      const id = reqId++;
+      responses.set(id, { resolve, reject });
+      sandbox.onmessage({ data: { v: 2, id, type, args } });
+    });
+    await rpc('init');
+    return {
+      rpc,
+      dispose: () => {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      },
+      stats: () => ({ currentBoot, rebootActionCalls, drainCalls, localSwitchCalls, loginResetCalls, rpcLog, timeline }),
+    };
+  }
+
+  // 1. LIVE E2E #4 (`mounts-manager-ui`): Re-switch `root -> user -> root -> user` when
+  //    `graphical.target` stays `active` after `stop desktop-shell.service` and starting
+  //    an already-active `graphical.target` is a no-op!
+  {
+    const sysUnits = new Map([['compositor.service', 'inactive'], ['desktop-shell-root.service', 'inactive'], ['graphical.target', 'inactive']]);
+    const userUnits = new Map([['graphical.target', 'inactive'], ['desktop-shell.service', 'inactive']]);
+    const h = await spawnR6Worker({
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        const units = isSystem ? sysUnits : userUnits;
+        if (req.op === 'start') {
+          if (!isSystem && req.unit === 'graphical.target') {
+            // Simulate already-active graphical.target being a no-op on desktop-shell.service!
+            if (units.get('graphical.target') !== 'active') {
+              units.set('graphical.target', 'active');
+              units.set('desktop-shell.service', 'active');
+            }
+          } else if (isSystem && req.unit === 'graphical.target') {
+            units.set('graphical.target', 'active');
+            units.set('compositor.service', 'active');
+          } else {
+            units.set(req.unit, 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'stop') {
+          units.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: units.get(req.unit) ?? 'inactive' } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h.rpc('gui_start_desktop', {});
+      assert.equal(sysUnits.get('desktop-shell-root.service'), 'active');
+
+      // 1st switch: root -> owner_user
+      await h.rpc('gui_greeter_switch_user', { username: 'owner_user', password: 'pw' });
+      assert.equal(sysUnits.get('desktop-shell-root.service'), 'inactive');
+      assert.equal(userUnits.get('graphical.target'), 'active');
+      assert.equal(userUnits.get('desktop-shell.service'), 'active');
+
+      // Switch back: owner_user -> root (stops desktop-shell.service; graphical.target stays active!)
+      await h.rpc('gui_greeter_switch_user', { username: 'root', password: '' });
+      assert.equal(userUnits.get('desktop-shell.service'), 'inactive');
+      assert.equal(userUnits.get('graphical.target'), 'active');
+      assert.equal(sysUnits.get('desktop-shell-root.service'), 'active');
+
+      // 2nd switch back: root -> owner_user MUST explicitly start desktop-shell.service!
+      await h.rpc('gui_greeter_switch_user', { username: 'owner_user', password: 'pw' });
+      assert.equal(sysUnits.get('desktop-shell-root.service'), 'inactive');
+      assert.equal(userUnits.get('desktop-shell.service'), 'active');
+      const explicitStarts = h.stats().rpcLog.filter(r => !r.isSystem && r.op === 'start' && r.unit === 'desktop-shell.service');
+      assert.equal(explicitStarts.length, 1, 'E2E #4: second switch back to user must explicitly start inactive desktop-shell.service');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 2. R5-H8 Part 1: `stopDesktopShellForOwner` MUST wait until the unit transitions
+  //    `stopping -> inactive` before clearing `activeDesktopShell` / switching user, and
+  //    retain `activeDesktopShell` if status polling fails during stop.
+  {
+    const units = new Map([['compositor.service', 'inactive'], ['desktop-shell-root.service', 'inactive'], ['desktop-shell.service', 'inactive']]);
+    let rootStoppingPollsRemaining = 0;
+    let failRootStopStatus = false;
+    const events = [];
+    const h = await spawnR6Worker({
+      localSwitchImpl: async username => {
+        events.push(`local_switch:${username}:root=${units.get('desktop-shell-root.service')}`);
+        return { username, uid: username === 'root' ? 0 : 60004, gid: username === 'root' ? 0 : 60004, home: `/home/${username}` };
+      },
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'start' || req.op === 'restart') {
+          units.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            units.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'stop') {
+          if (req.unit === 'desktop-shell-root.service') {
+            units.set(req.unit, 'stopping');
+            rootStoppingPollsRemaining = 3;
+          } else {
+            units.set(req.unit, 'inactive');
+          }
+          return { status: 'ok', message: `stopping ${req.unit}` };
+        }
+        if (req.op === 'status') {
+          if (req.unit === 'desktop-shell-root.service' && units.get(req.unit) === 'stopping') {
+            if (failRootStopStatus) {
+              return { status: 'error', errno: 'EIO', message: 'manager status error during stop' };
+            }
+            if (rootStoppingPollsRemaining > 0) {
+              rootStoppingPollsRemaining -= 1;
+              return { status: 'unit', unit: { name: req.unit, state: 'stopping' } };
+            }
+            units.set(req.unit, 'inactive');
+          }
+          return { status: 'unit', unit: { name: req.unit, state: units.get(req.unit) ?? 'inactive' } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h.rpc('gui_start_desktop', {});
+      // First: status fails during stop -> switch MUST reject EIO, NOT call gui_local_switch_user,
+      // and RETAIN activeDesktopShell so the next switch retries stop!
+      failRootStopStatus = true;
+      await assert.rejects(
+        h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+        err => err.errno === 'EIO',
+        'R5-H8: stop wait error must fail switch closed',
+      );
+      assert.equal(h.stats().localSwitchCalls, 0, 'R5-H8: must not switch user while stop wait failed');
+
+      // Second: allow stopping -> inactive after 3 polls; switch MUST wait until inactive BEFORE switching!
+      failRootStopStatus = false;
+      await h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' });
+      assert.deepEqual(events, ['local_switch:alice:root=inactive'], 'R5-H8: outgoing shell must reach inactive before local switch runs');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 3. R5-H8 Part 2: `startOrRestartDesktop(true)` MUST NOT clear `activeDesktopShell` before
+  //    stopping the prior shell; failed stop retains `activeDesktopShell` and aborts compositor restart,
+  //    while failed compositor restart after clean stop leaves no orphaned shell.
+  {
+    const units = new Map([['compositor.service', 'inactive'], ['desktop-shell-root.service', 'inactive'], ['desktop-shell.service', 'inactive']]);
+    let failRootStop = false;
+    let failCompositorRestart = false;
+    const h = await spawnR6Worker({
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'stop') {
+          if (req.unit === 'desktop-shell-root.service' && failRootStop) {
+            return { status: 'error', errno: 'EPERM', message: 'stop denied during restart' };
+          }
+          units.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'restart' && req.unit === 'compositor.service' && failCompositorRestart) {
+          return { status: 'error', errno: 'EIO', message: 'compositor restart failed' };
+        }
+        if (req.op === 'start' || req.op === 'restart') {
+          units.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            units.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: units.get(req.unit) ?? 'inactive' } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h.rpc('gui_start_desktop', {});
+      // Fail stopping existing shell during gui_restart_desktop:
+      failRootStop = true;
+      await assert.rejects(
+        h.rpc('gui_restart_desktop', {}),
+        err => err.errno === 'EPERM',
+        'R5-H8: gui_restart_desktop must fail when stopping prior shell fails',
+      );
+      const compRestarts = h.stats().rpcLog.filter(r => r.op === 'restart' && r.unit === 'compositor.service');
+      assert.equal(compRestarts.length, 0, 'R5-H8: compositor must not restart when prior shell stop failed');
+      // activeDesktopShell MUST still be tracked, so switching user still tries to stop it and hits EPERM!
+      await assert.rejects(
+        h.rpc('gui_greeter_switch_user', { username: 'alice', password: 'pw' }),
+        err => err.errno === 'EPERM',
+        'R5-H8: activeDesktopShell must remain tracked after failed gui_restart_desktop stop',
+      );
+
+      // Now allow stopping root shell, but fail compositor restart -> root shell IS stopped first
+      // and activeDesktopShell becomes null so no orphaned shell remains.
+      failRootStop = false;
+      failCompositorRestart = true;
+      await assert.rejects(
+        h.rpc('gui_restart_desktop', {}),
+        err => err.errno === 'EIO',
+        'R5-H8: compositor restart failure must propagate',
+      );
+      assert.equal(units.get('desktop-shell-root.service'), 'inactive', 'R5-H8: existing shell must be stopped before compositor restart');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 4. R5-H9 + R5-M20: `machine_reboot` drains live user processes BEFORE `close_clean_root()`
+  //    without rotating `state.boot`, blocks concurrent direct `machine_init_action(reboot)`
+  //    with `EBUSY`, and rotates `state.boot` AFTER `close_clean_root()` succeeds!
+  {
+    let livePids = [42];
+    let releaseClose;
+    const closeGate = new Promise(resolve => { releaseClose = resolve; });
+    let closeStarted;
+    const closeEntered = new Promise(resolve => { closeStarted = resolve; });
+    let closeAttempt = 0;
+    const h = await spawnR6Worker({
+      drainImpl: () => ({ signalled: livePids.length, pids: [...livePids] }),
+      reconcileImpl: async () => {
+        // Simulate trap flushing & process exit on reconcile BEFORE close_clean_root!
+        livePids = [];
+      },
+      liveUserPidsImpl: () => livePids,
+      closeCleanImpl: async () => {
+        closeAttempt += 1;
+        if (closeAttempt === 1) {
+          throw { errno: 'EIO', detail: 'transient close error after drain' };
+        }
+        if (closeAttempt === 2) {
+          closeStarted();
+          await closeGate;
+        }
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      },
+    });
+    try {
+      // Attempt 1: drain runs before close_clean_root; close fails -> boot stays b-1 for retry!
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => /clean root close failed/.test(err.message),
+      );
+      assert.equal(h.stats().drainCalls, 1, 'R5-H9: machine_drain_for_reboot must run before close_clean_root');
+      assert.equal(h.stats().rebootActionCalls, 0, 'R5-H9: boot must NOT rotate when close_clean_root fails');
+      assert.equal(h.stats().currentBoot, 'b-1');
+      assert.equal(livePids.length, 0, 'R5-H9: live user PIDs must be drained via reconcile before close_clean_root');
+
+      // Attempt 2: hold inside close_clean_root and verify concurrent direct machine_init_action(reboot) rejects EBUSY (R5-M20)!
+      livePids = [99];
+      const rebootP = h.rpc('machine_reboot', { boot: 'b-1' });
+      await closeEntered;
+      await assert.rejects(
+        h.rpc('machine_init_action', { action: { op: 'reboot', boot: 'b-1' } }),
+        err => err.errno === 'EBUSY',
+        'R5-M20: direct machine_init_action(reboot) must reject EBUSY while machine_reboot is in flight',
+      );
+      // Non-reboot machine_init_action (inspect) must still work while machine_reboot is in flight!
+      const insp = await h.rpc('machine_init_action', { action: { op: 'inspect' } });
+      assert.equal(insp.boot, 'b-1');
+      releaseClose();
+      const rb = await rebootP;
+      assert.equal(rb.boot, 'b-2');
+      // Verify strict ordering: drain -> reconcile -> close_clean_root -> init_reboot!
+      const tl = h.stats().timeline;
+      const lastDrain = tl.lastIndexOf('drain:b-1');
+      const lastClose = tl.lastIndexOf('close_clean_root');
+      const lastInitReboot = tl.lastIndexOf('init_reboot:b-1');
+      assert.ok(lastDrain >= 0 && lastClose > lastDrain && lastInitReboot > lastClose, `R5-H9 ordering violated: ${JSON.stringify(tl)}`);
+    } finally {
+      releaseClose?.();
+      h.dispose();
+    }
+
+    // Also verify symmetrically: direct machine_init_action(reboot) in flight blocks machine_reboot with EBUSY!
+    let releaseDirect;
+    const directGate = new Promise(resolve => { releaseDirect = resolve; });
+    let directEntered;
+    const directReady = new Promise(resolve => { directEntered = resolve; });
+    const hSym = await spawnR6Worker({
+      machineInitActionImpl: async (req, ctrl) => {
+        if (req.op === 'reboot') {
+          directEntered();
+          await directGate;
+          return JSON.stringify({ boot: ctrl.advanceBoot(), services: [] });
+        }
+        return JSON.stringify({ boot: ctrl.getBoot(), services: [] });
+      },
+    });
+    try {
+      const directP = hSym.rpc('machine_init_action', { action: { op: 'reboot', boot: 'b-1' } });
+      await directReady;
+      await assert.rejects(
+        hSym.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EBUSY',
+        'R5-M20: machine_reboot must reject EBUSY while direct machine_init_action(reboot) is in flight',
+      );
+      releaseDirect();
+      const res = await directP;
+      assert.equal(res.boot, 'b-2');
+    } finally {
+      releaseDirect?.();
+      hSym.dispose();
+    }
+  }
+
+  // 5. R5-M12: `system_power_action` MUST claim `pendingPowerAction` and `rootLifecycleInFlight`
+  //    synchronously BEFORE any `await` (including executor import AND no-PID-1 fallback close)!
+  {
+    let releaseExecImport;
+    const execImportGate = new Promise(resolve => { releaseExecImport = resolve; });
+    let execImportStarted;
+    const execImportEntered = new Promise(resolve => { execImportStarted = resolve; });
+    let gateImportArmed = false;
+    let gatedImport = false;
+    let releaseFallbackClose;
+    const fallbackCloseGate = new Promise(resolve => { releaseFallbackClose = resolve; });
+    let fallbackCloseStarted;
+    const fallbackCloseEntered = new Promise(resolve => { fallbackCloseStarted = resolve; });
+    let gateCloseArmed = false;
+    let gatedClose = false;
+    const h = await spawnR6Worker({
+      executorImportGate: async () => {
+        if (gateImportArmed && !gatedImport) {
+          gatedImport = true;
+          execImportStarted();
+          await execImportGate;
+        }
+      },
+      closeCleanImpl: async () => {
+        if (gateCloseArmed && !gatedClose) {
+          gatedClose = true;
+          fallbackCloseStarted();
+          await fallbackCloseGate;
+        }
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      },
+    });
+    try {
+      // Stop PID 1 so `system_power_action` takes the no-PID-1 fallback after executor import,
+      // while `guiExecutor` is still unset so the first `await` is `import('/executor-host.js')`!
+      await h.rpc('machine_init_leave', {});
+      gateImportArmed = true;
+      gateCloseArmed = true;
+      // Launch system_power_action (reboot) — pauses at first `await import('/executor-host.js')`!
+      const p1 = h.rpc('system_power_action', { action: 'reboot', bootMenu: false });
+      await execImportEntered;
+      // Even BEFORE executor import finishes, conflicting lifecycle ops MUST reject EBUSY!
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EBUSY',
+        'R5-M12: machine_reboot must reject EBUSY while system_power_action awaits executor import',
+      );
+      await assert.rejects(
+        h.rpc('system_power_action', { action: 'poweroff' }),
+        err => err.errno === 'EBUSY',
+        'R5-M12: conflicting poweroff must reject EBUSY while reboot awaits executor import',
+      );
+      await assert.rejects(
+        h.rpc('close_clean_root', {}),
+        err => err.errno === 'EBUSY',
+        'R5-M12: close_clean_root must reject EBUSY while system_power_action is in flight',
+      );
+      await assert.rejects(
+        h.rpc('machine_init_action', { action: { op: 'reboot', boot: 'b-1' } }),
+        err => err.errno === 'EBUSY',
+        'R5-M12: direct machine_init_action(reboot) must reject EBUSY while system_power_action is in flight',
+      );
+      // Same-action caller coalesces & upgrades bootMenu!
+      const p2 = h.rpc('system_power_action', { action: 'reboot', bootMenu: true });
+
+      // Release executor import -> PID 1 is stopped, so it enters no-PID-1 fallback close_clean_root()!
+      releaseExecImport();
+      await fallbackCloseEntered;
+      // During no-PID-1 fallback close_clean_root(), machine_reboot MUST STILL reject EBUSY!
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EBUSY',
+        'R5-M12: machine_reboot must reject EBUSY during no-PID-1 fallback close_clean_root',
+      );
+      releaseFallbackClose();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1.ok, true);
+      assert.equal(r1.bootMenu, true);
+      assert.equal(r2.bootMenu, true);
+      // Once settled, lifecycle locks are released cleanly!
+      const after = await h.rpc('close_clean_root', {});
+      assert.equal(after.closed, true);
+    } finally {
+      releaseExecImport?.();
+      releaseFallbackClose?.();
+      h.dispose();
+    }
+  }
+
+  // 6. R5-M19: During parallel `gui_start_desktop`, if `desktop-shell-root.service` starts
+  //    while `compositor.service` fails (`desktopActive` stays `false`), `login_refresh` MUST
+  //    include `Boolean(activeDesktopShell)` in `hadDesktop` and tear it down before `login.reset()`!
+  {
+    const loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 };
+    const units = new Map([['compositor.service', 'failed'], ['desktop-shell-root.service', 'inactive']]);
+    const h = await spawnR6Worker({
+      loginState,
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'start') {
+          if (req.unit === 'desktop-shell-root.service') units.set(req.unit, 'active');
+          return { status: 'ok' };
+        }
+        if (req.op === 'stop') {
+          units.set(req.unit, 'inactive');
+          return { status: 'ok' };
+        }
+        if (req.op === 'status') {
+          const st = units.get(req.unit) ?? 'inactive';
+          return {
+            status: 'unit',
+            unit: { name: req.unit, state: st, ...(st === 'failed' ? { last_error: 'compositor failed' } : {}) },
+          };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await assert.rejects(
+        h.rpc('gui_start_desktop', {}),
+        err => err.errno === 'EIO' && /compositor failed/.test(err.message),
+      );
+      assert.equal(units.get('desktop-shell-root.service'), 'active', 'R5-M19 setup: desktop-shell-root.service became active while compositor failed');
+
+      // Switch local account to alice and call login_refresh -> MUST tear down desktop-shell-root.service
+      // BEFORE login.reset() and NOT try to launch a replacement shell while desktopActive is false!
+      loginState.uid = 60004;
+      loginState.gid = 60004;
+      loginState.id = 'sid-alice';
+      loginState.user = 'alice';
+      await h.rpc('login_refresh', {});
+      assert.equal(units.get('desktop-shell-root.service'), 'inactive', 'R5-M19: login_refresh must tear down partially started activeDesktopShell');
+      const aliceShellStarts = h.stats().rpcLog.filter(r => !r.isSystem && r.op === 'start');
+      assert.equal(aliceShellStarts.length, 0, 'R5-M19: must not start replacement desktop-shell when desktopActive was false');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 7. R5-L10 & R5-L11 (`web/gui/compat-bridge.js`):
+  //    (a) Superseded `bootInitialWithRetry` MUST NOT clobber `restartGraphical()`'s `bootPromise`
+  //        or prematurely resolve `desktopReadyResolve` in `finally`.
+  //    (b) After sleeping until deadline, `bootInitialWithRetry` MUST re-check `Date.now() < deadline`
+  //        and NOT launch an extra `bootDesktopSession(false)` attempt!
+  {
+    const compatBundled = await esbuildMod.build({
+      absWorkingDir: ROOT,
+      stdin: {
+        contents: `
+          import { installDesktopCompatBridge } from './web/gui/compat-bridge.js';
+          globalThis.__createDesktopCompatBridge = installDesktopCompatBridge;
+        `,
+        resolveDir: ROOT,
+        loader: 'js',
+      },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      minify: false,
+      plugins: [{
+        name: 'mock-compat-deps-r6',
+        setup(build) {
+          build.onResolve({ filter: /\/kernel\/protocol\.js$/ }, () => ({ path: 'mock-protocol', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-protocol$/, namespace: 'mock' }, () => ({
+            contents: `
+              export const kernelCall = (...a) => globalThis.__mockKernelCall(...a);
+              export const kernelPort = () => globalThis.__mockKernelPort();
+            `,
+          }));
+          build.onResolve({ filter: /host-adapter\.js$/ }, () => ({ path: 'mock-adapter', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-adapter$/, namespace: 'mock' }, () => ({
+            contents: `export class HostPresentationAdapter { constructor() { this.surfaces = new Map(); } display() {} }`,
+          }));
+          build.onResolve({ filter: /media-broker\.js$/ }, () => ({ path: 'mock-media', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-media$/, namespace: 'mock' }, () => ({
+            contents: `export const createHostMediaBroker = () => ({ resetAll() {}, cleanupSurface() {}, handleMediaControl() {}, handleSessionEventsCmd() {} });`,
+          }));
+          build.onResolve({ filter: /source-registry\.js$/ }, () => ({ path: 'mock-sr', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-sr$/, namespace: 'mock' }, () => ({
+            contents: `export const savedSourceStore = { async list() { return []; } };`,
+          }));
+          build.onResolve({ filter: /pqc-auth-client\.js$/ }, () => ({ path: 'mock-pqc-auth', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-pqc-auth$/, namespace: 'mock' }, () => ({
+            contents: `export const getRecoveryKeyVerifiedAt = () => 0; export const isStrictVolatileMode = () => false;`,
+          }));
+          build.onResolve({ filter: /pqc-bootstrap-modal\.js$/ }, () => ({ path: 'mock-pqc-modal', namespace: 'mock' }));
+          build.onLoad({ filter: /^mock-pqc-modal$/, namespace: 'mock' }, () => ({
+            contents: `export const dismissOneTimeSecretDialogs = () => {};`,
+          }));
+        },
+      }],
+    });
+
+    // 7a. R5-L10: Superseded bootInitialWithRetry does not clobber restartGraphical() bootPromise!
+    {
+      let releaseInitialStart;
+      const initialStartGate = new Promise(resolve => { releaseInitialStart = resolve; });
+      let releaseRestart;
+      const restartGate = new Promise(resolve => { releaseRestart = resolve; });
+      let shellInputsSent = 0;
+      const handlers = new Map();
+      const activeTimers = new Set();
+      const mockPort = {
+        on(ev, fn) { handlers.set(ev, fn); },
+        async request(type, args) {
+          if (type === 'gui_start_desktop') {
+            await initialStartGate;
+            throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+          }
+          if (type === 'gui_restart_desktop') {
+            await restartGate;
+            return { supported: true, seatEpoch: 2 };
+          }
+          if (type === 'gui_host_event' || type === 'gui_input') {
+            if (args?.event?.op === 'seat_layout_init') {
+              handlers.get('gui-display')?.({ op: 'layout_ready' });
+            }
+            if (args?.event?.op === 'shell_input') shellInputsSent += 1;
+            return null;
+          }
+          if (type === 'gui_start') return 201;
+          return null;
+        },
+      };
+      const sb = {
+        crossOriginIsolated: true,
+        location: new URL('http://127.0.0.1:8787/'),
+        URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array,
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        ResizeObserver: class { observe() {} },
+        CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        Event: class Event { constructor(type) { this.type = type; } },
+        document: { title: '', documentElement: { dataset: {}, style: {} }, querySelector: () => null, addEventListener() {} },
+        addEventListener() {}, dispatchEvent() {},
+        console: { log() {}, warn() {}, error() {}, info() {} },
+        setTimeout: (fn, ms, ...a) => {
+          const t = setTimeout(() => { activeTimers.delete(t); fn(...a); }, Math.min(ms, 10));
+          t.unref?.(); activeTimers.add(t); return t;
+        },
+        clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+        __mockKernelCall: async () => null,
+        __mockKernelPort: () => mockPort,
+      };
+      sb.window = sb; sb.self = sb; sb.globalThis = sb;
+      try {
+        vm.runInNewContext(compatBundled.outputFiles[0].text, sb);
+        const bridge = sb.__createDesktopCompatBridge({});
+        bridge.start({});
+        // Start restartGraphical while initial boot is still blocked!
+        const restartP = bridge.restartGraphical();
+        // Now let the superseded initial boot reject and run its finally block!
+        releaseInitialStart();
+        await new Promise(r => setTimeout(r, 30));
+        // Enqueue a shellInput while restartGraphical is STILL pending: if bootPromise was
+        // NOT clobbered to null by the superseded initial boot, shellInput chains onto restartP!
+        bridge.shellInput({ action: 'toggle_launcher' });
+        assert.equal(shellInputsSent, 0, 'R5-L10: shellInput must wait while restartGraphical is still in flight');
+        releaseRestart();
+        await restartP;
+        await new Promise(r => setTimeout(r, 30));
+        assert.equal(shellInputsSent, 1, 'R5-L10: queued shellInput must flush once restartGraphical completes (bootPromise was not clobbered!)');
+      } finally {
+        releaseInitialStart?.();
+        releaseRestart?.();
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      }
+    }
+
+    // 7b. R5-L11: After sleeping past deadline, bootInitialWithRetry MUST NOT launch an extra attempt!
+    {
+      let nowMs = 1_000_000;
+      let startAttempts = 0;
+      const activeTimers = new Set();
+      const mockPort = {
+        on() {},
+        async request(type) {
+          if (type === 'gui_start_desktop') {
+            startAttempts += 1;
+            throw Object.assign(new Error('Connection reset by peer'), { errno: 'ECONNRESET' });
+          }
+          return null;
+        },
+      };
+      const FakeDate = class extends Date {
+        static now() { return nowMs; }
+      };
+      const sb = {
+        Date: FakeDate,
+        crossOriginIsolated: true,
+        location: new URL('http://127.0.0.1:8787/'),
+        URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array,
+        sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        ResizeObserver: class { observe() {} },
+        CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+        Event: class Event { constructor(type) { this.type = type; } },
+        document: { title: '', documentElement: { dataset: {}, style: {} }, querySelector: () => null, addEventListener() {} },
+        addEventListener() {}, dispatchEvent() {},
+        console: { log() {}, warn() {}, error() {}, info() {} },
+        setTimeout: (fn, ms, ...a) => {
+          const t = setTimeout(() => {
+            activeTimers.delete(t);
+            // Advance fake clock past the 12_000ms deadline during the first retry sleep!
+            nowMs += 15_000;
+            fn(...a);
+          }, 5);
+          t.unref?.(); activeTimers.add(t); return t;
+        },
+        clearTimeout: t => { activeTimers.delete(t); clearTimeout(t); },
+        __mockKernelCall: async () => null,
+        __mockKernelPort: () => mockPort,
+      };
+      sb.window = sb; sb.self = sb; sb.globalThis = sb;
+      try {
+        vm.runInNewContext(compatBundled.outputFiles[0].text, sb);
+        const bridge = sb.__createDesktopCompatBridge({});
+        bridge.start({});
+        await new Promise(r => setTimeout(r, 60));
+        assert.equal(startAttempts, 1, 'R5-L11: must not launch another bootDesktopSession(false) attempt once deadline elapses during sleep');
+      } finally {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      }
+    }
+  }
+});
+
+test('Phase 4 R7 (R6-H5, E2E #3, R6-M22, R6-M24, R6-M25, R6-L8): reboot trap-child/SIGKILL/fail-closed, concurrent mount_vfs_sys during login_refresh, disabled desktop-shell, sync_account EBUSY, and power-action timeout guard', async () => {
+  const esbuildMod = await loadEsbuild();
+  const realJsSha = sha384(PQC_JS_BYTES);
+  const realWasmSha = sha384(PQC_WASM_BYTES);
+  const bundledClient = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('rel-p4-r7'),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_SW_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_OFFLINE_INSTALLER_V__: JSON.stringify(''),
+      __OS_BOOT_STORAGE_V__: JSON.stringify(''),
+      __OS_CLOUDFS_OPFS_V__: JSON.stringify(''),
+      __OS_CONSOLE_WINDOW_V__: JSON.stringify(''),
+      __OS_RELEASE_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(realJsSha),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(realWasmSha),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const workerBundleCode = bundledClient.outputFiles[0].text
+    .replaceAll('import(', '__vmDynamicImport(');
+
+  const bundledWorkspaces = await esbuildMod.build({
+    absWorkingDir: ROOT,
+    stdin: {
+      contents: `
+        import { currentWorkspace, mountRequest, endWorkspace, setLoginRefreshWaiter } from './web/kernel/workspaces.js';
+        globalThis.__realWorkspaces = { currentWorkspace, mountRequest, endWorkspace, setLoginRefreshWaiter };
+      `,
+      resolveDir: ROOT,
+      loader: 'js',
+    },
+    bundle: true,
+    write: false,
+    format: 'iife',
+    minify: false,
+  });
+  const workspacesBundleCode = bundledWorkspaces.outputFiles[0].text;
+
+  async function spawnR7Worker({
+    closeCleanImpl = null,
+    controlRpcImpl = null,
+    lockStatusImpl = null,
+    drainImpl = null,
+    forceKillImpl = null,
+    liveUserPidsImpl = null,
+    reconcileImpl = null,
+    syncAccountImpl = null,
+    powerControlRpcImpl = null,
+    useRealWorkspaces = false,
+    sessionEndImpl = null,
+    sessionBeginImpl = null,
+    ensureUserSessionImpl = null,
+    vfsSysImpl = null,
+    mountSocketOpImpl = null,
+    getcredsProcImpl = null,
+    customDate = null,
+    customSetTimeout = null,
+    pid1ExecImpl = null,
+    loginState = { uid: 0, gid: 0, id: 'sid-root', user: 'root', generation: 1 },
+    initialBoot = 'b-1',
+  } = {}) {
+    let vmJsonParse;
+    let currentBoot = initialBoot;
+    let bootSeq = 1;
+    let drainCalls = 0;
+    let forceKillCalls = 0;
+    let closeCleanCalls = 0;
+    let rebootActionCalls = 0;
+    let syncAccountCalls = 0;
+    const rpcLog = [];
+    const timeline = [];
+    const events = [];
+    const activeTimers = new Set();
+
+    class MockKernel {
+      set_trust() {}
+      set_allow_unsigned_oci_dev() {}
+      async boot_vfs() {
+        timeline.push('boot_vfs');
+        return JSON.stringify({ ok: true });
+      }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root() {
+        timeline.push('boot_cowfs_root');
+        return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-r7' } });
+      }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+      authorize_machine_reboot(boot) {
+        if (!boot || boot !== currentBoot) {
+          throw { errno: 'ESTALE', detail: `machine boot mismatch: ${boot} != ${currentBoot}` };
+        }
+      }
+      machine_drain_for_reboot(boot) {
+        drainCalls += 1;
+        timeline.push(`drain:${boot}`);
+        if (!boot || boot !== currentBoot) throw { errno: 'ESTALE' };
+        if (drainImpl) return JSON.stringify(drainImpl(boot));
+        return JSON.stringify({ signalled: 0, pids: [] });
+      }
+      machine_force_kill_for_reboot(boot) {
+        forceKillCalls += 1;
+        timeline.push(`force_kill:${boot}`);
+        if (!boot || boot !== currentBoot) throw { errno: 'ESTALE' };
+        if (forceKillImpl) return JSON.stringify(forceKillImpl(boot));
+        return JSON.stringify({ killed: 0, pids: [] });
+      }
+      live_user_pids() {
+        if (liveUserPidsImpl) return JSON.stringify(liveUserPidsImpl());
+        return JSON.stringify([]);
+      }
+      async machine_init_action(reqJson) {
+        const req = JSON.parse(reqJson);
+        if (req.op === 'reboot') {
+          timeline.push(`init_reboot:${req.boot}`);
+          rebootActionCalls += 1;
+          if (!req.boot || req.boot !== currentBoot) throw { errno: 'ESTALE' };
+          bootSeq += 1;
+          currentBoot = `b-${bootSeq}`;
+        }
+        return JSON.stringify({ boot: currentBoot, services: [] });
+      }
+      async close_clean_root() {
+        closeCleanCalls += 1;
+        timeline.push('close_clean_root');
+        if (closeCleanImpl) return closeCleanImpl();
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      }
+      sync_account(argJson) {
+        syncAccountCalls += 1;
+        timeline.push('sync_account');
+        if (syncAccountImpl) return JSON.stringify(syncAccountImpl(JSON.parse(argJson)));
+        const parsed = JSON.parse(argJson);
+        return JSON.stringify({ uid: parsed.uid ?? loginState.uid, gid: parsed.gid ?? loginState.gid });
+      }
+      async login_session_action(reqJson) {
+        const req = JSON.parse(reqJson);
+        if (req.op === 'inspect') return JSON.stringify({ ...loginState });
+        return JSON.stringify({ ...loginState, sessions: [] });
+      }
+      workspace_credentials() { return JSON.stringify({ uid: loginState.uid, gid: loginState.gid, groups: [] }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+      async gui_local_lock_status() {
+        if (lockStatusImpl) return lockStatusImpl();
+        return { uid: loginState.uid, username: loginState.user };
+      }
+      async gui_local_switch_user(username) {
+        loginState.uid = username === 'root' ? 0 : 60001;
+        loginState.gid = loginState.uid;
+        loginState.id = `sid-${username}-${loginState.generation + 1}`;
+        loginState.user = username;
+        loginState.generation += 1;
+        return { username, uid: loginState.uid, gid: loginState.gid, home: username === 'root' ? '/root' : `/home/${username}` };
+      }
+      async ensure_user_session_rpc(sid) {
+        timeline.push(`ensure_user_session:${sid}`);
+        if (ensureUserSessionImpl) return ensureUserSessionImpl(sid);
+        return { status: 'ok' };
+      }
+      gui_session_helper(sid) {
+        return sid === 'sid-alice' ? 16 : 77;
+      }
+      async getcreds_proc(pid, name) {
+        if (getcredsProcImpl) return JSON.stringify(await getcredsProcImpl(pid, name));
+        return JSON.stringify({ uid: loginState.uid, gid: loginState.gid });
+      }
+      async gui_service_control_rpc(isSystem, sid, reqJson) {
+        const req = JSON.parse(reqJson);
+        rpcLog.push({ isSystem, sid, op: req.op, unit: req.unit });
+        timeline.push(`svc:${isSystem ? 'sys' : 'user'}:${sid}:${req.op}:${req.unit}`);
+        if (controlRpcImpl) return controlRpcImpl(isSystem, sid, req);
+        if (req.op === 'status') return { status: 'unit', unit: { name: req.unit, state: 'active', enabled: true } };
+        return { status: 'ok' };
+      }
+      async system_power_control_rpc(action) {
+        timeline.push(`power_rpc:${action}`);
+        if (powerControlRpcImpl) return powerControlRpcImpl(action);
+        return { status: 'ok' };
+      }
+      async session_begin(sid, uid, gid) {
+        timeline.push(`session_begin:${sid}:${uid}`);
+        if (sessionBeginImpl) return sessionBeginImpl(sid, uid, gid);
+        return null;
+      }
+      async session_end(sid) {
+        timeline.push(`session_end:${sid}`);
+        if (sessionEndImpl) return sessionEndImpl(sid);
+        return null;
+      }
+      set_active_session() {}
+      async vfs_sys(sid, batchJson) {
+        timeline.push(`vfs_sys:${sid}`);
+        if (vfsSysImpl) return JSON.stringify(await vfsSysImpl(sid, JSON.parse(batchJson)));
+        return JSON.stringify({ results: [{ ok: { uid: loginState.uid, user: loginState.user } }] });
+      }
+      async reexec() { return JSON.stringify({ pid: 1, path: '/usr/bin/init' }); }
+      is_service_image() { return false; }
+      async exec() { return JSON.stringify({ pid: 1 }); }
+      async proc_mkdirat() { return null; }
+      async proc_sys() { return JSON.stringify({ results: [{ ok: null }] }); }
+      async proc_statat(_pid, _dirfd, path) {
+        if (typeof path === 'string' && path.endsWith('/desktop-actions.sock')) {
+          return { mode: 0o140600, uid: loginState.uid };
+        }
+        if (typeof path === 'string' && path.startsWith('/run/user/')) {
+          return { mode: 0o040700, uid: loginState.uid };
+        }
+        return { mode: 0o100644, uid: loginState.uid };
+      }
+      async proc_unlinkat() { return null; }
+      gui_modal_active() { return false; }
+    }
+
+    const wasmBindgenFn = async () => {};
+    wasmBindgenFn.Kernel = MockKernel;
+    const fakeTestStores = {
+      bootProfileStore: {
+        async load() { return defaultBootProfile(); },
+        async withProvisionLock(fn) { return fn(); },
+        async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+      },
+      cowfsStore: { async listVolumes() { return []; } },
+    };
+    const responses = new Map();
+    let reqId = 1;
+    let realWs = null;
+    const sandbox = {
+      ...(customDate ? { Date: customDate } : {}),
+      location: new URL('http://127.0.0.1:8787/client-kernel.js'),
+      crossOriginIsolated: true,
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      atob,
+      btoa,
+      Uint32Array,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => vmJsonParse(JSON.stringify(v)),
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      setTimeout: (fn, ms, ...a) => {
+        if (customSetTimeout) return customSetTimeout(fn, ms, activeTimers, ...a);
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      clearTimeout: t => {
+        activeTimers.delete(t);
+        clearTimeout(t);
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      indexedDB: undefined,
+      navigator: {},
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      __osTestStores: fakeTestStores,
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('offline-installer.js')) {
+          return {
+            createOfflineInstaller: () => ({
+              async getState() {
+                return { format: 'os.offline.state', version: 3, active: null, previous: null, trustRoot: null, generations: {} };
+              },
+            }),
+          };
+        }
+        if (s.includes('executor-host.js')) {
+          return {
+            setSharingPolicy() {},
+            setLoginRefreshWaiter(fn) { realWs?.setLoginRefreshWaiter?.(fn); },
+            async resetMountHost() {},
+            async reconcile() {
+              timeline.push('reconcile');
+              if (reconcileImpl) await reconcileImpl();
+            },
+            async currentWorkspace(opts) {
+              if (realWs) return realWs.currentWorkspace(opts);
+              return { id: loginState.id, identity: { uid: loginState.uid, gid: loginState.gid, user: loginState.user } };
+            },
+            async endWorkspace(id) {
+              if (realWs) return realWs.endWorkspace(id);
+            },
+            async request(type, args) {
+              if (realWs && type.startsWith('mount_')) return realWs.mountRequest(type, args);
+              return null;
+            },
+            mountSocketOp: async req => {
+              if (mountSocketOpImpl) return mountSocketOpImpl(req);
+              return {};
+            },
+            async exec(argv, opts) {
+              if (pid1ExecImpl) return pid1ExecImpl(argv, opts);
+              let finishPid1;
+              const done = new Promise(resolve => { finishPid1 = resolve; });
+              opts?.onJob?.({
+                started: true,
+                pids: [1],
+                signal: () => finishPid1({ status: 0 }),
+              });
+              return done;
+            },
+          };
+        }
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              constructor() { this.view = { ...loginState }; }
+              async reset() {
+                timeline.push('login_reset');
+                this.view = { ...loginState };
+                return { session: { ...this.view } };
+              }
+              async tick() {}
+              async call(req) {
+                if (req.op === 'inspect') return { ...loginState };
+                return { ...loginState };
+              }
+              current() { return { connected: true, session: { ...this.view } }; }
+            },
+          };
+        }
+        return {};
+      },
+      fetch: async () => new Response(null, { status: 404 }),
+      onmessage: null,
+      postMessage(msg) {
+        if (msg && msg.type === 'event') {
+          events.push(msg);
+        }
+        if (msg && msg.id != null && responses.has(msg.id)) {
+          const { resolve, reject } = responses.get(msg.id);
+          responses.delete(msg.id);
+          if ('err' in msg) reject(Object.assign(new Error(msg.err?.detail ?? msg.err?.errno ?? 'rpc error'), msg.err));
+          else resolve(msg.ok);
+        }
+      },
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vmJsonParse = vm.runInContext('JSON.parse', ctx);
+    if (useRealWorkspaces) {
+      vm.runInContext(workspacesBundleCode, ctx);
+      realWs = sandbox.__realWorkspaces;
+    }
+    vm.runInContext(workerBundleCode, ctx);
+
+    const rpc = (type, args = {}) => new Promise((resolve, reject) => {
+      const id = reqId++;
+      responses.set(id, { resolve, reject });
+      sandbox.onmessage({ data: { v: 2, id, type, args } });
+    });
+    await rpc('init');
+    return {
+      rpc,
+      dispose: () => {
+        for (const t of activeTimers) clearTimeout(t);
+        activeTimers.clear();
+      },
+      stats: () => ({
+        currentBoot,
+        drainCalls,
+        forceKillCalls,
+        closeCleanCalls,
+        rebootActionCalls,
+        syncAccountCalls,
+        rpcLog,
+        timeline,
+        events,
+      }),
+    };
+  }
+
+  // 1a. R6-H5 Part 1: Shutdown trap spawns child PID 43 when parent PID 42 exits;
+  //     `machine_reboot` MUST detect child PID 43 via `live_user_pids()`, re-signal via
+  //     `machine_drain_for_reboot` + `reconcile()`, and complete cleanly without SIGKILL.
+  {
+    let livePids = [42];
+    let drainRound = 0;
+    const h = await spawnR7Worker({
+      drainImpl: () => {
+        drainRound += 1;
+        return { signalled: livePids.length, pids: [...livePids] };
+      },
+      reconcileImpl: async () => {
+        if (drainRound === 1 && livePids.includes(42)) {
+          // Parent 42 exits after spawning trap child 43!
+          livePids = [43];
+        } else if (drainRound >= 2 && livePids.includes(43)) {
+          livePids = [];
+        }
+      },
+      liveUserPidsImpl: () => [...livePids],
+    });
+    try {
+      const res = await h.rpc('machine_reboot', { boot: 'b-1' });
+      assert.equal(res.boot, 'b-2');
+      assert.equal(h.stats().drainCalls, 2, 'R6-H5: trap child 43 must trigger a second machine_drain_for_reboot');
+      assert.equal(h.stats().forceKillCalls, 0, 'R6-H5: clean trap-child drain must not escalate to SIGKILL');
+      assert.equal(h.stats().closeCleanCalls, 1);
+      assert.deepEqual(livePids, []);
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 1b. R6-H5 Part 2: Process PID 55 ignores SIGTERM past 1000ms grace deadline;
+  //     `machine_reboot` MUST escalate to `machine_force_kill_for_reboot` + `reconcile()`,
+  //     reap PID 55, and ONLY THEN call `close_clean_root()`.
+  {
+    let nowMs = 2_000_000;
+    const FakeDate = class extends Date { static now() { return nowMs; } };
+    let livePids = [55];
+    let killSignalled = false;
+    const h = await spawnR7Worker({
+      customDate: FakeDate,
+      customSetTimeout: (fn, ms, activeTimers, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          nowMs += Math.max(ms, 250);
+          fn(...a);
+        }, 1);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      drainImpl: () => ({ signalled: livePids.length, pids: [...livePids] }),
+      forceKillImpl: () => {
+        killSignalled = true;
+        return { killed: livePids.length, pids: [...livePids] };
+      },
+      reconcileImpl: async () => {
+        if (killSignalled) livePids = [];
+      },
+      liveUserPidsImpl: () => [...livePids],
+    });
+    try {
+      const res = await h.rpc('machine_reboot', { boot: 'b-1' });
+      assert.equal(res.boot, 'b-2');
+      assert.equal(h.stats().forceKillCalls, 1, 'R6-H5: survivor past grace deadline must escalate to machine_force_kill_for_reboot');
+      assert.equal(h.stats().closeCleanCalls, 1);
+      const tl = h.stats().timeline;
+      const killIdx = tl.indexOf('force_kill:b-1');
+      const closeIdx = tl.indexOf('close_clean_root');
+      assert.ok(killIdx >= 0 && closeIdx > killIdx, `R6-H5: force_kill must precede close_clean_root (${JSON.stringify(tl)})`);
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 1c. R6-H5 Part 3: Unkillable survivor PID 66 remains live after SIGKILL + 500ms reap wait;
+  //     `machine_reboot` MUST fail closed (`EBUSY`) WITHOUT calling `close_clean_root()` or
+  //     rotating `currentBoot`, and a later retry MUST succeed once PID 66 exits.
+  {
+    let nowMs = 3_000_000;
+    const FakeDate = class extends Date { static now() { return nowMs; } };
+    let livePids = [66];
+    const h = await spawnR7Worker({
+      customDate: FakeDate,
+      customSetTimeout: (fn, ms, activeTimers, ...a) => {
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          nowMs += Math.max(ms, 200);
+          fn(...a);
+        }, 1);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      drainImpl: () => ({ signalled: livePids.length, pids: [...livePids] }),
+      forceKillImpl: () => ({ killed: livePids.length, pids: [...livePids] }),
+      liveUserPidsImpl: () => [...livePids],
+    });
+    try {
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EBUSY',
+        'R6-H5: unkillable survivor must fail machine_reboot closed with EBUSY',
+      );
+      assert.equal(h.stats().forceKillCalls, 1, 'R6-H5: must attempt SIGKILL before failing closed');
+      assert.equal(h.stats().closeCleanCalls, 0, 'R6-H5: MUST NOT call close_clean_root while survivor PID 66 is live');
+      assert.equal(h.stats().rebootActionCalls, 0, 'R6-H5: MUST NOT rotate boot identity on EBUSY');
+      assert.equal(h.stats().currentBoot, 'b-1');
+
+      // Once survivor exits, retry with same boot generation succeeds cleanly!
+      livePids = [];
+      const retried = await h.rpc('machine_reboot', { boot: 'b-1' });
+      assert.equal(retried.boot, 'b-2');
+      assert.equal(h.stats().closeCleanCalls, 1);
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 2. LIVE E2E #3 (`local-isolation` `alice -> bob` concurrent `mount_vfs_sys` during `login_refresh`):
+  //    While `login_refresh` is stopping alice's desktop shell over alice's `gui-session-helper` (pid 16),
+  //    a concurrent `mount_vfs_sys` MUST wait behind `loginRefreshTail` and NEVER reap alice's session
+  //    (`session_end('sid-alice')`) mid-RPC; `login_refresh`'s own internal `currentWorkspace({ skipLoginRefreshWait: true })`
+  //    MUST NOT deadlock and MUST start bob's user session + desktop shell cleanly!
+  {
+    const loginState = { uid: 60001, gid: 60001, id: 'sid-alice', user: 'alice', generation: 1 };
+    const helperAlive = new Set([16]);
+    let releaseAliceStop;
+    const aliceStopGate = new Promise(resolve => { releaseAliceStop = resolve; });
+    let aliceStopEntered;
+    const aliceStopStarted = new Promise(resolve => { aliceStopEntered = resolve; });
+    const units = new Map([
+      ['compositor.service', 'inactive'],
+      ['graphical.target', 'inactive'],
+      ['desktop-shell.service', 'inactive'],
+    ]);
+    let aliceStopRpcDone = false;
+    let helperKilledMidRpc = false;
+    const boundSockets = [];
+
+    const h = await spawnR7Worker({
+      useRealWorkspaces: true,
+      loginState,
+      sessionEndImpl: sid => {
+        if (sid === 'sid-alice') {
+          helperAlive.delete(16);
+          if (!aliceStopRpcDone) helperKilledMidRpc = true;
+        }
+      },
+      getcredsProcImpl: async pid => {
+        if (!helperAlive.has(pid)) throw { errno: 'ESRCH', detail: `helper pid ${pid} reaped` };
+        return { uid: 60001, gid: 60001 };
+      },
+      mountSocketOpImpl: async ({ pid, args }) => {
+        if (pid === 16 && !helperAlive.has(16)) throw { errno: 'EBADF', detail: 'helper pid 16 reaped mid-RPC' };
+        if (args.op === 'create') return { sockId: 80 };
+        if (args.op === 'bind') {
+          boundSockets.push(`bind:${pid}:${args.path}`);
+          return {};
+        }
+        if (args.op === 'listen' || args.op === 'set_nonblock' || args.op === 'close') return {};
+        if (args.op === 'accept') return { wouldBlock: true };
+        if (args.op === 'connect') return { peerCred: { uid: 60001, gid: 60001, pid: 100 } };
+        if (args.op === 'sendmsg') return { sent: Buffer.from(args.data, 'base64').length };
+        if (args.op === 'recvmsg') {
+          if (!aliceStopRpcDone) {
+            aliceStopEntered();
+            await aliceStopGate;
+            if (!helperAlive.has(16)) throw { errno: 'EBADF', detail: 'helper pid 16 reaped mid-RPC' };
+            aliceStopRpcDone = true;
+            units.set('desktop-shell.service', 'inactive');
+          }
+          const payload = JSON.stringify(
+            units.get('desktop-shell.service') === 'inactive'
+              ? { status: 'unit', unit: { name: 'desktop-shell.service', state: 'inactive', enabled: true } }
+              : { status: 'ok' },
+          ) + '\n';
+          return { data: Buffer.from(payload, 'utf8').toString('base64') };
+        }
+        return {};
+      },
+      controlRpcImpl: async (isSystem, sid, req) => {
+        if (!isSystem && sid === 'sid-alice' && req.op === 'stop') {
+          // Simulate rotated session EACCES on gui_service_control_rpc -> forces helperPid=16 fallback!
+          throw { errno: 'EACCES', detail: 'session rotated to bob' };
+        }
+        if (req.op === 'start') {
+          units.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') {
+            units.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          }
+          return { status: 'ok' };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: units.get(req.unit) ?? 'inactive', enabled: true } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      // Boot desktop as alice and populate workspaces.js `spaces` with `sid-alice`.
+      await h.rpc('gui_start_desktop', {});
+      await h.rpc('mount_vfs_sys', { calls: ['getcreds'] });
+      assert.ok(helperAlive.has(16));
+
+      // Rotate kernel login session to bob (`suites.rs:672`), then dispatch `login_refresh`
+      // (`suites.rs:677`) and IMMEDIATELY fire concurrent `mount_vfs_sys` (`suites.rs:678`).
+      loginState.uid = 60002;
+      loginState.gid = 60002;
+      loginState.id = 'sid-bob';
+      loginState.user = 'bob';
+      loginState.generation = 2;
+
+      const refreshP = h.rpc('login_refresh', {});
+      await aliceStopStarted;
+      const sysP = h.rpc('mount_vfs_sys', { calls: ['getcreds'] });
+      await new Promise(r => setTimeout(r, 25));
+
+      // While alice's stop RPC is in flight, alice's helper MUST STILL BE ALIVE!
+      assert.equal(helperKilledMidRpc, false, 'E2E #3: concurrent mount_vfs_sys must NOT call session_end(sid-alice) mid-login_refresh');
+      assert.ok(helperAlive.has(16), 'E2E #3: alice gui-session-helper pid 16 must stay alive until stopDesktopShellForOwner finishes');
+
+      // Release alice's stop RPC -> both login_refresh AND mount_vfs_sys must complete without deadlock!
+      releaseAliceStop();
+      const [refreshRes, sysRes] = await Promise.all([refreshP, sysP]);
+      assert.equal(refreshRes.session.id, 'sid-bob');
+      assert.equal(sysRes[0].ok.uid, 60002);
+      const tl = h.stats().timeline;
+      assert.ok(tl.includes('ensure_user_session:sid-bob'), `E2E #3: bob user-session must start after login_refresh (${JSON.stringify(tl)})`);
+      assert.ok(boundSockets.includes('bind:77:/run/user/60002/desktop-actions.sock'), `E2E #3: bob desktop-actions.sock must bind without deadlocking on loginRefreshTail (${JSON.stringify(boundSockets)})`);
+      assert.ok(tl.includes('session_end:sid-alice'), 'E2E #3: sid-alice must still be cleanly ended after stop finishes');
+      assert.ok(tl.includes('session_begin:sid-bob:60002'), 'E2E #3: sid-bob workspace must be created cleanly');
+    } finally {
+      releaseAliceStop?.();
+      h.dispose();
+    }
+  }
+
+  // 2b. LIVE E2E #3 pre-flight race: if `mount_vfs_sys` rotates `spaces` (`sid-alice -> sid-bob`)
+  //     BEFORE `os:login-changed` triggers `login_refresh`, `beforeEndWorkspace` stops alice's
+  //     desktop shell BEFORE `session_end('sid-alice')` reaps alice's helper, and the subsequent
+  //     `login_refresh` still boots bob's user session + desktop shell cleanly!
+  {
+    const loginState = { uid: 60001, gid: 60001, id: 'sid-alice', user: 'alice', generation: 1 };
+    const helperAlive = new Set([16]);
+    const units = new Map([
+      ['compositor.service', 'inactive'],
+      ['graphical.target', 'inactive'],
+      ['desktop-shell.service', 'inactive'],
+    ]);
+    let aliceStopRpcDone = false;
+    let helperKilledBeforeStop = false;
+
+    const h = await spawnR7Worker({
+      useRealWorkspaces: true,
+      loginState,
+      sessionEndImpl: sid => {
+        if (sid === 'sid-alice') {
+          helperAlive.delete(16);
+          if (!aliceStopRpcDone) helperKilledBeforeStop = true;
+        }
+      },
+      getcredsProcImpl: async pid => {
+        if (!helperAlive.has(pid)) throw { errno: 'ESRCH' };
+        return { uid: 60001, gid: 60001 };
+      },
+      mountSocketOpImpl: async ({ pid, args }) => {
+        if (pid === 16 && !helperAlive.has(16)) throw { errno: 'EBADF' };
+        if (args.op === 'create') return { sockId: 81 };
+        if (args.op === 'bind' || args.op === 'listen' || args.op === 'set_nonblock' || args.op === 'close') return {};
+        if (args.op === 'accept') return { wouldBlock: true };
+        if (args.op === 'connect') return { peerCred: { uid: 60001, gid: 60001, pid: 100 } };
+        if (args.op === 'sendmsg') return { sent: Buffer.from(args.data, 'base64').length };
+        if (args.op === 'recvmsg') {
+          aliceStopRpcDone = true;
+          units.set('desktop-shell.service', 'inactive');
+          const payload = JSON.stringify({ status: 'unit', unit: { name: 'desktop-shell.service', state: 'inactive', enabled: true } }) + '\n';
+          return { data: Buffer.from(payload, 'utf8').toString('base64') };
+        }
+        return {};
+      },
+      controlRpcImpl: async (isSystem, sid, req) => {
+        if (!isSystem && sid === 'sid-alice' && req.op === 'stop') {
+          throw { errno: 'EACCES', detail: 'session rotated to bob' };
+        }
+        if (req.op === 'start') {
+          units.set(req.unit, 'active');
+          if (req.unit === 'graphical.target') units.set(isSystem ? 'compositor.service' : 'desktop-shell.service', 'active');
+          return { status: 'ok' };
+        }
+        if (req.op === 'status') {
+          return { status: 'unit', unit: { name: req.unit, state: units.get(req.unit) ?? 'inactive', enabled: true } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await h.rpc('gui_start_desktop', {});
+      await h.rpc('mount_vfs_sys', { calls: ['getcreds'] });
+      loginState.uid = 60002;
+      loginState.gid = 60002;
+      loginState.id = 'sid-bob';
+      loginState.user = 'bob';
+      loginState.generation = 2;
+
+      // Call mount_vfs_sys FIRST (before login_refresh arrives) -> beforeEndWorkspace must stop alice cleanly!
+      const sysRes = await h.rpc('mount_vfs_sys', { calls: ['getcreds'] });
+      assert.equal(sysRes[0].ok.uid, 60002);
+      assert.equal(helperKilledBeforeStop, false, 'E2E #3 pre-flight: alice desktop shell must stop before session_end(sid-alice)');
+      assert.equal(aliceStopRpcDone, true);
+
+      // Now login_refresh arrives -> must still launch bob's user-session & desktop shell cleanly!
+      const refreshRes = await h.rpc('login_refresh', {});
+      assert.equal(refreshRes.session.id, 'sid-bob');
+      assert.ok(h.stats().timeline.includes('ensure_user_session:sid-bob'));
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 3. R6-M22: `startAndWaitDesktopShell` MUST NOT override explicit unit disablement
+  //    (`shellStatus.unit.enabled === false`) when starting non-root `graphical.target`.
+  {
+    const loginState = { uid: 60001, gid: 60001, id: 'sid-alice', user: 'alice', generation: 1 };
+    const h = await spawnR7Worker({
+      loginState,
+      controlRpcImpl: async (isSystem, _sid, req) => {
+        if (req.op === 'start') return { status: 'ok' };
+        if (req.op === 'stop') return { status: 'ok' };
+        if (req.op === 'status') {
+          if (isSystem && req.unit === 'compositor.service') {
+            return { status: 'unit', unit: { name: req.unit, state: 'active', enabled: true } };
+          }
+          return { status: 'unit', unit: { name: req.unit, state: 'inactive', enabled: false } };
+        }
+        return { status: 'ok' };
+      },
+    });
+    try {
+      await assert.rejects(
+        h.rpc('gui_start_desktop', {}),
+        err => err.errno === 'EACCES' && /disabled/i.test(err.message),
+        'R6-M22: disabled desktop-shell.service must fail without explicit override start',
+      );
+      const explicitStarts = h.stats().rpcLog.filter(r => !r.isSystem && r.op === 'start' && r.unit === 'desktop-shell.service');
+      assert.equal(explicitStarts.length, 0, 'R6-M22: MUST NOT send op=start for explicitly disabled desktop-shell.service');
+    } finally {
+      h.dispose();
+    }
+  }
+
+  // 4. R6-M24: `sync_account` MUST reject `EBUSY` while `machine_reboot` is in flight.
+  {
+    let releaseClose;
+    const closeGate = new Promise(resolve => { releaseClose = resolve; });
+    let closeEntered;
+    const closeStarted = new Promise(resolve => { closeEntered = resolve; });
+    const h = await spawnR7Worker({
+      closeCleanImpl: async () => {
+        closeEntered();
+        await closeGate;
+        return JSON.stringify({ closed: true, clean: true, shutdown: { clean: true, mode: 'reboot' } });
+      },
+    });
+    try {
+      const rebootP = h.rpc('machine_reboot', { boot: 'b-1' });
+      await closeStarted;
+      await assert.rejects(
+        h.rpc('sync_account', { uid: 60001, gid: 60001 }),
+        err => err.errno === 'EBUSY',
+        'R6-M24: sync_account must reject EBUSY while machine_reboot is in flight',
+      );
+      assert.equal(h.stats().syncAccountCalls, 0, 'R6-M24: kernel.sync_account must not be invoked during reboot');
+      releaseClose();
+      await rebootP;
+      const synced = await h.rpc('sync_account', { uid: 60001, gid: 60001 });
+      assert.equal(synced.uid, 60001);
+      assert.equal(h.stats().syncAccountCalls, 1);
+    } finally {
+      releaseClose?.();
+      h.dispose();
+    }
+  }
+
+  // 5. R6-M25, R6-L8 & R7-H1: `system_power_action` timeout while PID 1 teardown is still active
+  //    MUST keep `pendingPowerAction` and `rootLifecycleInFlight` held until PID 1 finishes,
+  //    MUST NOT emit any `unhandledRejection` from a floating `.finally()` promise, AND once PID 1
+  //    finally exits cleanly MUST complete the reboot (headless remount OR `system-reboot` broadcast
+  //    when desktop is attached) and release lifecycle locks!
+  {
+    const unhandled = [];
+    const onUnhandled = reason => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    let finishPid1 = null;
+    let pid1LaunchCount = 0;
+    let triggerPowerTimeout = null;
+    let failPowerRpc = false;
+    const h = await spawnR7Worker({
+      customSetTimeout: (fn, ms, activeTimers, ...a) => {
+        if (ms === 20_000) {
+          triggerPowerTimeout = () => fn(...a);
+          return 999_001;
+        }
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      powerControlRpcImpl: async () => {
+        if (failPowerRpc) return { status: 'error', errno: 'EPERM', message: 'denied' };
+        return { status: 'ok' };
+      },
+      pid1ExecImpl: async (_argv, opts) => {
+        pid1LaunchCount += 1;
+        const done = new Promise(resolve => { finishPid1 = resolve; });
+        opts?.onJob?.({
+          started: true,
+          pids: [1],
+          signal: () => finishPid1({ status: 0 }),
+        });
+        return done;
+      },
+    });
+    try {
+      // Wait briefly so launchLocalInit() marks localInitState = 'running' with live localInitJob.
+      await new Promise(r => setTimeout(r, 20));
+      assert.ok(typeof finishPid1 === 'function', 'PID 1 job must be running');
+      assert.equal(pid1LaunchCount, 1);
+
+      // 5a. R6-L8: Rejected power RPC emits ZERO unhandledRejection!
+      failPowerRpc = true;
+      await assert.rejects(
+        h.rpc('system_power_action', { action: 'reboot' }),
+        err => err.errno === 'EPERM',
+      );
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, `R6-L8: rejected system_power_action must emit 0 unhandledRejection, got ${unhandled.length}`);
+
+      // 5b. R6-M25 + R6-L8 + R7-H1 (headless): Accepted power RPC times out while PID 1 teardown is still active!
+      failPowerRpc = false;
+      const powerP = h.rpc('system_power_action', { action: 'reboot' });
+      await new Promise(r => setTimeout(r, 20));
+      assert.ok(typeof triggerPowerTimeout === 'function', 'power timeout timer must be armed');
+      triggerPowerTimeout();
+      await assert.rejects(powerP, err => err.errno === 'ETIMEDOUT');
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, `R6-L8: timed-out system_power_action must emit 0 unhandledRejection, got ${unhandled.length}`);
+
+      // While PID 1 is STILL shutting down after timeout, conflicting lifecycle calls MUST reject EBUSY!
+      await assert.rejects(
+        h.rpc('machine_reboot', { boot: 'b-1' }),
+        err => err.errno === 'EBUSY',
+        'R6-M25: machine_reboot must reject EBUSY while PID 1 teardown is still active after timeout',
+      );
+      await assert.rejects(
+        h.rpc('close_clean_root', {}),
+        err => err.errno === 'EBUSY',
+        'R6-M25: close_clean_root must reject EBUSY while PID 1 teardown is still active after timeout',
+      );
+      await assert.rejects(
+        h.rpc('sync_account', { uid: 60001, gid: 60001 }),
+        err => err.errno === 'EBUSY',
+        'R6-M25/M24: sync_account must reject EBUSY while PID 1 teardown is still active after timeout',
+      );
+      await assert.rejects(
+        h.rpc('system_power_action', { action: 'reboot' }),
+        err => err.errno === 'EBUSY',
+        'R6-M25: repeated system_power_action must reject EBUSY while timed-out PID 1 teardown is active',
+      );
+
+      // Now finish PID 1 cleanly -> R7-H1 headless slow reboot MUST complete remount/reboot,
+      // rotate boot `b-1 -> b-2`, relaunch PID 1, AND release lifecycle locks!
+      finishPid1({ status: 0 });
+      await new Promise(r => setTimeout(r, 40));
+      const postHeadlessStats = h.stats();
+      assert.equal(
+        postHeadlessStats.currentBoot,
+        'b-2',
+        `R7-H1: slow headless reboot must complete remount and rotate boot (${JSON.stringify(postHeadlessStats.timeline)})`,
+      );
+      assert.equal(postHeadlessStats.rebootActionCalls, 1, 'R7-H1: slow headless reboot must invoke machine_init_action(reboot)');
+      assert.ok(
+        postHeadlessStats.timeline.includes('init_reboot:b-1')
+          && postHeadlessStats.timeline.includes('login_reset')
+          && postHeadlessStats.timeline.includes('boot_vfs')
+          && postHeadlessStats.timeline.filter(x => x === 'boot_cowfs_root').length >= 2,
+        `R7-H1: slow headless reboot must remount root and reset login (${JSON.stringify(postHeadlessStats.timeline)})`,
+      );
+      assert.equal(pid1LaunchCount, 2, 'R7-H1: slow headless reboot must relaunch PID 1 after remount');
+      const postClose = await h.rpc('close_clean_root', {});
+      assert.equal(postClose.closed, true, 'R6-M25/R7-H1: lifecycle locks must release cleanly once slow headless reboot completes');
+      assert.equal(unhandled.length, 0, 'R6-L8: zero unhandledRejection across full power-action timeout lifecycle');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      finishPid1?.({ status: 0 });
+      h.dispose();
+    }
+  }
+
+  // 5c. R7-H1 (desktopAttached): After POWER_ACTION_TIMEOUT_MS expires and PID 1 later exits cleanly
+  //     with `desktopAttached === true`, `launchLocalInit()` MUST broadcast `system-reboot` (preserving
+  //     `bootMenu`) AND release lifecycle locks; fast-path (`!timedOut`) MUST still resolve directly
+  //     without broadcasting `system-reboot`.
+  {
+    const unhandled = [];
+    const onUnhandled = reason => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    let finishPid1 = null;
+    let triggerPowerTimeout = null;
+    const h = await spawnR7Worker({
+      mountSocketOpImpl: async ({ args }) => {
+        if (args.op === 'create') return { sockId: 82 };
+        if (args.op === 'accept') return { wouldBlock: true };
+        return {};
+      },
+      customSetTimeout: (fn, ms, activeTimers, ...a) => {
+        if (ms === 20_000) {
+          triggerPowerTimeout = () => fn(...a);
+          return 999_002;
+        }
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          fn(...a);
+        }, ms);
+        t.unref?.();
+        activeTimers.add(t);
+        return t;
+      },
+      pid1ExecImpl: async (_argv, opts) => {
+        const done = new Promise(resolve => { finishPid1 = resolve; });
+        opts?.onJob?.({
+          started: true,
+          pids: [1],
+          signal: () => finishPid1({ status: 0 }),
+        });
+        return done;
+      },
+    });
+    try {
+      await new Promise(r => setTimeout(r, 20));
+      await h.rpc('gui_start_desktop', {});
+
+      const powerP = h.rpc('system_power_action', { action: 'reboot', bootMenu: true });
+      await new Promise(r => setTimeout(r, 20));
+      assert.ok(typeof triggerPowerTimeout === 'function', 'power timeout timer must be armed');
+      triggerPowerTimeout();
+      await assert.rejects(powerP, err => err.errno === 'ETIMEDOUT');
+
+      // Lifecycle locks stay held while PID 1 is still shutting down.
+      await assert.rejects(h.rpc('close_clean_root', {}), err => err.errno === 'EBUSY');
+      await assert.rejects(h.rpc('sync_account', { uid: 60001, gid: 60001 }), err => err.errno === 'EBUSY');
+
+      // PID 1 finally finishes cleanly -> MUST broadcast `system-reboot` with `bootMenu: true` and release locks!
+      finishPid1({ status: 0 });
+      await new Promise(r => setTimeout(r, 30));
+      const rebootEvents = h.stats().events.filter(ev => ev.event === 'system-reboot');
+      assert.equal(rebootEvents.length, 1, `R7-H1: desktopAttached slow reboot must broadcast system-reboot (${JSON.stringify(h.stats().events)})`);
+      assert.equal(rebootEvents[0].value?.clean, true);
+      assert.equal(rebootEvents[0].value?.bootMenu, true);
+      assert.equal(h.stats().rebootActionCalls, 0, 'R7-H1: desktopAttached path reloads tab via system-reboot instead of headless remount');
+      const postClose = await h.rpc('close_clean_root', {});
+      assert.equal(postClose.closed, true, 'R7-H1: lifecycle locks must release after broadcasting system-reboot');
+      const postSync = await h.rpc('sync_account', { uid: 60001, gid: 60001 });
+      assert.equal(postSync.uid, 60001, 'R7-H1: sync_account must succeed after lifecycle locks release');
+      assert.equal(unhandled.length, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      finishPid1?.({ status: 0 });
+      h.dispose();
+    }
+  }
+
+  // 5d. R7-H1 fast-path preservation: When PID 1 exits cleanly BEFORE POWER_ACTION_TIMEOUT_MS,
+  //     `system_power_action` resolves directly, releases locks, and does NOT double-broadcast `system-reboot`.
+  {
+    let finishPid1 = null;
+    const h = await spawnR7Worker({
+      mountSocketOpImpl: async ({ args }) => {
+        if (args.op === 'create') return { sockId: 83 };
+        if (args.op === 'accept') return { wouldBlock: true };
+        return {};
+      },
+      pid1ExecImpl: async (_argv, opts) => {
+        const done = new Promise(resolve => { finishPid1 = resolve; });
+        opts?.onJob?.({
+          started: true,
+          pids: [1],
+          signal: () => finishPid1({ status: 0 }),
+        });
+        return done;
+      },
+    });
+    try {
+      await new Promise(r => setTimeout(r, 20));
+      await h.rpc('gui_start_desktop', {});
+
+      const powerP = h.rpc('system_power_action', { action: 'reboot', bootMenu: false });
+      await new Promise(r => setTimeout(r, 20));
+      finishPid1({ status: 0 });
+      const res = await powerP;
+      assert.equal(res.ok, true);
+      assert.equal(res.action, 'reboot');
+      assert.equal(res.clean, true);
+      assert.equal(res.bootMenu, false);
+      const rebootEvents = h.stats().events.filter(ev => ev.event === 'system-reboot');
+      assert.equal(rebootEvents.length, 0, 'R7-H1 fast-path: non-timedOut reboot must not double-broadcast system-reboot');
+      assert.equal(h.stats().rebootActionCalls, 0);
+      const postClose = await h.rpc('close_clean_root', {});
+      assert.equal(postClose.closed, true, 'R7-H1 fast-path: lifecycle locks must release cleanly');
+    } finally {
+      finishPid1?.({ status: 0 });
+      h.dispose();
+    }
+  }
 });

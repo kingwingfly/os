@@ -674,10 +674,10 @@ export function installDesktopCompatBridge({
     const acct = boot?.account ?? {};
     const root = boot?.mounted_root ?? {};
     const local = {
-      username: String(acct.user ?? 'user'),
-      uid: Number.isInteger(acct.uid) ? acct.uid : 1000,
-      gid: Number.isInteger(acct.gid) ? acct.gid : 1000,
-      home: String(acct.home ?? '/home/user'),
+      username: String(acct.user ?? 'root'),
+      uid: Number.isInteger(acct.uid) ? acct.uid : 0,
+      gid: Number.isInteger(acct.gid) ? acct.gid : 0,
+      home: String(acct.home ?? '/root'),
       root_volume_uuid: typeof root.uuid === 'string' && root.uuid ? root.uuid : null,
       forked_from: typeof root.forked_from === 'string' && root.forked_from ? root.forked_from : null,
       ephemeral_if_unmodified: Boolean(root.ephemeral_if_unmodified),
@@ -2190,12 +2190,70 @@ export function installDesktopCompatBridge({
           console.warn('gui-session-rebind failed:', err);
         });
       });
-      bootPromise = bootDesktopSession(false).catch(err => {
+      const isTransientBootControlError = err => {
+        const errno = err?.errno;
+        if (
+          errno === 'ECONNRESET'
+          || errno === 'ENOENT'
+          || errno === 'ECONNREFUSED'
+          || errno === 'EAGAIN'
+          || errno === 'EPIPE'
+        ) {
+          return true;
+        }
+        const msg = String(err?.detail ?? err?.message ?? '');
+        return /Connection reset by peer|No such file or directory|Connection refused|Resource temporarily unavailable|Broken pipe/i.test(msg);
+      };
+      const bootInitialWithRetry = async () => {
+        const deadline = Date.now() + 12_000;
+        let delayMs = 50;
+        for (let attempt = 0; ; attempt++) {
+          const seqBefore = bootSeq;
+          try {
+            return await bootDesktopSession(false);
+          } catch (err) {
+            const superseded = bootSeq !== seqBefore + 1;
+            if (
+              superseded
+              || systemPoweredOff
+              || powerActionInFlight
+              || !isTransientBootControlError(err)
+              || Date.now() >= deadline
+            ) {
+              throw err;
+            }
+            console.warn(
+              `desktop-shell startup transient ${err?.errno || 'error'} (attempt ${attempt + 1}), retrying:`,
+              err,
+            );
+            const waitMs = Math.min(delayMs, Math.max(0, deadline - Date.now()));
+            if (waitMs > 0) {
+              await new Promise(r => setTimeout(r, waitMs));
+            }
+            if (bootSeq !== seqBefore + 1 || systemPoweredOff || powerActionInFlight) {
+              return { supported: false };
+            }
+            // Phase 4 R6 (R5-L11): Re-check deadline AFTER sleeping so we never launch an extra
+            // full `bootDesktopSession(false)` attempt once the retry budget has elapsed.
+            if (Date.now() >= deadline) {
+              throw err;
+            }
+            delayMs = Math.min(delayMs * 2, 500);
+          }
+        }
+      };
+      // Phase 4 R6 (R5-L10): Only clear `bootPromise` / resolve `desktopReadyResolve` when this
+      // promise is still the current `bootPromise` (never clobbering a newer `restartGraphical()`).
+      let initialBootPromise = null;
+      initialBootPromise = bootInitialWithRetry().catch(err => {
         console.warn('desktop-shell startup failed:', err);
       }).finally(() => {
-        bootPromise = null;
-        desktopReadyResolve?.();
+        if (bootPromise === initialBootPromise) {
+          bootPromise = null;
+          desktopReadyResolve?.();
+        }
       });
+      bootPromise = initialBootPromise;
     },
     show(appId) { void showApp(appId); },
     shellInput(action) {
@@ -2230,10 +2288,15 @@ export function installDesktopCompatBridge({
       else send();
     },
     async restartGraphical() {
-      bootPromise = bootDesktopSession(true).finally(() => {
-        bootPromise = null;
+      let restartPromise = null;
+      restartPromise = bootDesktopSession(true).finally(() => {
+        if (bootPromise === restartPromise) {
+          bootPromise = null;
+          desktopReadyResolve?.();
+        }
       });
-      return bootPromise;
+      bootPromise = restartPromise;
+      return restartPromise;
     },
     async rebootSystem(openBootMenu = false) {
       const activePort = port ?? kernelPort();
@@ -2278,7 +2341,7 @@ export function installDesktopCompatBridge({
       }
     },
     async greeterStatus() {
-      if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };
+      if (!port) return { username: 'root', uid: 0, has_password: false, accounts: [] };
       return port.request('gui_greeter_status');
     },
     async startGreeter() {

@@ -18,10 +18,10 @@
 use abi::Errno;
 use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF,
-    BOOT_ONESHOT_PATH, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, ESP_VOLUME_ID, FSTAB_PATH,
-    LoaderConfig, RootTarget, cmdline_has_flag, cmdline_param, parse_bls_entry,
-    parse_init_from_cmdline, parse_loader_conf, parse_root_target_from_cmdline,
-    parse_usr_image_spec, resolve_boot_entry, valid_bls_entry_id,
+    BOOT_ONESHOT_PATH, BOOT_POLICY_PATH, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, ESP_VOLUME_ID,
+    FSTAB_PATH, LoaderConfig, LockedBootPolicy, RootTarget, cmdline_has_flag, cmdline_param,
+    parse_bls_entry, parse_init_from_cmdline, parse_loader_conf, parse_root_target_from_cmdline,
+    parse_systemd_volatile, parse_usr_image_spec, resolve_boot_entry, valid_bls_entry_id,
 };
 use abi::contract::mount_flags;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,13 @@ pub const BOOT_PROFILE_PATH: &str = "/run/os/boot-profile.json";
 pub const MOUNTED_ROOT_PATH: &str = "/run/os/root";
 pub const STAGE2_INIT_PATH: &str = "/usr/bin/init";
 pub const RECOVERY_SHELL_PATH: &str = "/bin/sh";
+pub const STAGE1_EXTRA_DIR: &str = "/.extra";
+pub const SYSROOT_EXTRA_DIR: &str = "/sysroot/.extra";
+pub const EARLY_CONFEXT_LOWERS_PATH: &str = "/run/os/early-confext-lowers";
+pub const EARLY_CONFEXT_MOUNT_PREFIX: &str = "/run/os/early-confexts/";
+pub const VOLATILE_ETC_DIR: &str = "/run/os/etc-volatile";
+const MAX_EARLY_CONFEXT_LOWERS_BYTES: usize = 64 * 1024;
+const MAX_EARLY_CONFEXT_LOWERS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,10 +67,15 @@ pub enum RootSpec {
     },
 }
 
+fn default_boot_user() -> String {
+    "root".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootProfile {
     pub version: u32,
     pub root: RootSpec,
+    #[serde(default = "default_boot_user")]
     pub default_user: String,
     pub generation: Option<String>,
     pub recovery: bool,
@@ -77,7 +89,7 @@ impl Default for BootProfile {
                 volume_uuid: None,
                 writer_mode: BootWriterMode::ForkOnBusy,
             },
-            default_user: "user".into(),
+            default_user: default_boot_user(),
             generation: None,
             recovery: false,
         }
@@ -108,13 +120,55 @@ pub enum EarlyBootOutcome {
     },
 }
 
+/// Hard safety cap for general Stage 1 text/config reads (`1 MiB`, `R2-M25`).
+const MAX_EARLY_INIT_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Read a UTF-8 file strictly bounded to `max_bytes` using `Read::take(max_bytes + 1)` BEFORE
+/// allocating a full `String` (`R2-M25`).
+fn read_file_bounded_fs(path: &str, max_bytes: usize) -> io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::other(os_posix::OsCallError(
+            abi::Error::because(
+                Errno::EFBIG,
+                format!("{path} exceeds {max_bytes} byte limit"),
+            ),
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{path} is not valid UTF-8"),
+        )
+    })
+}
+
 pub trait EarlyInitBackend {
     fn getpid(&self) -> io::Result<u32>;
     fn read_file(&self, path: &str) -> io::Result<String>;
+    fn read_file_bounded(&self, path: &str, max_bytes: usize) -> io::Result<String> {
+        let raw = self.read_file(path)?;
+        if raw.len() > max_bytes {
+            return Err(io::Error::other(os_posix::OsCallError(
+                abi::Error::because(
+                    Errno::EFBIG,
+                    format!("{path} exceeds {max_bytes} byte limit"),
+                ),
+            )));
+        }
+        Ok(raw)
+    }
     fn list_dir(&self, _path: &str) -> io::Result<Vec<String>> {
         Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
     }
     fn write_file(&mut self, path: &str, content: &str, mode: u32) -> io::Result<()>;
+    fn mkdir_all(&mut self, _path: &str, _mode: u32) -> io::Result<()> {
+        Ok(())
+    }
     fn run_cowfsck(&mut self, target: &str) -> io::Result<i32>;
     fn run_cryptsetup_unlock_all(&mut self, _crypttab_path: &str, _prefix: &str) -> io::Result<i32> {
         Ok(0)
@@ -163,7 +217,11 @@ impl EarlyInitBackend for OsEarlyInitBackend {
     }
 
     fn read_file(&self, path: &str) -> io::Result<String> {
-        std::fs::read_to_string(path)
+        read_file_bounded_fs(path, MAX_EARLY_INIT_TEXT_BYTES)
+    }
+
+    fn read_file_bounded(&self, path: &str, max_bytes: usize) -> io::Result<String> {
+        read_file_bounded_fs(path, max_bytes)
     }
 
     fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
@@ -183,6 +241,12 @@ impl EarlyInitBackend for OsEarlyInitBackend {
             let _ = std::fs::create_dir_all(parent);
         }
         std::fs::write(path, content)?;
+        let _ = os_posix::chmod(Path::new(path), mode);
+        Ok(())
+    }
+
+    fn mkdir_all(&mut self, path: &str, mode: u32) -> io::Result<()> {
+        std::fs::create_dir_all(path)?;
         let _ = os_posix::chmod(Path::new(path), mode);
         Ok(())
     }
@@ -276,6 +340,16 @@ impl EarlyInitBackend for OsEarlyInitBackend {
     }
 }
 
+fn is_absent_subvol_err(err: &io::Error) -> bool {
+    matches!(
+        os_posix::errno_of(err),
+        Some(Errno::ENOENT | Errno::EOPNOTSUPP | Errno::ENOSYS)
+    ) || matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    )
+}
+
 fn probe_mount_home_subvol(
     backend: &mut impl EarlyInitBackend,
     source: &str,
@@ -290,19 +364,60 @@ fn probe_mount_home_subvol(
         Some(data),
     ) {
         Ok(()) => Ok(true),
+        Err(err) if is_absent_subvol_err(&err) => Ok(false),
         Err(err)
-            if matches!(
-                os_posix::errno_of(&err),
-                Some(Errno::ENOENT | Errno::EOPNOTSUPP | Errno::ENOSYS)
-            ) || matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-            ) =>
+            if (flags & mount_flags::MS_RDONLY) == 0
+                && os_posix::errno_of(&err) == Some(Errno::EROFS) =>
         {
-            Ok(false)
+            let ro_data = if data.split(',').any(|o| o == "ro") {
+                data.to_string()
+            } else {
+                format!("{data},ro")
+            };
+            match backend.mount(
+                Some(source),
+                "/sysroot/home",
+                Some("cowfs"),
+                flags | mount_flags::MS_RDONLY,
+                Some(&ro_data),
+            ) {
+                Ok(()) => Ok(true),
+                Err(ro_err) if is_absent_subvol_err(&ro_err) => Ok(false),
+                Err(ro_err) => Err(ro_err),
+            }
         }
         Err(err) => Err(err),
     }
+}
+
+fn normalize_mount_target_simple(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    }
+}
+
+fn fstab_text_overrides_target(fstab_text: &str, target: &str) -> bool {
+    abi::boot::parse_fstab(fstab_text).into_iter().any(|entry| {
+        !entry.is_swap_or_ignore() && normalize_mount_target_simple(&entry.file) == target
+    })
+}
+
+fn sysroot_fstab_overrides_target(backend: &impl EarlyInitBackend, target: &str) -> bool {
+    if let Ok(lowers) = read_early_confext_lowers(backend) {
+        for lower in lowers {
+            let candidate = format!("{lower}/fstab");
+            if let Ok(text) = backend.read_file(&candidate) {
+                return fstab_text_overrides_target(&text, target);
+            }
+        }
+    }
+    let sysroot_fstab_path = format!("/sysroot{FSTAB_PATH}");
+    backend
+        .read_file(&sysroot_fstab_path)
+        .is_ok_and(|text| fstab_text_overrides_target(&text, target))
 }
 
 fn enter_recovery_outcome(
@@ -445,6 +560,258 @@ fn rootflags_has_excl(cmdline: &str) -> bool {
         .is_some_and(|rf| rf.split(',').map(str::trim).any(|o| o == "excl"))
 }
 
+fn resolve_volatile_mode(
+    backend: &impl EarlyInitBackend,
+    bls_cmdline: Option<&str>,
+) -> Result<bool, (String, Option<Errno>)> {
+    match backend.read_file(BOOT_POLICY_PATH) {
+        Ok(raw) => {
+            let policy: LockedBootPolicy = serde_json::from_str(&raw).map_err(|e| {
+                (
+                    format!("invalid {BOOT_POLICY_PATH}: {e}"),
+                    Some(Errno::EINVAL),
+                )
+            })?;
+            policy.validate().map_err(|e| {
+                (
+                    format!("failed to validate {BOOT_POLICY_PATH}: {e}"),
+                    Some(Errno::EPERM),
+                )
+            })?;
+            Ok(policy.volatile_mode)
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+        {
+            match bls_cmdline {
+                Some(cmd) => parse_systemd_volatile(cmd).map_err(|e| {
+                    (
+                        format!("invalid systemd.volatile kernel parameter: {e}"),
+                        Some(Errno::EINVAL),
+                    )
+                }),
+                None => Ok(false),
+            }
+        }
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            Err((format!("failed to read {BOOT_POLICY_PATH}: {err}"), errno))
+        }
+    }
+}
+
+fn sysroot_etc_overlay_already_mounted(
+    backend: &impl EarlyInitBackend,
+    volatile_mode: bool,
+) -> bool {
+    let Ok(mountinfo) = backend.read_file("/proc/self/mountinfo") else {
+        return false;
+    };
+    let mut matched = None;
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_cols: Vec<&str> = pre.split_whitespace().collect();
+        let post_cols: Vec<&str> = post.split_whitespace().collect();
+        if pre_cols.len() >= 6 && pre_cols[4] == "/sysroot/etc" {
+            let is_overlay = post_cols.first().copied() == Some("overlay");
+            let is_ro = pre_cols[5].split(',').any(|o| o == "ro");
+            matched = Some(is_overlay && is_ro == !volatile_mode);
+        }
+    }
+    matched.unwrap_or(false)
+}
+
+fn validate_overlay_lower_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || !raw.starts_with(EARLY_CONFEXT_MOUNT_PREFIX)
+        || raw.len() <= EARLY_CONFEXT_MOUNT_PREFIX.len()
+        || raw.len() > abi::PATH_MAX
+        || raw.contains(['\0', ':', ','])
+        || raw.chars().any(char::is_control)
+        || raw.ends_with('/')
+        || raw[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.len() > abi::NAME_MAX)
+    {
+        return Err(format!("invalid early confext lower path '{raw}'"));
+    }
+    Ok(raw.to_string())
+}
+
+fn read_early_confext_lowers(
+    backend: &impl EarlyInitBackend,
+) -> Result<Vec<String>, (String, Option<Errno>)> {
+    match backend.read_file_bounded(EARLY_CONFEXT_LOWERS_PATH, MAX_EARLY_CONFEXT_LOWERS_BYTES) {
+        Ok(raw) => {
+            if raw.len() > MAX_EARLY_CONFEXT_LOWERS_BYTES {
+                return Err((
+                    format!(
+                        "{EARLY_CONFEXT_LOWERS_PATH} exceeds {MAX_EARLY_CONFEXT_LOWERS_BYTES} byte limit"
+                    ),
+                    Some(Errno::EFBIG),
+                ));
+            }
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let clean = validate_overlay_lower_path(trimmed)
+                    .map_err(|e| (e, Some(Errno::EINVAL)))?;
+                if clean != "/sysroot/etc" && !out.contains(&clean) {
+                    if out.len() >= MAX_EARLY_CONFEXT_LOWERS {
+                        return Err((
+                            format!(
+                                "{EARLY_CONFEXT_LOWERS_PATH} exceeds {MAX_EARLY_CONFEXT_LOWERS} layer limit"
+                            ),
+                            Some(Errno::EINVAL),
+                        ));
+                    }
+                    out.push(clean);
+                }
+            }
+            Ok(out)
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            Err((
+                format!("failed to read {EARLY_CONFEXT_LOWERS_PATH}: {err}"),
+                errno,
+            ))
+        }
+    }
+}
+
+fn stage_extra_into_sysroot(
+    backend: &mut impl EarlyInitBackend,
+) -> Result<(), (String, Option<Errno>)> {
+    let entries = match backend.list_dir(STAGE1_EXTRA_DIR) {
+        Ok(list) => list,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+        {
+            return Ok(());
+        }
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            return Err((format!("failed to inspect {STAGE1_EXTRA_DIR}: {err}"), errno));
+        }
+    };
+    let flags = mount_flags::MS_BIND
+        | mount_flags::MS_REC
+        | mount_flags::MS_RDONLY
+        | mount_flags::MS_NOSUID
+        | mount_flags::MS_NODEV
+        | mount_flags::MS_NOEXEC;
+    match backend.mount(Some(STAGE1_EXTRA_DIR), SYSROOT_EXTRA_DIR, None, flags, None) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if entries.is_empty()
+                && (err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT)) =>
+        {
+            Ok(())
+        }
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            Err((
+                format!("failed to stage {STAGE1_EXTRA_DIR} onto {SYSROOT_EXTRA_DIR}: {err}"),
+                errno,
+            ))
+        }
+    }
+}
+
+fn mount_sysroot_etc_overlay(
+    backend: &mut impl EarlyInitBackend,
+    volatile_mode: bool,
+) -> Result<(), (String, Option<Errno>)> {
+    if sysroot_etc_overlay_already_mounted(backend, volatile_mode) {
+        return Ok(());
+    }
+    let mut lowers = read_early_confext_lowers(backend)?;
+    lowers.push("/sysroot/etc".to_string());
+    let lowerdir = lowers.join(":");
+    if volatile_mode {
+        backend.mkdir_all(VOLATILE_ETC_DIR, 0o700).map_err(|err| {
+            let errno = os_posix::errno_of(&err);
+            (format!("failed to prepare {VOLATILE_ETC_DIR}: {err}"), errno)
+        })?;
+        backend
+            .mount(
+                Some("tmpfs"),
+                VOLATILE_ETC_DIR,
+                Some("tmpfs"),
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                Some("mode=0700"),
+            )
+            .map_err(|err| {
+                let errno = os_posix::errno_of(&err);
+                (
+                    format!("failed to mount volatile /etc tmpfs at {VOLATILE_ETC_DIR}: {err}"),
+                    errno,
+                )
+            })?;
+        let upper = format!("{VOLATILE_ETC_DIR}/upper");
+        let work = format!("{VOLATILE_ETC_DIR}/work");
+        backend.mkdir_all(&upper, 0o700).map_err(|err| {
+            let errno = os_posix::errno_of(&err);
+            (format!("failed to prepare {upper}: {err}"), errno)
+        })?;
+        backend.mkdir_all(&work, 0o700).map_err(|err| {
+            let errno = os_posix::errno_of(&err);
+            (format!("failed to prepare {work}: {err}"), errno)
+        })?;
+        let data = format!("lowerdir={lowerdir},upperdir={upper},workdir={work}");
+        backend
+            .mount(
+                Some("overlay"),
+                "/sysroot/etc",
+                Some("overlay"),
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV | mount_flags::MS_NOEXEC,
+                Some(&data),
+            )
+            .map_err(|err| {
+                let errno = os_posix::errno_of(&err);
+                (
+                    format!("failed to mount volatile /sysroot/etc overlay: {err}"),
+                    errno,
+                )
+            })
+    } else {
+        let data = format!("lowerdir={lowerdir}");
+        backend
+            .mount(
+                Some("overlay"),
+                "/sysroot/etc",
+                Some("overlay"),
+                mount_flags::MS_RDONLY
+                    | mount_flags::MS_NOSUID
+                    | mount_flags::MS_NODEV
+                    | mount_flags::MS_NOEXEC,
+                Some(&data),
+            )
+            .map_err(|err| {
+                let errno = os_posix::errno_of(&err);
+                (
+                    format!("failed to mount read-only /sysroot/etc overlay: {err}"),
+                    errno,
+                )
+            })
+    }
+}
+
 pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBootOutcome> {
     let pid = backend.getpid()?;
     if pid != 1 {
@@ -508,6 +875,13 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         stage2_init_path = parse_init_from_cmdline(cmdline);
     }
 
+    // Resolve `volatile_mode` strictly BEFORE mounting `/sysroot` and `@home` so `--volatile`
+    // CowFS boots never attempt persistent RW `@home` mounts on a read-only root (`B7`).
+    let volatile_mode = match resolve_volatile_mode(backend, bls_cmdline.as_deref()) {
+        Ok(v) => v,
+        Err((reason, errno)) => return enter_recovery_outcome(backend, reason, errno),
+    };
+
     // Step 2: Mount `/sysroot` from the selected BLS boot plan (or legacy/snapshot `BootProfile`).
     let use_bls_root = bls_cmdline.is_some()
         && !(matches!(profile.root, RootSpec::Snapshot { .. }) && is_default_local_entry);
@@ -529,7 +903,7 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
             RootTarget::CowfsLocal {
                 volume_uuid,
                 subvol,
-                read_only,
+                read_only: _,
             } => {
                 if let Some(ref uuid) = volume_uuid
                     && let Some(recovery) = verify_volume_with_cowfsck(backend, uuid)?
@@ -540,18 +914,20 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     Some(uuid) => format!("volume:{uuid}"),
                     None => "/dev/vd0".to_string(),
                 };
+                // Phase 4 (#135): Mount `/sysroot` strictly read-only (`MS_RDONLY`).
                 let mut opts = vec![format!("subvol={subvol}")];
                 if excl {
                     opts.push("excl".to_string());
                 }
-                if read_only {
-                    opts.push("ro".to_string());
-                }
+                opts.push("ro".to_string());
                 let data = opts.join(",");
-                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
-                if let Err(err) =
-                    backend.mount(Some(&source), "/sysroot", Some("cowfs"), flags, Some(&data))
-                {
+                if let Err(err) = backend.mount(
+                    Some(&source),
+                    "/sysroot",
+                    Some("cowfs"),
+                    mount_flags::MS_RDONLY,
+                    Some(&data),
+                ) {
                     let errno = os_posix::errno_of(&err);
                     let reason = match errno {
                         Some(Errno::EPROTONOSUPPORT) => {
@@ -592,19 +968,17 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                         mounted_at: 0,
                     }
                 };
-                if subvol == "@" {
+                if subvol == "@"
+                    && !volatile_mode
+                    && !sysroot_fstab_overrides_target(backend, "/home")
+                {
                     let home_source = info
                         .volume_uuid
                         .as_deref()
                         .map(|u| format!("volume:{u}"))
                         .unwrap_or(source);
-                    let home_data = if read_only {
-                        "subvol=@home,ro"
-                    } else {
-                        "subvol=@home"
-                    };
                     if let Err(err) =
-                        probe_mount_home_subvol(backend, &home_source, flags, home_data)
+                        probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home")
                     {
                         let errno = os_posix::errno_of(&err);
                         return enter_recovery_outcome(
@@ -617,7 +991,9 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 info
             }
             RootTarget::Ephemeral => {
-                let read_only = cmdline_has_flag(cmdline, "ro");
+                // `R2-H10`: Mount `--root ephemeral` strictly RO (`MS_RDONLY`) unless
+                // `systemd.volatile=yes` is explicitly active (and not overridden by `ro`)!
+                let read_only = !volatile_mode || cmdline_has_flag(cmdline, "ro");
                 let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
                 if let Err(err) = backend.mount(
                     Some("ephemeral"),
@@ -651,9 +1027,13 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 read_only,
             } => {
                 let src = format!("sr:{org_slug}:{namespace_slug}:{slug}");
-                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
-                if let Err(err) = backend.mount(Some(&src), "/sysroot", Some("cloud"), flags, None)
-                {
+                if let Err(err) = backend.mount(
+                    Some(&src),
+                    "/sysroot",
+                    Some("cloud"),
+                    mount_flags::MS_RDONLY,
+                    None,
+                ) {
                     let errno = os_posix::errno_of(&err);
                     return enter_recovery_outcome(
                         backend,
@@ -661,13 +1041,14 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                         errno,
                     );
                 }
+                let _ = read_only;
                 MountedRootInfo {
                     fstype: "cloudfs".into(),
                     volume_uuid: Some(src),
                     forked_from: None,
                     base_epoch: 0,
                     ephemeral_if_unmodified: false,
-                    writer_mode: if read_only { "ro" } else { "multi-writer" }.into(),
+                    writer_mode: "ro".into(),
                     first_boot_seeded: false,
                     mounted_at: 0,
                 }
@@ -695,18 +1076,19 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     format!("subvol={subvol}"),
                     "remote".to_string(),
                     format!("tenant=org-{org_slug}"),
+                    "ro".to_string(),
                 ];
-                if read_only {
-                    opts.push("ro".to_string());
-                }
                 if public_unencrypted {
                     opts.push("public_unencrypted".to_string());
                 }
                 let data = opts.join(",");
-                let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
-                if let Err(err) =
-                    backend.mount(Some(&src), "/sysroot", Some("cowfs"), flags, Some(&data))
-                {
+                if let Err(err) = backend.mount(
+                    Some(&src),
+                    "/sysroot",
+                    Some("cowfs"),
+                    mount_flags::MS_RDONLY,
+                    Some(&data),
+                ) {
                     let errno = os_posix::errno_of(&err);
                     return enter_recovery_outcome(
                         backend,
@@ -720,7 +1102,7 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     forked_from: None,
                     base_epoch: 0,
                     ephemeral_if_unmodified: false,
-                    writer_mode: if read_only { "ro" } else { "exclusive" }.into(),
+                    writer_mode: "ro".into(),
                     first_boot_seeded: false,
                     mounted_at: 0,
                 }
@@ -778,12 +1160,16 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     None => "/dev/vd0".to_string(),
                 };
                 let mode_opt = match writer_mode {
-                    BootWriterMode::Exclusive => "subvol=@,excl",
-                    BootWriterMode::ForkOnBusy => "subvol=@",
+                    BootWriterMode::Exclusive => "subvol=@,excl,ro",
+                    BootWriterMode::ForkOnBusy => "subvol=@,ro",
                 };
-                if let Err(err) =
-                    backend.mount(Some(&source), "/sysroot", Some("cowfs"), 0, Some(mode_opt))
-                {
+                if let Err(err) = backend.mount(
+                    Some(&source),
+                    "/sysroot",
+                    Some("cowfs"),
+                    mount_flags::MS_RDONLY,
+                    Some(mode_opt),
+                ) {
                     let errno = os_posix::errno_of(&err);
                     let reason = match errno {
                         Some(Errno::EPROTONOSUPPORT) => {
@@ -825,19 +1211,22 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     }
                 };
 
-                let home_source = info
-                    .volume_uuid
-                    .as_deref()
-                    .map(|u| format!("volume:{u}"))
-                    .unwrap_or(source);
-                if let Err(err) = probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home")
-                {
-                    let errno = os_posix::errno_of(&err);
-                    return enter_recovery_outcome(
-                        backend,
-                        format!("failed to mount @home subvolume at /sysroot/home: {err}"),
-                        errno,
-                    );
+                if !volatile_mode && !sysroot_fstab_overrides_target(backend, "/home") {
+                    let home_source = info
+                        .volume_uuid
+                        .as_deref()
+                        .map(|u| format!("volume:{u}"))
+                        .unwrap_or(source);
+                    if let Err(err) =
+                        probe_mount_home_subvol(backend, &home_source, 0, "subvol=@home")
+                    {
+                        let errno = os_posix::errno_of(&err);
+                        return enter_recovery_outcome(
+                            backend,
+                            format!("failed to mount @home subvolume at /sysroot/home: {err}"),
+                            errno,
+                        );
+                    }
                 }
                 info
             }
@@ -877,12 +1266,15 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                         errno,
                     );
                 }
-                if let Err(err) = probe_mount_home_subvol(
-                    backend,
-                    &source,
-                    mount_flags::MS_RDONLY,
-                    "subvol=@home,ro",
-                ) {
+                if !volatile_mode
+                    && !sysroot_fstab_overrides_target(backend, "/home")
+                    && let Err(err) = probe_mount_home_subvol(
+                        backend,
+                        &source,
+                        mount_flags::MS_RDONLY,
+                        "subvol=@home,ro",
+                    )
+                {
                     let errno = os_posix::errno_of(&err);
                     return enter_recovery_outcome(
                         backend,
@@ -910,11 +1302,18 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 }
             }
             RootSpec::Ephemeral => {
+                // `R2-H10`: Mount `--root ephemeral` strictly RO (`MS_RDONLY`) unless
+                // `systemd.volatile=yes` is explicitly active!
+                let flags = if volatile_mode {
+                    0
+                } else {
+                    mount_flags::MS_RDONLY
+                };
                 if let Err(err) = backend.mount(
                     Some("ephemeral"),
                     "/sysroot",
                     Some("tmpfs"),
-                    0,
+                    flags,
                     Some("mode=0755"),
                 ) {
                     let errno = os_posix::errno_of(&err);
@@ -943,7 +1342,13 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
             }
             RootSpec::CloudOptIn { subpath } => {
                 let src = subpath.as_deref().unwrap_or("cloud");
-                if let Err(err) = backend.mount(Some(src), "/sysroot", Some("cloud"), 0, None) {
+                if let Err(err) = backend.mount(
+                    Some(src),
+                    "/sysroot",
+                    Some("cloud"),
+                    mount_flags::MS_RDONLY,
+                    None,
+                ) {
                     let errno = os_posix::errno_of(&err);
                     return enter_recovery_outcome(
                         backend,
@@ -957,7 +1362,7 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                     forked_from: None,
                     base_epoch: 0,
                     ephemeral_if_unmodified: false,
-                    writer_mode: "multi-writer".into(),
+                    writer_mode: "ro".into(),
                     first_boot_seeded: false,
                     mounted_at: 0,
                 }
@@ -965,10 +1370,22 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         }
     };
 
-    // Step 3: Record `/run/os/root` (`0444`), honor BLS/fstab `/usr` DDI policy (never
-    // unconditionally overwriting `/sysroot/usr` when `os.usr=none`), and mount `/sysroot/tmp`.
+    // Step 3: Record `/run/os/root` (`0444`), stage Stage 1 `/.extra/` into `/sysroot/.extra/`,
+    // and mount `/sysroot/etc` `OverlayFs` (base + verified early `confext` layers; ephemeral
+    // `tmpfs` upper strictly when `volatile_mode == true`) BEFORE reading `/sysroot/etc/fstab`
+    // or unlocking `/sysroot/etc/crypttab` (Phase 4 #135).
     let root_json = serde_json::to_string_pretty(&root_info).map_err(io::Error::other)?;
     backend.write_file(MOUNTED_ROOT_PATH, &root_json, 0o444)?;
+
+    if let Err((reason, errno)) = stage_extra_into_sysroot(backend) {
+        return enter_recovery_outcome(backend, reason, errno);
+    }
+    if let Err((reason, errno)) = mount_sysroot_etc_overlay(backend, volatile_mode) {
+        return enter_recovery_outcome(backend, reason, errno);
+    }
+
+    // Honor BLS/fstab `/usr` DDI policy (never unconditionally overwriting `/sysroot/usr` when
+    // `os.usr=none`), and mount `/sysroot/tmp`.
 
     let sysroot_fstab_path = format!("/sysroot{FSTAB_PATH}");
     let sysroot_fstab = match backend.read_file(&sysroot_fstab_path) {
@@ -1023,9 +1440,22 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
 
     // Mount independent ESP (`volume:os-esp-boot-v1`) onto `/sysroot/boot` when Stage 1 exposed
     // `/boot` so Stage 2 `bootctl` and `fstab` see the live independent ESP (`BOOT-R3-P1-03`).
+    // Under `systemd.volatile=yes`, mount ESP strictly read-only (`H4`).
     if backend.list_dir(BOOT_ENTRIES_DIR).is_ok() {
         let esp_source = format!("volume:{ESP_VOLUME_ID}");
-        let _ = backend.mount(Some(&esp_source), "/sysroot/boot", Some("cowfs"), 0, None);
+        let esp_flags = if volatile_mode {
+            mount_flags::MS_RDONLY
+        } else {
+            0
+        };
+        let esp_data = volatile_mode.then_some("ro");
+        let _ = backend.mount(
+            Some(&esp_source),
+            "/sysroot/boot",
+            Some("cowfs"),
+            esp_flags,
+            esp_data,
+        );
     }
 
     // Step 3b: Auto-unlock non-`noauto` keyfile-backed `/sysroot/etc/crypttab` entries BEFORE
@@ -1170,10 +1600,11 @@ mod tests {
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let mut out = Vec::new();
             for key in self.files.keys() {
-                if let Some(rest) = key.strip_prefix(&prefix)
-                    && !rest.contains('/')
-                {
-                    out.push(rest.to_string());
+                if let Some(rest) = key.strip_prefix(&prefix) {
+                    let child = rest.split('/').next().unwrap_or(rest);
+                    if !child.is_empty() && !out.iter().any(|existing| existing == child) {
+                        out.push(child.to_string());
+                    }
                 }
             }
             if out.is_empty() {
@@ -1277,15 +1708,28 @@ mod tests {
             mock.switched,
             Some(("/sysroot".into(), "/usr/bin/init".into()))
         );
-        assert_eq!(mock.mounts.len(), 3);
+        assert_eq!(mock.mounts.len(), 4);
         assert_eq!(mock.mounts[0].1, "/sysroot");
-        assert_eq!(mock.mounts[1].1, "/sysroot/usr");
+        assert_eq!(mock.mounts[0].2, mount_flags::MS_RDONLY);
+        assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@,ro"));
+        assert_eq!(mock.mounts[1].0, "overlay:overlay");
+        assert_eq!(mock.mounts[1].1, "/sysroot/etc");
         assert_eq!(
             mock.mounts[1].2,
+            mount_flags::MS_RDONLY
+                | mount_flags::MS_NOSUID
+                | mount_flags::MS_NODEV
+                | mount_flags::MS_NOEXEC
+        );
+        assert_eq!(mock.mounts[1].3.as_deref(), Some("lowerdir=/sysroot/etc"));
+        assert_eq!(mock.mounts[2].1, "/sysroot/usr");
+        assert_eq!(
+            mock.mounts[2].2,
             mount_flags::MS_RDONLY | mount_flags::MS_NODEV
         );
-        assert_eq!(mock.mounts[2].1, "/sysroot/tmp");
-        assert_eq!(mock.mounts[2].3.as_deref(), Some("mode=1777"));
+        assert_eq!(mock.mounts[3].1, "/sysroot/tmp");
+        assert_eq!(mock.mounts[3].3.as_deref(), Some("mode=1777"));
+        assert_eq!(BootProfile::default().default_user, "root");
         assert!(mock.files.contains_key(MOUNTED_ROOT_PATH));
     }
 
@@ -1421,14 +1865,16 @@ mod tests {
                 init: STAGE2_INIT_PATH.into()
             }
         );
-        assert_eq!(mock.mounts.len(), 4);
+        assert_eq!(mock.mounts.len(), 5);
         assert_eq!(mock.mounts[0].1, "/sysroot");
-        assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@"));
+        assert_eq!(mock.mounts[0].2, mount_flags::MS_RDONLY);
+        assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@,ro"));
         assert_eq!(mock.mounts[1].0, "cowfs:volume:vol-with-home");
         assert_eq!(mock.mounts[1].1, "/sysroot/home");
         assert_eq!(mock.mounts[1].3.as_deref(), Some("subvol=@home"));
-        assert_eq!(mock.mounts[2].1, "/sysroot/usr");
-        assert_eq!(mock.mounts[3].1, "/sysroot/tmp");
+        assert_eq!(mock.mounts[2].1, "/sysroot/etc");
+        assert_eq!(mock.mounts[3].1, "/sysroot/usr");
+        assert_eq!(mock.mounts[4].1, "/sysroot/tmp");
 
         // EOPNOTSUPP on `@home` is ignored cleanly (volume without `@home`).
         let mut no_home = MockEarlyInit::new(&profile);
@@ -1439,7 +1885,7 @@ mod tests {
                 init: STAGE2_INIT_PATH.into()
             }
         );
-        assert_eq!(no_home.mounts.len(), 3);
+        assert_eq!(no_home.mounts.len(), 4);
 
         // Real EIO on `@home` enters Stage 1 recovery instead of exposing underlying `/home`.
         let mut io_err = MockEarlyInit::new(&profile);
@@ -1460,7 +1906,7 @@ mod tests {
         let snap_json = r#"{
             "version": 1,
             "root": { "snapshot": { "volume_uuid": "vol-1", "snapshot": "snap-good" } },
-            "default_user": "user",
+            "default_user": "root",
             "generation": null,
             "recovery": false
         }"#;
@@ -1470,7 +1916,7 @@ mod tests {
                 r#"{
                     "version": 1,
                     "root": { "snapshot": { "volume_uuid": "vol-1", "snapshot_name": "snap-good" } },
-                    "default_user": "user",
+                    "default_user": "root",
                     "generation": null,
                     "recovery": false
                 }"#,
@@ -1503,7 +1949,7 @@ mod tests {
             r#"{
                 "version": 1,
                 "root": "ephemeral",
-                "default_user": "user",
+                "default_user": "root",
                 "generation": null,
                 "recovery": false
             }"#,
@@ -1521,8 +1967,14 @@ mod tests {
         assert!(eph_mock.cowfsck_targets.is_empty());
         assert_eq!(eph_mock.mounts[0].0, "tmpfs:ephemeral");
         assert_eq!(eph_mock.mounts[0].1, "/sysroot");
-        assert_eq!(eph_mock.mounts[1].1, "/sysroot/usr");
-        assert_eq!(eph_mock.mounts[2].1, "/sysroot/tmp");
+        assert_eq!(
+            eph_mock.mounts[0].2,
+            mount_flags::MS_RDONLY,
+            "non-volatile ephemeral root must mount strictly RO (R2-H10)"
+        );
+        assert_eq!(eph_mock.mounts[1].1, "/sysroot/etc");
+        assert_eq!(eph_mock.mounts[2].1, "/sysroot/usr");
+        assert_eq!(eph_mock.mounts[3].1, "/sysroot/tmp");
         let root_info: MountedRootInfo =
             serde_json::from_str(eph_mock.files.get(MOUNTED_ROOT_PATH).unwrap()).unwrap();
         assert_eq!(root_info.fstype, "tmpfs");
@@ -1563,15 +2015,17 @@ mod tests {
             Some(("/sysroot".into(), "/sbin/custom-init".into()))
         );
         assert_eq!(mock.cowfsck_targets, vec!["volume:vol-custom"]);
-        assert_eq!(mock.mounts.len(), 3);
+        assert_eq!(mock.mounts.len(), 4);
         assert_eq!(mock.mounts[0].0, "cowfs:volume:vol-custom");
         assert_eq!(mock.mounts[0].1, "/sysroot");
-        assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@work,excl"));
+        assert_eq!(mock.mounts[0].2, mount_flags::MS_RDONLY);
+        assert_eq!(mock.mounts[0].3.as_deref(), Some("subvol=@work,excl,ro"));
+        assert_eq!(mock.mounts[1].1, "/sysroot/etc");
         // `/sysroot/usr` MUST NOT be mounted when `os.usr=none`!
         assert!(!mock.mounts.iter().any(|m| m.1 == "/sysroot/usr"));
-        assert_eq!(mock.mounts[1].1, "/sysroot/tmp");
-        assert_eq!(mock.mounts[2].0, format!("cowfs:volume:{ESP_VOLUME_ID}"));
-        assert_eq!(mock.mounts[2].1, "/sysroot/boot");
+        assert_eq!(mock.mounts[2].1, "/sysroot/tmp");
+        assert_eq!(mock.mounts[3].0, format!("cowfs:volume:{ESP_VOLUME_ID}"));
+        assert_eq!(mock.mounts[3].1, "/sysroot/boot");
     }
 
     #[test]
@@ -1618,5 +2072,282 @@ mod tests {
         let mut mock = MockEarlyInit::new(&profile);
         mock.fail_recovery_exec = true;
         assert!(run_early_init(&mut mock).is_err());
+    }
+
+    #[test]
+    fn early_init_stages_extra_and_etc_overlay_before_crypttab_with_volatile_gate() {
+        // 1. Default non-volatile boot stages `/.extra` RO and mounts `/sysroot/etc` strictly RO
+        //    with early confext lowers BEFORE unlocking `/sysroot/etc/crypttab`.
+        let mut mock = MockEarlyInit::new(&BootProfile::default());
+        mock.files.insert(
+            format!("{STAGE1_EXTRA_DIR}/confext/10-net.confext.raw"),
+            "stub".into(),
+        );
+        mock.files.insert(
+            EARLY_CONFEXT_LOWERS_PATH.into(),
+            "/run/os/early-confexts/90-override/etc\n/run/os/early-confexts/10-base/etc\n".into(),
+        );
+        mock.files.insert(
+            format!("/sysroot{CRYPTTAB_PATH}"),
+            "var_enc /dev/vd1 /etc/cryptsetup-keys.d/var.key luks\n".into(),
+        );
+        let out = run_early_init(&mut mock).unwrap();
+        assert_eq!(
+            out,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: STAGE2_INIT_PATH.into()
+            }
+        );
+        let extra_idx = mock
+            .mounts
+            .iter()
+            .position(|m| m.1 == SYSROOT_EXTRA_DIR)
+            .expect("/sysroot/.extra staged");
+        let etc_idx = mock
+            .mounts
+            .iter()
+            .position(|m| m.1 == "/sysroot/etc")
+            .expect("/sysroot/etc overlay mounted");
+        assert!(extra_idx < etc_idx);
+        assert_eq!(
+            mock.mounts[extra_idx].2,
+            mount_flags::MS_BIND
+                | mount_flags::MS_REC
+                | mount_flags::MS_RDONLY
+                | mount_flags::MS_NOSUID
+                | mount_flags::MS_NODEV
+                | mount_flags::MS_NOEXEC
+        );
+        assert_eq!(
+            mock.mounts[etc_idx].3.as_deref(),
+            Some(
+                "lowerdir=/run/os/early-confexts/90-override/etc:/run/os/early-confexts/10-base/etc:/sysroot/etc"
+            )
+        );
+        assert_ne!(mock.mounts[etc_idx].2 & mount_flags::MS_RDONLY, 0);
+        assert_eq!(mock.cryptsetup_calls.len(), 1);
+
+        // 2. `volatile_mode == true` mounts ephemeral tmpfs upperdir+workdir on `/sysroot/etc`.
+        let mut vol_mock = MockEarlyInit::new(&BootProfile::default());
+        let vol_policy = LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "aa".repeat(48),
+            initrd_sha384: None,
+            default_cmdline: Some("root=cowfs:UUID=auto ro systemd.volatile=yes".into()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            sysext_selectors: Vec::new(),
+            confext_selectors: Vec::new(),
+            homed_signer_pins: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=auto ro systemd.volatile=yes".into(),
+            root_target: RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: true,
+            init_path: STAGE2_INIT_PATH.into(),
+            locked_at_stage: "stage1".into(),
+        };
+        vol_mock.files.insert(
+            BOOT_POLICY_PATH.into(),
+            serde_json::to_string(&vol_policy).unwrap(),
+        );
+        let out_vol = run_early_init(&mut vol_mock).unwrap();
+        assert_eq!(
+            out_vol,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: STAGE2_INIT_PATH.into()
+            }
+        );
+        let tmpfs_idx = vol_mock
+            .mounts
+            .iter()
+            .position(|m| m.0 == "tmpfs:tmpfs" && m.1 == VOLATILE_ETC_DIR)
+            .expect("volatile tmpfs mounted");
+        let vol_etc_idx = vol_mock
+            .mounts
+            .iter()
+            .position(|m| m.0 == "overlay:overlay" && m.1 == "/sysroot/etc")
+            .expect("volatile /sysroot/etc overlay mounted");
+        assert!(tmpfs_idx < vol_etc_idx);
+        assert_eq!(vol_mock.mounts[tmpfs_idx].3.as_deref(), Some("mode=0700"));
+        assert_eq!(vol_mock.mounts[vol_etc_idx].2 & mount_flags::MS_RDONLY, 0);
+        assert_eq!(
+            vol_mock.mounts[vol_etc_idx].3.as_deref(),
+            Some(
+                "lowerdir=/sysroot/etc,upperdir=/run/os/etc-volatile/upper,workdir=/run/os/etc-volatile/work"
+            )
+        );
+    }
+
+    #[test]
+    fn early_init_volatile_skips_at_home_and_mounts_esp_ro() {
+        let mut mock = MockEarlyInit::new(&BootProfile::default());
+        mock.home_subvol_errno = Some(Errno::EROFS);
+        mock.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=vol-vol ro systemd.volatile=yes os.usr=current init=/usr/bin/init\n".into(),
+        );
+        let out = run_early_init(&mut mock).unwrap();
+        assert_eq!(
+            out,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: STAGE2_INIT_PATH.into()
+            }
+        );
+        assert!(
+            !mock.mounts.iter().any(|m| m.1 == "/sysroot/home"),
+            "volatile mode must skip persistent @home mount (B7): {:?}",
+            mock.mounts
+        );
+        let esp_m = mock
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot/boot")
+            .expect("ESP mounted at /sysroot/boot");
+        assert_ne!(
+            esp_m.2 & mount_flags::MS_RDONLY,
+            0,
+            "ESP must be mounted strictly RO in volatile mode (H4)"
+        );
+        assert_eq!(esp_m.3.as_deref(), Some("ro"));
+    }
+
+    #[test]
+    fn early_init_skips_at_home_when_fstab_overrides_home_and_validates_lower_paths() {
+        // 1. Explicit `/home` entry in `/sysroot/etc/fstab` prevents `@home` subvol hijack (H18).
+        let mut mock = MockEarlyInit::new(&BootProfile::default());
+        mock.home_subvol_errno = None;
+        mock.files.insert(
+            format!("/sysroot{FSTAB_PATH}"),
+            "/dev/mapper/home_enc /home cowfs defaults 0 0\n".into(),
+        );
+        let out = run_early_init(&mut mock).unwrap();
+        assert_eq!(
+            out,
+            EarlyBootOutcome::SwitchedToStage2 {
+                init: STAGE2_INIT_PATH.into()
+            }
+        );
+        assert!(
+            !mock.mounts.iter().any(|m| m.1 == "/sysroot/home"),
+            "@home must not hijack explicit /etc/fstab /home mount (H18): {:?}",
+            mock.mounts
+        );
+
+        // 2. Arbitrary or root paths in `/run/os/early-confext-lowers` are rejected (M21).
+        assert!(validate_overlay_lower_path("/").is_err());
+        assert!(validate_overlay_lower_path("/etc").is_err());
+        assert!(validate_overlay_lower_path("/run/os/early-confexts/../etc").is_err());
+        assert!(validate_overlay_lower_path("/run/os/early-confexts/").is_err());
+        assert_eq!(
+            validate_overlay_lower_path("/run/os/early-confexts/10-net/etc").unwrap(),
+            "/run/os/early-confexts/10-net/etc"
+        );
+    }
+
+    #[test]
+    fn r2_h10_ephemeral_root_mounted_ro_unless_volatile_in_bls_and_profile() {
+        // 1. BLS `root=tmpfs:ephemeral rw` WITHOUT `systemd.volatile=yes` MUST mount RO (`MS_RDONLY`).
+        let mut bls_ro = MockEarlyInit::new(&BootProfile::default());
+        bls_ro.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=tmpfs:ephemeral rw os.usr=current init=/usr/bin/init\n".into(),
+        );
+        let out = run_early_init(&mut bls_ro).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::SwitchedToStage2 { .. }));
+        let sysroot_m = bls_ro
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot")
+            .expect("sysroot mount");
+        assert_eq!(sysroot_m.0, "tmpfs:ephemeral");
+        assert_ne!(
+            sysroot_m.2 & mount_flags::MS_RDONLY,
+            0,
+            "non-volatile BLS ephemeral root must enforce MS_RDONLY (R2-H10)"
+        );
+
+        // 2. BLS `root=tmpfs:ephemeral rw systemd.volatile=yes` mounts RW (`flags == 0`).
+        let mut bls_vol = MockEarlyInit::new(&BootProfile::default());
+        bls_vol.files.insert(
+            format!("{BOOT_ENTRIES_DIR}/os-local.conf"),
+            "title Default\nlinux /vmlinuz-os-wasm\noptions root=tmpfs:ephemeral rw systemd.volatile=yes os.usr=current init=/usr/bin/init\n".into(),
+        );
+        let out = run_early_init(&mut bls_vol).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::SwitchedToStage2 { .. }));
+        let sysroot_m = bls_vol
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot")
+            .expect("sysroot mount");
+        assert_eq!(sysroot_m.2, 0);
+
+        // 3. Profile-only `RootSpec::Ephemeral` WITH `systemd.volatile=yes` policy mounts RW.
+        let eph_profile = BootProfile {
+            root: RootSpec::Ephemeral,
+            ..BootProfile::default()
+        };
+        let mut prof_vol = MockEarlyInit::new(&eph_profile);
+        prof_vol.files.insert(
+            abi::boot::BOOT_POLICY_PATH.into(),
+            serde_json::to_string(&abi::boot::LockedBootPolicy {
+                version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+                qualified_id: "local:os-local.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                entry_id: "os-local.conf".into(),
+                uki_sha384: "aa".repeat(48),
+                initrd_sha384: None,
+                default_cmdline: None,
+                expected_root_sha384: None,
+                extra_sidecars: Vec::new(),
+                effective_cmdline: "root=tmpfs:ephemeral rw systemd.volatile=yes".into(),
+                root_target: RootTarget::Ephemeral,
+                volatile_mode: true,
+                init_path: STAGE2_INIT_PATH.into(),
+                locked_at_stage: "stage1".into(),
+                sysext_selectors: Vec::new(),
+                confext_selectors: Vec::new(),
+                homed_signer_pins: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let out = run_early_init(&mut prof_vol).unwrap();
+        assert!(matches!(out, EarlyBootOutcome::SwitchedToStage2 { .. }));
+        let sysroot_m = prof_vol
+            .mounts
+            .iter()
+            .find(|m| m.1 == "/sysroot")
+            .expect("sysroot mount");
+        assert_eq!(sysroot_m.2, 0);
+    }
+
+    #[test]
+    fn r2_m25_early_init_bounded_fs_read_enforces_cap_before_string_alloc() {
+        let dir = std::env::temp_dir().join(format!(
+            "early-init-r2-m25-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("oversized-lowers.txt");
+        let mut payload = vec![b'x'; 256];
+        payload.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, &payload).unwrap();
+
+        let err = read_file_bounded_fs(path.to_str().unwrap(), 64)
+            .expect_err("oversized file must fail before full alloc / UTF-8 decode");
+        assert_eq!(os_posix::errno_of(&err), Some(Errno::EFBIG));
+
+        let ok_path = dir.join("small-lowers.txt");
+        std::fs::write(&ok_path, "/run/os/early-confexts/10-net/etc\n").unwrap();
+        assert_eq!(
+            read_file_bounded_fs(ok_path.to_str().unwrap(), 64).unwrap(),
+            "/run/os/early-confexts/10-net/etc\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

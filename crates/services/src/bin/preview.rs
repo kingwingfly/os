@@ -172,14 +172,7 @@ fn stat_path(path: &str) -> Result<Stat, abi::Error> {
 }
 
 fn lookup_passwd_by_uid(uid: u32) -> Option<(String, String)> {
-    let text = std::fs::read_to_string("/etc/passwd").ok()?;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.trim().split(':').collect();
-        if fields.len() == 7 && fields[2].parse::<u32>().ok() == Some(uid) {
-            return Some((fields[0].to_owned(), fields[5].to_owned()));
-        }
-    }
-    None
+    os_services::userdb::lookup_passwd_by_uid(uid)
 }
 
 fn is_cloud_signed_in_and_user(uid: u32) -> Option<(String, u32)> {

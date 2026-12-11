@@ -636,18 +636,388 @@ pub fn parent(path: &str) -> &str {
     path.rsplit_once('/')
         .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p })
 }
+/// Immutable identity, OS-release, and trust-store paths forbidden across `Base`, `Sysext`,
+/// and `Confext` images (and protected from whiteout, opaque-dir hiding, or symlink redirection).
+pub const PROTECTED_PATHS: &[&str] = &[
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/os-trust",
+    "/etc/os/homed-keys",
+    "/etc/os-release",
+    "/usr/lib/os-release",
+    "/etc/initrd-release",
+    "/usr/lib/initrd-release",
+];
+
 pub fn protected(path: &str) -> bool {
-    [
-        "/etc/passwd",
-        "/etc/group",
-        "/etc/shadow",
-        "/etc/gshadow",
-        "/etc/sudoers",
-        "/etc/sudoers.d",
-        "/etc/os-trust",
-    ]
-    .iter()
-    .any(|p| below(path, p))
+    PROTECTED_PATHS.iter().any(|p| below(path, p))
+}
+
+/// Returns `true` when `dir` is a strict or equal ancestor of any entry in [`PROTECTED_PATHS`]
+/// (e.g. `"/"`, `"/etc"`, `"/etc/os"`, `"/usr"`, `"/usr/lib"`).
+///
+/// Replacing such a directory with a non-directory, symlink, whiteout, or opaque directory marker
+/// would hide or redirect protected OS identity/trust files.
+pub fn is_protected_ancestor(dir: &str) -> bool {
+    if !valid_path(dir) {
+        return false;
+    }
+    if dir == "/" {
+        return true;
+    }
+    PROTECTED_PATHS.iter().any(|p| below(p, dir))
+}
+
+fn path_in_extension_roots(path: &str, class: DdiKind) -> bool {
+    match class {
+        DdiKind::Sysext => path == "/" || below(path, "/usr") || below(path, "/opt"),
+        DdiKind::Confext => path == "/" || below(path, "/etc"),
+        _ => false,
+    }
+}
+
+fn has_forbidden_whiteout_or_opaque(path: &str, reject_all_whiteouts: bool) -> bool {
+    if !valid_path(path) {
+        return true;
+    }
+    if path == "/" {
+        return false;
+    }
+    let segments: Vec<&str> = path[1..].split('/').collect();
+    for (idx, &seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        if seg == ".wh..wh..opq" {
+            if reject_all_whiteouts || !is_last {
+                return true;
+            }
+            let dir = parent(path);
+            if protected(dir) || is_protected_ancestor(dir) {
+                return true;
+            }
+        } else if seg.starts_with(".wh..wh.") {
+            return true;
+        } else if let Some(target_name) = seg.strip_prefix(".wh.") {
+            if reject_all_whiteouts
+                || !is_last
+                || target_name.is_empty()
+                || target_name == "."
+                || target_name == ".."
+                || target_name.starts_with(".wh.")
+            {
+                return true;
+            }
+            let dir = parent(path);
+            let whited_out = if dir == "/" {
+                format!("/{target_name}")
+            } else {
+                format!("{dir}/{target_name}")
+            };
+            if protected(&whited_out) || is_protected_ancestor(&whited_out) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a symlink at `link_path -> target` inside a `Kind::Base` image MUST be
+/// rejected (replaces a protected path/ancestor such as `/usr/lib/os-release` or `/usr/lib`,
+/// escapes `/`, targets `/`, `/etc`, a protected path, a whiteout marker, or an out-of-root path).
+fn is_forbidden_base_symlink(link_path: &str, target: &str) -> bool {
+    if !valid_path(link_path)
+        || protected(link_path)
+        || is_protected_ancestor(link_path)
+        || has_forbidden_whiteout_or_opaque(link_path, true)
+        || target.is_empty()
+        || target.len() > 4096
+        || target.contains('\0')
+    {
+        return true;
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        let dir = parent(link_path);
+        if dir == "/" {
+            Vec::new()
+        } else {
+            dir[1..].split('/').collect()
+        }
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return true;
+                }
+            }
+            name => {
+                if name.len() > 255 {
+                    return true;
+                }
+                parts.push(name);
+            }
+        }
+    }
+    let resolved = if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    if resolved == "/"
+        || protected(&resolved)
+        || has_forbidden_whiteout_or_opaque(&resolved, true)
+    {
+        return true;
+    }
+    !(below(&resolved, "/usr")
+        || below(&resolved, "/sys")
+        || matches!(resolved.as_str(), "/bin" | "/sbin" | "/lib" | "/lib64"))
+}
+
+/// Returns `true` when `path` MUST be rejected inside a `sysext` or `confext` extension image.
+///
+/// Rejects:
+/// - invalid paths and non-extension `DdiKind` values,
+/// - paths outside the class's managed hierarchy (`/usr`, `/opt` for `Sysext`; `/etc` for `Confext`),
+/// - any [`protected`] path (including `/etc/os-release`, `/usr/lib/os-release`,
+///   `/etc/initrd-release`, `/usr/lib/initrd-release`, `/etc/os-trust`, `/etc/os/homed-keys`,
+///   and `/etc/{passwd,group,shadow,gshadow,sudoers,sudoers.d}`),
+/// - OCI/overlayfs whiteouts (`.wh.<name>`) targeting any protected path or ancestor of a
+///   protected path (e.g. `.wh.os-release`, `.wh.passwd`, `.wh.os`, `.wh.lib`),
+/// - opaque directory markers (`.wh..wh..opq`) placed on `/etc`, `/usr`, `/usr/lib`, `/etc/os`,
+///   or any ancestor of a protected path,
+/// - malformed/nested `.wh.` path components or unknown `.wh..wh.*` internal markers.
+pub fn is_forbidden_extension_path(path: &str, class: DdiKind) -> bool {
+    if !valid_path(path) || !path_in_extension_roots(path, class) {
+        return true;
+    }
+    if path == "/" {
+        return false;
+    }
+    if protected(path) {
+        return true;
+    }
+    has_forbidden_whiteout_or_opaque(path, false)
+}
+
+/// Returns `true` when setting `trusted.overlay.opaque = "y"` on `dir_path` inside an extension
+/// of `class` MUST be rejected (e.g. on `/etc`, `/etc/os`, `/usr`, `/usr/lib`).
+pub fn is_forbidden_extension_opaque_dir(dir_path: &str, class: DdiKind) -> bool {
+    is_forbidden_extension_path(dir_path, class) || is_protected_ancestor(dir_path)
+}
+
+/// Returns `true` when a symlink at `link_path -> target` inside an extension of `class` MUST be
+/// rejected (replaces a protected path/ancestor, escapes `/`, traverses out-of-root prefixes,
+/// resolves to `"/"` or any protected ancestor directory, or resolves to a forbidden/protected/whiteout path).
+pub fn is_forbidden_extension_symlink(link_path: &str, target: &str, class: DdiKind) -> bool {
+    if is_forbidden_extension_path(link_path, class)
+        || is_protected_ancestor(link_path)
+        || target.is_empty()
+        || target.len() > 4096
+        || target.contains('\0')
+    {
+        return true;
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        let dir = parent(link_path);
+        if dir == "/" {
+            Vec::new()
+        } else {
+            dir[1..].split('/').collect()
+        }
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.is_empty() {
+                    return true;
+                }
+                if !path_in_extension_roots(&format!("/{}", parts[0]), class) {
+                    return true;
+                }
+                parts.pop();
+            }
+            name => {
+                if name.len() > 255 {
+                    return true;
+                }
+                parts.push(name);
+            }
+        }
+    }
+    let resolved = if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    resolved == "/"
+        || is_protected_ancestor(&resolved)
+        || is_forbidden_extension_path(&resolved, class)
+        || has_forbidden_whiteout_or_opaque(&resolved, true)
+}
+
+/// Combined extension entry policy check covering paths, opaque directories, and symlinks.
+pub fn is_forbidden_extension_entry(
+    path: &str,
+    class: DdiKind,
+    is_dir: bool,
+    symlink_target: Option<&str>,
+    is_opaque_dir: bool,
+) -> bool {
+    if is_forbidden_extension_path(path, class) {
+        return true;
+    }
+    if !is_dir && is_protected_ancestor(path) {
+        return true;
+    }
+    if is_opaque_dir && is_forbidden_extension_opaque_dir(path, class) {
+        return true;
+    }
+    if let Some(target) = symlink_target
+        && is_forbidden_extension_symlink(path, target, class)
+    {
+        return true;
+    }
+    false
+}
+
+/// Iteratively audit all symlinks in a `sysext` or `confext` extension tree against multi-hop
+/// symlink chain escapes, symlink loops (`> 40` hops), protected paths, protected ancestor
+/// directories, and whiteout targets (`R2-H14`).
+///
+/// `symlinks` yields canonical `(link_path, target)` pairs for every symlink in the extension
+/// tree (and may also include any known lower-layer symlinks). Every symlink is validated both
+/// lexically via [`is_forbidden_extension_symlink`] and physically by expanding intermediate and
+/// final symlinks iteratively so shallower intermediate links (e.g., `/etc/a/b/c/l1 -> /etc/x` +
+/// `/etc/a/b/c/l2 -> l1/../../var/...`, or `/etc/l1 -> /etc/os/sub` +
+/// `/etc/l2 -> /etc/l1/../homed-keys`) cannot escape extension roots or target protected paths.
+pub fn audit_extension_tree_symlinks<'a, I>(class: DdiKind, symlinks: I) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    require(
+        matches!(class, DdiKind::Sysext | DdiKind::Confext),
+        "extension symlink audit requires sysext or confext class",
+    )?;
+    let mut map: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    for (link_path, target) in symlinks {
+        if is_forbidden_extension_symlink(link_path, target, class) {
+            return Err(Error(format!(
+                "forbidden {class} symlink '{link_path}' -> '{target}'"
+            )));
+        }
+        if map.insert(link_path, target).is_some() {
+            return Err(Error(format!(
+                "duplicate {class} symlink entry '{link_path}'"
+            )));
+        }
+    }
+
+    for &link_path in map.keys() {
+        let mut anc = parent(link_path);
+        while anc != "/" {
+            if map.contains_key(anc) {
+                return Err(Error(format!(
+                    "extension symlink '{link_path}' lies beneath symlink ancestor '{anc}'"
+                )));
+            }
+            anc = parent(anc);
+        }
+    }
+
+    for &link_path in map.keys() {
+        let mut todo: std::collections::VecDeque<String> = link_path[1..]
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut hops: usize = 0;
+
+        while let Some(seg) = todo.pop_front() {
+            match seg.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    if parts.is_empty() {
+                        return Err(Error(format!(
+                            "extension symlink '{link_path}' escapes filesystem root"
+                        )));
+                    }
+                    if !path_in_extension_roots(&format!("/{}", parts[0]), class) {
+                        return Err(Error(format!(
+                            "extension symlink '{link_path}' traverses outside {class} roots"
+                        )));
+                    }
+                    parts.pop();
+                    continue;
+                }
+                name => {
+                    if name.len() > 255 || name.contains('\0') {
+                        return Err(Error(format!(
+                            "extension symlink '{link_path}' contains invalid component"
+                        )));
+                    }
+                    parts.push(name.to_string());
+                }
+            }
+
+            let current = format!("/{}", parts.join("/"));
+            if let Some(&target) = map.get(current.as_str()) {
+                hops += 1;
+                if hops > 40 {
+                    return Err(Error(format!(
+                        "extension symlink '{link_path}' exceeds maximum hop depth (loop)"
+                    )));
+                }
+                if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+                    return Err(Error(format!(
+                        "extension symlink '{link_path}' expands invalid target"
+                    )));
+                }
+                parts.pop();
+                if target.starts_with('/') {
+                    parts.clear();
+                }
+                for tseg in target.split('/').rev() {
+                    todo.push_front(tseg.to_string());
+                }
+            } else if !todo.is_empty()
+                && (!path_in_extension_roots(&format!("/{}", parts[0]), class)
+                    || protected(&current)
+                    || has_forbidden_whiteout_or_opaque(&current, true))
+            {
+                return Err(Error(format!(
+                    "extension symlink '{link_path}' traverses forbidden intermediate path '{current}'"
+                )));
+            }
+        }
+
+        let resolved = if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        };
+        if resolved == "/"
+            || is_protected_ancestor(&resolved)
+            || is_forbidden_extension_path(&resolved, class)
+            || has_forbidden_whiteout_or_opaque(&resolved, true)
+        {
+            return Err(Error(format!(
+                "extension symlink '{link_path}' physically resolves to forbidden target '{resolved}'"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -792,8 +1162,34 @@ impl Image {
                 }
                 Node::Symlink { target } => {
                     bounded(target, 4096)?;
+                    match self.kind {
+                        Kind::Base => require(
+                            !is_forbidden_base_symlink(&entry.path, target),
+                            "base symlink targets forbidden or out-of-root path",
+                        )?,
+                        Kind::Sysext => require(
+                            !is_forbidden_extension_symlink(&entry.path, target, DdiKind::Sysext),
+                            "sysext symlink targets forbidden or out-of-root path",
+                        )?,
+                        Kind::Confext => require(
+                            !is_forbidden_extension_symlink(&entry.path, target, DdiKind::Confext),
+                            "confext symlink targets forbidden or out-of-root path",
+                        )?,
+                        _ => {}
+                    }
                 }
             }
+        }
+        if let Some(ddi_kind) = match self.kind {
+            Kind::Sysext => Some(DdiKind::Sysext),
+            Kind::Confext => Some(DdiKind::Confext),
+            _ => None,
+        } {
+            let symlinks = self.entries.iter().filter_map(|e| match &e.node {
+                Node::Symlink { target } => Some((e.path.as_str(), target.as_str())),
+                _ => None,
+            });
+            audit_extension_tree_symlinks(ddi_kind, symlinks)?;
         }
         Ok(())
     }
@@ -821,10 +1217,14 @@ impl Image {
                         || below(path, "/var")
                         || below(path, "/root")
                         || below(path, "/home")
+                        || (!directory && path == "/usr/lib/os-release")
                         || (directory
                             && matches!(
                                 path,
-                                "/boot"
+                                "/.extra"
+                                    | "/.extra/sysext"
+                                    | "/.extra/confext"
+                                    | "/boot"
                                     | "/dev"
                                     | "/dev/pts"
                                     | "/mnt"
@@ -841,16 +1241,28 @@ impl Image {
                                     | "/sys"
                                     | "/tmp"
                                     | "/usr"
+                                    | "/usr/lib"
                             )))
             }
             Kind::Base => {
-                below(path, "/usr")
+                let base_root_allowed = below(path, "/usr")
                     || below(path, "/sys")
                     || matches!(path, "/bin" | "/sbin" | "/lib" | "/lib64")
-                    || (directory && matches!(path, "/opt" | "/etc"))
+                    || (directory && matches!(path, "/opt" | "/etc"));
+                let allowed_os_release = !directory && path == "/usr/lib/os-release";
+                base_root_allowed
+                    && !has_forbidden_whiteout_or_opaque(path, true)
+                    && (allowed_os_release
+                        || (!protected(path) && (directory || !is_protected_ancestor(path))))
             }
-            Kind::Sysext => below(path, "/usr") || below(path, "/opt"),
-            Kind::Confext => below(path, "/etc") && !protected(path),
+            Kind::Sysext => {
+                !is_forbidden_extension_path(path, DdiKind::Sysext)
+                    && (directory || !is_protected_ancestor(path))
+            }
+            Kind::Confext => {
+                !is_forbidden_extension_path(path, DdiKind::Confext)
+                    && (directory || !is_protected_ancestor(path))
+            }
             Kind::Workload => below(path, "/workload"),
         }
     }
@@ -1475,11 +1887,11 @@ pub fn valid_catalog_slug(slug: &str) -> bool {
 pub fn valid_catalog_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 128
-        && !version.starts_with('.')
+        && !version.starts_with(['.', '~', '^'])
         && !version.contains("..")
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        && version.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'~' | b'^')
+        })
 }
 
 pub fn valid_publisher_id(id: &str) -> bool {
@@ -1730,6 +2142,197 @@ pub fn verify_official_catalog_ddi_v4(
     Ok((manifest, dsa_kid, slh_kid))
 }
 
+/// Pinned paired publisher public keys (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) for verify-only local
+/// `private` and `org` `sysext`/`confext` DDI authentication (loaded exclusively from kernel
+/// trust, RO `/etc/os-trust/publisher-pins.json`, or ESP-pinned store — never writable `/var`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublisherPin {
+    pub key_id: String,
+    pub mldsa_87_pk_b64: String,
+    pub slh_dsa_sha2_256s_pk_b64: String,
+    pub scope: CatalogScope,
+    pub publisher: String,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+impl PublisherPin {
+    /// Strictly parse a JSON array of [`PublisherPin`] entries (rejecting duplicate keys and
+    /// unknown fields; preserving `revoked: true` entries so revocations are enforced).
+    pub fn parse_list(bytes: &[u8]) -> Result<Vec<Self>> {
+        require(bytes.len() <= MANIFEST_MAX, "publisher pins list too large")?;
+        let pins: Vec<Self> = parse(bytes)?;
+        for pin in &pins {
+            let _ = pin.validate_and_decode()?;
+        }
+        Ok(pins)
+    }
+
+    /// Validate structural invariants and decode paired `(ml_dsa_87_pk_2592, slh_dsa_sha2_256s_pk_64)`.
+    ///
+    /// Does not reject `self.revoked == true` so callers can retain revocation markers; use
+    /// [`verify_local_extension_manifest_v4`] to enforce revocation fail-closed.
+    pub fn validate_and_decode(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        require(
+            valid_publisher_id(&self.key_id),
+            "invalid publisher pin key_id",
+        )?;
+        require(
+            valid_publisher_id(&self.publisher),
+            "invalid publisher pin publisher",
+        )?;
+        require(
+            matches!(self.scope, CatalogScope::Private | CatalogScope::Org),
+            "publisher pins are strictly restricted to private and org scopes (official_public requires cold-root delegation)",
+        )?;
+        let mldsa_pk = b64url_decode_exact(&self.mldsa_87_pk_b64, ML_DSA_87_PUBLIC_KEY_LEN)?;
+        let slh_pk = b64url_decode_exact(
+            &self.slh_dsa_sha2_256s_pk_b64,
+            SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+        )?;
+        Ok((mldsa_pk, slh_pk))
+    }
+}
+
+/// Strictly verify a local dual-signed v4 `sysext` or `confext` DDI manifest and detached
+/// `ML-DSA-87 + SLH-DSA-SHA2-256s` signature (`os.catalog.ddi.v4`) without any signing code
+/// (`default-features = false` compatible).
+///
+/// Enforces (fail-closed):
+/// - `expected_kind` is `DdiKind::Sysext` or `DdiKind::Confext` and matches `manifest.kind`,
+/// - `manifest.slug == expected_slug`, `manifest.architecture == Some("wasm32")`,
+/// - `manifest.root_digest_sha384 == expected_root_digest_sha384` (96-hex lowercase SHA-384),
+/// - mandatory dual v4 signature (`DualSignatureV4::parse` rejects legacy single-sig v3),
+/// - neither signature key ID is listed in `trust.revoked`,
+/// - `official_public`: verified strictly via [`verify_official_catalog_ddi_v4`] against `trust`
+///   and either `delegation_json` or an embedded entry in `trust.delegations` at Unix time `now`,
+/// - `private` / `org`: `delegation_json` must be `None`; verified strictly against a single
+///   non-revoked [`PublisherPin`] matching `(publisher_key_id, scope, publisher)` and BOTH
+///   decoded key IDs (never mixing keys across pins; any matching `revoked: true` pin or revoked
+///   decoded key ID immediately rejects even if another duplicate pin is unrevoked).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_local_extension_manifest_v4(
+    manifest_json: &[u8],
+    signature_json: &[u8],
+    expected_kind: DdiKind,
+    expected_slug: &str,
+    expected_root_digest_sha384: &str,
+    trust: &Trust,
+    delegation_json: Option<&[u8]>,
+    publisher_pins: &[PublisherPin],
+    now: u64,
+) -> Result<(CatalogDdiManifestV4, String, String)> {
+    require(
+        matches!(expected_kind, DdiKind::Sysext | DdiKind::Confext),
+        "local extension verification requires sysext or confext DDI kind",
+    )?;
+    require(
+        valid_catalog_slug(expected_slug),
+        "invalid expected extension slug",
+    )?;
+    unhex::<48>(expected_root_digest_sha384)?;
+    trust.validate()?;
+
+    require(manifest_json.len() <= MANIFEST_MAX, "manifest too large")?;
+    require(signature_json.len() <= MANIFEST_MAX, "signature too large")?;
+
+    let manifest = CatalogDdiManifestV4::parse(manifest_json)?;
+    require(
+        manifest.kind == expected_kind,
+        "extension manifest kind mismatch",
+    )?;
+    require(
+        manifest.slug == expected_slug,
+        "extension manifest slug mismatch",
+    )?;
+    require(
+        manifest.architecture.as_deref() == Some("wasm32"),
+        "extension manifest architecture must be 'wasm32'",
+    )?;
+    require(
+        manifest.root_digest_sha384 == expected_root_digest_sha384,
+        "extension manifest root_digest_sha384 mismatch",
+    )?;
+
+    let signature = DualSignatureV4::parse(signature_json)?;
+    signature.validate_structure(SIGNING_DOMAIN_CATALOG_DDI_V4)?;
+    require(
+        !trust.revoked.contains(&signature.mldsa.key),
+        "extension ML-DSA-87 signing key is revoked in trust bundle",
+    )?;
+    require(
+        !trust.revoked.contains(&signature.slh.key),
+        "extension SLH-DSA-SHA2-256s signing key is revoked in trust bundle",
+    )?;
+
+    match manifest.scope {
+        CatalogScope::OfficialPublic => {
+            require(
+                manifest.publisher == OFFICIAL_PUBLISHER,
+                "official_public extension manifest publisher must be 'root'",
+            )?;
+            if let Some(del_bytes) = delegation_json {
+                require(del_bytes.len() <= MANIFEST_MAX, "delegation too large")?;
+                let delegation = SignedColdRootDelegationV4::parse(del_bytes)?;
+                return verify_official_catalog_ddi_v4(
+                    manifest_json,
+                    &signature,
+                    &delegation,
+                    trust,
+                    now,
+                );
+            }
+            let mut last_err: Option<Error> = None;
+            for del in &trust.delegations {
+                if del.delegation.dsa_kid_hex == signature.mldsa.key
+                    && del.delegation.slh_kid_hex == signature.slh.key
+                {
+                    match verify_official_catalog_ddi_v4(manifest_json, &signature, del, trust, now)
+                    {
+                        Ok(verified) => return Ok(verified),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                Error("untrusted official_public extension delegation key pair".into())
+            }))
+        }
+        CatalogScope::Private | CatalogScope::Org => {
+            require(
+                delegation_json.is_none(),
+                "cold-root delegation is not permitted for private/org extension manifests",
+            )?;
+            let mut candidate: Option<(Vec<u8>, Vec<u8>)> = None;
+            for pin in publisher_pins {
+                let (mldsa_pk, slh_pk) = pin.validate_and_decode()?;
+                let pin_dsa_kid = key_id_hex(ALG_ML_DSA_87, &mldsa_pk);
+                let pin_slh_kid = key_id_hex(ALG_SLH_DSA_SHA2_256S, &slh_pk);
+                let id_matches = pin.key_id == manifest.publisher_key_id
+                    && pin.scope == manifest.scope
+                    && pin.publisher == manifest.publisher;
+                let keys_match_either =
+                    pin_dsa_kid == signature.mldsa.key || pin_slh_kid == signature.slh.key;
+                if pin.revoked && (id_matches || keys_match_either) {
+                    return Err(Error("extension publisher pin is revoked".into()));
+                }
+                if id_matches
+                    && pin_dsa_kid == signature.mldsa.key
+                    && pin_slh_kid == signature.slh.key
+                    && candidate.is_none()
+                {
+                    candidate = Some((mldsa_pk, slh_pk));
+                }
+            }
+            let (mldsa_pk, slh_pk) = candidate.ok_or_else(|| {
+                Error("no trusted publisher pin matches extension manifest and signature".into())
+            })?;
+            verify_catalog_ddi_v4(manifest_json, &signature, &mldsa_pk, &slh_pk)
+        }
+    }
+}
+
 /// Offline cold-root delegation payload (`#1101` §2), strictly restricted to `official_public`
 /// publishing by `root` and dual-signed by `root_mldsa_keys` AND `root_slh_keys` under
 /// [`SIGNING_DOMAIN_DELEGATION_V4`].
@@ -1974,6 +2577,8 @@ pub struct Trust {
     pub revoked_delegations: BTreeSet<String>,
     #[serde(default)]
     pub delegations: Vec<SignedColdRootDelegationV4>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub homed_keys: BTreeMap<String, TrustKeyEntry>,
 }
 
 impl Default for Trust {
@@ -1991,6 +2596,7 @@ impl Default for Trust {
             min_delegation_revocation_seq: 0,
             revoked_delegations: BTreeSet::new(),
             delegations: Vec::new(),
+            homed_keys: BTreeMap::new(),
         }
     }
 }
@@ -2215,6 +2821,7 @@ impl Trust {
             ALG_SLH_DSA_SHA2_256S,
             SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
         )?;
+        validate_key_map(&self.homed_keys, ALG_ML_DSA_87, ML_DSA_87_PUBLIC_KEY_LEN)?;
         for revoked_id in &self.revoked {
             unhex::<48>(revoked_id)?;
         }
@@ -2270,6 +2877,14 @@ impl Trust {
     pub fn add_root_slh_key(&mut self, pk: &[u8]) -> Result<String> {
         let (id, entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, pk)?;
         self.root_slh_keys.insert(id.clone(), entry);
+        Ok(id)
+    }
+
+    /// Insert a trusted `systemd-homed` `ML-DSA-87` user-record signer public key into
+    /// `homed_keys` and return its 96-hex key ID.
+    pub fn add_homed_key(&mut self, pk: &[u8]) -> Result<String> {
+        let (id, entry) = TrustKeyEntry::new(ALG_ML_DSA_87, pk)?;
+        self.homed_keys.insert(id.clone(), entry);
         Ok(id)
     }
 
@@ -2537,5 +3152,80 @@ impl Trust {
         )?;
         validate_rotation_delegation_fields(&rotation, &next_trust)?;
         Ok((next_raw_bytes, next_trust))
+    }
+}
+
+#[cfg(test)]
+mod root_template_allowlist_tests {
+    use super::*;
+
+    fn empty_image(kind: Kind) -> Image {
+        Image {
+            format: "os.image".into(),
+            version: IMAGE_VERSION,
+            kind,
+            name: "allowlist-test".into(),
+            revision: "1".into(),
+            abi: ABI,
+            level: LEVEL,
+            features: Vec::new(),
+            provenance: BTreeMap::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn root_template_allows_amutable_stage1_dirs_and_baked_os_release_only() {
+        let rt = empty_image(Kind::RootTemplate);
+        for dir in [
+            "/.extra",
+            "/.extra/sysext",
+            "/.extra/confext",
+            "/etc/os",
+            "/etc/os/homed-keys",
+            "/usr/lib",
+        ] {
+            assert!(rt.allows(dir, true), "RootTemplate must allow dir {dir}");
+        }
+        assert!(rt.allows("/etc/os-release", false));
+        assert!(rt.allows("/usr/lib/os-release", false));
+        // Files under /.extra or arbitrary /usr/lib/* stay rejected in RootTemplate.
+        assert!(!rt.allows("/.extra/evil.raw", false));
+        assert!(!rt.allows("/.extra/sysext/evil.raw", false));
+        assert!(!rt.allows("/.extra/confext/evil.raw", false));
+        assert!(!rt.allows("/usr/lib/other", false));
+        assert!(!rt.allows("/usr/lib/os-release", true));
+        assert!(!rt.allows("/etc/os-trust", false));
+
+        // Kind::Base is the signed immutable OS `/usr` image: baked file `/usr/lib/os-release`
+        // is allowed (never as dir or symlink), while `/etc/*`, `/usr/lib/initrd-release`,
+        // `/.extra`, whiteouts, opaque markers, and non-dir protected ancestors stay rejected.
+        let base_img = empty_image(Kind::Base);
+        assert!(base_img.allows("/usr/lib/os-release", false));
+        assert!(!base_img.allows("/usr/lib/os-release", true));
+        assert!(!base_img.allows("/usr/lib/initrd-release", false));
+        assert!(!base_img.allows("/etc/os-release", false));
+        assert!(!base_img.allows("/etc/os/homed-keys", true));
+        assert!(!base_img.allows("/etc/os/homed-keys/k.json", false));
+        assert!(!base_img.allows("/.extra", true));
+        assert!(!base_img.allows("/usr/lib/.wh.os-release", false));
+        assert!(!base_img.allows("/usr/lib/.wh..wh..opq", false));
+        assert!(!base_img.allows("/usr/.wh.lib", false));
+        assert!(!base_img.allows("/usr/lib", false));
+        assert!(base_img.allows("/usr/lib", true));
+
+        // Sysext and Confext strictly reject ALL protected os-release, initrd-release,
+        // trust-store, homed-keys, and identity paths.
+        for kind in [Kind::Sysext, Kind::Confext] {
+            let img = empty_image(kind);
+            assert!(!img.allows("/etc/os-release", false), "{kind:?} must block /etc/os-release");
+            assert!(!img.allows("/usr/lib/os-release", false), "{kind:?} must block /usr/lib/os-release");
+            assert!(!img.allows("/etc/initrd-release", false), "{kind:?} must block /etc/initrd-release");
+            assert!(!img.allows("/usr/lib/initrd-release", false), "{kind:?} must block /usr/lib/initrd-release");
+            assert!(!img.allows("/etc/os-trust", false), "{kind:?} must block /etc/os-trust");
+            assert!(!img.allows("/etc/os/homed-keys", true), "{kind:?} must block /etc/os/homed-keys");
+            assert!(!img.allows("/etc/os/homed-keys/k.json", false), "{kind:?} must block /etc/os/homed-keys/*");
+            assert!(!img.allows("/.extra", true), "{kind:?} must block /.extra");
+        }
     }
 }

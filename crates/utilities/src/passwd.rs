@@ -76,7 +76,7 @@ pub fn parse_args(args: &[String]) -> Result<PasswdAction, (String, i32)> {
 pub trait PasswdBackend {
     fn getcreds(&mut self) -> Result<Creds, abi::Error>;
     fn read_passwd(&mut self) -> io::Result<String> {
-        std::fs::read_to_string("/etc/passwd")
+        crate::read_merged_passwd()
     }
     fn read_shadow(&mut self) -> io::Result<String> {
         std::fs::read_to_string("/etc/shadow")

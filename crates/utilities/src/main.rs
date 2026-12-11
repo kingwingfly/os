@@ -192,6 +192,15 @@ fn main() {
     if args[0] == "service" {
         std::process::exit(os_utilities::service::run(&args[1..]));
     }
+    if args[0] == "systemd-sysext" {
+        std::process::exit(os_utilities::sysext::run_sysext(&args[1..]));
+    }
+    if args[0] == "systemd-confext" {
+        std::process::exit(os_utilities::sysext::run_confext(&args[1..]));
+    }
+    if args[0] == "homectl" {
+        std::process::exit(os_utilities::homectl::run(&args[1..]));
+    }
     if matches!(
         args[0].as_str(),
         "open" | "vim" | "man" | "present" | "stream" | "upload"

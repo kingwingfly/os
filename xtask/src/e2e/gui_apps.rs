@@ -143,13 +143,29 @@ fn page_mkdirp(page: &Page<'_>, path: &str, mode: u32, sudo: bool) -> Result<()>
     if parts.is_empty() {
         return Ok(());
     }
-    let mut calls = Vec::with_capacity(parts.len());
-    for i in 0..parts.len() {
-        let dir = format!("/{}", parts[..=i].join("/"));
-        calls.push(json!({"mkdir": {"path": dir, "mode": mode}}));
+    let prefixes: Vec<String> = (0..parts.len())
+        .map(|i| format!("/{}", parts[..=i].join("/")))
+        .collect();
+    let stat_calls: Vec<Value> = prefixes
+        .iter()
+        .map(|dir| json!({"stat": {"path": dir}}))
+        .collect();
+    let stat_results = page_sys(page, Value::Array(stat_calls), sudo)?;
+    let mut mkdir_calls = Vec::new();
+    for (dir, st) in prefixes.iter().zip(stat_results.iter()) {
+        let is_existing_dir = st
+            .get("ok")
+            .and_then(|ok| ok["mode"].as_u64())
+            .is_some_and(|m| (m & 0o170000) == 0o040000);
+        if !is_existing_dir {
+            mkdir_calls.push(json!({"mkdir": {"path": dir, "mode": mode}}));
+        }
     }
-    let results = page_sys(page, Value::Array(calls), sudo)?;
-    for res in results.into_iter().rev() {
+    if mkdir_calls.is_empty() {
+        return Ok(());
+    }
+    let results = page_sys(page, Value::Array(mkdir_calls), sudo)?;
+    for res in results {
         if let Some(err) = res.get("err")
             && err["errno"] != "EEXIST"
         {
@@ -534,19 +550,150 @@ fn browse_files(page: &Page<'_>, path: &str) -> Result<()> {
 fn close_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
     let close_btn = format!(r#".surface[data-app-id="{app_id}"] > .titlebar button[aria-label="Close"]"#);
     let surface = format!(r#".surface[data-app-id="{app_id}"]"#);
-    let visible = page
-        .evaluate(&format!(
-            "Boolean(document.querySelector({})?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}}))",
-            json!(close_btn)
-        ))?
-        .as_bool()
-        .unwrap_or(false);
-    if visible {
-        page.click_selector(&close_btn)?;
-    } else {
-        page.press_key_chord("F4", "F4", 115, MOD_ALT)?;
+    let is_hidden_js = format!(
+        r#"(() => {{
+            const e = document.querySelector({sel});
+            if (!e) return true;
+            if (!e.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}})) return true;
+            const r = e.getBoundingClientRect();
+            return r.width === 0 || r.height === 0;
+        }})()"#,
+        sel = json!(surface)
+    );
+    let inspect_js = format!(
+        r#"(() => {{
+            const surf = document.querySelector({surf});
+            if (!surf) return {{ gone: true }};
+            const sr = surf.getBoundingClientRect();
+            const isFs = Boolean(
+                document.fullscreenElement
+                && (document.fullscreenElement === surf || surf.contains(document.fullscreenElement))
+            );
+            const activeInSurf = Boolean(document.activeElement && surf.contains(document.activeElement));
+            const cx = sr.width > 0 ? sr.left + sr.width / 2 : null;
+            const cy = sr.height > 0 ? sr.top + sr.height / 2 : null;
+            const btn = document.querySelector({btn});
+            const visible = Boolean(btn?.checkVisibility({{checkVisibilityCSS:true, checkOpacity:true}}));
+            if (visible && btn) {{
+                const r = btn.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {{
+                    const x = r.left + r.width / 2;
+                    const y = r.top + r.height / 2;
+                    const hit = document.elementFromPoint(x, y);
+                    const unobscured = Boolean(hit && (hit === btn || btn.contains(hit)));
+                    let raisePoint = null;
+                    if (!unobscured) {{
+                        const tb = surf.querySelector(':scope > .titlebar');
+                        if (tb) {{
+                            const tr = tb.getBoundingClientRect();
+                            for (const frac of [0.2, 0.5, 0.8]) {{
+                                const rx = tr.left + tr.width * frac;
+                                const ry = tr.top + tr.height / 2;
+                                const rh = document.elementFromPoint(rx, ry);
+                                if (rh && surf.contains(rh)) {{
+                                    raisePoint = {{ x: rx, y: ry }};
+                                    break;
+                                }}
+                            }}
+                        }}
+                    }}
+                    return {{ gone: false, visible: true, unobscured, x, y, raisePoint, isFs, activeInSurf, cx, cy }};
+                }}
+            }}
+            return {{
+                gone: false,
+                visible: false,
+                unobscured: false,
+                isFs,
+                activeInSurf,
+                cx,
+                cy,
+            }};
+        }})()"#,
+        surf = json!(surface),
+        btn = json!(close_btn),
+    );
+
+    let deadline = Instant::now() + READY;
+    let mut attempt: u32 = 0;
+    let mut last_err: Option<String> = None;
+    loop {
+        if page.evaluate(&is_hidden_js)?.as_bool().unwrap_or(false) {
+            return Ok(());
+        }
+        let info = page.evaluate(&inspect_js)?;
+        if info["gone"].as_bool().unwrap_or(false) {
+            return Ok(());
+        }
+        let visible = info["visible"].as_bool().unwrap_or(false);
+        let unobscured = info["unobscured"].as_bool().unwrap_or(false);
+        let raise_point = match (
+            info["raisePoint"]["x"].as_f64(),
+            info["raisePoint"]["y"].as_f64(),
+        ) {
+            (Some(rx), Some(ry)) => Some((rx, ry)),
+            _ => None,
+        };
+        if visible && unobscured && let (Some(x), Some(y)) = (info["x"].as_f64(), info["y"].as_f64()) {
+            if let Err(err) = page.click_point(x, y) {
+                last_err = Some(format!("click_point({x:.1}, {y:.1}): {err}"));
+            }
+        } else if visible && let Some((rx, ry)) = raise_point {
+            if let Err(err) = page.click_point(rx, ry) {
+                last_err = Some(format!("raise click_point({rx:.1}, {ry:.1}): {err}"));
+            } else {
+                thread::sleep(Duration::from_millis(80));
+                let click_res = if let (Some(x), Some(y)) = (info["x"].as_f64(), info["y"].as_f64()) {
+                    page.click_point(x, y)
+                } else {
+                    page.click_selector(&close_btn)
+                };
+                if let Err(err) = click_res {
+                    last_err = Some(format!("post-raise close click: {err}"));
+                }
+            }
+        } else {
+            // Fullscreen, hidden titlebar, or close button obscured with no unobstructed raisePoint:
+            // avoid blindly clicking through an obscuring window; focus the surface and send Alt+F4.
+            if (visible || attempt > 0) && !info["activeInSurf"].as_bool().unwrap_or(false) {
+                if let Err(err) = page.evaluate(&format!(
+                    r#"(() => {{
+                        const surf = document.querySelector({surf});
+                        const target = surf?.querySelector('iframe, canvas') || surf;
+                        target?.focus?.();
+                    }})()"#,
+                    surf = json!(surface),
+                )) {
+                    last_err = Some(format!("focus surface: {err}"));
+                }
+                if !visible
+                    && !info["isFs"].as_bool().unwrap_or(false)
+                    && let (Some(cx), Some(cy)) = (info["cx"].as_f64(), info["cy"].as_f64())
+                    && let Err(err) = page.click_point(cx, cy)
+                {
+                    last_err = Some(format!("focus click_point({cx:.1}, {cy:.1}): {err}"));
+                }
+            }
+            if let Err(err) = page.press_key_chord("F4", "F4", 115, MOD_ALT) {
+                last_err = Some(format!("Alt+F4: {err}"));
+            }
+        }
+
+        let slice_end = (Instant::now() + Duration::from_millis(1500)).min(deadline);
+        while Instant::now() < slice_end {
+            if page.evaluate(&is_hidden_js)?.as_bool().unwrap_or(false) {
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
+        attempt = attempt.saturating_add(1);
+        if Instant::now() >= deadline {
+            return wait_hidden(page, &surface).map_err(|err| match last_err {
+                Some(ref detail) => fail(format!("{err} (last close_surface action error: {detail})")),
+                None => err,
+            });
+        }
     }
-    wait_hidden(page, &surface)
 }
 
 fn close_preview(page: &Page<'_>) -> Result<()> {
@@ -1046,7 +1193,10 @@ fn build_wasi_echo_wasm() -> Vec<u8> {
 fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/home/user/files-e2e-{suffix}");
+    let files_user = format!("fedit{}", &suffix[..suffix.len().min(4)]);
+    let files_pass = "files-editor-pass-1";
+    let user_home = format!("/home/{files_user}");
+    let base = format!("{user_home}/files-e2e-{suffix}");
     let tmp_dir = temp_host_dir("os-e2e-files")?;
     let dl_dir = tmp_dir.join("downloads");
     fs::create_dir_all(&dl_dir)?;
@@ -1054,6 +1204,25 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let outcome = (|| -> Result<()> {
         page.navigate(&format!("{url}/"))?;
+        wait_for_desktop_ready(page)?;
+
+        // Phase 4 (#135): Fresh boot is root-only (`uid=0`), which bypasses POSIX DAC checks.
+        // Provision and switch to an unprivileged `wheel` `homed` user so Files permission dimming
+        // (`0700`/`0600 root:root`), non-executable `0644` launch denial, and Editor read-only
+        // enforcement against `0644 root:root` files all exercise genuine non-root POSIX DAC.
+        let _ = crate::e2e::common::provision_homed_user(
+            page,
+            "/var/tmp/e2e-files-homed.key",
+            &files_user,
+            files_pass,
+            Some(60007),
+            &["wheel"],
+        )?;
+        page.evaluate_async(&format!(
+            "window.osDesktop.switchLocalUser({}, {})",
+            json!(files_user),
+            json!(files_pass)
+        ))?;
         wait_for_desktop_ready(page)?;
 
         // 1. Sealed /usr/bin/files process & Host compat EPERM check.
@@ -1276,13 +1445,21 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         frame_fill_input(page, &ff, "input.location", "~")?;
         page.press_key("Enter", "Enter", 13)?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home/user'")?;
+        ff.wait_for(
+            READY,
+            POLL,
+            &format!("document.querySelector('input.location')?.value === {}", json!(user_home)),
+        )?;
         ff.click_selector(".files-up")?;
         ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home'")?;
         ff.click_selector(".files-up")?;
         ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/' && document.querySelector('.files-up')?.disabled === true")?;
         ff.click_selector(".files-home")?;
-        ff.wait_for(READY, POLL, "document.querySelector('input.location')?.value === '/home/user'")?;
+        ff.wait_for(
+            READY,
+            POLL,
+            &format!("document.querySelector('input.location')?.value === {}", json!(user_home)),
+        )?;
 
         // 3. Multi-file upload via file chooser, duplicate conflict refusal, and drop isolation.
         browse_files(page, &format!("{base}/docs"))?;
@@ -1858,7 +2035,7 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
 fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/home/user/previews-e2e-{suffix}");
+    let base = format!("/root/previews-e2e-{suffix}");
     let server_svg_dir = format!("/previews-svg-{suffix}");
     let server_svg_created = false;
 
@@ -2178,6 +2355,43 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         wait_frame_text(&pf, ".diff-added", "+new line")?;
         close_preview(page)?;
 
+        let wait_preview_place = |page: &Page<'_>,
+                                  file_path: &str,
+                                  label: &str,
+                                  pred: &dyn Fn(&Value, &Value) -> bool|
+         -> Result<()> {
+            let places_path = "/root/.local/state/os/preview/places.json";
+            let deadline = Instant::now() + READY;
+            let mut last_raw = None;
+            loop {
+                if let Some(raw) = page_get_text(page, places_path)? {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                        let entry = parsed["entries"]
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find_map(|item| {
+                                    (item.get(0).and_then(Value::as_str) == Some(file_path))
+                                        .then(|| item.get(1))
+                                        .flatten()
+                                })
+                            })
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        if pred(&parsed, &entry) {
+                            return Ok(());
+                        }
+                    }
+                    last_raw = Some(raw);
+                }
+                if Instant::now() >= deadline {
+                    return Err(fail(format!(
+                        "timed out waiting for preview places.json persistence ({label}) for {file_path}; last={last_raw:?}"
+                    )));
+                }
+                thread::sleep(POLL);
+            }
+        };
+
         // Slides 2D navigation, YAML separator preservation, slide theme persistence & scroll restore.
         run_terminal(page, &format!("open {base}/deck.slides.md"), true)?;
         let pf = preview_frame(page)?;
@@ -2229,6 +2443,12 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
             r#"[...document.querySelectorAll('.slides-current .slide')].some(e => e.checkVisibility() && (e.querySelector('h1')?.innerText || '').trim() === 'Two, below' && !(e.innerText || '').includes('not shown'))"#,
         )?;
         wait_frame_text(&pf, ".slides-bar [role=status]", "2 / 2 · 2 / 2")?;
+        wait_preview_place(
+            page,
+            &format!("{base}/deck.slides.md"),
+            "slides [1,1] + sepia",
+            &|places, entry| places["slide_theme"] == "sepia" && entry["slide"] == json!([1, 1]),
+        )?;
         close_preview(page)?;
 
         // Reopen slides: restores slide index & theme!
@@ -2288,6 +2508,13 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
                 .unwrap_or(Value::Null);
             return Err(fail(format!("{err}; pdf_diag={diag} page={pdiag}")));
         }
+        // `preview.js` persists 0-based PDF page index `current` (`0` = page 1, `1` = page 2).
+        wait_preview_place(
+            page,
+            &format!("{base}/two.pdf"),
+            "pdf page 2 (0-based index 1)",
+            &|_places, entry| entry["page"] == 1,
+        )?;
         close_preview(page)?;
         run_terminal(page, &format!("open {base}/two.pdf"), true)?;
         let pf = preview_frame(page)?;
@@ -2306,6 +2533,12 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         let pf = preview_frame(page)?;
         wait_frame_visible(&pf, ".text-preview")?;
         pf.evaluate("document.querySelector('#viewer-content').scrollTop = 2000")?;
+        wait_preview_place(
+            page,
+            &format!("{base}/long.txt"),
+            "long.txt scroll > 1500",
+            &|_places, entry| entry["scroll"].as_i64().unwrap_or(0) > 1500,
+        )?;
         close_preview(page)?;
         run_terminal(page, &format!("open {base}/long.txt"), true)?;
         let pf = preview_frame(page)?;
@@ -2607,7 +2840,7 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         let game_page = game_ctx.new_page()?;
         game_page.navigate(&format!("{}/", game_server.url()))?;
         wait_for_desktop_ready(&game_page)?;
-        let probe_path = format!("/home/user/probe-{suffix}.game");
+        let probe_path = format!("/root/probe-{suffix}.game");
         page_put(
             &game_page,
             &probe_path,
@@ -2695,7 +2928,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 
     page.click_selector(r#".dock button[aria-label="Settings"]"#)?;
     let sf = settings_frame(page)?;
-    wait_frame_text(&sf, "[data-local-summary]", "user (uid=1000, gid=1000)")?;
+    wait_frame_text(&sf, "[data-local-summary]", "root (uid=0, gid=0)")?;
     wait_frame_text(&sf, "[data-cloud-badge]", "Offline / Signed out")?;
 
     sf.click_selector("#settings-tab-appearance")?;
@@ -2711,7 +2944,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let stat_res = exec_cmd_ok(
         page,
-        &["stat", "-c", "%a", "/home/user/.config/os/settings.json"],
+        &["stat", "-c", "%a", "/root/.config/os/settings.json"],
         ExecOpts::default(),
     )?;
     ensure(
@@ -2720,7 +2953,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     let cat_res = exec_cmd_ok(
         page,
-        &["cat", "/home/user/.config/os/settings.json"],
+        &["cat", "/root/.config/os/settings.json"],
         ExecOpts::default(),
     )?;
     let disk_prefs: Value = serde_json::from_str(&cat_res.stdout)
@@ -2758,7 +2991,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
         READY,
         POLL,
         r#"(async () => {
-            const r = await window.os.exec([['cat', '/home/user/.config/os/settings.json']], { stdin: '' });
+            const r = await window.os.exec([['cat', '/root/.config/os/settings.json']], { stdin: '' });
             try { return JSON.parse(r.stdout).theme === 'light'; } catch { return false; }
         })()"#,
     )?;
@@ -3388,11 +3621,19 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         r#"document.querySelector('input[aria-label="Shell input"]')?.disabled === false"#,
     )?;
-    shell_page.wait_for(
-        READY,
-        POLL,
-        r#"/user@os:[^\n]* \$\s*$/.test(document.querySelector('.terminal-screen')?.textContent || '')"#,
-    )?;
+    let shell_creds = page_call(&shell_page, json!("getcreds"), false)?;
+    let shell_uid = shell_creds["uid"].as_u64().unwrap_or(0);
+    let shell_prompt_pred = if shell_uid == 0 {
+        r#"/root@os:[^\n]* #\s*$/.test(document.querySelector('.terminal-screen')?.textContent || '')"#
+            .to_owned()
+    } else {
+        let shell_user = shell_creds["user"].as_str().unwrap_or("user");
+        format!(
+            r#"/^{user}@os:[^\n]* \$\s*$/m.test(document.querySelector('.terminal-screen')?.textContent || '')"#,
+            user = shell_user
+        )
+    };
+    shell_page.wait_for(READY, POLL, &shell_prompt_pred)?;
     page_call(&shell_page, json!({"mkdir": {"path": sh_base, "mode": 0o700}}), false)?;
     shell_cmd(
         &shell_page,
@@ -3614,7 +3855,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
 fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     let (page, url) = (ctx.page, ctx.base_url);
     let suffix = unique_suffix();
-    let base = format!("/home/user/mobile-ux-{suffix}");
+    let base = format!("/root/mobile-ux-{suffix}");
 
     // 1. Mobile 390x844 Pixel 7 viewport + touch: single-window Dock, virtual keyboard, soft keys, long-name scroll, `.os-select-menu` clamping.
     // Run in an isolated BrowserContext so mobile layout geometry never persists into the 1440x1000 desktop session in Part 2.
@@ -4557,7 +4798,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
             let pdf_room = format!("pdf-{suffix}");
             let pdf_bytes = minimal_pdf(2, 70_000);
             ensure(pdf_bytes.len() > 64 * 1024, "PDF fixture must exceed 64 KiB")?;
-            page_put(&host, &format!("/home/user/{pdf_room}.pdf"), &pdf_bytes, 0o644, true, false)?;
+            page_put(&host, &format!("/root/{pdf_room}.pdf"), &pdf_bytes, 0o644, true, false)?;
             run_terminal(&host, &format!("present ~/{pdf_room}.pdf"), true)?;
             let hpr = present_frame(&host)?;
             wait_frame_text(&hpr, "[data-room-badge]", &format!("Room: {pdf_room}"))?;
