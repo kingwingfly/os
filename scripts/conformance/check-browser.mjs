@@ -96,6 +96,62 @@ export async function checkWasmAssetSizes({
   console.log(`Raw WASM size gate verified (${wasmFiles.length} .wasm file(s) <= ${maxBytes} bytes / 25 MiB): ${summary}.`);
   return {skipped:false,files:wasmFiles,largest,clientKernel};
 }
+export const FORBIDDEN_WASM_TPM2_RE=/^(os-tpm2|tss-esapi|tss-esapi-sys|tpm2|tpm-protocol|tcti)/i;
+export const WASM_TPM2_ISOLATION_CHECKS=Object.freeze([
+  {args:['--workspace','--target','wasm32-unknown-unknown'],allowWorkspaceRootOsTpm2:true},
+  {args:['--workspace','--target','wasm32-wasip1'],allowWorkspaceRootOsTpm2:true},
+  {args:['--target','wasm32-unknown-unknown','-p','os-client-kernel'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-unknown-unknown','-p','os-client-kernel','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-unknown-unknown','-p','os-ui','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-unknown-unknown','-p','pqc-verify','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-unknown-unknown','-p','pqc-auth','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-unknown-unknown','-p','pqc-tunnel','--features','wasm','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-unknown-unknown','-p','os','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-wasip1','-p','os-utilities'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-wasip1','-p','os-utilities','-e','normal'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-wasip1','-p','os-services'],allowWorkspaceRootOsTpm2:false},
+  {args:['--target','wasm32-wasip1','-p','os-services','-e','normal'],allowWorkspaceRootOsTpm2:false},
+]);
+export function parseCargoTreeDepthEntries(out) {
+  const entries=[];
+  for(const line of out.split('\n')) {
+    const m=/^(\d+)([A-Za-z0-9_-]+)\s+v/.exec(line.trim());
+    if(m)entries.push({depth:Number(m[1]),name:m[2]});
+  }
+  return entries;
+}
+export function findForbiddenNativeTpm2Crates(entries,{allowWorkspaceRootOsTpm2=false}={}) {
+  const hits=new Set();
+  for(const item of entries) {
+    const name=typeof item==='string'?item:item?.name;
+    const depth=typeof item==='string'?1:Number(item?.depth??1);
+    if(typeof name!=='string'||!FORBIDDEN_WASM_TPM2_RE.test(name))continue;
+    // When `crates/os-tpm2` is registered as a native-only workspace member, `--workspace`
+    // emits `os-tpm2` at depth 0 as a workspace root even when ZERO crates depend on it for
+    // wasm32. Any depth >= 1 dependency edge or any other native TPM2 crate MUST fail.
+    if(allowWorkspaceRootOsTpm2&&depth===0&&name==='os-tpm2')continue;
+    hits.add(name);
+  }
+  return [...hits].sort();
+}
+function cargoTreeDepthEntries(args) {
+  const out=run('cargo',['tree','--offline',...args,'--prefix','depth','-f','{p}'],{cwd:repoRoot});
+  const entries=parseCargoTreeDepthEntries(out);
+  assert(entries.length>0,`cargo tree returned no packages for: ${args.join(' ')}`);
+  return entries;
+}
+export function checkWasmTpm2DependencyIsolation() {
+  for(const {args,allowWorkspaceRootOsTpm2} of WASM_TPM2_ISOLATION_CHECKS) {
+    const entries=cargoTreeDepthEntries(args);
+    const hits=findForbiddenNativeTpm2Crates(entries,{allowWorkspaceRootOsTpm2});
+    assert.deepEqual(
+      hits,
+      [],
+      `forbidden native TPM2 crate(s) [${hits.join(', ')}] found in cargo tree ${args.join(' ')}`,
+    );
+  }
+  return {checked:WASM_TPM2_ISOLATION_CHECKS.length};
+}
 function cargoTreePackages(args) {
   const out=run('cargo',['tree','--offline',...args,'--prefix','none','-f','{p}'],{cwd:repoRoot});
   const names=new Set();
@@ -119,7 +175,7 @@ function lockfilePackageNames(lockText) {
   assert(names.length>0,'Cargo.lock contained no [[package]] entries');
   return names;
 }
-async function checkPqcDependencyIsolation() {
+export async function checkPqcDependencyIsolation() {
   const treeChecks=[
     {forbidden:'aws-lc-sys',args:['--workspace','--target','wasm32-unknown-unknown']},
     {forbidden:'aws-lc-sys',args:['--workspace','--target','wasm32-wasip1']},
@@ -130,6 +186,10 @@ async function checkPqcDependencyIsolation() {
     const pkgs=cargoTreePackages(args);
     assert(!pkgs.has(forbidden),`forbidden crate '${forbidden}' found in cargo tree ${args.join(' ')}`);
   }
+  // Phase 6 (#137): native TPM2 crates (`os-tpm2`, `tss-esapi*`, `tpm2*`, `tpm-protocol*`, `tcti*`)
+  // MUST stay completely excluded from all browser `wasm32-unknown-unknown` and WASI `wasm32-wasip1`
+  // dependency trees.
+  checkWasmTpm2DependencyIsolation();
   // Phase 3 (#134): `os-image/signing` MUST stay excluded from `os-client-kernel` wasm32 normal
   // deps so `client_kernel_bg.wasm` compiles zero signing/keygen code.
   const imgFeatureTree=run(
@@ -146,7 +206,7 @@ async function checkPqcDependencyIsolation() {
   const lockNames=lockfilePackageNames(await readFile(join(repoRoot,'Cargo.lock'),'utf8'));
   const ed25519Hits=lockNames.filter(name=>/ed25519/i.test(name));
   assert.deepEqual(ed25519Hits,[],`forbidden ed25519 crate(s) found in Cargo.lock: ${ed25519Hits.join(', ')}`);
-  console.log('PQC / CNSA 2.0 dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, os-client-kernel ml-kem=0 & normal pqc-auth=0, pqc-auth hosts slh-dsa publisher keygen, Cargo.lock ed25519=0).');
+  console.log('PQC / CNSA 2.0 & TPM2 WASM dependency isolation verified (wasm32/wasip1 aws-lc-sys=0 & native-tpm2=0, os-client-kernel ml-kem=0 & normal pqc-auth=0, pqc-auth hosts slh-dsa publisher keygen, Cargo.lock ed25519=0).');
 }
 const isMain=Boolean(process.argv[1])&&realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));
 if(isMain) {

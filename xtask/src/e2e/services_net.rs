@@ -4750,7 +4750,7 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
         term.wait_for(
             Duration::from_secs(15),
             POLL,
-            r#"/\n\$\s*$/.test(document.querySelector('#screen')?.innerText || '')"#,
+            r#"/\n[$#]\s*$/.test(document.querySelector('#screen')?.innerText || '')"#,
         )?;
         send_terminal_line(&term, "echo shell:$$")?;
         let sh_pid = poll_until(
@@ -4775,7 +4775,7 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
         term.wait_for(
             Duration::from_secs(15),
             POLL,
-            r#"/\^C[\s\S]*\n\$\s*$/.test(document.querySelector('#screen')?.innerText || '')"#,
+            r#"/\^C[\s\S]*\n[$#]\s*$/.test(document.querySelector('#screen')?.innerText || '')"#,
         )?;
         let still_busy = term.evaluate("document.querySelector('#viewport')?.dataset.state")?;
         ensure(
@@ -4796,7 +4796,7 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
         term.wait_for(
             Duration::from_secs(15),
             POLL,
-            r#"/\n\$\s*$/.test(document.querySelector('#screen')?.innerText || '')"#,
+            r#"/\n[$#]\s*$/.test(document.querySelector('#screen')?.innerText || '')"#,
         )?;
         send_terminal_line(&term, "echo survived:$$")?;
         wait_terminal_contains(&term, &format!("survived:{sh_pid}"), Duration::from_secs(15))?;

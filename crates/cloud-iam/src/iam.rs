@@ -38,6 +38,24 @@ pub const OSLOGIN_DEFAULT_WRITER_GID: u32 = 2_000;
 // Canonical Permissions Catalog
 // ---------------------------------------------------------------------------
 
+// Varlink / ACP Control-Plane Permissions (Phase 6 #137)
+pub const PERM_VARLINK_INTROSPECT: &str = "varlink.introspect";
+pub const PERM_VARLINK_MANAGER_READ: &str = "varlink.manager.read";
+pub const PERM_VARLINK_MANAGER_MANAGE: &str = "varlink.manager.manage";
+pub const PERM_VARLINK_BOOT_READ: &str = "varlink.boot.read";
+pub const PERM_VARLINK_BOOT_MANAGE: &str = "varlink.boot.manage";
+pub const PERM_VARLINK_BOOT_FACTORY_RESET: &str = "varlink.boot.factory_reset";
+pub const PERM_VARLINK_SYSUPDATE_READ: &str = "varlink.sysupdate.read";
+pub const PERM_VARLINK_SYSUPDATE_MANAGE: &str = "varlink.sysupdate.manage";
+pub const PERM_VARLINK_EXT_READ: &str = "varlink.ext.read";
+pub const PERM_VARLINK_EXT_MANAGE: &str = "varlink.ext.manage";
+pub const PERM_VARLINK_HOME_READ: &str = "varlink.home.read";
+pub const PERM_VARLINK_HOME_MANAGE: &str = "varlink.home.manage";
+pub const PERM_VARLINK_CREDS_READ: &str = "varlink.credentials.read";
+pub const PERM_VARLINK_CREDS_MANAGE: &str = "varlink.credentials.manage";
+pub const PERM_VARLINK_REPART_READ: &str = "varlink.repart.read";
+pub const PERM_VARLINK_REPART_MANAGE: &str = "varlink.repart.manage";
+
 pub const ALL_PERMISSIONS: &[&str] = &[
     // Organization & Membership
     "org.get",
@@ -93,6 +111,23 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "cluster.admin",
     // Relay
     "relay.use",
+    // Varlink / ACP Control Plane (Phase 6 #137)
+    PERM_VARLINK_INTROSPECT,
+    PERM_VARLINK_MANAGER_READ,
+    PERM_VARLINK_MANAGER_MANAGE,
+    PERM_VARLINK_BOOT_READ,
+    PERM_VARLINK_BOOT_MANAGE,
+    PERM_VARLINK_BOOT_FACTORY_RESET,
+    PERM_VARLINK_SYSUPDATE_READ,
+    PERM_VARLINK_SYSUPDATE_MANAGE,
+    PERM_VARLINK_EXT_READ,
+    PERM_VARLINK_EXT_MANAGE,
+    PERM_VARLINK_HOME_READ,
+    PERM_VARLINK_HOME_MANAGE,
+    PERM_VARLINK_CREDS_READ,
+    PERM_VARLINK_CREDS_MANAGE,
+    PERM_VARLINK_REPART_READ,
+    PERM_VARLINK_REPART_MANAGE,
 ];
 
 pub fn valid_permission(perm: &str) -> bool {
@@ -310,6 +345,14 @@ pub fn predefined_roles() -> Vec<RoleDescriptor> {
                 "iam.policies.test",
                 "iam.deny.get",
                 "iam.oslogin.get",
+                PERM_VARLINK_INTROSPECT,
+                PERM_VARLINK_MANAGER_READ,
+                PERM_VARLINK_BOOT_READ,
+                PERM_VARLINK_SYSUPDATE_READ,
+                PERM_VARLINK_EXT_READ,
+                PERM_VARLINK_HOME_READ,
+                PERM_VARLINK_CREDS_READ,
+                PERM_VARLINK_REPART_READ,
             ]),
         },
         RoleDescriptor {
@@ -334,6 +377,14 @@ pub fn predefined_roles() -> Vec<RoleDescriptor> {
                 "iam.policies.test",
                 "iam.deny.get",
                 "iam.oslogin.get",
+                PERM_VARLINK_INTROSPECT,
+                PERM_VARLINK_MANAGER_READ,
+                PERM_VARLINK_BOOT_READ,
+                PERM_VARLINK_SYSUPDATE_READ,
+                PERM_VARLINK_EXT_READ,
+                PERM_VARLINK_HOME_READ,
+                PERM_VARLINK_CREDS_READ,
+                PERM_VARLINK_REPART_READ,
             ]),
         },
         RoleDescriptor {
@@ -350,6 +401,18 @@ pub fn predefined_roles() -> Vec<RoleDescriptor> {
                 "cluster.lease",
                 "registry.pull",
                 "volume.read",
+                PERM_VARLINK_INTROSPECT,
+                PERM_VARLINK_MANAGER_READ,
+                PERM_VARLINK_MANAGER_MANAGE,
+                PERM_VARLINK_BOOT_READ,
+                PERM_VARLINK_BOOT_MANAGE,
+                PERM_VARLINK_SYSUPDATE_READ,
+                PERM_VARLINK_SYSUPDATE_MANAGE,
+                PERM_VARLINK_EXT_READ,
+                PERM_VARLINK_EXT_MANAGE,
+                PERM_VARLINK_HOME_READ,
+                PERM_VARLINK_CREDS_READ,
+                PERM_VARLINK_REPART_READ,
             ]),
         },
         RoleDescriptor {
@@ -2468,5 +2531,150 @@ mod tests {
         assert!(!user_ro.groups.contains(&2500));
         assert!(!user_ro.groups.contains(&OSLOGIN_DEFAULT_WRITER_GID));
         assert!(user_ro.groups.contains(&150_002));
+    }
+
+    #[test]
+    fn varlink_permissions_least_privilege_role_grants_and_explicit_deny() {
+        let all_varlink = [
+            PERM_VARLINK_INTROSPECT,
+            PERM_VARLINK_MANAGER_READ,
+            PERM_VARLINK_MANAGER_MANAGE,
+            PERM_VARLINK_BOOT_READ,
+            PERM_VARLINK_BOOT_MANAGE,
+            PERM_VARLINK_BOOT_FACTORY_RESET,
+            PERM_VARLINK_SYSUPDATE_READ,
+            PERM_VARLINK_SYSUPDATE_MANAGE,
+            PERM_VARLINK_EXT_READ,
+            PERM_VARLINK_EXT_MANAGE,
+            PERM_VARLINK_HOME_READ,
+            PERM_VARLINK_HOME_MANAGE,
+            PERM_VARLINK_CREDS_READ,
+            PERM_VARLINK_CREDS_MANAGE,
+            PERM_VARLINK_REPART_READ,
+            PERM_VARLINK_REPART_MANAGE,
+        ];
+        let read_only_varlink = [
+            PERM_VARLINK_INTROSPECT,
+            PERM_VARLINK_MANAGER_READ,
+            PERM_VARLINK_BOOT_READ,
+            PERM_VARLINK_SYSUPDATE_READ,
+            PERM_VARLINK_EXT_READ,
+            PERM_VARLINK_HOME_READ,
+            PERM_VARLINK_CREDS_READ,
+            PERM_VARLINK_REPART_READ,
+        ];
+        let operator_manage_varlink = [
+            PERM_VARLINK_MANAGER_MANAGE,
+            PERM_VARLINK_BOOT_MANAGE,
+            PERM_VARLINK_SYSUPDATE_MANAGE,
+            PERM_VARLINK_EXT_MANAGE,
+        ];
+        let operator_forbidden_varlink = [
+            PERM_VARLINK_BOOT_FACTORY_RESET,
+            PERM_VARLINK_CREDS_MANAGE,
+            PERM_VARLINK_HOME_MANAGE,
+            PERM_VARLINK_REPART_MANAGE,
+        ];
+
+        assert!(ALL_PERMISSIONS.len() <= MAX_ROLE_PERMISSIONS);
+        for perm in all_varlink {
+            assert!(valid_permission(perm), "missing Varlink perm {perm}");
+        }
+        assert!(valid_deny_permission_pattern("varlink.*"));
+        assert!(valid_deny_permission_pattern("varlink.boot.*"));
+        assert!(valid_deny_permission_pattern("varlink.credentials.*"));
+
+        let eval_role = |role: &str, permission: &str, deny: &[IamDenyPolicyRecord]| {
+            let principal = "serviceAccount:acme:acp-client".to_owned();
+            let principals = BTreeSet::from([principal.clone()]);
+            let bindings = vec![IamBindingRecord {
+                id: format!("bind-{role}"),
+                org_id: "org:acme".into(),
+                resource_id: "org:acme".into(),
+                role: role.to_owned(),
+                principal,
+                condition: None,
+                synthetic: false,
+                created_by: 0,
+                created_at: 1,
+            }];
+            evaluate_iam(&IamEvalInput {
+                resource_id: "org:acme",
+                resource_kind: Some("org"),
+                backing: None,
+                permission,
+                policy_epoch: 1,
+                now_sec: 1_700_000_000,
+                principals: &principals,
+                bindings: &bindings,
+                deny_policies: deny,
+                custom_roles: &[],
+                tag_bindings: &[],
+            })
+        };
+
+        // Owner & Org Admin receive all 16 Varlink permissions.
+        for role in [ROLE_OWNER, ROLE_ORG_ADMIN] {
+            for perm in all_varlink {
+                let res = eval_role(role, perm, &[]);
+                assert!(res.allowed, "{role} should be allowed {perm}");
+                assert_eq!(res.effect, IamEffect::Allow);
+            }
+        }
+
+        // Viewer/Reader (and Member/Writer) receive ONLY introspect + *.read.
+        for role in [ROLE_SYSROOT_READER, ROLE_SYSROOT_WRITER] {
+            for perm in all_varlink {
+                let res = eval_role(role, perm, &[]);
+                if read_only_varlink.contains(&perm) {
+                    assert!(res.allowed, "{role} should be allowed {perm}");
+                } else {
+                    assert!(!res.allowed, "{role} MUST NOT be allowed {perm}");
+                    assert_eq!(res.effect, IamEffect::DefaultDeny);
+                }
+            }
+        }
+
+        // Cluster Operator receives introspect + *.read + operational manage (NOT factory_reset/creds/home/repart manage).
+        for perm in read_only_varlink.into_iter().chain(operator_manage_varlink) {
+            let res = eval_role(ROLE_CLUSTER_OPERATOR, perm, &[]);
+            assert!(res.allowed, "operator should be allowed {perm}");
+        }
+        for perm in operator_forbidden_varlink {
+            let res = eval_role(ROLE_CLUSTER_OPERATOR, perm, &[]);
+            assert!(!res.allowed, "operator MUST NOT be allowed {perm}");
+            assert_eq!(res.effect, IamEffect::DefaultDeny);
+        }
+
+        // Explicit Deny overrides Allow even for ROLE_OWNER and ROLE_CLUSTER_OPERATOR.
+        let deny = vec![IamDenyPolicyRecord {
+            id: "deny-varlink-boot".into(),
+            org_id: "org:acme".into(),
+            resource_id: "org:acme".into(),
+            display_name: "Block destructive Varlink boot actions".into(),
+            rules: vec![IamDenyRule {
+                denied_principals: vec!["serviceAccount:acme:acp-client".into()],
+                exception_principals: vec![],
+                denied_permissions: vec![
+                    PERM_VARLINK_BOOT_FACTORY_RESET.into(),
+                    "varlink.sysupdate.*".into(),
+                ],
+                condition: None,
+            }],
+            created_by: 0,
+            created_at: 2,
+        }];
+        let owner_reset = eval_role(ROLE_OWNER, PERM_VARLINK_BOOT_FACTORY_RESET, &deny);
+        assert!(!owner_reset.allowed);
+        assert_eq!(owner_reset.effect, IamEffect::Deny);
+
+        let op_sysupdate = eval_role(ROLE_CLUSTER_OPERATOR, PERM_VARLINK_SYSUPDATE_MANAGE, &deny);
+        assert!(!op_sysupdate.allowed);
+        assert_eq!(op_sysupdate.effect, IamEffect::Deny);
+
+        // Non-denied Varlink permissions remain allowed.
+        let op_mgr = eval_role(ROLE_CLUSTER_OPERATOR, PERM_VARLINK_MANAGER_MANAGE, &deny);
+        assert!(op_mgr.allowed);
+        assert_eq!(op_mgr.effect, IamEffect::Allow);
     }
 }

@@ -310,9 +310,13 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         sudo.clone(),
     )?;
     ensure(
-        tpm2_fail.status != 0 && tpm2_fail.stderr.contains("Phase 6"),
+        tpm2_fail.status != 0
+            && (tpm2_fail.stderr.contains("EOPNOTSUPP")
+                || tpm2_fail.stderr.contains("no TPM2 hardware")
+                || tpm2_fail.stderr.contains("has_tpm2=true")
+                || tpm2_fail.stderr.contains("Phase 6")),
         format!(
-            "Encrypt=tpm2 must fail with Phase-6 diagnostic: status={} stderr={:?}",
+            "Encrypt=tpm2 must fail closed without TPM2 hardware: status={} stderr={:?}",
             tpm2_fail.status, tpm2_fail.stderr
         ),
     )?;

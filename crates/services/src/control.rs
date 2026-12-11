@@ -70,6 +70,9 @@ pub enum ControlRequest {
     Restart {
         unit: String,
     },
+    Reload {
+        unit: String,
+    },
     Enable {
         unit: String,
     },
@@ -161,8 +164,9 @@ pub fn decode_response_frame(frame: &[u8]) -> Result<ControlResponse, Error> {
 
 /// Enforce kernel `SO_PEERCRED` authorization for control requests:
 /// - System PID 1 manager (`manager_uid == 0`): read-only `List`/`Status` allowed for any local
-///   UID; all mutating operations (`Start`, `Stop`, `Restart`, `Enable`, `Disable`, `RegisterUnit`,
-///   `Poweroff`, `Reboot`, `SoftReboot`) strictly require `cred.uid == 0` (`EPERM` otherwise).
+///   UID; all mutating operations (`Start`, `Stop`, `Restart`, `Reload`, `Enable`, `Disable`,
+///   `RegisterUnit`, `Poweroff`, `Reboot`, `SoftReboot`) strictly require `cred.uid == 0`
+///   (`EPERM` otherwise).
 /// - Per-user manager (`manager_uid != 0`): strictly requires `cred.uid == manager_uid`, forbids
 ///   `Poweroff`/`Reboot`/`SoftReboot` (`EPERM`), and enforces `UnitSpec::authorize_for_manager(manager_uid)`
 ///   on `RegisterUnit` (rejecting `grant.user` elevation with `EPERM`).
@@ -332,5 +336,37 @@ mod tests {
             decode_request_frame(&wire).unwrap(),
             ControlRequest::SoftReboot
         );
+
+        // Reload: mutating, root-only on system manager, same-user only on user manager.
+        let reload = ControlRequest::Reload {
+            unit: "netd.service".into(),
+        };
+        assert!(reload.is_mutating());
+        assert!(authorize_control(0, root_cred, &reload).is_ok());
+        assert_eq!(
+            authorize_control(0, user_cred, &reload).unwrap_err().errno,
+            Errno::EPERM
+        );
+        assert!(authorize_control(1000, user_cred, &reload).is_ok());
+        assert_eq!(
+            authorize_control(
+                1000,
+                PeerCred {
+                    pid: 56,
+                    uid: 1001,
+                    gid: 1001,
+                },
+                &reload
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        let reload_wire = encode_request_frame(&reload).unwrap();
+        assert_eq!(
+            reload_wire,
+            b"{\"op\":\"reload\",\"unit\":\"netd.service\"}\n"
+        );
+        assert_eq!(decode_request_frame(&reload_wire).unwrap(), reload);
     }
 }

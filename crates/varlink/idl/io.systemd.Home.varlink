@@ -1,0 +1,67 @@
+# Portable ML-DSA-87 signed human home-directory manager
+# (/run/systemd/io.systemd.Home).
+interface io.systemd.Home
+
+# Runtime activation state of a portable home area.
+type HomeState (inactive, active, absent, dirty)
+
+# Public summary entry for a registered homed user (zero secret fields).
+type HomeSummary (
+  user: string,
+  uid: int,
+  gid: int,
+  state: HomeState,
+  home_directory: string,
+  shell: string
+)
+
+# Detailed public signed record for a homed user (zero secret/hash fields).
+type HomeRecord (
+  user: string,
+  uid: int,
+  gid: int,
+  real_name: ?string,
+  home_directory: string,
+  shell: string,
+  storage: string,
+  state: HomeState,
+  revision: int,
+  member_of: []string,
+  environment: [string]string
+)
+
+# List all registered portable home areas (public fields only).
+method List() -> (homes: []HomeSummary)
+
+# Inspect a single portable user record (root or matching caller UID).
+method Inspect(user: string) -> (record: HomeRecord)
+
+# Verify signature, unlock LUKS2/home storage, and activate a user home.
+method Activate(user: string, secret_b64: ?string) -> (record: HomeRecord)
+
+# Commit, unmount, and deactivate an active portable user home.
+method Deactivate(user: string) -> (user: string, active: bool)
+
+# Create a new portable home volume and ML-DSA-87 signed identity record.
+method Create(
+  user: string,
+  real_name: ?string,
+  shell: ?string,
+  storage: ?string,
+  disk_size_bytes: ?int
+) -> (record: HomeRecord)
+
+# Remove a portable home registration and optionally purge its storage image.
+method Remove(user: string, purge_storage: ?bool) -> (user: string, removed: bool)
+
+# The requested homed user does not exist.
+error NoSuchHome (user: string)
+
+# A homed user with the requested name already exists.
+error HomeAlreadyExists (user: string)
+
+# Portable home lifecycle operation failed.
+error HomeOperationFailed (user: string, message: string)
+
+# Generic systemd control-plane error.
+error Error (code: string, message: string)

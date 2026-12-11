@@ -37,6 +37,7 @@ mod release_v2;
 mod remote_volume_bridge;
 pub mod sandbox;
 mod share_bridge;
+pub mod tpm_ctl;
 pub mod tun_bridge;
 pub mod unix_sock_bridge;
 mod vfs_engine;

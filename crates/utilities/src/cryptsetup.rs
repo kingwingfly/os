@@ -14,6 +14,7 @@ use abi::boot::{
     LUKS2_MAX_KEYFILE_BYTES, parse_crypttab_strict, valid_mapper_name,
 };
 use abi::contract::dm_ioctl::{self, DmCreateRequest, DmRemoveRequest, DmStatusRequest};
+use abi::tpm_ctl::{LUKS2_TPM2_TOKEN_TYPE, Luks2Tpm2Token, TpmUnsealReq};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use os_luks2::cipher::CIPHER_AES_XTS_PLAIN64;
@@ -97,6 +98,10 @@ pub(crate) trait CryptBackend {
     ) -> io::Result<CryptMappingStatus>;
     fn dm_remove(&mut self, name: &str) -> io::Result<()>;
     fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>>;
+    fn tpm_unseal(&mut self, req: &TpmUnsealReq) -> io::Result<Zeroizing<Vec<u8>>> {
+        let mut tpm = os_utilities::tpm_ctl_client::OsTpmCtlBackend::new();
+        os_utilities::tpm_ctl_client::unseal_secret_bytes(&mut tpm, req)
+    }
 }
 
 fn errno_io(errno: Errno, detail: &str) -> io::Error {
@@ -510,6 +515,77 @@ fn try_unseal_pqc_token(device: &str, host_key: Option<&Path>) -> PqcTokenOutcom
         PqcTokenOutcome::KeyMissing(last_err)
     } else {
         PqcTokenOutcome::Failed(last_err)
+    }
+}
+
+enum Tpm2TokenOutcome {
+    NoToken,
+    Unsealed(Zeroizing<Vec<u8>>),
+    Unavailable(String),
+    Failed(String),
+}
+
+fn try_unseal_tpm2_token(device: &str, backend: &mut dyn CryptBackend) -> Tpm2TokenOutcome {
+    let mut file = match fs::File::open(device) {
+        Ok(f) => f,
+        Err(_) => return Tpm2TokenOutcome::NoToken,
+    };
+    let tokens = match read_tokens(&mut file) {
+        Ok(t) => t,
+        Err(_) => return Tpm2TokenOutcome::NoToken,
+    };
+    let tpm2_tokens: Vec<(&String, &serde_json::Value)> = tokens
+        .iter()
+        .filter(|(_, val)| {
+            val.get("type").and_then(serde_json::Value::as_str) == Some(LUKS2_TPM2_TOKEN_TYPE)
+        })
+        .collect();
+    if tpm2_tokens.is_empty() {
+        return Tpm2TokenOutcome::NoToken;
+    }
+    let mut last_err = String::new();
+    let mut all_unavailable = true;
+    for (tok_id, tok_val) in tpm2_tokens {
+        let tok: Luks2Tpm2Token = match serde_json::from_value((*tok_val).clone()) {
+            Ok(t) => t,
+            Err(e) => {
+                all_unavailable = false;
+                last_err = format!("invalid {LUKS2_TPM2_TOKEN_TYPE} token '{tok_id}': {e}");
+                continue;
+            }
+        };
+        if let Err(errno) = tok.validate(true) {
+            all_unavailable = false;
+            last_err = format!(
+                "invalid {LUKS2_TPM2_TOKEN_TYPE} token '{tok_id}' (pre-unlock PCR policy violation): {}",
+                errno.text()
+            );
+            continue;
+        }
+        let unseal_req = tok.to_unseal_req(None);
+        match backend.tpm_unseal(&unseal_req) {
+            Ok(pass) => return Tpm2TokenOutcome::Unsealed(pass),
+            Err(err) => {
+                let is_unavail = matches!(
+                    os_posix::errno_of(&err),
+                    Some(Errno::ENODEV | Errno::ENOENT | Errno::EOPNOTSUPP | Errno::ENOSYS)
+                ) || matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                );
+                if !is_unavail {
+                    all_unavailable = false;
+                }
+                last_err = format!(
+                    "failed to unseal {LUKS2_TPM2_TOKEN_TYPE} token '{tok_id}': {err}"
+                );
+            }
+        }
+    }
+    if all_unavailable {
+        Tpm2TokenOutcome::Unavailable(last_err)
+    } else {
+        Tpm2TokenOutcome::Failed(last_err)
     }
 }
 
@@ -1143,19 +1219,52 @@ pub(crate) fn run_with_backend(
                 );
             };
             let secret = if parsed.key_file.is_none() {
-                match try_unseal_pqc_token(device, parsed.host_key.as_deref()) {
-                    PqcTokenOutcome::Unsealed(sec) => sec,
-                    PqcTokenOutcome::Failed(e) => {
-                        return (String::new(), vec![format!("cryptsetup: {e}")], 1);
-                    }
-                    PqcTokenOutcome::KeyMissing(e) if parsed.host_key.is_some() || parsed.batch_mode => {
-                        return (String::new(), vec![format!("cryptsetup: {e}")], 1);
-                    }
-                    PqcTokenOutcome::NoToken | PqcTokenOutcome::KeyMissing(_) => {
-                        match read_secret(backend, device, false, None) {
-                            Ok(s) => s,
-                            Err(e) => return (String::new(), vec![e], 2),
+                let mut unsealed: Option<Zeroizing<Vec<u8>>> = None;
+                let mut token_err: Option<String> = None;
+
+                if parsed.host_key.is_none() {
+                    match try_unseal_tpm2_token(device, backend) {
+                        Tpm2TokenOutcome::Unsealed(sec) => unsealed = Some(sec),
+                        Tpm2TokenOutcome::Failed(e) => {
+                            return (String::new(), vec![format!("cryptsetup: {e}")], 1);
                         }
+                        Tpm2TokenOutcome::Unavailable(e) => {
+                            token_err = Some(e);
+                        }
+                        Tpm2TokenOutcome::NoToken => {}
+                    }
+                }
+                if unsealed.is_none() {
+                    match try_unseal_pqc_token(device, parsed.host_key.as_deref()) {
+                        PqcTokenOutcome::Unsealed(sec) => unsealed = Some(sec),
+                        PqcTokenOutcome::Failed(e) => {
+                            return (String::new(), vec![format!("cryptsetup: {e}")], 1);
+                        }
+                        PqcTokenOutcome::KeyMissing(e)
+                            if parsed.host_key.is_some() || parsed.batch_mode =>
+                        {
+                            return (String::new(), vec![format!("cryptsetup: {e}")], 1);
+                        }
+                        PqcTokenOutcome::KeyMissing(e) => {
+                            token_err.get_or_insert(e);
+                        }
+                        PqcTokenOutcome::NoToken => {}
+                    }
+                }
+                if let Some(sec) = unsealed {
+                    sec
+                } else if parsed.batch_mode {
+                    if let Some(err) = token_err {
+                        return (String::new(), vec![format!("cryptsetup: {err}")], 1);
+                    }
+                    match read_secret(backend, device, false, None) {
+                        Ok(s) => s,
+                        Err(e) => return (String::new(), vec![e], 2),
+                    }
+                } else {
+                    match read_secret(backend, device, false, None) {
+                        Ok(s) => s,
+                        Err(e) => return (String::new(), vec![e], 2),
                     }
                 }
             } else {
@@ -1418,6 +1527,7 @@ pub(crate) fn run_with_backend(
                 let readonly = opts.readonly || parsed.readonly;
                 let unlock_res = if let Some(ref kf) = entry.key_file
                     && kf != "pqc"
+                    && kf != "tpm2"
                 {
                     let key_path = join_pref(kf);
                     read_keyfile_capped(&key_path, MAX_KEYFILE_BYTES)
@@ -1425,83 +1535,114 @@ pub(crate) fn run_with_backend(
                         .and_then(|sec| {
                             open_single_device(backend, &dev_path, &entry.name, &sec, readonly)
                         })
-                } else {
-                    let pqc_res = try_unseal_pqc_token(&dev_path, parsed.host_key.as_deref());
-                    match pqc_res {
-                        PqcTokenOutcome::Unsealed(sec) => {
+                } else if entry.key_file.as_deref() == Some("tpm2") {
+                    match try_unseal_tpm2_token(&dev_path, backend) {
+                        Tpm2TokenOutcome::Unsealed(sec) => {
                             open_single_device(backend, &dev_path, &entry.name, &sec, readonly)
                         }
-                        PqcTokenOutcome::Failed(e) => Err((e, 1)),
-                        PqcTokenOutcome::KeyMissing(e)
-                            if entry.key_file.as_deref() == Some("pqc")
-                                || parsed.host_key.is_some()
-                                || parsed.batch_mode =>
-                        {
+                        Tpm2TokenOutcome::NoToken => Err((
+                            format!("no {LUKS2_TPM2_TOKEN_TYPE} token found in {dev_path}"),
+                            1,
+                        )),
+                        Tpm2TokenOutcome::Unavailable(e) | Tpm2TokenOutcome::Failed(e) => {
                             Err((e, 1))
                         }
-                        PqcTokenOutcome::NoToken if entry.key_file.as_deref() == Some("pqc") => {
-                            Err((
-                                format!(
+                    }
+                } else {
+                    let mut token_unsealed: Option<Zeroizing<Vec<u8>>> = None;
+                    let mut token_fatal: Option<String> = None;
+                    let mut token_soft_err: Option<String> = None;
+
+                    if entry.key_file.is_none() && parsed.host_key.is_none() {
+                        match try_unseal_tpm2_token(&dev_path, backend) {
+                            Tpm2TokenOutcome::Unsealed(sec) => token_unsealed = Some(sec),
+                            Tpm2TokenOutcome::Failed(e) => token_fatal = Some(e),
+                            Tpm2TokenOutcome::Unavailable(e) => token_soft_err = Some(e),
+                            Tpm2TokenOutcome::NoToken => {}
+                        }
+                    }
+                    if token_unsealed.is_none() && token_fatal.is_none() {
+                        match try_unseal_pqc_token(&dev_path, parsed.host_key.as_deref()) {
+                            PqcTokenOutcome::Unsealed(sec) => token_unsealed = Some(sec),
+                            PqcTokenOutcome::Failed(e) => token_fatal = Some(e),
+                            PqcTokenOutcome::KeyMissing(e)
+                                if entry.key_file.as_deref() == Some("pqc")
+                                    || parsed.host_key.is_some()
+                                    || parsed.batch_mode =>
+                            {
+                                token_fatal = Some(e);
+                            }
+                            PqcTokenOutcome::KeyMissing(e) => {
+                                token_soft_err.get_or_insert(e);
+                            }
+                            PqcTokenOutcome::NoToken
+                                if entry.key_file.as_deref() == Some("pqc") =>
+                            {
+                                token_fatal = Some(format!(
                                     "no {LUKS2_PQC_TOKEN_TYPE} token found in {dev_path}"
-                                ),
-                                1,
-                            ))
+                                ));
+                            }
+                            PqcTokenOutcome::NoToken => {}
                         }
-                        PqcTokenOutcome::NoToken | PqcTokenOutcome::KeyMissing(_)
-                            if parsed.batch_mode =>
-                        {
-                            Err((
-                                "interactive passphrase prompt disabled in batch mode".to_string(),
-                                1,
-                            ))
-                        }
-                        PqcTokenOutcome::NoToken | PqcTokenOutcome::KeyMissing(_) => {
-                            let max_tries = opts.tries.max(1);
-                            let mut result: Result<CryptMappingStatus, (String, i32)> = Err((
-                                "missing keyfile for interactive unlock".to_string(),
-                                1,
-                            ));
-                            for attempt in 1..=max_tries {
-                                let prompt = if max_tries > 1 {
-                                    format!(
-                                        "Enter passphrase for {} ({dev_path}) [{attempt}/{max_tries}]: ",
-                                        entry.name
-                                    )
-                                } else {
-                                    format!("Enter passphrase for {} ({dev_path}): ", entry.name)
-                                };
-                                let pass: Zeroizing<String> = match backend.prompt_passphrase(&prompt) {
-                                    Ok(p) => p,
-                                    Err(e) => {
-                                        // Non-TTY stdin or cancelled/EOF: fail cleanly without re-prompting.
-                                        result = Err((e, 1));
-                                        break;
-                                    }
-                                };
-                                if pass.is_empty() {
-                                    result = Err(("empty passphrase rejected".to_string(), 1));
-                                    continue;
+                    }
+
+                    if let Some(sec) = token_unsealed {
+                        open_single_device(backend, &dev_path, &entry.name, &sec, readonly)
+                    } else if let Some(e) = token_fatal {
+                        Err((e, 1))
+                    } else if parsed.batch_mode {
+                        Err((
+                            token_soft_err.unwrap_or_else(|| {
+                                "interactive passphrase prompt disabled in batch mode".to_string()
+                            }),
+                            1,
+                        ))
+                    } else {
+                        let max_tries = opts.tries.max(1);
+                        let mut result: Result<CryptMappingStatus, (String, i32)> = Err((
+                            "missing keyfile for interactive unlock".to_string(),
+                            1,
+                        ));
+                        for attempt in 1..=max_tries {
+                            let prompt = if max_tries > 1 {
+                                format!(
+                                    "Enter passphrase for {} ({dev_path}) [{attempt}/{max_tries}]: ",
+                                    entry.name
+                                )
+                            } else {
+                                format!("Enter passphrase for {} ({dev_path}): ", entry.name)
+                            };
+                            let pass: Zeroizing<String> = match backend.prompt_passphrase(&prompt) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    // Non-TTY stdin or cancelled/EOF: fail cleanly without re-prompting.
+                                    result = Err((e, 1));
+                                    break;
                                 }
-                                let secret = Zeroizing::new(pass.as_bytes().to_vec());
-                                drop(pass);
-                                match open_single_device(
-                                    backend,
-                                    &dev_path,
-                                    &entry.name,
-                                    &secret,
-                                    readonly,
-                                ) {
-                                    Ok(st) => {
-                                        result = Ok(st);
-                                        break;
-                                    }
-                                    Err(err) => {
-                                        result = Err(err);
-                                    }
+                            };
+                            if pass.is_empty() {
+                                result = Err(("empty passphrase rejected".to_string(), 1));
+                                continue;
+                            }
+                            let secret = Zeroizing::new(pass.as_bytes().to_vec());
+                            drop(pass);
+                            match open_single_device(
+                                backend,
+                                &dev_path,
+                                &entry.name,
+                                &secret,
+                                readonly,
+                            ) {
+                                Ok(st) => {
+                                    result = Ok(st);
+                                    break;
+                                }
+                                Err(err) => {
+                                    result = Err(err);
                                 }
                             }
-                            result
                         }
+                        result
                     }
                 };
                 match unlock_res {
@@ -1577,6 +1718,10 @@ mod tests {
         active: BTreeMap<String, CryptMappingStatus>,
         prompts: std::collections::VecDeque<Result<Zeroizing<String>, String>>,
         seen_prompts: Vec<String>,
+        tpm2_available: bool,
+        tpm2_pcr_mismatch: bool,
+        tpm2_secrets: BTreeMap<String, Vec<u8>>,
+        tpm2_unseal_calls: usize,
     }
 
     impl MockCryptBackend {
@@ -1588,6 +1733,10 @@ mod tests {
                 active: BTreeMap::new(),
                 prompts: Default::default(),
                 seen_prompts: Vec::new(),
+                tpm2_available: false,
+                tpm2_pcr_mismatch: false,
+                tpm2_secrets: BTreeMap::new(),
+                tpm2_unseal_calls: 0,
             }
         }
 
@@ -1664,6 +1813,21 @@ mod tests {
 
         fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>> {
             Ok(self.active.get(name).cloned())
+        }
+
+        fn tpm_unseal(&mut self, req: &TpmUnsealReq) -> io::Result<Zeroizing<Vec<u8>>> {
+            self.tpm2_unseal_calls += 1;
+            if !self.tpm2_available {
+                return Err(errno_io(Errno::ENODEV, "no TPM2 device (software-vault)"));
+            }
+            if self.tpm2_pcr_mismatch {
+                return Err(errno_io(Errno::EACCES, "TPM2 PCR policy mismatch"));
+            }
+            let secret = self
+                .tpm2_secrets
+                .get(&req.blob_b64)
+                .ok_or_else(|| errno_io(Errno::EACCES, "unknown TPM2 sealed blob"))?;
+            Ok(Zeroizing::new(secret.clone()))
         }
     }
 
@@ -2488,6 +2652,129 @@ okvol {dev_str} {key_str} luks,readonly
         );
         assert_eq!(code, 0, "errs={errs:?}");
         assert!(out.contains("/dev/mapper/varpqc"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cryptsetup_tpm2_token_auto_unlock_pcr_mismatch_and_software_vault_fail_closed() {
+        use abi::tpm_ctl::{PRE_UNLOCK_PCRS, PcrBank, STAGE2_EXT_PCR};
+
+        let base = std::env::temp_dir().join(format!(
+            "os-cryptsetup-tpm2-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let dev = base.join("var-tpm2.img");
+        let passphrase = b"tpm2-luks2-passphrase-32bytes-ok";
+        let fake_blob_b64 = BASE64.encode(b"mock-tpm2-sealed-blob-v1");
+        let policy_hex = "a".repeat(96);
+        let tok = Luks2Tpm2Token {
+            token_type: LUKS2_TPM2_TOKEN_TYPE.to_owned(),
+            keyslots: vec!["0".to_owned()],
+            tpm2_pcrs: PRE_UNLOCK_PCRS.to_vec(),
+            tpm2_pcr_bank: PcrBank::Sha384,
+            tpm2_blob: fake_blob_b64.clone(),
+            tpm2_policy_hash: policy_hex.clone(),
+            tpm2_pcrlock: true,
+        };
+        let mut initial_tokens = BTreeMap::new();
+        initial_tokens.insert("0".to_owned(), serde_json::to_value(&tok).unwrap());
+        let opts = FormatOptions {
+            label: "tpm2-var".into(),
+            hdr_size: Some(32_768),
+            initial_tokens,
+            kdf: KdfParams::Pbkdf2 {
+                hash: "sha512".into(),
+                iterations: 1_000,
+            },
+            device_size: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&dev)
+            .unwrap();
+        f.set_len(4 * 1024 * 1024).unwrap();
+        format_to_writer(&mut f, passphrase, &opts).unwrap();
+        drop(f);
+
+        let dev_str = dev.to_string_lossy().into_owned();
+        let mut backend = MockCryptBackend::new(0);
+
+        // 1. SoftwareVault (`tpm2_available == false`) fails closed in batch mode `-q`.
+        let (_, errs_sw, code_sw) =
+            run_with_backend(&s(&["open", &dev_str, "vartpm", "-q"]), &mut backend);
+        assert_eq!(code_sw, 1);
+        assert!(errs_sw[0].contains("systemd-tpm2"));
+
+        // 2. Active TPM2 with matching PCRs auto-unseals in `open` without prompting!
+        backend.tpm2_available = true;
+        backend
+            .tpm2_secrets
+            .insert(fake_blob_b64.clone(), passphrase.to_vec());
+        let (out, errs, code) =
+            run_with_backend(&s(&["open", &dev_str, "vartpm", "-q"]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(out.contains("/dev/mapper/vartpm"));
+        assert!(backend.seen_prompts.is_empty());
+        assert_eq!(run_with_backend(&s(&["close", "vartpm"]), &mut backend).2, 0);
+
+        // 3. `unlock-all -q` auto-unseals with crypttab keyfile `none` AND explicit `tpm2`!
+        let ct = base.join("crypttab.tpm2");
+        fs::write(&ct, format!("vartpm {dev_str} none luks,tpm2-device=auto\n")).unwrap();
+        let (out_ua, errs_ua, code_ua) = run_with_backend(
+            &s(&["unlock-all", "-q", "--crypttab", &ct.to_string_lossy()]),
+            &mut backend,
+        );
+        assert_eq!(code_ua, 0, "errs={errs_ua:?}");
+        assert!(out_ua.contains("/dev/mapper/vartpm"));
+        assert_eq!(run_with_backend(&s(&["close", "vartpm"]), &mut backend).2, 0);
+
+        // 4. PCR mismatch fails closed immediately!
+        backend.tpm2_pcr_mismatch = true;
+        let (_, errs_mis, code_mis) = run_with_backend(
+            &s(&["unlock-all", "-q", "--crypttab", &ct.to_string_lossy()]),
+            &mut backend,
+        );
+        assert_eq!(code_mis, 1);
+        assert!(errs_mis[0].contains("PCR policy mismatch"));
+
+        // 5. Token binding illegal PCR 14 MUST fail validation before calling `/dev/tpm-ctl`!
+        let bad_dev = base.join("var-pcr14.img");
+        let bad_tok = Luks2Tpm2Token {
+            tpm2_pcrs: vec![11, STAGE2_EXT_PCR],
+            ..tok
+        };
+        let mut bad_tokens = BTreeMap::new();
+        bad_tokens.insert("0".to_owned(), serde_json::to_value(&bad_tok).unwrap());
+        let bad_opts = FormatOptions {
+            initial_tokens: bad_tokens,
+            ..opts
+        };
+        let mut bf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&bad_dev)
+            .unwrap();
+        bf.set_len(4 * 1024 * 1024).unwrap();
+        format_to_writer(&mut bf, passphrase, &bad_opts).unwrap();
+        drop(bf);
+
+        backend.tpm2_pcr_mismatch = false;
+        let calls_before = backend.tpm2_unseal_calls;
+        let (_, errs_14, code_14) = run_with_backend(
+            &s(&["open", &bad_dev.to_string_lossy(), "bad14", "-q"]),
+            &mut backend,
+        );
+        assert_eq!(code_14, 1);
+        assert!(errs_14[0].contains("pre-unlock PCR policy violation"));
+        assert_eq!(backend.tpm2_unseal_calls, calls_before);
 
         let _ = fs::remove_dir_all(&base);
     }

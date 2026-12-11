@@ -1,0 +1,53 @@
+# Declarative partition/volume inspection and online growth control plane
+# (/run/systemd/io.systemd.Repart).
+interface io.systemd.Repart
+
+# Discoverable Partitions Specification (DPS) partition role types.
+type PartitionType (esp, root, usr, var, home, swap, linux_generic)
+
+# Partition/volume encryption enrollment mode.
+type EncryptMode (off, key_file, pqc, tpm2, tpm2_plus_pqc)
+
+# Inspected GPT/COWFS volume partition descriptor.
+type VolumePartition (
+  volume: string,
+  label: ?string,
+  partition_type: PartitionType,
+  type_guid: string,
+  partition_uuid: string,
+  size_bytes: int,
+  min_bytes: ?int,
+  max_bytes: ?int,
+  encrypt: EncryptMode,
+  factory_reset: bool,
+  metadata: ?object
+)
+
+# Result of growing an existing partition or COWFS volume.
+type GrowResult (
+  volume: string,
+  previous_bytes: int,
+  new_bytes: int,
+  grown: bool
+)
+
+# List all repart-managed partitions and volumes on this host.
+method List() -> (volumes: []VolumePartition)
+
+# Inspect a single repart-managed volume by canonical volume name.
+method Inspect(volume: string) -> (partition: VolumePartition)
+
+# Online-grow a repart-managed volume to target_bytes (aligned to 4 KiB).
+method Grow(volume: string, target_bytes: int) -> (result: GrowResult)
+
+# Requested volume was not found.
+error NoSuchVolume (volume: string)
+
+# Requested Encrypt=tpm2 operation requires active TPM2 hardware (/dev/tpm-ctl).
+error Tpm2Required (message: string)
+
+# Partition or volume repart operation failed.
+error RepartOperationFailed (volume: string, message: string)
+
+# Generic systemd control-plane error.
+error Error (code: string, message: string)

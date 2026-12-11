@@ -9,24 +9,38 @@ use crate::bless_boot::{BootCtlBackend, JsonMode, OsBootCtlBackend, format_boot_
 use crate::service::{self, ServiceCommand};
 use crate::sysext::{ExtCtlBackend, OsExtCtlBackend};
 use crate::systemd_creds::write_file_atomic_mode;
+use crate::tpm_ctl_client::{
+    OsTpmCtlBackend, SoftwareVaultTpmCtlBackend, TpmCtlBackend, encode_hex_lower,
+    extend_pcr_digest, format_tpm_ctl_err, hash_for_bank, query_status_or_software_vault,
+};
+use abi::tpm_ctl::{
+    PRE_UNLOCK_PCRS, PcrBank, PreUnlockExtraSidecar, PreUnlockMeasurementInput,
+    PreUnlockStage1Confext, TpmEventLogResp, TpmPcrlockUpdateReq, TpmPcrlockUpdateResp,
+    TpmReadPcrsReq, TpmReadPcrsResp, TpmStatusResp, build_pre_unlock_measurement_events,
+};
 use abi::boot::{
-    BOOT_DEFAULT_KERNEL_PATH, BlsEntry, BlsEntrySource, WasmKernelDescriptor, compare_vpick_version,
-    format_bls_entry, format_loader_conf, parse_bls_entry_with_source, parse_loader_conf,
-    parse_root_target_from_cmdline, sort_bls_entries, valid_bls_entry_id,
-    valid_ext_selector_slug, valid_vpick_version,
+    BOOT_DEFAULT_KERNEL_PATH, BOOT_POLICY_PATH, BlsEntry, BlsEntrySource, ExtSelector,
+    LockedBootPolicy, WasmKernelDescriptor, compare_vpick_version, format_bls_entry,
+    format_loader_conf, parse_bls_entry_with_source, parse_ext_selectors, parse_loader_conf,
+    parse_root_target_from_cmdline, resolve_effective_cmdline_with_kernel, sort_bls_entries,
+    valid_bls_entry_id, valid_ext_selector_slug, valid_vpick_version,
 };
 use abi::boot_ctl::{
     BootAttemptStatus, BootRegisterTriesReq, BootSoftRebootCheckReq, BootSoftRebootPrepareReq,
     BootStatusResp, BootSyncSecurityStateReq, DEFAULT_BOOT_TRIES, SecurityStateRecord,
 };
 use abi::contract::{WriterModel, cowfs_ioctl};
-use abi::ext_ctl::{ExtRefreshReq, ExtensionClass, parse_vpick_filename};
+use abi::ext_ctl::{
+    ExtRefreshReq, ExtensionClass, ExtensionRelease, ExtensionScope, MAX_OS_RELEASE_BYTES,
+    parse_vpick_filename,
+};
 use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
 use abi::volume::{BlkInfoResp, CowfsReceiveReq, CowfsReceiveResp, CowfsSendReq, CowfsSendResp};
 use abi::{Call, Errno};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
-use cowfs::archive_pack::{ArchiveHeadStore, SliceArchiveReader};
+use cowfs::archive_pack::{ArchiveHeadStore, SliceArchiveReader, open_archive_cowfs};
+use cowfs::fs::CowFsConfig;
 use cowfs::fsck::verify_archive_file;
 use cowfs::oci_client::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CatalogDdiManifestV4, CatalogScope, DdiKind, Detached,
@@ -34,6 +48,7 @@ use cowfs::oci_client::{
     SignedColdRootDelegationV4, Trust, verify_catalog_ddi_v4, verify_official_catalog_ddi_v4,
 };
 use cowfs::send_recv::{VecSink, send_snapshot};
+use vfs::{Cred, FileType, Filesystem, OpenOptions};
 use pqc_auth::publisher_key::{publisher_dsa_kid_hex, publisher_slh_kid_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -356,18 +371,36 @@ pub trait SysupdateBackend: BootCtlBackend {
     fn refresh_extensions(&mut self, class: ExtensionClass) -> Result<(), String>;
     fn trigger_reboot(&mut self) -> Result<(), String>;
     fn trigger_soft_reboot(&mut self) -> Result<(), String>;
+    fn tpm_status(&mut self) -> io::Result<TpmStatusResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.status()
+    }
+    fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.read_pcrs(req)
+    }
+    fn tpm_event_log(&mut self) -> io::Result<TpmEventLogResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.event_log()
+    }
+    fn tpm_pcrlock_update(&mut self, req: &TpmPcrlockUpdateReq) -> io::Result<TpmPcrlockUpdateResp> {
+        let mut sv = SoftwareVaultTpmCtlBackend;
+        sv.pcrlock_update(req)
+    }
 }
 
-struct OsSysupdateBackend {
+pub(crate) struct OsSysupdateBackend {
     boot: OsBootCtlBackend<'static>,
     ext: OsExtCtlBackend<'static>,
+    tpm: OsTpmCtlBackend<'static>,
 }
 
 impl OsSysupdateBackend {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             boot: OsBootCtlBackend::new(),
             ext: OsExtCtlBackend::new(),
+            tpm: OsTpmCtlBackend::new(),
         }
     }
 
@@ -843,6 +876,22 @@ impl SysupdateBackend for OsSysupdateBackend {
             }
             _ => Ok(()),
         }
+    }
+
+    fn tpm_status(&mut self) -> io::Result<TpmStatusResp> {
+        query_status_or_software_vault(&mut self.tpm)
+    }
+
+    fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
+        self.tpm.read_pcrs(req)
+    }
+
+    fn tpm_event_log(&mut self) -> io::Result<TpmEventLogResp> {
+        self.tpm.event_log()
+    }
+
+    fn tpm_pcrlock_update(&mut self, req: &TpmPcrlockUpdateReq) -> io::Result<TpmPcrlockUpdateResp> {
+        self.tpm.pcrlock_update(req)
     }
 }
 
@@ -2464,11 +2513,540 @@ fn resolve_active_verified_kernel_ref(
     (default_linux, Vec::new())
 }
 
-fn stage_bls_entry_and_register_tries(
+fn classify_sidecar_kind(name: &str) -> &'static str {
+    if name.ends_with(".confext.raw") {
+        "confext"
+    } else if name.ends_with(".sysext.raw") {
+        "sysext"
+    } else if name.ends_with(".manifest.json") {
+        "manifest"
+    } else if name.ends_with(".sig.json") {
+        "signature"
+    } else if name.ends_with(".delegation.json") {
+        "delegation"
+    } else if name.ends_with(".cred") || name.ends_with(".creds") {
+        "credential"
+    } else if name.ends_with(".addon.wasm") || name.ends_with(".addon") {
+        "addon"
+    } else if name.ends_with(".raw") {
+        "sysext"
+    } else if name.ends_with(".conf") || name.ends_with(".cmdline") {
+        "cmdline"
+    } else if name.ends_with(".sig") {
+        "signature"
+    } else {
+        "extra"
+    }
+}
+
+fn discover_entry_extra_sidecars(
+    esp_dir: &Path,
+    entry_id: &str,
+) -> Result<Vec<PreUnlockExtraSidecar>, String> {
+    let extra_dir = esp_dir
+        .join("loader/entries")
+        .join(format!("{entry_id}.extra.d"));
+    let meta = match fs::symlink_metadata(&extra_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("stat extra sidecar dir {}: {e}", extra_dir.display())),
+    };
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "extra sidecar path {} is not a regular directory",
+            extra_dir.display()
+        ));
+    }
+
+    let mut sidecars = Vec::new();
+    let rd = fs::read_dir(&extra_dir)
+        .map_err(|e| format!("read extra sidecar dir {}: {e}", extra_dir.display()))?;
+    for item in rd {
+        let item = item.map_err(|e| format!("read extra sidecar entry: {e}"))?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.len() > 128
+            || name.contains("..")
+            || name.contains(['/', '\\', '\0'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(format!("invalid extra sidecar filename '{name}'"));
+        }
+        let path = item.path();
+        let child_meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat extra sidecar {}: {e}", path.display()))?;
+        if !child_meta.file_type().is_file() {
+            return Err(format!(
+                "extra sidecar {} must be a regular file",
+                path.display()
+            ));
+        }
+        let bytes = fs::read(&path)
+            .map_err(|e| format!("read extra sidecar {}: {e}", path.display()))?;
+        sidecars.push(PreUnlockExtraSidecar {
+            kind: classify_sidecar_kind(&name).to_owned(),
+            name,
+            sha384: os_sha256::sha384_hex(&bytes),
+        });
+    }
+    sidecars.sort_by(|a, b| {
+        (a.kind.as_str(), a.name.as_str(), a.sha384.as_str())
+            .cmp(&(b.kind.as_str(), b.name.as_str(), b.sha384.as_str()))
+    });
+    Ok(sidecars)
+}
+
+async fn read_archive_file_bounded(
+    fs: &dyn Filesystem,
+    rel_parts: &[&str],
+    max_bytes: usize,
+) -> Result<Vec<u8>, Errno> {
+    let cred = Cred::root();
+    let mut cur = fs.root();
+    for (idx, part) in rel_parts.iter().enumerate() {
+        let entry = fs.lookup(&cred, &cur, part).await?;
+        let is_last = idx + 1 == rel_parts.len();
+        if entry.metadata.file_type == FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        if is_last {
+            if entry.metadata.file_type != FileType::File {
+                return Err(Errno::EINVAL);
+            }
+            if entry.metadata.size > max_bytes as u64 {
+                return Err(Errno::EFBIG);
+            }
+            let mut ro = OpenOptions::new();
+            ro.read(true);
+            let open = fs.open(&cred, &entry.handle, &ro).await?;
+            let mut out = Vec::new();
+            let mut off = 0u64;
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let n = match fs.read_at(&open, &mut buf, off).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = fs.release(&open).await;
+                        return Err(e);
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                if out.len().saturating_add(n) > max_bytes {
+                    let _ = fs.release(&open).await;
+                    return Err(Errno::EFBIG);
+                }
+                out.extend_from_slice(&buf[..n]);
+                off = off.saturating_add(n as u64);
+            }
+            let _ = fs.release(&open).await;
+            return Ok(out);
+        }
+        if entry.metadata.file_type != FileType::Dir {
+            return Err(Errno::ENOTDIR);
+        }
+        cur = entry.handle;
+    }
+    Err(Errno::ENOENT)
+}
+
+/// Discover staged `<entry_id>.extra.d/` early Stage 1 `confext` layers that `os-native` will
+/// verify, mount into `/run/os/early-confexts/`, and measure into PCR 13 strictly before `/var`
+/// unlock, matching `ext_ctl::build_verified_stage1_extra_memfs` and
+/// `ext_ctl::verify_early_extra_confexts`.
+fn discover_stage1_early_confexts(
+    esp_dir: &Path,
+    entry_id: &str,
+    effective_cmdline: &str,
+) -> Result<Vec<PreUnlockStage1Confext>, String> {
+    let parsed_selectors = parse_ext_selectors(effective_cmdline, "os.confext")
+        .map_err(|e| format!("invalid os.confext= selector in effective cmdline: {e}"))?;
+    if parsed_selectors
+        .iter()
+        .any(|s| matches!(s, ExtSelector::None))
+    {
+        return Ok(Vec::new());
+    }
+    let mut explicit_includes: BTreeSet<String> = BTreeSet::new();
+    let mut pinned_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut excluded: BTreeSet<String> = BTreeSet::new();
+    for sel in &parsed_selectors {
+        match sel {
+            ExtSelector::None => {}
+            ExtSelector::Include(n) => {
+                explicit_includes.insert(n.clone());
+            }
+            ExtSelector::PinVersion { name, version } => {
+                explicit_includes.insert(name.clone());
+                pinned_versions.insert(name.clone(), version.clone());
+            }
+            ExtSelector::Exclude(n) => {
+                excluded.insert(n.clone());
+            }
+        }
+    }
+    let restrict_to_includes = !explicit_includes.is_empty();
+
+    let extra_dir = esp_dir
+        .join("loader/entries")
+        .join(format!("{entry_id}.extra.d"));
+    let meta = match fs::symlink_metadata(&extra_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("stat extra sidecar dir {}: {e}", extra_dir.display())),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut file_names: BTreeSet<String> = BTreeSet::new();
+    let rd = fs::read_dir(&extra_dir)
+        .map_err(|e| format!("read extra sidecar dir {}: {e}", extra_dir.display()))?;
+    for item in rd {
+        let item = item.map_err(|e| format!("read extra sidecar entry: {e}"))?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if item
+            .path()
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_file())
+        {
+            file_names.insert(name);
+        }
+    }
+
+    let mut sysext_stems: BTreeSet<String> = BTreeSet::new();
+    let mut groups: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    for name in &file_names {
+        if let Some(stem) = name.strip_suffix(".sysext.raw")
+            && !stem.is_empty()
+        {
+            sysext_stems.insert(stem.to_owned());
+        }
+    }
+    for name in &file_names {
+        let Some(stem) = name.strip_suffix(".confext.raw") else {
+            continue;
+        };
+        if stem.is_empty() || stem.starts_with('.') {
+            continue;
+        }
+        let ext_name = stem.split('_').next().unwrap_or(stem);
+        if !valid_ext_selector_slug(ext_name) {
+            continue;
+        }
+        let raw_name = format!("{stem}.raw");
+        let Some(ver) = parse_vpick_filename(&raw_name, ext_name) else {
+            continue;
+        };
+        let file_ver = (!ver.is_empty()).then_some(ver);
+        groups
+            .entry(ext_name.to_owned())
+            .or_default()
+            .push((stem.to_owned(), file_ver));
+    }
+
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    struct VerifiedEarlyCandidate {
+        version: String,
+        raw_path: String,
+        root_digest_sha384: String,
+    }
+
+    let mut out: Vec<PreUnlockStage1Confext> = Vec::new();
+    for (ext_name, raw_candidates) in groups {
+        let name_allowed = !excluded.contains(&ext_name)
+            && (!restrict_to_includes || explicit_includes.contains(&ext_name));
+        if !name_allowed {
+            continue;
+        }
+        let pinned_ver = pinned_versions.get(&ext_name);
+        let mut verified_for_name: Vec<VerifiedEarlyCandidate> = Vec::new();
+
+        for (stem, file_ver) in raw_candidates {
+            let manifest_file = {
+                let explicit = format!("{stem}.confext.manifest.json");
+                let shared = format!("{stem}.manifest.json");
+                if file_names.contains(&explicit) {
+                    Some(explicit)
+                } else if !sysext_stems.contains(&stem) && file_names.contains(&shared) {
+                    Some(shared)
+                } else {
+                    None
+                }
+            };
+            let Some(manifest_file) = manifest_file else {
+                continue;
+            };
+            let Ok(manifest_bytes) = fs::read(extra_dir.join(&manifest_file)) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<CatalogDdiManifestV4>(&manifest_bytes)
+            else {
+                continue;
+            };
+            if manifest.kind != DdiKind::Confext || manifest.slug != ext_name {
+                continue;
+            }
+            if let Some(ref fv) = file_ver
+                && fv != &manifest.version
+            {
+                continue;
+            }
+
+            let Ok(raw_bytes) = fs::read(extra_dir.join(format!("{stem}.confext.raw"))) else {
+                continue;
+            };
+            let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes)));
+            let clock = Rc::new(|| abi::fs::Timespec { sec: 0, nsec: 0 });
+            let cfg = CowFsConfig::local_native(clock);
+            let inspected = futures::executor::block_on(async {
+                let archive_cowfs =
+                    open_archive_cowfs(reader, format!("early-confext:{ext_name}"), cfg)
+                        .await
+                        .ok()?;
+                let root_digest_sha384 = cowfs::digest_to_hex(&archive_cowfs.current_head().root);
+                if !manifest
+                    .root_digest_sha384
+                    .eq_ignore_ascii_case(&root_digest_sha384)
+                {
+                    return None;
+                }
+                let rel_path = ExtensionClass::Confext.release_file_path(&ext_name);
+                let rel_parts: Vec<&str> = rel_path.trim_start_matches('/').split('/').collect();
+                let rel_bytes =
+                    read_archive_file_bounded(&archive_cowfs, &rel_parts, MAX_OS_RELEASE_BYTES)
+                        .await
+                        .ok()?;
+                let ext_rel = ExtensionRelease::parse_bytes(&rel_bytes).ok()?;
+                ext_rel.validate().ok()?;
+                if !ext_rel.sysext_scope.contains(&ExtensionScope::Initrd) {
+                    return None;
+                }
+                Some(root_digest_sha384)
+            });
+
+            if let Some(root_digest_sha384) = inspected {
+                verified_for_name.push(VerifiedEarlyCandidate {
+                    version: manifest.version,
+                    raw_path: format!("/.extra/confext/{stem}.raw"),
+                    root_digest_sha384,
+                });
+            }
+        }
+
+        verified_for_name.sort_by(|a, b| {
+            compare_vpick_version(&b.version, &a.version)
+                .then_with(|| b.raw_path.cmp(&a.raw_path))
+        });
+        if let Some(winner) = verified_for_name
+            .into_iter()
+            .find(|c| pinned_ver.is_none_or(|p| p == &c.version))
+        {
+            out.push(PreUnlockStage1Confext {
+                name: ext_name,
+                version: winner.version,
+                root_digest_sha384: winner.root_digest_sha384,
+            });
+        }
+    }
+
+    out.sort();
+    Ok(out)
+}
+
+fn find_event_log_value(
+    log: Option<&TpmEventLogResp>,
+    event_type: &str,
+    prefix: &str,
+) -> Option<String> {
+    let log = log?;
+    log.events.iter().rev().find_map(|ev| {
+        if ev.event_type == event_type {
+            ev.description
+                .strip_prefix(prefix)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    })
+}
+
+fn build_next_boot_pre_unlock_input(
     cand: &VerifiedCandidate,
+    entry: &BlsEntry,
+    cmdline: &str,
+    live_sec: &SecurityStateRecord,
     opts: &UpdateOptions,
     backend: &mut impl SysupdateBackend,
-) -> Result<(String, String), String> {
+) -> Result<PreUnlockMeasurementInput, String> {
+    let event_log = backend.tpm_event_log().ok();
+    let boot_status = backend.status().ok();
+    let locked_policy: Option<LockedBootPolicy> = if opts.esp_dir == Path::new(DEFAULT_ESP_DIR) {
+        fs::read(BOOT_POLICY_PATH)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+    } else {
+        None
+    };
+
+    let (esp_kernel_desc, esp_kernel_raw) = if cand.verified_kernel.is_none() {
+        let linux_abs = opts.esp_dir.join(entry.linux.trim_start_matches('/'));
+        match fs::read(&linux_abs) {
+            Ok(bytes) => {
+                let desc = serde_json::from_slice::<WasmKernelDescriptor>(&bytes).ok();
+                (desc, Some(bytes))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let uki_sha384 = cand
+        .verified_kernel
+        .as_ref()
+        .map(|vk| vk.descriptor.sha384.clone())
+        .or_else(|| esp_kernel_desc.as_ref().map(|d| d.sha384.clone()))
+        .or_else(|| esp_kernel_raw.as_deref().map(os_sha256::sha384_hex))
+        .or_else(|| {
+            boot_status
+                .as_ref()
+                .and_then(|s| s.active_attempt.as_ref())
+                .map(|a| a.uki_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            locked_policy
+                .as_ref()
+                .map(|p| p.uki_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| find_event_log_value(event_log.as_ref(), "uki", "stage0 uki sha384="))
+        .unwrap_or_else(|| cand.verified_archive_root_hex.clone());
+
+    let release_id =
+        find_event_log_value(event_log.as_ref(), "release-manifest", "release manifest id=")
+            .unwrap_or_else(|| format!("{}-{}", cand.manifest.slug, cand.manifest.version));
+
+    let initramfs_sha384 = cand
+        .verified_initramfs
+        .as_ref()
+        .map(|vi| os_sha256::sha384_hex(&vi.bytes))
+        .or_else(|| {
+            cand.verified_kernel
+                .as_ref()
+                .and_then(|vk| vk.descriptor.initramfs_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            esp_kernel_desc
+                .as_ref()
+                .and_then(|d| d.initramfs_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let rel = entry.initrd.first()?;
+            let abs = opts.esp_dir.join(rel.trim_start_matches('/'));
+            let bytes = fs::read(&abs).ok()?;
+            if let Ok(desc) = serde_json::from_slice::<WasmKernelDescriptor>(&bytes) {
+                Some(desc.sha384)
+            } else {
+                Some(os_sha256::sha384_hex(&bytes))
+            }
+        })
+        .or_else(|| {
+            boot_status
+                .as_ref()
+                .and_then(|s| s.active_attempt.as_ref())
+                .and_then(|a| a.initrd_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            locked_policy
+                .as_ref()
+                .and_then(|p| p.initrd_sha384.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| find_event_log_value(event_log.as_ref(), "initramfs", "initramfs sha384="))
+        .unwrap_or_default();
+
+    let kernel_desc = cand
+        .verified_kernel
+        .as_ref()
+        .map(|vk| &vk.descriptor)
+        .or(esp_kernel_desc.as_ref());
+    let cmdline_override =
+        (entry.options.is_empty() && !cmdline.trim().is_empty()).then_some(cmdline);
+    let effective_cmdline =
+        resolve_effective_cmdline_with_kernel(entry, kernel_desc, cmdline_override)
+            .map_err(|e| format!("resolve next-boot effective cmdline: {e}"))?;
+
+    let extra_sidecars = discover_entry_extra_sidecars(&opts.esp_dir, &entry.id)?;
+    let stage1_early_confexts =
+        discover_stage1_early_confexts(&opts.esp_dir, &entry.id, &effective_cmdline)?;
+
+    Ok(PreUnlockMeasurementInput {
+        uki_sha384,
+        release_id,
+        initramfs_sha384,
+        effective_cmdline,
+        committed_trust_sha384: live_sec
+            .committed_trust_sha384
+            .clone()
+            .filter(|s| !s.is_empty()),
+        extra_sidecars,
+        stage1_early_confexts,
+    })
+}
+
+/// Predict pre-unlock PCRs 11, 12, and 13 sequentially from canonical
+/// `os_abi::tpm_ctl::build_pre_unlock_measurement_events` (`PCR_new = H(PCR_old || H(payload))`),
+/// matching `os_tpm2::predict_pre_unlock_pcrs` and `os-native` live boot measurements byte-for-byte.
+fn predict_pre_unlock_pcrs_from_input(
+    bank: PcrBank,
+    input: &PreUnlockMeasurementInput,
+) -> BTreeMap<u8, String> {
+    let events = build_pre_unlock_measurement_events(input);
+    let mut regs: BTreeMap<u8, Vec<u8>> = PRE_UNLOCK_PCRS
+        .iter()
+        .map(|&pcr| (pcr, vec![0u8; bank.digest_len()]))
+        .collect();
+    for ev in &events {
+        let ev_digest = hash_for_bank(bank, &ev.payload);
+        if let Some(reg) = regs.get_mut(&ev.pcr) {
+            *reg = extend_pcr_digest(bank, reg, &ev_digest);
+        }
+    }
+    regs.into_iter()
+        .map(|(pcr, val)| (pcr, encode_hex_lower(&val)))
+        .collect()
+}
+
+fn predict_next_boot_pre_unlock_pcrs(
+    bank: PcrBank,
+    cand: &VerifiedCandidate,
+    entry: &BlsEntry,
+    cmdline: &str,
+    live_sec: &SecurityStateRecord,
+    opts: &UpdateOptions,
+    backend: &mut impl SysupdateBackend,
+) -> Result<BTreeMap<u8, String>, String> {
+    let input = build_next_boot_pre_unlock_input(cand, entry, cmdline, live_sec, opts, backend)?;
+    Ok(predict_pre_unlock_pcrs_from_input(bank, &input))
+}
+
+fn stage_bls_entry_and_register_tries(
+    cand: &VerifiedCandidate,
+    live_sec: &SecurityStateRecord,
+    opts: &UpdateOptions,
+    backend: &mut impl SysupdateBackend,
+) -> Result<(String, String, bool), String> {
     let entry_id = format!("{}-{}.conf", cand.manifest.slug, cand.manifest.version);
     if !valid_bls_entry_id(&entry_id) {
         return Err(format!("derived BLS entry ID '{entry_id}' is invalid"));
@@ -2541,12 +3119,13 @@ fn stage_bls_entry_and_register_tries(
         sort_key: Some(cand.manifest.slug.clone()),
         linux: linux_rel,
         initrd: initrd_rels,
-        options: vec![cmdline],
+        options: vec![cmdline.clone()],
         machine_id: None,
         architecture: cand.manifest.architecture.clone(),
     };
     let entry_text = format_bls_entry(&entry);
 
+    let mut pcrlock_updated = false;
     if !opts.dry_run {
         // Materialize verified rootfs DDI into real local `os-cowfs` slot volume BEFORE flipping
         // `/boot/loader/loader.conf` default so boot never points at an absent volume!
@@ -2579,17 +3158,37 @@ fn stage_bls_entry_and_register_tries(
             }
         }
 
+        // Phase 6 (#137): When `/dev/tpm-ctl` reports an active TPM2, pre-authorize and persist
+        // the staged next-boot pre-unlock PCR 11/12/13 digests in `pcrlock` (`PolicyAuthorize`,
+        // `prune_others: false`) BEFORE committing the BLS entry, boot tries, or `loader.conf`
+        // default switch so a failed policy write NEVER selects an un-unlockable entry!
+        let tpm_status = backend
+            .tpm_status()
+            .map_err(|e| format_tpm_ctl_err(&opts.prog, &e))?;
+        if tpm_status.has_tpm2 {
+            let bank = tpm_status.active_bank.unwrap_or(PcrBank::Sha384);
+            let expected_pcrs = predict_next_boot_pre_unlock_pcrs(
+                bank,
+                cand,
+                &entry,
+                &cmdline,
+                live_sec,
+                opts,
+                backend,
+            )?;
+            let pcrlock_req = TpmPcrlockUpdateReq {
+                policy_id: qualified_id.clone(),
+                expected_pcrs,
+                prune_others: false,
+            };
+            backend
+                .tpm_pcrlock_update(&pcrlock_req)
+                .map_err(|e| format_tpm_ctl_err(&opts.prog, &e))?;
+            pcrlock_updated = true;
+        }
+
         write_file_atomic_mode(&entry_path, entry_text.as_bytes(), 0o644)
             .map_err(|e| format!("write {}: {e}", entry_path.display()))?;
-
-        let mut loader = fs::read_to_string(&loader_conf_path)
-            .ok()
-            .map(|s| parse_loader_conf(&s))
-            .unwrap_or_default();
-        loader.default = Some(entry_id);
-        let loader_text = format_loader_conf(&loader);
-        write_file_atomic_mode(&loader_conf_path, loader_text.as_bytes(), 0o644)
-            .map_err(|e| format!("write {}: {e}", loader_conf_path.display()))?;
 
         let reg_req = BootRegisterTriesReq {
             qualified_id: qualified_id.clone(),
@@ -2599,9 +3198,18 @@ fn stage_bls_entry_and_register_tries(
         backend
             .register_tries(&reg_req)
             .map_err(|e| format_boot_ctl_err(&opts.prog, &e))?;
+
+        let mut loader = fs::read_to_string(&loader_conf_path)
+            .ok()
+            .map(|s| parse_loader_conf(&s))
+            .unwrap_or_default();
+        loader.default = Some(entry_id);
+        let loader_text = format_loader_conf(&loader);
+        write_file_atomic_mode(&loader_conf_path, loader_text.as_bytes(), 0o644)
+            .map_err(|e| format!("write {}: {e}", loader_conf_path.display()))?;
     }
 
-    Ok((qualified_id, slot_vol_id))
+    Ok((qualified_id, slot_vol_id, pcrlock_updated))
 }
 
 fn scan_installed_vpick(dir: &Path) -> BTreeMap<String, Vec<String>> {
@@ -2686,10 +3294,25 @@ fn run_vacuum(
 
     // Hard retention invariants (never violated even if --keep 0):
     // 1. Keep currently active booted BLS entry.
-    // 2. Always retain >= 1 blessed (Good) fallback entry satisfying release_seq >= sec.min_release_seq!
+    // 2. Keep any non-Bad staged default entry referenced by `loader.conf`.
+    // 3. Always retain >= 1 blessed (Good) fallback entry satisfying release_seq >= sec.min_release_seq!
     let mut protected_qids: BTreeSet<String> = BTreeSet::new();
     if let Some(ref aq) = active_qid {
         protected_qids.insert(aq.clone());
+    }
+    let loader_default_qid = fs::read_to_string(opts.esp_dir.join("loader/loader.conf"))
+        .ok()
+        .and_then(|s| parse_loader_conf(&s).default)
+        .filter(|id| valid_bls_entry_id(id))
+        .map(|id| format!("local:{id}"));
+    if let Some(ref dq) = loader_default_qid
+        && bls_entries.iter().any(|e| format!("local:{}", e.id) == *dq)
+        && !status
+            .entries
+            .get(dq)
+            .is_some_and(|r| r.status == BootAttemptStatus::Bad && r.tries_left == 0)
+    {
+        protected_qids.insert(dq.clone());
     }
 
     let mut fallback_blessed_qid: Option<String> = None;
@@ -2768,6 +3391,53 @@ fn run_vacuum(
         }
     }
 
+    // Phase 6 (#137): Once the active slot is blessed (`Good`), refresh its live `pcrlock` policy.
+    // NEVER pass `prune_others: true` while any staged unblessed entry or retained blessed
+    // fallback entry still remains in `/boot/loader/entries/` (so selectable entries never lose
+    // their TPM2 `/var` unlock policies); only prune superseded policies once a single active
+    // blessed entry remains!
+    let has_other_retained_entry = bls_entries.iter().any(|entry| {
+        let qid = format!("local:{}", entry.id);
+        protected_qids.contains(&qid) && Some(&qid) != active_qid.as_ref()
+    });
+    let allow_prune_others = !has_other_retained_entry
+        && fallback_blessed_qid.is_none()
+        && loader_default_qid
+            .as_deref()
+            .is_none_or(|dq| Some(dq) == active_qid.as_deref());
+    let mut pcrlock_pruned: Vec<String> = Vec::new();
+    let mut pcrlock_updated = false;
+    if !opts.dry_run
+        && let Some(ref active) = status.active_attempt
+        && active.status == BootAttemptStatus::Good
+    {
+        let tpm_status = match backend.tpm_status() {
+            Ok(s) => s,
+            Err(e) => return (None, Some(format_tpm_ctl_err(&opts.prog, &e)), 1),
+        };
+        if tpm_status.has_tpm2 {
+            let live_pcrs = match backend.tpm_read_pcrs(&TpmReadPcrsReq {
+                pcrs: PRE_UNLOCK_PCRS.to_vec(),
+                bank: tpm_status.active_bank,
+            }) {
+                Ok(p) => p,
+                Err(e) => return (None, Some(format_tpm_ctl_err(&opts.prog, &e)), 1),
+            };
+            let req = TpmPcrlockUpdateReq {
+                policy_id: active.qualified_id.clone(),
+                expected_pcrs: live_pcrs.pcrs,
+                prune_others: allow_prune_others,
+            };
+            match backend.tpm_pcrlock_update(&req) {
+                Ok(resp) => {
+                    pcrlock_pruned = resp.pruned_policies;
+                    pcrlock_updated = true;
+                }
+                Err(e) => return (None, Some(format_tpm_ctl_err(&opts.prog, &e)), 1),
+            }
+        }
+    }
+
     let report = json!({
         "dry_run": opts.dry_run,
         "keep": opts.keep,
@@ -2777,6 +3447,8 @@ fn run_vacuum(
         "protected_entries": protected_qids.into_iter().collect::<Vec<_>>(),
         "pruned_entries": pruned_entries,
         "pruned_files": pruned_files,
+        "pcrlock_updated": pcrlock_updated,
+        "pcrlock_pruned": pcrlock_pruned,
     });
     let out = match opts.json {
         JsonMode::Pretty => serde_json::to_string_pretty(&report).unwrap_or_default(),
@@ -3103,15 +3775,17 @@ pub fn run_with(
                 };
                 let mut registered_qid: Option<String> = None;
                 let mut materialized_vol: Option<String> = None;
+                let mut pcrlock_updated = false;
                 match cand.manifest.kind {
                     DdiKind::Sysext => need_refresh_sysext = true,
                     DdiKind::Confext => need_refresh_confext = true,
                     DdiKind::Rootfs | DdiKind::Boot => {
-                        match stage_bls_entry_and_register_tries(cand, &opts, backend) {
-                            Ok((qid, vol_id)) => {
+                        match stage_bls_entry_and_register_tries(cand, &live_sec, &opts, backend) {
+                            Ok((qid, vol_id, updated_pcrlock)) => {
                                 last_bls_qid = Some(qid.clone());
                                 registered_qid = Some(qid);
                                 materialized_vol = Some(vol_id);
+                                pcrlock_updated = updated_pcrlock;
                             }
                             Err(e) => return (None, Some(format!("{}: {e}", opts.prog)), 1),
                         }
@@ -3127,6 +3801,7 @@ pub fn run_with(
                     "slot_volume_id": materialized_vol,
                     "bls_qualified_id": registered_qid,
                     "tries_registered": registered_qid.as_ref().map(|_| DEFAULT_BOOT_TRIES),
+                    "pcrlock_updated": pcrlock_updated,
                 }));
             }
 
@@ -3258,6 +3933,8 @@ mod tests {
         cloud_responses: BTreeMap<String, CloudApiIoctlResp>,
         live_downloads: BTreeMap<String, PulledDdi>,
         materialized_volumes: Vec<(String, String)>,
+        tpm: Option<crate::tpm_ctl_client::test_support::MockTpmCtlBackend>,
+        fail_pcrlock_update: bool,
     }
 
     impl Default for MockSysupdateBackend {
@@ -3273,6 +3950,8 @@ mod tests {
                 cloud_responses: BTreeMap::new(),
                 live_downloads: BTreeMap::new(),
                 materialized_volumes: Vec::new(),
+                tpm: None,
+                fail_pcrlock_update: false,
             }
         }
     }
@@ -3388,6 +4067,39 @@ mod tests {
         fn trigger_soft_reboot(&mut self) -> Result<(), String> {
             self.soft_reboot_triggered = true;
             Ok(())
+        }
+        fn tpm_status(&mut self) -> io::Result<TpmStatusResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.status(),
+                None => SoftwareVaultTpmCtlBackend.status(),
+            }
+        }
+        fn tpm_read_pcrs(&mut self, req: &TpmReadPcrsReq) -> io::Result<TpmReadPcrsResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.read_pcrs(req),
+                None => SoftwareVaultTpmCtlBackend.read_pcrs(req),
+            }
+        }
+        fn tpm_event_log(&mut self) -> io::Result<TpmEventLogResp> {
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.event_log(),
+                None => SoftwareVaultTpmCtlBackend.event_log(),
+            }
+        }
+        fn tpm_pcrlock_update(
+            &mut self,
+            req: &TpmPcrlockUpdateReq,
+        ) -> io::Result<TpmPcrlockUpdateResp> {
+            if self.fail_pcrlock_update {
+                return Err(crate::bless_boot::errno_io(
+                    Errno::EIO,
+                    "simulated pcrlock persist failure",
+                ));
+            }
+            match self.tpm.as_mut() {
+                Some(tpm) => tpm.pcrlock_update(req),
+                None => SoftwareVaultTpmCtlBackend.pcrlock_update(req),
+            }
         }
     }
 
@@ -5359,6 +6071,948 @@ mod tests {
         );
         assert_eq!((off_err3, off_code3), (None, 0));
         assert!(exts.join("off-pkg.v/off-pkg_1.0.raw").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sysupdate_updates_pcrlock_on_tpm2_and_prunes_others_on_blessed_vacuum() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+
+        let root = temp_dir("pcrlock");
+        let xfer = root.join("transfer");
+        let esp = root.join("boot");
+        let machines = root.join("machines");
+        let cache = root.join("cache");
+        fs::create_dir_all(&xfer).unwrap();
+        fs::create_dir_all(esp.join("loader/entries")).unwrap();
+        fs::create_dir_all(&machines).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let bundle = PublisherKeyBundle::generate().unwrap();
+        let pk = bundle.public_keys();
+        let pins = json!({
+            "pins": [{
+                "publisher_key_id": "pub-key-1",
+                "subject_org_id": "org-test",
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                "dsa_kid_hex": pk.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                "slh_kid_hex": pk.slh_kid_hex,
+            }]
+        });
+        let pin_file = root.join("pins.json");
+        fs::write(&pin_file, serde_json::to_vec(&pins).unwrap()).unwrap();
+
+        let item = craft_signed_transfer_item(&xfer, &bundle, "os-core", "2.0.0", DdiKind::Rootfs, 20);
+        let feed = json!({
+            "feed": {
+                "schema_version": 1,
+                "generated_at": 1_700_000_000u64,
+                "metadata_ttl_secs": 3600u64,
+                "min_release_seq": 10u64
+            },
+            "items": [item]
+        });
+        fs::write(xfer.join("feed.json"), serde_json::to_vec(&feed).unwrap()).unwrap();
+
+        let mut backend = MockSysupdateBackend {
+            tpm: Some(MockTpmCtlBackend::hardware_sha384()),
+            ..MockSysupdateBackend::default()
+        };
+        backend.security_state.min_release_seq = 10;
+
+        // 1. `update` stages BLS entry + registers tries + calls `TPM_IOC_PCRLOCK_UPDATE`
+        //    with predicted PCRs 11/12/13 (never PCR 14!) and `prune_others: false`.
+        let (out, err, code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                xfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((err, code), (None, 0));
+        let rep: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        assert_eq!(rep["staged"][0]["pcrlock_updated"], true);
+        let tpm_ref = backend.tpm.as_ref().unwrap();
+        assert_eq!(tpm_ref.pcrlock_updates.len(), 1);
+        let upd = &tpm_ref.pcrlock_updates[0];
+        assert_eq!(upd.policy_id, "local:os-core-2.0.0.conf");
+        assert!(!upd.prune_others);
+        assert_eq!(
+            upd.expected_pcrs.keys().copied().collect::<Vec<_>>(),
+            PRE_UNLOCK_PCRS.to_vec()
+        );
+
+        // 2. Once booted and blessed (`Good`), `vacuum` prunes superseded `pcrlock` policies!
+        backend.status_resp.active_attempt = Some(ActiveBootAttempt {
+            attempt_id: 2,
+            qualified_id: "local:os-core-2.0.0.conf".to_owned(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(20),
+            uki_sha384: "a".repeat(96),
+            initrd_sha384: None,
+            started_at_sec: 1_700_000_200,
+            status: BootAttemptStatus::Good,
+            fallback_used: false,
+        });
+        // Seed an older superseded policy so pruning removes it.
+        backend
+            .tpm
+            .as_mut()
+            .unwrap()
+            .pcrlock_policies
+            .insert("local:os-core-1.0.0.conf".to_owned(), BTreeMap::new());
+
+        let (vout, verr, vcode) = run_with(
+            "updatectl",
+            &s(&[
+                "vacuum",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((verr, vcode), (None, 0));
+        let vrep: Value = serde_json::from_str(&vout.unwrap()).unwrap();
+        assert_eq!(vrep["pcrlock_updated"], true);
+        assert!(
+            vrep["pcrlock_pruned"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "local:os-core-1.0.0.conf")
+        );
+        let last_upd = backend.tpm.as_ref().unwrap().pcrlock_updates.last().unwrap();
+        assert!(last_upd.prune_others);
+        assert_eq!(last_upd.policy_id, "local:os-core-2.0.0.conf");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn predict_next_boot_pre_unlock_pcrs_matches_canonical_events_for_sha384_and_sha256() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+        use abi::tpm_ctl::{PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI, TpmEventLogEntry};
+
+        let root = temp_dir("pcr-predict-parity");
+        let esp = root.join("boot");
+        let entry_id = "os-core-2.0.0.conf";
+        let extra_dir = esp.join("loader/entries").join(format!("{entry_id}.extra.d"));
+        fs::create_dir_all(&extra_dir).unwrap();
+
+        let sidecar_sysext_bytes = b"fake-sysext-archive-bytes".to_vec();
+        let sidecar_confext_bytes = b"fake-confext-archive-bytes".to_vec();
+        let sidecar_cred_bytes = b"fake-cred-blob".to_vec();
+        fs::write(extra_dir.join("20-dev.sysext.raw"), &sidecar_sysext_bytes).unwrap();
+        fs::write(extra_dir.join("10-net.confext.raw"), &sidecar_confext_bytes).unwrap();
+        fs::write(extra_dir.join("root.cred"), &sidecar_cred_bytes).unwrap();
+
+        let uki_sha384 = "ab".repeat(48);
+        let initramfs_bytes = b"verified-initramfs-payload-v2".to_vec();
+        let initramfs_sha384 = os_sha256::sha384_hex(&initramfs_bytes);
+        let release_id = "rel-2026-canonical-v2";
+        let trust_sha384 = "cd".repeat(48);
+        let cmdline = "root=cowfs:UUID=rootfs-os-core-2.0.0 ro init=/usr/bin/init os.release_version=2.0.0";
+
+        let descriptor = WasmKernelDescriptor {
+            abi_version: abi::boot::KERNEL_ABI_VERSION,
+            kind: abi::boot::KERNEL_KIND_UKI.to_owned(),
+            name: "os-kernel".to_owned(),
+            version: "2.0.0".to_owned(),
+            architecture: "wasm32".to_owned(),
+            wasm_path: "/vmlinuz-uki-os-core-2.0.0".to_owned(),
+            sha384: uki_sha384.clone(),
+            initramfs: Some("/initramfs-os-core-2.0.0".to_owned()),
+            initramfs_sha384: Some(initramfs_sha384.clone()),
+            default_cmdline: Some(cmdline.to_owned()),
+            expected_root_sha384: None,
+            expected_root_kind: None,
+            capabilities: Vec::new(),
+        };
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: 4,
+            publisher: "org:acme".to_owned(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Rootfs,
+            slug: "os-core".to_owned(),
+            version: "2.0.0".to_owned(),
+            publisher_key_id: "pub-1".to_owned(),
+            key_epoch: 1,
+            root_digest_sha384: "ef".repeat(48),
+            encryption_mode: None,
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".to_owned()),
+            size_bytes: Some(128),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(20),
+        };
+        let cand = VerifiedCandidate {
+            manifest,
+            manifest_bytes: Vec::new(),
+            sig_bytes: Vec::new(),
+            delegation_bytes: None,
+            raw_bytes: Vec::new(),
+            verified_archive_root_hex: "ef".repeat(48),
+            verified_kernel: Some(VerifiedKernelPayload {
+                kernel_bytes: serde_json::to_vec(&descriptor).unwrap(),
+                sig_bytes: Vec::new(),
+                descriptor,
+            }),
+            verified_initramfs: Some(VerifiedInitramfsPayload {
+                bytes: initramfs_bytes,
+                sig_bytes: None,
+            }),
+        };
+        let entry = BlsEntry {
+            id: entry_id.to_owned(),
+            qualified_id: format!("local:{entry_id}"),
+            source: BlsEntrySource::Local,
+            title: "OS 2.0.0".to_owned(),
+            version: Some("2.0.0".to_owned()),
+            sort_key: Some("os-core".to_owned()),
+            linux: "/vmlinuz-uki-os-core-2.0.0".to_owned(),
+            initrd: vec!["/initramfs-os-core-2.0.0".to_owned()],
+            options: vec![cmdline.to_owned()],
+            machine_id: None,
+            architecture: Some("wasm32".to_owned()),
+        };
+
+        let mut live_sec = SecurityStateRecord::new();
+        live_sec.committed_trust_sha384 = Some(trust_sha384.clone());
+
+        let opts = UpdateOptions {
+            prog: "updatectl".to_owned(),
+            command: UpdateCommand::Update,
+            source: FeedSource::Official,
+            cache_file: None,
+            cache_dir: root.join("cache"),
+            offline: true,
+            metadata_ttl_secs: None,
+            trust_path: None,
+            pin_path: None,
+            class_filter: None,
+            version_filter: None,
+            keep: DEFAULT_VACUUM_KEEP,
+            refresh: false,
+            soft_reboot: false,
+            reboot: false,
+            now_override: None,
+            esp_dir: esp.clone(),
+            extensions_dir: root.join("extensions"),
+            confexts_dir: root.join("confexts"),
+            machines_dir: root.join("machines"),
+            dry_run: false,
+            json: JsonMode::Short,
+        };
+
+        // Reference helper implementing TCG PCR sequential extend directly from canonical events.
+        let reference_extend = |bank: PcrBank, input: &PreUnlockMeasurementInput| -> BTreeMap<u8, String> {
+            let events = build_pre_unlock_measurement_events(input);
+            let mut pcr11 = vec![0u8; bank.digest_len()];
+            let mut pcr12 = vec![0u8; bank.digest_len()];
+            let mut pcr13 = vec![0u8; bank.digest_len()];
+            for ev in events {
+                let d = match bank {
+                    PcrBank::Sha384 => os_sha256::sha384_bytes(&ev.payload).to_vec(),
+                    PcrBank::Sha256 => os_sha256::sha256_bytes(&ev.payload).to_vec(),
+                };
+                let target = match ev.pcr {
+                    PCR_UKI => &mut pcr11,
+                    PCR_CMDLINE_TRUST => &mut pcr12,
+                    PCR_EXTRA_SIDECARS => &mut pcr13,
+                    other => panic!("unexpected pre-unlock PCR {other}"),
+                };
+                let mut combined = Vec::with_capacity(target.len() + d.len());
+                combined.extend_from_slice(target);
+                combined.extend_from_slice(&d);
+                *target = match bank {
+                    PcrBank::Sha384 => os_sha256::sha384_bytes(&combined).to_vec(),
+                    PcrBank::Sha256 => os_sha256::sha256_bytes(&combined).to_vec(),
+                };
+            }
+            BTreeMap::from([
+                (PCR_UKI, encode_hex_lower(&pcr11)),
+                (PCR_CMDLINE_TRUST, encode_hex_lower(&pcr12)),
+                (PCR_EXTRA_SIDECARS, encode_hex_lower(&pcr13)),
+            ])
+        };
+
+        let resolved_effective_cmdline = resolve_effective_cmdline_with_kernel(
+            &entry,
+            cand.verified_kernel.as_ref().map(|vk| &vk.descriptor),
+            None,
+        )
+        .unwrap();
+        assert!(resolved_effective_cmdline.starts_with("BOOT_IMAGE=/boot/vmlinuz-uki-os-core-2.0.0 "));
+
+        let expected_input = PreUnlockMeasurementInput {
+            uki_sha384: uki_sha384.clone(),
+            release_id: release_id.to_owned(),
+            initramfs_sha384: initramfs_sha384.clone(),
+            effective_cmdline: resolved_effective_cmdline.clone(),
+            committed_trust_sha384: Some(trust_sha384),
+            extra_sidecars: vec![
+                // Intentionally unsorted to verify canonical (kind, name, sha384) sorting parity.
+                PreUnlockExtraSidecar {
+                    kind: "sysext".to_owned(),
+                    name: "20-dev.sysext.raw".to_owned(),
+                    sha384: os_sha256::sha384_hex(&sidecar_sysext_bytes),
+                },
+                PreUnlockExtraSidecar {
+                    kind: "credential".to_owned(),
+                    name: "root.cred".to_owned(),
+                    sha384: os_sha256::sha384_hex(&sidecar_cred_bytes),
+                },
+                PreUnlockExtraSidecar {
+                    kind: "confext".to_owned(),
+                    name: "10-net.confext.raw".to_owned(),
+                    sha384: os_sha256::sha384_hex(&sidecar_confext_bytes),
+                },
+            ],
+            stage1_early_confexts: Vec::new(),
+        };
+
+        for bank in [PcrBank::Sha384, PcrBank::Sha256] {
+            let mut tpm = MockTpmCtlBackend::hardware_sha384();
+            tpm.bank = bank;
+            tpm.events.push(TpmEventLogEntry {
+                sequence: 1,
+                timestamp_sec: 1_700_000_000,
+                pcr: PCR_UKI,
+                bank,
+                event_type: "release-manifest".to_owned(),
+                description: format!("release manifest id={release_id}"),
+                event_digest_hex: "00".repeat(bank.digest_len()),
+                pcr_after_hex: "00".repeat(bank.digest_len()),
+            });
+            let mut backend = MockSysupdateBackend {
+                tpm: Some(tpm),
+                ..MockSysupdateBackend::default()
+            };
+
+            let predicted = predict_next_boot_pre_unlock_pcrs(
+                bank,
+                &cand,
+                &entry,
+                cmdline,
+                &live_sec,
+                &opts,
+                &mut backend,
+            )
+            .unwrap();
+            let expected = reference_extend(bank, &expected_input);
+            assert_eq!(
+                predicted, expected,
+                "sysupdate predicted PCRs 11-13 must match canonical build_pre_unlock_measurement_events byte-for-byte for bank {bank}"
+            );
+            for digest in predicted.values() {
+                assert_eq!(digest.len(), bank.hex_len());
+            }
+        }
+
+        // Also verify empty `.extra.d/` + `committed_trust_sha384 = None` emits canonical
+        // `"none"` and `"os.measure.v1:pcr13:extra-sidecars:none"` digests on both banks!
+        fs::remove_dir_all(&extra_dir).unwrap();
+        let no_trust_sec = SecurityStateRecord::new();
+        let empty_expected_input = PreUnlockMeasurementInput {
+            uki_sha384,
+            release_id: release_id.to_owned(),
+            initramfs_sha384,
+            effective_cmdline: resolved_effective_cmdline,
+            committed_trust_sha384: None,
+            extra_sidecars: Vec::new(),
+            stage1_early_confexts: Vec::new(),
+        };
+        for bank in [PcrBank::Sha384, PcrBank::Sha256] {
+            let mut tpm = MockTpmCtlBackend::hardware_sha384();
+            tpm.bank = bank;
+            tpm.events.push(TpmEventLogEntry {
+                sequence: 1,
+                timestamp_sec: 1_700_000_000,
+                pcr: PCR_UKI,
+                bank,
+                event_type: "release-manifest".to_owned(),
+                description: format!("release manifest id={release_id}"),
+                event_digest_hex: "00".repeat(bank.digest_len()),
+                pcr_after_hex: "00".repeat(bank.digest_len()),
+            });
+            let mut backend = MockSysupdateBackend {
+                tpm: Some(tpm),
+                ..MockSysupdateBackend::default()
+            };
+            let predicted = predict_next_boot_pre_unlock_pcrs(
+                bank,
+                &cand,
+                &entry,
+                cmdline,
+                &no_trust_sec,
+                &opts,
+                &mut backend,
+            )
+            .unwrap();
+            assert_eq!(predicted, reference_extend(bank, &empty_expected_input));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn predict_next_boot_pcrs_resolves_uki_cmdline_and_stage1_early_confexts() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+        use abi::tpm_ctl::{PCR_CMDLINE_TRUST, PCR_EXTRA_SIDECARS, PCR_UKI, TpmEventLogEntry};
+
+        let root = temp_dir("pcr12-pcr13-uki-early-confext");
+        let esp = root.join("boot");
+        let entry_id = "os-core-3.0.0.conf";
+        let extra_dir = esp.join("loader/entries").join(format!("{entry_id}.extra.d"));
+        fs::create_dir_all(&extra_dir).unwrap();
+
+        let make_confext_archive = |name: &str, scope_line: &str| -> (Vec<u8>, String) {
+            let zero = Timespec { sec: 0, nsec: 0 };
+            let entries = vec![
+                CowPackEntry {
+                    path: "etc".into(),
+                    kind: CowPackEntryKind::Directory,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    mtime: zero,
+                    xattrs: BTreeMap::new(),
+                },
+                CowPackEntry {
+                    path: "etc/extension-release.d".into(),
+                    kind: CowPackEntryKind::Directory,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    mtime: zero,
+                    xattrs: BTreeMap::new(),
+                },
+                CowPackEntry {
+                    path: format!("etc/extension-release.d/extension-release.{name}"),
+                    kind: CowPackEntryKind::File(
+                        format!("ID=_any\nARCHITECTURE=wasm32\nCONFEXT_SCOPE=\"{scope_line}\"\n")
+                            .into_bytes(),
+                    ),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    mtime: zero,
+                    xattrs: BTreeMap::new(),
+                },
+            ];
+            let (raw, res) = pack_entries_to_cowpack_vec(
+                &entries,
+                &CowPackOptions {
+                    volume_uuid: format!("confext-{name}"),
+                    ..CowPackOptions::default()
+                },
+            )
+            .unwrap();
+            (raw, cowfs::digest_to_hex(&res.root_digest))
+        };
+
+        let (initrd_raw, initrd_root) = make_confext_archive("netcfg", "initrd system");
+        let (sysonly_raw, sysonly_root) = make_confext_archive("latecfg", "system");
+
+        let make_manifest = |slug: &str, version: &str, root_hex: &str| CatalogDdiManifestV4 {
+            schema_version: 4,
+            publisher: "org:acme".to_owned(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Confext,
+            slug: slug.to_owned(),
+            version: version.to_owned(),
+            publisher_key_id: "pub-1".to_owned(),
+            key_epoch: 1,
+            root_digest_sha384: root_hex.to_owned(),
+            encryption_mode: None,
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".to_owned()),
+            size_bytes: Some(128),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(30),
+        };
+
+        fs::write(extra_dir.join("netcfg_1.2.confext.raw"), &initrd_raw).unwrap();
+        fs::write(
+            extra_dir.join("netcfg_1.2.confext.manifest.json"),
+            serde_json::to_vec(&make_manifest("netcfg", "1.2", &initrd_root)).unwrap(),
+        )
+        .unwrap();
+        fs::write(extra_dir.join("latecfg_1.0.confext.raw"), &sysonly_raw).unwrap();
+        fs::write(
+            extra_dir.join("latecfg_1.0.confext.manifest.json"),
+            serde_json::to_vec(&make_manifest("latecfg", "1.0", &sysonly_root)).unwrap(),
+        )
+        .unwrap();
+
+        let uki_sha384 = "11".repeat(48);
+        let initramfs_sha384 = "22".repeat(48);
+        let uki_default_cmdline = "root=cowfs:UUID=uki-authoritative ro init=/usr/bin/init";
+        let bls_options = "root=cowfs:UUID=ignored-bls-override init=/bin/sh os.release_version=3.0.0 quiet";
+
+        let descriptor = WasmKernelDescriptor {
+            abi_version: abi::boot::KERNEL_ABI_VERSION,
+            kind: abi::boot::KERNEL_KIND_UKI.to_owned(),
+            name: "os-kernel".to_owned(),
+            version: "3.0.0".to_owned(),
+            architecture: "wasm32".to_owned(),
+            wasm_path: "/vmlinuz-uki-os-core-3.0.0".to_owned(),
+            sha384: uki_sha384.clone(),
+            initramfs: Some("/initramfs-os-core-3.0.0".to_owned()),
+            initramfs_sha384: Some(initramfs_sha384.clone()),
+            default_cmdline: Some(uki_default_cmdline.to_owned()),
+            expected_root_sha384: None,
+            expected_root_kind: None,
+            capabilities: Vec::new(),
+        };
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: 4,
+            publisher: "org:acme".to_owned(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Rootfs,
+            slug: "os-core".to_owned(),
+            version: "3.0.0".to_owned(),
+            publisher_key_id: "pub-1".to_owned(),
+            key_epoch: 1,
+            root_digest_sha384: "33".repeat(48),
+            encryption_mode: None,
+            oci_ref: None,
+            volume_id: None,
+            tenant: None,
+            description: None,
+            architecture: Some("wasm32".to_owned()),
+            size_bytes: Some(128),
+            created_at: Some(1_700_000_000),
+            release_seq: Some(30),
+        };
+        let cand = VerifiedCandidate {
+            manifest,
+            manifest_bytes: Vec::new(),
+            sig_bytes: Vec::new(),
+            delegation_bytes: None,
+            raw_bytes: Vec::new(),
+            verified_archive_root_hex: "33".repeat(48),
+            verified_kernel: Some(VerifiedKernelPayload {
+                kernel_bytes: serde_json::to_vec(&descriptor).unwrap(),
+                sig_bytes: Vec::new(),
+                descriptor: descriptor.clone(),
+            }),
+            verified_initramfs: None,
+        };
+        let entry = BlsEntry {
+            id: entry_id.to_owned(),
+            qualified_id: format!("local:{entry_id}"),
+            source: BlsEntrySource::Local,
+            title: "OS 3.0.0".to_owned(),
+            version: Some("3.0.0".to_owned()),
+            sort_key: Some("os-core".to_owned()),
+            linux: "/vmlinuz-uki-os-core-3.0.0".to_owned(),
+            initrd: vec!["/initramfs-os-core-3.0.0".to_owned()],
+            options: vec![bls_options.to_owned()],
+            machine_id: None,
+            architecture: Some("wasm32".to_owned()),
+        };
+
+        let opts = UpdateOptions {
+            prog: "updatectl".to_owned(),
+            command: UpdateCommand::Update,
+            source: FeedSource::Official,
+            cache_file: None,
+            cache_dir: root.join("cache"),
+            offline: true,
+            metadata_ttl_secs: None,
+            trust_path: None,
+            pin_path: None,
+            class_filter: None,
+            version_filter: None,
+            keep: DEFAULT_VACUUM_KEEP,
+            refresh: false,
+            soft_reboot: false,
+            reboot: false,
+            now_override: None,
+            esp_dir: esp.clone(),
+            extensions_dir: root.join("extensions"),
+            confexts_dir: root.join("confexts"),
+            machines_dir: root.join("machines"),
+            dry_run: false,
+            json: JsonMode::Short,
+        };
+
+        let mut tpm = MockTpmCtlBackend::hardware_sha384();
+        tpm.events.push(TpmEventLogEntry {
+            sequence: 1,
+            timestamp_sec: 1_700_000_000,
+            pcr: PCR_UKI,
+            bank: PcrBank::Sha384,
+            event_type: "release-manifest".to_owned(),
+            description: "release manifest id=rel-v3".to_owned(),
+            event_digest_hex: "00".repeat(48),
+            pcr_after_hex: "00".repeat(48),
+        });
+        let mut backend = MockSysupdateBackend {
+            tpm: Some(tpm),
+            ..MockSysupdateBackend::default()
+        };
+        let live_sec = SecurityStateRecord::new();
+
+        let input = build_next_boot_pre_unlock_input(
+            &cand,
+            &entry,
+            bls_options,
+            &live_sec,
+            &opts,
+            &mut backend,
+        )
+        .unwrap();
+
+        // PCR 12: UKI authoritative default_cmdline + BOOT_IMAGE prefix; locked BLS overrides
+        // (`root=`, `init=`) dropped, non-locked tokens (`os.release_version=3.0.0`, `quiet`) kept!
+        assert_eq!(
+            input.effective_cmdline,
+            "BOOT_IMAGE=/boot/vmlinuz-uki-os-core-3.0.0 root=cowfs:UUID=uki-authoritative ro init=/usr/bin/init os.release_version=3.0.0 quiet"
+        );
+        assert_eq!(
+            input.effective_cmdline,
+            resolve_effective_cmdline_with_kernel(&entry, Some(&descriptor), None).unwrap()
+        );
+
+        // PCR 13: initrd-scoped `netcfg` is included in `stage1_early_confexts`; system-only
+        // `latecfg` is NOT!
+        assert_eq!(
+            input.stage1_early_confexts,
+            vec![PreUnlockStage1Confext {
+                name: "netcfg".to_owned(),
+                version: "1.2".to_owned(),
+                root_digest_sha384: initrd_root,
+            }]
+        );
+
+        // Confirm PCR 13 digest differs when early confext is present vs empty!
+        let predicted_with = predict_pre_unlock_pcrs_from_input(PcrBank::Sha384, &input);
+        let mut input_without = input.clone();
+        input_without.stage1_early_confexts.clear();
+        let predicted_without = predict_pre_unlock_pcrs_from_input(PcrBank::Sha384, &input_without);
+        assert_eq!(predicted_with[&PCR_UKI], predicted_without[&PCR_UKI]);
+        assert_eq!(
+            predicted_with[&PCR_CMDLINE_TRUST],
+            predicted_without[&PCR_CMDLINE_TRUST]
+        );
+        assert_ne!(
+            predicted_with[&PCR_EXTRA_SIDECARS],
+            predicted_without[&PCR_EXTRA_SIDECARS]
+        );
+
+        // Unsigned BLS `os.confext=none` on a signed UKI is locked/dropped by
+        // `resolve_effective_cmdline_with_kernel`, so early confexts remain active;
+        // when the signed UKI `default_cmdline` itself carries `os.confext=none`, Stage 1 early
+        // confexts are suppressed identically to `os-native`!
+        let mut entry_unsigned_disable = entry.clone();
+        entry_unsigned_disable.options = vec!["os.confext=none".to_owned()];
+        let input_unsigned_disable = build_next_boot_pre_unlock_input(
+            &cand,
+            &entry_unsigned_disable,
+            "os.confext=none",
+            &live_sec,
+            &opts,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(input_unsigned_disable.stage1_early_confexts.len(), 1);
+
+        let mut cand_uki_disabled = cand;
+        cand_uki_disabled
+            .verified_kernel
+            .as_mut()
+            .unwrap()
+            .descriptor
+            .default_cmdline = Some(format!("{uki_default_cmdline} os.confext=none"));
+        let input_disabled = build_next_boot_pre_unlock_input(
+            &cand_uki_disabled,
+            &entry,
+            bls_options,
+            &live_sec,
+            &opts,
+            &mut backend,
+        )
+        .unwrap();
+        assert!(input_disabled.stage1_early_confexts.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sysupdate_pcrlock_failure_does_not_switch_loader_default_and_vacuum_preserves_retained_policies()
+    {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+        use abi::boot_ctl::{ActiveBootAttempt, BootEntryAttemptRecord};
+
+        let root = temp_dir("pcrlock-ordering-and-vacuum");
+        let xfer = root.join("xfer");
+        let esp = root.join("boot");
+        let entries_dir = esp.join("loader/entries");
+        let loader_conf = esp.join("loader/loader.conf");
+        let machines = root.join("machines");
+        let cache = root.join("cache");
+        fs::create_dir_all(&xfer).unwrap();
+        fs::create_dir_all(&entries_dir).unwrap();
+        fs::create_dir_all(&machines).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        // Seed currently booted blessed entry v1 + loader.conf pointing to v1.
+        fs::write(
+            entries_dir.join("os-core-1.0.0.conf"),
+            "title OS 1.0.0\nversion 1.0.0\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=v1 ro\n",
+        )
+        .unwrap();
+        fs::write(&loader_conf, "default os-core-1.0.0.conf\n").unwrap();
+
+        let bundle = PublisherKeyBundle::generate().unwrap();
+        let pk = bundle.public_keys();
+        let pins = json!({
+            "pins": [{
+                "publisher_key_id": "pub-key-1",
+                "subject_org_id": "org-test",
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                "dsa_kid_hex": pk.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                "slh_kid_hex": pk.slh_kid_hex,
+            }]
+        });
+        let pin_file = root.join("pins.json");
+        fs::write(&pin_file, serde_json::to_vec(&pins).unwrap()).unwrap();
+
+        let item = craft_signed_transfer_item(&xfer, &bundle, "os-core", "2.0.0", DdiKind::Rootfs, 20);
+        let feed = json!({
+            "feed": {
+                "schema_version": 1,
+                "generated_at": 1_700_000_000u64,
+                "metadata_ttl_secs": 3600u64,
+                "min_release_seq": 10u64
+            },
+            "items": [item]
+        });
+        fs::write(xfer.join("feed.json"), serde_json::to_vec(&feed).unwrap()).unwrap();
+
+        let mut backend = MockSysupdateBackend {
+            tpm: Some(MockTpmCtlBackend::hardware_sha384()),
+            fail_pcrlock_update: true,
+            ..MockSysupdateBackend::default()
+        };
+        backend.security_state.min_release_seq = 10;
+        backend.status_resp.active_attempt = Some(ActiveBootAttempt {
+            attempt_id: 1,
+            qualified_id: "local:os-core-1.0.0.conf".to_owned(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(10),
+            uki_sha384: "a".repeat(96),
+            initrd_sha384: None,
+            started_at_sec: 1_700_000_000,
+            status: BootAttemptStatus::Good,
+            fallback_used: false,
+        });
+        backend.status_resp.entries.insert(
+            "local:os-core-1.0.0.conf".to_owned(),
+            BootEntryAttemptRecord {
+                qualified_id: "local:os-core-1.0.0.conf".to_owned(),
+                tries_left: 0,
+                tries_done: 0,
+                status: BootAttemptStatus::Good,
+                release_seq: Some(10),
+                last_attempt_id: 1,
+                last_blessed_attempt_id: Some(1),
+                updated_at_sec: 1_700_000_000,
+            },
+        );
+
+        // 1. Failing TPM_IOC_PCRLOCK_UPDATE MUST abort BEFORE writing loader.conf, BLS entry,
+        //    or registering boot tries!
+        let (_, fail_err, fail_code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                xfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_ne!(fail_code, 0);
+        assert!(fail_err.is_some());
+        assert_eq!(
+            parse_loader_conf(&fs::read_to_string(&loader_conf).unwrap())
+                .default
+                .as_deref(),
+            Some("os-core-1.0.0.conf"),
+            "loader.conf default MUST remain unchanged when pcrlock persist fails"
+        );
+        assert!(
+            !entries_dir.join("os-core-2.0.0.conf").exists(),
+            "new BLS entry MUST NOT be committed before pcrlock succeeds"
+        );
+        assert!(
+            backend.registered_tries.is_empty(),
+            "boot tries MUST NOT be registered before pcrlock succeeds"
+        );
+
+        // 2. Retry with working pcrlock -> stages v2 and commits loader.conf default = v2.
+        backend.fail_pcrlock_update = false;
+        let (_, ok_err, ok_code) = run_with(
+            "updatectl",
+            &s(&[
+                "update",
+                "--transfer-dir",
+                xfer.to_str().unwrap(),
+                "--pin",
+                pin_file.to_str().unwrap(),
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--now=1700000100",
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((ok_err, ok_code), (None, 0));
+        assert_eq!(
+            parse_loader_conf(&fs::read_to_string(&loader_conf).unwrap())
+                .default
+                .as_deref(),
+            Some("os-core-2.0.0.conf")
+        );
+        assert!(
+            backend
+                .tpm
+                .as_ref()
+                .unwrap()
+                .pcrlock_policies
+                .contains_key("local:os-core-2.0.0.conf")
+        );
+
+        // 3. Running `vacuum` right after staging (while active v1 is blessed Good, and staged
+        //    unblessed v2 remains in /boot/loader/entries/) MUST NOT pass `prune_others: true`!
+        let (v1_out, v1_err, v1_code) = run_with(
+            "updatectl",
+            &s(&[
+                "vacuum",
+                "--keep=0",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((v1_err, v1_code), (None, 0));
+        let v1_rep: Value = serde_json::from_str(&v1_out.unwrap()).unwrap();
+        assert_eq!(v1_rep["pcrlock_pruned"], json!([]));
+        let last_upd = backend.tpm.as_ref().unwrap().pcrlock_updates.last().unwrap();
+        assert!(
+            !last_upd.prune_others,
+            "vacuum MUST NOT prune pcrlock policies while staged unblessed entry remains!"
+        );
+        assert!(
+            backend
+                .tpm
+                .as_ref()
+                .unwrap()
+                .pcrlock_policies
+                .contains_key("local:os-core-2.0.0.conf"),
+            "staged v2 pcrlock policy MUST survive pre-reboot vacuum"
+        );
+
+        // 4. After rebooting and blessing v2 while retaining blessed fallback v1 in
+        //    /boot/loader/entries/, `vacuum` MUST STILL NOT pass `prune_others: true`!
+        backend.status_resp.active_attempt = Some(ActiveBootAttempt {
+            attempt_id: 2,
+            qualified_id: "local:os-core-2.0.0.conf".to_owned(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(20),
+            uki_sha384: "b".repeat(96),
+            initrd_sha384: None,
+            started_at_sec: 1_700_000_200,
+            status: BootAttemptStatus::Good,
+            fallback_used: false,
+        });
+        backend.status_resp.entries.insert(
+            "local:os-core-2.0.0.conf".to_owned(),
+            BootEntryAttemptRecord {
+                qualified_id: "local:os-core-2.0.0.conf".to_owned(),
+                tries_left: 0,
+                tries_done: 1,
+                status: BootAttemptStatus::Good,
+                release_seq: Some(20),
+                last_attempt_id: 2,
+                last_blessed_attempt_id: Some(2),
+                updated_at_sec: 1_700_000_200,
+            },
+        );
+        let (v2_out, v2_err, v2_code) = run_with(
+            "updatectl",
+            &s(&[
+                "vacuum",
+                "--keep=0",
+                "--esp-path",
+                esp.to_str().unwrap(),
+                "--machines-dir",
+                machines.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut backend,
+        );
+        assert_eq!((v2_err, v2_code), (None, 0));
+        let v2_rep: Value = serde_json::from_str(&v2_out.unwrap()).unwrap();
+        assert_eq!(v2_rep["retained_blessed_fallback"], "local:os-core-1.0.0.conf");
+        assert_eq!(v2_rep["pcrlock_pruned"], json!([]));
+        let last_upd2 = backend.tpm.as_ref().unwrap().pcrlock_updates.last().unwrap();
+        assert!(
+            !last_upd2.prune_others,
+            "vacuum MUST NOT prune pcrlock policies while a retained blessed fallback remains!"
+        );
+        assert!(
+            backend
+                .tpm
+                .as_ref()
+                .unwrap()
+                .pcrlock_policies
+                .contains_key("local:os-core-1.0.0.conf"),
+            "retained blessed fallback v1 pcrlock policy MUST survive vacuum"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

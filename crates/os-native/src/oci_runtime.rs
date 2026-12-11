@@ -3257,6 +3257,9 @@ async fn boot_oci_actor(
             ext: crate::ext_ctl::NativeExtController::default(),
             homed: crate::homed_ctl::NativeHomedController::default(),
             boot_ctl: crate::boot_ctl::NativeBootCtlController::new(spec.work_store_dir.clone()),
+            tpm_ctl: crate::tpm_ctl::NativeTpmCtlController::software_only(
+                spec.work_store_dir.clone(),
+            ),
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: true,
             boot_volatile_mode: false,
@@ -3369,6 +3372,7 @@ async fn strip_oci_dev_nodes<D: vfs::devfs::DeviceBackend>(
         "ext-ctl",
         "homed-ctl",
         "boot-ctl",
+        "tpm-ctl",
     ] {
         let _ = dev_fs.unlink(root_cred, &dev_root, drop_name).await;
     }
@@ -3671,6 +3675,7 @@ fn r2_m24_oci_dev_strips_control_nodes_and_mqueue() {
             "ext-ctl",
             "homed-ctl",
             "boot-ctl",
+            "tpm-ctl",
             "pts",
             "shm",
             "mqueue",

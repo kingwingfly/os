@@ -20,7 +20,9 @@ os-sha256 = { path = "../sha256" }
 os-posix = { path = "../posix" }
 os-core = { path = "../core" }
 os-userland = { path = "../userland" }
+os-varlink = { path = "../varlink" }
 pqc-auth = { path = "../pqc-auth", default-features = false }
+pqc-tunnel = { path = "../pqc-tunnel", default-features = false }
 serde_json.workspace = true
 serde.workspace = true
 futures = { version = "0.3", features = ["executor"] }

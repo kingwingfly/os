@@ -997,6 +997,37 @@ pub fn default_system_units() -> Vec<UnitSpec> {
                 ..Default::default()
             },
         },
+        UnitSpec {
+            version: UNIT_MANIFEST_VERSION,
+            name: "varlinkd.service".into(),
+            kind: UnitKind::Service,
+            description: "System Varlink IPC control-plane daemon (Phase 6 #137)".into(),
+            after: vec!["local-fs.target".into()],
+            wants: Vec::new(),
+            requires: vec!["local-fs.target".into()],
+            wanted_by: vec!["multi-user.target".into()],
+            failure_policy: FailurePolicy::Optional,
+            readiness: Readiness::NotifySocket,
+            ready_timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            stop_timeout_ms: DEFAULT_STOP_TIMEOUT_MS,
+            restart: RestartPolicy::OnFailure {
+                max_attempts: 5,
+                backoff_ms: 250,
+            },
+            exec_start: Some(vec!["/usr/bin/varlinkd".into()]),
+            exec_stop: None,
+            cwd: Some("/".into()),
+            environment: BTreeMap::new(),
+            load_credential_encrypted: Vec::new(),
+            mount: None,
+            enabled: true,
+            grant: CapabilityGrant {
+                mount_namespace: MountNsPolicy::System,
+                devices: Vec::new(),
+                cloud_scope: RemoteScope::default(),
+                ..Default::default()
+            },
+        },
     ]
 }
 
@@ -1301,5 +1332,32 @@ mod tests {
         let explicit = graph.start_plan_for("opt-disabled.service").unwrap();
         assert!(explicit.contains(&"opt-disabled.service".to_string()));
         assert!(explicit.contains(&"opt-helper.service".to_string()));
+    }
+
+    #[test]
+    fn varlinkd_service_is_registered_enabled_optional_with_zero_cloud_scope() {
+        let mut sys_graph = default_boot_graph(1000).unwrap();
+        let varlinkd = sys_graph
+            .unit("varlinkd.service")
+            .expect("varlinkd.service registered");
+        assert!(
+            varlinkd.enabled,
+            "varlinkd.service is enabled in Phase 6 Stage B now that /usr/bin/varlinkd is wired"
+        );
+        assert_eq!(varlinkd.failure_policy, FailurePolicy::Optional);
+        assert_eq!(varlinkd.readiness, Readiness::NotifySocket);
+        assert_eq!(
+            varlinkd.exec_start.as_deref(),
+            Some(&["/usr/bin/varlinkd".to_owned()][..])
+        );
+        assert!(varlinkd.grant.cloud_scope.is_empty());
+        assert!(varlinkd.grant.devices.is_empty());
+
+        let multi_plan = sys_graph.start_plan_for("multi-user.target").unwrap();
+        assert!(multi_plan.contains(&"varlinkd.service".to_string()));
+
+        sys_graph.set_unit_enabled("varlinkd.service", false).unwrap();
+        let multi_disabled = sys_graph.start_plan_for("multi-user.target").unwrap();
+        assert!(!multi_disabled.contains(&"varlinkd.service".to_string()));
     }
 }

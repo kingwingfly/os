@@ -34,6 +34,7 @@ pub mod repart;
 pub mod socket;
 pub mod sysroot;
 pub mod system;
+pub mod tpm_ctl;
 pub mod volume;
 pub mod ws_ctl;
 
