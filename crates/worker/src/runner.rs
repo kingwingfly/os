@@ -127,21 +127,85 @@ impl DurableObject for JobRunner {
             job: String,
             #[serde(default)]
             token: Option<String>,
+            #[serde(default)]
+            authority_do: Option<String>,
+            #[serde(default)]
+            sysroot_id: Option<String>,
+            #[serde(default)]
+            claim_generation: Option<u64>,
+            #[serde(default)]
+            internal_caller: Option<Value>,
         }
         let url = req.url()?;
-        let Ok(start) = req.json::<Start>().await else {
+        let Ok(raw_body) = req.text().await else {
+            return Response::error("Unknown runner request", 404);
+        };
+        let Ok(start) = serde_json::from_str::<Start>(&raw_body) else {
             return Response::error("Unknown runner request", 404);
         };
         if url.path() != "/start" || start.job.is_empty() {
             return Response::error("Unknown runner request", 404);
         }
+        let is_spawn = start.token.is_some();
+        let parsed_target = match validate_runner_authority_target(
+            start.authority_do.as_deref(),
+            start.sysroot_id.as_deref(),
+            start.claim_generation,
+            start.internal_caller.as_ref(),
+            is_spawn,
+        ) {
+            Ok(target) => target,
+            Err(msg) => return Response::error(msg, 403),
+        };
         let storage = self.state.storage();
         if let Some(token) = start.token {
             storage.put("token", &token).await?;
+            storage.put("authority_do", &parsed_target.do_name).await?;
+            if let Some(sec) = parsed_target.secondary {
+                storage.put("sysroot_id", &sec.sysroot_id).await?;
+                storage
+                    .put("claim_generation", &sec.claim_generation.to_string())
+                    .await?;
+                storage.put("internal_caller", &sec.internal_caller).await?;
+                storage.put("internal_ro", sec.read_only).await?;
+            } else {
+                let _ = storage.delete("sysroot_id").await;
+                let _ = storage.delete("claim_generation").await;
+                let _ = storage.delete("internal_caller").await;
+                let _ = storage.delete("internal_ro").await;
+            }
         } else if storage.get::<String>("token").await?.is_none() {
             // Woken with no token, and given none before: its job ended (a runner that finished
             // forgets it), or never reached it. There is nothing to do.
             return Response::ok("idle");
+        } else if start.authority_do.is_some()
+            || start.sysroot_id.is_some()
+            || start.claim_generation.is_some()
+            || start.internal_caller.is_some()
+        {
+            let bound_do = storage
+                .get::<String>("authority_do")
+                .await?
+                .unwrap_or_else(|| "filesystem".to_owned());
+            let bound_sr = storage.get::<String>("sysroot_id").await?;
+            let bound_cg = storage
+                .get::<String>("claim_generation")
+                .await?
+                .and_then(|s| s.parse::<u64>().ok());
+            if parsed_target.do_name != bound_do
+                || parsed_target
+                    .secondary
+                    .as_ref()
+                    .map(|s| s.sysroot_id.as_str())
+                    != bound_sr.as_deref()
+                || parsed_target
+                    .secondary
+                    .as_ref()
+                    .map(|s| s.claim_generation)
+                    != bound_cg
+            {
+                return Response::error("Mismatched runner authority target", 403);
+            }
         }
         storage.put("job", &start.job).await?;
         storage.set_alarm(1).await?;
@@ -219,10 +283,86 @@ impl JobRunner {
             .await?
             .ok_or_else(|| Error::RustError("the job was given no token".into()))
     }
+    async fn authority_stub_and_headers(&self, headers: &Headers) -> Result<Stub> {
+        let storage = self.state.storage();
+        let do_name = storage
+            .get::<String>("authority_do")
+            .await?
+            .unwrap_or_else(|| "filesystem".to_owned());
+        if do_name != "filesystem" {
+            let sr_id = storage
+                .get::<String>("sysroot_id")
+                .await?
+                .ok_or_else(|| Error::RustError("missing runner sysroot_id".into()))?;
+            let cg = storage
+                .get::<String>("claim_generation")
+                .await?
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| Error::RustError("missing runner claim_generation".into()))?;
+            let caller_raw = storage
+                .get::<String>("internal_caller")
+                .await?
+                .ok_or_else(|| Error::RustError("missing runner internal_caller".into()))?;
+            let caller_val = Value::String(caller_raw.clone());
+            let validated = validate_runner_authority_target(
+                Some(&do_name),
+                Some(&sr_id),
+                Some(cg),
+                Some(&caller_val),
+                true,
+            )
+            .map_err(|msg| Error::RustError(msg.to_owned()))?;
+            let sec = validated
+                .secondary
+                .ok_or_else(|| Error::RustError("invalid runner secondary target".into()))?;
+            let stored_ro = storage.get::<bool>("internal_ro").await?.unwrap_or(false);
+            let parsed_auth: crate::tenancy::AuthorizedSysroot =
+                serde_json::from_str(&sec.internal_caller)
+                    .map_err(|_| Error::RustError("invalid runner internal_caller".into()))?;
+            // R4 H1: Revalidate live org/sysroot IAM against primary before every secondary DO call
+            // so same-generation downgrade to `mount_ro` or member removal applies immediately.
+            let fresh = match crate::authorize_sysroot_job_edge(
+                &self.env,
+                &parsed_auth,
+                sec.claim_generation,
+                sec.read_only || stored_ro,
+            )
+            .await?
+            {
+                Ok(auth) => auth,
+                Err(resp) => {
+                    return Err(Error::RustError(format!(
+                        "secondary job authorization revoked (HTTP {})",
+                        resp.status_code()
+                    )));
+                }
+            };
+            if fresh.read_only && !stored_ro {
+                let _ = storage.put("internal_ro", true).await;
+            }
+            let fresh_raw = serde_json::to_string(&fresh)
+                .map_err(|e| Error::RustError(format!("encode runner internal_caller: {e}")))?;
+            headers.set(crate::tenancy::HDR_INTERNAL_SYSROOT, &sec.sysroot_id)?;
+            headers.set(
+                crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+                &sec.claim_generation.to_string(),
+            )?;
+            headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &fresh_raw)?;
+            headers.set(
+                crate::tenancy::HDR_INTERNAL_RO,
+                if fresh.read_only { "1" } else { "0" },
+            )?;
+        }
+        self.env
+            .durable_object("AUTHORITY")?
+            .id_from_name(&do_name)?
+            .get_stub()
+    }
     /// Ask the authority, as the job: its token goes with the request.
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
         let headers = Headers::new();
         headers.set("X-Process-Token", &self.token().await?)?;
+        let stub = self.authority_stub_and_headers(&headers).await?;
         let mut init = RequestInit::new();
         init.with_method(method);
         if let Some(body) = body {
@@ -230,11 +370,7 @@ impl JobRunner {
             init.with_body(Some(body.to_string().into()));
         }
         init.with_headers(headers);
-        let mut response = self
-            .env
-            .durable_object("AUTHORITY")?
-            .id_from_name("filesystem")?
-            .get_stub()?
+        let mut response = stub
             .fetch_with_request(Request::new_with_init(
                 &format!("https://authority{path}"),
                 &init,
@@ -303,15 +439,12 @@ impl JobRunner {
             headers.set("Content-Type", "application/json")?;
             // A batch says its length (sys.rs), as a browser's request does.
             headers.set("Content-Length", &body.len().to_string())?;
+            let stub = self.authority_stub_and_headers(&headers).await?;
             let mut init = RequestInit::new();
             init.with_method(Method::Post);
             init.with_headers(headers);
             init.with_body(Some(body.into()));
-            let mut response = self
-                .env
-                .durable_object("AUTHORITY")?
-                .id_from_name("filesystem")?
-                .get_stub()?
+            let mut response = stub
                 .fetch_with_request(Request::new_with_init("https://authority/api/sys", &init)?)
                 .await?;
             if response.status_code() != 200 {
@@ -1638,5 +1771,215 @@ impl JobRunner {
             self.update(lines, None).await?;
         }
         Ok(Step::Done)
+    }
+}
+
+struct SecondaryRunnerTarget {
+    sysroot_id: String,
+    claim_generation: u64,
+    internal_caller: String,
+    read_only: bool,
+}
+
+struct RunnerAuthorityTarget {
+    do_name: String,
+    secondary: Option<SecondaryRunnerTarget>,
+}
+
+/// Strictly validate `JobRunner` `/start` authority target so `authority_do` can only be
+/// `"filesystem"` or a canonical `"sysroot:sr:<org>:<ns>:<slug>"` matching `sysroot_id`,
+/// `claim_generation >= 1`, and (when `require_caller`) a verified `AuthorizedSysroot` envelope
+/// with `credential: None` (never carrying a user's process token).
+fn validate_runner_authority_target(
+    authority_do: Option<&str>,
+    sysroot_id: Option<&str>,
+    claim_generation: Option<u64>,
+    internal_caller: Option<&Value>,
+    require_caller: bool,
+) -> std::result::Result<RunnerAuthorityTarget, &'static str> {
+    let do_name = authority_do.map(str::trim).filter(|s| !s.is_empty());
+    match do_name {
+        None | Some("filesystem") => {
+            if sysroot_id.is_some() || claim_generation.is_some() || internal_caller.is_some() {
+                return Err("Primary runner target must not carry secondary claim fields");
+            }
+            Ok(RunnerAuthorityTarget {
+                do_name: "filesystem".to_owned(),
+                secondary: None,
+            })
+        }
+        Some(raw_do) => {
+            let sr_id = sysroot_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing sysroot_id for secondary runner target")?;
+            crate::cloudfs_claims::validate_explicit_sysroot(Some(sr_id))
+                .map_err(|_| "Invalid or retired sysroot_id for runner target")?;
+            let (_, _, _, canonical_do) = crate::cloudfs_claims::parse_claim_id(sr_id)
+                .map_err(|_| "Malformed sysroot_id for runner target")?;
+            if raw_do != canonical_do {
+                return Err("authority_do does not match canonical sysroot DO name");
+            }
+            let cg = claim_generation
+                .filter(|&g| g >= 1 && g <= i64::MAX as u64)
+                .ok_or("Invalid claim_generation for secondary runner target")?;
+            let caller_raw = match internal_caller {
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                Some(v @ Value::Object(_)) => Some(v.to_string()),
+                Some(_) => return Err("Invalid internal_caller type for secondary runner target"),
+                None if require_caller => {
+                    return Err("Missing internal_caller for secondary runner spawn");
+                }
+                None => None,
+            };
+            let (internal_caller, read_only) = if let Some(raw) = caller_raw {
+                let auth: crate::tenancy::AuthorizedSysroot = serde_json::from_str(&raw)
+                    .map_err(|_| "Malformed internal_caller for secondary runner target")?;
+                if auth.sysroot_id != sr_id
+                    || auth.do_name != canonical_do
+                    || auth.credential.is_some()
+                    || !crate::tenancy::valid_generation(&auth.generation)
+                {
+                    return Err("Rejected internal_caller for secondary runner target");
+                }
+                (raw, auth.read_only)
+            } else {
+                (String::new(), true)
+            };
+            Ok(RunnerAuthorityTarget {
+                do_name: canonical_do,
+                secondary: Some(SecondaryRunnerTarget {
+                    sysroot_id: sr_id.to_owned(),
+                    claim_generation: cg,
+                    internal_caller,
+                    read_only,
+                }),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn sample_caller(sr_id: &str, do_name: &str, with_cred: bool) -> Value {
+        json!({
+            "sysroot_id": sr_id,
+            "generation": "a".repeat(32),
+            "do_name": do_name,
+            "read_only": false,
+            "root_squashed": false,
+            "credential": if with_cred {
+                json!({
+                    "token": "tok",
+                    "ns": "session.k",
+                    "pid": 1,
+                    "uid": 1000,
+                    "gid": 1000,
+                    "groups": "[1000]",
+                    "umask": 18,
+                    "started": 1,
+                    "owner": "o",
+                    "expires": 9999999999u64
+                })
+            } else {
+                Value::Null
+            },
+            "uid": 1000,
+            "gid": 1000,
+            "groups": [1000],
+            "ns": "session.k"
+        })
+    }
+
+    #[test]
+    fn runner_authority_target_validates_primary_and_secondary_strictly() {
+        let primary = validate_runner_authority_target(None, None, None, None, true).unwrap();
+        assert_eq!(primary.do_name, "filesystem");
+        assert!(primary.secondary.is_none());
+
+        let sr = "sr:acme:prod:arch";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(sr);
+        let caller_obj = sample_caller(sr, &do_name, false);
+        let caller_str = Value::String(caller_obj.to_string());
+        let sec = validate_runner_authority_target(
+            Some(&do_name),
+            Some(sr),
+            Some(2),
+            Some(&caller_str),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sec.do_name, do_name);
+        assert_eq!(sec.secondary.as_ref().unwrap().claim_generation, 2);
+        // Object form also accepted.
+        assert!(
+            validate_runner_authority_target(
+                Some(&do_name),
+                Some(sr),
+                Some(2),
+                Some(&caller_obj),
+                true,
+            )
+            .is_ok()
+        );
+        // Wake without internal_caller allowed when require_caller=false.
+        assert!(
+            validate_runner_authority_target(Some(&do_name), Some(sr), Some(2), None, false)
+                .is_ok()
+        );
+        // Spoofed DO name rejected.
+        assert!(
+            validate_runner_authority_target(
+                Some("sysroot:sr:other:prod:arch"),
+                Some(sr),
+                Some(2),
+                Some(&caller_str),
+                true,
+            )
+            .is_err()
+        );
+        // Retired default sysroot rejected.
+        assert!(
+            validate_runner_authority_target(
+                Some(&os_cloud_iam::tenancy::cloudfs_do_name(
+                    abi::sysroot::DEFAULT_SYSROOT_ID
+                )),
+                Some(abi::sysroot::DEFAULT_SYSROOT_ID),
+                Some(1),
+                Some(&caller_str),
+                true,
+            )
+            .is_err()
+        );
+        // Embedded user credential in internal_caller rejected.
+        let with_cred = sample_caller(sr, &do_name, true);
+        assert!(
+            validate_runner_authority_target(
+                Some(&do_name),
+                Some(sr),
+                Some(2),
+                Some(&with_cred),
+                true,
+            )
+            .is_err()
+        );
+        // Zero claim_generation rejected.
+        assert!(
+            validate_runner_authority_target(
+                Some(&do_name),
+                Some(sr),
+                Some(0),
+                Some(&caller_str),
+                true,
+            )
+            .is_err()
+        );
+        // Partial primary + secondary fields rejected.
+        assert!(
+            validate_runner_authority_target(Some("filesystem"), Some(sr), None, None, true)
+                .is_err()
+        );
     }
 }

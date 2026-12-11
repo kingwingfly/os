@@ -122,6 +122,83 @@ pub struct CloudAccountSummary {
     #[serde(default)]
     pub registration_enabled: bool,
 }
+pub const MAX_CLOUD_API_PATH_BYTES: usize = 1024;
+pub const MAX_CLOUD_API_REQ_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_CLOUD_API_RESP_BODY_BYTES: usize = 512 * 1024;
+
+/// Returns true iff `method` is an exact uppercase HTTP verb permitted on `AccountPortalAction::CloudApi`.
+pub fn valid_cloud_api_method(method: &str) -> bool {
+    matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
+fn valid_portal_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 128
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn contains_encoded_traversal(pathname: &str) -> bool {
+    let bytes = pathname.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = [
+                bytes[i + 1].to_ascii_lowercase(),
+                bytes[i + 2].to_ascii_lowercase(),
+            ];
+            if matches!(&pair, b"2e" | b"2f" | b"5c" | b"00") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strictly allowlists same-origin control-plane paths reachable through `AccountPortalAction::CloudApi`:
+/// - `/api/cloud` or `/api/cloud/*`
+/// - `/api/volumes/members-keys` (with optional query)
+/// - `/api/volumes/<vol>/dek-requests` (`/<id>`, `/<id>/approve`, `/<id>/deny`, optional query)
+pub fn valid_cloud_api_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_CLOUD_API_PATH_BYTES || !path.starts_with('/') {
+        return false;
+    }
+    if path
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return false;
+    }
+    let pathname = path.split_once('?').map_or(path, |(p, _)| p);
+    if pathname.contains("..") || pathname.contains("//") || contains_encoded_traversal(pathname) {
+        return false;
+    }
+    if pathname == "/api/cloud" || pathname.starts_with("/api/cloud/") {
+        return pathname.split('/').skip(1).all(|seg| seg != "." && seg != "..");
+    }
+    if pathname == "/api/volumes/members-keys" {
+        return true;
+    }
+    if let Some(rest) = pathname.strip_prefix("/api/volumes/") {
+        let segs: Vec<&str> = rest.split('/').collect();
+        return match segs.as_slice() {
+            [vol, "dek-requests"] => valid_portal_path_segment(vol),
+            [vol, "dek-requests", req_id] => {
+                valid_portal_path_segment(vol) && valid_portal_path_segment(req_id)
+            }
+            [vol, "dek-requests", req_id, "approve" | "deny"] => {
+                valid_portal_path_segment(vol) && valid_portal_path_segment(req_id)
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -138,6 +215,18 @@ pub enum AccountPortalAction {
         scope: abi::auth_v2::RemoteScope,
     },
     CloudSignOut {},
+    CloudSudo {
+        password: String,
+    },
+    CloudApi {
+        request_id: u32,
+        method: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_uid: Option<u32>,
+    },
     SwitchLocalUser {},
     OpenMounts {
         #[serde(default)]
@@ -157,6 +246,29 @@ pub enum AccountPortalAction {
         kid: String,
         #[serde(default)]
         error: Option<String>,
+    },
+    GeneratePublisherKey {
+        org_slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        custody_mode: String,
+    },
+    RewrapPublisherKey {
+        org_slug: String,
+        publisher_key_id: String,
+    },
+    ApproveDekRequest {
+        volume_id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant: Option<String>,
+        requester_kem_kid_hex: String,
+        requester_kem_pk_b64: String,
+    },
+    RotateVolumeDek {
+        volume_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant: Option<String>,
     },
     VaultAction {
         op: String,
@@ -187,6 +299,11 @@ pub enum AccountPortalOutcome {
     ActionDone {
         #[serde(default)]
         notice: Option<String>,
+    },
+    CloudApiResult {
+        request_id: u32,
+        http_status: u16,
+        body_json: String,
     },
     SaKeyGenerated {
         key_request_id: String,
@@ -253,17 +370,21 @@ impl PortalRequest {
         }
     }
     pub fn is_mutating(&self) -> bool {
-        !matches!(
-            self,
+        match self {
             Self::Mounts {
-                action: MountConsentAction::Capabilities {}
-            } | Self::Account {
-                action: AccountPortalAction::Status {}
-                    | AccountPortalAction::FinalizeSaKey { .. }
-            } | Self::Desktop {
-                action: DesktopPortalAction::GetPreferences {}
+                action: MountConsentAction::Capabilities {},
             }
-        )
+            | Self::Account {
+                action: AccountPortalAction::Status {} | AccountPortalAction::FinalizeSaKey { .. },
+            }
+            | Self::Desktop {
+                action: DesktopPortalAction::GetPreferences {},
+            } => false,
+            Self::Account {
+                action: AccountPortalAction::CloudApi { method, .. },
+            } => !method.eq_ignore_ascii_case("GET"),
+            _ => true,
+        }
     }
 }
 #[allow(clippy::large_enum_variant)]

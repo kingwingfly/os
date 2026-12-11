@@ -442,6 +442,7 @@ impl Db {
     }
 
     pub fn revoke_job(&mut self, id: &str) {
+        let now = auth::now();
         for row in self.rows::<Credential>(
             &format!(
                 "SELECT {} FROM credentials WHERE ns = ? AND owner = ?",
@@ -450,6 +451,19 @@ impl Db {
             vec![text(JOBS), text(&job_owner(id))],
         ) {
             self.revoke_cloud_opens(&row.token);
+            let targets = crate::cloudfs_claims::list_cred_claims_for_ns(self, &row.token, JOBS);
+            for target in targets {
+                crate::cloudfs_claims::enqueue_fanout_revoke(
+                    self,
+                    &target.sysroot_id,
+                    &target.do_name,
+                    target.claim_generation,
+                    JOBS,
+                    &row.token,
+                    now,
+                );
+            }
+            crate::cloudfs_claims::delete_cred_claims_for_ns(self, &row.token, JOBS);
             self.clear_expiry("credential", &row.token);
         }
         self.run(
@@ -537,18 +551,25 @@ impl Db {
             }
             if let Some(ctrl_uid) = self.controller(&cred.owner())
                 && ctrl_uid != cred.uid
-                && !os_core::permissions::is_guest_id(ctrl_uid)
             {
-                let (_, ctrl) = self.user_by_id(ctrl_uid)?;
-                if ctrl.locked {
+                // Phase 2 (#133): cross-account sudo elevation to cloud UID 0 is retired; fail
+                // closed on any pre-upgrade credential whose non-root controller holds stored
+                // `uid == 0`.
+                if cred.uid == 0 {
                     return None;
+                }
+                if !os_core::permissions::is_guest_id(ctrl_uid) {
+                    let (_, ctrl) = self.user_by_id(ctrl_uid)?;
+                    if ctrl.locked {
+                        return None;
+                    }
                 }
             }
         }
         Some(cred)
     }
 
-    pub fn expire_credential(&mut self, hash: &str, now: u64) {
+    pub fn expire_credential(&mut self, hash: &str, now: u64) -> bool {
         let expired = self.rows::<Credential>(
             &format!(
                 "SELECT {} FROM credentials WHERE token = ? AND expires <= ?",
@@ -556,13 +577,16 @@ impl Db {
             ),
             vec![text(hash), int(now)],
         );
+        let any = !expired.is_empty();
         for row in expired {
             self.revoke(&row.ns, hash);
         }
         self.clear_expiry("credential", hash);
+        any
     }
 
     pub fn revoke(&mut self, ns: &str, hash: &str) {
+        let now = auth::now();
         let found = self.rows::<Credential>(
             &format!(
                 "DELETE FROM credentials WHERE token = ? AND ns = ? RETURNING {}",
@@ -572,6 +596,19 @@ impl Db {
         );
         for credential in found {
             self.revoke_cloud_opens(hash);
+            let targets = crate::cloudfs_claims::list_cred_claims_for_ns(self, hash, ns);
+            for target in targets {
+                crate::cloudfs_claims::enqueue_fanout_revoke(
+                    self,
+                    &target.sysroot_id,
+                    &target.do_name,
+                    target.claim_generation,
+                    ns,
+                    hash,
+                    now,
+                );
+            }
+            crate::cloudfs_claims::delete_cred_claims_for_ns(self, hash, ns);
             self.clear_expiry("credential", hash);
             self.close_exec_fds(&credential.image());
             let held = !self
@@ -784,9 +821,6 @@ pub async fn internal(
                     {
                         return None;
                     }
-                    let allow_other = scope.registry_pull
-                        && scope.registry_push
-                        && scope.registry_repos.is_empty();
                     let sa_p = cred.sa_principal();
                     let tg = crate::tenancy::authorize_tenant(
                         db,
@@ -796,7 +830,7 @@ pub async fn internal(
                         &mut scope,
                         cred.ns.strip_prefix("session."),
                         asked_tenant.as_deref(),
-                        allow_other,
+                        false,
                         crate::tenancy::TenantService::Registry,
                     )?;
                     if tg.force_ro {
@@ -877,6 +911,19 @@ pub async fn internal(
             })?
         }
         "/internal/service-auth/verify-volume" => {
+            let expected_uid = match parse_expected_uid_header(
+                req.headers().get(HDR_EXPECTED_UID)?.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err((status, code, msg)) => {
+                    return Ok(Some(Reply {
+                        status,
+                        body: json!({ "error": code, "message": msg }),
+                        cookie: None,
+                        commit: false,
+                    }));
+                }
+            };
             let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
             let instance = req.headers().get("X-OS-Instance")?;
             let asked_tenant = req.headers().get("X-OS-Tenant")?;
@@ -889,12 +936,31 @@ pub async fn internal(
                 .get("X-OS-Storage-Revalidate")?
                 .as_deref()
                 == Some("1");
+            let include_iam_kids = req
+                .headers()
+                .get("X-OS-Include-Iam-Kids")?
+                .as_deref()
+                == Some("1");
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
             let asked_volume_for_drain = asked_volume.clone();
+            let token_recheck = token.clone();
+            let instance_recheck = instance.clone();
+            let asked_tenant_recheck = asked_tenant.clone();
+            let asked_volume_recheck = asked_volume.clone();
+            let cookie_ns_recheck = cookie_ns.clone();
+            enum VerifyVolumeErr {
+                Forbidden,
+                SessionChanged,
+            }
             let outcome = transact(state, move |db| {
-                let resolved =
-                    resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
+                let Some(cred) = resolve_service_cred(db, &token, has_cookie, &cookie_ns) else {
+                    return (Err(VerifyVolumeErr::Forbidden), false);
+                };
+                if expected_uid.is_some_and(|exp| cred.uid != exp) {
+                    return (Err(VerifyVolumeErr::SessionChanged), false);
+                }
+                let resolved = (|| {
                         let mut scope = cred.scope()?;
                         if !scope.volumes
                             || cred.job().is_some()
@@ -904,7 +970,8 @@ pub async fn internal(
                         {
                             return None;
                         }
-                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let unrestricted_volume_scope =
+                            !scope.volumes_ro && scope.volume_ids.is_empty();
                         let sa_p = cred.sa_principal();
                         let tg = crate::tenancy::authorize_tenant(
                             db,
@@ -914,7 +981,7 @@ pub async fn internal(
                             &mut scope,
                             cred.ns.strip_prefix("session."),
                             asked_tenant.as_deref(),
-                            allow_other,
+                            false,
                             crate::tenancy::TenantService::Volume {
                                 volume_id: asked_volume.as_deref(),
                             },
@@ -922,7 +989,7 @@ pub async fn internal(
                         if tg.force_ro {
                             scope.volumes_ro = true;
                         }
-                        let tenant_admin = allow_other
+                        let tenant_admin = unrestricted_volume_scope
                             && !scope.sysroot_ro
                             && scope.namespace_id.is_none()
                             && scope.sysroot_id.is_none()
@@ -944,6 +1011,20 @@ pub async fn internal(
                             });
                         let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
                             crate::tenancy::resolve_caller_pqc_keys(db, &cred);
+                        let iam_allowed_kids = if include_iam_kids && tg.volume_write {
+                            asked_volume.as_deref().map(|vol| {
+                                crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol)
+                                    .map(|dir| {
+                                        dir.members
+                                            .into_iter()
+                                            .map(|m| m.kem_kid_hex)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        } else {
+                            None
+                        };
                         // Strictly allow `PublicUnencrypted` ONLY for registered immutable catalog
                         // sysroots (`cowfs`/`oci` catalog entries) — never arbitrary name prefixes.
                         let allow_public_unencrypted = tg.is_sysroot;
@@ -953,58 +1034,141 @@ pub async fn internal(
                             asked_volume.as_deref(),
                         )
                         .is_empty();
-                        let grant = crate::storage_do::Grant {
-                            tenant_admin,
-                            can_read: tg.volume_read,
-                            can_write: tg.volume_write,
-                            volume_generation: tg.volume_generation,
-                            fork_generation: None,
-                            fork_destination: None,
-                            tenant: tg.tenant,
-                            ns: cred.ns,
-                            owner: cred.token,
-                            scope,
-                            admin: tg.admin,
-                            kem_kid_hex,
-                            dsa_kid_hex,
-                            ml_dsa_87_pk_b64,
-                            caller_keys,
-                            allow_public_unencrypted,
+                        let grant = crate::storage_do::VerifiedVolumeGrant {
+                            grant: crate::storage_do::Grant {
+                                tenant_admin,
+                                can_read: tg.volume_read,
+                                can_write: tg.volume_write,
+                                volume_generation: tg.volume_generation,
+                                fork_generation: None,
+                                fork_destination: None,
+                                tenant: tg.tenant,
+                                ns: cred.ns,
+                                owner: cred.token,
+                                scope,
+                                admin: tg.admin,
+                                kem_kid_hex,
+                                dsa_kid_hex,
+                                ml_dsa_87_pk_b64,
+                                caller_keys,
+                                allow_public_unencrypted,
+                            },
+                            iam_allowed_kids,
                         };
                         Some((grant, has_pending))
-                    });
-                (resolved, false)
+                    })();
+                (resolved.ok_or(VerifyVolumeErr::Forbidden), false)
             })?;
             match outcome {
-                None => crate::api::errno_reply(&Errno::EACCES.into()),
-                Some((grant, false)) => Reply::ok(json!(grant)),
-                Some((_, true)) if no_drain => Reply {
+                Err(VerifyVolumeErr::Forbidden) => crate::api::errno_reply(&Errno::EACCES.into()),
+                Err(VerifyVolumeErr::SessionChanged) => Reply {
+                    status: 409,
+                    body: json!({
+                        "error": "cloud_session_changed",
+                        "message": "Signed-in cloud account changed",
+                    }),
+                    cookie: None,
+                    commit: false,
+                },
+                Ok((grant, false)) => Reply::ok(json!(grant)),
+                Ok((_, true)) if no_drain => Reply {
                     status: 503,
                     body: json!({ "drain_required": true }),
                     cookie: None,
                     commit: false,
                 },
-                Some((grant, true)) => {
+                Ok((grant, true)) => {
                     if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
                         env,
                         state,
-                        &grant.tenant,
+                        &grant.grant.tenant,
                         asked_volume_for_drain.as_deref(),
                     )
                     .await
                     {
                         worker::console_error!(
                             "verify-volume failed to drain pending revocations for tenant={}: {err}",
-                            grant.tenant
+                            grant.grant.tenant
                         );
                         crate::api::errno_reply(&Errno::EIO.into())
                     } else {
-                        Reply::ok(json!(grant))
+                        // Re-verify credential liveness, expected UID, and live tenant/IAM state
+                        // after the async revocation drain await.
+                        let expected_tenant = grant.grant.tenant.clone();
+                        let still_valid = transact(state, move |db| {
+                            let Some(cred) = resolve_service_cred(
+                                db,
+                                &token_recheck,
+                                has_cookie,
+                                &cookie_ns_recheck,
+                            ) else {
+                                return (Err(VerifyVolumeErr::Forbidden), false);
+                            };
+                            if expected_uid.is_some_and(|exp| cred.uid != exp) {
+                                return (Err(VerifyVolumeErr::SessionChanged), false);
+                            }
+                            let ok = (|| {
+                                let mut scope = cred.scope()?;
+                                if !scope.volumes
+                                    || cred.job().is_some()
+                                    || cred.instance_id().is_none()
+                                    || os_core::permissions::is_guest_id(cred.uid)
+                                    || cred.check_instance(instance_recheck.as_deref()).is_err()
+                                {
+                                    return None;
+                                }
+                                let sa_p = cred.sa_principal();
+                                let tg = crate::tenancy::authorize_tenant(
+                                    db,
+                                    cred.uid,
+                                    cred.is_node(),
+                                    sa_p.as_deref(),
+                                    &mut scope,
+                                    cred.ns.strip_prefix("session."),
+                                    asked_tenant_recheck.as_deref(),
+                                    false,
+                                    crate::tenancy::TenantService::Volume {
+                                        volume_id: asked_volume_recheck.as_deref(),
+                                    },
+                                )?;
+                                Some(tg.tenant == expected_tenant)
+                            })()
+                            .unwrap_or(false);
+                            (if ok { Ok(()) } else { Err(VerifyVolumeErr::Forbidden) }, false)
+                        })?;
+                        match still_valid {
+                            Ok(()) => Reply::ok(json!(grant)),
+                            Err(VerifyVolumeErr::Forbidden) => {
+                                crate::api::errno_reply(&Errno::EACCES.into())
+                            }
+                            Err(VerifyVolumeErr::SessionChanged) => Reply {
+                                status: 409,
+                                body: json!({
+                                    "error": "cloud_session_changed",
+                                    "message": "Signed-in cloud account changed",
+                                }),
+                                cookie: None,
+                                commit: false,
+                            },
+                        }
                     }
                 }
             }
         }
         "/internal/service-auth/volume-members-keys" => {
+            let expected_uid = match parse_expected_uid_header(
+                req.headers().get(HDR_EXPECTED_UID)?.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err((status, code, msg)) => {
+                    return Ok(Some(Reply {
+                        status,
+                        body: json!({ "error": code, "message": msg }),
+                        cookie: None,
+                        commit: false,
+                    }));
+                }
+            };
             let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
             let instance = req.headers().get("X-OS-Instance")?;
             let asked_tenant = req.headers().get("X-OS-Tenant")?;
@@ -1022,8 +1186,11 @@ pub async fn internal(
             }
             let vol_owned = vol_id.to_owned();
             let outcome = transact(state, move |db| {
-                let result =
-                    resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
+                let result = resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(
+                    |cred| {
+                        if expected_uid.is_some_and(|exp| cred.uid != exp) {
+                            return Some(Err(409u16));
+                        }
                         let mut scope = cred.scope()?;
                         if !scope.volumes
                             || cred.job().is_some()
@@ -1033,7 +1200,6 @@ pub async fn internal(
                         {
                             return None;
                         }
-                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
                         let sa_p = cred.sa_principal();
                         let tg = crate::tenancy::authorize_tenant(
                             db,
@@ -1043,7 +1209,7 @@ pub async fn internal(
                             &mut scope,
                             cred.ns.strip_prefix("session."),
                             asked_tenant.as_deref(),
-                            allow_other,
+                            false,
                             crate::tenancy::TenantService::Volume {
                                 volume_id: Some(&vol_owned),
                             },
@@ -1059,10 +1225,26 @@ pub async fn internal(
                         .is_empty();
                         let dir =
                             crate::tenancy::list_volume_member_keys(db, &tg.tenant, &vol_owned)?;
-                        Some((dir, has_pending))
-                    });
+                        Some(Ok((dir, has_pending)))
+                    },
+                );
                 (result, false)
             })?;
+            let outcome = match outcome {
+                Some(Err(409)) => {
+                    return Ok(Some(Reply {
+                        status: 409,
+                        body: json!({
+                            "error": "cloud_session_changed",
+                            "message": "Signed-in cloud account changed",
+                        }),
+                        cookie: None,
+                        commit: false,
+                    }));
+                }
+                Some(Ok(pair)) => Some(pair),
+                _ => None,
+            };
             match outcome {
                 None => crate::api::errno_reply(&Errno::EACCES.into()),
                 Some((dir, false)) => Reply::ok(json!(dir)),
@@ -1114,12 +1296,6 @@ pub async fn internal(
                     {
                         return None;
                     }
-                    let allow_other = scope.cluster_read
-                        && scope.cluster_write
-                        && scope.cluster_watch
-                        && scope.cluster_lease
-                        && scope.cluster_prefixes.is_empty()
-                        && scope.cluster_node_id.is_none();
                     let sa_p = cred.sa_principal();
                     let tg = crate::tenancy::authorize_tenant(
                         db,
@@ -1129,7 +1305,7 @@ pub async fn internal(
                         &mut scope,
                         cred.ns.strip_prefix("session."),
                         asked_tenant.as_deref(),
-                        allow_other,
+                        false,
                         crate::tenancy::TenantService::Cluster,
                     )?;
                     if tg.force_ro {
@@ -1211,12 +1387,6 @@ pub async fn internal(
                                 {
                                     return None;
                                 }
-                                let allow_other = scope.cluster_read
-                                    && scope.cluster_write
-                                    && scope.cluster_watch
-                                    && scope.cluster_lease
-                                    && scope.cluster_prefixes.is_empty()
-                                    && scope.cluster_node_id.is_none();
                                 let sa_p = cred.sa_principal();
                                 crate::tenancy::authorize_tenant(
                                     db,
@@ -1226,7 +1396,7 @@ pub async fn internal(
                                     &mut scope,
                                     cred.ns.strip_prefix("session."),
                                     Some(&item.tenant),
-                                    allow_other,
+                                    false,
                                     crate::tenancy::TenantService::Cluster,
                                 )?;
                                 scope.cluster_watch.then_some(())
@@ -1547,7 +1717,7 @@ pub async fn internal(
                 let placement = json!({
                     "kind": "browser",
                     "instance_id": asked.instance_id,
-                    "cgroup": asked.cgroup.unwrap_or_else(|| "/user".into()),
+                    "cgroup": asked.cgroup.as_deref().unwrap_or("/user"),
                     "scope": asked.scope,
                 });
                 db.run(
@@ -1594,7 +1764,14 @@ pub async fn internal(
                     "requested_expires must be in the future",
                 ))));
             }
-            transact(state, move |db| derive_service_cred_in_db(db, asked, now))?
+            let (reply, has_pending) = transact(state, move |db| {
+                let (reply, commit, enqueued) = derive_service_cred_in_db_with_sync(db, asked, now);
+                ((reply, enqueued), commit)
+            })?;
+            if has_pending {
+                let _ = drain_secondary_cred_fanout(env, state, None).await;
+            }
+            reply
         }
         "/internal/service-auth/renew" => {
             #[derive(Deserialize)]
@@ -1606,9 +1783,19 @@ pub async fn internal(
                 return Ok(Some(Reply::error("Invalid renew request", 400)));
             };
             let now = auth::now();
-            transact(state, move |db| {
-                renew_service_creds_in_db(db, &asked.ns, &asked.hashes, now)
-            })?
+            let (reply, has_pending) = transact(state, move |db| {
+                let (reply, commit) =
+                    renew_service_creds_in_db(db, &asked.ns, &asked.hashes, now);
+                // `Db::revoke` inside `renew_service_creds_in_db` already enqueues durable
+                // secondary DO revocations exclusively for credentials actually deleted (never for
+                // surviving nonrenewable service-account credentials).
+                let pending = commit && crate::cloudfs_claims::has_pending_fanout(db, None);
+                ((reply, pending), commit)
+            })?;
+            if has_pending {
+                let _ = drain_secondary_cred_fanout(env, state, None).await;
+            }
+            reply
         }
         "/internal/service-auth/mint-bootstrap" => {
             #[derive(Deserialize)]
@@ -1794,17 +1981,27 @@ pub async fn internal(
                 }
                 if let Some(cuid) = ctrl_uid
                     && cuid != row.uid
-                    && !os_core::permissions::is_guest_id(cuid)
                 {
-                    let ctrl_ok = db.user_by_id(cuid).is_some_and(|(_, c)| !c.locked);
-                    if !ctrl_ok {
+                    if row.uid == 0 {
                         return (
                             crate::api::errno_reply(&Error::because(
                                 Errno::EACCES,
-                                "issuing account is locked",
+                                "pre-upgrade root-elevated bootstrap token refused",
                             )),
                             true,
                         );
+                    }
+                    if !os_core::permissions::is_guest_id(cuid) {
+                        let ctrl_ok = db.user_by_id(cuid).is_some_and(|(_, c)| !c.locked);
+                        if !ctrl_ok {
+                            return (
+                                crate::api::errno_reply(&Error::because(
+                                    Errno::EACCES,
+                                    "issuing account is locked",
+                                )),
+                                true,
+                            );
+                        }
                     }
                 }
 
@@ -1888,26 +2085,32 @@ pub async fn internal(
             let Ok(asked) = req.json::<RevokeNodeAsked>().await else {
                 return Ok(Some(Reply::error("Invalid revoke-node request", 400)));
             };
-            transact(state, move |db| {
+            let (reply, revoked_targets) = transact(state, move |db| {
                 if !auth::signed_in(db, key.as_deref()) {
                     return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "authenticated cloud session required",
-                        )),
+                        (
+                            crate::api::errno_reply(&Error::because(
+                                Errno::EACCES,
+                                "authenticated cloud session required",
+                            )),
+                            false,
+                        ),
                         false,
                     );
                 }
                 let caller = match crate::sys::caller(db, key.as_deref(), None, false) {
                     Ok(c) => c,
-                    Err(e) => return (crate::api::errno_reply(&e), false),
+                    Err(e) => return ((crate::api::errno_reply(&e), false), false),
                 };
                 if os_core::permissions::is_guest_id(caller.id) {
                     return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "guest accounts cannot revoke nodes",
-                        )),
+                        (
+                            crate::api::errno_reply(&Error::because(
+                                Errno::EACCES,
+                                "guest accounts cannot revoke nodes",
+                            )),
+                            false,
+                        ),
                         false,
                     );
                 }
@@ -1917,7 +2120,10 @@ pub async fn internal(
                         .as_deref()
                         .is_some_and(|e| !abi::auth_v2::valid_id(e))
                 {
-                    return (crate::api::errno_reply(&Errno::EINVAL.into()), false);
+                    return (
+                        (crate::api::errno_reply(&Errno::EINVAL.into()), false),
+                        false,
+                    );
                 }
 
                 let rows = if let Some(ref enroll_id) = asked.enrollment_id {
@@ -1938,10 +2144,7 @@ pub async fn internal(
                 let mut namespaces: BTreeSet<String> = BTreeSet::new();
                 let mut clusters: BTreeSet<String> = BTreeSet::new();
                 for row in rows {
-                    if caller.id != 0
-                        && row.uid != caller.id
-                        && db.controller(&row.owner()) != Some(caller.id)
-                    {
+                    if !can_revoke_node_cred(db, caller.id, key.as_deref(), &row) {
                         continue;
                     }
                     if row.node_id().as_deref() != Some(asked.node_id.as_str()) {
@@ -1967,15 +2170,23 @@ pub async fn internal(
                         revoked += 1;
                     }
                 }
+                let has_pending = crate::cloudfs_claims::has_pending_fanout(db, None);
                 (
-                    Reply::ok(json!({
-                        "revoked": revoked,
-                        "namespaces": namespaces.into_iter().collect::<Vec<_>>(),
-                        "clusters": clusters.into_iter().collect::<Vec<_>>(),
-                    })),
+                    (
+                        Reply::ok(json!({
+                            "revoked": revoked,
+                            "namespaces": namespaces.into_iter().collect::<Vec<_>>(),
+                            "clusters": clusters.into_iter().collect::<Vec<_>>(),
+                        })),
+                        has_pending,
+                    ),
                     true,
                 )
-            })?
+            })?;
+            if revoked_targets {
+                let _ = drain_secondary_cred_fanout(env, state, None).await;
+            }
+            reply
         }
         "/internal/identity" => {
             #[derive(Deserialize)]
@@ -2007,7 +2218,7 @@ pub async fn internal(
             let Ok(asked) = req.json::<Asked>().await else {
                 return Ok(Some(Reply::error("Invalid revocation", 400)));
             };
-            transact(state, move |db| {
+            let (reply, revoked_targets) = transact(state, move |db| {
                 for hash in &asked.renew {
                     if let Some(cred) = db.credential_of(hash, &asked.ns)
                         && !cred.is_service_account()
@@ -2024,8 +2235,13 @@ pub async fn internal(
                 for hash in &asked.tokens {
                     db.revoke(&asked.ns, hash);
                 }
-                (Reply::ok(Value::Null), true)
-            })?
+                let has_pending = crate::cloudfs_claims::has_pending_fanout(db, None);
+                ((Reply::ok(Value::Null), has_pending), true)
+            })?;
+            if revoked_targets {
+                let _ = drain_secondary_cred_fanout(env, state, None).await;
+            }
+            reply
         }
         "/internal/tell" => {
             #[derive(Deserialize)]
@@ -2099,7 +2315,257 @@ pub(crate) fn clamp_derived_expires(
     Ok(expires)
 }
 
+/// Request header binding a mutation or authenticated read to an expected account UID (`B3`/`H11`).
+pub(crate) use crate::auth::HDR_EXPECTED_UID;
+
+/// Parse optional `X-OS-Expected-Uid` header: canonical base-10 `u32` (`"0"` or no leading zeros),
+/// rejecting present empty or malformed values with HTTP `400`.
+pub(crate) fn parse_expected_uid_header(
+    raw: Option<&str>,
+) -> std::result::Result<Option<u32>, (u16, &'static str, &'static str)> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    crate::auth::parse_canonical_uid(value).map(Some).ok_or((
+        400,
+        "invalid_expected_uid",
+        "Invalid X-OS-Expected-Uid header",
+    ))
+}
+
+/// Reject with HTTP `409 cloud_session_changed` when `expected` is `Some(uid)` and `uid != actual`.
+pub(crate) fn check_expected_uid_match(
+    expected: Option<u32>,
+    actual: u32,
+) -> std::result::Result<(), (u16, &'static str, &'static str)> {
+    if expected.is_some_and(|exp| exp != actual) {
+        return Err((
+            409,
+            "cloud_session_changed",
+            "Signed-in cloud account changed",
+        ));
+    }
+    Ok(())
+}
+
+async fn post_secondary_cred_sync(
+    env: &Env,
+    do_name: &str,
+    path: &str,
+    body: &Value,
+) -> std::result::Result<(), String> {
+    let ns = env
+        .durable_object("AUTHORITY")
+        .map_err(|e| format!("binding error: {e}"))?;
+    let id = ns
+        .id_from_name(do_name)
+        .map_err(|e| format!("id_from_name error: {e}"))?;
+    let stub = id
+        .get_stub()
+        .map_err(|e| format!("get_stub error: {e}"))?;
+    let headers = Headers::new();
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(|e| format!("header error: {e}"))?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body.to_string())));
+    let req = Request::new_with_init(&format!("https://authority{path}"), &init)
+        .map_err(|e| format!("request build error: {e}"))?;
+    let resp = stub
+        .fetch_with_request(req)
+        .await
+        .map_err(|e| format!("fetch error: {e}"))?;
+    let status = resp.status_code();
+    if !(200..300).contains(&status) {
+        return Err(format!("http {status}"));
+    }
+    Ok(())
+}
+
+/// Drain durable secondary DO credential fan-out rows from `cloudfs_cred_fanout_pending` in strict
+/// per-DO FIFO order (H12). Dequeues a row strictly on HTTP `2xx`; on any transport/setup/non-2xx
+/// failure increments `attempts`, stores `last_error`, arms the DO alarm retry, and stops draining
+/// that `do_name` so subsequent ops never reorder past a failed predecessor.
+///
+/// Returns `Ok(true)` if all inspected rows succeeded, `Ok(false)` if any row failed or remained.
+pub(crate) async fn drain_secondary_cred_fanout(
+    env: &Env,
+    state: &State,
+    sysroot_id: Option<&str>,
+) -> worker::Result<bool> {
+    const MAX_BATCH: usize = 64;
+    const FANOUT_LEASE_SECS: u64 = 30;
+    let lease_owner = auth::random_token();
+    let claim_now = auth::now();
+    let sr_owned = sysroot_id.map(str::to_owned);
+    let owner_claim = lease_owner.clone();
+    let (rows, has_any_pending) = transact(state, move |db| {
+        let claimed = crate::cloudfs_claims::claim_pending_fanout(
+            db,
+            sr_owned.as_deref(),
+            MAX_BATCH,
+            &owner_claim,
+            claim_now,
+            FANOUT_LEASE_SECS,
+        );
+        let commit = !claimed.is_empty();
+        let pending = commit || crate::cloudfs_claims::has_pending_fanout(db, sr_owned.as_deref());
+        ((claimed, pending), commit)
+    })?;
+    if rows.is_empty() {
+        if has_any_pending {
+            let _ = state.storage().set_alarm(5_000).await;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    let mut failed_dos: BTreeSet<String> = BTreeSet::new();
+    let mut all_ok = true;
+    for row in rows {
+        if failed_dos.contains(&row.do_name) {
+            all_ok = false;
+            continue;
+        }
+        let (path, body) = if row.op == "inherit" {
+            (
+                "/internal/fs/inherit-opens",
+                json!({
+                    "sysroot_id": row.sysroot_id,
+                    "ns": row.ns,
+                    "old_hash": row.old_hash,
+                    "new_hash": row.new_hash,
+                    "revoke_old": row.revoke_old != 0,
+                    "claim_generation": row.claim_generation,
+                    "event_seq": row.event_seq,
+                }),
+            )
+        } else {
+            (
+                "/internal/fs/revoke-token",
+                json!({
+                    "sysroot_id": row.sysroot_id,
+                    "hashes": [row.old_hash],
+                    "ns": row.ns,
+                    "claim_generation": row.claim_generation,
+                    "event_seq": row.event_seq,
+                }),
+            )
+        };
+        match post_secondary_cred_sync(env, &row.do_name, path, &body).await {
+            Ok(()) => {
+                let id = row.id;
+                transact(state, move |db| {
+                    crate::cloudfs_claims::complete_pending_fanout(db, id);
+                    ((), true)
+                })?;
+            }
+            Err(err) => {
+                worker::console_error!(
+                    "secondary cloudfs sync {path} -> {} (id={}, seq={}) failed: {err}",
+                    row.do_name,
+                    row.id,
+                    row.event_seq
+                );
+                let id = row.id;
+                let now = auth::now();
+                let owner_fail = lease_owner.clone();
+                let do_fail = row.do_name.clone();
+                transact(state, move |db| {
+                    crate::cloudfs_claims::record_fanout_failure(db, id, &err, now);
+                    crate::cloudfs_claims::release_fanout_lease(db, &owner_fail, Some(&do_fail));
+                    ((), true)
+                })?;
+                failed_dos.insert(row.do_name);
+                all_ok = false;
+            }
+        }
+    }
+    let sr_check = sysroot_id.map(str::to_owned);
+    let owner_release = lease_owner;
+    let more_remaining = transact(state, move |db| {
+        crate::cloudfs_claims::release_fanout_lease(db, &owner_release, None);
+        (
+            crate::cloudfs_claims::has_pending_fanout(db, sr_check.as_deref()),
+            true,
+        )
+    })?;
+    if !all_ok || more_remaining {
+        let _ = state.storage().set_alarm(5_000).await;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
 fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Reply, bool) {
+    let (reply, commit, _) = derive_service_cred_in_db_with_sync(db, asked, now);
+    (reply, commit)
+}
+
+fn derive_service_cred_in_db_with_sync(
+    db: &mut Db,
+    asked: DeriveAsked,
+    now: u64,
+) -> (Reply, bool, bool) {
+    let (reply, commit) = derive_service_cred_core(db, &asked, now);
+    if !commit {
+        return (reply, false, false);
+    }
+    let new_cloud = reply.body["cloud_access"].as_bool().unwrap_or(false);
+    let new_scope: RemoteScope =
+        serde_json::from_value(reply.body["scope"].clone()).unwrap_or_default();
+    let parent_targets =
+        crate::cloudfs_claims::list_cred_claims_for_ns(db, &asked.parent_hash, &asked.ns);
+    let mut enqueued = false;
+    for target in parent_targets {
+        if new_cloud && crate::cloudfs_claims::scope_allows_sysroot_id(&new_scope, &target.sysroot_id)
+        {
+            crate::cloudfs_claims::record_cred_claim_scoped(
+                db,
+                &asked.new_hash,
+                &target.sysroot_id,
+                &target.do_name,
+                target.claim_generation,
+                &asked.ns,
+            );
+            crate::cloudfs_claims::enqueue_fanout_inherit(
+                db,
+                &target.sysroot_id,
+                &target.do_name,
+                target.claim_generation,
+                &asked.ns,
+                &asked.parent_hash,
+                &asked.new_hash,
+                asked.revoke_parent,
+                now,
+            );
+            enqueued = true;
+        } else if asked.revoke_parent {
+            crate::cloudfs_claims::enqueue_fanout_revoke(
+                db,
+                &target.sysroot_id,
+                &target.do_name,
+                target.claim_generation,
+                &asked.ns,
+                &asked.parent_hash,
+                now,
+            );
+            enqueued = true;
+        }
+    }
+    if asked.revoke_parent {
+        // Tracking rows for `asked.ns` have already been enqueued above (`inherit` with
+        // `revoke_old = true`, or `revoke` for attenuated-out sysroots), so clear them before
+        // `db.revoke` to avoid duplicate outbox rows.
+        crate::cloudfs_claims::delete_cred_claims_for_ns(db, &asked.parent_hash, &asked.ns);
+        db.revoke(&asked.ns, &asked.parent_hash);
+    }
+    (reply, true, enqueued)
+}
+
+fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Reply, bool) {
     if asked.requested_expires.is_some_and(|exp| exp <= now) {
         return (
             crate::api::errno_reply(&Error::because(
@@ -2213,14 +2679,14 @@ fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Repl
             "node_id": parent.node_id(),
             "cluster": parent.cluster(),
             "enrollment_id": parent.enrollment_id(),
-            "cgroup": asked.cgroup.unwrap_or_else(|| "/services/kubelet".into()),
+            "cgroup": asked.cgroup.as_deref().unwrap_or("/services/kubelet"),
             "scope": new_scope,
         })
     } else {
         json!({
             "kind": "browser",
             "instance_id": asked.instance_id,
-            "cgroup": asked.cgroup.unwrap_or_else(|| "/user".into()),
+            "cgroup": asked.cgroup.as_deref().unwrap_or("/user"),
             "scope": new_scope,
         })
     };
@@ -2249,9 +2715,6 @@ fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Repl
     db.set_expiry("credential", &asked.new_hash, expires);
     if new_cloud {
         db.inherit_cloud_opens(&asked.ns, &asked.parent_hash, &asked.new_hash);
-    }
-    if asked.revoke_parent {
-        db.revoke(&asked.ns, &asked.parent_hash);
     }
     let groups_vec: Vec<u32> = parent.identity().groups.into_iter().collect();
     (
@@ -2381,8 +2844,6 @@ pub(crate) fn verify_registry_basic_db(
         if !scope.registry_pull && !scope.registry_push {
             return Reply::error("denied", 403);
         }
-        let allow_other =
-            scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
         let Some(tg) = crate::tenancy::authorize_tenant(
             db,
             u.id,
@@ -2391,7 +2852,7 @@ pub(crate) fn verify_registry_basic_db(
             &mut scope,
             None,
             asked_tenant,
-            allow_other,
+            false,
             crate::tenancy::TenantService::Registry,
         ) else {
             return Reply::error("denied", 403);
@@ -2441,8 +2902,6 @@ pub(crate) fn verify_registry_basic_db(
         if !scope.registry_pull && !scope.registry_push {
             return Reply::error("denied", 403);
         }
-        let allow_other =
-            scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
         let Some(tg) = crate::tenancy::authorize_tenant(
             db,
             cred.uid,
@@ -2451,7 +2910,7 @@ pub(crate) fn verify_registry_basic_db(
             &mut scope,
             None,
             asked_tenant,
-            allow_other,
+            false,
             crate::tenancy::TenantService::Registry,
         ) else {
             return Reply::error("denied", 403);
@@ -2510,8 +2969,6 @@ pub(crate) fn verify_registry_bearer_db(
             let Ok(mut scope) = serde_json::from_str::<RemoteScope>(&pat.scope_json) else {
                 return Reply::error("unauthorized", 401);
             };
-            let allow_other =
-                scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
             let Some(tg) = crate::tenancy::authorize_tenant(
                 db,
                 u.id,
@@ -2520,7 +2977,7 @@ pub(crate) fn verify_registry_bearer_db(
                 &mut scope,
                 None,
                 Some(tenant),
-                allow_other,
+                false,
                 crate::tenancy::TenantService::Registry,
             ) else {
                 return Reply::error("denied", 403);
@@ -2578,8 +3035,6 @@ pub(crate) fn verify_registry_bearer_db(
             let Some(mut scope) = cred.scope() else {
                 return Reply::error("unauthorized", 401);
             };
-            let allow_other =
-                scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
             let sa_p = cred.sa_principal();
             let Some(tg) = crate::tenancy::authorize_tenant(
                 db,
@@ -2589,7 +3044,7 @@ pub(crate) fn verify_registry_bearer_db(
                 &mut scope,
                 cred.ns.strip_prefix("session."),
                 Some(tenant),
-                allow_other,
+                false,
                 crate::tenancy::TenantService::Registry,
             ) else {
                 return Reply::error("denied", 403);
@@ -2633,11 +3088,53 @@ pub(crate) fn verify_registry_bearer_db(
     }
 }
 
+/// Phase 2 (#133): authorize `revoke-node` strictly for the credential owner, its controller, or
+/// an explicit org `cluster.admin` IAM grant (honoring the org's SSO/session policy) when the node
+/// credential is scoped to an org. No implicit `uid == 0` cross-user bypass.
+fn can_revoke_node_cred(
+    db: &Db,
+    caller_uid: u32,
+    session_key: Option<&str>,
+    row: &Credential,
+) -> bool {
+    if row.uid == caller_uid || db.controller(&row.owner()) == Some(caller_uid) {
+        return true;
+    }
+    if let Some(org_id) = row.scope().and_then(|s| s.org_id)
+        && let Some(slug) = org_id.strip_prefix("org:")
+    {
+        if !crate::identity::org_login_allowed(
+            db,
+            &org_id,
+            slug,
+            caller_uid,
+            None,
+            false,
+            session_key,
+        ) {
+            return false;
+        }
+        return crate::iam::check_tenant_permission(
+            db,
+            &org_id,
+            slug,
+            &org_id,
+            Some("org"),
+            None,
+            caller_uid,
+            None,
+            "cluster.admin",
+        )
+        .allowed;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn cred_with_scope(scope: RemoteScope, cloud_access: u8, started: u64) -> Credential {
+    pub(super) fn cred_with_scope(scope: RemoteScope, cloud_access: u8, started: u64) -> Credential {
         Credential {
             token: "hash-1".into(),
             ns: "guest.abc".into(),
@@ -3228,5 +3725,296 @@ mod persisted_tests {
             .status,
             401
         );
+    }
+
+    #[test]
+    fn revoke_node_blocks_uid0_cross_user_without_explicit_org_iam() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:acme', 'acme', 'Acme', 100)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 1001, 'owner', 100)",
+            vec![],
+        );
+        // Personal node credential owned by alice (no org scope).
+        let mut personal_cred = super::tests::cred_with_scope(RemoteScope::full(), 0, 100);
+        personal_cred.uid = 1001;
+        assert!(can_revoke_node_cred(&db, 1001, None, &personal_cred));
+        assert!(!can_revoke_node_cred(&db, 0, None, &personal_cred));
+
+        // Org-scoped node credential owned by alice: root is denied without org membership/IAM.
+        let mut org_scope = RemoteScope::full();
+        org_scope.org_id = Some("org:acme".into());
+        let mut org_cred = super::tests::cred_with_scope(org_scope, 0, 100);
+        org_cred.uid = 1001;
+        assert!(!can_revoke_node_cred(&db, 0, None, &org_cred));
+
+        // Granting explicit org admin role to root allows revoking the org-scoped node (not personal!).
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 0, 'admin', 100)",
+            vec![],
+        );
+        assert!(can_revoke_node_cred(&db, 0, None, &org_cred));
+        assert!(!can_revoke_node_cred(&db, 0, None, &personal_cred));
+
+        // Org SSO policy: delegated `cluster.admin` revoke MUST honor `org_security_policies.sso_only`!
+        crate::test_sql::user(&mut db, 1002, "bob_admin");
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 1002, 'admin', 100)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_security_policies(org_id, disable_sa_key_creation, sso_only, updated_at) \
+             VALUES('org:acme', 0, 1, 100)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, enabled, created_by, created_at) \
+             VALUES('idp-1', 'org:acme', 'okta', 'Okta', 'https://idp.example', 'cid', 'aud', 1, 1001, 100)",
+            vec![],
+        );
+        // Non-SSO session (or no session key) is denied delegated `cluster.admin` revoke.
+        assert!(!can_revoke_node_cred(&db, 1002, None, &org_cred));
+        assert!(!can_revoke_node_cred(
+            &db,
+            1002,
+            Some("sess-pw"),
+            &org_cred
+        ));
+        // Owner can still revoke their own node credential.
+        assert!(can_revoke_node_cred(
+            &db,
+            1001,
+            Some("sess-pw"),
+            &org_cred
+        ));
+        // Verified OIDC SSO session for the org IS permitted delegated `cluster.admin` revoke.
+        db.run(
+            "INSERT INTO session_auth_meta(session_key, auth_method, provider, org_id, created_at) \
+             VALUES('sess-oidc', 'oidc', 'idp-1', 'org:acme', 100)",
+            vec![],
+        );
+        assert!(can_revoke_node_cred(
+            &db,
+            1002,
+            Some("sess-oidc"),
+            &org_cred
+        ));
+    }
+
+    #[test]
+    fn rejects_pre_upgrade_sudo_credential_with_non_root_controller_and_uid_zero() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        let now = auth::now();
+        let exp = now + 3600;
+        let placement = json!({
+            "kind": "browser",
+            "instance_id": "inst-1",
+            "cgroup": "/user",
+            "scope": RemoteScope::full(),
+        })
+        .to_string();
+
+        // Pre-upgrade sudo credential: non-root controller 1001, stored uid == 0 (both unlocked).
+        db.set_controller("inst:inst-1:sudo", 1001);
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('tok-sudo-legacy', 'session.a', 0, 0, 0, '[0]', 18, ?, 'inst:inst-1:sudo', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        assert!(
+            db.credential_of("tok-sudo-legacy", "session.a").is_none(),
+            "pre-upgrade non-root-controlled uid 0 credential must be rejected"
+        );
+
+        // Native root credential (controller == 0, uid == 0) remains valid.
+        db.set_controller("inst:inst-1:root", 0);
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('tok-native-root', 'session.r', 0, 0, 0, '[0]', 18, ?, 'inst:inst-1:root', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        assert_eq!(
+            db.credential_of("tok-native-root", "session.r")
+                .map(|c| c.uid),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn derive_service_cred_plans_secondary_cloudfs_inherit_and_revoke_sync() {
+        let mut db = Db::test_authority();
+        crate::cloudfs_claims::ensure_schema(&mut db);
+        crate::test_sql::user(&mut db, 1001, "alice");
+        let now = auth::now();
+        let exp = now + 3600;
+        let placement = json!({
+            "kind": "browser",
+            "instance_id": "inst-1",
+            "cgroup": "/user",
+            "scope": RemoteScope::full(),
+        })
+        .to_string();
+        let sr1 = "sr:acme:prod:one";
+        let sr2 = "sr:acme:prod:two";
+        let do1 = os_cloud_iam::tenancy::cloudfs_do_name(sr1);
+        let do2 = os_cloud_iam::tenancy::cloudfs_do_name(sr2);
+
+        db.set_controller("inst:inst-1:p1", 1001);
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('h-parent', 'session.s', 0, 1001, 1001, '[1001]', 18, ?, 'inst:inst-1:p1', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        crate::cloudfs_claims::record_cred_claim(&mut db, "h-parent", sr1, &do1);
+        crate::cloudfs_claims::record_cred_claim(&mut db, "h-parent", sr2, &do2);
+
+        // Narrowing `sysroot_id` to `sr1` with `revoke_parent: true`: `sr1` inherits + revokes old,
+        // while `sr2` is revoke-only!
+        let mut narrowed = RemoteScope::full();
+        narrowed.sysroot_id = Some(sr1.into());
+        let (reply, commit, sync) = derive_service_cred_in_db_with_sync(
+            &mut db,
+            DeriveAsked {
+                ns: "session.s".into(),
+                instance_id: "inst-1".into(),
+                parent_hash: "h-parent".into(),
+                new_hash: "h-child".into(),
+                scope: narrowed,
+                cloud_access: true,
+                umask: None,
+                cgroup: None,
+                revoke_parent: true,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert!(commit && reply.status == 200);
+        assert!(sync, "expected secondary outbox rows enqueued");
+        let queued = crate::cloudfs_claims::list_pending_fanout(&db, None, 16);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].sysroot_id, sr1);
+        assert_eq!(queued[0].op, "inherit");
+        assert_eq!(queued[0].old_hash, "h-parent");
+        assert_eq!(queued[0].new_hash, "h-child");
+        assert_eq!(queued[0].revoke_old, 1);
+        assert_eq!(queued[1].sysroot_id, sr2);
+        assert_eq!(queued[1].op, "revoke");
+        assert_eq!(queued[1].old_hash, "h-parent");
+        assert!(crate::cloudfs_claims::has_pending_fanout_for_token(
+            &db, sr1, "h-child"
+        ));
+        for row in &queued {
+            crate::cloudfs_claims::complete_pending_fanout(&mut db, row.id);
+        }
+        assert!(!crate::cloudfs_claims::has_pending_fanout(&db, None));
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-parent").is_empty());
+        assert_eq!(
+            crate::cloudfs_claims::list_cred_claims(&db, "h-child")
+                .iter()
+                .map(|t| t.sysroot_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![sr1]
+        );
+
+        // Attenuating `cloud_access: false` with `revoke_parent: true`: `sr1` is revoke-only!
+        let (reply2, commit2, sync2) = derive_service_cred_in_db_with_sync(
+            &mut db,
+            DeriveAsked {
+                ns: "session.s".into(),
+                instance_id: "inst-1".into(),
+                parent_hash: "h-child".into(),
+                new_hash: "h-att".into(),
+                scope: RemoteScope::default(),
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: true,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert!(commit2 && reply2.status == 200);
+        assert!(sync2, "expected revoke-only outbox row enqueued");
+        let queued2 = crate::cloudfs_claims::list_pending_fanout(&db, None, 16);
+        assert_eq!(queued2.len(), 1);
+        assert_eq!(queued2[0].sysroot_id, sr1);
+        assert_eq!(queued2[0].op, "revoke");
+        assert_eq!(queued2[0].old_hash, "h-child");
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-child").is_empty());
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-att").is_empty());
+        // Simulating failed delivery retains the row and increments attempts.
+        crate::cloudfs_claims::record_fanout_failure(&mut db, queued2[0].id, "http 503", now);
+        let after_fail = crate::cloudfs_claims::list_pending_fanout(&db, Some(sr1), 16);
+        assert_eq!(after_fail.len(), 1);
+        assert_eq!(after_fail[0].attempts, 1);
+        crate::cloudfs_claims::complete_pending_fanout(&mut db, queued2[0].id);
+        assert!(!crate::cloudfs_claims::has_pending_fanout(&db, None));
+    }
+
+    #[test]
+    fn db_revoke_atomically_enqueues_durable_secondary_fanout_scoped_to_namespace() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        let exp = now + 3600;
+        let sr = "sr:acme:prod:shared";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(sr);
+        let placement = json!({
+            "kind": "instance",
+            "instance_id": "inst-2",
+            "scope": RemoteScope::full(),
+            "max_expires": exp,
+        })
+        .to_string();
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('h-live', 'session.a', 0, 1001, 1001, '[1001]', 18, ?, 'inst:inst-2:p1', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        crate::cloudfs_claims::record_cred_claim_scoped(
+            &mut db,
+            "h-live",
+            sr,
+            &do_name,
+            3,
+            "session.a",
+        );
+
+        // Wrong namespace delete matches 0 rows -> zero outbox rows and tracking preserved.
+        db.revoke("session.other", "h-live");
+        assert!(!crate::cloudfs_claims::has_pending_fanout(&db, None));
+        assert_eq!(crate::cloudfs_claims::list_cred_claims(&db, "h-live").len(), 1);
+
+        // Matching namespace delete (like `Db::delete_sessions` / IAM policy revoke) atomically
+        // enqueues generation-bound revoke row and clears tracking.
+        db.revoke("session.a", "h-live");
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-live").is_empty());
+        let pending = crate::cloudfs_claims::list_pending_fanout(&db, Some(sr), 16);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].op, "revoke");
+        assert_eq!(pending[0].old_hash, "h-live");
+        assert_eq!(pending[0].ns, "session.a");
+        assert_eq!(pending[0].claim_generation, 3);
+    }
+
+    #[test]
+    fn expected_uid_header_parser_and_matcher_enforce_canonical_u32() {
+        assert_eq!(parse_expected_uid_header(None), Ok(None));
+        assert_eq!(parse_expected_uid_header(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_expected_uid_header(Some("1001")), Ok(Some(1001)));
+        for bad in ["", " ", "01", "-1", "+1", "1001 ", "abc", "4294967296"] {
+            assert_eq!(parse_expected_uid_header(Some(bad)).unwrap_err().0, 400);
+        }
+        assert_eq!(check_expected_uid_match(None, 1001), Ok(()));
+        assert_eq!(check_expected_uid_match(Some(1001), 1001), Ok(()));
+        let err = check_expected_uid_match(Some(1001), 1002).unwrap_err();
+        assert_eq!(err.0, 409);
+        assert_eq!(err.1, "cloud_session_changed");
     }
 }

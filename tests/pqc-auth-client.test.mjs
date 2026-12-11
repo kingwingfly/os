@@ -42,6 +42,11 @@ import {
   ROTATE_PAYLOAD_BOUND_PREFIX,
   pqcGenerateSaKeypair,
   pqcSignSaJwt,
+  pqcGeneratePublisherKey,
+  pqcRewrapPublisherKey,
+  pqcVerifyPublisherKeyWrap,
+  pqcApproveDekRequest,
+  pqcRotateVolumeDek,
   restoreVaultOnReload,
   setStrictVolatileMode,
   isStrictVolatileMode,
@@ -6205,5 +6210,277 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
     URL.revokeObjectURL = origRevokeObjectURL;
     globalThis.open = origOpen;
   }
+});
+
+test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client.js', async () => {
+  const calls = [];
+  const mockPort = {
+    async request(type, args) {
+      calls.push({ type, args });
+      return { workerAck: true, type, args };
+    },
+  };
+
+  // Wrapped publisher key requires kernelPort (never runs with user seeds on main thread).
+  await assert.rejects(
+    () => pqcGeneratePublisherKey({ publisherKeyId: 'pk:1', ownerId: 'org:acme', custodyMode: 'wrapped' }),
+    /kernelPort is required/,
+  );
+  await assert.rejects(
+    () => pqcRewrapPublisherKey({ orgSlug: 'acme', publisherKeyId: 'pk:1' }),
+    /kernelPort is required/,
+  );
+  await assert.rejects(
+    () => pqcApproveDekRequest({ volumeId: 'v1', requestId: 'dr-1' }),
+    /kernelPort is required/,
+  );
+  await assert.rejects(
+    () => pqcRotateVolumeDek({ volumeId: 'v1' }),
+    /kernelPort is required/,
+  );
+
+  // Offline CI mode allows direct wasmModule fallback when no kernelPort is attached.
+  const offlineFallback = await pqcGeneratePublisherKey(
+    { custodyMode: 'offline_ci' },
+    {
+      wasmModule: {
+        wasm_generate_publisher_key_offline: () => JSON.stringify({
+          ml_dsa_87_pk_b64: 'pk',
+          dsa_kid_hex: 'a'.repeat(96),
+          slh_dsa_sha2_256s_pk_b64: 'slh',
+          slh_kid_hex: 'b'.repeat(96),
+          wraps: [],
+          offline_bundle_b64: 'seed',
+        }),
+      },
+    },
+  );
+  assert.equal(offlineFallback.offline_bundle_b64, 'seed');
+
+  // With kernelPort attached, all 4 Phase 2 RPCs forward ONLY strict non-authoritative IDs
+  // (never page-supplied wraps, recipients, ownerId, keyVersion, or requester KEM public keys).
+  await pqcGeneratePublisherKey(
+    { orgSlug: 'acme', slug: 'release', publisherKeyId: 'pk:acme:release', ownerId: 'org:acme', keyVersion: 1, custodyMode: 'wrapped', recipients: [{ kem_pk_b64: 'ek' }] },
+    { kernelPort: mockPort },
+  );
+  await pqcRewrapPublisherKey(
+    { orgSlug: 'acme', publisherKeyId: 'pk:1', forceFreshKeys: true },
+    { kernelPort: mockPort },
+  );
+  await pqcApproveDekRequest(
+    { tenant: 'org-acme', volumeId: 'v1', requestId: 'dr-1', expectedRequesterKemKidHex: 'c'.repeat(96) },
+    { kernelPort: mockPort },
+  );
+  await pqcRotateVolumeDek(
+    { tenant: 'org-acme', volumeId: 'v1' },
+    { kernelPort: mockPort },
+  );
+  assert.deepEqual(
+    calls.map(c => c.type),
+    [
+      'vault_generate_publisher_key',
+      'vault_rewrap_publisher_key',
+      'vault_approve_dek_request',
+      'vault_rotate_volume_dek',
+    ],
+  );
+  assert.deepEqual(calls[0].args, { orgSlug: 'acme', slug: 'release', publisherKeyId: 'pk:acme:release', custodyMode: 'wrapped' });
+  assert.deepEqual(calls[1].args, { orgSlug: 'acme', publisherKeyId: 'pk:1', forceFreshKeys: true });
+  assert.deepEqual(calls[2].args, { tenant: 'org-acme', volumeId: 'v1', requestId: 'dr-1', expectedRequesterKemKidHex: 'c'.repeat(96) });
+  assert.deepEqual(calls[3].args, { tenant: 'org-acme', volumeId: 'v1' });
+
+  // H14: pqcSubmitRotationHandoffs submits publisher_key_rewraps even when volume handoffs is [].
+  const postedRecovery = [];
+  const pubRecoveryRes = await pqcSubmitRotationHandoffs([], {
+    origin: 'https://os.test',
+    priorKeyVersion: 1,
+    publisherKeyRewraps: [
+      { owner_id: 'org:acme', publisher_key_id: 'pk:acme:release', key_version: 1, new_key_version: 2, wraps: [{ version: 1 }] },
+    ],
+    fetchFn: async (url, init) => {
+      postedRecovery.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true, mode: 'apply', publisher_keys_rewrapped: 1, prior_key_retained: false, skipped_handoffs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(pubRecoveryRes.ok, true);
+  assert.equal(pubRecoveryRes.publisher_keys_rewrapped, 1);
+  assert.equal(postedRecovery.length, 1);
+  assert.deepEqual(postedRecovery[0].body.handoffs, []);
+  assert.equal(postedRecovery[0].body.prior_key_version, 1);
+  assert.equal(postedRecovery[0].body.publisher_key_rewraps.length, 1);
+
+  // H14: Publisher-only inventory triggers locked-vault guard during pqcRotateIdentity preflight,
+  // AND explicit `volumeHandoffs: []` still prepares `publisher_key_rewraps` when vault is unlocked!
+  const mockPubKeyItem = { id: 'pk:acme:release', owner_id: 'org:acme', key_version: 1 };
+  const mkRotFetch = (onRotate = () => {}) => async (url, init) => {
+    const u = new URL(String(url));
+    if (u.pathname === '/api/cloud-auth/status') {
+      return new Response(JSON.stringify({
+        signed_in: true, cloud_user: 'alice', user_id: 'u_alice_h14', key_version: 1,
+        recovery_salt_b64: encodeBase64Url(new Uint8Array(16).fill(7)),
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.pathname === '/api/cloud-auth/rotation-volumes') {
+      return new Response(JSON.stringify({
+        ok: true,
+        volumes: [],
+        publisher_keys: [mockPubKeyItem],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.pathname === '/api/cloud-auth/challenge') {
+      onRotate('challenge');
+      return new Response(JSON.stringify({ error: 'stop-after-preflight' }), {
+        status: 418, headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'unexpected ' + u.pathname }), {
+      status: 404, headers: { 'content-type': 'application/json' },
+    });
+  };
+  let sawChallenge = false;
+  const lockedPort = {
+    request: async type => {
+      if (type === 'vault_status') return { unlocked: false };
+      throw new Error('unexpected rpc ' + type);
+    },
+  };
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { sawChallenge = true; }),
+      kernelPort: lockedPort,
+    }),
+    err => err?.code === 'vault_locked' && /publisher key/.test(err.message),
+  );
+  assert.equal(sawChallenge, false, 'H14: locked vault with publisher keys must abort before consuming reauth challenge');
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { sawChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+    }),
+    err => err?.code === 'vault_locked' && /publisher key/.test(err.message),
+  );
+  assert.equal(sawChallenge, false, 'H14: explicit volumeHandoffs must NOT bypass publisher-key locked-vault guard');
+
+  // H9: Explicit empty or partial `options.publisherKeyRewraps` (even alongside explicit
+  // `options.volumeHandoffs: []`) MUST validate against authoritative `/api/cloud-auth/rotation-volumes`
+  // `publisher_keys` inventory and reject before consuming a reauth challenge!
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { sawChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+      publisherKeyRewraps: [],
+    }),
+    err => err?.code === 'incomplete_publisher_key_rewraps' && /pk:acme:release/.test(err.message),
+  );
+  assert.equal(sawChallenge, false, 'H9: empty caller publisherKeyRewraps must fail before challenge');
+
+  // Wrong key_version on caller-provided publisherKeyRewraps is rejected too.
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { sawChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+      publisherKeyRewraps: [
+        { owner_id: 'org:acme', publisher_key_id: 'pk:acme:release', key_version: 9, new_key_version: 10, wraps: [{ version: 1 }] },
+      ],
+    }),
+    err => err?.code === 'incomplete_publisher_key_rewraps',
+  );
+  assert.equal(sawChallenge, false, 'H9: mismatched key_version must fail before challenge');
+
+  // Complete matching caller-provided publisherKeyRewraps passes preflight and reaches challenge!
+  let reachedChallenge = false;
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { reachedChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+      publisherKeyRewraps: [
+        { owner_id: 'org:acme', publisher_key_id: 'pk:acme:release', key_version: 1, new_key_version: 2, wraps: [{ version: 1 }] },
+      ],
+    }),
+    /stop-after-preflight/,
+  );
+  assert.equal(reachedChallenge, true, 'H9: complete publisherKeyRewraps passes preflight');
+
+  // H9: Omitted `handoffResp.publisher_key_rewraps` from Worker MUST NEVER coerce to `[]`
+  // when active wrapped publisher keys require rewrap, and MUST discard staged rotation!
+  let discardedStage = null;
+  const omittedPubPort = {
+    request: async (type, args) => {
+      if (type === 'vault_status') return { unlocked: true };
+      if (type === 'vault_prepare_rotation') {
+        return {
+          stageId: 'st-h9-omit',
+          epoch: 1,
+          rotated: { ml_kem_1024_pk_b64: 'AAAA', ml_dsa_87_pk_b64: 'BBBB', pw_wrapped_keys: {}, recovery_wrapped_keys: {} },
+        };
+      }
+      if (type === 'vault_prepare_volume_handoffs') {
+        return { workerAck: true, volume_handoffs: [] }; // intentionally omits publisher_key_rewraps!
+      }
+      if (type === 'vault_discard_staged') {
+        discardedStage = args.stageId;
+        return { ok: true };
+      }
+      throw new Error('unexpected rpc ' + type);
+    },
+  };
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: async url => {
+        const u = new URL(String(url));
+        if (u.pathname === '/api/cloud-auth/status') {
+          return new Response(JSON.stringify({
+            signed_in: true, cloud_user: 'alice', user_id: 'u_alice_h14', key_version: 1,
+            recovery_salt_b64: encodeBase64Url(new Uint8Array(16).fill(7)),
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/api/cloud-auth/rotation-volumes') {
+          return new Response(JSON.stringify({ ok: true, volumes: [], publisher_keys: [mockPubKeyItem] }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.pathname === '/api/cloud-auth/challenge') {
+          return new Response(JSON.stringify({ challenge_id: 'ch-1', nonce_b64: 'AAAA', kdf: { m_kib: 65536, t: 3, p: 1 } }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'unexpected ' + u.pathname }), { status: 500 });
+      },
+      kernelPort: omittedPubPort,
+      wasmModule: {},
+    }),
+    err => err?.code === 'incomplete_publisher_key_rewraps' && /omitted publisher_key_rewraps/.test(err.message),
+  );
+  assert.equal(discardedStage, 'st-h9-omit', 'H9: omitted Worker publisher_key_rewraps must discard staged rotation');
+
+  // Verify wrapper decodes base64url VK bytes before invoking WASM export.
+  let seenVkLen = 0;
+  const ok = await pqcVerifyPublisherKeyWrap(
+    { version: 1 },
+    encodeBase64Url(new Uint8Array([9, 8, 7])),
+    {
+      wasmModule: {
+        wasm_verify_publisher_key_wrap: (_json, vk) => {
+          seenVkLen = vk.byteLength;
+          return true;
+        },
+      },
+    },
+  );
+  assert.equal(ok, true);
+  assert.equal(seenVkLen, 3);
 });
 

@@ -421,18 +421,28 @@ pub fn page_put(
             }});
             const [opened] = (await openRes.json()).results;
             if (opened.err) return {{ ok: false, errno: opened.err.errno, detail: opened.err.detail }};
-            const {{ fd, chunk_size: chunk = 8 * 1024 * 1024 }} = opened.ok;
+            const {{ fd, remote_fd, fd_epoch, remote_fd_epoch, sysroot_id, claim_generation, chunk_size: chunk = 8 * 1024 * 1024 }} = opened.ok;
+            const wireFd = remote_fd ?? fd;
+            const wireEpoch = remote_fd_epoch ?? fd_epoch;
+            const pwHeaders = {{ 'Content-Type': 'application/octet-stream' }};
+            if (wireEpoch) pwHeaders['X-Fd-Epoch'] = wireEpoch;
+            if (sysroot_id && claim_generation) {{
+                pwHeaders['X-OS-Sysroot'] = String(sysroot_id);
+                pwHeaders['X-OS-Sysroot-Generation'] = String(claim_generation);
+            }}
+            const closeHeaders = {{ 'Content-Type': 'application/json' }};
+            if (fd_epoch) closeHeaders['X-Fd-Epoch'] = fd_epoch;
             for (let idx = 0; idx * chunk < bytes.length; idx++) {{
                 const slice = bytes.subarray(idx * chunk, (idx + 1) * chunk);
-                const pw = await fetch(`/api/pwrite?fd=${{fd}}&index=${{idx}}`, {{
+                const pw = await fetch(`/api/pwrite?fd=${{wireFd}}&index=${{idx}}`, {{
                     method: 'PUT',
-                    headers: {{ 'Content-Type': 'application/octet-stream' }},
+                    headers: pwHeaders,
                     body: slice,
                 }});
                 if (!pw.ok) {{
                     await fetch('/api/sys', {{
                         method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json' }},
+                        headers: closeHeaders,
                         body: JSON.stringify({{ calls: [{{ close: {{ fd }} }}], sudo: {sudo} }}),
                     }});
                     return {{ ok: false, status: pw.status, detail: await pw.text() }};
@@ -440,7 +450,7 @@ pub fn page_put(
             }}
             const closeRes = await fetch('/api/sys', {{
                 method: 'POST',
-                headers: {{ 'Content-Type': 'application/json' }},
+                headers: closeHeaders,
                 body: JSON.stringify({{ calls: [{{ close: {{ fd }} }}], sudo: {sudo} }}),
             }});
             const [closed] = (await closeRes.json()).results;
@@ -894,6 +904,511 @@ pub fn api_login_root(
     root_password: &str,
 ) -> Result<HttpResponse> {
     api_login_root_in_dir(client, bootstrap_secret, root_password, None)
+}
+
+/// Phase 2 (`#133`): self step-up PQC reauthentication (`POST /api/cloud-auth/sudo`).
+/// Sets the authenticated caller's own `sessions.sudo_until` (never escalates to `uid == 0`).
+pub fn api_pqc_sudo(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+) -> Result<HttpResponse> {
+    let origin = client.origin();
+    let ch_resp = client.post_json(
+        "/api/cloud-auth/challenge",
+        &[("Origin", &origin)],
+        &json!({
+            "username": username,
+            "purpose": "reauth",
+            "action": "sudo",
+        }),
+    )?;
+    if !ch_resp.ok() {
+        return Ok(ch_resp);
+    }
+    let ch: Value = ch_resp.json()?;
+    let user_id = ch["user_id"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("sudo challenge missing user_id: {ch}")))?;
+    let challenge_id = ch["challenge_id"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("sudo challenge missing challenge_id: {ch}")))?;
+    let nonce_b64 = ch["nonce_b64"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("sudo challenge missing nonce_b64: {ch}")))?;
+    let kdf: pqc_auth::KdfParams = serde_json::from_value(ch["kdf"].clone())
+        .map_err(|e| CdpError::Message(format!("sudo challenge invalid kdf: {e} ({ch})")))?;
+    let nonce = URL_SAFE_NO_PAD
+        .decode(nonce_b64)
+        .map_err(|e| CdpError::Message(format!("sudo challenge invalid nonce_b64: {e}")))?;
+    let keys = pqc_auth::derive_password_keys(password, user_id, &kdf)
+        .map_err(|e| CdpError::Message(format!("pqc_auth derive_password_keys failed: {e}")))?;
+    let empty_sha384: [u8; 48] = Sha384::digest(b"").into();
+    let sig = pqc_auth::sign_reauth_challenge(
+        &keys.auth_sign_seed,
+        &origin,
+        user_id,
+        "sudo",
+        challenge_id,
+        &nonce,
+        &empty_sha384,
+    )
+    .map_err(|e| CdpError::Message(format!("pqc_auth sign_reauth_challenge failed: {e}")))?;
+    client.post_json(
+        "/api/cloud-auth/sudo",
+        &[("Origin", &origin)],
+        &json!({
+            "challenge_id": challenge_id,
+            "signature_b64": URL_SAFE_NO_PAD.encode(&sig),
+        }),
+    )
+}
+
+/// Phase 2 (`#133`) explicit named `cloudfs` RWX Filestore/NFS claim metadata.
+#[derive(Clone, Debug)]
+pub struct NamedCloudfsClaim {
+    pub org_slug: String,
+    pub ns_slug: String,
+    pub slug: String,
+    pub sysroot_id: String,
+    pub generation: u64,
+}
+
+impl NamedCloudfsClaim {
+    pub fn gen_string(&self) -> String {
+        self.generation.to_string()
+    }
+}
+
+/// Return the signed-in caller's personal workspace slug (`personal-<uid>`).
+pub fn api_personal_org_slug(client: &mut HttpClient) -> Result<String> {
+    let resp = client.get("/api/cloud/context", &[])?;
+    if !resp.ok() {
+        return Err(CdpError::Message(format!(
+            "GET /api/cloud/context failed HTTP {}: {}",
+            resp.status(),
+            resp.text()
+        )));
+    }
+    let body: Value = resp.json()?;
+    if let Some(slug) = body["orgs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["is_personal"] == true || o["slug"].as_str().is_some_and(|s| s.starts_with("personal-")))
+        .and_then(|o| o["slug"].as_str())
+    {
+        return Ok(slug.to_owned());
+    }
+    if let Some(org_id) = body["personal_org_id"]
+        .as_str()
+        .or_else(|| body["org_id"].as_str())
+        .and_then(|s| s.strip_prefix("org:"))
+    {
+        return Ok(org_id.to_owned());
+    }
+    Err(CdpError::Message(format!(
+        "personal workspace missing from /api/cloud/context: {body}"
+    )))
+}
+
+/// Create an explicit named `cloudfs` claim inside `(org_slug, ns_slug)`.
+pub fn api_create_cloudfs_claim(
+    client: &mut HttpClient,
+    org_slug: &str,
+    ns_slug: &str,
+    slug: &str,
+) -> Result<NamedCloudfsClaim> {
+    let origin = client.origin();
+    let resp = client.post_json(
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/{ns_slug}/sysroots"),
+        &[("Origin", &origin)],
+        &json!({ "slug": slug, "backing": "cloudfs" }),
+    )?;
+    if !resp.ok() {
+        return Err(CdpError::Message(format!(
+            "create cloudfs claim {org_slug}/{ns_slug}/{slug} failed HTTP {}: {}",
+            resp.status(),
+            resp.text()
+        )));
+    }
+    let body: Value = resp.json()?;
+    let sr = &body["sysroot"];
+    let sysroot_id = sr["id"]
+        .as_str()
+        .unwrap_or(&format!("sr:{org_slug}:{ns_slug}:{slug}"))
+        .to_owned();
+    let generation = sr["claim_generation"].as_u64().unwrap_or(1).max(1);
+    Ok(NamedCloudfsClaim {
+        org_slug: org_slug.to_owned(),
+        ns_slug: ns_slug.to_owned(),
+        slug: slug.to_owned(),
+        sysroot_id,
+        generation,
+    })
+}
+
+/// Create an explicit named `cloudfs` claim in the caller's personal workspace (`personal-<uid>/default`).
+pub fn api_create_personal_cloudfs_claim(
+    client: &mut HttpClient,
+    slug: &str,
+) -> Result<NamedCloudfsClaim> {
+    let org_slug = api_personal_org_slug(client)?;
+    api_create_cloudfs_claim(client, &org_slug, "default", slug)
+}
+
+/// Delete a named `cloudfs` claim (retiring its monotonic `generation` row).
+pub fn api_delete_cloudfs_claim(client: &mut HttpClient, claim: &NamedCloudfsClaim) -> Result<()> {
+    let origin = client.origin();
+    let resp = client.request(
+        "DELETE",
+        &format!(
+            "/api/cloud/orgs/{}/namespaces/{}/sysroots/{}",
+            claim.org_slug, claim.ns_slug, claim.slug
+        ),
+        &[("Origin", &origin)],
+        None,
+    )?;
+    if !resp.ok() && resp.status() != 404 {
+        return Err(CdpError::Message(format!(
+            "delete cloudfs claim {} failed HTTP {}: {}",
+            claim.sysroot_id,
+            resp.status(),
+            resp.text()
+        )));
+    }
+    Ok(())
+}
+
+/// Attach an explicit named `cloudfs` claim via `sudo sysrootctl attach` (`/dev/cloud-ctl` is `0600 root:root`).
+pub fn attach_cloudfs_claim(
+    page: &Page<'_>,
+    claim: &NamedCloudfsClaim,
+    mountpoint: Option<&str>,
+) -> Result<String> {
+    let gen_str = claim.gen_string();
+    let mut argv = vec![
+        "sysrootctl",
+        "attach",
+        claim.org_slug.as_str(),
+        claim.ns_slug.as_str(),
+        claim.slug.as_str(),
+        "--generation",
+        gen_str.as_str(),
+        "--json",
+    ];
+    if let Some(mp) = mountpoint {
+        argv.push("--mountpoint");
+        argv.push(mp);
+    }
+    let out = exec_cmd_ok(
+        page,
+        &argv,
+        ExecOpts {
+            sudo: true,
+            ..ExecOpts::default()
+        },
+    )?;
+    let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| {
+        CdpError::Message(format!("parse sysrootctl attach json: {e} ({})", out.stdout))
+    })?;
+    Ok(parsed["mountpoint"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            mountpoint.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "/mnt/sysroots/{}/{}/{}",
+                    claim.org_slug, claim.ns_slug, claim.slug
+                )
+            })
+        }))
+}
+
+fn claim_rand_hex_32() -> Result<String> {
+    let b = pqc_auth::UserSecretBundle::generate()
+        .map_err(|e| CdpError::Message(format!("csprng failed: {e}")))?;
+    let mut out = String::with_capacity(64);
+    for byte in &b.ml_dsa_87_seed {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+/// Execute `/api/fs` operations against a named `cloudfs` secondary DO using a disposable
+/// `ServiceAuth v2` instance/credential for the currently signed-in `HttpClient`.
+pub fn with_cloudfs_claim_session<T>(
+    client: &mut HttpClient,
+    claim: &NamedCloudfsClaim,
+    f: impl FnOnce(&mut HttpClient, &str, &str, &Value, &Value) -> Result<T>,
+) -> Result<T> {
+    let origin = client.origin();
+    let inst_id = format!("inst-claim-{}", unique_suffix());
+    let proof = claim_rand_hex_32()?;
+    let att = client.post_json(
+        "/api/service-auth",
+        &[("Origin", &origin)],
+        &json!({
+            "attach_instance": {
+                "instance": { "instance": inst_id, "host": "e2e-claim-helper" },
+                "host_proof": proof,
+            }
+        }),
+    )?;
+    if !att.ok() {
+        return Err(CdpError::Message(format!(
+            "attach_instance failed HTTP {}: {}",
+            att.status(),
+            att.text()
+        )));
+    }
+    let mint = client.post_json(
+        "/api/service-auth",
+        &[("Origin", &origin)],
+        &json!({
+            "mint_service_cred": {
+                "instance_id": inst_id,
+                "host_proof": proof,
+                "scope": { "cloud_fs": true, "devices": [], "containers": false, "relay": false },
+                "cloud_access": true,
+                "umask": 0o022,
+            }
+        }),
+    )?;
+    if !mint.ok() {
+        let _ = client.post_json(
+            "/api/service-auth",
+            &[("Origin", &origin)],
+            &json!({ "detach_instance": { "instance_id": inst_id, "host_proof": proof } }),
+        );
+        return Err(CdpError::Message(format!(
+            "mint_service_cred failed HTTP {}: {}",
+            mint.status(),
+            mint.text()
+        )));
+    }
+    let token = mint.json()?["cred"]["token"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message("mint_service_cred missing token".into()))?
+        .to_owned();
+    let gen_str = claim.gen_string();
+    let conn = client.post_json(
+        "/api/fs",
+        &[
+            ("Origin", &origin),
+            ("X-OS-Instance", &inst_id),
+            ("X-OS-Sysroot", &claim.sysroot_id),
+            ("X-OS-Sysroot-Generation", &gen_str),
+        ],
+        &json!({ "version": 2, "credential": token, "session": Value::Null, "call": "connect" }),
+    )?;
+    let res = if !conn.ok() {
+        Err(CdpError::Message(format!(
+            "/api/fs connect on {}@gen={} failed HTTP {}: {}",
+            claim.sysroot_id,
+            claim.generation,
+            conn.status(),
+            conn.text()
+        )))
+    } else {
+        let cbody: Value = conn.json()?;
+        let session = cbody["session"].clone();
+        let root = cbody["root"].clone();
+        let out = f(client, &inst_id, &token, &session, &root);
+        let _ = client.post_json(
+            "/api/fs",
+            &[
+                ("Origin", &origin),
+                ("X-OS-Instance", &inst_id),
+                ("X-OS-Sysroot", &claim.sysroot_id),
+                ("X-OS-Sysroot-Generation", &gen_str),
+            ],
+            &json!({ "version": 2, "credential": token, "session": session, "call": "disconnect" }),
+        );
+        out
+    };
+    let _ = client.post_json(
+        "/api/service-auth",
+        &[("Origin", &origin)],
+        &json!({ "detach_instance": { "instance_id": inst_id, "host_proof": proof } }),
+    );
+    res
+}
+
+/// Create parent directories recursively and write a file inside a named `cloudfs` secondary DO.
+pub fn api_cloudfs_put(
+    client: &mut HttpClient,
+    claim: &NamedCloudfsClaim,
+    path: &str,
+    data: &[u8],
+    mode: u32,
+) -> Result<()> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(CdpError::Message("api_cloudfs_put: empty path".into()));
+    }
+    let origin = client.origin();
+    let gen_str = claim.gen_string();
+    with_cloudfs_claim_session(client, claim, |c, inst_id, token, session, root| {
+        let rpc = |c: &mut HttpClient, call: Value| -> Result<Value> {
+            let r = c.post_json(
+                "/api/fs",
+                &[
+                    ("Origin", &origin),
+                    ("X-OS-Instance", inst_id),
+                    ("X-OS-Sysroot", &claim.sysroot_id),
+                    ("X-OS-Sysroot-Generation", &gen_str),
+                ],
+                &json!({ "version": 2, "credential": token, "session": session, "call": call }),
+            )?;
+            let v: Value = r.json().unwrap_or(Value::Null);
+            if !r.ok() {
+                return Err(CdpError::Message(format!(
+                    "/api/fs failed HTTP {}: {v}",
+                    r.status()
+                )));
+            }
+            Ok(v)
+        };
+        let mut dir = root.clone();
+        for &seg in &parts[..parts.len() - 1] {
+            let looked = c.post_json(
+                "/api/fs",
+                &[
+                    ("Origin", &origin),
+                    ("X-OS-Instance", inst_id),
+                    ("X-OS-Sysroot", &claim.sysroot_id),
+                    ("X-OS-Sysroot-Generation", &gen_str),
+                ],
+                &json!({
+                    "version": 2, "credential": token, "session": session,
+                    "call": { "lookup": { "dir": dir, "name": seg } }
+                }),
+            )?;
+            let lv: Value = looked.json().unwrap_or(Value::Null);
+            if looked.ok() && lv.get("handle").is_some() {
+                dir = lv["handle"].clone();
+            } else {
+                let mk = rpc(
+                    c,
+                    json!({ "mkdir": { "dir": dir, "name": seg, "mode": 0o755, "umask": 0 } }),
+                )?;
+                dir = mk["handle"].clone();
+            }
+        }
+        let leaf = parts[parts.len() - 1];
+        let created = rpc(
+            c,
+            json!({
+                "create": {
+                    "ticket": format!("put-{}", unique_suffix()),
+                    "dir": dir,
+                    "name": leaf,
+                    "mode": mode,
+                    "umask": 0,
+                    "options": {
+                        "read": false, "write": true, "append": false,
+                        "append_implies_write": false, "truncate": true,
+                        "create": true, "create_new": false, "exec": false, "path": false,
+                    }
+                }
+            }),
+        )?;
+        let open_ref = created[1].clone();
+        if !data.is_empty() {
+            let hdr = json!({
+                "version": 2,
+                "credential": token,
+                "pid": 1,
+                "session": session,
+                "open": open_ref,
+                "operation": { "write": { "at": { "offset": 0 }, "length": data.len() } },
+            })
+            .to_string();
+            let wr = c.post_bytes(
+                "/api/fs/data",
+                &[
+                    ("Origin", &origin),
+                    ("X-OS-Instance", inst_id),
+                    ("X-OS-Sysroot", &claim.sysroot_id),
+                    ("X-OS-Sysroot-Generation", &gen_str),
+                    ("X-OS-Filesystem", &hdr),
+                ],
+                data,
+            )?;
+            if !wr.ok() {
+                let _ = rpc(c, json!({ "release": { "open": open_ref } }));
+                return Err(CdpError::Message(format!(
+                    "/api/fs/data write failed HTTP {}: {}",
+                    wr.status(),
+                    wr.text()
+                )));
+            }
+        }
+        let _ = rpc(c, json!({ "release": { "open": open_ref } }))?;
+        Ok(())
+    })
+}
+
+/// Create a directory path recursively inside a named `cloudfs` secondary DO.
+pub fn api_cloudfs_mkdirp(
+    client: &mut HttpClient,
+    claim: &NamedCloudfsClaim,
+    path: &str,
+    mode: u32,
+) -> Result<()> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let origin = client.origin();
+    let gen_str = claim.gen_string();
+    with_cloudfs_claim_session(client, claim, |c, inst_id, token, session, root| {
+        let mut dir = root.clone();
+        for &seg in &parts {
+            let looked = c.post_json(
+                "/api/fs",
+                &[
+                    ("Origin", &origin),
+                    ("X-OS-Instance", inst_id),
+                    ("X-OS-Sysroot", &claim.sysroot_id),
+                    ("X-OS-Sysroot-Generation", &gen_str),
+                ],
+                &json!({
+                    "version": 2, "credential": token, "session": session,
+                    "call": { "lookup": { "dir": dir, "name": seg } }
+                }),
+            )?;
+            let lv: Value = looked.json().unwrap_or(Value::Null);
+            if looked.ok() && lv.get("handle").is_some() {
+                dir = lv["handle"].clone();
+            } else {
+                let mk = c.post_json(
+                    "/api/fs",
+                    &[
+                        ("Origin", &origin),
+                        ("X-OS-Instance", inst_id),
+                        ("X-OS-Sysroot", &claim.sysroot_id),
+                        ("X-OS-Sysroot-Generation", &gen_str),
+                    ],
+                    &json!({
+                        "version": 2, "credential": token, "session": session,
+                        "call": { "mkdir": { "dir": dir, "name": seg, "mode": mode, "umask": 0 } }
+                    }),
+                )?;
+                if !mk.ok() {
+                    return Err(CdpError::Message(format!(
+                        "/api/fs mkdir {seg} failed HTTP {}: {}",
+                        mk.status(),
+                        mk.text()
+                    )));
+                }
+                dir = mk.json()?["handle"].clone();
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Perform PQC challenge-response login inside a browser page (`/` or `/login`)

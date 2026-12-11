@@ -147,6 +147,12 @@ fn ensure_srv_and_groups(db: &mut db::Db) {
 
 fn prune_stale_srv_present(db: &mut db::Db, now: u64) {
     use kernel::Fs;
+    // H7: Authoritative `ws_channels` room bindings live strictly on the primary `filesystem`
+    // control-plane DO. On secondary `cloudfs` DOs the local `ws_channels` table is empty, so
+    // skip pruning there to avoid deleting active >24h presentation decks.
+    if db.meta("sysroot_id").is_some() {
+        return;
+    }
     let Some(root) = db.node("/srv/present") else {
         return;
     };
@@ -202,12 +208,188 @@ fn initialize_secondary_tree(db: &mut db::Db) {
             db.set_node(path, &Node::directory(0, gid, mode));
         }
     }
+    dev::ensure(db);
+    ensure_srv_and_groups(db);
+}
+
+fn read_max_retired_generation(db: &db::Db) -> u64 {
+    if db
+        .rows::<serde_json::Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sysroot_generation_fence' LIMIT 1",
+            vec![],
+        )
+        .is_empty()
+    {
+        return 0;
+    }
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(deserialize_with = "db::exact_u64")]
+        n: u64,
+    }
+    db.rows::<Row>(
+        "SELECT CAST(max_retired_generation AS TEXT) n FROM sysroot_generation_fence WHERE singleton = 1",
+        vec![],
+    )
+    .pop()
+    .map(|r| r.n)
+    .unwrap_or(0)
+}
+
+fn ensure_generation_fence_table(db: &mut db::Db) {
+    db.run(
+        "CREATE TABLE IF NOT EXISTS sysroot_generation_fence(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), max_retired_generation INTEGER NOT NULL DEFAULT 0)",
+        vec![],
+    );
+}
+
+fn save_max_retired_generation(db: &mut db::Db, retired: u64) {
+    ensure_generation_fence_table(db);
+    db.run(
+        "INSERT INTO sysroot_generation_fence(singleton, max_retired_generation) VALUES(1, ?1) \
+         ON CONFLICT(singleton) DO UPDATE SET max_retired_generation = MAX(max_retired_generation, excluded.max_retired_generation)",
+        vec![db::int(retired)],
+    );
+}
+
+/// Active monotonic `cloudfs` claim generation stored inside the secondary DO (`1` if unset).
+pub(crate) fn active_claim_generation(db: &db::Db) -> u64 {
+    db.meta("sysroot_claim_generation")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&g| g >= 1)
+        .unwrap_or(1)
+}
+
+fn ensure_cred_sync_seq_table(db: &mut db::Db) {
+    db.run(
+        "CREATE TABLE IF NOT EXISTS vfs_cred_sync_seq(\
+            claim_generation INTEGER PRIMARY KEY, \
+            max_event_seq INTEGER NOT NULL DEFAULT 0\
+         )",
+        vec![],
+    );
+}
+
+fn read_max_cred_sync_seq(db: &db::Db, claim_generation: u64) -> u64 {
+    if db
+        .rows::<serde_json::Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vfs_cred_sync_seq' LIMIT 1",
+            vec![],
+        )
+        .is_empty()
+    {
+        return 0;
+    }
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(deserialize_with = "db::exact_u64")]
+        n: u64,
+    }
+    db.rows::<Row>(
+        "SELECT CAST(max_event_seq AS TEXT) n FROM vfs_cred_sync_seq WHERE claim_generation = ?",
+        vec![db::int(claim_generation)],
+    )
+    .pop()
+    .map(|r| r.n)
+    .unwrap_or(0)
+}
+
+fn save_max_cred_sync_seq(db: &mut db::Db, claim_generation: u64, event_seq: u64) {
+    if event_seq == 0 {
+        return;
+    }
+    ensure_cred_sync_seq_table(db);
+    db.run(
+        "INSERT INTO vfs_cred_sync_seq(claim_generation, max_event_seq) VALUES(?1, ?2) \
+         ON CONFLICT(claim_generation) DO UPDATE \
+         SET max_event_seq = MAX(max_event_seq, excluded.max_event_seq)",
+        vec![db::int(claim_generation), db::int(event_seq)],
+    );
+}
+
+/// Apply one primary-to-secondary `inherit-opens` fan-out event guarded by monotonic `event_seq`
+/// and durable `vfs_revoked_tokens` tombstones (H6). Stale/duplicate `inherit` events with
+/// `event_seq <= max_event_seq` NEVER recreate a grant for `new_hash`, while `revoke_old` remains
+/// monotone-safe and is still applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_secondary_cred_inherit(
+    db: &mut db::Db,
+    sysroot_id: &str,
+    ns: &str,
+    old_hash: &str,
+    new_hash: &str,
+    revoke_old: bool,
+    claim_generation: u64,
+    event_seq: u64,
+) -> bool {
+    if db.meta("sysroot_id").as_deref() != Some(sysroot_id) {
+        return false;
+    }
+    if claim_generation > 0
+        && (active_claim_generation(db) != claim_generation
+            || read_max_retired_generation(db) >= claim_generation)
+    {
+        return false;
+    }
+    let seq_gen = if claim_generation > 0 {
+        claim_generation
+    } else {
+        active_claim_generation(db)
+    };
+    let stale_seq = event_seq > 0 && event_seq <= read_max_cred_sync_seq(db, seq_gen);
+    if !stale_seq {
+        db.inherit_cloud_opens_secondary_for_gen(ns, old_hash, new_hash, claim_generation);
+    }
+    if revoke_old {
+        db.revoke_cloud_opens_scoped(old_hash, ns, claim_generation);
+    }
+    if event_seq > 0 && !stale_seq {
+        save_max_cred_sync_seq(db, seq_gen, event_seq);
+    }
+    !stale_seq || revoke_old
+}
+
+/// Apply one primary-to-secondary `revoke-token` fan-out event (H6). Revocation is monotone and
+/// idempotent: even if delivered out of order (`event_seq <= max_event_seq`), it ALWAYS removes
+/// matching grants, records durable tombstones in `vfs_revoked_tokens`, and advances
+/// `max_event_seq` via `MAX(...)` so any subsequent delayed `inherit` with lower `event_seq` is
+/// ignored.
+pub(crate) fn apply_secondary_cred_revoke(
+    db: &mut db::Db,
+    sysroot_id: &str,
+    hashes: &[String],
+    ns: &str,
+    claim_generation: u64,
+    event_seq: u64,
+) -> bool {
+    if db.meta("sysroot_id").as_deref() != Some(sysroot_id) {
+        return false;
+    }
+    if claim_generation > 0
+        && (active_claim_generation(db) != claim_generation
+            || read_max_retired_generation(db) >= claim_generation)
+    {
+        return false;
+    }
+    let seq_gen = if claim_generation > 0 {
+        claim_generation
+    } else {
+        active_claim_generation(db)
+    };
+    for hash in hashes {
+        db.revoke_cloud_opens_scoped(hash, ns, claim_generation);
+    }
+    if event_seq > 0 {
+        save_max_cred_sync_seq(db, seq_gen, event_seq);
+    }
+    true
 }
 
 fn fence_secondary(
     db: &mut db::Db,
     id: &str,
     generation: &str,
+    claim_generation: Option<u64>,
     deleting: bool,
 ) -> std::result::Result<(), abi::Errno> {
     if id == abi::sysroot::DEFAULT_SYSROOT_ID
@@ -215,6 +397,28 @@ fn fence_secondary(
         || !crate::tenancy::valid_generation(generation)
     {
         return Err(abi::Errno::ESTALE);
+    }
+    ensure_generation_fence_table(db);
+    let max_retired = read_max_retired_generation(db);
+    let prev_claim_gen = db
+        .meta("sysroot_claim_generation")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&g| g >= 1);
+    let previous = db.meta("sysroot_generation");
+    let effective_claim_gen = match claim_generation {
+        Some(0) => return Err(abi::Errno::ESTALE),
+        Some(g) => Some(g),
+        None if deleting => prev_claim_gen,
+        None => return Err(abi::Errno::ESTALE),
+    };
+    if let Some(cg) = effective_claim_gen
+        && cg <= max_retired
+    {
+        return if deleting {
+            Ok(())
+        } else {
+            Err(abi::Errno::ESTALE)
+        };
     }
     if !db
         .rows::<serde_json::Value>(
@@ -229,16 +433,46 @@ fn fence_secondary(
             Err(abi::Errno::ESTALE)
         };
     }
-    let previous = db.meta("sysroot_generation");
-    if previous.as_deref() == Some(generation) && !deleting {
-        return Ok(());
+    if let (Some(prev_cg), Some(cg)) = (prev_claim_gen, effective_claim_gen)
+        && cg < prev_cg
+    {
+        return Err(abi::Errno::ESTALE);
     }
-    if deleting && previous.as_deref().is_some_and(|p| p != generation) {
+    if previous.as_deref() == Some(generation) && !deleting {
+        if let Some(cg) = effective_claim_gen {
+            match prev_claim_gen {
+                Some(prev_cg) if prev_cg == cg => return Ok(()),
+                None => {
+                    db.set_meta("sysroot_claim_generation", &cg.to_string());
+                    return Ok(());
+                }
+                Some(_) => {
+                    // Same hex token presented with a strictly higher numeric generation:
+                    // fall through to wipe and advance cleanly.
+                }
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    // Different hex token claiming the exact same numeric generation cannot replace live state.
+    if !deleting
+        && previous.as_deref().is_some_and(|p| p != generation)
+        && let (Some(prev_cg), Some(cg)) = (prev_claim_gen, effective_claim_gen)
+        && cg == prev_cg
+    {
+        return Err(abi::Errno::ESTALE);
+    }
+    if deleting
+        && (previous.as_deref().is_some_and(|p| p != generation)
+            || (claim_generation.is_some()
+                && prev_claim_gen.is_some_and(|p| claim_generation != Some(p))))
+    {
         return Err(abi::Errno::ESTALE);
     }
     if deleting || previous.is_some() || !generation.starts_with("legacy-") {
         // A secondary authority has its own SQLite database. Keep only the GC queue,
-        // retired generations and SQLite's monotonic row-id allocator.
+        // retired generation tombstones, monotonic generation fence, and SQLite's row-id allocator.
         db.run(
             "INSERT OR IGNORE INTO garbage SELECT key FROM vfs_extents",
             vec![],
@@ -249,7 +483,7 @@ fn fence_secondary(
         );
         let tables = crate::storage_do::strings(
             db,
-            "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones')",
+            "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones','sysroot_generation_fence')",
             vec![],
         );
         for table in tables {
@@ -269,8 +503,20 @@ fn fence_secondary(
         );
         db.discard(&format!("vfs/{id}/{retired}/"));
     }
-    if !deleting {
+    if deleting {
+        if let Some(retired_cg) = prev_claim_gen.or(effective_claim_gen) {
+            save_max_retired_generation(db, retired_cg);
+        }
+    } else {
+        let cg = effective_claim_gen.ok_or(abi::Errno::ESTALE)?;
+        let retired_floor = prev_claim_gen
+            .unwrap_or(0)
+            .max(cg.saturating_sub(1));
+        if retired_floor > 0 {
+            save_max_retired_generation(db, retired_floor);
+        }
         db.set_meta("sysroot_generation", generation);
+        db.set_meta("sysroot_claim_generation", &cg.to_string());
         initialize_secondary_tree(db);
     }
     Ok(())
@@ -290,18 +536,50 @@ fn queue_purge_page(db: &mut db::Db, prefix: &str, keys: &[String]) {
     }
 }
 
-/// Check again inside the filesystem transaction, after request-body or network awaits.
-pub(crate) fn current_generation(
+/// Check again inside the filesystem transaction, after request-body or network awaits,
+/// validating the random generation token, monotonic numeric claim generation, retirement fences,
+/// and secondary revoked-token tombstones.
+pub(crate) fn current_generation_with_claim(
     db: &db::Db,
     grant: Option<&crate::tenancy::AuthorizedSysroot>,
+    expected_claim_gen: Option<u64>,
 ) -> std::result::Result<(), abi::Errno> {
-    if let Some(id) = db.meta("sysroot_id")
-        && !grant.is_some_and(|g| {
-            g.sysroot_id == id
+    if let Some(id) = db.meta("sysroot_id") {
+        let Some(g) = grant.filter(|g| {
+            id != abi::sysroot::DEFAULT_SYSROOT_ID
+                && g.sysroot_id == id
                 && Some(g.generation.as_str()) == db.meta("sysroot_generation").as_deref()
-        })
-    {
-        return Err(abi::Errno::ESTALE);
+        }) else {
+            return Err(abi::Errno::ESTALE);
+        };
+        let stored_cg = db
+            .meta("sysroot_claim_generation")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&g| g >= 1);
+        let effective_cg = match (stored_cg, expected_claim_gen) {
+            (Some(s), Some(e)) if s == e => e,
+            (None, Some(1)) => 1,
+            _ => return Err(abi::Errno::ESTALE),
+        };
+        if read_max_retired_generation(db) >= effective_cg {
+            return Err(abi::Errno::ESTALE);
+        }
+        if !db
+            .rows::<serde_json::Value>(
+                "SELECT 1 FROM sysroot_tombstones WHERE generation=? LIMIT 1",
+                vec![db::text(&g.generation)],
+            )
+            .is_empty()
+        {
+            return Err(abi::Errno::ESTALE);
+        }
+        if let Some(cred) = g.credential.as_ref()
+            && db.is_cloud_token_revoked(&cred.token, &cred.ns, effective_cg)
+        {
+            return Err(abi::Errno::EACCES);
+        }
+    } else if grant.is_some() {
+        return Err(abi::Errno::EACCES);
     }
     Ok(())
 }
@@ -324,10 +602,22 @@ impl DurableObject for OsAuthority {
         }
     }
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let secondary_sysroot = req
+        if req.method() == Method::Post
+            && matches!(
+                req.path().as_str(),
+                "/internal/fs/inherit-opens" | "/internal/fs/revoke-token"
+            )
+        {
+            return self.handle_secondary_cred_sync(&mut req).await;
+        }
+        let raw_sysroot = req
             .headers()
             .get(crate::tenancy::HDR_INTERNAL_SYSROOT)?
-            .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID);
+            .filter(|s| !s.is_empty());
+        if raw_sysroot.as_deref() == Some(abi::sysroot::DEFAULT_SYSROOT_ID) {
+            return api::errno_reply(&abi::Errno::EACCES.into()).response();
+        }
+        let secondary_sysroot = raw_sysroot;
         if let Some(id) = &secondary_sysroot
             && self
                 .env
@@ -338,21 +628,26 @@ impl DurableObject for OsAuthority {
             return api::errno_reply(&abi::Errno::EACCES.into()).response();
         }
         self.ready(secondary_sysroot.as_deref()).await?;
+        let is_secondary = secondary_sysroot.is_some();
         if let Some(id) = secondary_sysroot {
             let deleting = req.path() == "/internal/sysroot-purge" && req.method() == Method::Post;
-            let generation = if deleting {
+            let header_claim_gen = crate::cloudfs_claims::parse_internal_claim_generation(&req)?;
+            let (generation, claim_gen) = if deleting {
                 let plan: crate::tenancy::CatalogDelete = req.json().await?;
                 if plan.id != id {
                     return api::errno_reply(&abi::Errno::EACCES.into()).response();
                 }
-                plan.generation
+                (plan.generation, header_claim_gen)
             } else {
                 let Some(grant) =
                     crate::cloudfs::parse_external_auth(&req)?.filter(|g| g.sysroot_id == id)
                 else {
                     return api::errno_reply(&abi::Errno::EACCES.into()).response();
                 };
-                grant.generation
+                let Some(cg) = header_claim_gen else {
+                    return api::errno_reply(&abi::Errno::ESTALE.into()).response();
+                };
+                (grant.generation, Some(cg))
             };
             let prefix = format!("vfs/{id}/");
             let upload_cleanup = matches!(
@@ -360,7 +655,7 @@ impl DurableObject for OsAuthority {
                 "/internal/fs/abandon" | "/internal/fs/commit"
             );
             let (result, cleanup) = transact(&self.state, move |db| {
-                let result = fence_secondary(db, &id, &generation, deleting);
+                let result = fence_secondary(db, &id, &generation, claim_gen, deleting);
                 // An already authorized R2 PUT can finish after the purge alarm drained its prefix.
                 let cleanup = upload_cleanup
                     && result == Err(abi::Errno::ESTALE)
@@ -418,6 +713,39 @@ impl DurableObject for OsAuthority {
                 return Response::ok("");
             }
         }
+        if req.path() == "/internal/present/authorize-deck" && req.method() == Method::Post {
+            if is_secondary {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            return crate::ws_channels::handle_internal_authorize_present_deck(
+                &mut req,
+                &self.state,
+            )
+            .await;
+        }
+        if req.path() == "/internal/cloud/authorize-sysroot" && req.method() == Method::Post {
+            return crate::cloudfs_claims::handle_internal_authorize_sysroot(
+                &mut req,
+                &self.env,
+                &self.state,
+            )
+            .await;
+        }
+        if req.path() == "/internal/cloud/authorize-sysroot-job" && req.method() == Method::Post {
+            if is_secondary {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            return crate::cloudfs_claims::handle_internal_authorize_sysroot_job(
+                &mut req,
+                &self.state,
+            )
+            .await;
+        }
+        if req.path() == "/internal/volumes/members-keys-cookie"
+            || req.path().starts_with("/internal/volumes/dek-requests")
+        {
+            return crate::dek_requests::handle_internal(&mut req, &self.env, &self.state).await;
+        }
         if req.path() == "/api/events" {
             return self.listen(&req);
         }
@@ -468,16 +796,26 @@ impl DurableObject for OsAuthority {
     }
     async fn alarm(&self) -> Result<Response> {
         self.ready(None).await?;
+        let is_primary = self
+            .env
+            .durable_object("AUTHORITY")?
+            .id_from_name("filesystem")?
+            == self.state.id();
         let now = auth::now();
-        transact(&self.state, move |db| {
+        let has_fanout_work = transact(&self.state, move |db| {
+            let mut fanout_due = false;
             for (kind, id) in db.due(now) {
                 match (kind.as_str(), db.file(&id), db.job(&id)) {
-                    ("upload", Some(file), _) if file.recording() => {
+                    ("upload", Some(file), _) if file.recording() && file.sha256.is_none() => {
                         api::finish_recording(db, &file)
                     }
                     // A file whose writer went is what it wrote, as one a process that died
-                    // was writing.
-                    ("upload", Some(file), _) if file.growing() => db.finish_file(&file.id),
+                    // was writing — never silently finalize staged or digest-verified uploads (H12).
+                    ("upload", Some(file), _)
+                        if file.growing() && file.sha256.is_none() && file.base.is_none() =>
+                    {
+                        db.finish_file(&file.id)
+                    }
                     ("upload", Some(file), _) => api::cancel(db, &file),
                     ("job", _, Some(job)) if !job.finished() => {
                         let why = if job.state == "question" {
@@ -523,13 +861,26 @@ impl DurableObject for OsAuthority {
                     ("vfs_session", _, _) => db.end_cloud_session(&id),
                     ("vfs_upload", _, _) => db.expire_cloud_upload(&id),
                     ("vfs_read", _, _) => db.end_cloud_read(&id),
-                    ("credential", _, _) => db.expire_credential(&id, now),
+                    ("credential", _, _) => {
+                        let _ = db.expire_credential(&id, now);
+                        fanout_due = true;
+                    }
+                    (k, _, _) if k == crate::cloudfs_claims::FANOUT_EXPIRY_KIND => {
+                        fanout_due = true;
+                        db.clear_expiry(&kind, &id);
+                    }
                     _ => db.clear_expiry(&kind, &id),
                 }
             }
-            prune_stale_srv_present(db, now);
-            ((), true)
+            if is_primary && db.meta("sysroot_id").is_none() {
+                prune_stale_srv_present(db, now);
+            }
+            let pending = fanout_due || crate::cloudfs_claims::has_pending_fanout(db, None);
+            (pending, true)
         })?;
+        if has_fanout_work {
+            let _ = crate::creds::drain_secondary_cred_fanout(&self.env, &self.state, None).await;
+        }
         let bucket = self.env.bucket("FILES")?;
         loop {
             let mut keys = transact(&self.state, |db| (db.garbage(1000), false))?;
@@ -760,6 +1111,7 @@ impl OsAuthority {
     /// - `{"follow": ["/dev/snd/NAME", ...]}` to track live audio device lifecycle & SFrame metadata.
     /// - `{"type": "sframe_key_req" | "sframe_key_grant" | "sframe_rekey" | "sframe_revoke" | "sframe_sync_req", ...}`
     ///   for authenticated ML-KEM-1024 / ML-DSA-87 RFC 9605 SFrame `0x0005` key distribution and epoch rotation.
+    ///
     /// Application-level rooms/presentations use `/api/ws/channels`.
     fn heard(&self, from: &WebSocket, text: &str) {
         if text == "ping" {
@@ -1392,7 +1744,7 @@ impl OsAuthority {
         let req_id = val
             .get("req_id")
             .and_then(serde_json::Value::as_u64)
-            .filter(|&id| id > 0 && id <= (1u64 << 53) - 1);
+            .filter(|&id| id > 0 && id < (1u64 << 53));
         let send_ack = |mut payload: serde_json::Value| {
             if let Some(id) = req_id {
                 payload["req_id"] = serde_json::json!(id);
@@ -1578,6 +1930,93 @@ impl OsAuthority {
             );
         }
     }
+    /// Handle primary-to-secondary `vfs_open_grants` synchronization (`/internal/fs/inherit-opens`
+    /// and `/internal/fs/revoke-token`) WITHOUT calling `self.ready(None)` so an uninitialized or
+    /// already-purged secondary DO never bootstraps a primary filesystem tree.
+    async fn handle_secondary_cred_sync(&self, req: &mut Request) -> Result<Response> {
+        let path = req.path();
+        let raw = req.text().await?;
+        let sql = self.state.storage().sql();
+        db::create(&sql)?;
+        if path == "/internal/fs/inherit-opens" {
+            #[derive(serde::Deserialize)]
+            struct InheritReq {
+                sysroot_id: String,
+                ns: String,
+                old_hash: String,
+                new_hash: String,
+                #[serde(default)]
+                revoke_old: bool,
+                #[serde(default)]
+                claim_generation: u64,
+                #[serde(default)]
+                event_seq: u64,
+            }
+            let Ok(asked) = serde_json::from_str::<InheritReq>(&raw) else {
+                return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+            };
+            if asked.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+                || self
+                    .env
+                    .durable_object("AUTHORITY")?
+                    .id_from_name(&os_cloud_iam::tenancy::cloudfs_do_name(&asked.sysroot_id))?
+                    != self.state.id()
+            {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            transact(&self.state, move |db| {
+                let changed = apply_secondary_cred_inherit(
+                    db,
+                    &asked.sysroot_id,
+                    &asked.ns,
+                    &asked.old_hash,
+                    &asked.new_hash,
+                    asked.revoke_old,
+                    asked.claim_generation,
+                    asked.event_seq,
+                );
+                ((), changed)
+            })?;
+            self.schedule().await?;
+            return Response::ok("");
+        }
+        #[derive(serde::Deserialize)]
+        struct RevokeReq {
+            sysroot_id: String,
+            hashes: Vec<String>,
+            #[serde(default)]
+            ns: String,
+            #[serde(default)]
+            claim_generation: u64,
+            #[serde(default)]
+            event_seq: u64,
+        }
+        let Ok(asked) = serde_json::from_str::<RevokeReq>(&raw) else {
+            return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+        };
+        if asked.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+            || self
+                .env
+                .durable_object("AUTHORITY")?
+                .id_from_name(&os_cloud_iam::tenancy::cloudfs_do_name(&asked.sysroot_id))?
+                != self.state.id()
+        {
+            return api::errno_reply(&abi::Errno::EACCES.into()).response();
+        }
+        transact(&self.state, move |db| {
+            let changed = apply_secondary_cred_revoke(
+                db,
+                &asked.sysroot_id,
+                &asked.hashes,
+                &asked.ns,
+                asked.claim_generation,
+                asked.event_seq,
+            );
+            ((), changed)
+        })?;
+        self.schedule().await?;
+        Response::ok("")
+    }
     /// Run the alarm soon if a transaction left garbage or a deadline; it reschedules itself.
     async fn schedule(&self) -> Result<()> {
         if db::take_alarm() {
@@ -1590,19 +2029,29 @@ impl OsAuthority {
             return Ok(());
         }
         crate::system::configure(&self.env).await?;
-        db::create(&self.state.storage().sql())?;
+        let sql = self.state.storage().sql();
+        db::create(&sql)?;
+        crate::cloudfs_claims::schema(&sql)?;
+        crate::dek_requests::schema(&sql)?;
         let is_secondary = secondary_sysroot.is_some()
             || transact(&self.state, |db| (db.meta("sysroot_id").is_some(), false))?;
         if is_secondary {
-            if let Some(sr_id) = secondary_sysroot {
-                let sr_id = sr_id.to_owned();
-                transact(&self.state, move |db| {
+            let sr_owned = secondary_sysroot.map(str::to_owned);
+            transact(&self.state, move |db| {
+                let mut dirty = false;
+                if let Some(sr_id) = sr_owned {
                     db.set_meta("schema", db::SCHEMA_VERSION);
                     db.set_meta("sysroot_id", &sr_id);
                     db.run("DELETE FROM meta WHERE k='bootstrap_pending'", vec![]);
-                    ((), true)
-                })?;
-            }
+                    dirty = true;
+                }
+                if db.persisted_node("/").is_some() {
+                    dev::ensure(db);
+                    ensure_srv_and_groups(db);
+                    dirty = true;
+                }
+                ((), dirty)
+            })?;
             self.ready.set(true);
             return Ok(());
         }
@@ -1773,15 +2222,32 @@ mod generation_tests {
         let id = "sr:test:ns:root";
         let old = "1".repeat(32);
         let new = "2".repeat(32);
+        let unseen = "9".repeat(32);
         db.set_meta("sysroot_id", id);
-        fence_secondary(&mut db, id, &old, false).unwrap();
+        // Zero / missing numeric generation rejected on non-delete requests.
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, None, false),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, Some(0), false),
+            Err(abi::Errno::ESTALE)
+        );
+        fence_secondary(&mut db, id, &old, Some(1), false).unwrap();
+        assert_eq!(active_claim_generation(&db), 1);
+        // Same numeric generation with a DIFFERENT hex token is rejected.
+        assert_eq!(
+            fence_secondary(&mut db, id, &unseen, Some(1), false),
+            Err(abi::Errno::ESTALE)
+        );
         let fs = db.meta(crate::cloudfs::FS_ID_KEY).unwrap();
         db.set_node("/secret", &Node::directory(7, 7, 0o700));
         db.run(
-            "INSERT INTO vfs_sessions VALUES('session','secret','ns',1000)",
+            "INSERT INTO vfs_sessions(id,secret,ns,expires,claim_generation) VALUES('session','secret','ns',1000,1)",
             vec![],
         );
-        fence_secondary(&mut db, id, &old, true).unwrap();
+        fence_secondary(&mut db, id, &old, Some(1), true).unwrap();
+        assert_eq!(read_max_retired_generation(&db), 1);
         assert_ne!(db.meta(crate::cloudfs::FS_ID_KEY).as_ref(), Some(&fs));
         assert!(db.node("/secret").is_none());
         assert!(
@@ -1790,15 +2256,21 @@ mod generation_tests {
         );
         assert!(db.garbage(10).contains(&format!("vfs/{id}/{old}/")));
         assert_eq!(
-            fence_secondary(&mut db, id, &old, false),
+            fence_secondary(&mut db, id, &old, Some(1), false),
             Err(abi::Errno::ESTALE)
         );
-        fence_secondary(&mut db, id, &new, false).unwrap();
+        // Even a brand-new unseen hex token CANNOT replay retired numeric generation 1!
+        assert_eq!(
+            fence_secondary(&mut db, id, &unseen, Some(1), false),
+            Err(abi::Errno::ESTALE)
+        );
+        fence_secondary(&mut db, id, &new, Some(2), false).unwrap();
+        assert_eq!(active_claim_generation(&db), 2);
         db.set_node("/new", &Node::directory(7, 7, 0o700));
-        fence_secondary(&mut db, id, &old, true).unwrap();
+        fence_secondary(&mut db, id, &old, Some(1), true).unwrap();
         assert!(db.node("/new").is_some() && db.node("/secret").is_none());
         assert_eq!(
-            fence_secondary(&mut db, id, &old, false),
+            fence_secondary(&mut db, id, &old, Some(1), false),
             Err(abi::Errno::ESTALE)
         );
         let prefix = format!("vfs/{id}/");
@@ -1811,11 +2283,19 @@ mod generation_tests {
         let garbage = db.garbage(10);
         assert!(garbage.contains(&keys[0]) && garbage.contains(&keys[1]));
         assert!(!garbage.contains(&keys[2]));
-        let successor = "3".repeat(32);
-        fence_secondary(&mut db, id, &successor, false).unwrap();
+        // Skipping directly to generation 4 retires generations 2 and 3 so rollback to 3 fails!
+        let successor = "4".repeat(32);
+        let skipped = "3".repeat(32);
+        fence_secondary(&mut db, id, &successor, Some(4), false).unwrap();
+        assert_eq!(read_max_retired_generation(&db), 3);
+        assert_eq!(active_claim_generation(&db), 4);
         assert!(db.node("/new").is_none());
         assert_eq!(
-            fence_secondary(&mut db, id, &new, false),
+            fence_secondary(&mut db, id, &new, Some(2), false),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_secondary(&mut db, id, &skipped, Some(3), false),
             Err(abi::Errno::ESTALE)
         );
     }
@@ -1839,5 +2319,165 @@ mod generation_tests {
         // Legacy attachments without `route` still deserialize cleanly.
         let legacy: Line = serde_json::from_str(r#"{"session":null,"follows":[]}"#).unwrap();
         assert_eq!(legacy.route, None);
+    }
+
+    #[test]
+    fn secondary_cloudfs_tree_and_fence_populate_dev_byte_devices() {
+        let mut db = db::Db::test_authority();
+        let id = "sr:test:ns:bdev";
+        let gen1 = "a".repeat(32);
+        let gen2 = "b".repeat(32);
+        db.set_meta("sysroot_id", id);
+        fence_secondary(&mut db, id, &gen1, Some(1), false).unwrap();
+        for name in ["null", "zero", "full", "random", "urandom"] {
+            let path = format!("/dev/{name}");
+            let node = db.persisted_node(&path).unwrap_or_else(|| {
+                panic!("expected {path} to exist on secondary cloudfs DO");
+            });
+            assert_eq!(node.rdev.as_deref(), Some(name));
+        }
+        // Purge and recreate at generation 2 -> `/dev/*` is populated cleanly again.
+        fence_secondary(&mut db, id, &gen1, Some(1), true).unwrap();
+        assert!(db.persisted_node("/dev/zero").is_none());
+        fence_secondary(&mut db, id, &gen2, Some(2), false).unwrap();
+        for name in ["zero", "full", "random", "urandom"] {
+            let path = format!("/dev/{name}");
+            assert_eq!(
+                db.persisted_node(&path).and_then(|n| n.rdev),
+                Some(name.to_owned())
+            );
+        }
+        // R2-4: `/srv` (0o755) and `/srv/present` (0o1777) are seeded on secondary DOs too,
+        // including after purge + recreation so `present` can stage decks on named claims.
+        let srv = db
+            .persisted_node("/srv")
+            .expect("expected /srv on secondary cloudfs DO");
+        assert!(srv.directory);
+        assert_eq!(srv.mode & 0o7777, 0o755);
+        let present = db
+            .persisted_node("/srv/present")
+            .expect("expected /srv/present on secondary cloudfs DO");
+        assert!(present.directory);
+        assert_eq!(present.mode & 0o7777, 0o1777);
+    }
+
+    #[test]
+    fn h7_secondary_alarm_preserves_stale_srv_present_while_primary_prunes_orphans() {
+        use kernel::Fs;
+        let now = 2_000_000u64;
+        let old_mtime = now - SRV_PRESENT_STALE_SECS - 60;
+
+        // Secondary DO: local `ws_channels` is empty, >24h room deck MUST be preserved.
+        let mut sec = db::Db::test_authority();
+        let sr = "sr:acme:prod:decks";
+        sec.set_meta("sysroot_id", sr);
+        fence_secondary(&mut sec, sr, &"c".repeat(32), Some(1), false).unwrap();
+        let room_dir = "/srv/present/live-room";
+        let deck_path = "/srv/present/live-room/deck.pdf";
+        sec.set_node(room_dir, &Node::directory(1001, 1001, 0o755));
+        let empty = sec.empty(1001, deck_path);
+        let deck_node = Node::file(1001, 1001, 0o644, empty, 0);
+        sec.set_node(deck_path, &deck_node);
+        let dir_ino = sec.node(room_dir).unwrap().ino;
+        sec.set_times(dir_ino, None, Some((old_mtime, 0)));
+
+        prune_stale_srv_present(&mut sec, now);
+        assert!(
+            sec.node(room_dir).is_some() && sec.node(deck_path).is_some(),
+            "secondary DO must never delete >24h /srv/present decks against empty local ws_channels"
+        );
+
+        // Primary DO: keeps active room in `ws_channels`, prunes orphaned >24h room.
+        let mut pri = db::Db::test_authority();
+        ensure_srv_and_groups(&mut pri);
+        pri.run(
+            "CREATE TABLE IF NOT EXISTS ws_channels(name TEXT PRIMARY KEY)",
+            vec![],
+        );
+        pri.run(
+            "INSERT INTO ws_channels(name) VALUES('active-room')",
+            vec![],
+        );
+        for room in ["active-room", "orphan-room"] {
+            let dir = format!("/srv/present/{room}");
+            let file = format!("{dir}/deck.pdf");
+            pri.set_node(&dir, &Node::directory(1001, 1001, 0o755));
+            let empty = pri.empty(1001, &file);
+            let f = Node::file(1001, 1001, 0o644, empty, 0);
+            pri.set_node(&file, &f);
+            let ino = pri.node(&dir).unwrap().ino;
+            pri.set_times(ino, None, Some((old_mtime, 0)));
+        }
+        prune_stale_srv_present(&mut pri, now);
+        assert!(pri.node("/srv/present/active-room/deck.pdf").is_some());
+        assert!(pri.node("/srv/present/orphan-room").is_none());
+    }
+
+    #[test]
+    fn h1_current_generation_with_claim_rejects_mismatch_retired_tombstone_and_revoked_cred() {
+        let mut db = db::Db::test_authority();
+        let sr = "sr:acme:prod:h1";
+        let gen1 = "d".repeat(32);
+        let gen2 = "e".repeat(32);
+        let tok_hash = auth::token_hash("tok-h1");
+        let cred: crate::creds::Credential = serde_json::from_value(serde_json::json!({
+            "token": tok_hash,
+            "ns": "session.h1",
+            "pid": 0,
+            "uid": 1001,
+            "gid": 1001,
+            "groups": "[1001]",
+            "umask": 0o022,
+            "started": 100,
+            "generation": null,
+            "cloud_access": 1,
+            "placement": serde_json::json!({
+                "kind": "browser",
+                "instance_id": "inst-1",
+                "cgroup": "/user",
+                "scope": abi::auth_v2::RemoteScope::full(),
+            })
+            .to_string(),
+            "owner": "inst:inst-1:root",
+        }))
+        .unwrap();
+        let grant = crate::tenancy::AuthorizedSysroot {
+            sysroot_id: sr.into(),
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr),
+            generation: gen2.clone(),
+            read_only: false,
+            root_squashed: false,
+            credential: Some(cred),
+            uid: 1001,
+            gid: 1001,
+            groups: vec![1001],
+            ns: "session.h1".into(),
+            cloud_uid: Some(1001),
+            sa_principal: None,
+        };
+        // Primary DO must reject secondary grant.
+        assert_eq!(
+            current_generation_with_claim(&db, Some(&grant), Some(2)),
+            Err(abi::Errno::EACCES)
+        );
+        db.set_meta("sysroot_id", sr);
+        fence_secondary(&mut db, sr, &gen1, Some(1), false).unwrap();
+        fence_secondary(&mut db, sr, &gen2, Some(2), false).unwrap();
+
+        assert_eq!(current_generation_with_claim(&db, Some(&grant), Some(2)), Ok(()));
+        assert_eq!(
+            current_generation_with_claim(&db, Some(&grant), Some(1)),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            current_generation_with_claim(&db, Some(&grant), None),
+            Err(abi::Errno::ESTALE)
+        );
+        // Revoked token tombstone blocks in-flight grant with EACCES.
+        db.record_revoked_cloud_token(&tok_hash, "session.h1", 2, 100);
+        assert_eq!(
+            current_generation_with_claim(&db, Some(&grant), Some(2)),
+            Err(abi::Errno::EACCES)
+        );
     }
 }

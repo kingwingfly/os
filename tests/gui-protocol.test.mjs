@@ -1270,3 +1270,560 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
   await assert.rejects(call('gui_picker_result', { request_id: oldLogin.request_id, surface_id: lock.surface_id, file: new File(['old'], 'old') }), e => e.errno === 'ECANCELED');
 
 });
+
+test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits, and storage class UI parity', async t => {
+  const prevAdd = globalThis.addEventListener;
+  const prevRemove = globalThis.removeEventListener;
+  if (typeof globalThis.addEventListener !== 'function') globalThis.addEventListener = () => {};
+  if (typeof globalThis.removeEventListener !== 'function') globalThis.removeEventListener = () => {};
+  t.after(() => {
+    if (prevAdd === undefined) delete globalThis.addEventListener;
+    else globalThis.addEventListener = prevAdd;
+    if (prevRemove === undefined) delete globalThis.removeEventListener;
+    else globalThis.removeEventListener = prevRemove;
+  });
+  const { isValidCloudApiPortalPath } = await import('../web/gui/compat-bridge.js');
+  for (const ok of [
+    '/api/cloud',
+    '/api/cloud/context',
+    '/api/cloud/orgs/acme/invites',
+    '/api/cloud/orgs/acme/invite-links',
+    '/api/cloud/orgs/acme/join-requests',
+    '/api/cloud/orgs/acme/publisher-keys',
+    '/api/cloud/trust/publisher-pins?scope_org=acme',
+    '/api/volumes/members-keys?volume=os-vol-1',
+    '/api/volumes/os-vol-1/dek-requests',
+    '/api/volumes/os-vol-1/dek-requests?tenant=org-acme',
+    '/api/volumes/os-vol-1/dek-requests/dr-1/approve',
+    '/api/volumes/os-vol-1/dek-requests/dr-1/deny',
+  ]) {
+    assert.equal(isValidCloudApiPortalPath(ok), true, `expected allowed: ${ok}`);
+  }
+  for (const bad of [
+    '',
+    'https://evil.example/api/cloud',
+    '//evil.example/api/cloud',
+    '/api/cloud-auth/status',
+    '/api/fs',
+    '/api/cloud/../fs',
+    '/api/cloud/%2e%2e/fs',
+    '/api/cloud/orgs/a//b',
+    '/api/cloud/orgs/a\0b',
+    '/api/cloud/orgs/a#frag',
+    '/api/cloud/orgs/a\\b',
+    '/api/volumes/rpc',
+    '/api/volumes/packs/deadbeef',
+    '/api/volumes/os-vol-1/dek-requests/dr-1/unknown',
+    '/api/volumes/../dek-requests',
+  ]) {
+    assert.equal(isValidCloudApiPortalPath(bad), false, `expected rejected: ${bad}`);
+  }
+
+  const [bridgeSrc, clientSrc, settingsCss, settingsHtml, settingsJs, settingsBinRs, mountsHtml, mountsJs, portalRs] = await Promise.all([
+    readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.css', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+    readFile(new URL('../crates/services/src/bin/settings.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/mounts/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/mounts/mounts.js', import.meta.url), 'utf8'),
+    readFile(new URL('../crates/gui-proto/src/portal.rs', import.meta.url), 'utf8'),
+  ]);
+
+  // #987 polish nit #1: signed-out regStatus probe omits ambient cookies.
+  assert.match(bridgeSrc, /const opts = \{ cache: 'no-store', credentials: 'omit' \};/);
+  // CloudApi + vault-brokered portal dispatch present in compat-bridge.js (B2/B3).
+  for (const act of ['cloud_api', 'cloud_sudo', 'generate_publisher_key', 'rewrap_publisher_key', 'approve_dek_request', 'rotate_volume_dek']) {
+    assert.ok(bridgeSrc.includes(`action.action === '${act}'`), `missing compat-bridge handler for ${act}`);
+  }
+  assert.ok(bridgeSrc.includes("status: 'cloud_api_result'") && bridgeSrc.includes('http_status: httpStatus'));
+  const cloudApiBlockStart = bridgeSrc.indexOf("if (action.action === 'cloud_api')");
+  const cloudApiBlockEnd = bridgeSrc.indexOf("if (action.action === 'generate_publisher_key')", cloudApiBlockStart);
+  const cloudApiBlock = bridgeSrc.slice(cloudApiBlockStart, cloudApiBlockEnd);
+  assert.ok(cloudApiBlock.includes("kernelCall('portal_cloud_api'"), 'CloudApi must dispatch via kernel Worker portal_cloud_api bridge');
+  assert.ok(!cloudApiBlock.includes('/api/cloud-auth/status'), 'B3: compat-bridge CloudApi must not rely on split GET /api/cloud-auth/status probe');
+  assert.ok(!cloudApiBlock.includes('await fetch('), 'B2: compat-bridge CloudApi must not call uncredentialed page fetch directly');
+  assert.ok(bridgeSrc.includes('portalRequest: request_id'), 'compat-bridge must bind portal vault actions to live portalRequest');
+  // B2/B3 kernel Worker assertions: scoped X-Process-Token + X-OS-Instance + X-OS-Expected-Uid + cloudAccess on all cloud account actions.
+  assert.ok(clientSrc.includes("case 'portal_cloud_api':"));
+  assert.ok(clientSrc.includes("'X-Process-Token': minted.token"));
+  assert.ok(clientSrc.includes("'X-OS-Instance': minted.instance_id"));
+  assert.ok(clientSrc.includes("reqHeaders['X-OS-Expected-Uid'] = String(expectedUid)"));
+  assert.ok(clientSrc.includes("credentials: 'same-origin'") && clientSrc.includes("redirect: 'error'"));
+  assert.ok(clientSrc.includes('accountActionRequiresCloudAccess(action) && !portal.cloudAccess'));
+  assert.ok(clientSrc.includes("'cloud_sign_out'"), 'cloud_sign_out remains allowed after token revocation');
+  assert.ok(clientSrc.includes("'portal_cloud_api'"), 'portal_cloud_api must be marked concurrent');
+  assert.ok(clientSrc.includes('coalescePortalCloudMint'), 'portal_cloud_api must coalesce concurrent auth mints');
+  assert.ok(settingsBinRs.includes('SaKeyProbeStart') && settingsBinRs.includes('initial_expected_uid'));
+  // H22: monotonic inviteScopeEpoch rejects late in-flight invite-link responses & org create clears token.
+  assert.ok(settingsJs.includes('let inviteScopeEpoch = 0;'));
+  assert.ok(settingsJs.includes('inviteScopeEpoch !== reqEpoch'));
+  assert.ok(settingsJs.includes('target_slug: newSlug'), 'Settings fork must send target_slug');
+  assert.ok(portalRs.includes('expected_uid: Option<u32>'), 'CloudApi portal action must carry optional expected_uid');
+
+  // #987 polish nit #2: active cloud auth tab hover specificity fix.
+  assert.ok(settingsCss.includes('.cloud-auth-tab:not(.active):hover:not(:disabled)'));
+  assert.ok(!settingsCss.includes('.cloud-auth-tab:hover:not(:disabled)'));
+
+  // Zero hardcoded org:default placeholders in Settings HTML.
+  assert.ok(!settingsHtml.includes('org:default'), 'Settings HTML must not hardcode org:default');
+  // cloud_fs remains unchecked by default.
+  assert.match(settingsHtml, /<input type="checkbox" name="cloud_fs">/);
+  // OCI disabled with Phase 3 dual-signature verification label.
+  assert.match(settingsHtml, /<option value="oci" disabled>[^<]*coming in Phase 3 after dual-signature verification/i);
+  // All existing + new IAM subtabs present.
+  for (const tab of ['members', 'invites', 'pubkeys', 'dek', 'policies', 'sa', 'audit']) {
+    assert.ok(settingsHtml.includes(`data-iam-tab="${tab}"`), `missing IAM tab ${tab}`);
+    assert.ok(settingsHtml.includes(`data-iam-panel="${tab}"`), `missing IAM panel ${tab}`);
+  }
+  assert.match(settingsHtml, /Pinned independently of catalog metadata/i);
+  assert.match(settingsHtml, /Joining an org exchanges zero encrypted volume DEKs/i);
+  assert.match(settingsHtml, /Unapproved org members never receive wraps/i);
+  assert.ok(settingsJs.includes('Non-ZK server-mediated concurrent RWX'));
+  assert.ok(settingsJs.includes('gen #'));
+
+  // Mounts Manager labels all 3 explicit storage classes.
+  assert.ok(mountsHtml.includes('os-cowfs') && mountsHtml.includes('cloudfs') && mountsHtml.includes('ShareFs'));
+  assert.ok(mountsJs.includes('os-cowfs · ZK RWO/ROX') && mountsJs.includes('cloudfs · Non-ZK RWX') && mountsJs.includes('ShareFs (osfs:) · P2P E2EE RWX'));
+  assert.ok(mountsJs.includes('gen #${'));
+
+  // Rust portal contract matches wire tags.
+  for (const variant of ['CloudApi {', 'CloudSudo {', 'GeneratePublisherKey {', 'RewrapPublisherKey {', 'ApproveDekRequest {', 'RotateVolumeDek {', 'CloudApiResult {']) {
+    assert.ok(portalRs.includes(variant), `missing portal.rs variant ${variant}`);
+  }
+});
+
+test('Phase 2 (#133) Round-4 behavioral regressions: B1 vault grants, H3 hold(), H8 local-only cloudAccess, H17 mint coalescer, H18 IAM reset', async t => {
+  const {
+    createVaultHost,
+    createPortalCloudMintCoalescer,
+    PORTAL_BOUND_VAULT_RPCS,
+  } = await import('../web/kernel/vault-host.js');
+  const { webcrypto } = await import('node:crypto');
+
+  // --- B1: Single-use Worker-internal portal vault grant binding & custody swap rejection ---
+  let fakeNow = 1_000_000;
+  let liveUid = 1000;
+  const host = createVaultHost({
+    cryptoApi: webcrypto,
+    requirePortalGrant: true,
+    now: () => fakeNow,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: liveUid }),
+  });
+  t.after(() => host.close());
+
+  for (const rpc of PORTAL_BOUND_VAULT_RPCS) {
+    await assert.rejects(
+      () => host.handleRpc(rpc, { orgSlug: 'acme', volumeId: 'v1', requestId: 'r1', custodyMode: 'offline_ci' }),
+      err => err?.errno === 'EACCES',
+      `B1: ${rpc} must fail closed without a portal grant when requirePortalGrant=true`,
+    );
+  }
+
+  // Approved `wrapped` generate_publisher_key portal -> swapping to `offline_ci` MUST fail EACCES
+  // AND consume the single-use grant immediately so replay with `wrapped` also fails EACCES!
+  const wrapTok = host.issuePortalVaultGrant(
+    { action: 'generate_publisher_key', org_slug: 'acme', label: 'Release Key', custody_mode: 'wrapped' },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 3 },
+  );
+  assert.ok(typeof wrapTok === 'string' && wrapTok.startsWith('pvg-'));
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_generate_publisher_key',
+      { orgSlug: 'acme', custodyMode: 'offline_ci' },
+      { pid: 42, expectedUid: 1000, cloudSessionGen: 3, portalGrantToken: wrapTok },
+    ),
+    err => err?.errno === 'EACCES' && /custodyMode/.test(err.message),
+  );
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_generate_publisher_key',
+      { orgSlug: 'acme', custodyMode: 'wrapped' },
+      { pid: 42, expectedUid: 1000, cloudSessionGen: 3, portalGrantToken: wrapTok },
+    ),
+    err => err?.errno === 'EACCES' && /already consumed/.test(err.message),
+  );
+
+  // Tampering slug, publisherKeyId, orgSlug, rotate, PID, cloudSessionGen, UID, TTL, revoke, or lock all fail closed!
+  for (const [label, badArgs, badCtx, mutate] of [
+    ['slug swap', { orgSlug: 'acme', custodyMode: 'wrapped', slug: 'evil-slug' }, {}, null],
+    ['keyId swap', { orgSlug: 'acme', custodyMode: 'wrapped', publisherKeyId: 'pk-evil' }, {}, null],
+    ['org swap', { orgSlug: 'other-org', custodyMode: 'wrapped' }, {}, null],
+    ['rotate swap', { orgSlug: 'acme', custodyMode: 'wrapped', rotate: true }, {}, null],
+    ['pid mismatch', { orgSlug: 'acme', custodyMode: 'wrapped' }, { pid: 99 }, null],
+    ['sessionGen mismatch', { orgSlug: 'acme', custodyMode: 'wrapped' }, { cloudSessionGen: 4 }, null],
+    ['uid change', { orgSlug: 'acme', custodyMode: 'wrapped' }, { expectedUid: 1001 }, null],
+    ['expired TTL', { orgSlug: 'acme', custodyMode: 'wrapped' }, {}, () => { fakeNow += 6 * 60_000; }],
+    ['vault lock clears grants', { orgSlug: 'acme', custodyMode: 'wrapped' }, {}, () => { host.zeroizeCustody({ bumpLockEpoch: true }); }],
+    ['portal retire revokes grant', { orgSlug: 'acme', custodyMode: 'wrapped' }, {}, tok => { host.revokePortalVaultGrant(tok); }],
+  ]) {
+    const tok = host.issuePortalVaultGrant(
+      { action: 'generate_publisher_key', org_slug: 'acme', label: 'Release', custody_mode: 'wrapped' },
+      { pid: 42, expectedUid: 1000, cloudSessionGen: 3 },
+    );
+    if (mutate) mutate(tok);
+    await assert.rejects(
+      () => host.handleRpc(
+        'vault_generate_publisher_key',
+        badArgs,
+        { pid: 42, expectedUid: 1000, cloudSessionGen: 3, portalGrantToken: tok, ...badCtx },
+      ),
+      err => err?.errno === 'EACCES' || err?.errno === 'ESTALE',
+      `B1: ${label} must be rejected`,
+    );
+  }
+
+  // rewrap_publisher_key rejects `forceFreshKeys` injection and wrong key ID; DEK ops reject target swaps.
+  const rwTok = host.issuePortalVaultGrant(
+    { action: 'rewrap_publisher_key', org_slug: 'acme', publisher_key_id: 'pk-1' },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 3 },
+  );
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_rewrap_publisher_key',
+      { orgSlug: 'acme', publisherKeyId: 'pk-1', forceFreshKeys: true },
+      { pid: 42, expectedUid: 1000, cloudSessionGen: 3, portalGrantToken: rwTok },
+    ),
+    err => err?.errno === 'EACCES',
+  );
+  const dekTok = host.issuePortalVaultGrant(
+    { action: 'approve_dek_request', volume_id: 'vol-a', request_id: 'req-1', tenant: 'org-acme', requester_kem_kid_hex: 'A'.repeat(96) },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 3 },
+  );
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_approve_dek_request',
+      { volumeId: 'vol-b', requestId: 'req-1', tenant: 'org-acme' },
+      { pid: 42, expectedUid: 1000, cloudSessionGen: 3, portalGrantToken: dekTok },
+    ),
+    err => err?.errno === 'EACCES',
+  );
+  const rotTok = host.issuePortalVaultGrant(
+    { action: 'rotate_volume_dek', volume_id: 'vol-a', tenant: 'org-acme' },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 3 },
+  );
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_rotate_volume_dek',
+      { volumeId: 'vol-a', tenant: 'org-evil' },
+      { pid: 42, expectedUid: 1000, cloudSessionGen: 3, portalGrantToken: rotTok },
+    ),
+    err => err?.errno === 'EACCES',
+  );
+
+  // --- H17: Session-generation-scoped portal cloud mint coalescer + invalidation + late-reply fence ---
+  let mintCalls = 0;
+  let resolveMint1;
+  const coalescer = createPortalCloudMintCoalescer({
+    mintFn: async ({ forceRefresh }) => {
+      mintCalls += 1;
+      if (mintCalls === 1) {
+        return await new Promise(resolve => { resolveMint1 = resolve; });
+      }
+      return { ok: true, token: `tok-${mintCalls}`, forceRefresh };
+    },
+  });
+  const gen0 = coalescer.getSessionGen();
+  const p1 = coalescer.coalesce(42, 1000, false, null, gen0);
+  const p2 = coalescer.coalesce(42, 1000, false, null, gen0);
+  assert.equal(mintCalls, 1, 'H17: concurrent portal mints must coalesce into 1 call');
+  resolveMint1({ ok: true, token: 'tok-gen0', uid: 1000 });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.token, 'tok-gen0');
+  assert.equal(r2.token, 'tok-gen0');
+  assert.equal(coalescer._debugSizes().lastMinted, 1);
+
+  // Invalidate (sign-out / revocation) clears caches and fences late completion from prior gen!
+  let resolveStale;
+  const fenced = createPortalCloudMintCoalescer({
+    mintFn: async () => await new Promise(resolve => { resolveStale = resolve; }),
+  });
+  const gStart = fenced.getSessionGen();
+  const pending = fenced.coalesce(42, 1000, false, null, gStart);
+  const gAfter = fenced.invalidate();
+  assert.equal(gAfter, gStart + 1);
+  assert.deepEqual(fenced._debugSizes(), { inFlight: 0, lastMinted: 0 });
+  resolveStale({ ok: true, token: 'stale-tok-after-logout', uid: 1000 });
+  const staleRes = await pending;
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.status, 409);
+  assert.equal(staleRes.error, 'cloud_session_changed');
+  assert.deepEqual(fenced._debugSizes(), { inFlight: 0, lastMinted: 0 }, 'late completion must not repopulate lastMinted');
+
+  // --- H3 / R4-1: `hold()` subscriber tokens prevent overwriting/canceling concurrent holds on same fd ---
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origFetch = globalThis.fetch;
+  let tickFn = null;
+  let cleared = 0;
+  const sysBatches = [];
+  let nextResp = [{ ok: '/mnt/cloud/talk.weba' }];
+  globalThis.setInterval = fn => { tickFn = fn; return 777; };
+  globalThis.clearInterval = () => { cleared += 1; tickFn = null; };
+  globalThis.fetch = async (_url, init) => {
+    const parsed = JSON.parse(init.body);
+    sysBatches.push(parsed.calls);
+    return new Response(JSON.stringify({ results: nextResp }), { status: 200 });
+  };
+  t.after(() => {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    globalThis.fetch = origFetch;
+  });
+  const { hold } = await import('../web/http.mjs');
+  let gone1 = 0;
+  let gone2 = 0;
+  const rel1 = hold(3, () => { gone1 += 1; });
+  const rel2 = hold(3, () => { gone2 += 1; });
+  await tickFn();
+  assert.equal(sysBatches.length, 1);
+  assert.equal(sysBatches[0].length, 1, 'H3: duplicate held fds must be deduplicated in heartbeat batch');
+  assert.equal(sysBatches[0][0].readlink.path, '/proc/self/fd/3');
+  // Releasing subscriber 2 must NOT stop heartbeat for subscriber 1!
+  rel2();
+  assert.equal(cleared, 0, 'H3: releasing second hold(3) must not cancel first hold(3) interval');
+  assert.ok(typeof tickFn === 'function');
+  nextResp = [{ err: { errno: 'ENOENT' } }];
+  await tickFn();
+  assert.equal(gone1, 1, 'H3: active subscriber 1 receives ENOENT');
+  assert.equal(gone2, 0, 'H3: released subscriber 2 must NOT be notified');
+  rel1();
+  assert.equal(cleared, 1);
+
+  // --- H8, H17, H18 wiring assertions in client.js, compat-bridge.js, app.js, settings.js ---
+  const [clientSrc, bridgeSrc, appSrc, settingsJs] = await Promise.all([
+    readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+  ]);
+  assert.ok(clientSrc.includes('requirePortalGrant: true'), 'B1: kernel Worker vaultHost must require portal grants');
+  assert.ok(clientSrc.includes('cmd.cloud_access = Boolean(portal.cloudAccess);'), 'H8: portal broadcast must advertise live cloudAccess');
+  assert.ok(bridgeSrc.includes('const allowRemoteCloud = cmd.cloud_access === true;'), 'H8: compat-bridge must fail closed to local-only');
+  assert.ok(bridgeSrc.includes('if (signedIn && liveCloudOk)'), 'H8/R4-H9: status must gate ambient-cookie fetches on live cloudAccess');
+  assert.ok(bridgeSrc.includes('checkRemoteLogout: checkLiveCloudAccess'), 'H8/R4-H9: cloud_sign_out must pass live cloudAccess recheck');
+  assert.ok(appSrc.includes('clearServerShare: allowRemote'), 'R4-H8: local-only sign-out must skip server unlock-share DELETE');
+  assert.ok(appSrc.includes('if (allowRemote && expectedUid !== null)'), 'H8/R4-H9/R6-M4: cloudSignOut must gate POST /api/cloud-auth/logout on allowRemote and captured expectedUid');
+  assert.ok(clientSrc.includes("if (type === 'gui_portal_cloud_access')"), 'R4-H9: client.js must expose concurrent gui_portal_cloud_access RPC');
+  assert.ok(clientSrc.includes('(!portal.cloudAccess || !liveCloud)'), 'R4-H9: gui_portal_result must redact using live post-await cloudAccess');
+  const localFilesSrc = await readFile(new URL('../web/local-files.js', import.meta.url), 'utf8');
+  assert.ok(
+    localFilesSrc.includes("request.headers.has('X-OS-Sysroot')")
+      && localFilesSrc.includes("request.headers.has('X-OS-Sysroot-Generation')")
+      && localFilesSrc.includes('return network(request);'),
+    'R4-H7: local-files.js must bypass mount_vfs_sys when X-OS-Sysroot is set',
+  );
+  // Verify H17 post-mint recheck sits strictly between coalescePortalCloudMint and fetch.
+  const mintIdx = clientSrc.indexOf('await coalescePortalCloudMint(');
+  const fetchIdx = clientSrc.indexOf('const resp = await fetch(path, fetchOpts);', mintIdx);
+  assert.ok(mintIdx > 0 && fetchIdx > mintIdx);
+  assert.ok(
+    clientSrc.slice(mintIdx, fetchIdx).includes('if (!portalCloudStillValid())'),
+    'H17: portal_cloud_api must re-verify live portal/sessionGen post-mint before fetch',
+  );
+  // H18: Settings sign-out & account switch call resetIamSessionState() resetting iamData, iamOrgSlug, iamLoadedOrg, iamLoadingOrg, and bumping iamLoadSeq.
+  assert.ok(settingsJs.includes('function resetIamSessionState()'));
+  assert.ok(settingsJs.includes('iamLoadSeq += 1;') && settingsJs.includes('iamData = emptyIamData();'));
+  assert.ok(settingsJs.includes('currentCloudAccountKey() !== reqAcctKey'));
+  assert.ok((settingsJs.match(/resetIamSessionState\(\);/g) || []).length >= 3, 'H18: sign-out click, signed-out snapshot, and account switch must all reset IAM state');
+});
+
+test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and pqcWipeVaultOnLogout skips server DELETE when clearServerShare is false', async () => {
+  const { closeOnLeaving } = await import('../web/http.mjs');
+  const { pqcWipeVaultOnLogout } = await import('../web/pqc-auth-client.js');
+
+  const fetchCalls = [];
+  const beaconCalls = [];
+  const origFetch = globalThis.fetch;
+  const origNav = globalThis.navigator;
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { sendBeacon: (url, body) => { beaconCalls.push({ url, body }); return true; } },
+  });
+  try {
+    // Secondary claim fd -> keepalive fetch with explicit claim headers; ZERO sendBeacon.
+    closeOnLeaving([3], 'sec-epoch', { sysrootId: 'sr:acme:prod:share', claimGeneration: 2 });
+    assert.equal(beaconCalls.length, 0);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/sys');
+    assert.equal(fetchCalls[0].init.method, 'POST');
+    assert.equal(fetchCalls[0].init.keepalive, true);
+    assert.equal(fetchCalls[0].init.credentials, 'same-origin');
+    assert.equal(fetchCalls[0].init.headers['X-OS-Sysroot'], 'sr:acme:prod:share');
+    assert.equal(fetchCalls[0].init.headers['X-OS-Sysroot-Generation'], '2');
+    assert.equal(fetchCalls[0].init.headers['X-Fd-Epoch'], 'sec-epoch');
+
+    // Primary fd -> sendBeacon preserved.
+    closeOnLeaving([4], 'pri-epoch', null);
+    assert.equal(beaconCalls.length, 1);
+    assert.equal(beaconCalls[0].url, '/api/sys?fd_epoch=pri-epoch');
+
+    // R4 H8: local-only wipe skips `DELETE /api/cloud-auth/unlock-share`.
+    const wipeFetches = [];
+    await pqcWipeVaultOnLogout({
+      origin: 'https://os.example',
+      clearServerShare: false,
+      fetchFn: async (url, init) => {
+        wipeFetches.push({ url: String(url), method: init?.method, headers: init?.headers });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(wipeFetches.length, 0, 'clearServerShare: false must not call DELETE /api/cloud-auth/unlock-share');
+
+    // R5 H6: mid-flight `shouldClearServerShare` returning false AFTER `vault_lock` skips DELETE.
+    let vaultLockedFirst = false;
+    await pqcWipeVaultOnLogout({
+      origin: 'https://os.example',
+      clearServerShare: true,
+      expectedUid: 1007,
+      kernelPort: {
+        request: async (op) => {
+          if (op === 'vault_lock') vaultLockedFirst = true;
+          return { workerAck: true, workerErased: true, idbWiped: true };
+        },
+      },
+      shouldClearServerShare: async () => {
+        assert.equal(vaultLockedFirst, true, 'shouldClearServerShare must run AFTER vault_lock await');
+        return false;
+      },
+      fetchFn: async (url, init) => {
+        wipeFetches.push({ url: String(url), method: init?.method, headers: init?.headers });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(wipeFetches.length, 0, 'R5 H6: revoked shouldClearServerShare must suppress DELETE unlock-share');
+
+    // R5 H6: authorized `shouldClearServerShare` attaches `X-OS-Expected-Uid`.
+    await pqcWipeVaultOnLogout({
+      origin: 'https://os.example',
+      clearServerShare: true,
+      expectedUid: 1007,
+      kernelPort: {
+        request: async () => ({ workerAck: true, workerErased: true, idbWiped: true }),
+      },
+      shouldClearServerShare: async () => true,
+      fetchFn: async (url, init) => {
+        wipeFetches.push({ url: String(url), method: init?.method, headers: init?.headers });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(wipeFetches.length, 1);
+    assert.equal(wipeFetches[0].method, 'DELETE');
+    assert.equal(new Headers(wipeFetches[0].headers).get('X-OS-Expected-Uid'), '1007');
+
+    // R5 H6 / R6 H3 / M4 / M5 / M6 / L3 wiring & coalescer sessionGen checks.
+    const { createPortalCloudMintCoalescer } = await import('../web/kernel/vault-host.js');
+    const coalescer = createPortalCloudMintCoalescer({ mintFn: async () => ({ ok: true }) });
+    // Normal sign-out transition: initial invalidate (G -> G+1), unchanged check, single final
+    // invalidate (G+1 -> G+2) returned to caller matches live `getSessionGen()` (no off-by-one!).
+    coalescer.invalidate();
+    const signOutGen = coalescer.getSessionGen();
+    const unchanged = coalescer.getSessionGen() === signOutGen;
+    assert.equal(unchanged, true);
+    const postGen = coalescer.invalidate();
+    assert.equal(postGen, coalescer.getSessionGen(), 'R6 H3: returned postGen must match live sessionGen');
+    // Concurrent sign-in mid-teardown invalidates `unchanged` so POST /api/cloud-auth/logout is skipped.
+    coalescer.invalidate();
+    const genStart = coalescer.getSessionGen();
+    coalescer.invalidate(); // simulates concurrent cloud_sign_in during executeKernelCloudSignOut
+    assert.equal(coalescer.getSessionGen() === genStart, false);
+
+    const [appSrc, clientSrc] = await Promise.all([
+      readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
+      readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+    ]);
+    assert.ok(appSrc.includes('shouldClearServerShare: () => (expectedUid !== null ? canRunRemote() : false)'));
+    assert.ok(appSrc.includes('pendingCloudLogoutUid'));
+    assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(expectedUid)"));
+    assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(pendingCloudLogoutUid)"));
+    assert.ok(clientSrc.includes('portal.selfSignOutGen === expectedSessionGen'));
+    assert.ok(clientSrc.includes('portal.selfSignOutGen = null;'), 'R7 H3: resetPortalCloudSessionState must clear stale selfSignOutGen');
+    assert.ok(clientSrc.includes('if (portalCloudMint.getSessionGen() !== signOutSessionGen) return;'), 'R7 H3: superseded sign-out must skip driveCloudOnlineTarget(stop)');
+    assert.ok(clientSrc.includes('if (!invalidated) portalCloudMint.invalidate();'), 'R6 H3: single invalidate on normal sign-out return');
+    assert.ok(clientSrc.includes('const isSignInOrRegister ='), 'R6 M5: vault_action must enforce cloudSessionGen check');
+    assert.ok(clientSrc.includes('canceledPortalResponse(portal.kind, sessionChanged)'), 'R6 M6: stale portal during guiInput backoff must deliver sanitized cancel');
+    assert.ok(clientSrc.includes('response: redactAccountPortalResponse(portal, response)'));
+    assert.ok(clientSrc.includes('keyless: _kl'));
+
+    // R7 H3 (#1087/#1088): Behavioral test of production `livePortalCloudAccess` from `web/kernel/client.js`.
+    const fnMatch = clientSrc.match(/function livePortalCloudAccess\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'livePortalCloudAccess definition must exist in web/kernel/client.js');
+    let portalAlive = true;
+    let bindingCloudAccess = false;
+    let curSessionGen = 7;
+    const livePortalCloudAccess = new Function(
+      'currentPortal',
+      'bindingFor',
+      'portalCloudMint',
+      `${fnMatch[0]}\nreturn livePortalCloudAccess;`,
+    )(
+      () => portalAlive,
+      () => ({ cloudAccess: bindingCloudAccess }),
+      { getSessionGen: () => curSessionGen },
+    );
+    const signOutPortal = {
+      kind: 'account',
+      surface: 1,
+      action: { action: 'cloud_sign_out' },
+      cloudSessionGen: 5,
+      selfSignOutGen: 7,
+    };
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 7 }),
+      true,
+      'R7 H3: completing cloud_sign_out portal must pass after kernel.cloud_sign_out clears binding.cloudAccess',
+    );
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 6 }),
+      false,
+      'R7 H3: mismatched expectedSessionGen must be rejected',
+    );
+    curSessionGen = 8;
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 7 }),
+      false,
+      'R7 H3: advanced curGen (concurrent sign-in) must invalidate selfSignOutGen',
+    );
+    curSessionGen = 7;
+    portalAlive = false;
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 7 }),
+      false,
+      'R7 H3: dead/rebound portal must be rejected even with matching selfSignOutGen',
+    );
+    portalAlive = true;
+    assert.equal(
+      livePortalCloudAccess(
+        { kind: 'account', surface: 1, action: { action: 'vault_action' }, cloudSessionGen: 7, selfSignOutGen: 7 },
+        { requireSameSessionGen: true, expectedSessionGen: 7 },
+      ),
+      false,
+      'R7 H3: non-sign-out account portal must be rejected even with matching selfSignOutGen',
+    );
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: false }),
+      false,
+      'R7 H3: omitted expectedSessionGen must still require live binding.cloudAccess',
+    );
+    bindingCloudAccess = true;
+    assert.equal(
+      livePortalCloudAccess({ ...signOutPortal, cloudSessionGen: 7 }, { requireSameSessionGen: true }),
+      true,
+      'live binding.cloudAccess with matching cloudSessionGen succeeds without expectedSessionGen',
+    );
+    assert.equal(
+      livePortalCloudAccess({ ...signOutPortal, cloudSessionGen: 6 }, { requireSameSessionGen: true }),
+      false,
+      'stale cloudSessionGen fails when requireSameSessionGen is true',
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+  }
+});

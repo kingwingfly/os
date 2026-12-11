@@ -10,7 +10,8 @@ use crate::{
     db::{Db, int, text},
     tenancy::{
         ApiCaller, clean_display_name, get_namespace, get_org_by_slug, get_sysroot_by_id,
-        get_sysroot_by_slug, list_org_groups, list_org_members, member_role, resolve_api_caller,
+        get_sysroot_by_slug, list_org_groups, list_org_members, member_role,
+        resolve_api_caller_checked,
     },
 };
 use abi::{auth_v2::RemoteScope, sysroot::valid_slug};
@@ -821,7 +822,7 @@ fn profile_access(db: &Db, org: &str, caller: &ApiCaller, target: u32, write: bo
     caller.sa_principal.is_none()
         && member_role(db, org, target).is_some()
         && db.user_by_id(target).is_some_and(|(_, u)| !u.locked)
-        && (!write || target == caller.uid || caller.uid == 0)
+        && (!write || target == caller.uid)
 }
 
 pub fn ensure_oslogin_profile(db: &mut Db, uid: u32) -> Option<OsLoginProfileRecord> {
@@ -1067,8 +1068,16 @@ fn require_caller(
     instance_id: Option<&str>,
     key: Option<&str>,
     guest: Option<&str>,
+    expected_uid: Option<u32>,
 ) -> std::result::Result<ApiCaller, Reply> {
-    match resolve_api_caller(db, proc_token, instance_id, key, guest) {
+    match resolve_api_caller_checked(
+        db,
+        proc_token,
+        instance_id,
+        key,
+        guest,
+        expected_uid,
+    ) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
         Err(r) => Err(r),
@@ -1176,6 +1185,10 @@ pub async fn handle_org_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let url = req.url()?;
     let org_slug_owned = org_slug.to_owned();
@@ -1191,6 +1204,7 @@ pub async fn handle_org_route(
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
@@ -1247,6 +1261,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1348,6 +1363,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1444,6 +1460,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1518,6 +1535,7 @@ pub async fn handle_org_route(
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
@@ -1555,6 +1573,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1613,6 +1632,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1673,6 +1693,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1739,6 +1760,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1792,6 +1814,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1848,6 +1871,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1950,6 +1974,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -2007,6 +2032,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2067,6 +2093,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2196,6 +2223,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -2299,6 +2327,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2362,6 +2391,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return err_ret(r),
@@ -2524,6 +2554,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2591,6 +2622,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2678,6 +2710,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2764,6 +2797,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2800,7 +2834,7 @@ pub async fn handle_org_route(
                 };
                 if !profile_access(db, &org.id, &caller, target_uid, true) {
                     return Reply::error(
-                        "Global profile update requires the member or platform administrator",
+                        "Global OS Login profile update is restricted to the member themselves",
                         403,
                     );
                 }
@@ -2853,6 +2887,7 @@ pub async fn handle_org_route(
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
@@ -2881,6 +2916,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2931,6 +2967,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -3018,6 +3055,16 @@ mod profile_tests {
         assert!(profile_access(&db, "org:a", &caller, 8, false));
         assert!(!profile_access(&db, "org:a", &caller, 8, true));
         assert!(profile_access(&db, "org:a", &caller, 7, true));
+        // Phase 2 (#133): `uid == 0` has NO cross-user write bypass on OS Login profiles.
+        let root_caller = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        assert!(!profile_access(&db, "org:a", &root_caller, 8, true));
         db.run("UPDATE users SET locked=1 WHERE id=8", vec![]);
         assert!(!profile_access(&db, "org:a", &caller, 8, false));
     }
@@ -3050,6 +3097,14 @@ mod profile_tests {
         )
         .unwrap();
         let alice_kem = pqc_auth::volume_key_id_hex(&alice_pk);
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id, slug, display_name, created_at) VALUES('org:default', 'default', 'Test Org', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO namespaces(id, org_id, slug, display_name, created_at) VALUES('ns:default:default', 'org:default', 'default', 'default', ?)",
+            vec![int(now)],
+        );
         db.run(
             "DELETE FROM org_members WHERE org_id = 'org:default' AND uid = 4002",
             vec![],

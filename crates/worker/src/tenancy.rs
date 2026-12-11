@@ -3,6 +3,11 @@
 //! Stored in the primary `OsAuthority` (`"filesystem"`) Durable Object SQLite alongside
 //! `users`, `sessions`, and `credentials`, using idempotent
 //! `CREATE TABLE IF NOT EXISTS` statements.
+#[path = "org_invites.rs"]
+pub(crate) mod org_invites;
+#[path = "publisher_keys.rs"]
+pub(crate) mod publisher_keys;
+
 use crate::{
     api::{self, Reply},
     auth,
@@ -14,9 +19,8 @@ use abi::{
     auth_v2::RemoteScope,
     remote_volume as w,
     sysroot::{
-        CloudContextResponse, DEFAULT_NS_ID, DEFAULT_NS_SLUG, DEFAULT_ORG_ID, DEFAULT_ORG_SLUG,
-        DEFAULT_SYSROOT_ID, DEFAULT_SYSROOT_SLUG, NamespaceRecord, OrgMemberRecord, OrgRecord,
-        OrgRole, SysrootBacking, SysrootRecord, valid_slug,
+        DEFAULT_NS_SLUG, DEFAULT_SYSROOT_ID, NamespaceRecord, OrgMemberRecord, OrgRecord, OrgRole,
+        SysrootBacking, SysrootRecord, valid_slug,
     },
 };
 use cowtree::VolumeId;
@@ -24,10 +28,11 @@ use os_cloud_iam::{
     iam::{IamEffect, resolve_posix_identity},
     tenancy::{
         BreakGlassReq, CreateGroupReq, CreateNamespaceReq, CreateOrgReq, CreateSysrootReq,
-        ForkSysrootReq, GroupMemberReq, MAX_DISPLAY_NAME_LEN, MAX_IMAGE_REF_LEN, OrgGroupRecord,
-        OrgRolePolicy, UpdateSysrootLabelsReq, UpsertMemberReq, cloudfs_do_name,
-        cowfs_volume_id_for, namespace_id_for, org_id_for, org_tenant_name, sysroot_id_for,
-        validate_labels,
+        DEFAULT_MAX_ORGS_PER_USER, ForkSysrootReq, GroupMemberReq, MAX_DISPLAY_NAME_LEN,
+        OrgGroupRecord, OrgView, PatchOrgReq, SysrootClaimView, TransferOwnerReq,
+        UpdateSysrootLabelsReq, UpsertMemberReq, cloudfs_do_name, cowfs_volume_id_for,
+        is_reserved_org_slug, namespace_id_for, org_id_for, org_tenant_name, personal_namespace_id,
+        personal_org_id, personal_org_slug, sysroot_id_for, validate_labels,
     },
 };
 use os_core::permissions::{Store, is_guest_id};
@@ -62,6 +67,12 @@ pub struct AuthorizedSysroot {
     pub gid: u32,
     pub groups: Vec<u32>,
     pub ns: String,
+    /// Primary control-plane user ID (`users.id`) when authorized as a human user (H1 job reauth).
+    #[serde(default)]
+    pub cloud_uid: Option<u32>,
+    /// Canonical service account principal (`serviceAccount:<org>:<slug>`) when authorized as an SA.
+    #[serde(default)]
+    pub sa_principal: Option<String>,
 }
 
 fn default_read_only() -> bool {
@@ -90,10 +101,12 @@ pub struct TenantGrant {
 }
 
 const VOLUME_GRANTER_KEY_HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_granter_key_history(tenant TEXT NOT NULL, dsa_kid_hex TEXT NOT NULL, uid INTEGER, user_id TEXT NOT NULL, principal_kind TEXT NOT NULL, ml_dsa_87_pk_b64 TEXT NOT NULL, revoked_at INTEGER NOT NULL, PRIMARY KEY(tenant, dsa_kid_hex))";
+pub(crate) const RETIRED_ORG_SLUGS_TABLE: &str = "CREATE TABLE IF NOT EXISTS retired_org_slugs(slug TEXT PRIMARY KEY, org_id TEXT NOT NULL, retired_at INTEGER NOT NULL)";
 
 /// Create tenancy tables idempotently (preserving `SCHEMA_VERSION = "11"`).
 pub(crate) const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS orgs(id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS orgs(id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, is_personal INTEGER NOT NULL DEFAULT 0, owner_uid INTEGER, discoverable INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'active')",
+    RETIRED_ORG_SLUGS_TABLE,
     "CREATE TABLE IF NOT EXISTS namespaces(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE INDEX IF NOT EXISTS namespaces_org ON namespaces(org_id)",
     "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
@@ -112,6 +125,11 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
+    crate::db::ensure_column(sql, "orgs", "is_personal", "INTEGER NOT NULL DEFAULT 0")?;
+    crate::db::ensure_column(sql, "orgs", "owner_uid", "INTEGER")?;
+    crate::db::ensure_column(sql, "orgs", "discoverable", "INTEGER NOT NULL DEFAULT 0")?;
+    crate::db::ensure_column(sql, "orgs", "state", "TEXT NOT NULL DEFAULT 'active'")?;
+    sql.exec(RETIRED_ORG_SLUGS_TABLE, None)?;
     // Existing version-11 catalogs acquire an identity before accepting requests.
     #[derive(Deserialize)]
     struct Column {
@@ -141,55 +159,228 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     Ok(())
 }
 
-/// Idempotently seed the default org, namespace, legacy `"filesystem"` sysroot, and memberships.
+fn has_column(db: &Db, table: &str, col: &str) -> bool {
+    #[derive(Deserialize)]
+    struct ColRow {
+        name: String,
+    }
+    db.rows::<ColRow>(&format!("PRAGMA table_info({table})"), vec![])
+        .into_iter()
+        .any(|c| c.name == col)
+}
+
+fn ensure_retired_org_slugs_table(db: &mut Db) {
+    db.run(RETIRED_ORG_SLUGS_TABLE, vec![]);
+}
+
+fn ensure_org_state_column(db: &mut Db) {
+    if has_table(db, "orgs") && !has_column(db, "orgs", "state") {
+        db.run(
+            "ALTER TABLE orgs ADD COLUMN state TEXT NOT NULL DEFAULT 'active'",
+            vec![],
+        );
+    }
+}
+
+pub(crate) fn is_retired_org_slug(db: &Db, slug: &str) -> bool {
+    if !has_table(db, "retired_org_slugs") {
+        return false;
+    }
+    !db.rows::<serde_json::Value>(
+        "SELECT 1 FROM retired_org_slugs WHERE slug = ? LIMIT 1",
+        vec![text(slug)],
+    )
+    .is_empty()
+}
+
+pub(crate) fn is_org_deleting(db: &Db, org_id: &str) -> bool {
+    if !has_table(db, "orgs") || !has_column(db, "orgs", "state") {
+        return false;
+    }
+    db.rows::<ConfigVal>(
+        "SELECT state AS v FROM orgs WHERE id = ? LIMIT 1",
+        vec![text(org_id)],
+    )
+    .pop()
+    .is_some_and(|r| r.v == "deleting")
+}
+
+fn sync_org_owner_uid(db: &mut Db, org_id: &str, departed_uid: u32, current_owner_uid: Option<u32>) {
+    if current_owner_uid == Some(departed_uid)
+        && let Some(next_owner) = active_owner_uids(db, org_id).first().copied()
+    {
+        db.run(
+            "UPDATE orgs SET owner_uid = ? WHERE id = ?",
+            vec![int(next_owner), text(org_id)],
+        );
+    }
+}
+
+/// Idempotently initialize global `cloud_config` defaults and safely backfill missing personal
+/// workspaces for pre-upgrade non-guest accounts.
+/// Phase 2 (#133): `org:default`, `ns:default:default`, and `sr:default:default:default` are
+/// retired and no longer seeded; every account receives its own isolated personal workspace via
+/// [`provision_personal_workspace`].
 pub fn ensure_bootstrap(db: &mut Db) {
-    let now = auth::now();
-    db.run(
-        "INSERT OR IGNORE INTO orgs(id, slug, display_name, created_at) VALUES(?, ?, ?, ?)",
-        vec![
-            text(DEFAULT_ORG_ID),
-            text(DEFAULT_ORG_SLUG),
-            text("Default Organization"),
-            int(now),
-        ],
-    );
-    db.run(
-        "INSERT OR IGNORE INTO namespaces(id, org_id, slug, display_name, created_at) VALUES(?, ?, ?, ?, ?)",
-        vec![
-            text(DEFAULT_NS_ID),
-            text(DEFAULT_ORG_ID),
-            text(DEFAULT_NS_SLUG),
-            text("default"),
-            int(now),
-        ],
-    );
-    db.run(
-        "INSERT OR IGNORE INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) VALUES(?, ?, ?, ?, ?, 'cloudfs', NULL, NULL, NULL, 'filesystem', '{}', 0, ?, lower(hex(randomblob(16))))",
-        vec![
-            text(DEFAULT_SYSROOT_ID),
-            text(DEFAULT_ORG_ID),
-            text(DEFAULT_NS_ID),
-            text(DEFAULT_SYSROOT_SLUG),
-            text("Default Cloud Sysroot"),
-            int(now),
-        ],
-    );
     db.run(
         "INSERT OR IGNORE INTO cloud_config(k, v) VALUES('break_glass_disabled', '0')",
         vec![],
     );
+    ensure_retired_org_slugs_table(db);
+    ensure_org_state_column(db);
+    if has_table(db, "users") && has_table(db, "orgs") {
+        #[derive(Deserialize)]
+        struct ExistingUser {
+            id: u32,
+            name: String,
+        }
+        let users = db.rows::<ExistingUser>("SELECT id, name FROM users ORDER BY id", vec![]);
+        for u in users {
+            if !is_guest_id(u.id) {
+                let _ = provision_personal_workspace(db, u.id, &u.name);
+            }
+        }
+    }
 }
 
-/// Add a newly created non-guest cloud account to `org:default` as `member`.
-pub fn add_default_org_member(db: &mut Db, uid: u32) {
-    if is_guest_id(uid) {
-        return;
+/// Idempotently provision an isolated personal workspace (`org:personal-{uid}`,
+/// `ns:personal-{uid}:default`, `is_personal = 1`, `owner_uid = uid`, role `owner`) for a
+/// non-guest cloud account. Does NOT seed a default `cloudfs` sysroot or join `org:default`.
+///
+/// Safety on upgraded catalogs: if an `orgs` row already occupies `org:personal-{uid}` or slug
+/// `personal-{uid}` with `is_personal == 0` or a different `owner_uid` (or the slug is retired),
+/// returns `false` WITHOUT modifying that row or granting `uid` membership!
+pub fn provision_personal_workspace(db: &mut Db, uid: u32, username: &str) -> bool {
+    if is_guest_id(uid)
+        || !has_table(db, "orgs")
+        || !has_table(db, "org_members")
+        || !has_table(db, "namespaces")
+    {
+        return false;
     }
-    let role = if uid == 0 { "owner" } else { "member" };
+    #[derive(Deserialize)]
+    struct ExistingOrgRow {
+        id: String,
+        is_personal: u8,
+        owner_uid: Option<u32>,
+    }
+    let slug = personal_org_slug(uid);
+    let org_id = personal_org_id(uid);
+    let ns_id = personal_namespace_id(uid);
+    if is_retired_org_slug(db, &slug) {
+        return false;
+    }
+    let existing = db
+        .rows::<ExistingOrgRow>(
+            "SELECT id, is_personal, owner_uid FROM orgs WHERE id = ? OR slug = ? LIMIT 1",
+            vec![text(&org_id), text(&slug)],
+        )
+        .pop();
+    let now = auth::now();
+    match existing {
+        Some(row) => {
+            if row.id != org_id || row.is_personal == 0 || row.owner_uid != Some(uid) {
+                return false;
+            }
+        }
+        None => {
+            let label = username.trim();
+            let raw_display = if label.is_empty() {
+                format!("Personal Workspace ({uid})")
+            } else {
+                format!("{label}'s Workspace")
+            };
+            let display_name: String = raw_display.chars().take(MAX_DISPLAY_NAME_LEN).collect();
+            db.run(
+                "INSERT OR IGNORE INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) \
+                 VALUES(?, ?, ?, ?, 1, ?, 0)",
+                vec![
+                    text(&org_id),
+                    text(&slug),
+                    text(&display_name),
+                    int(now),
+                    int(uid),
+                ],
+            );
+            let verified = db
+                .rows::<ExistingOrgRow>(
+                    "SELECT id, is_personal, owner_uid FROM orgs WHERE id = ? LIMIT 1",
+                    vec![text(&org_id)],
+                )
+                .pop();
+            let Some(row) = verified else {
+                return false;
+            };
+            if row.id != org_id || row.is_personal == 0 || row.owner_uid != Some(uid) {
+                return false;
+            }
+        }
+    }
     db.run(
-        "INSERT OR IGNORE INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, ?, ?)",
-        vec![text(DEFAULT_ORG_ID), int(uid), text(role), int(auth::now())],
+        "INSERT OR IGNORE INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, 'owner', ?)",
+        vec![text(&org_id), int(uid), int(now)],
     );
+    db.run(
+        "INSERT OR IGNORE INTO namespaces(id, org_id, slug, display_name, created_at) \
+         VALUES(?, ?, ?, 'default', ?)",
+        vec![text(&ns_id), text(&org_id), text(DEFAULT_NS_SLUG), int(now)],
+    );
+    true
+}
+
+/// Parse `MAX_ORGS_PER_USER` env var. Defaults to `16` when unset; **fails closed** (`None`) on
+/// any unparseable/invalid value (e.g. empty string, negative, non-numeric, overflow).
+pub(crate) fn parse_max_orgs_per_user(raw: Option<&str>) -> Option<usize> {
+    let Some(value) = raw else {
+        return Some(DEFAULT_MAX_ORGS_PER_USER);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
+}
+
+pub(crate) fn max_orgs_per_user_from_env(env: &Env) -> Option<usize> {
+    let raw = env.var("MAX_ORGS_PER_USER").ok().map(|v| v.to_string());
+    parse_max_orgs_per_user(raw.as_deref())
+}
+
+pub(crate) fn check_owner_org_quota(
+    db: &Db,
+    uid: u32,
+    max_orgs_per_user: Option<usize>,
+) -> std::result::Result<(), Reply> {
+    let Some(max_orgs) = max_orgs_per_user else {
+        return Err(Reply::error(
+            "Organization ownership grant disabled: invalid MAX_ORGS_PER_USER configuration",
+            503,
+        ));
+    };
+    let owned = count_owned_non_personal_orgs(db, uid);
+    if owned >= max_orgs {
+        return Err(Reply::error(
+            &format!("Organization quota exceeded (max {max_orgs} owned organizations per user)"),
+            403,
+        ));
+    }
+    Ok(())
+}
+
+fn count_owned_non_personal_orgs(db: &Db, uid: u32) -> usize {
+    #[derive(Deserialize)]
+    struct CountRow {
+        n: u64,
+    }
+    db.rows::<CountRow>(
+        "SELECT COUNT(*) AS n FROM org_members m \
+         JOIN orgs o ON o.id = m.org_id \
+         WHERE m.uid = ? AND m.role = 'owner' AND o.is_personal = 0",
+        vec![int(uid)],
+    )
+    .pop()
+    .map(|r| r.n as usize)
+    .unwrap_or(0)
 }
 
 #[derive(Deserialize)]
@@ -235,24 +426,44 @@ struct UidRow {
     uid: u32,
 }
 
-/// True when at least one unlocked non-root `Owner` or `Admin` exists in `org_id`.
-pub fn has_non_root_org_admin(db: &Db, org_id: &str) -> bool {
-    let candidates = db.rows::<UidRow>(
-        "SELECT uid FROM org_members WHERE org_id = ? AND uid != 0 AND role IN ('owner', 'admin')",
-        vec![text(org_id)],
-    );
-    candidates.into_iter().any(|row| {
-        db.user_by_id(row.uid)
-            .is_some_and(|(_, u)| !u.locked && !is_guest_id(u.id))
-    })
+/// True when `uid` is an active, unlocked, non-guest account that can actually authenticate into
+/// and administer `org_id`. Excludes `uid == 0` when `break_glass_disabled` is set and root has
+/// no active OIDC account binding for an enabled OIDC provider belonging to `org_id` (otherwise
+/// root is rejected by `identity::org_login_allowed`).
+pub(crate) fn is_usable_org_owner_uid(db: &Db, org_id: &str, uid: u32) -> bool {
+    if is_guest_id(uid) || !db.user_by_id(uid).is_some_and(|(_, u)| !u.locked) {
+        return false;
+    }
+    if uid == 0
+        && break_glass_disabled(db)
+        && !crate::identity::user_has_active_org_oidc_binding(db, org_id, 0)
+    {
+        return false;
+    }
+    true
 }
 
-fn owner_count(db: &Db, org_id: &str) -> usize {
+/// Active, unlocked, usable, non-guest user IDs currently holding the `owner` role in `org_id`.
+/// Excludes `uid == 0` when `break_glass_disabled` is set and root has no active OIDC account
+/// binding for an enabled OIDC provider belonging to `org_id` (otherwise root is rejected by
+/// `identity::org_login_allowed` and counting it would let the last usable owner depart).
+pub(crate) fn active_owner_uids(db: &Db, org_id: &str) -> Vec<u32> {
     db.rows::<UidRow>(
-        "SELECT uid FROM org_members WHERE org_id = ? AND role = 'owner'",
+        "SELECT uid FROM org_members WHERE org_id = ? AND role = 'owner' ORDER BY uid",
         vec![text(org_id)],
     )
-    .len()
+    .into_iter()
+    .filter(|row| is_usable_org_owner_uid(db, org_id, row.uid))
+    .map(|r| r.uid)
+    .collect()
+}
+
+/// Number of active unlocked owners remaining in `org_id` if `excluding_uid` ceases to be an owner.
+fn remaining_active_owners(db: &Db, org_id: &str, excluding_uid: u32) -> usize {
+    active_owner_uids(db, org_id)
+        .into_iter()
+        .filter(|&u| u != excluding_uid)
+        .count()
 }
 
 /// Authorize a `StorageVolume`, `ClusterState`, or `Registry` tenant shard (`u<uid>` or `org-<slug>`),
@@ -326,8 +537,11 @@ pub fn authorize_tenant(
         }
         _ => None,
     };
+    // Phase 2 (#133): parameter kept as a conflict-free integration seam, always treated as `false`.
+    let _ = allow_unrestricted_other_user;
     let hierarchy_pinned = scope.namespace_id.is_some() || scope.sysroot_id.is_some();
-    let mut admin = !is_node && cred_uid == 0;
+    // Phase 2 (#133): `uid == 0` gets ZERO implicit admin bypass on personal or cross-user shards.
+    let mut admin = false;
     let mut force_ro = scope.sysroot_ro;
     let mut volume_read = volume.is_some();
     let mut volume_write = volume_read && !scope.volumes_ro && !scope.sysroot_ro;
@@ -428,13 +642,7 @@ pub fn authorize_tenant(
                 admin = false;
             }
         }
-    } else if sa_principal.is_some()
-        || hierarchy_pinned
-        || (tenant != format!("u{cred_uid}")
-            && !(allow_unrestricted_other_user
-                && admin
-                && abi::cluster_state::valid_tenant_name(&tenant)))
-    {
+    } else if sa_principal.is_some() || hierarchy_pinned || tenant != format!("u{cred_uid}") {
         return None;
     }
     if force_ro {
@@ -2040,6 +2248,26 @@ pub(crate) fn delete_pending_volume_revocation(db: &mut Db, id: &str) {
     );
 }
 
+/// Snapshot live IAM-allowed active `ML-KEM-1024` key IDs per volume in `tenant` so server-side
+/// `StorageVolume` DO handoff delivery enforces `(approved − revoked) ∩ IAM-allowed`.
+pub(crate) fn volume_iam_allowed_kids_map(
+    db: &Db,
+    tenant: &str,
+    volume_ids: impl IntoIterator<Item = String>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for vol in volume_ids {
+        if map.contains_key(&vol) {
+            continue;
+        }
+        let kids = list_volume_member_keys(db, tenant, &vol)
+            .map(|dir| dir.members.into_iter().map(|m| m.kem_kid_hex).collect())
+            .unwrap_or_default();
+        map.insert(vol, kids);
+    }
+    map
+}
+
 /// Replay and drain every pending revocation outbox row for `(tenant, volume_id)` to the tenant's
 /// `StorageVolume` DO, deleting each row **strictly** after a confirmed HTTP `200`, and returning
 /// every per-volume [`crate::storage_do::SkippedRotationHandoff`] reported by the DO. Fails closed
@@ -2062,7 +2290,28 @@ pub(crate) async fn drain_pending_volume_revocations_with_outcome(
     for row in rows {
         let cmd: crate::storage_do::RevokeMemberKeysCmd = serde_json::from_str(&row.payload_json)
             .map_err(|e| Error::RustError(format!("corrupt pending revocation {}: {e}", row.id)))?;
-        let outcome = crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd).await?;
+        let iam_map = if cmd.reason == crate::storage_do::RevocationReason::IdentityRotation
+            && (!cmd.handoffs.is_empty() || !cmd.expected_staged_handoffs.is_empty())
+        {
+            let tenant_for_iam = cmd.tenant.clone();
+            let vols: Vec<String> = cmd
+                .handoffs
+                .iter()
+                .map(|h| h.volume_id.0.clone())
+                .chain(
+                    cmd.expected_staged_handoffs
+                        .iter()
+                        .map(|s| s.volume_id.clone()),
+                )
+                .collect();
+            Some(crate::db::transact(state, move |db| {
+                (volume_iam_allowed_kids_map(db, &tenant_for_iam, vols), false)
+            })?)
+        } else {
+            None
+        };
+        let outcome =
+            crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd, iam_map.as_ref()).await?;
         skipped.extend(outcome.skipped_handoffs);
         let id_owned = row.id;
         crate::db::transact(state, move |db| {
@@ -2109,6 +2358,12 @@ struct OrgRow {
     slug: String,
     display_name: String,
     created_at: u64,
+    #[serde(default)]
+    is_personal: u8,
+    #[serde(default)]
+    owner_uid: Option<u32>,
+    #[serde(default)]
+    discoverable: u8,
 }
 
 impl From<OrgRow> for OrgRecord {
@@ -2118,6 +2373,22 @@ impl From<OrgRow> for OrgRecord {
             slug: r.slug,
             display_name: r.display_name,
             created_at: r.created_at,
+        }
+    }
+}
+
+impl From<OrgRow> for OrgView {
+    fn from(r: OrgRow) -> Self {
+        Self {
+            is_personal: r.is_personal != 0,
+            owner_uid: r.owner_uid,
+            discoverable: r.discoverable != 0,
+            org: OrgRecord {
+                id: r.id,
+                slug: r.slug,
+                display_name: r.display_name,
+                created_at: r.created_at,
+            },
         }
     }
 }
@@ -2206,13 +2477,43 @@ struct GroupRow {
     created_at: u64,
 }
 
-pub(crate) fn get_org_by_slug(db: &Db, slug: &str) -> Option<OrgRecord> {
+pub(crate) fn get_org_view_by_slug(db: &Db, slug: &str) -> Option<OrgView> {
     db.rows::<OrgRow>(
-        "SELECT id, slug, display_name, created_at FROM orgs WHERE slug = ?",
+        "SELECT id, slug, display_name, created_at, is_personal, owner_uid, discoverable \
+         FROM orgs WHERE slug = ?",
         vec![text(slug)],
     )
     .pop()
     .map(Into::into)
+}
+
+pub(crate) fn get_org_view_by_id(db: &Db, org_id: &str) -> Option<OrgView> {
+    db.rows::<OrgRow>(
+        "SELECT id, slug, display_name, created_at, is_personal, owner_uid, discoverable \
+         FROM orgs WHERE id = ?",
+        vec![text(org_id)],
+    )
+    .pop()
+    .map(Into::into)
+}
+
+pub(crate) fn get_org_by_slug(db: &Db, slug: &str) -> Option<OrgRecord> {
+    get_org_view_by_slug(db, slug).map(|v| v.org)
+}
+
+/// Resolve the monotonic `claim_generation` (`0` for `cowfs`, `>= 1` for `cloudfs`).
+pub(crate) fn sysroot_claim_generation(db: &Db, sr: &SysrootRecord) -> u64 {
+    if sr.backing != SysrootBacking::Cloudfs {
+        return 0;
+    }
+    crate::cloudfs_claims::lookup_active_claim(db, &sr.id)
+        .map(|c| c.generation.max(1))
+        .unwrap_or(1)
+}
+
+pub(crate) fn sysroot_claim_view(db: &Db, sr: SysrootRecord) -> SysrootClaimView {
+    let claim_generation = sysroot_claim_generation(db, &sr);
+    SysrootClaimView::from_record(sr, claim_generation)
 }
 
 pub(crate) fn get_namespace(db: &Db, org_id: &str, ns_slug: &str) -> Option<NamespaceRecord> {
@@ -2340,15 +2641,23 @@ pub(crate) fn get_sysroot_by_slug(
     .and_then(SysrootRow::into_record)
 }
 
-fn list_user_orgs(db: &Db, caller: &ApiCaller) -> Vec<OrgRecord> {
+fn list_user_org_views(db: &Db, caller: &ApiCaller) -> Vec<OrgView> {
     let rows = db.rows::<OrgRow>(
-        "SELECT id, slug, display_name, created_at FROM orgs ORDER BY created_at, slug",
+        "SELECT id, slug, display_name, created_at, is_personal, owner_uid, discoverable \
+         FROM orgs ORDER BY is_personal DESC, created_at, slug",
         vec![],
     );
     rows.into_iter()
         .filter(|o| caller.allows_org(db, &o.id))
         .filter(|o| crate::iam::actor_has_org_access(db, &o.id, &o.slug, caller))
         .map(Into::into)
+        .collect()
+}
+
+fn list_user_orgs(db: &Db, caller: &ApiCaller) -> Vec<OrgRecord> {
+    list_user_org_views(db, caller)
+        .into_iter()
+        .map(|v| v.org)
         .collect()
 }
 
@@ -2525,16 +2834,26 @@ impl ApiCaller {
             .is_some_and(|c| c.is_node() || c.is_bootstrap())
     }
 
+    /// Phase 2 (#133): `root` (`uid == 0`) may only manage its own `bootstrap-root` break-glass
+    /// toggle (no `org:default` dependency, never accessible to service accounts, machine
+    /// credentials, org-scoped credentials, read-only credentials, or other users).
+    /// Toggling via `POST /api/cloud/admin/break-glass` additionally requires active `pqcSudo`.
     fn can_manage_break_glass(&self, db: &Db) -> bool {
+        self.uid == 0
+            && self.sa_principal.is_none()
+            && !self.machine_credential()
+            && self.scope.is_none()
+            && !self.forced_ro()
+            && db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
+    }
+
+    fn has_active_sudo(&self, db: &Db) -> bool {
         self.sa_principal.is_none()
             && !self.machine_credential()
-            && self.allows_org(db, DEFAULT_ORG_ID)
             && self
-                .scope
-                .as_ref()
-                .is_none_or(|s| scope_matches_resource(s, DEFAULT_ORG_ID, None, None, None))
-            && !self.forced_ro()
-            && member_role(db, DEFAULT_ORG_ID, self.uid).is_some_and(OrgRole::can_manage_org)
+                .session_key
+                .as_deref()
+                .is_some_and(|k| auth::sudo_active(db, Some(k)))
     }
 
     pub(crate) fn pinned_org(&self) -> Option<&str> {
@@ -2559,6 +2878,16 @@ impl ApiCaller {
     }
     pub(crate) fn forced_ro(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.sysroot_ro)
+    }
+    /// True when the credential is restricted to a narrower sub-org resource (namespace, sysroot,
+    /// or explicit volume list) and therefore must NOT execute org-wide account/membership mutations.
+    pub(crate) fn has_narrow_resource_pin(&self) -> bool {
+        self.pinned_ns().is_some()
+            || self.pinned_sr().is_some()
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|s| !s.volume_ids.is_empty())
     }
     pub(crate) fn allows_org(&self, db: &Db, org_id: &str) -> bool {
         self.pinned_org().is_none_or(|p| p == org_id)
@@ -2618,6 +2947,20 @@ pub(crate) fn resolve_api_caller(
                 401,
             ));
         }
+        if !cred.is_service_account()
+            && cred.uid == 0
+            && (db.controller(&cred.owner()).is_some_and(|ctrl| ctrl != 0)
+                || cred
+                    .ns
+                    .strip_prefix("session.")
+                    .and_then(|sk| db.session(sk))
+                    .is_some_and(|s| s.user != 0))
+        {
+            return Err(Reply::error(
+                "Pre-upgrade sudo credential with non-root controller is not permitted; re-authenticate",
+                403,
+            ));
+        }
         let sa_principal = cred.sa_principal();
         let username = sa_principal
             .clone()
@@ -2648,6 +2991,89 @@ pub(crate) fn resolve_api_caller(
     Ok(None)
 }
 
+/// Resolve the live API caller inside a transaction and atomically enforce optional
+/// `X-OS-Expected-Uid` binding (`409 {"error":"cloud_session_changed"}` on mismatch).
+pub(crate) fn resolve_api_caller_checked(
+    db: &Db,
+    proc_token: Option<&str>,
+    instance_id: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+    expected_uid: Option<u32>,
+) -> std::result::Result<Option<ApiCaller>, Reply> {
+    let caller = resolve_api_caller(db, proc_token, instance_id, key, guest)?;
+    if let Some(ref c) = caller {
+        auth::check_expected_uid_value(expected_uid, c.uid)?;
+    }
+    Ok(caller)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decode a single URL path segment as UTF-8, rejecting malformed `%` escapes,
+/// `%00` (NUL), `%2f`/`%2F` (`/`), `%5c`/`%5C` (`\`), invalid UTF-8, and `.`/`..` traversal
+/// segments with HTTP `400`.
+pub(crate) fn decode_path_segment(raw: &str) -> std::result::Result<String, Reply> {
+    let decoded = if !raw.contains('%') {
+        if raw.bytes().any(|b| b == 0 || b == b'/' || b == b'\\') {
+            return Err(Reply::error("Invalid path segment", 400));
+        }
+        raw.to_owned()
+    } else {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err(Reply::error("Invalid percent-encoding in path segment", 400));
+                }
+                let hi = hex_nibble(bytes[i + 1])
+                    .ok_or_else(|| Reply::error("Invalid percent-encoding in path segment", 400))?;
+                let lo = hex_nibble(bytes[i + 2])
+                    .ok_or_else(|| Reply::error("Invalid percent-encoding in path segment", 400))?;
+                let val = (hi << 4) | lo;
+                if val == 0 || val == b'/' || val == b'\\' {
+                    return Err(Reply::error(
+                        "Forbidden percent-encoded byte in path segment",
+                        400,
+                    ));
+                }
+                out.push(val);
+                i += 3;
+            } else {
+                let b = bytes[i];
+                if b == 0 || b == b'/' || b == b'\\' {
+                    return Err(Reply::error("Invalid path segment", 400));
+                }
+                out.push(b);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).map_err(|_| Reply::error("Invalid UTF-8 in path segment", 400))?
+    };
+    if decoded == "." || decoded == ".." {
+        return Err(Reply::error("Invalid path segment", 400));
+    }
+    Ok(decoded)
+}
+
+/// Split and strictly percent-decode `/api/cloud/*` path segments once at the Worker boundary.
+pub(crate) fn decode_cloud_path_segments(path: &str) -> std::result::Result<Vec<String>, Reply> {
+    let rest = path.strip_prefix("/api/cloud").unwrap_or("");
+    rest.split('/')
+        .filter(|s| !s.is_empty())
+        .map(decode_path_segment)
+        .collect()
+}
+
 pub(crate) fn clean_display_name(raw: &str, fallback: &str) -> std::result::Result<String, Reply> {
     let trimmed = raw.trim();
     let chosen = if trimmed.is_empty() {
@@ -2664,12 +3090,12 @@ pub(crate) fn clean_display_name(raw: &str, fallback: &str) -> std::result::Resu
     Ok(chosen.to_owned())
 }
 
-fn valid_image_ref(raw: &str) -> bool {
+fn valid_snapshot_name(raw: &str) -> bool {
     let s = raw.trim();
     !s.is_empty()
-        && s.len() <= MAX_IMAGE_REF_LEN
+        && s.len() <= 128
         && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@')
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')
         })
 }
 
@@ -2716,6 +3142,9 @@ pub(crate) fn authorize_sysroot(
     key: Option<&str>,
     guest: Option<&str>,
 ) -> std::result::Result<AuthorizedSysroot, Errno> {
+    if id == DEFAULT_SYSROOT_ID {
+        return Err(Errno::EACCES);
+    }
     let sr = get_sysroot_by_id(db, id).ok_or(Errno::ENOENT)?;
     if sr.backing != SysrootBacking::Cloudfs {
         return Err(Errno::EINVAL);
@@ -2782,6 +3211,8 @@ pub(crate) fn authorize_sysroot(
     } else {
         Db::namespace(key, guest)
     };
+    let cloud_uid = caller.sa_principal.is_none().then_some(caller.uid);
+    let sa_principal = caller.sa_principal;
     Ok(AuthorizedSysroot {
         generation: sysroot_generation(db, &sr.id).ok_or(Errno::ESTALE)?,
         sysroot_id: sr.id,
@@ -2793,6 +3224,183 @@ pub(crate) fn authorize_sysroot(
         gid: posix.gid,
         groups: posix.groups,
         ns,
+        cloud_uid,
+        sa_principal,
+    })
+}
+
+/// Live primary IAM and POSIX authorization returned for a running secondary `JobRunner` task
+/// (R4 H1 / R5 H1–H2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct JobSysrootAuth {
+    pub read_only: bool,
+    pub generation: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+    pub root_squashed: bool,
+}
+
+/// Constrain a secondary `JobRunner` credential's launch-time POSIX identity by the freshly
+/// revalidated primary `AuthorizedSysroot` (R5 H1–H2):
+/// - Service accounts require an exact `uid` match (`EACCES` on slug delete+recreate).
+/// - Revoked `posix_root` / enabled `root_squash` / removed org groups take effect immediately.
+/// - Mid-run privilege grants (`posix_root` or newly added supplementary groups) never escalate a
+///   non-root job beyond its launch-time credential.
+pub(crate) fn constrain_job_identity(
+    base: &os_core::permissions::Identity,
+    ext: &AuthorizedSysroot,
+) -> std::result::Result<os_core::permissions::Identity, Errno> {
+    if ext.sa_principal.is_some() && base.id != ext.uid {
+        return Err(Errno::EACCES);
+    }
+    let id = if base.id != 0 && ext.uid == 0 {
+        base.id
+    } else {
+        ext.uid
+    };
+    let group = if base.group != 0 && ext.gid == 0 {
+        base.group
+    } else {
+        ext.gid
+    };
+    let groups = if base.id == 0 {
+        ext.groups
+            .iter()
+            .copied()
+            .filter(|&g| id == 0 || g != 0)
+            .collect()
+    } else {
+        base.groups
+            .iter()
+            .copied()
+            .filter(|g| ext.groups.contains(g))
+            .collect()
+    };
+    Ok(os_core::permissions::Identity { id, group, groups })
+}
+
+/// Re-evaluate live primary IAM and POSIX authorization for a running secondary `JobRunner` task
+/// (R4 H1 / R5 H1–H2). Enforces monotonic `read_only` (`prior_read_only || !can_write`), binds
+/// service-account principals to their non-reused `expected_sa_uid`, recomputes live POSIX
+/// `(uid, gid, groups, root_squashed)`, and fails closed (`EACCES`) when the submitting principal
+/// is absent, locked, disabled, replaced, removed from the org, blocked by SSO/deny policy, or
+/// lacks both `mount_rw` and `mount_ro`.
+pub(crate) fn authorize_sysroot_for_job(
+    db: &Db,
+    id: &str,
+    cloud_uid: Option<u32>,
+    sa_principal: Option<&str>,
+    expected_sa_uid: Option<u32>,
+    ns: &str,
+    prior_read_only: bool,
+) -> std::result::Result<JobSysrootAuth, Errno> {
+    if id == DEFAULT_SYSROOT_ID {
+        return Err(Errno::EACCES);
+    }
+    let sr = get_sysroot_by_id(db, id).ok_or(Errno::ENOENT)?;
+    if sr.backing != SysrootBacking::Cloudfs {
+        return Err(Errno::EINVAL);
+    }
+    let generation = sysroot_generation(db, &sr.id).ok_or(Errno::ESTALE)?;
+    let caller = if let Some(sp) = sa_principal.map(str::trim).filter(|s| !s.is_empty()) {
+        let exp_uid = expected_sa_uid.ok_or(Errno::EACCES)?;
+        let rest = sp.strip_prefix("serviceAccount:").ok_or(Errno::EACCES)?;
+        let (p_org, slug) = rest.split_once(':').ok_or(Errno::EACCES)?;
+        if p_org != sr.org_slug || !has_table(db, "service_accounts") {
+            return Err(Errno::EACCES);
+        }
+        #[derive(Deserialize)]
+        struct SaRow {
+            posix_uid: u32,
+            disabled: i64,
+        }
+        let sa = db
+            .rows::<SaRow>(
+                "SELECT posix_uid, disabled FROM service_accounts WHERE org_id = ? AND slug = ?",
+                vec![text(&sr.org_id), text(slug)],
+            )
+            .pop()
+            .filter(|r| r.disabled == 0 && r.posix_uid == exp_uid)
+            .ok_or(Errno::EACCES)?;
+        ApiCaller {
+            uid: sa.posix_uid,
+            username: sp.to_owned(),
+            sa_principal: Some(sp.to_owned()),
+            session_key: None,
+            scope: None,
+            cred: None,
+        }
+    } else if let Some(uid) = cloud_uid {
+        let (username, user) = db.user_by_id(uid).ok_or(Errno::EACCES)?;
+        if user.locked {
+            return Err(Errno::EACCES);
+        }
+        ApiCaller {
+            uid,
+            username,
+            sa_principal: None,
+            session_key: ns
+                .strip_prefix("session.")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            scope: None,
+            cred: None,
+        }
+    } else {
+        return Err(Errno::EACCES);
+    };
+    if !caller.allows_org(db, &sr.org_id) {
+        return Err(Errno::EACCES);
+    }
+    let check = |perm| {
+        crate::iam::check_permission_actor(
+            db,
+            &sr.org_id,
+            &sr.org_slug,
+            &sr.id,
+            Some("sysroot"),
+            Some(sr.backing.as_str()),
+            &caller,
+            perm,
+        )
+        .allowed
+    };
+    let can_write = check("sysroot.roots.mount_rw");
+    if !can_write && !check("sysroot.roots.mount_ro") {
+        return Err(Errno::EACCES);
+    }
+    let read_only = prior_read_only || !can_write;
+    let posix_root = caller.sa_principal.is_none() && check("sysroot.roots.posix_root");
+    let config = crate::iam::get_sysroot_posix_config(db, &sr.id);
+    let (uid, gid, groups) = if caller.sa_principal.is_some() {
+        (caller.uid, caller.uid, vec![])
+    } else {
+        let profile =
+            crate::iam::get_or_default_oslogin_profile(db, caller.uid).ok_or(Errno::EACCES)?;
+        (
+            profile.posix_uid,
+            profile.posix_gid,
+            crate::iam::caller_org_group_gids(db, &sr.org_id, caller.uid),
+        )
+    };
+    let posix = resolve_posix_identity(
+        caller.uid,
+        uid,
+        gid,
+        &groups,
+        read_only,
+        posix_root,
+        config.root_squash,
+        config.fs_group,
+    );
+    Ok(JobSysrootAuth {
+        read_only,
+        generation,
+        uid: posix.uid,
+        gid: posix.gid,
+        groups: posix.groups,
+        root_squashed: posix.root_squashed,
     })
 }
 
@@ -2802,7 +3410,7 @@ pub(crate) fn authorize_sysroot(
 
 async fn storage_fork(
     env: &Env,
-    command: crate::storage_do::CatalogFork,
+    command: crate::storage_do::CatalogForkRequest,
 ) -> std::result::Result<Option<w::VolumeHead>, Errno> {
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_body(Some(
@@ -2814,7 +3422,7 @@ async fn storage_fork(
         .map_err(|_| Errno::EIO)?;
     let mut resp = env
         .durable_object("STORAGE")
-        .and_then(|ns| ns.get_by_name(&format!("tenant:{}", command.tenant)))
+        .and_then(|ns| ns.get_by_name(&format!("tenant:{}", command.fork.tenant)))
         .map_err(|_| Errno::EIO)?
         .fetch_with_request(req)
         .await
@@ -2844,6 +3452,8 @@ pub(crate) struct CatalogDelete {
     pub tenant: Option<String>,
     pub volume_id: Option<String>,
     pub do_name: Option<String>,
+    #[serde(default)]
+    pub claim_generation: Option<u64>,
 }
 
 fn clear_sysroot_policy(db: &mut Db, id: &str) {
@@ -2875,26 +3485,1199 @@ fn begin_sysroot_delete(
         clear_sysroot_policy(db, &sr.id);
         crate::iam::bump_policy_epoch(db, &sr.org_id);
     }
+    let claim_generation = sr.do_name.as_ref().and_then(|_| {
+        crate::cloudfs_claims::lookup_active_claim(db, &sr.id).map(|c| c.generation)
+    });
     Ok(CatalogDelete {
         id: sr.id.clone(),
         generation,
         tenant: sr.tenant.clone(),
         volume_id: sr.volume_id.clone(),
         do_name: sr.do_name.clone(),
+        claim_generation,
     })
 }
 
 fn finish_sysroot_delete(db: &mut Db, plan: &CatalogDelete) {
+    let matched = db.rows::<ConfigVal>(
+        "SELECT id AS v FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
+        vec![text(&plan.id), text(&plan.generation)],
+    );
+    if matched.is_empty() {
+        return;
+    }
+    if plan.do_name.is_some() {
+        // Retire BEFORE removing the `sysroots` row so legacy pre-Phase-2 rowless `cloudfs`
+        // sysroots are still visible to `retire_claim` when recording their gen-1 tombstone,
+        // while keeping both updates atomic in this single SQLite transaction.
+        let _ = crate::cloudfs_claims::retire_claim(db, &plan.id, auth::now());
+    }
     db.run(
         "DELETE FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
         vec![text(&plan.id), text(&plan.generation)],
     );
 }
 
+/// Purge all catalog, IAM, identity, invite, and publisher-key rows belonging to a non-personal org
+/// after its backing sysroots have been purged. Preserves deleted `cloudfs_claims` rows (marked
+/// `state = 'deleted'`) so monotonic generation counters never reset on slug recreation.
+pub(crate) fn delete_org_records_db(db: &mut Db, org_id: &str, org_slug: &str) {
+    let tenant = org_tenant_name(org_slug);
+    let now = auth::now();
+    let epoch = crate::iam::bump_policy_epoch(db, org_id);
+    let _ = crate::iam::revoke_stale_org_credentials(db, org_id, epoch, None);
+
+    if has_table(db, "org_invites") {
+        db.run("DELETE FROM org_invites WHERE org_id = ?", vec![text(org_id)]);
+    }
+    if has_table(db, "org_invite_links") {
+        db.run(
+            "DELETE FROM org_invite_links WHERE org_id = ?",
+            vec![text(org_id)],
+        );
+    }
+    if has_table(db, "org_join_requests") {
+        db.run(
+            "DELETE FROM org_join_requests WHERE org_id = ?",
+            vec![text(org_id)],
+        );
+    }
+    if has_table(db, "publisher_key_wraps") && has_table(db, "publisher_keys") {
+        if has_column(db, "publisher_key_wraps", "owner_id") {
+            db.run(
+                "DELETE FROM publisher_key_wraps WHERE owner_id = ?",
+                vec![text(org_id)],
+            );
+        } else {
+            db.run(
+                "DELETE FROM publisher_key_wraps WHERE publisher_key_id IN (SELECT id FROM publisher_keys WHERE owner_id = ?)",
+                vec![text(org_id)],
+            );
+        }
+    }
+    if has_table(db, "publisher_keys") {
+        db.run(
+            "DELETE FROM publisher_keys WHERE owner_id = ?",
+            vec![text(org_id)],
+        );
+    }
+    if has_table(db, "pinned_publisher_keys") {
+        db.run(
+            "DELETE FROM pinned_publisher_keys WHERE scope_org_id = ?",
+            vec![text(org_id)],
+        );
+    }
+    if has_table(db, "cloudfs_claims") {
+        db.run(
+            "UPDATE cloudfs_claims SET state = 'deleted', deleted_at = ? WHERE org_id = ? AND state = 'active'",
+            vec![int(now), text(org_id)],
+        );
+    }
+    if has_table(db, "volume_dek_requests") {
+        db.run(
+            "DELETE FROM volume_dek_requests WHERE tenant = ?",
+            vec![text(&tenant)],
+        );
+    }
+    db.run(
+        "DELETE FROM sysroot_posix_config WHERE sysroot_id IN (SELECT id FROM sysroots WHERE org_id = ?)",
+        vec![text(org_id)],
+    );
+    for table in [
+        "iam_bindings",
+        "iam_deny_policies",
+        "iam_custom_roles",
+        "tag_bindings",
+        "tag_values",
+        "tag_keys",
+        "org_policy_epochs",
+        "service_account_keys",
+        "workload_identity_bindings",
+        "service_accounts",
+        "org_security_policies",
+        "org_oidc_providers",
+        "session_auth_meta",
+        "iam_audit_events",
+    ] {
+        if has_table(db, table) {
+            db.run(
+                &format!("DELETE FROM {table} WHERE org_id = ?"),
+                vec![text(org_id)],
+            );
+        }
+    }
+    db.run(
+        "DELETE FROM org_group_members WHERE group_id IN (SELECT id FROM org_groups WHERE org_id = ?)",
+        vec![text(org_id)],
+    );
+    db.run("DELETE FROM org_groups WHERE org_id = ?", vec![text(org_id)]);
+    db.run("DELETE FROM org_members WHERE org_id = ?", vec![text(org_id)]);
+    db.run("DELETE FROM sysroots WHERE org_id = ?", vec![text(org_id)]);
+    db.run("DELETE FROM namespaces WHERE org_id = ?", vec![text(org_id)]);
+    db.run(
+        "DELETE FROM volume_granter_key_history WHERE tenant = ?",
+        vec![text(&tenant)],
+    );
+    db.run(
+        "DELETE FROM pending_volume_revocations WHERE tenant = ?",
+        vec![text(&tenant)],
+    );
+    // Permanently tombstone the retired slug so a future org cannot inherit prior `org-<slug>`
+    // Durable Objects (`ClusterState`, `Registry`, or uncataloged `StorageVolume` shards).
+    ensure_retired_org_slugs_table(db);
+    db.run(
+        "INSERT OR IGNORE INTO retired_org_slugs(slug, org_id, retired_at) VALUES(?, ?, ?)",
+        vec![text(org_slug), text(org_id), int(now)],
+    );
+    db.run("DELETE FROM orgs WHERE id = ?", vec![text(org_id)]);
+}
+
+pub(crate) type PreparedOrgDelete = (String, String, u64, Option<Vec<CatalogDelete>>);
+
+pub(crate) fn prepare_org_delete_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+) -> std::result::Result<PreparedOrgDelete, Reply> {
+    if caller.sa_principal.is_some() || caller.machine_credential() || is_guest_id(caller.uid) {
+        return Err(Reply::error(
+            "Only a signed-in human Owner may delete an organization",
+            403,
+        ));
+    }
+    let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
+        return Err(Reply::error("Organization not found", 404));
+    };
+    if org_view.is_personal {
+        return Err(Reply::error("Cannot delete a personal workspace", 409));
+    }
+    if !caller.allows_org(db, &org_view.org.id)
+        || caller.forced_ro()
+        || caller.has_narrow_resource_pin()
+    {
+        return Err(Reply::error("Permission denied", 403));
+    }
+    if crate::iam::require_iam(
+        db,
+        &org_view.org.id,
+        &org_view.org.slug,
+        &org_view.org.id,
+        caller,
+        "org.owners.manage",
+        false,
+    )
+    .is_err()
+        || member_role(db, &org_view.org.id, caller.uid) != Some(OrgRole::Owner)
+    {
+        return Err(Reply::error(
+            "Only an active Owner may delete an organization",
+            403,
+        ));
+    }
+    let expected_created_at = org_view.org.created_at;
+    let actor = format!("user:{}", caller.uid);
+    let sr_ids: Vec<ConfigVal> = db.rows::<ConfigVal>(
+        "SELECT id AS v FROM sysroots WHERE org_id = ?",
+        vec![text(&org_view.org.id)],
+    );
+    let mut plans = Vec::new();
+    for row in sr_ids {
+        if let Some(sr) = lookup_sysroot(db, &row.v, true) {
+            plans.push(begin_sysroot_delete(db, &sr, &actor)?);
+        }
+    }
+    if plans.is_empty() {
+        delete_org_records_db(db, &org_view.org.id, &org_view.org.slug);
+        return Ok((org_view.org.id, org_view.org.slug, expected_created_at, None));
+    }
+    ensure_org_state_column(db);
+    db.run(
+        "UPDATE orgs SET state = 'deleting' WHERE id = ? AND created_at = ?",
+        vec![text(&org_view.org.id), int(expected_created_at)],
+    );
+    Ok((
+        org_view.org.id,
+        org_view.org.slug,
+        expected_created_at,
+        Some(plans),
+    ))
+}
+
+pub(crate) fn finalize_org_delete_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    expected_created_at: u64,
+) -> Reply {
+    #[derive(Deserialize)]
+    struct OrgDeleteCheck {
+        created_at: u64,
+        state: String,
+    }
+    ensure_org_state_column(db);
+    let Some(row) = db
+        .rows::<OrgDeleteCheck>(
+            "SELECT created_at, state FROM orgs WHERE id = ? LIMIT 1",
+            vec![text(org_id)],
+        )
+        .pop()
+    else {
+        return Reply::error("Organization no longer exists", 404);
+    };
+    if row.created_at != expected_created_at || row.state != "deleting" {
+        return Reply::error(
+            "Organization delete aborted: target organization is no longer the deleting instance",
+            409,
+        );
+    }
+    let remaining = db.rows::<ConfigVal>(
+        "SELECT id AS v FROM sysroots WHERE org_id = ? LIMIT 1",
+        vec![text(org_id)],
+    );
+    if !remaining.is_empty() {
+        return Reply::error(
+            "Organization still has pending sysroot purges; retry delete",
+            503,
+        );
+    }
+    delete_org_records_db(db, org_id, org_slug);
+    Reply::ok(json!({ "deleted": org_id, "slug": org_slug }))
+}
+
+// ---------------------------------------------------------------------------
+// Direct DB handlers for org lifecycle, context, break-glass, and claims
+// ---------------------------------------------------------------------------
+
+pub(crate) fn cloud_context_db(db: &mut Db, caller: Option<&ApiCaller>) -> Reply {
+    let bg_disabled = break_glass_disabled(db);
+    let Some(c) = caller else {
+        return Reply::ok(json!({
+            "signed_in": false,
+            "uid": os_core::permissions::GUEST,
+            "username": "guest",
+            "break_glass_disabled": bg_disabled,
+            "can_manage_break_glass": false,
+            "default_org_id": "",
+            "default_namespace_id": "",
+            "default_sysroot_id": "",
+            "orgs": [],
+            "memberships": [],
+            "namespaces": [],
+            "sysroots": [],
+        }));
+    };
+    let can_manage_bg = c.can_manage_break_glass(db);
+    let (default_org_id, default_namespace_id) = if c.sa_principal.is_some() {
+        let org = c.pinned_org().unwrap_or("").to_owned();
+        (org, String::new())
+    } else {
+        // Safely backfill a personal workspace for pre-upgrade human accounts lacking one,
+        // without ever seizing a colliding non-personal org or another user's workspace.
+        if !is_guest_id(c.uid) && db.user_by_id(c.uid).is_some() {
+            let _ = provision_personal_workspace(db, c.uid, &c.username);
+        }
+        let p_org = personal_org_id(c.uid);
+        let p_ns = personal_namespace_id(c.uid);
+        let owns_personal = get_org_view_by_id(db, &p_org)
+            .is_some_and(|v| v.is_personal && v.owner_uid == Some(c.uid));
+        if owns_personal {
+            let has_ns = get_namespace(db, &p_org, DEFAULT_NS_SLUG).is_some();
+            (p_org, if has_ns { p_ns } else { String::new() })
+        } else {
+            (String::new(), String::new())
+        }
+    };
+    let orgs = list_user_org_views(db, c);
+    let memberships = list_user_memberships(db, c);
+    let namespaces = list_user_namespaces(db, c);
+    let sysroots: Vec<SysrootClaimView> = list_user_sysroots(db, c)
+        .into_iter()
+        .map(|sr| sysroot_claim_view(db, sr))
+        .collect();
+    Reply::ok(json!({
+        "signed_in": true,
+        "uid": c.uid,
+        "username": c.username,
+        "break_glass_disabled": bg_disabled,
+        "can_manage_break_glass": can_manage_bg,
+        "default_org_id": default_org_id,
+        "default_namespace_id": default_namespace_id,
+        "default_sysroot_id": "",
+        "orgs": orgs,
+        "memberships": memberships,
+        "namespaces": namespaces,
+        "sysroots": sysroots,
+    }))
+}
+
+pub(crate) fn break_glass_db(db: &mut Db, caller: &ApiCaller, disabled: bool) -> Reply {
+    if !caller.can_manage_break_glass(db) {
+        return Reply::error(
+            "Only the root account may change its own bootstrap-root break-glass setting",
+            403,
+        );
+    }
+    if !caller.has_active_sudo(db) {
+        return Reply::error(
+            "Active step-up reauthentication (pqcSudo) is required to change break-glass policy",
+            403,
+        );
+    }
+    set_break_glass_disabled(db, disabled);
+    Reply::ok(json!({
+        "break_glass_disabled": disabled,
+    }))
+}
+
+pub(crate) fn create_org_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    body: CreateOrgReq,
+    max_orgs_per_user: Option<usize>,
+) -> Reply {
+    if !valid_slug(&body.slug) {
+        return Reply::error(
+            "Invalid organization slug (lowercase alphanumeric and hyphens, 1-32 chars)",
+            400,
+        );
+    }
+    if is_reserved_org_slug(&body.slug) {
+        return Reply::error(
+            "Organization slug is reserved ('default' and 'personal-*' are disallowed)",
+            400,
+        );
+    }
+    let display_name = match clean_display_name(&body.display_name, &body.slug) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if caller.sa_principal.is_some()
+        || caller.machine_credential()
+        || caller.pinned_org().is_some()
+        || caller.forced_ro()
+    {
+        return Reply::error(
+            "Org-scoped, service-account, or read-only credentials cannot create organizations",
+            403,
+        );
+    }
+    let Some(max_orgs) = max_orgs_per_user else {
+        return Reply::error(
+            "Organization creation disabled: invalid MAX_ORGS_PER_USER configuration",
+            503,
+        );
+    };
+    let owned = count_owned_non_personal_orgs(db, caller.uid);
+    if owned >= max_orgs {
+        return Reply::error(
+            &format!("Organization quota exceeded (max {max_orgs} owned organizations per user)"),
+            403,
+        );
+    }
+    if is_retired_org_slug(db, &body.slug) {
+        return Reply::error(
+            "Organization slug was previously deleted and cannot be reused",
+            409,
+        );
+    }
+    if get_org_by_slug(db, &body.slug).is_some() {
+        return Reply::error("Organization already exists", 409);
+    }
+    let now = auth::now();
+    let org_id = org_id_for(&body.slug);
+    let ns_id = namespace_id_for(&body.slug, DEFAULT_NS_SLUG);
+    db.run(
+        "INSERT INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) \
+         VALUES(?, ?, ?, ?, 0, ?, 0)",
+        vec![
+            text(&org_id),
+            text(&body.slug),
+            text(&display_name),
+            int(now),
+            int(caller.uid),
+        ],
+    );
+    db.run(
+        "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, 'owner', ?)",
+        vec![text(&org_id), int(caller.uid), int(now)],
+    );
+    db.run(
+        "INSERT INTO namespaces(id, org_id, slug, display_name, created_at) VALUES(?, ?, ?, ?, ?)",
+        vec![
+            text(&ns_id),
+            text(&org_id),
+            text(DEFAULT_NS_SLUG),
+            text("default"),
+            int(now),
+        ],
+    );
+    let org = OrgView {
+        org: OrgRecord {
+            id: org_id.clone(),
+            slug: body.slug.clone(),
+            display_name,
+            created_at: now,
+        },
+        is_personal: false,
+        owner_uid: Some(caller.uid),
+        discoverable: false,
+    };
+    let namespace = NamespaceRecord {
+        id: ns_id,
+        org_id,
+        org_slug: body.slug,
+        slug: DEFAULT_NS_SLUG.into(),
+        display_name: "default".into(),
+        created_at: now,
+    };
+    let mut reply = Reply::ok(json!({ "org": org, "namespace": namespace }));
+    reply.status = 201;
+    reply
+}
+
+pub(crate) fn list_discoverable_orgs_db(db: &Db, caller: &ApiCaller) -> Reply {
+    let rows = db.rows::<OrgRow>(
+        "SELECT id, slug, display_name, created_at, is_personal, owner_uid, discoverable \
+         FROM orgs WHERE discoverable = 1 AND is_personal = 0 ORDER BY display_name, slug",
+        vec![],
+    );
+    let has_join_tbl = has_table(db, "org_join_requests");
+    let orgs: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            let view: OrgView = row.into();
+            let is_member = caller.sa_principal.is_none()
+                && member_role(db, &view.org.id, caller.uid).is_some();
+            let pending_join_request = has_join_tbl
+                && caller.sa_principal.is_none()
+                && !db
+                    .rows::<serde_json::Value>(
+                        "SELECT 1 FROM org_join_requests WHERE org_id = ? AND requester_uid = ? AND status = 'pending'",
+                        vec![text(&view.org.id), int(caller.uid)],
+                    )
+                    .is_empty();
+            json!({
+                "id": view.org.id,
+                "slug": view.org.slug,
+                "display_name": view.org.display_name,
+                "created_at": view.org.created_at,
+                "is_personal": view.is_personal,
+                "owner_uid": view.owner_uid,
+                "discoverable": view.discoverable,
+                "is_member": is_member,
+                "pending_join_request": pending_join_request,
+            })
+        })
+        .collect();
+    Reply::ok(json!({ "orgs": orgs }))
+}
+
+pub(crate) fn patch_org_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    body: PatchOrgReq,
+) -> Reply {
+    let Some(mut view) = get_org_view_by_slug(db, org_slug) else {
+        return Reply::error("Organization not found", 404);
+    };
+    if !caller.allows_org(db, &view.org.id) || caller.forced_ro() {
+        return Reply::error("Permission denied", 403);
+    }
+    if crate::iam::require_iam(
+        db,
+        &view.org.id,
+        &view.org.slug,
+        &view.org.id,
+        caller,
+        "org.members.manage",
+        false,
+    )
+    .is_err()
+    {
+        return Reply::error("Requires Owner or Admin role to update organization", 403);
+    }
+    if let Some(ref raw_name) = body.display_name {
+        match clean_display_name(raw_name, &view.org.slug) {
+            Ok(cleaned) => view.org.display_name = cleaned,
+            Err(r) => return r,
+        }
+    }
+    if let Some(disc) = body.discoverable {
+        if view.is_personal && disc {
+            return Reply::error("Personal workspaces cannot be made discoverable", 400);
+        }
+        view.discoverable = disc;
+    }
+    db.run(
+        "UPDATE orgs SET display_name = ?, discoverable = ? WHERE id = ?",
+        vec![
+            text(&view.org.display_name),
+            int(u8::from(view.discoverable)),
+            text(&view.org.id),
+        ],
+    );
+    let actor = caller
+        .sa_principal
+        .clone()
+        .unwrap_or_else(|| format!("user:{}", caller.username));
+    crate::identity::record_audit(
+        db,
+        &view.org.id,
+        caller.uid,
+        &actor,
+        "org.update",
+        &view.org.id,
+        "allow",
+        &format!("discoverable={}", view.discoverable),
+    );
+    Reply::ok(json!({ "org": view }))
+}
+
+pub(crate) fn leave_org_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+) -> (Reply, Option<String>) {
+    if caller.sa_principal.is_some() || caller.machine_credential() || is_guest_id(caller.uid) {
+        return (
+            Reply::error("Only signed-in human accounts may leave an organization", 403),
+            None,
+        );
+    }
+    let Some(org) = get_org_view_by_slug(db, org_slug) else {
+        return (Reply::error("Organization not found", 404), None);
+    };
+    if org.is_personal {
+        return (
+            Reply::error("Cannot leave your personal workspace", 409),
+            None,
+        );
+    }
+    if is_org_deleting(db, &org.org.id) {
+        return (Reply::error("Organization is being deleted", 409), None);
+    }
+    if !caller.allows_org(db, &org.org.id)
+        || caller.forced_ro()
+        || caller.has_narrow_resource_pin()
+    {
+        return (Reply::error("Permission denied", 403), None);
+    }
+    let Some(role) = member_role(db, &org.org.id, caller.uid) else {
+        return (
+            Reply::error("Account is not a member of this organization", 404),
+            None,
+        );
+    };
+    if role == OrgRole::Owner && remaining_active_owners(db, &org.org.id, caller.uid) == 0 {
+        return (
+            Reply::error(
+                "Cannot leave organization as the last active Owner; transfer ownership or delete the organization first",
+                409,
+            ),
+            None,
+        );
+    }
+    let tenant = org_tenant_name(&org.org.slug);
+    let before_snap = snapshot_org_user_volume_access(db, &org.org.id, &org.org.slug, caller.uid);
+    db.run(
+        "DELETE FROM org_members WHERE org_id = ? AND uid = ?",
+        vec![text(&org.org.id), int(caller.uid)],
+    );
+    db.run(
+        "DELETE FROM org_group_members WHERE uid = ? AND group_id IN (SELECT id FROM org_groups WHERE org_id = ?)",
+        vec![int(caller.uid), text(&org.org.id)],
+    );
+    if role == OrgRole::Owner {
+        sync_org_owner_uid(db, &org.org.id, caller.uid, org.owner_uid);
+        publisher_keys::flag_org_wrapped_keys_rotation_required(db, &org.org.id);
+    }
+    let epoch = crate::iam::bump_policy_epoch(db, &org.org.id);
+    let _ = crate::iam::revoke_stale_org_credentials(db, &org.org.id, epoch, Some(caller.uid));
+    let lost = diff_and_enqueue_volume_revocations(db, before_snap);
+    let actor = format!("user:{}", caller.username);
+    crate::identity::record_audit(
+        db,
+        &org.org.id,
+        caller.uid,
+        &actor,
+        "org.member.leave",
+        &org.org.id,
+        "allow",
+        &format!("previous_role={}", role.as_str()),
+    );
+    let drain = (!lost.is_empty()).then_some(tenant);
+    (
+        Reply::ok(json!({
+            "left": org.org.slug,
+            "org_id": org.org.id,
+            "policy_epoch": epoch,
+        })),
+        drain,
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn transfer_owner_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    body: TransferOwnerReq,
+) -> Reply {
+    transfer_owner_db_with_limit(db, caller, org_slug, body, Some(DEFAULT_MAX_ORGS_PER_USER))
+}
+
+pub(crate) fn transfer_owner_db_with_limit(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    body: TransferOwnerReq,
+    max_orgs_per_user: Option<usize>,
+) -> Reply {
+    if caller.sa_principal.is_some() || caller.machine_credential() || is_guest_id(caller.uid) {
+        return Reply::error(
+            "Only a signed-in human Owner may transfer organization ownership",
+            403,
+        );
+    }
+    let Some(org) = get_org_view_by_slug(db, org_slug) else {
+        return Reply::error("Organization not found", 404);
+    };
+    if org.is_personal {
+        return Reply::error("Cannot transfer ownership of a personal workspace", 409);
+    }
+    if is_org_deleting(db, &org.org.id) {
+        return Reply::error("Organization is being deleted", 409);
+    }
+    if !caller.allows_org(db, &org.org.id)
+        || caller.forced_ro()
+        || caller.has_narrow_resource_pin()
+    {
+        return Reply::error("Permission denied", 403);
+    }
+    if crate::iam::require_iam(
+        db,
+        &org.org.id,
+        &org.org.slug,
+        &org.org.id,
+        caller,
+        "org.owners.manage",
+        false,
+    )
+    .is_err()
+        || member_role(db, &org.org.id, caller.uid) != Some(OrgRole::Owner)
+    {
+        return Reply::error("Only an active Owner may transfer ownership", 403);
+    }
+    if body.target_uid == caller.uid {
+        return Reply::error("Cannot transfer ownership to yourself", 400);
+    }
+    if is_guest_id(body.target_uid) {
+        return Reply::error("Cannot transfer ownership to guest account", 400);
+    }
+    let Some((target_name, target_user)) = db.user_by_id(body.target_uid) else {
+        return Reply::error("Target account not found", 404);
+    };
+    if target_user.locked {
+        return Reply::error("Cannot transfer ownership to a locked account", 409);
+    }
+    if !is_usable_org_owner_uid(db, &org.org.id, body.target_uid) {
+        return Reply::error(
+            "Cannot transfer ownership to an account that is ineligible to sign into this organization (root break-glass is disabled without an active org OIDC binding)",
+            409,
+        );
+    }
+    let Some(target_role) = member_role(db, &org.org.id, body.target_uid) else {
+        return Reply::error(
+            "Target account must already be a member of this organization",
+            404,
+        );
+    };
+    if target_role != OrgRole::Owner
+        && let Err(r) = check_owner_org_quota(db, body.target_uid, max_orgs_per_user)
+    {
+        return r;
+    }
+    db.run(
+        "UPDATE org_members SET role = 'owner' WHERE org_id = ? AND uid = ?",
+        vec![text(&org.org.id), int(body.target_uid)],
+    );
+    db.run(
+        "UPDATE org_members SET role = 'admin' WHERE org_id = ? AND uid = ?",
+        vec![text(&org.org.id), int(caller.uid)],
+    );
+    if active_owner_uids(db, &org.org.id).is_empty() {
+        return Reply::error(
+            "Cannot transfer ownership: organization must retain at least one usable active Owner",
+            409,
+        );
+    }
+    db.run(
+        "UPDATE orgs SET owner_uid = ? WHERE id = ?",
+        vec![int(body.target_uid), text(&org.org.id)],
+    );
+    // Caller stepped down from `owner` -> flag active wrapped org publisher keys for rotation.
+    publisher_keys::flag_org_wrapped_keys_rotation_required(db, &org.org.id);
+    let epoch = crate::iam::bump_policy_epoch(db, &org.org.id);
+    let _ = crate::iam::revoke_stale_org_credentials(db, &org.org.id, epoch, Some(caller.uid));
+    let _ = crate::iam::revoke_stale_org_credentials(db, &org.org.id, epoch, Some(body.target_uid));
+    let actor = format!("user:{}", caller.username);
+    crate::identity::record_audit(
+        db,
+        &org.org.id,
+        caller.uid,
+        &actor,
+        "org.owner.transfer",
+        &org.org.id,
+        "allow",
+        &format!("target_uid={} target={target_name}", body.target_uid),
+    );
+    Reply::ok(json!({
+        "ok": true,
+        "org_id": org.org.id,
+        "org_slug": org.org.slug,
+        "new_owner_uid": body.target_uid,
+        "new_owner_username": target_name,
+        "previous_owner_uid": caller.uid,
+        "previous_owner_role": "admin",
+        "policy_epoch": epoch,
+    }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn upsert_member_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    body: UpsertMemberReq,
+) -> (Reply, Option<String>) {
+    upsert_member_db_with_limit(db, caller, org_slug, body, Some(DEFAULT_MAX_ORGS_PER_USER))
+}
+
+pub(crate) fn upsert_member_db_with_limit(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    body: UpsertMemberReq,
+    max_orgs_per_user: Option<usize>,
+) -> (Reply, Option<String>) {
+    let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
+        return (Reply::error("Organization not found", 404), None);
+    };
+    if org_view.is_personal {
+        return (
+            Reply::error("Personal workspaces cannot add or modify members", 403),
+            None,
+        );
+    }
+    let current_owner_uid = org_view.owner_uid;
+    let org = org_view.org;
+    if is_org_deleting(db, &org.id) {
+        return (Reply::error("Organization is being deleted", 409), None);
+    }
+    if !caller.allows_org(db, &org.id)
+        || caller.forced_ro()
+        || caller.has_narrow_resource_pin()
+    {
+        return (Reply::error("Permission denied", 403), None);
+    }
+    if crate::iam::require_iam(
+        db,
+        &org.id,
+        &org.slug,
+        &org.id,
+        caller,
+        "org.members.manage",
+        false,
+    )
+    .is_err()
+    {
+        return (Reply::error("Requires Owner or Admin role", 403), None);
+    }
+    let Some(target) = db.user(&body.username) else {
+        return (Reply::error("Cloud account not found", 404), None);
+    };
+    if is_guest_id(target.id) {
+        return (
+            Reply::error("Cannot add guest account to an organization", 400),
+            None,
+        );
+    }
+    let existing_role = member_role(db, &org.id, target.id);
+    if (body.role == OrgRole::Owner || existing_role == Some(OrgRole::Owner))
+        && crate::iam::require_iam(
+            db,
+            &org.id,
+            &org.slug,
+            &org.id,
+            caller,
+            "org.owners.manage",
+            false,
+        )
+        .is_err()
+    {
+        return (
+            Reply::error("Only an Owner may grant or modify the Owner role", 403),
+            None,
+        );
+    }
+    if existing_role == Some(OrgRole::Owner)
+        && body.role != OrgRole::Owner
+        && remaining_active_owners(db, &org.id, target.id) == 0
+    {
+        return (
+            Reply::error("Cannot demote the last active Owner of an organization", 409),
+            None,
+        );
+    }
+    if body.role == OrgRole::Owner
+        && existing_role != Some(OrgRole::Owner)
+        && let Err(r) = check_owner_org_quota(db, target.id, max_orgs_per_user)
+    {
+        return (r, None);
+    }
+    let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
+    let now = auth::now();
+    db.run(
+        "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, ?, ?) \
+         ON CONFLICT(org_id, uid) DO UPDATE SET role = excluded.role",
+        vec![
+            text(&org.id),
+            int(target.id),
+            text(body.role.as_str()),
+            int(now),
+        ],
+    );
+    if existing_role == Some(OrgRole::Owner) && body.role != OrgRole::Owner {
+        sync_org_owner_uid(db, &org.id, target.id, current_owner_uid);
+        publisher_keys::flag_org_wrapped_keys_rotation_required(db, &org.id);
+    }
+    let epoch = crate::iam::bump_policy_epoch(db, &org.id);
+    let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+    let lost = diff_and_enqueue_volume_revocations(db, before_snap);
+    let drain = (!lost.is_empty()).then(|| org_tenant_name(&org.slug));
+    let actor = caller
+        .sa_principal
+        .clone()
+        .unwrap_or_else(|| format!("user:{}", caller.username));
+    crate::identity::record_audit(
+        db,
+        &org.id,
+        caller.uid,
+        &actor,
+        "org.member.set",
+        &org.id,
+        "allow",
+        &format!("target={} role={}", body.username, body.role.as_str()),
+    );
+    (
+        Reply::ok(json!({
+            "member": OrgMemberRecord {
+                org_id: org.id,
+                uid: target.id,
+                username: body.username,
+                role: body.role,
+                joined_at: now,
+            },
+            "policy_epoch": epoch,
+        })),
+        drain,
+    )
+}
+
+pub(crate) fn remove_member_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    target_name: &str,
+) -> (Reply, Option<String>) {
+    let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
+        return (Reply::error("Organization not found", 404), None);
+    };
+    if org_view.is_personal {
+        return (
+            Reply::error("Cannot remove members from a personal workspace", 409),
+            None,
+        );
+    }
+    let current_owner_uid = org_view.owner_uid;
+    let org = org_view.org;
+    if !caller.allows_org(db, &org.id)
+        || caller.forced_ro()
+        || caller.has_narrow_resource_pin()
+    {
+        return (Reply::error("Permission denied", 403), None);
+    }
+    if crate::iam::require_iam(
+        db,
+        &org.id,
+        &org.slug,
+        &org.id,
+        caller,
+        "org.members.manage",
+        false,
+    )
+    .is_err()
+    {
+        return (Reply::error("Requires Owner or Admin role", 403), None);
+    }
+    let Some(target) = db.user(target_name) else {
+        return (Reply::error("Cloud account not found", 404), None);
+    };
+    let Some(target_role) = member_role(db, &org.id, target.id) else {
+        return (
+            Reply::error("Account is not a member of this organization", 404),
+            None,
+        );
+    };
+    if target_role == OrgRole::Owner
+        && crate::iam::require_iam(
+            db,
+            &org.id,
+            &org.slug,
+            &org.id,
+            caller,
+            "org.owners.manage",
+            false,
+        )
+        .is_err()
+    {
+        return (
+            Reply::error("Only an Owner may remove an Owner", 403),
+            None,
+        );
+    }
+    if target_role == OrgRole::Owner && remaining_active_owners(db, &org.id, target.id) == 0 {
+        return (
+            Reply::error("Cannot remove the last active Owner of an organization", 409),
+            None,
+        );
+    }
+    let tenant = org_tenant_name(&org.slug);
+    let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
+    db.run(
+        "DELETE FROM org_members WHERE org_id = ? AND uid = ?",
+        vec![text(&org.id), int(target.id)],
+    );
+    db.run(
+        "DELETE FROM org_group_members WHERE uid = ? AND group_id IN (SELECT id FROM org_groups WHERE org_id = ?)",
+        vec![int(target.id), text(&org.id)],
+    );
+    if target_role == OrgRole::Owner {
+        sync_org_owner_uid(db, &org.id, target.id, current_owner_uid);
+        publisher_keys::flag_org_wrapped_keys_rotation_required(db, &org.id);
+    }
+    let epoch = crate::iam::bump_policy_epoch(db, &org.id);
+    let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+    let lost = diff_and_enqueue_volume_revocations(db, before_snap);
+    let actor = caller
+        .sa_principal
+        .clone()
+        .unwrap_or_else(|| format!("user:{}", caller.username));
+    crate::identity::record_audit(
+        db,
+        &org.id,
+        caller.uid,
+        &actor,
+        "org.member.remove",
+        &org.id,
+        "allow",
+        &format!("target={target_name}"),
+    );
+    let plan = (!lost.is_empty()).then_some(tenant);
+    (
+        Reply::ok(json!({ "removed": target_name, "policy_epoch": epoch })),
+        plan,
+    )
+}
+
+pub(crate) fn create_sysroot_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    ns_slug: &str,
+    mut body: CreateSysrootReq,
+) -> Reply {
+    if body.bootable {
+        body.labels
+            .insert(abi::sysroot::LABEL_OS_BOOTABLE.into(), "true".into());
+        body.labels
+            .entry(abi::sysroot::LABEL_OS_USR.into())
+            .or_insert_with(|| abi::boot::OS_USR_IMAGE_CURRENT.into());
+    }
+    if !valid_slug(&body.slug) {
+        return Reply::error(
+            "Invalid sysroot slug (lowercase alphanumeric and hyphens, 1-32 chars)",
+            400,
+        );
+    }
+    let display_name = match clean_display_name(&body.display_name, &body.slug) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(msg) = validate_labels(&body.labels) {
+        return Reply::error(msg, 400);
+    }
+    if body.backing == SysrootBacking::Oci {
+        return Reply::error(
+            "image-backed claims require Phase 3 dual-signature verification",
+            501,
+        );
+    }
+    if body.image_ref.is_some() {
+        return Reply::error(
+            "image_ref is only valid for image-backed sysroots",
+            400,
+        );
+    }
+    let Some(org) = get_org_by_slug(db, org_slug) else {
+        return Reply::error("Organization not found", 404);
+    };
+    if is_org_deleting(db, &org.id) {
+        return Reply::error("Organization is being deleted", 409);
+    }
+    if !caller.allows_org(db, &org.id) || caller.pinned_sr().is_some() || caller.forced_ro() {
+        return Reply::error("Permission denied", 403);
+    }
+    let Some(ns) = get_namespace(db, &org.id, ns_slug) else {
+        return Reply::error("Namespace not found", 404);
+    };
+    if caller.pinned_ns().is_some_and(|p| p != ns.id) {
+        return Reply::error("Permission denied", 403);
+    }
+    if let Err(r) = crate::identity::check_org_sso_policy(
+        db,
+        &org.id,
+        &org.slug,
+        caller,
+        caller.session_key.as_deref(),
+    ) {
+        return r;
+    }
+    let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
+    let (tenant, volume_id, do_name) = match body.backing {
+        SysrootBacking::Cowfs => (
+            Some(org_tenant_name(&org.slug)),
+            Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
+            None,
+        ),
+        SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
+        SysrootBacking::Oci => {
+            return Reply::error(
+                "image-backed claims require Phase 3 dual-signature verification",
+                501,
+            );
+        }
+    };
+    if caller.scope.as_ref().is_some_and(|scope| {
+        !scope_matches_resource(
+            scope,
+            &org.id,
+            Some(&ns.id),
+            Some(&sr_id),
+            volume_id.as_deref(),
+        )
+    }) {
+        return Reply::error(
+            "Cannot create an unmapped volume with a volume-scoped credential",
+            403,
+        );
+    }
+    if sysroot_generation(db, &sr_id).is_some() {
+        return Reply::error("Sysroot already exists in this namespace", 409);
+    }
+    clear_sysroot_policy(db, &sr_id);
+    let create_eval = crate::iam::check_permission_actor(
+        db,
+        &org.id,
+        &org.slug,
+        &sr_id,
+        Some("sysroot"),
+        Some(body.backing.as_str()),
+        caller,
+        "sysroot.roots.create",
+    );
+    if !create_eval.allowed {
+        return Reply::error(&format!("Permission denied: {}", create_eval.reason), 403);
+    }
+    let now = auth::now();
+    let labels_json = serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
+    if body.backing == SysrootBacking::Cloudfs {
+        let Some(claim_do_name) = do_name.as_deref() else {
+            return Reply::error("Missing cloudfs DO name", 500);
+        };
+        if let Err(errno) = crate::cloudfs_claims::allocate_or_recreate_claim(
+            db,
+            &org.id,
+            &ns.id,
+            &body.slug,
+            claim_do_name,
+            caller.uid,
+        ) {
+            let status = match errno {
+                Errno::EEXIST => 409,
+                Errno::EACCES => 403,
+                Errno::ENOSPC => 507,
+                _ => 400,
+            };
+            return Reply::error(
+                &format!("Failed to allocate cloudfs claim: {errno:?}"),
+                status,
+            );
+        }
+    }
+    db.run(
+        "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) \
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))",
+        vec![
+            text(&sr_id),
+            text(&org.id),
+            text(&ns.id),
+            text(&body.slug),
+            text(&display_name),
+            text(body.backing.as_str()),
+            tenant.as_deref().into(),
+            volume_id.as_deref().into(),
+            body.image_ref.as_deref().into(),
+            do_name.as_deref().into(),
+            text(&labels_json),
+            int(caller.uid),
+            int(now),
+        ],
+    );
+    let record = SysrootRecord {
+        id: sr_id,
+        org_id: org.id,
+        org_slug: org.slug,
+        namespace_id: ns.id,
+        namespace_slug: ns.slug,
+        slug: body.slug,
+        display_name,
+        backing: body.backing,
+        tenant,
+        volume_id,
+        image_ref: body.image_ref,
+        do_name,
+        labels: body.labels,
+        created_by: caller.uid,
+        created_at: now,
+    };
+    let view = sysroot_claim_view(db, record);
+    let mut reply = Reply::ok(json!({ "sysroot": view }));
+    reply.status = 201;
+    reply
+}
+
 async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
     let headers = Headers::new();
     let (binding, name, url) = if let Some(name) = &plan.do_name {
         headers.set(HDR_INTERNAL_SYSROOT, &plan.id)?;
+        if let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) {
+            headers.set(
+                crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+                &cg.to_string(),
+            )?;
+        }
         (
             "AUTHORITY",
             name.clone(),
@@ -2955,7 +4738,7 @@ async fn fork_error(
     actor: String,
     error: Errno,
 ) -> Result<Reply> {
-    if matches!(error, Errno::ESTALE | Errno::EEXIST) {
+    if matches!(error, Errno::ESTALE | Errno::EEXIST | Errno::ENOENT | Errno::EINVAL) {
         let cleanup = crate::db::transact(state, move |db| {
             let reserved = db
                 .rows::<ConfigVal>(
@@ -2982,6 +4765,7 @@ async fn fork_error(
     Ok(api::errno_reply(&error.into()))
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_pats_list_db(
     db: &Db,
     proc_token: Option<&str>,
@@ -2991,6 +4775,7 @@ pub(crate) fn cloud_pats_list_db(
     crate::api::pat_list_reply(db, proc_token, auth_header, session_key)
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_pats_create_db(
     db: &mut Db,
     proc_token: Option<&str>,
@@ -3001,6 +4786,7 @@ pub(crate) fn cloud_pats_create_db(
     crate::api::pat_create_reply(db, proc_token, auth_header, session_key, req)
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_pats_revoke_db(
     db: &mut Db,
     proc_token: Option<&str>,
@@ -3018,6 +4804,10 @@ pub async fn handle(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Reply> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(r),
+    };
     let url = req.url()?;
     let path = url.path().to_string();
     let method = req.method();
@@ -3027,8 +4817,11 @@ pub async fn handle(
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
 
-    let rest = path.strip_prefix("/api/cloud").unwrap_or("");
-    let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    let decoded_segs = match decode_cloud_path_segments(&path) {
+        Ok(v) => v,
+        Err(r) => return Ok(r),
+    };
+    let segs: Vec<&str> = decoded_segs.iter().map(String::as_str).collect();
 
     // Phase B3 top-level token exchange & Two-Layer OIDC routes (`/api/cloud/auth/*`, `/api/cloud/oidc/*`).
     if let Some(reply) = crate::identity::handle_top_route(
@@ -3046,52 +4839,56 @@ pub async fn handle(
         return Ok(reply);
     }
 
+    // Phase 2 top-level consent-based invite inbox & token redemption (`/api/cloud/invites*`).
+    if let Some(reply) = org_invites::handle_top_route(
+        req,
+        env,
+        state,
+        &segs,
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
+    // Phase 2 independent pinned publisher key trust store (`/api/cloud/trust/publisher-pins*`).
+    if let Some(reply) = publisher_keys::handle_top_route(
+        req,
+        &url,
+        state,
+        &segs,
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
     // GET /api/cloud/context (returns signed_in: false cleanly when signed out)
     if method == Method::Get && segs.as_slice() == ["context"] {
         return api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
-            let bg_disabled = break_glass_disabled(db);
-            let Some(c) = caller else {
-                return Reply::ok(json!(CloudContextResponse {
-                    signed_in: false,
-                    uid: os_core::permissions::GUEST,
-                    username: "guest".into(),
-                    break_glass_disabled: bg_disabled,
-                    can_manage_break_glass: false,
-                    default_org_id: DEFAULT_ORG_ID.into(),
-                    default_namespace_id: DEFAULT_NS_ID.into(),
-                    default_sysroot_id: DEFAULT_SYSROOT_ID.into(),
-                    orgs: Vec::new(),
-                    memberships: Vec::new(),
-                    namespaces: Vec::new(),
-                    sysroots: Vec::new(),
-                }));
-            };
-            let can_manage_bg = c.can_manage_break_glass(db);
-            let resp = CloudContextResponse {
-                signed_in: true,
-                uid: c.uid,
-                username: c.username.clone(),
-                break_glass_disabled: bg_disabled,
-                can_manage_break_glass: can_manage_bg,
-                default_org_id: DEFAULT_ORG_ID.into(),
-                default_namespace_id: DEFAULT_NS_ID.into(),
-                default_sysroot_id: DEFAULT_SYSROOT_ID.into(),
-                orgs: list_user_orgs(db, &c),
-                memberships: list_user_memberships(db, &c),
-                namespaces: list_user_namespaces(db, &c),
-                sysroots: list_user_sysroots(db, &c),
-            };
-            Reply::ok(json!(resp))
+            if caller.is_none() && expected_uid.is_some() {
+                return Reply::error("cloud_session_changed", 409);
+            }
+            cloud_context_db(db, caller.as_ref())
         });
     }
 
@@ -3103,7 +4900,13 @@ pub async fn handle(
         match method {
             Method::Get => {
                 return api::run(state, move |db| {
-                    cloud_pats_list_db(db, proc_token.as_deref(), auth_hdr.as_deref(), key.as_deref())
+                    crate::api::pat_list_reply_checked(
+                        db,
+                        proc_token.as_deref(),
+                        auth_hdr.as_deref(),
+                        key.as_deref(),
+                        expected_uid,
+                    )
                 });
             }
             Method::Post => {
@@ -3113,11 +4916,12 @@ pub async fn handle(
                     Err(r) => return Ok(r),
                 };
                 return api::run(state, move |db| {
-                    cloud_pats_create_db(
+                    crate::api::pat_create_reply_checked(
                         db,
                         proc_token.as_deref(),
                         auth_hdr.as_deref(),
                         key.as_deref(),
+                        expected_uid,
                         parsed,
                     )
                 });
@@ -3129,47 +4933,36 @@ pub async fn handle(
         let auth_hdr = req.headers().get("Authorization")?;
         let pat_id = segs[1].to_owned();
         return api::run(state, move |db| {
-            cloud_pats_revoke_db(
+            crate::api::pat_revoke_reply_checked(
                 db,
                 proc_token.as_deref(),
                 auth_hdr.as_deref(),
                 key.as_deref(),
+                expected_uid,
                 &pat_id,
             )
         });
     }
 
-    // POST /api/cloud/admin/break-glass
+    // POST /api/cloud/admin/break-glass (root-only self toggle with active pqcSudo; no org:default)
     if method == Method::Post && segs.as_slice() == ["admin", "break-glass"] {
         let Ok(body) = req.json::<BreakGlassReq>().await else {
             return Ok(Reply::error("Invalid break-glass request", 400));
         };
         return api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                 Err(r) => return r,
             };
-            if !caller.can_manage_break_glass(db) {
-                return Reply::error("Only an Owner or Admin of org:default may change break-glass policy", 403);
-            }
-            if body.disabled && !has_non_root_org_admin(db, DEFAULT_ORG_ID) {
-                return Reply::error(
-                    "Cannot disable break-glass root login until at least one unlocked non-root Owner or Admin exists in org:default",
-                    409,
-                );
-            }
-            set_break_glass_disabled(db, body.disabled);
-            Reply::ok(json!({
-                "break_glass_disabled": body.disabled,
-                "has_non_root_admin": has_non_root_org_admin(db, DEFAULT_ORG_ID),
-            }))
+            break_glass_db(db, &caller, body.disabled)
         });
     }
 
@@ -3178,94 +4971,138 @@ pub async fn handle(
         match method {
             Method::Get => {
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                         Err(r) => return r,
                     };
-                    Reply::ok(json!({ "orgs": list_user_orgs(db, &caller) }))
+                    if caller.sa_principal.is_none()
+                        && !is_guest_id(caller.uid)
+                        && db.user_by_id(caller.uid).is_some()
+                    {
+                        let _ = provision_personal_workspace(db, caller.uid, &caller.username);
+                    }
+                    Reply::ok(json!({ "orgs": list_user_org_views(db, &caller) }))
                 });
             }
             Method::Post => {
                 let Ok(body) = req.json::<CreateOrgReq>().await else {
                     return Ok(Reply::error("Invalid create organization request", 400));
                 };
-                if !valid_slug(&body.slug) {
-                    return Ok(Reply::error(
-                        "Invalid organization slug (lowercase alphanumeric and hyphens, 1-32 chars)",
-                        400,
-                    ));
-                }
-                let display_name = match clean_display_name(&body.display_name, &body.slug) {
-                    Ok(v) => v,
-                    Err(r) => return Ok(r),
-                };
+                let max_orgs = max_orgs_per_user_from_env(env);
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                         Err(r) => return r,
                     };
-                    if caller.pinned_org().is_some() || caller.forced_ro() {
-                        return Reply::error(
-                            "Org-scoped or read-only credentials cannot create organizations",
-                            403,
-                        );
-                    }
-                    if get_org_by_slug(db, &body.slug).is_some() {
-                        return Reply::error("Organization already exists", 409);
-                    }
-                    let now = auth::now();
-                    let org_id = org_id_for(&body.slug);
-                    let ns_id = namespace_id_for(&body.slug, DEFAULT_NS_SLUG);
-                    db.run(
-                        "INSERT INTO orgs(id, slug, display_name, created_at) VALUES(?, ?, ?, ?)",
-                        vec![text(&org_id), text(&body.slug), text(&display_name), int(now)],
-                    );
-                    db.run(
-                        "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, 'owner', ?)",
-                        vec![text(&org_id), int(caller.uid), int(now)],
-                    );
-                    db.run(
-                        "INSERT INTO namespaces(id, org_id, slug, display_name, created_at) VALUES(?, ?, ?, ?, ?)",
-                        vec![
-                            text(&ns_id),
-                            text(&org_id),
-                            text(DEFAULT_NS_SLUG),
-                            text("default"),
-                            int(now),
-                        ],
-                    );
-                    let org = OrgRecord {
-                        id: org_id.clone(),
-                        slug: body.slug.clone(),
-                        display_name,
-                        created_at: now,
-                    };
-                    let namespace = NamespaceRecord {
-                        id: ns_id,
-                        org_id,
-                        org_slug: body.slug,
-                        slug: DEFAULT_NS_SLUG.into(),
-                        display_name: "default".into(),
-                        created_at: now,
-                    };
-                    let mut reply = Reply::ok(json!({ "org": org, "namespace": namespace }));
-                    reply.status = 201;
-                    reply
+                    create_org_db(db, &caller, body, max_orgs)
                 });
+            }
+            _ => return Ok(Reply::error("Method not allowed", 405)),
+        }
+    }
+
+    // GET /api/cloud/orgs/discoverable
+    if method == Method::Get && segs.as_slice() == ["orgs", "discoverable"] {
+        return api::run(state, move |db| {
+            let caller = match resolve_api_caller_checked(
+                db,
+                proc_token.as_deref(),
+                instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
+                expected_uid,
+            ) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                Err(r) => return r,
+            };
+            list_discoverable_orgs_db(db, &caller)
+        });
+    }
+
+    // PATCH / DELETE /api/cloud/orgs/:org
+    if segs.len() == 2 && segs[0] == "orgs" {
+        let org_slug = segs[1].to_string();
+        if !valid_slug(&org_slug) {
+            return Ok(Reply::error("Invalid organization slug", 400));
+        }
+        match method {
+            Method::Patch => {
+                let Ok(body) = req.json::<PatchOrgReq>().await else {
+                    return Ok(Reply::error("Invalid update organization request", 400));
+                };
+                return api::run(state, move |db| {
+                    let caller = match resolve_api_caller_checked(
+                        db,
+                        proc_token.as_deref(),
+                        instance_id.as_deref(),
+                        key.as_deref(),
+                        guest.as_deref(),
+                        expected_uid,
+                    ) {
+                        Ok(Some(c)) => c,
+                        Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                        Err(r) => return r,
+                    };
+                    patch_org_db(db, &caller, &org_slug, body)
+                });
+            }
+            Method::Delete => {
+                let org_slug_prep = org_slug.clone();
+                let prepared = crate::db::transact(state, move |db| {
+                    let caller = match resolve_api_caller_checked(
+                        db,
+                        proc_token.as_deref(),
+                        instance_id.as_deref(),
+                        key.as_deref(),
+                        guest.as_deref(),
+                        expected_uid,
+                    ) {
+                        Ok(Some(c)) => c,
+                        Ok(None) => {
+                            return (Err(Reply::error("Sign in to Cloud first", 401)), false);
+                        }
+                        Err(r) => return (Err(r), false),
+                    };
+                    match prepare_org_delete_db(db, &caller, &org_slug_prep) {
+                        Ok(plan) => (Ok(plan), true),
+                        Err(r) => (Err(r), false),
+                    }
+                })?;
+                let (org_id, slug, expected_created_at, pending_plans) = match prepared {
+                    Ok(v) => v,
+                    Err(r) => return Ok(r),
+                };
+                if let Some(plans) = pending_plans {
+                    for plan in plans {
+                        let resp = purge_and_finish(env, state, plan).await?;
+                        if resp.status != 200 {
+                            return Ok(resp);
+                        }
+                    }
+                    let org_id_del = org_id.clone();
+                    let slug_del = slug.clone();
+                    return api::run(state, move |db| {
+                        finalize_org_delete_db(db, &org_id_del, &slug_del, expected_created_at)
+                    });
+                }
+                return Ok(Reply::ok(json!({ "deleted": org_id, "slug": slug })));
             }
             _ => return Ok(Reply::error("Method not allowed", 405)),
         }
@@ -3278,6 +5115,39 @@ pub async fn handle(
     let org_slug = segs[1].to_string();
     if !valid_slug(&org_slug) {
         return Ok(Reply::error("Invalid organization slug", 400));
+    }
+
+    // Phase 2 consent-based org invites, invite links, and discoverable join requests.
+    if let Some(reply) = org_invites::handle_org_route(
+        req,
+        env,
+        state,
+        &org_slug,
+        &segs[2..],
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
+    // Phase 2 dual-algorithm publisher keys (`wrapped` ZK owner custody & `offline_ci`).
+    if let Some(reply) = publisher_keys::handle_org_route(
+        req,
+        state,
+        &org_slug,
+        &segs[2..],
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
     }
 
     // Phase B2 IAM, Governed Tags, OS Login POSIX NSS, and Sysroot POSIX config routes.
@@ -3315,14 +5185,63 @@ pub async fn handle(
     }
 
     match (method.clone(), &segs[2..]) {
+        // POST /api/cloud/orgs/:org/leave
+        (Method::Post, ["leave"]) => {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
+                    Err(r) => return ((r, None), false),
+                };
+                let (reply, drain) = leave_org_db(db, &caller, &org_slug);
+                let commit = reply.commit;
+                ((reply, drain), commit)
+            })?;
+            if let Some(tenant) = drain_tenant {
+                try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
+        }
+
+        // POST /api/cloud/orgs/:org/transfer-owner
+        (Method::Post, ["transfer-owner"]) => {
+            let Ok(body) = req.json::<TransferOwnerReq>().await else {
+                return Ok(Reply::error("Invalid transfer-owner request", 400));
+            };
+            let max_orgs = max_orgs_per_user_from_env(env);
+            api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                transfer_owner_db_with_limit(db, &caller, &org_slug, body, max_orgs)
+            })
+        }
+
         // GET /api/cloud/orgs/:org/members
         (Method::Get, ["members"]) => api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -3353,128 +5272,24 @@ pub async fn handle(
             let Ok(body) = req.json::<UpsertMemberReq>().await else {
                 return Ok(Reply::error("Invalid member request", 400));
             };
+            let max_orgs = max_orgs_per_user_from_env(env);
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
                     Err(r) => return ((r, None), false),
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return ((Reply::error("Organization not found", 404), None), false);
-                };
-                if !caller.allows_org(db, &org.id) || caller.forced_ro() {
-                    return ((Reply::error("Permission denied", 403), None), false);
-                }
-                if !crate::iam::require_iam(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    &org.id,
-                    &caller,
-                    "org.members.manage",
-                    false,
-                )
-                .is_ok()
-                {
-                    return ((Reply::error("Requires Owner or Admin role", 403), None), false);
-                }
-                let Some(target) = db.user(&body.username) else {
-                    return ((Reply::error("Cloud account not found", 404), None), false);
-                };
-                if is_guest_id(target.id) {
-                    return (
-                        (
-                            Reply::error("Cannot add guest account to an organization", 400),
-                            None,
-                        ),
-                        false,
-                    );
-                }
-                let existing_role = member_role(db, &org.id, target.id);
-                if (body.role == OrgRole::Owner || existing_role == Some(OrgRole::Owner))
-                    && !crate::iam::require_iam(
-                        db,
-                        &org.id,
-                        &org.slug,
-                        &org.id,
-                        &caller,
-                        "org.owners.manage",
-                        false,
-                    )
-                    .is_ok()
-                {
-                    return (
-                        (
-                            Reply::error("Only an Owner may grant or modify the Owner role", 403),
-                            None,
-                        ),
-                        false,
-                    );
-                }
-                if existing_role == Some(OrgRole::Owner)
-                    && body.role != OrgRole::Owner
-                    && owner_count(db, &org.id) <= 1
-                {
-                    return (
-                        (
-                            Reply::error("Cannot demote the last Owner of an organization", 409),
-                            None,
-                        ),
-                        false,
-                    );
-                }
-                let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
-                let now = auth::now();
-                db.run(
-                    "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, ?, ?) \
-                     ON CONFLICT(org_id, uid) DO UPDATE SET role = excluded.role",
-                    vec![
-                        text(&org.id),
-                        int(target.id),
-                        text(body.role.as_str()),
-                        int(now),
-                    ],
-                );
-                let epoch = crate::iam::bump_policy_epoch(db, &org.id);
-                let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
-                let lost = diff_and_enqueue_volume_revocations(db, before_snap);
-                let drain = (!lost.is_empty()).then(|| org_tenant_name(&org.slug));
-                let actor = caller
-                    .sa_principal
-                    .clone()
-                    .unwrap_or_else(|| format!("user:{}", caller.username));
-                crate::identity::record_audit(
-                    db,
-                    &org.id,
-                    caller.uid,
-                    &actor,
-                    "org.member.set",
-                    &org.id,
-                    "allow",
-                    &format!("target={} role={}", body.username, body.role.as_str()),
-                );
-                (
-                    (
-                        Reply::ok(json!({
-                            "member": OrgMemberRecord {
-                                org_id: org.id,
-                                uid: target.id,
-                                username: body.username,
-                                role: body.role,
-                                joined_at: now,
-                            },
-                            "policy_epoch": epoch,
-                        })),
-                        drain,
-                    ),
-                    true,
-                )
+                let (reply, drain) =
+                    upsert_member_db_with_limit(db, &caller, &org_slug, body, max_orgs);
+                let commit = reply.commit;
+                ((reply, drain), commit)
             })?;
             if let Some(tenant) = drain_tenant {
                 try_deliver_pending_revocations(env, state, &tenant).await;
@@ -3486,109 +5301,21 @@ pub async fn handle(
         (Method::Delete, ["members", target_name]) => {
             let target_name = (*target_name).to_string();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
                     Err(r) => return ((r, None), false),
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return ((Reply::error("Organization not found", 404), None), false);
-                };
-                if !caller.allows_org(db, &org.id) || caller.forced_ro() {
-                    return ((Reply::error("Permission denied", 403), None), false);
-                }
-                if !crate::iam::require_iam(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    &org.id,
-                    &caller,
-                    "org.members.manage",
-                    false,
-                )
-                .is_ok()
-                {
-                    return ((Reply::error("Requires Owner or Admin role", 403), None), false);
-                }
-                let Some(target) = db.user(&target_name) else {
-                    return ((Reply::error("Cloud account not found", 404), None), false);
-                };
-                let Some(target_role) = member_role(db, &org.id, target.id) else {
-                    return (
-                        (
-                            Reply::error("Account is not a member of this organization", 404),
-                            None,
-                        ),
-                        false,
-                    );
-                };
-                if target_role == OrgRole::Owner
-                    && !crate::iam::require_iam(
-                        db,
-                        &org.id,
-                        &org.slug,
-                        &org.id,
-                        &caller,
-                        "org.owners.manage",
-                        false,
-                    )
-                    .is_ok()
-                {
-                    return (
-                        (Reply::error("Only an Owner may remove an Owner", 403), None),
-                        false,
-                    );
-                }
-                if target_role == OrgRole::Owner && owner_count(db, &org.id) <= 1 {
-                    return (
-                        (
-                            Reply::error("Cannot remove the last Owner of an organization", 409),
-                            None,
-                        ),
-                        false,
-                    );
-                }
-                let tenant = org_tenant_name(&org.slug);
-                let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
-                db.run(
-                    "DELETE FROM org_members WHERE org_id = ? AND uid = ?",
-                    vec![text(&org.id), int(target.id)],
-                );
-                db.run(
-                    "DELETE FROM org_group_members WHERE uid = ? AND group_id IN (SELECT id FROM org_groups WHERE org_id = ?)",
-                    vec![int(target.id), text(&org.id)],
-                );
-                let epoch = crate::iam::bump_policy_epoch(db, &org.id);
-                let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
-                let lost = diff_and_enqueue_volume_revocations(db, before_snap);
-                let actor = caller
-                    .sa_principal
-                    .clone()
-                    .unwrap_or_else(|| format!("user:{}", caller.username));
-                crate::identity::record_audit(
-                    db,
-                    &org.id,
-                    caller.uid,
-                    &actor,
-                    "org.member.remove",
-                    &org.id,
-                    "allow",
-                    &format!("target={target_name}"),
-                );
-                let plan = (!lost.is_empty()).then_some(tenant);
-                (
-                    (
-                        Reply::ok(json!({ "removed": target_name, "policy_epoch": epoch })),
-                        plan,
-                    ),
-                    true,
-                )
+                let (reply, drain) = remove_member_db(db, &caller, &org_slug, &target_name);
+                let commit = reply.commit;
+                ((reply, drain), commit)
             })?;
             if let Some(tenant) = revoke_plan {
                 try_deliver_pending_revocations(env, state, &tenant).await;
@@ -3598,12 +5325,13 @@ pub async fn handle(
 
         // GET /api/cloud/orgs/:org/groups
         (Method::Get, ["groups"]) => api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -3642,12 +5370,13 @@ pub async fn handle(
                 Err(r) => return Ok(r),
             };
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -3724,12 +5453,13 @@ pub async fn handle(
                 return Ok(Reply::error("Invalid group member request", 400));
             };
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -3801,12 +5531,13 @@ pub async fn handle(
             let group_slug = (*group_slug).to_string();
             let target_name = (*target_name).to_string();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -3873,12 +5604,13 @@ pub async fn handle(
 
         // GET /api/cloud/orgs/:org/namespaces
         (Method::Get, ["namespaces"]) => api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -3936,12 +5668,13 @@ pub async fn handle(
                 Err(r) => return Ok(r),
             };
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -3950,6 +5683,9 @@ pub async fn handle(
                 let Some(org) = get_org_by_slug(db, &org_slug) else {
                     return Reply::error("Organization not found", 404);
                 };
+                if is_org_deleting(db, &org.id) {
+                    return Reply::error("Organization is being deleted", 409);
+                }
                 if !caller.allows_org(db, &org.id)
                     || caller.pinned_ns().is_some()
                     || caller.forced_ro()
@@ -4001,12 +5737,13 @@ pub async fn handle(
         (Method::Get, ["namespaces", ns_slug, "sysroots"]) => {
             let ns_slug = (*ns_slug).to_string();
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4035,7 +5772,7 @@ pub async fn handle(
                 if caller.pinned_ns().is_some_and(|p| p != ns.id) {
                     return Reply::error("Permission denied", 403);
                 }
-                let sysroots: Vec<_> = list_namespace_sysroots(db, &ns.id)
+                let sysroots: Vec<SysrootClaimView> = list_namespace_sysroots(db, &ns.id)
                     .into_iter()
                     .filter(|s| caller.includes_sysroot(s))
                     .filter(|s| {
@@ -4050,6 +5787,7 @@ pub async fn handle(
                         )
                         .is_ok()
                     })
+                    .map(|s| sysroot_claim_view(db, s))
                     .collect();
                 Reply::ok(json!({ "sysroots": sysroots }))
             })
@@ -4058,166 +5796,23 @@ pub async fn handle(
         // POST /api/cloud/orgs/:org/namespaces/:ns/sysroots
         (Method::Post, ["namespaces", ns_slug, "sysroots"]) => {
             let ns_slug = (*ns_slug).to_string();
-            let Ok(mut body) = req.json::<CreateSysrootReq>().await else {
+            let Ok(body) = req.json::<CreateSysrootReq>().await else {
                 return Ok(Reply::error("Invalid create sysroot request", 400));
             };
-            if body.bootable {
-                body.labels
-                    .insert(abi::sysroot::LABEL_OS_BOOTABLE.into(), "true".into());
-                body.labels
-                    .entry(abi::sysroot::LABEL_OS_USR.into())
-                    .or_insert_with(|| abi::boot::OS_USR_IMAGE_CURRENT.into());
-            }
-            if !valid_slug(&body.slug) {
-                return Ok(Reply::error(
-                    "Invalid sysroot slug (lowercase alphanumeric and hyphens, 1-32 chars)",
-                    400,
-                ));
-            }
-            let display_name = match clean_display_name(&body.display_name, &body.slug) {
-                Ok(v) => v,
-                Err(r) => return Ok(r),
-            };
-            if let Err(msg) = validate_labels(&body.labels) {
-                return Ok(Reply::error(msg, 400));
-            }
-            if body.backing == SysrootBacking::Oci {
-                if !body
-                    .image_ref
-                    .as_deref()
-                    .is_some_and(valid_image_ref)
-                {
-                    return Ok(Reply::error(
-                        "OCI sysroots require a valid non-empty image_ref",
-                        400,
-                    ));
-                }
-            } else if body.image_ref.is_some() {
-                return Ok(Reply::error(
-                    "image_ref is only valid for oci-backed sysroots",
-                    400,
-                ));
-            }
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return Reply::error("Organization not found", 404);
-                };
-                if !caller.allows_org(db, &org.id)
-                    || caller.pinned_sr().is_some()
-                    || caller.forced_ro()
-                {
-                    return Reply::error("Permission denied", 403);
-                }
-                let Some(ns) = get_namespace(db, &org.id, &ns_slug) else {
-                    return Reply::error("Namespace not found", 404);
-                };
-                if caller.pinned_ns().is_some_and(|p| p != ns.id) {
-                    return Reply::error("Permission denied", 403);
-                }
-                if let Err(r) = crate::identity::check_org_sso_policy(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    &caller,
-                    caller.session_key.as_deref(),
-                ) {
-                    return r;
-                }
-                let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
-                let (tenant, volume_id, do_name) = match body.backing {
-                    SysrootBacking::Cowfs | SysrootBacking::Oci => (
-                        Some(org_tenant_name(&org.slug)),
-                        Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
-                        None,
-                    ),
-                    SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
-                };
-                // A volume-pinned credential may create only a volume explicitly named in its scope
-                // (or a non-volume CloudFS sysroot when the credential also carries `cloud_fs`).
-                if caller.scope.as_ref().is_some_and(|scope| {
-                    !scope_matches_resource(
-                        scope,
-                        &org.id,
-                        Some(&ns.id),
-                        Some(&sr_id),
-                        volume_id.as_deref(),
-                    )
-                }) {
-                    return Reply::error(
-                        "Cannot create an unmapped volume with a volume-scoped credential",
-                        403,
-                    );
-                }
-                if sysroot_generation(db, &sr_id).is_some() {
-                    return Reply::error("Sysroot already exists in this namespace", 409);
-                }
-                // Pre-upgrade deletes could leave resource policies behind for an unused slug.
-                clear_sysroot_policy(db, &sr_id);
-                let create_eval = crate::iam::check_permission_actor(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    &sr_id,
-                    Some("sysroot"),
-                    Some(body.backing.as_str()),
-                    &caller,
-                    "sysroot.roots.create",
-                );
-                if !create_eval.allowed {
-                    return Reply::error(&format!("Permission denied: {}", create_eval.reason), 403);
-                }
-                let now = auth::now();
-                let labels_json = serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
-                db.run(
-                    "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) \
-                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))",
-                    vec![
-                        text(&sr_id),
-                        text(&org.id),
-                        text(&ns.id),
-                        text(&body.slug),
-                        text(&display_name),
-                        text(body.backing.as_str()),
-                        tenant.as_deref().into(),
-                        volume_id.as_deref().into(),
-                        body.image_ref.as_deref().into(),
-                        do_name.as_deref().into(),
-                        text(&labels_json),
-                        int(caller.uid),
-                        int(now),
-                    ],
-                );
-                let record = SysrootRecord {
-                    id: sr_id,
-                    org_id: org.id,
-                    org_slug: org.slug,
-                    namespace_id: ns.id,
-                    namespace_slug: ns.slug,
-                    slug: body.slug,
-                    display_name,
-                    backing: body.backing,
-                    tenant,
-                    volume_id,
-                    image_ref: body.image_ref,
-                    do_name,
-                    labels: body.labels,
-                    created_by: caller.uid,
-                    created_at: now,
-                };
-                let mut reply = Reply::ok(json!({ "sysroot": record }));
-                reply.status = 201;
-                reply
+                create_sysroot_db(db, &caller, &org_slug, &ns_slug, body)
             })
         }
 
@@ -4232,12 +5827,13 @@ pub async fn handle(
                 return Ok(Reply::error(msg, 400));
             }
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4299,7 +5895,7 @@ pub async fn handle(
                     "UPDATE sysroots SET labels_json = ? WHERE id = ?",
                     vec![text(&labels_json), text(&sr.id)],
                 );
-                Reply::ok(json!({ "sysroot": sr }))
+                Reply::ok(json!({ "sysroot": sysroot_claim_view(db, sr) }))
             })
         }
 
@@ -4308,12 +5904,13 @@ pub async fn handle(
             let ns_slug = (*ns_slug).to_string();
             let sr_slug = (*sr_slug).to_string();
             let prepared = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4411,6 +6008,20 @@ pub async fn handle(
             if let Err(msg) = validate_labels(&body.labels) {
                 return Ok(Reply::error(msg, 400));
             }
+            let source_snapshot = match body
+                .source_snapshot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(snap) => {
+                    if !valid_snapshot_name(snap) {
+                        return Ok(Reply::error("Invalid source_snapshot name", 400));
+                    }
+                    Some(snap.to_owned())
+                }
+                None => None,
+            };
 
             // Phase 1: Validate permissions & look up source sysroot / target namespace.
             #[derive(Deserialize)]
@@ -4441,12 +6052,13 @@ pub async fn handle(
                 let key = key.clone();
                 let guest = guest.clone();
                 move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return (Err(Reply::error("Sign in to Cloud first", 401)), false),
@@ -4483,10 +6095,19 @@ pub async fn handle(
                             false,
                         );
                     }
+                    if source.backing == SysrootBacking::Oci {
+                        return (
+                            Err(Reply::error(
+                                "image-backed claims require Phase 3 dual-signature verification",
+                                501,
+                            )),
+                            false,
+                        );
+                    }
                     if source.backing == SysrootBacking::Cloudfs {
                         return (
                             Err(Reply::error(
-                                "O(1) fork is only supported for cowfs and oci sysroots",
+                                "O(1) fork is only supported for cowfs sysroots",
                                 400,
                             )),
                             false,
@@ -4554,6 +6175,9 @@ pub async fn handle(
                     } else {
                         &requested_labels
                     };
+                    if is_org_deleting(db, &org.id) {
+                        return (Err(Reply::error("Organization is being deleted", 409)), false);
+                    }
                     let Some(source_generation) = sysroot_generation(db, &source.id) else {
                         return (Err(Reply::error("Missing source generation", 409)), false);
                     };
@@ -4595,11 +6219,14 @@ pub async fn handle(
                 None => {
                     let observed = match storage_fork(
                         env,
-                        crate::storage_do::CatalogFork {
-                            tenant: plan.tenant.clone(),
-                            source: plan.source.clone(),
-                            source_generation: plan.source_generation.clone(),
-                            commit: None,
+                        crate::storage_do::CatalogForkRequest {
+                            fork: crate::storage_do::CatalogFork {
+                                tenant: plan.tenant.clone(),
+                                source: plan.source.clone(),
+                                source_generation: plan.source_generation.clone(),
+                                commit: None,
+                            },
+                            source_snapshot: source_snapshot.clone(),
                         },
                     )
                     .await
@@ -4626,16 +6253,19 @@ pub async fn handle(
             let revision_json = serde_json::to_string(&revision)?;
             let op = plan.reservation.fork_op;
             let target_generation = plan.target_generation.clone();
-            let command = crate::storage_do::CatalogFork {
-                tenant: plan.tenant,
-                source: plan.source,
-                source_generation: plan.source_generation.clone(),
-                commit: Some(crate::storage_do::ForkReservation {
-                    op: op.clone(),
-                    target: plan.target,
-                    target_generation: target_generation.clone(),
-                    source_head: revision.clone(),
-                }),
+            let command = crate::storage_do::CatalogForkRequest {
+                fork: crate::storage_do::CatalogFork {
+                    tenant: plan.tenant,
+                    source: plan.source,
+                    source_generation: plan.source_generation.clone(),
+                    commit: Some(crate::storage_do::ForkReservation {
+                        op: op.clone(),
+                        target: plan.target,
+                        target_generation: target_generation.clone(),
+                        source_head: revision.clone(),
+                    }),
+                },
+                source_snapshot: source_snapshot.clone(),
             };
             match storage_fork(env, command).await {
                 Ok(confirmed) if confirmed == revision => (),
@@ -4650,12 +6280,13 @@ pub async fn handle(
                     let commit = cleanup.is_some();
                     ((reply, cleanup), commit)
                 };
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return abort(db, Reply::error("Sign in to Cloud first", 401)),
@@ -4694,9 +6325,17 @@ pub async fn handle(
                 let Some(record) = finish_fork(db, &plan.id, &op, &revision_json) else {
                     return abort(db, Reply::error("Fork reservation lost", 409));
                 };
-                let mut reply = Reply::ok(
-                    json!({"sysroot":record,"forked_from":source,"cow_volume_forked":revision.is_some()}),
-                );
+                let mut payload = json!({
+                    "sysroot": sysroot_claim_view(db, record),
+                    "forked_from": source,
+                    "cow_volume_forked": revision.is_some(),
+                });
+                if let Some(snap) = source_snapshot
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("source_snapshot".into(), json!(snap));
+                }
+                let mut reply = Reply::ok(payload);
                 reply.status = 201;
                 ((reply, None), true)
             })?;
@@ -4714,6 +6353,32 @@ pub async fn handle(
 mod security_tests {
     use super::*;
     use crate::{iam, test_sql};
+    use abi::sysroot::{DEFAULT_NS_ID, DEFAULT_ORG_ID, DEFAULT_ORG_SLUG};
+
+    /// Test-only helper for legacy IAM/revocation unit tests that refer to `org:default` directly.
+    /// Production `Db::test_authority()` / `ensure_bootstrap()` NEVER seeds `org:default`.
+    fn seed_legacy_org_fixture(db: &mut Db, owners: &[u32], members: &[u32]) {
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id,slug,display_name,created_at,is_personal,owner_uid,discoverable) VALUES(?,?,'Test Org',0,0,NULL,0)",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_ORG_SLUG)],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO namespaces(id,org_id,slug,display_name,created_at) VALUES(?,?,'default','default',0)",
+            vec![text(DEFAULT_NS_ID), text(DEFAULT_ORG_ID)],
+        );
+        for &uid in owners {
+            db.run(
+                "INSERT OR REPLACE INTO org_members(org_id,uid,role,joined_at) VALUES(?,?,'owner',0)",
+                vec![text(DEFAULT_ORG_ID), int(uid)],
+            );
+        }
+        for &uid in members {
+            db.run(
+                "INSERT OR REPLACE INTO org_members(org_id,uid,role,joined_at) VALUES(?,?,'member',0)",
+                vec![text(DEFAULT_ORG_ID), int(uid)],
+            );
+        }
+    }
 
     #[test]
     fn enrolled_owner_cannot_act_as_a_cloud_owner() {
@@ -4780,6 +6445,7 @@ mod security_tests {
     fn volume_read_deny_is_independent_of_write_on_catalog_and_ordinary_volumes() {
         let mut db = Db::test_authority();
         test_sql::user(&mut db, 0, "root");
+        seed_legacy_org_fixture(&mut db, &[0], &[]);
         let id = "sr:default:default:app";
         let sr_vol = "sr_default_default_app";
         db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,created_by,created_at) VALUES(?,?,?,'app','app','cowfs','org-default',?,0,0)",
@@ -4826,6 +6492,7 @@ mod security_tests {
     #[test]
     fn deleting_sysroot_revokes_resource_iam_and_fences_recreation() {
         let mut db = Db::test_authority();
+        seed_legacy_org_fixture(&mut db, &[0], &[]);
         let id = "sr:default:default:app";
         let create = |db: &mut Db| {
             db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,created_by,created_at) VALUES(?,?,?,'app','app','cloudfs',?,0,0)",
@@ -4875,37 +6542,54 @@ mod security_tests {
     }
 
     #[test]
-    fn default_sysroot_uses_live_pins_readonly_and_root_squash() {
+    fn default_sysroot_is_rejected_and_named_sysroot_uses_live_pins_readonly_and_root_squash() {
         let mut db = Db::test_authority();
         test_sql::user(&mut db, 0, "root");
+        let org_id = "org:acme";
+        let ns_id = "ns:acme:default";
+        let sr_id = "sr:acme:default:shared";
+        db.run(
+            "INSERT INTO orgs(id,slug,display_name,created_at,is_personal,owner_uid,discoverable) VALUES(?,'acme','Acme',0,0,0,0)",
+            vec![text(org_id)],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id,uid,role,joined_at) VALUES(?,0,'owner',0)",
+            vec![text(org_id)],
+        );
+        db.run(
+            "INSERT INTO namespaces(id,org_id,slug,display_name,created_at) VALUES(?,?,'default','default',0)",
+            vec![text(ns_id), text(org_id)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,created_by,created_at) VALUES(?,?,?,'shared','Shared','cloudfs',?,0,0)",
+            vec![text(sr_id), text(org_id), text(ns_id), text(&cloudfs_do_name(sr_id))],
+        );
         let mut scope = RemoteScope::full();
-        scope.org_id = Some(DEFAULT_ORG_ID.into());
+        scope.org_id = Some(org_id.into());
         iam::stamp_epoch(&db, &mut scope).unwrap();
         scope.sysroot_ro = true;
         test_sql::browser(&mut db, 0, &scope);
-        let auth = |db: &Db| {
+        // Retired DEFAULT_SYSROOT_ID is unconditionally denied.
+        assert_eq!(
             authorize_sysroot(
-                db,
-                crate::canonical_sysroot(None),
+                &db,
+                DEFAULT_SYSROOT_ID,
                 Some("secret"),
                 Some("inst"),
                 None,
                 None,
             )
-        };
-        assert_eq!(
-            crate::canonical_sysroot(Some(DEFAULT_SYSROOT_ID)),
-            crate::canonical_sysroot(None)
+            .unwrap_err(),
+            Errno::EACCES
         );
+        let auth = |db: &Db| {
+            authorize_sysroot(db, sr_id, Some("secret"), Some("inst"), None, None)
+        };
         // Remove the POSIX root permission while retaining mount rights.
         let deny = json!([{"denied_principals":["allUsers"],"exception_principals":[],"denied_permissions":["sysroot.roots.posix_root"]}]);
         db.run(
             "INSERT INTO iam_deny_policies VALUES('squash',?,?, 'squash',?,0,0)",
-            vec![
-                text(DEFAULT_ORG_ID),
-                text(DEFAULT_SYSROOT_ID),
-                text(&deny.to_string()),
-            ],
+            vec![text(org_id), text(sr_id), text(&deny.to_string())],
         );
         let access = auth(&db).unwrap();
         assert!(access.read_only && access.root_squashed && access.uid != 0);
@@ -4919,7 +6603,7 @@ mod security_tests {
         assert!(
             authorize_sysroot(
                 &db,
-                DEFAULT_SYSROOT_ID,
+                sr_id,
                 Some(""),
                 Some("inst"),
                 Some("sid"),
@@ -4927,13 +6611,13 @@ mod security_tests {
             )
             .is_err()
         );
-        scope.sysroot_id = Some("sr:default:default:other".into());
+        scope.sysroot_id = Some("sr:acme:default:other".into());
         test_sql::browser(&mut db, 0, &scope);
         assert!(auth(&db).is_err());
-        scope.sysroot_id = Some(DEFAULT_SYSROOT_ID.into());
+        scope.sysroot_id = Some(sr_id.into());
         test_sql::browser(&mut db, 0, &scope);
         assert!(auth(&db).is_ok());
-        iam::bump_policy_epoch(&mut db, DEFAULT_ORG_ID);
+        iam::bump_policy_epoch(&mut db, org_id);
         assert!(auth(&db).is_err());
     }
 
@@ -4941,6 +6625,7 @@ mod security_tests {
     fn stored_volume_mapping_and_iam_match_the_complete_resource() {
         let mut db = Db::test_authority();
         test_sql::user(&mut db, 0, "root");
+        seed_legacy_org_fixture(&mut db, &[0], &[]);
         let id = "sr:default:default:app";
         let volume = "sr_default_default_app";
         db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,created_by,created_at) VALUES(?,?,?,'app','app','cowfs','org-default',?,0,0)", vec![text(id),text(DEFAULT_ORG_ID),text(DEFAULT_NS_ID),text(volume)]);
@@ -5072,6 +6757,7 @@ mod security_tests {
     #[test]
     fn service_account_iam_masks_each_cluster_and_registry_action() {
         let mut db = Db::test_authority();
+        seed_legacy_org_fixture(&mut db, &[], &[]);
         let sa = "serviceAccount:ci@default.sa.os";
         let role = os_cloud_iam::iam::custom_role_id_for("default", "ci");
         db.run("INSERT INTO iam_custom_roles VALUES(?,?,'ci','ci','','[\"cluster.write\",\"cluster.watch\",\"registry.pull\"]',0,0)",vec![text(&role),text(DEFAULT_ORG_ID)]);
@@ -5115,6 +6801,7 @@ mod security_tests {
     #[test]
     fn network_tickets_require_the_service_accounts_live_org_and_epoch() {
         let mut db = Db::test_authority();
+        seed_legacy_org_fixture(&mut db, &[], &[]);
         let sa = "serviceAccount:ci@default.sa.os";
         db.run(
             "INSERT INTO iam_bindings VALUES('relay',?,?, 'roles/namespace.admin',?,NULL,0,0)",
@@ -5146,8 +6833,16 @@ mod security_tests {
     fn removed_membership_stays_removed_on_updates_and_explicit_epochs_are_untrusted() {
         let mut db = Db::test_authority();
         test_sql::user(&mut db, 7, "alice");
+        // Phase 2 (#133): zero `org:default` membership; personal workspace `org:personal-7` is provisioned.
+        assert!(member_role(&db, DEFAULT_ORG_ID, 7).is_none());
+        let personal_id = personal_org_id(7);
+        assert_eq!(member_role(&db, &personal_id, 7), Some(OrgRole::Owner));
+        seed_legacy_org_fixture(&mut db, &[], &[7]);
         assert!(member_role(&db, DEFAULT_ORG_ID, 7).is_some());
-        db.run("DELETE FROM org_members WHERE uid=7", vec![]);
+        db.run(
+            "DELETE FROM org_members WHERE org_id=? AND uid=7",
+            vec![text(DEFAULT_ORG_ID)],
+        );
         test_sql::user(&mut db, 7, "alice");
         assert!(member_role(&db, DEFAULT_ORG_ID, 7).is_none());
         let mut scope = RemoteScope {
@@ -5263,6 +6958,7 @@ mod security_tests {
     fn volume_member_keys_directory_filters_keyless_locked_revoked_and_preserves_granters() {
         let mut db = Db::test_authority();
         let now = auth::now();
+        seed_legacy_org_fixture(&mut db, &[], &[]);
 
         // Create active enrolled user Alice (owner), active enrolled Bob (member), keyless Carol, locked Dave.
         crate::test_sql::user(&mut db, 1001, "alice");
@@ -5555,12 +7251,7 @@ mod security_tests {
         crate::test_sql::user(&mut db, 1002, "alice");
         crate::test_sql::user(&mut db, 1003, "bob");
         crate::test_sql::user(&mut db, 1004, "carol");
-        // Strip auto-seeded default-org memberships for alice & carol so their access comes
-        // strictly from the group / custom-role / wildcard IAM bindings tested below.
-        db.run(
-            "DELETE FROM org_members WHERE org_id = ? AND uid IN (1002, 1004)",
-            vec![text(DEFAULT_ORG_ID)],
-        );
+        seed_legacy_org_fixture(&mut db, &[1001], &[1003]);
 
         let kp_owner = pqc_auth::generate_sa_keypair().unwrap();
         let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
@@ -5787,6 +7478,7 @@ mod security_tests {
     fn h3_add_group_member_triggers_revocation_on_group_deny_policy() {
         let mut db = Db::test_authority();
         let now = auth::now();
+        seed_legacy_org_fixture(&mut db, &[], &[]);
         crate::test_sql::user(&mut db, 2001, "owner_g");
         crate::test_sql::user(&mut db, 2002, "alice_g");
         let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
@@ -6141,5 +7833,1497 @@ mod security_tests {
             .flat_map(|r| serde_json::from_str::<crate::storage_do::RevokeMemberKeysCmd>(r).unwrap().revoked_recipient_kids)
             .collect();
         assert_eq!(reassembled_kids, multi_kids);
+    }
+
+    #[test]
+    fn phase2_personal_workspaces_root_isolation_quota_last_owner_and_oci_501() {
+        let mut db = Db::test_authority();
+        // org:default is retired and never seeded.
+        assert!(get_org_by_slug(&db, DEFAULT_ORG_SLUG).is_none());
+        assert!(get_sysroot_by_id(&db, DEFAULT_SYSROOT_ID).is_none());
+
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 501, "alice");
+        test_sql::user(&mut db, 502, "bob");
+
+        // Every user receives an isolated personal workspace and zero org:default membership.
+        for (uid, name) in [(0u32, "root"), (501, "alice"), (502, "bob")] {
+            assert!(member_role(&db, DEFAULT_ORG_ID, uid).is_none());
+            let view = get_org_view_by_slug(&db, &personal_org_slug(uid)).expect("personal org");
+            assert!(view.is_personal);
+            assert_eq!(view.owner_uid, Some(uid));
+            assert!(!view.discoverable);
+            assert_eq!(member_role(&db, &view.org.id, uid), Some(OrgRole::Owner));
+            assert!(get_namespace(&db, &view.org.id, DEFAULT_NS_SLUG).is_some());
+            assert!(list_namespace_sysroots(&db, &personal_namespace_id(uid)).is_empty());
+
+            let c = ApiCaller {
+                uid,
+                username: name.into(),
+                sa_principal: None,
+                session_key: None,
+                scope: None,
+                cred: None,
+            };
+            let ctx = cloud_context_db(&mut db, Some(&c));
+            assert_eq!(ctx.status, 200);
+            assert_eq!(ctx.body["default_org_id"], json!(personal_org_id(uid)));
+            assert_eq!(
+                ctx.body["default_namespace_id"],
+                json!(personal_namespace_id(uid))
+            );
+            assert_eq!(ctx.body["default_sysroot_id"], json!(""));
+        }
+
+        // Signed-out context also has empty defaults.
+        let guest_ctx = cloud_context_db(&mut db, None);
+        assert_eq!(guest_ctx.body["default_org_id"], json!(""));
+        assert_eq!(guest_ctx.body["default_sysroot_id"], json!(""));
+
+        // `root` (uid == 0) cannot cross into Alice's u501 shard even with allow_other=true,
+        // and `admin` is strictly false on root's own u0 shard.
+        let mut root_scope = RemoteScope::full();
+        assert!(
+            authorize_tenant(
+                &db,
+                0,
+                false,
+                None,
+                &mut root_scope,
+                None,
+                Some("u501"),
+                true,
+                TenantService::Volume {
+                    volume_id: Some("vol1"),
+                },
+            )
+            .is_none()
+        );
+        let own_u0 = authorize_tenant(
+            &db,
+            0,
+            false,
+            None,
+            &mut RemoteScope::full(),
+            None,
+            Some("u0"),
+            true,
+            TenantService::Volume {
+                volume_id: Some("vol0"),
+            },
+        )
+        .unwrap();
+        assert!(!own_u0.admin);
+
+        // `root` cannot access Alice's personal workspace org shard.
+        assert!(
+            authorize_tenant(
+                &db,
+                0,
+                false,
+                None,
+                &mut RemoteScope::full(),
+                None,
+                Some("org-personal-501"),
+                true,
+                TenantService::Volume {
+                    volume_id: Some("vol1"),
+                },
+            )
+            .is_none()
+        );
+
+        // `root` cannot signal another user's background job or unlink another user's device.
+        let root_proc = kernel::Process {
+            cred: os_core::permissions::Identity::root(),
+            umask: 0o022,
+        };
+        db.run(
+            "INSERT INTO jobs(id,owner,actor,kind,spec,state,progress,question,created) VALUES('job-501',501,501,'zip','{}','running','{}',NULL,0)",
+            vec![],
+        );
+        let kill_err = crate::executor::call(
+            &mut db,
+            0,
+            &root_proc,
+            abi::Call::Kill {
+                pid: "job-501".into(),
+                signal: Some(9),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(kill_err.errno, Errno::EPERM);
+        db.set_node("/", &os_core::permissions::Node::directory(0, 0, 0o755));
+        crate::dev::ensure(&mut db);
+        db.set_device(
+            &crate::db::Device {
+                name: "/dev/snd/alice".into(),
+                owner: 501,
+                path: String::new(),
+                media: None,
+            },
+            auth::now(),
+        );
+        let unlink_err = crate::dev::unlink(
+            &mut db,
+            &os_core::permissions::Identity::root(),
+            "/dev/snd/alice",
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(unlink_err.errno, Errno::EPERM);
+
+        // Break-glass toggle is root-only AND requires active pqcSudo (no org:default dependency).
+        let (_, root_tok) = auth::issue(&mut db, None, 0);
+        let root_sess_key = auth::token_hash(&root_tok);
+        let root_caller = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            session_key: Some(root_sess_key.clone()),
+            scope: None,
+            cred: None,
+        };
+        let alice = ApiCaller {
+            uid: 501,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        let bob = ApiCaller {
+            uid: 502,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(break_glass_db(&mut db, &alice, true).status, 403);
+        assert_eq!(break_glass_db(&mut db, &root_caller, true).status, 403);
+        let mut s = db.session(&root_sess_key).unwrap();
+        s.sudo_until = auth::now() + 300;
+        db.set_session(&root_sess_key, &s);
+        assert_eq!(break_glass_db(&mut db, &root_caller, true).status, 200);
+        assert!(break_glass_disabled(&db));
+        assert_eq!(break_glass_db(&mut db, &root_caller, false).status, 200);
+
+        // Reserved org slugs rejected (400).
+        for reserved in ["default", "personal-0", "personal-501", "personal-foo"] {
+            assert_eq!(
+                create_org_db(
+                    &mut db,
+                    &alice,
+                    CreateOrgReq {
+                        slug: reserved.into(),
+                        display_name: String::new(),
+                    },
+                    Some(16),
+                )
+                .status,
+                400,
+                "slug {reserved} must be reserved"
+            );
+        }
+
+        // MAX_ORGS_PER_USER parsing fails closed on invalid strings & counts only is_personal=0.
+        assert_eq!(parse_max_orgs_per_user(None), Some(16));
+        assert_eq!(parse_max_orgs_per_user(Some(" 2 ")), Some(2));
+        assert_eq!(parse_max_orgs_per_user(Some("0")), Some(0));
+        for bad in ["", " ", "-1", "abc", "16x"] {
+            assert_eq!(parse_max_orgs_per_user(Some(bad)), None);
+        }
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "fail-closed".into(),
+                    display_name: String::new(),
+                },
+                None,
+            )
+            .status,
+            503
+        );
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "team-a".into(),
+                    display_name: "Team A".into(),
+                },
+                Some(2),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "team-b".into(),
+                    display_name: "Team B".into(),
+                },
+                Some(2),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "team-c".into(),
+                    display_name: "Team C".into(),
+                },
+                Some(2),
+            )
+            .status,
+            403
+        );
+
+        // Personal workspace blocks leave, member add/remove, transfer, and discoverable=true.
+        let p_alice = personal_org_slug(501);
+        assert_eq!(leave_org_db(&mut db, &alice, &p_alice).0.status, 409);
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                &p_alice,
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Viewer,
+                },
+            )
+            .0
+            .status,
+            403
+        );
+        assert_eq!(
+            remove_member_db(&mut db, &alice, &p_alice, "alice").0.status,
+            409
+        );
+        assert_eq!(
+            transfer_owner_db(&mut db, &alice, &p_alice, TransferOwnerReq { target_uid: 502 })
+                .status,
+            409
+        );
+        assert_eq!(
+            patch_org_db(
+                &mut db,
+                &alice,
+                &p_alice,
+                PatchOrgReq {
+                    display_name: None,
+                    discoverable: Some(true),
+                },
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            patch_org_db(
+                &mut db,
+                &alice,
+                &p_alice,
+                PatchOrgReq {
+                    display_name: Some("Alice Home".into()),
+                    discoverable: None,
+                },
+            )
+            .status,
+            200
+        );
+
+        // Root gets 403 mutating Alice's personal workspace or private org, even with pqcSudo.
+        assert_eq!(
+            patch_org_db(
+                &mut db,
+                &root_caller,
+                &p_alice,
+                PatchOrgReq {
+                    display_name: Some("Hacked".into()),
+                    discoverable: None,
+                },
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            patch_org_db(
+                &mut db,
+                &root_caller,
+                "team-a",
+                PatchOrgReq {
+                    display_name: Some("Hacked".into()),
+                    discoverable: None,
+                },
+            )
+            .status,
+            403
+        );
+
+        // Last-owner protection (including when second owner is locked!).
+        assert_eq!(leave_org_db(&mut db, &alice, "team-a").0.status, 409);
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "team-a",
+                UpsertMemberReq {
+                    username: "alice".into(),
+                    role: OrgRole::Admin,
+                },
+            )
+            .0
+            .status,
+            409
+        );
+        assert_eq!(
+            remove_member_db(&mut db, &alice, "team-a", "alice").0.status,
+            409
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "team-a",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Owner,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        let mut bob_u = db.user("bob").unwrap();
+        bob_u.locked = true;
+        db.set_user("bob", &bob_u);
+        assert_eq!(leave_org_db(&mut db, &alice, "team-a").0.status, 409);
+        assert_eq!(remove_member_db(&mut db, &alice, "team-a", "bob").0.status, 200);
+
+        // Unlock Bob, add as member, transfer ownership -> Alice becomes admin and can leave.
+        bob_u.locked = false;
+        db.set_user("bob", &bob_u);
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "team-a",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Member,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            transfer_owner_db(&mut db, &alice, "team-a", TransferOwnerReq { target_uid: 502 })
+                .status,
+            200
+        );
+        assert_eq!(member_role(&db, "org:team-a", 502), Some(OrgRole::Owner));
+        assert_eq!(member_role(&db, "org:team-a", 501), Some(OrgRole::Admin));
+        assert_eq!(leave_org_db(&mut db, &alice, "team-a").0.status, 200);
+        assert_eq!(leave_org_db(&mut db, &bob, "team-a").0.status, 409);
+
+        // Storage claims: OCI rejected with 501; cowfs & cloudfs emit storage_class/zk_encrypted/claim_generation.
+        let oci_res = create_sysroot_db(
+            &mut db,
+            &bob,
+            "team-a",
+            "default",
+            CreateSysrootReq {
+                slug: "img".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Oci,
+                image_ref: Some("registry/os:latest".into()),
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(oci_res.status, 501);
+        let cow_res = create_sysroot_db(
+            &mut db,
+            &bob,
+            "team-a",
+            "default",
+            CreateSysrootReq {
+                slug: "zkvol".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Cowfs,
+                image_ref: None,
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(cow_res.status, 201);
+        assert_eq!(cow_res.body["sysroot"]["storage_class"], json!("os-cowfs-zk"));
+        assert_eq!(cow_res.body["sysroot"]["zk_encrypted"], json!(true));
+        assert_eq!(cow_res.body["sysroot"]["claim_generation"], json!(0));
+
+        let cfs_res = create_sysroot_db(
+            &mut db,
+            &bob,
+            "team-a",
+            "default",
+            CreateSysrootReq {
+                slug: "nfs".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Cloudfs,
+                image_ref: None,
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(cfs_res.status, 201);
+        assert_eq!(
+            cfs_res.body["sysroot"]["storage_class"],
+            json!("cloudfs-rwx-non-zk")
+        );
+        assert_eq!(cfs_res.body["sysroot"]["zk_encrypted"], json!(false));
+        assert_eq!(cfs_res.body["sysroot"]["claim_generation"], json!(1));
+        assert_eq!(
+            authorize_sysroot(
+                &db,
+                "sr:team-a:default:nfs",
+                None,
+                None,
+                Some(&root_sess_key),
+                None,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // Deleting and recreating the same named `cloudfs` claim monotonically bumps `claim_generation` (`1 -> 2`).
+        let nfs_sr = get_sysroot_by_id(&db, "sr:team-a:default:nfs").expect("nfs sysroot");
+        let del_plan = begin_sysroot_delete(&mut db, &nfs_sr, "user:502")
+            .expect("begin delete");
+        finish_sysroot_delete(&mut db, &del_plan);
+        assert!(crate::cloudfs_claims::lookup_active_claim(&db, "sr:team-a:default:nfs").is_none());
+        assert_eq!(crate::cloudfs_claims::max_generation_for_claim(&db, "sr:team-a:default:nfs"), 1);
+        let cfs_recreated = create_sysroot_db(
+            &mut db,
+            &bob,
+            "team-a",
+            "default",
+            CreateSysrootReq {
+                slug: "nfs".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Cloudfs,
+                image_ref: None,
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(cfs_recreated.status, 201);
+        assert_eq!(cfs_recreated.body["sysroot"]["claim_generation"], json!(2));
+
+        // `delete_org_records_db` purges org records cleanly, frees quota slot, and retires slug.
+        delete_org_records_db(&mut db, "org:team-b", "team-b");
+        assert!(get_org_by_slug(&db, "team-b").is_none());
+        assert_eq!(count_owned_non_personal_orgs(&db, 501), 0);
+        assert!(is_retired_org_slug(&db, "team-b"));
+        // Blocker #1: recreating a deleted org slug MUST return 409 Conflict!
+        let reuse = create_org_db(
+            &mut db,
+            &bob,
+            CreateOrgReq {
+                slug: "team-b".into(),
+                display_name: "Reused Team B".into(),
+            },
+            Some(16),
+        );
+        assert_eq!(reuse.status, 409);
+    }
+
+    #[test]
+    fn phase2_hardening_collision_backfill_delete_last_owner_sudo_and_quotas() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 600, "alice");
+
+        // High #1: Pre-existing non-personal `personal-601` org is NEVER seized on user 601 creation.
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) \
+             VALUES('org:personal-601', 'personal-601', 'Legacy Shared', 100, 0, 600, 0)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:personal-601', 600, 'owner', 100)",
+            vec![],
+        );
+        test_sql::user(&mut db, 601, "bob");
+        assert!(member_role(&db, "org:personal-601", 601).is_none());
+        assert_eq!(member_role(&db, "org:personal-601", 600), Some(OrgRole::Owner));
+        let bob_caller = ApiCaller {
+            uid: 601,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        let bob_ctx = cloud_context_db(&mut db, Some(&bob_caller));
+        assert_eq!(bob_ctx.status, 200);
+        assert_eq!(bob_ctx.body["default_org_id"], json!(""));
+        assert_eq!(bob_ctx.body["default_namespace_id"], json!(""));
+        assert!(member_role(&db, "org:personal-601", 601).is_none());
+
+        // High #1 (retired personal slug): retired `personal-602` is also never reused.
+        db.run(
+            "INSERT INTO retired_org_slugs(slug, org_id, retired_at) VALUES('personal-602', 'org:personal-602', 50)",
+            vec![],
+        );
+        test_sql::user(&mut db, 602, "carol");
+        assert!(get_org_view_by_slug(&db, "personal-602").is_none());
+
+        // High #2: Pre-upgrade user inserted without a personal workspace gets lazily provisioned on `/context`
+        // and backfilled on `ensure_bootstrap`.
+        db.run(
+            "INSERT INTO users(id, name, gid, groups, home, locked, salt, hash) \
+             VALUES(603, 'dave', 603, '[]', '/guest/dave', 0, '', '')",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO users(id, name, gid, groups, home, locked, salt, hash) \
+             VALUES(604, 'erin', 604, '[]', '/guest/erin', 0, '', '')",
+            vec![],
+        );
+        assert!(get_org_view_by_slug(&db, "personal-603").is_none());
+        let dave_caller = ApiCaller {
+            uid: 603,
+            username: "dave".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        let dave_ctx = cloud_context_db(&mut db, Some(&dave_caller));
+        assert_eq!(dave_ctx.body["default_org_id"], json!("org:personal-603"));
+        assert_eq!(
+            dave_ctx.body["default_namespace_id"],
+            json!("ns:personal-603:default")
+        );
+        assert!(get_org_view_by_slug(&db, "personal-603").is_some_and(|v| v.is_personal));
+        assert!(get_org_view_by_slug(&db, "personal-604").is_none());
+        ensure_bootstrap(&mut db);
+        assert!(get_org_view_by_slug(&db, "personal-604").is_some_and(|v| v.is_personal));
+
+        // High #3: Org delete requires BOTH `org_members.role == 'owner'` AND `org.owners.manage`.
+        let alice_caller = ApiCaller {
+            uid: 600,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice_caller,
+                CreateOrgReq {
+                    slug: "delguard".into(),
+                    display_name: "Delete Guard".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice_caller,
+                "delguard",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Admin,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        // Grant Bob IAM `roles/owner` (which provides `org.owners.manage`) WITHOUT an owner membership row.
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at) \
+             VALUES('bind-del', 'org:delguard', 'org:delguard', 'roles/owner', 'user:bob', '', 600, 1)",
+            vec![],
+        );
+        assert_eq!(
+            prepare_org_delete_db(&mut db, &bob_caller, "delguard")
+                .err()
+                .expect("delegated non-owner must be rejected")
+                .status,
+            403
+        );
+
+        // High #4: Delayed org delete verifies `created_at` and `state == 'deleting'`.
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice_caller,
+                "delguard",
+                "default",
+                CreateSysrootReq {
+                    slug: "sr1".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Cloudfs,
+                    image_ref: None,
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            201
+        );
+        let Ok((org_id, org_slug, created_at, plans)) =
+            prepare_org_delete_db(&mut db, &alice_caller, "delguard")
+        else {
+            panic!("owner starts delete");
+        };
+        assert!(plans.is_some());
+        assert!(is_org_deleting(&db, &org_id));
+        // Creating a new sysroot while org is `deleting` returns 409.
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice_caller,
+                "delguard",
+                "default",
+                CreateSysrootReq {
+                    slug: "sr2".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Cloudfs,
+                    image_ref: None,
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            409
+        );
+        // Simulate all sysroots purged, then a mismatched `created_at` (replacement org).
+        db.run("DELETE FROM sysroots WHERE org_id = ?", vec![text(&org_id)]);
+        assert_eq!(
+            finalize_org_delete_db(&mut db, &org_id, &org_slug, created_at + 999).status,
+            409
+        );
+        assert!(get_org_by_slug(&db, "delguard").is_some());
+        // Active (non-deleting) state is also rejected with 409.
+        db.run(
+            "UPDATE orgs SET state = 'active' WHERE id = ?",
+            vec![text(&org_id)],
+        );
+        assert_eq!(
+            finalize_org_delete_db(&mut db, &org_id, &org_slug, created_at).status,
+            409
+        );
+        assert!(get_org_by_slug(&db, "delguard").is_some());
+        // Restoring matching `deleting` state completes deletion and retires slug.
+        db.run(
+            "UPDATE orgs SET state = 'deleting' WHERE id = ?",
+            vec![text(&org_id)],
+        );
+        assert_eq!(
+            finalize_org_delete_db(&mut db, &org_id, &org_slug, created_at).status,
+            200
+        );
+        assert!(get_org_by_slug(&db, "delguard").is_none());
+        assert!(is_retired_org_slug(&db, "delguard"));
+
+        // High #5: Last-owner guard excludes unusable `uid == 0` when `break_glass_disabled` with
+        // no active org OIDC binding.
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice_caller,
+                CreateOrgReq {
+                    slug: "bgorg".into(),
+                    display_name: "BG Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice_caller,
+                "bgorg",
+                UpsertMemberReq {
+                    username: "root".into(),
+                    role: OrgRole::Owner,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        set_break_glass_disabled(&mut db, true);
+        assert_eq!(active_owner_uids(&db, "org:bgorg"), vec![600]);
+        assert_eq!(leave_org_db(&mut db, &alice_caller, "bgorg").0.status, 409);
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice_caller,
+                "bgorg",
+                UpsertMemberReq {
+                    username: "alice".into(),
+                    role: OrgRole::Admin,
+                },
+            )
+            .0
+            .status,
+            409
+        );
+        // Adding an enabled org OIDC provider + linked identity for uid 0 makes root usable again.
+        db.run(
+            "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, enabled, created_by, created_at) \
+             VALUES('prov-bg', 'org:bgorg', 'corp', 'Corp', 'https://idp.bg', 'cid', 'aud', 1, 600, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, linked_at) \
+             VALUES('link-root', 0, 'prov-bg', 'https://idp.bg', 'root-sub', 1)",
+            vec![],
+        );
+        assert_eq!(active_owner_uids(&db, "org:bgorg"), vec![0, 600]);
+        assert_eq!(leave_org_db(&mut db, &alice_caller, "bgorg").0.status, 200);
+        // Low #1: `owner_uid` updated from departed Alice (600) to remaining owner root (0).
+        assert_eq!(
+            get_org_view_by_slug(&db, "bgorg").unwrap().owner_uid,
+            Some(0)
+        );
+        set_break_glass_disabled(&mut db, false);
+
+        // Medium #1: `MAX_ORGS_PER_USER` enforced on promote-to-owner, transfer-owner, and owner invite accept.
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice_caller,
+                CreateOrgReq {
+                    slug: "qorg1".into(),
+                    display_name: "Q1".into(),
+                },
+                Some(2),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &bob_caller,
+                CreateOrgReq {
+                    slug: "qorg-bob".into(),
+                    display_name: "QB".into(),
+                },
+                Some(1),
+            )
+            .status,
+            201
+        );
+        // Promoting Bob (already owning 1 non-personal org) to owner under max=1 fails 403!
+        assert_eq!(
+            upsert_member_db_with_limit(
+                &mut db,
+                &alice_caller,
+                "qorg1",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Owner,
+                },
+                Some(1),
+            )
+            .0
+            .status,
+            403
+        );
+        // Invalid quota config fails closed 503.
+        assert_eq!(
+            upsert_member_db_with_limit(
+                &mut db,
+                &alice_caller,
+                "qorg1",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Owner,
+                },
+                None,
+            )
+            .0
+            .status,
+            503
+        );
+        // Adding Bob as Admin works; transferring ownership under max=1 fails 403!
+        assert_eq!(
+            upsert_member_db_with_limit(
+                &mut db,
+                &alice_caller,
+                "qorg1",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Admin,
+                },
+                Some(1),
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            transfer_owner_db_with_limit(
+                &mut db,
+                &alice_caller,
+                "qorg1",
+                TransferOwnerReq { target_uid: 601 },
+                Some(1),
+            )
+            .status,
+            403
+        );
+        // Accepting an Owner direct invite while already at max=1 fails 403!
+        let inv = org_invites::create_invite_db(
+            &mut db,
+            &alice_caller,
+            "qorg1",
+            org_invites::CreateInviteReq {
+                username: "dave".into(),
+                role: OrgRole::Owner,
+                ttl_secs: None,
+            },
+        );
+        assert_eq!(inv.status, 201);
+        let inv_id = inv.body["invite"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            org_invites::accept_invite_db_with_limit(&mut db, &dave_caller, &inv_id, Some(0))
+                .status,
+            403
+        );
+
+        // Medium #3: Narrowly scoped (namespace/sysroot/volume-pinned or read-only) credential cannot leave org.
+        let mut ns_scope = RemoteScope::full();
+        ns_scope.org_id = Some("org:qorg1".into());
+        ns_scope.namespace_id = Some("ns:qorg1:default".into());
+        let bob_ns = ApiCaller {
+            uid: 601,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(ns_scope),
+            cred: None,
+        };
+        assert_eq!(leave_org_db(&mut db, &bob_ns, "qorg1").0.status, 403);
+        let mut sr_scope = RemoteScope::full();
+        sr_scope.org_id = Some("org:qorg1".into());
+        sr_scope.sysroot_id = Some("sr:qorg1:default:app".into());
+        let bob_sr = ApiCaller {
+            uid: 601,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(sr_scope),
+            cred: None,
+        };
+        assert_eq!(leave_org_db(&mut db, &bob_sr, "qorg1").0.status, 403);
+        let mut vol_scope = RemoteScope::full();
+        vol_scope.org_id = Some("org:qorg1".into());
+        vol_scope.volume_ids = vec!["sr_qorg1_default_app".into()];
+        let bob_vol = ApiCaller {
+            uid: 601,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(vol_scope),
+            cred: None,
+        };
+        assert_eq!(leave_org_db(&mut db, &bob_vol, "qorg1").0.status, 403);
+        let mut ro_scope = RemoteScope::full();
+        ro_scope.org_id = Some("org:qorg1".into());
+        ro_scope.sysroot_ro = true;
+        let bob_ro = ApiCaller {
+            uid: 601,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(ro_scope),
+            cred: None,
+        };
+        assert_eq!(leave_org_db(&mut db, &bob_ro, "qorg1").0.status, 403);
+        // Org-scoped writable credential succeeds!
+        let mut org_rw_scope = RemoteScope::full();
+        org_rw_scope.org_id = Some("org:qorg1".into());
+        let bob_rw = ApiCaller {
+            uid: 601,
+            username: "bob".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(org_rw_scope),
+            cred: None,
+        };
+        assert_eq!(leave_org_db(&mut db, &bob_rw, "qorg1").0.status, 200);
+
+        // High #7: Pre-upgrade sudo credential with non-root controller and stored `uid == 0` is rejected.
+        let (_, alice_sess_tok) = auth::issue(&mut db, None, 600);
+        let alice_sess_key = auth::token_hash(&alice_sess_tok);
+        let raw_tok = "legacy-sudo-tok-test";
+        let tok_hash = auth::token_hash(raw_tok);
+        let ns = format!("session.{alice_sess_key}");
+        let now = auth::now();
+        let exp = now + 3600;
+        let placement = json!({
+            "kind": "browser",
+            "instance_id": "inst-1",
+            "cgroup": "/",
+            "scope": RemoteScope::full(),
+        });
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, cloud_access) \
+             VALUES(?, ?, 1, 0, 0, '[0]', 18, ?, 'lin-legacy-sudo', ?, ?, 1)",
+            vec![
+                text(&tok_hash),
+                text(&ns),
+                int(now),
+                int(exp),
+                text(&placement.to_string()),
+            ],
+        );
+        db.run(
+            "INSERT INTO execution_owners(lineage, uid) VALUES('lin-legacy-sudo', 600)",
+            vec![],
+        );
+        let legacy_res = resolve_api_caller(
+            &db,
+            Some(raw_tok),
+            Some("inst-1"),
+            Some(&alice_sess_key),
+            None,
+        );
+        let legacy_status = legacy_res
+            .err()
+            .expect("legacy non-root-controlled uid 0 credential must be rejected")
+            .status;
+        assert!(
+            matches!(legacy_status, 401 | 403),
+            "expected 401 or 403 for legacy sudo credential, got {legacy_status}"
+        );
+    }
+
+    #[test]
+    fn r3_b3_h3_h4_h15_tenancy_closures() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 701, "alice");
+        test_sql::user(&mut db, 702, "bob");
+        let (_, alice_tok) = auth::issue(&mut db, None, 701);
+        let alice_key = auth::token_hash(&alice_tok);
+
+        // B3: resolve_api_caller_checked atomically rejects mismatched expected_uid with 409 cloud_session_changed.
+        let ok = resolve_api_caller_checked(&db, None, None, Some(&alice_key), None, Some(701))
+            .expect("matching expected_uid allowed")
+            .expect("caller resolved");
+        assert_eq!(ok.uid, 701);
+        let mismatch =
+            resolve_api_caller_checked(&db, None, None, Some(&alice_key), None, Some(702))
+                .err()
+                .expect("mismatched expected_uid must fail");
+        assert_eq!(mismatch.status, 409);
+        assert_eq!(mismatch.body, json!({ "error": "cloud_session_changed" }));
+        assert!(
+            resolve_api_caller_checked(&db, None, None, None, None, Some(701))
+                .expect("unauthenticated remains Ok(None)")
+                .is_none()
+        );
+
+        // R2-1 / H15: strict single-pass percent-decoding of path segments.
+        assert_eq!(
+            decode_path_segment("pk%3Aorg%3Arelease").unwrap(),
+            "pk:org:release"
+        );
+        assert_eq!(
+            decode_path_segment("pk%3aorg%3arelease").unwrap(),
+            "pk:org:release"
+        );
+        assert_eq!(
+            decode_path_segment("pk%253Aorg%253Arelease").unwrap(),
+            "pk%3Aorg%3Arelease",
+            "must decode only once (no double-decode)"
+        );
+        let segs = decode_cloud_path_segments(
+            "/api/cloud/orgs/acme/publisher-keys/pk%3Aorg%3Arelease/rotate",
+        )
+        .unwrap();
+        assert_eq!(
+            segs,
+            vec!["orgs", "acme", "publisher-keys", "pk:org:release", "rotate"]
+        );
+        for bad in [
+            "pk%00id",
+            "pk%2fid",
+            "pk%2Fid",
+            "pk%5cid",
+            "pk%5Cid",
+            "pk%",
+            "pk%3",
+            "pk%ZZ",
+            "pk%FF",
+            ".",
+            "..",
+            "%2e%2e",
+            "a/b",
+            "a\\b",
+        ] {
+            let err = decode_path_segment(bad).err().unwrap_or_else(|| {
+                panic!("expected decode_path_segment({bad:?}) to reject with 400")
+            });
+            assert_eq!(err.status, 400);
+        }
+
+        // H4: transfer-owner rejects locked targets AND unlocked uid == 0 without active org OIDC
+        // binding under `break_glass_disabled`, leaving caller as Owner.
+        let alice = ApiCaller {
+            uid: 701,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: Some(alice_key.clone()),
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "h4org".into(),
+                    display_name: "H4 Org".into(),
+                },
+                Some(DEFAULT_MAX_ORGS_PER_USER),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "h4org",
+                UpsertMemberReq {
+                    username: "root".into(),
+                    role: OrgRole::Admin,
+                }
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "h4org",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Admin,
+                }
+            )
+            .0
+            .status,
+            200
+        );
+        // Lock bob -> transfer rejected with 409.
+        let mut bob_u = db.user("bob").unwrap();
+        bob_u.locked = true;
+        db.set_user("bob", &bob_u);
+        let r_locked = transfer_owner_db(
+            &mut db,
+            &alice,
+            "h4org",
+            os_cloud_iam::tenancy::TransferOwnerReq { target_uid: 702 },
+        );
+        assert_eq!(r_locked.status, 409);
+        assert_eq!(member_role(&db, "org:h4org", 701), Some(OrgRole::Owner));
+
+        // Enable `break_glass_disabled` without root OIDC link -> transfer to uid 0 MUST return 409!
+        db.run(
+            "INSERT OR REPLACE INTO cloud_config(k, v) VALUES('break_glass_disabled', '1')",
+            vec![],
+        );
+        let r_root_no_oidc = transfer_owner_db(
+            &mut db,
+            &alice,
+            "h4org",
+            os_cloud_iam::tenancy::TransferOwnerReq { target_uid: 0 },
+        );
+        assert_eq!(r_root_no_oidc.status, 409);
+        assert_eq!(member_role(&db, "org:h4org", 701), Some(OrgRole::Owner));
+        assert_eq!(member_role(&db, "org:h4org", 0), Some(OrgRole::Admin));
+
+        // Add enabled org OIDC provider + link for uid 0 -> transfer succeeds!
+        db.run(
+            "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, enabled, created_by, created_at) \
+             VALUES('prov-h4', 'org:h4org', 'idp', 'IdP', 'https://idp.example', 'cid', 'aud', 'https://idp.example/jwks', 1, 701, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, linked_at) \
+             VALUES('lnk-root-h4', 0, 'prov-h4', 'https://idp.example', 'root-sub', 1)",
+            vec![],
+        );
+        let r_root_ok = transfer_owner_db(
+            &mut db,
+            &alice,
+            "h4org",
+            os_cloud_iam::tenancy::TransferOwnerReq { target_uid: 0 },
+        );
+        assert_eq!(r_root_ok.status, 200);
+        assert_eq!(member_role(&db, "org:h4org", 0), Some(OrgRole::Owner));
+        assert_eq!(member_role(&db, "org:h4org", 701), Some(OrgRole::Admin));
+
+        // H3: delayed finish_sysroot_delete MUST NOT retire a recreated successor claim or drop
+        // its `cloudfs_cred_claims` mappings.
+        let sr_req = || CreateSysrootReq {
+            slug: "shared".into(),
+            display_name: "Shared".into(),
+            backing: SysrootBacking::Cloudfs,
+            image_ref: None,
+            labels: std::collections::BTreeMap::new(),
+            bootable: false,
+        };
+        assert_eq!(
+            create_sysroot_db(&mut db, &alice, "personal-701", "default", sr_req()).status,
+            201
+        );
+        let sr_id = "sr:personal-701:default:shared";
+        let sr1 = get_sysroot_by_id(&db, sr_id).expect("sr1");
+        let plan1 = begin_sysroot_delete(&mut db, &sr1, "user:alice").expect("begin delete 1");
+        finish_sysroot_delete(&mut db, &plan1);
+        assert!(crate::cloudfs_claims::lookup_active_claim(&db, sr_id).is_none());
+        assert_eq!(crate::cloudfs_claims::max_generation_for_claim(&db, sr_id), 1);
+
+        // Recreate same claim -> generation 2 + attach credential claim row.
+        assert_eq!(
+            create_sysroot_db(&mut db, &alice, "personal-701", "default", sr_req()).status,
+            201
+        );
+        let claim2 = crate::cloudfs_claims::lookup_active_claim(&db, sr_id).expect("active gen 2");
+        assert_eq!(claim2.generation, 2);
+        crate::cloudfs_claims::record_cred_claim(&mut db, "tok-hash-gen2", sr_id, &claim2.do_name);
+
+        // Replay stale delayed finalizer from generation 1 -> MUST be a complete no-op!
+        finish_sysroot_delete(&mut db, &plan1);
+        let still_active =
+            crate::cloudfs_claims::lookup_active_claim(&db, sr_id).expect("gen 2 still active");
+        assert_eq!(still_active.generation, 2);
+        assert_eq!(
+            crate::cloudfs_claims::list_cred_claims(&db, "tok-hash-gen2").len(),
+            1,
+            "successor cloudfs_cred_claims must remain intact"
+        );
+        assert!(get_sysroot_by_id(&db, sr_id).is_some());
+
+        // Legacy rowless pre-Phase-2 named cloudfs sysroot still receives a gen-1 tombstone.
+        let legacy_id = "sr:personal-701:default:legacy";
+        let legacy_do = os_cloud_iam::tenancy::cloudfs_do_name(legacy_id);
+        let legacy_gen = "abcdef0123456789abcdef0123456789";
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, do_name, labels_json, created_by, created_at, generation, state) \
+             VALUES(?, 'org:personal-701', 'ns:personal-701:default', 'legacy', 'Legacy', 'cloudfs', ?, '{}', 701, 1, ?, 'deleting')",
+            vec![text(legacy_id), text(&legacy_do), text(legacy_gen)],
+        );
+        finish_sysroot_delete(
+            &mut db,
+            &CatalogDelete {
+                id: legacy_id.into(),
+                generation: legacy_gen.into(),
+                tenant: None,
+                volume_id: None,
+                do_name: Some(legacy_do),
+                claim_generation: None,
+            },
+        );
+        assert!(get_sysroot_by_id(&db, legacy_id).is_none());
+        assert_eq!(
+            crate::cloudfs_claims::max_generation_for_claim(&db, legacy_id),
+            1
+        );
+    }
+
+    #[test]
+    fn r5_h1_authorize_sysroot_for_job_tracks_live_iam_lock_and_sa() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 711, "alice");
+        test_sql::user(&mut db, 712, "bob");
+        let alice = ApiCaller {
+            uid: 711,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "joborg".into(),
+                    display_name: "Job Org".into(),
+                },
+                Some(DEFAULT_MAX_ORGS_PER_USER),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice,
+                "joborg",
+                "default",
+                CreateSysrootReq {
+                    slug: "data".into(),
+                    display_name: "Data".into(),
+                    backing: SysrootBacking::Cloudfs,
+                    image_ref: None,
+                    labels: std::collections::BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            201
+        );
+        let sr_id = "sr:joborg:default:data";
+        let expected_hex = sysroot_generation(&db, sr_id).expect("hex gen");
+
+        // Owner starts RW; monotonic `prior_read_only = true` stays RO even for owner.
+        let a_rw = authorize_sysroot_for_job(&db, sr_id, Some(711), None, None, "", false).unwrap();
+        assert!(!a_rw.read_only);
+        assert_eq!(a_rw.generation, expected_hex);
+        let a_ro = authorize_sysroot_for_job(&db, sr_id, Some(711), None, None, "", true).unwrap();
+        assert!(a_ro.read_only);
+        assert_eq!(a_ro.generation, expected_hex);
+
+        // Missing principal fails closed.
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, None, None, None, "", false).unwrap_err(),
+            Errno::EACCES
+        );
+
+        // Bob added as Member (RW), downgraded to Viewer (RO), locked (EACCES), unlocked & removed (EACCES).
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "joborg",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Member,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        let b_rw = authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap();
+        assert!(!b_rw.read_only);
+        assert_eq!(b_rw.generation, expected_hex);
+        // R5 H2: Live POSIX identity recomputation reflects group add/remove and `constrain_job_identity`
+        // drops revoked `uid = 0` & removed groups without ever escalating a non-root job.
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at, gid_seq) \
+             VALUES('grp:joborg:ops', 'org:joborg', 'ops', 'Ops', 1, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_group_members(group_id, uid) VALUES('grp:joborg:ops', 712)",
+            vec![],
+        );
+        let b_with_grp =
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap();
+        assert!(
+            b_with_grp.groups.len() > b_rw.groups.len(),
+            "org group membership must reflect in recomputed job groups"
+        );
+        let ops_gid = *b_with_grp
+            .groups
+            .iter()
+            .find(|g| !b_rw.groups.contains(g))
+            .expect("ops gid");
+        db.run(
+            "DELETE FROM org_group_members WHERE group_id = 'grp:joborg:ops' AND uid = 712",
+            vec![],
+        );
+        let b_no_grp =
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap();
+        assert!(!b_no_grp.groups.contains(&ops_gid));
+
+        let make_ext = |uid: u32, gid: u32, groups: Vec<u32>, sa: Option<&str>| AuthorizedSysroot {
+            sysroot_id: sr_id.into(),
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+            generation: expected_hex.clone(),
+            read_only: false,
+            root_squashed: false,
+            credential: None,
+            uid,
+            gid,
+            groups,
+            ns: String::new(),
+            cloud_uid: sa.is_none().then_some(712),
+            sa_principal: sa.map(str::to_owned),
+        };
+        // Launch-time root (`posix_root`) drops immediately to non-root once revoked.
+        let root_base = os_core::permissions::Identity {
+            id: 0,
+            group: 0,
+            groups: [0].into_iter().collect(),
+        };
+        let dropped =
+            constrain_job_identity(&root_base, &make_ext(712, 712, vec![712, 3001], None)).unwrap();
+        assert_eq!((dropped.id, dropped.group), (712, 712));
+        assert!(!dropped.groups.contains(&0));
+        assert!(dropped.groups.contains(&3001));
+        // Non-root job drops removed group `ops_gid`, never escalates to newly granted `uid=0` or `9999`.
+        let nonroot_base = os_core::permissions::Identity {
+            id: 712,
+            group: 712,
+            groups: [712, ops_gid].into_iter().collect(),
+        };
+        let clamped =
+            constrain_job_identity(&nonroot_base, &make_ext(0, 0, vec![712, 9999], None)).unwrap();
+        assert_eq!((clamped.id, clamped.group), (712, 712));
+        assert_eq!(clamped.groups, [712].into_iter().collect());
+        // SA uid mismatch rejected with EACCES.
+        assert_eq!(
+            constrain_job_identity(
+                &os_core::permissions::Identity {
+                    id: 200001,
+                    group: 200001,
+                    groups: Default::default(),
+                },
+                &make_ext(200002, 200002, vec![], Some("serviceAccount:joborg:ci")),
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "joborg",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Viewer,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        assert!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false)
+                .unwrap()
+                .read_only
+        );
+        let mut bob_u = db.user("bob").unwrap();
+        bob_u.locked = true;
+        db.set_user("bob", &bob_u);
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap_err(),
+            Errno::EACCES
+        );
+        bob_u.locked = false;
+        db.set_user("bob", &bob_u);
+        db.run("DELETE FROM org_members WHERE org_id = 'org:joborg' AND uid = 712", vec![]);
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap_err(),
+            Errno::EACCES
+        );
+
+        // R5 H1: Service account requires matching non-reused `expected_sa_uid` (rejects missing
+        // UID, disabled SA, and same-slug delete+recreate with a new monotonic `posix_uid`).
+        db.run(
+            "INSERT INTO service_accounts(id, org_id, slug, display_name, posix_uid, disabled, created_by, created_at) \
+             VALUES('sa:joborg:ci', 'org:joborg', 'ci', 'CI', 200001, 0, 711, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, created_by, created_at) \
+             VALUES('bnd:ci', 'org:joborg', ?, ?, 'serviceAccount:joborg:ci', 711, 1)",
+            vec![text(sr_id), text(os_cloud_iam::iam::ROLE_SYSROOT_WRITER)],
+        );
+        let sa_ok = authorize_sysroot_for_job(
+            &db,
+            sr_id,
+            None,
+            Some("serviceAccount:joborg:ci"),
+            Some(200001),
+            "",
+            false,
+        )
+        .unwrap();
+        assert!(!sa_ok.read_only && sa_ok.uid == 200001);
+        assert_eq!(
+            authorize_sysroot_for_job(
+                &db,
+                sr_id,
+                None,
+                Some("serviceAccount:joborg:ci"),
+                None,
+                "",
+                false,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        // Delete & recreate `ci` with new monotonic `posix_uid = 200002` -> old job (200001) rejected!
+        db.run(
+            "UPDATE service_accounts SET posix_uid = 200002 WHERE id = 'sa:joborg:ci'",
+            vec![],
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(
+                &db,
+                sr_id,
+                None,
+                Some("serviceAccount:joborg:ci"),
+                Some(200001),
+                "",
+                false,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        // Disabled SA rejected even when UID matches.
+        db.run(
+            "UPDATE service_accounts SET disabled = 1 WHERE id = 'sa:joborg:ci'",
+            vec![],
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(
+                &db,
+                sr_id,
+                None,
+                Some("serviceAccount:joborg:ci"),
+                Some(200002),
+                "",
+                false,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
     }
 }

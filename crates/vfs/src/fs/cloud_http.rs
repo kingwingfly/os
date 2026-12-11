@@ -27,6 +27,7 @@ pub const RENEW_MILLIS: u32 = 30_000;
 pub const CONTROL_PATH: &str = "/api/fs";
 pub const DATA_PATH: &str = "/api/fs/data";
 pub const DATA_HEADER: &str = "X-OS-Filesystem";
+pub const SYSROOT_GENERATION_HEADER: &str = abi::sysroot::SYSROOT_GENERATION_HEADER;
 
 /// Identity precondition for cookie-authenticated page opens delegated by the client VFS.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -62,12 +63,18 @@ pub trait Host {
 /// [`Transport`] over a [`Host`]'s HTTP.
 pub struct HttpTransport<H>(pub H);
 
-/// The errno an error reply names; `EIO` for a reply that names none.
+/// The errno an error reply names; maps HTTP `409` `stale_claim_generation` to `ESTALE`,
+/// and defaults to `EIO` for a reply that names no errno.
 fn refusal(reply: &Reply) -> Errno {
-    serde_json::from_slice::<Value>(&reply.body)
-        .ok()
-        .and_then(|body| serde_json::from_value(body["errno"].clone()).ok())
-        .unwrap_or(Errno::EIO)
+    if let Ok(body) = serde_json::from_slice::<Value>(&reply.body) {
+        if let Ok(errno) = serde_json::from_value::<Errno>(body["errno"].clone()) {
+            return errno;
+        }
+        if reply.status == 409 && body["error"].as_str() == Some("stale_claim_generation") {
+            return Errno::ESTALE;
+        }
+    }
+    Errno::EIO
 }
 
 fn json(reply: Reply) -> Result<Value> {
@@ -130,5 +137,31 @@ impl<H: Host> Transport for HttpTransport<H> {
     }
     fn ticket(&self) -> String {
         self.0.ticket()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_409_stale_claim_generation_to_estale() {
+        let reply = Reply {
+            status: 409,
+            body: br#"{"error":"stale_claim_generation","expected":2,"received":1}"#.to_vec(),
+        };
+        assert_eq!(refusal(&reply), Errno::ESTALE);
+
+        let explicit = Reply {
+            status: 403,
+            body: br#"{"errno":"EACCES","error":"denied"}"#.to_vec(),
+        };
+        assert_eq!(refusal(&explicit), Errno::EACCES);
+
+        let other_409 = Reply {
+            status: 409,
+            body: br#"{"error":"other_conflict"}"#.to_vec(),
+        };
+        assert_eq!(refusal(&other_409), Errno::EIO);
     }
 }

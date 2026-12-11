@@ -333,8 +333,11 @@ pub trait Store {
     fn groupname(&self, id: u32) -> String {
         self.group_name(id).unwrap_or_else(|| id.to_string())
     }
+    /// Whether `who` may perform self step-up reauthentication (`pqcSudo`).
+    /// All authenticated non-guest cloud accounts are equal peers; step-up reauth
+    /// refreshes `sessions.sudo_until` without elevating to root or crossing tenants.
     fn can_sudo(&self, who: &Identity) -> bool {
-        who.id == 0 || self.group("wheel").is_some_and(|g| who.groups.contains(&g))
+        !is_guest_id(who.id)
     }
     /// The path `path` names physically, following each symbolic link on the way, and the last
     /// part too if `follow`, as the kernel resolves a path for `who`: a link's target is read

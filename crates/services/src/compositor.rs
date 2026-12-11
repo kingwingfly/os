@@ -51,6 +51,16 @@ struct PendingPortal {
     owner_pid: u32,
     kind: PortalKind,
     mutating: bool,
+    sa_key_commit_path: Option<String>,
+    cloud_api_req_id: Option<u32>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CloudApiPortalGrant {
+    surface_id: SurfaceId,
+    method: String,
+    path: String,
+    granted_at: u64,
+    ttl_ms: u64,
 }
 pub struct CompositorCore {
     surfaces: BTreeMap<SurfaceId, Surface>,
@@ -79,6 +89,7 @@ pub struct CompositorCore {
     limit: u64,
     activation: Option<(SurfaceId, u64)>,
     tag_value_followup: Option<(SurfaceId, String, u64)>,
+    cloud_api_grants: Vec<CloudApiPortalGrant>,
     doc_chunks: BTreeMap<SurfaceId, (crate::gui_doc::DocChunkAssembler, Vec<String>)>,
     paste: Option<(SurfaceId, u64)>,
     pressed: Option<(SurfaceId, u32)>,
@@ -128,6 +139,7 @@ impl CompositorCore {
             limit: first.saturating_add(IDS_PER_SEAT),
             activation: None,
             tag_value_followup: None,
+            cloud_api_grants: Vec::new(),
             doc_chunks: BTreeMap::new(),
             paste: None,
             pressed: None,
@@ -450,6 +462,9 @@ impl CompositorCore {
         self.cancel();
         self.activation = None;
         self.tag_value_followup = None;
+        if cancel_streaming {
+            self.cloud_api_grants.clear();
+        }
         self.paste = None;
         self.pressed = None;
         self.end_dnd();
@@ -472,11 +487,22 @@ impl CompositorCore {
         if cancel_streaming {
             let drained = std::mem::take(&mut self.portals);
             for portal in drained.into_values() {
+                let response = if let Some(req_id) = portal.cloud_api_req_id {
+                    PortalResponse::Account {
+                        outcome: AccountPortalOutcome::CloudApiResult {
+                            request_id: req_id,
+                            http_status: 499,
+                            body_json: r#"{"error":"Request cancelled (ECANCELED)"}"#.into(),
+                        },
+                    }
+                } else {
+                    PortalResponse::canceled(portal.kind, Errno::ECANCELED)
+                };
                 self.send(
                     portal.surface_id,
                     ClientEvent::PortalResult {
                         surface_id: portal.surface_id,
-                        response: PortalResponse::canceled(portal.kind, Errno::ECANCELED),
+                        response,
                     },
                 );
             }
@@ -554,6 +580,7 @@ impl CompositorCore {
         if self.tag_value_followup.as_ref().is_some_and(|(s, _, _)| *s == id) {
             self.tag_value_followup = None;
         }
+        self.cloud_api_grants.retain(|g| g.surface_id != id);
         self.surfaces.remove(&id);
         self.z.retain(|&i| i != id);
         self.pinned_assets.remove(&id);
@@ -1251,7 +1278,25 @@ impl CompositorCore {
                         validate_portal_request(&request)?;
                         let kind = request.kind();
                         let mutating = request.is_mutating();
-                        if !self.can_input(id) || (mutating && !self.gesture(id, now)) {
+                        if !self.can_input(id) {
+                            return Err(Errno::EACCES);
+                        }
+                        self.cloud_api_grants
+                            .retain(|g| now.saturating_sub(g.granted_at) <= g.ttl_ms);
+                        let matched_cloud_api_grant = if mutating
+                            && let PortalRequest::Account {
+                                action: AccountPortalAction::CloudApi { method, path, .. },
+                            } = &request
+                        {
+                            self.cloud_api_grants
+                                .iter()
+                                .position(|g| {
+                                    g.surface_id == id && g.method == *method && g.path == *path
+                                })
+                        } else {
+                            None
+                        };
+                        if mutating && matched_cloud_api_grant.is_none() && !self.gesture(id, now) {
                             return Err(Errno::EACCES);
                         }
                         if self.portals.len() >= 16
@@ -1264,9 +1309,28 @@ impl CompositorCore {
                             return Err(Errno::EBUSY);
                         }
                         let request_id = self.id()?;
-                        if mutating {
+                        if let Some(grant_idx) = matched_cloud_api_grant {
+                            self.cloud_api_grants.remove(grant_idx);
+                        } else if mutating {
                             self.activation = None;
                         }
+                        let sa_key_commit_path = match &request {
+                            PortalRequest::Account {
+                                action:
+                                    AccountPortalAction::CreateSaKey {
+                                        org_slug, sa_id, ..
+                                    },
+                            } => Some(format!(
+                                "/api/cloud/orgs/{org_slug}/service-accounts/{sa_id}/keys"
+                            )),
+                            _ => None,
+                        };
+                        let cloud_api_req_id = match &request {
+                            PortalRequest::Account {
+                                action: AccountPortalAction::CloudApi { request_id, .. },
+                            } => Some(*request_id),
+                            _ => None,
+                        };
                         self.portals.insert(
                             request_id,
                             PendingPortal {
@@ -1275,6 +1339,8 @@ impl CompositorCore {
                                 owner_pid: pid,
                                 kind,
                                 mutating,
+                                sa_key_commit_path,
+                                cloud_api_req_id,
                             },
                         );
                         self.display(DisplayCmd::Portal {
@@ -2239,6 +2305,7 @@ impl CompositorCore {
                 if let DocMutationGate::RequiresActivation {
                     grant_tag_value_path,
                     match_tag_value_path,
+                    cloud_api_grants,
                 } = classify_doc_message_mutation(&full_payload)
                 {
                     let consumed_followup = match_tag_value_path.as_deref().is_some_and(|path| {
@@ -2255,6 +2322,20 @@ impl CompositorCore {
                         self.activation = None;
                         self.tag_value_followup =
                             grant_tag_value_path.map(|path| (surface_id, path, now));
+                    }
+                    self.cloud_api_grants
+                        .retain(|g| now.saturating_sub(g.granted_at) <= g.ttl_ms);
+                    for (method, path, ttl_ms) in cloud_api_grants {
+                        while self.cloud_api_grants.len() >= 8 {
+                            self.cloud_api_grants.remove(0);
+                        }
+                        self.cloud_api_grants.push(CloudApiPortalGrant {
+                            surface_id,
+                            method,
+                            path,
+                            granted_at: now,
+                            ttl_ms,
+                        });
                     }
                 }
 
@@ -2460,6 +2541,26 @@ impl CompositorCore {
                     .is_none_or(|s| s.owner != owner_pid)
                 {
                     return Err(Errno::ESTALE);
+                }
+                if matches!(
+                    response,
+                    PortalResponse::Account {
+                        outcome: AccountPortalOutcome::SaKeyGenerated { .. }
+                    }
+                ) && let Some(commit_path) = portal.sa_key_commit_path
+                {
+                    self.cloud_api_grants
+                        .retain(|g| now.saturating_sub(g.granted_at) <= g.ttl_ms);
+                    while self.cloud_api_grants.len() >= 8 {
+                        self.cloud_api_grants.remove(0);
+                    }
+                    self.cloud_api_grants.push(CloudApiPortalGrant {
+                        surface_id,
+                        method: "POST".into(),
+                        path: commit_path,
+                        granted_at: now,
+                        ttl_ms: 15_000,
+                    });
                 }
                 self.output.push(Output::Client(
                     owner_pid,
@@ -2678,6 +2779,9 @@ enum DocMutationGate {
     RequiresActivation {
         grant_tag_value_path: Option<String>,
         match_tag_value_path: Option<String>,
+        /// Single-use `(METHOD, path, ttl_ms)` grants allowing `/usr/bin/settings` to execute the
+        /// corresponding `AccountPortalAction::CloudApi` right after `DocumentMessage` consumed activation.
+        cloud_api_grants: Vec<(String, String, u64)>,
     },
 }
 
@@ -2696,12 +2800,74 @@ fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
         | "set_boot_default"
         | "set_boot_oneshot"
         | "set_boot_timeout"
-        | "create_sysroot"
-        | "bootstrap_sysroot"
-        | "attach_sysroot"
-        | "set_break_glass" => DocMutationGate::RequiresActivation {
+        | "attach_sysroot" => DocMutationGate::RequiresActivation {
             grant_tag_value_path: None,
             match_tag_value_path: None,
+            cloud_api_grants: Vec::new(),
+        },
+        "create_sysroot" => {
+            let mut grants = Vec::new();
+            if let (Some(org), Some(ns), Some(slug)) = (
+                obj.get("org_slug").and_then(serde_json::Value::as_str),
+                obj.get("namespace_slug")
+                    .and_then(serde_json::Value::as_str),
+                obj.get("slug").and_then(serde_json::Value::as_str),
+            ) && valid_identifier(org, 64)
+                && valid_identifier(ns, 64)
+                && valid_identifier(slug, 64)
+            {
+                let post_path = format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots");
+                if valid_cloud_api_path(&post_path) {
+                    grants.push(("POST".into(), post_path, 15_000));
+                }
+                if obj
+                    .get("bootable")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let patch_path =
+                        format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}");
+                    if valid_cloud_api_path(&patch_path) {
+                        grants.push(("PATCH".into(), patch_path, 60_000));
+                    }
+                }
+            }
+            DocMutationGate::RequiresActivation {
+                grant_tag_value_path: None,
+                match_tag_value_path: None,
+                cloud_api_grants: grants,
+            }
+        }
+        "bootstrap_sysroot" => {
+            let mut grants = Vec::new();
+            if let (Some(org), Some(ns), Some(slug)) = (
+                obj.get("org_slug").and_then(serde_json::Value::as_str),
+                obj.get("namespace_slug")
+                    .and_then(serde_json::Value::as_str),
+                obj.get("slug").and_then(serde_json::Value::as_str),
+            ) && valid_identifier(org, 64)
+                && valid_identifier(ns, 64)
+                && valid_identifier(slug, 64)
+            {
+                let patch_path = format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}");
+                if valid_cloud_api_path(&patch_path) {
+                    grants.push(("PATCH".into(), patch_path, 60_000));
+                }
+            }
+            DocMutationGate::RequiresActivation {
+                grant_tag_value_path: None,
+                match_tag_value_path: None,
+                cloud_api_grants: grants,
+            }
+        }
+        "set_break_glass" => DocMutationGate::RequiresActivation {
+            grant_tag_value_path: None,
+            match_tag_value_path: None,
+            cloud_api_grants: vec![(
+                "POST".into(),
+                "/api/cloud/admin/break-glass".into(),
+                15_000,
+            )],
         },
         "cloud_api" => {
             let method = obj
@@ -2711,13 +2877,14 @@ fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
             if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
                 return DocMutationGate::Allow;
             }
+            let method_upper = method.to_ascii_uppercase();
             let path = obj
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             let mut grant_tag_value_path = None;
             let mut match_tag_value_path = None;
-            if method.eq_ignore_ascii_case("POST")
+            if method_upper == "POST"
                 && let Some(rest) = path.strip_prefix("/api/cloud/orgs/")
             {
                 if let Some(org) = rest.strip_suffix("/tags/keys")
@@ -2742,9 +2909,16 @@ fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
                     }
                 }
             }
+            let cloud_api_grants =
+                if valid_cloud_api_method(&method_upper) && valid_cloud_api_path(path) {
+                    vec![(method_upper, path.to_string(), 15_000)]
+                } else {
+                    Vec::new()
+                };
             DocMutationGate::RequiresActivation {
                 grant_tag_value_path,
                 match_tag_value_path,
+                cloud_api_grants,
             }
         }
         _ => DocMutationGate::Allow,
@@ -2789,6 +2963,32 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
+            AccountPortalAction::CloudSudo { password } => {
+                validate_portal_str(password, 512, false)
+            }
+            AccountPortalAction::CloudApi {
+                method,
+                path,
+                body_json,
+                ..
+            } => {
+                if !valid_cloud_api_method(method) {
+                    return Err(Errno::EINVAL);
+                }
+                if path.len() > MAX_CLOUD_API_PATH_BYTES {
+                    return Err(Errno::E2BIG);
+                }
+                if !valid_cloud_api_path(path) {
+                    return Err(Errno::EINVAL);
+                }
+                if method == "GET" && body_json.is_some() {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(body) = body_json {
+                    validate_portal_str(body, MAX_CLOUD_API_REQ_BODY_BYTES, true)?;
+                }
+                Ok(())
+            }
             AccountPortalAction::OpenMounts { tab } => {
                 if let Some(t) = tab {
                     validate_portal_str(t, 64, true)?;
@@ -2818,6 +3018,75 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 validate_portal_str(kid, 128, false)?;
                 if let Some(err) = error {
                     validate_portal_str(err, 512, true)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::GeneratePublisherKey {
+                org_slug,
+                label,
+                custody_mode,
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                if !valid_identifier(org_slug, 64) {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(l) = label {
+                    validate_portal_str(l, 128, true)?;
+                }
+                if !matches!(custody_mode.as_str(), "wrapped" | "offline_ci") {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(())
+            }
+            AccountPortalAction::RewrapPublisherKey {
+                org_slug,
+                publisher_key_id,
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(publisher_key_id, 128, false)?;
+                if !valid_identifier(org_slug, 64) || !valid_identifier(publisher_key_id, 128) {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(())
+            }
+            AccountPortalAction::ApproveDekRequest {
+                volume_id,
+                request_id,
+                tenant,
+                requester_kem_kid_hex,
+                requester_kem_pk_b64,
+            } => {
+                validate_portal_str(volume_id, 128, false)?;
+                validate_portal_str(request_id, 128, false)?;
+                if !valid_identifier(volume_id, 128) || !valid_identifier(request_id, 128) {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(t) = tenant {
+                    validate_portal_str(t, 128, false)?;
+                    if !valid_identifier(t, 128) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                validate_portal_str(requester_kem_kid_hex, 128, false)?;
+                if !requester_kem_kid_hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(Errno::EINVAL);
+                }
+                validate_portal_str(requester_kem_pk_b64, 4096, false)?;
+                Ok(())
+            }
+            AccountPortalAction::RotateVolumeDek { volume_id, tenant } => {
+                validate_portal_str(volume_id, 128, false)?;
+                if !valid_identifier(volume_id, 128) {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(t) = tenant {
+                    validate_portal_str(t, 128, false)?;
+                    if !valid_identifier(t, 128) {
+                        return Err(Errno::EINVAL);
+                    }
                 }
                 Ok(())
             }
@@ -2926,6 +3195,9 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                     validate_portal_str(n, 512, true)?;
                 }
                 Ok(())
+            }
+            AccountPortalOutcome::CloudApiResult { body_json, .. } => {
+                validate_portal_str(body_json, MAX_CLOUD_API_RESP_BODY_BYTES, true)
             }
             AccountPortalOutcome::SaKeyGenerated {
                 key_request_id,
@@ -5474,6 +5746,248 @@ mod tests {
             });
         }
         assert_eq!(last_res, Err(Errno::EACCES));
+    }
+
+    #[test]
+    fn phase2_cloud_api_and_vault_portal_validation_and_grants() {
+        let mut s = Suite::new();
+        let pid = 2;
+        let id = s.create(pid, spec(true));
+
+        // 1. Read-only GET CloudApi works without activation and enforces strict allowlist.
+        s.req(
+            pid,
+            ClientReq::Portal {
+                surface_id: id,
+                request: PortalRequest::Account {
+                    action: AccountPortalAction::CloudApi {
+                        request_id: 1,
+                        method: "GET".into(),
+                        path: "/api/cloud/invites".into(),
+                        body_json: None,
+                        expected_uid: None,
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let req1 = *s.core.portals.keys().next().unwrap();
+        // Oversized CloudApiResult rejected E2BIG.
+        assert_eq!(
+            s.input(InputEvent::PortalResult {
+                request_id: req1,
+                surface_id: id,
+                response: PortalResponse::Account {
+                    outcome: AccountPortalOutcome::CloudApiResult {
+                        request_id: 1,
+                        http_status: 200,
+                        body_json: "x".repeat(MAX_CLOUD_API_RESP_BODY_BYTES + 1),
+                    },
+                },
+            }),
+            Err(Errno::E2BIG)
+        );
+        s.input(InputEvent::PortalResult {
+            request_id: req1,
+            surface_id: id,
+            response: PortalResponse::Account {
+                outcome: AccountPortalOutcome::CloudApiResult {
+                    request_id: 1,
+                    http_status: 200,
+                    body_json: r#"{"invites":[]}"#.into(),
+                },
+            },
+        })
+        .unwrap();
+
+        // GET with body, lowercase method, traversal, and disallowed routes are rejected EINVAL.
+        for bad_action in [
+            AccountPortalAction::CloudApi {
+                request_id: 2,
+                method: "GET".into(),
+                path: "/api/cloud/context".into(),
+                body_json: Some("{}".into()),
+                expected_uid: None,
+            },
+            AccountPortalAction::CloudApi {
+                request_id: 2,
+                method: "get".into(),
+                path: "/api/cloud/context".into(),
+                body_json: None,
+                expected_uid: None,
+            },
+            AccountPortalAction::CloudApi {
+                request_id: 2,
+                method: "HEAD".into(),
+                path: "/api/cloud/context".into(),
+                body_json: None,
+                expected_uid: None,
+            },
+            AccountPortalAction::CloudApi {
+                request_id: 2,
+                method: "GET".into(),
+                path: "/api/cloud/../fs".into(),
+                body_json: None,
+                expected_uid: None,
+            },
+            AccountPortalAction::CloudApi {
+                request_id: 2,
+                method: "GET".into(),
+                path: "/api/volumes/rpc".into(),
+                body_json: None,
+                expected_uid: None,
+            },
+            AccountPortalAction::GeneratePublisherKey {
+                org_slug: "acme".into(),
+                label: None,
+                custody_mode: "bogus".into(),
+            },
+            AccountPortalAction::ApproveDekRequest {
+                volume_id: "vol-1".into(),
+                request_id: "r1".into(),
+                tenant: None,
+                requester_kem_kid_hex: "not-hex!".into(),
+                requester_kem_pk_b64: "AAAA".into(),
+            },
+        ] {
+            assert_eq!(
+                s.req(
+                    pid,
+                    ClientReq::Portal {
+                        surface_id: id,
+                        request: PortalRequest::Account { action: bad_action },
+                    }
+                ),
+                Err(Errno::EINVAL)
+            );
+        }
+
+        // 2. Mutating CloudApi POST without activation/grant fails EACCES.
+        assert_eq!(
+            s.req(
+                pid,
+                ClientReq::Portal {
+                    surface_id: id,
+                    request: PortalRequest::Account {
+                        action: AccountPortalAction::CloudApi {
+                            request_id: 3,
+                            method: "POST".into(),
+                            path: "/api/cloud/orgs".into(),
+                            body_json: Some(r#"{"slug":"acme"}"#.into()),
+                            expected_uid: None,
+                        },
+                    },
+                }
+            ),
+            Err(Errno::EACCES)
+        );
+
+        // 3. Activated DocumentMessage cloud_api POST grants exact single-use CloudApi portal call.
+        s.down(id, HitRegion::Content);
+        s.input(InputEvent::DocumentMessage {
+            surface_id: id,
+            text: r#"{"t":"cloud_api","req_id":4,"method":"POST","path":"/api/cloud/orgs","body":{"slug":"acme"}}"#.into(),
+        })
+        .unwrap();
+        // Wrong path must fail EACCES.
+        assert_eq!(
+            s.req(
+                pid,
+                ClientReq::Portal {
+                    surface_id: id,
+                    request: PortalRequest::Account {
+                        action: AccountPortalAction::CloudApi {
+                            request_id: 4,
+                            method: "POST".into(),
+                            path: "/api/cloud/orgs/evil/invites".into(),
+                            body_json: Some("{}".into()),
+                            expected_uid: None,
+                        },
+                    },
+                }
+            ),
+            Err(Errno::EACCES)
+        );
+        // Exact path consumes single-use grant cleanly.
+        s.req(
+            pid,
+            ClientReq::Portal {
+                surface_id: id,
+                request: PortalRequest::Account {
+                    action: AccountPortalAction::CloudApi {
+                        request_id: 4,
+                        method: "POST".into(),
+                        path: "/api/cloud/orgs".into(),
+                        body_json: Some(r#"{"slug":"acme"}"#.into()),
+                        expected_uid: None,
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let req4 = *s.core.portals.keys().next().unwrap();
+        s.input(InputEvent::PortalResult {
+            request_id: req4,
+            surface_id: id,
+            response: PortalResponse::Account {
+                outcome: AccountPortalOutcome::CloudApiResult {
+                    request_id: 4,
+                    http_status: 201,
+                    body_json: r#"{"ok":true}"#.into(),
+                },
+            },
+        })
+        .unwrap();
+        // Replay must fail EACCES.
+        assert_eq!(
+            s.req(
+                pid,
+                ClientReq::Portal {
+                    surface_id: id,
+                    request: PortalRequest::Account {
+                        action: AccountPortalAction::CloudApi {
+                            request_id: 5,
+                            method: "POST".into(),
+                            path: "/api/cloud/orgs".into(),
+                            body_json: Some(r#"{"slug":"acme2"}"#.into()),
+                            expected_uid: None,
+                        },
+                    },
+                }
+            ),
+            Err(Errno::EACCES)
+        );
+
+        // 4. Vault-brokered actions require gesture and pass validation when valid.
+        assert_eq!(
+            s.req(
+                pid,
+                ClientReq::Portal {
+                    surface_id: id,
+                    request: PortalRequest::Account {
+                        action: AccountPortalAction::CloudSudo {
+                            password: "pw".into(),
+                        },
+                    },
+                }
+            ),
+            Err(Errno::EACCES)
+        );
+        s.down(id, HitRegion::Content);
+        s.req(
+            pid,
+            ClientReq::Portal {
+                surface_id: id,
+                request: PortalRequest::Account {
+                    action: AccountPortalAction::GeneratePublisherKey {
+                        org_slug: "acme".into(),
+                        label: Some("release".into()),
+                        custody_mode: "offline_ci".into(),
+                    },
+                },
+            },
+        )
+        .unwrap();
     }
 
     #[test]

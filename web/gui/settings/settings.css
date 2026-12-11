@@ -12,6 +12,9 @@
   --accent: #0a84ff;
   --accent-ink: #ffffff;
   --success: #16a34a;
+  --warn: #b45309;
+  --warn-bg: rgba(217, 119, 6, 0.13);
+  --warn-border: rgba(217, 119, 6, 0.34);
   --danger: #dc2626;
   --danger-bg: rgba(220, 38, 38, 0.10);
   --notice-bg: rgba(10, 132, 255, 0.10);
@@ -32,6 +35,9 @@
   --accent: #409cff;
   --accent-ink: #071321;
   --success: #34d399;
+  --warn: #fbbf24;
+  --warn-bg: rgba(245, 158, 11, 0.16);
+  --warn-border: rgba(251, 191, 36, 0.36);
   --danger: #f87171;
   --danger-bg: rgba(248, 113, 113, 0.15);
   --notice-bg: rgba(64, 156, 255, 0.16);
@@ -1262,7 +1268,7 @@ button:disabled {
   cursor: pointer;
 }
 
-.cloud-auth-tab:hover:not(:disabled) {
+.cloud-auth-tab:not(.active):hover:not(:disabled) {
   color: var(--ink);
   background: var(--surface-hover);
 }
@@ -1288,7 +1294,173 @@ button:disabled {
   font-size: 12.5px;
 }
 
+.badge-warn,
+.badge.badge-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.chip-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.chip-gen {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  font-weight: 650;
+  background: var(--notice-bg);
+  border-color: rgba(10, 132, 255, 0.30);
+  color: var(--accent);
+}
+
+.storage-class-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.storage-class-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface-hover);
+  border: 1px solid var(--line);
+}
+
+.storage-class-rwx {
+  border-color: var(--warn-border);
+}
+
+.storage-class-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.storage-class-head .badge {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.storage-class-desc {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.link-btn:hover {
+  opacity: 0.85;
+}
+
+.iam-info-banner {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--notice-bg);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.iam-warn-banner {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 8px;
+}
+
+.iam-org-danger-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.iam-invite-token-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  margin: 8px 0;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--ink);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.iam-invite-token-box code {
+  display: block;
+  margin-top: 4px;
+  user-select: all;
+}
+
+.pill-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.iam-pill.active .pill-count {
+  background: var(--accent-ink);
+  color: var(--accent);
+}
+
+.iam-inline-form textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  color: var(--ink);
+  font: 11.5px/1.35 ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+}
+
 @media (max-width: 680px) {
+  .storage-class-grid,
   .iam-scope-picker,
   .iam-form-grid-2,
   .iam-form-grid-3,

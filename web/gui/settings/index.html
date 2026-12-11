@@ -139,15 +139,39 @@
       <article class="card" data-sysroots-card hidden>
         <header class="card-head">
           <div>
-            <h2>Cloud Sysroots</h2>
-            <p class="card-sub">Attach Cloud sysroots under <code>/mnt/sysroots/</code> or bootstrap &amp; add bootable OS sysroots to <code>/boot</code>.</p>
+            <h2>Cloud Storage Claims &amp; Sysroots</h2>
+            <p class="card-sub">Create, clone, or attach explicit storage claims under <code>/mnt/sysroots/</code> or bootstrap bootable OS sysroots into <code>/boot</code>. Nothing is auto-mounted on login.</p>
           </div>
           <span class="badge" data-sr-role-badge>member</span>
         </header>
 
+        <div class="storage-class-grid" data-storage-class-legend>
+          <div class="storage-class-item storage-class-zk">
+            <div class="storage-class-head">
+              <strong><code>os-cowfs</code> Volume</strong>
+              <span class="badge badge-online">ZK Encrypted · RWO/ROX</span>
+            </div>
+            <p class="storage-class-desc">Client-side zero-knowledge encrypted volume. Create empty or snapshot-clone / fork.</p>
+          </div>
+          <div class="storage-class-item storage-class-rwx">
+            <div class="storage-class-head">
+              <strong><code>cloudfs</code> Filestore / NFS</strong>
+              <span class="badge badge-warn">Non-ZK Server-Mediated · RWX</span>
+            </div>
+            <p class="storage-class-desc">Named concurrent multi-writer filestore bound to monotonic generation (<code>gen #N</code>).</p>
+          </div>
+          <div class="storage-class-item storage-class-p2p">
+            <div class="storage-class-head">
+              <strong><code>ShareFs</code> (<code>osfs:</code>)</strong>
+              <span class="badge badge-accent">P2P E2EE · RWX</span>
+            </div>
+            <p class="storage-class-desc">Live-host peer-to-peer encrypted folder sharing. <button type="button" class="link-btn" data-action="open-mounts">Open Mounts &rarr;</button></p>
+          </div>
+        </div>
+
         <div class="sysroot-picker-grid">
           <label class="field-stack" for="cloud-sr-org">
-            <span>Organization</span>
+            <span>Organization / Workspace</span>
             <select id="cloud-sr-org" data-sr-org></select>
           </label>
           <label class="field-stack" for="cloud-sr-ns">
@@ -155,7 +179,7 @@
             <select id="cloud-sr-ns" data-sr-ns></select>
           </label>
           <label class="field-stack" for="cloud-sr-select">
-            <span>Sysroot</span>
+            <span>Storage Claim / Sysroot</span>
             <select id="cloud-sr-select" data-sr-select></select>
           </label>
         </div>
@@ -166,40 +190,64 @@
           <label class="check-row"><input type="checkbox" id="cloud-sr-ro" data-sr-ro><span>Read-only</span></label>
           <div class="sysroot-action-btns">
             <button type="button" class="btn-primary" data-sr-attach>Attach (/mnt/…)</button>
+            <button type="button" class="btn-secondary" data-sr-toggle-fork hidden>Clone / Fork</button>
             <button type="button" class="btn-secondary" data-sr-bootstrap hidden>Make Bootable (os-strap)</button>
             <button type="button" class="btn-secondary" data-sr-add-boot hidden>Add to /boot &amp; Set Default</button>
             <button type="button" class="btn-secondary" data-sr-reset-local-boot hidden>Restore Local Default</button>
-            <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Sysroot</button>
+            <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Claim / Sysroot</button>
+            <button type="button" class="btn-danger" data-sr-delete hidden>Delete Claim</button>
           </div>
         </div>
 
         <div class="sysroot-boot-banner" data-sr-boot-banner hidden></div>
 
+        <form class="sysroot-create-form" data-sr-fork-form hidden>
+          <div class="field-grid">
+            <label for="cloud-sr-fork-slug">
+              <span>Cloned volume slug (<code>os-cowfs</code>)</span>
+              <input id="cloud-sr-fork-slug" name="sr_fork_slug" placeholder="fork-workspace" maxlength="32" autocomplete="off" data-sr-fork-slug>
+            </label>
+            <label for="cloud-sr-fork-snap">
+              <span>Source snapshot (optional; blank = HEAD)</span>
+              <input id="cloud-sr-fork-snap" name="sr_fork_snap" placeholder="e.g. snap-2026-12" maxlength="128" autocomplete="off" data-sr-fork-snap>
+            </label>
+          </div>
+          <p class="card-sub" style="margin:0;">Creates a fresh ZK-encrypted <code>os-cowfs</code> lineage clone (O(1) snapshot-clone / fork).</p>
+          <div class="card-actions">
+            <button type="button" class="btn-primary" data-sr-fork-btn>Clone / Fork Volume</button>
+            <button type="button" class="btn-secondary" data-sr-cancel-fork>Cancel</button>
+          </div>
+        </form>
+
         <form class="sysroot-create-form" data-sr-create-form hidden>
           <div class="field-grid">
             <label for="cloud-sr-new-slug">
-              <span>New sysroot slug</span>
+              <span>New claim / sysroot slug</span>
               <input id="cloud-sr-new-slug" name="sr_slug" placeholder="team-workspace" maxlength="32" autocomplete="off">
             </label>
             <label for="cloud-sr-new-backing">
-              <span>Backing engine</span>
+              <span>Storage class / backing engine</span>
               <select id="cloud-sr-new-backing" name="sr_backing">
-                <option value="cloudfs">cloudfs (RWX multi-writer)</option>
-                <option value="cowfs">cowfs (RWO volume, O(1) fork)</option>
-                <option value="oci">oci (image-backed cowfs)</option>
+                <option value="cowfs" selected>os-cowfs Volume (ZK Encrypted · RWO/ROX, empty)</option>
+                <option value="cloudfs">cloudfs Filestore / NFS (Non-ZK Server-Mediated · RWX)</option>
+                <option value="oci" disabled>Image-backed (coming in Phase 3 after dual-signature verification)</option>
               </select>
             </label>
           </div>
+          <div class="iam-warn-banner" data-sr-cloudfs-warn hidden>
+            <strong>Non-ZK server-mediated concurrent RWX:</strong> <code>cloudfs</code> Filestore / NFS claims are server-mediated (not zero-knowledge encrypted) and bound to a monotonic claim generation (<code>gen #N</code>).
+          </div>
+          <p class="card-sub" style="margin:0;">Empty <code>os-cowfs</code> volumes are ZK-encrypted (use <strong>Clone / Fork</strong> on an existing volume to clone from a snapshot). Image-backed (coming in Phase 3 after dual-signature verification).</p>
           <label class="check-row" for="cloud-sr-new-bootable">
             <input type="checkbox" id="cloud-sr-new-bootable" name="sr_bootable" data-sr-new-bootable>
             <span>Initialize as bootable OS (<code>os-strap</code> + immutable <code>/usr</code> DDI; unchecked = plain Data Volume)</span>
           </label>
           <label class="field-stack" for="cloud-sr-new-image" data-sr-image-wrap hidden>
-            <span>OCI image reference</span>
-            <input id="cloud-sr-new-image" name="sr_image_ref" placeholder="oci:acme/base:latest" maxlength="256" autocomplete="off">
+            <span>Image reference (disabled until Phase 3)</span>
+            <input id="cloud-sr-new-image" name="sr_image_ref" placeholder="Image-backed (coming in Phase 3 after dual-signature verification)" maxlength="256" autocomplete="off" disabled>
           </label>
           <div class="card-actions">
-            <button type="button" class="btn-primary" data-sr-create-btn>Create Sysroot</button>
+            <button type="button" class="btn-primary" data-sr-create-btn>Create Claim</button>
             <button type="button" class="btn-secondary" data-sr-cancel-create>Cancel</button>
           </div>
         </form>
@@ -310,6 +358,19 @@
           <button type="button" class="btn-secondary" data-recovery-rotate-btn>Rotate identity keys</button>
         </div>
       </article>
+
+      <article class="card" data-cloud-sudo-panel hidden>
+        <header class="card-head">
+          <div>
+            <h2>Step-Up Re-Authentication (<code>pqcSudo</code>)</h2>
+            <p class="card-sub">Sign a fresh Pure-PQC challenge for your own Cloud account before sensitive actions. Never grants cross-tenant or root elevation.</p>
+          </div>
+        </header>
+        <div class="iam-inline-form">
+          <input type="password" autocomplete="current-password" placeholder="Cloud password for step-up re-auth" aria-label="Cloud password for step-up re-auth" data-cloud-sudo-pass>
+          <button type="button" class="btn-primary" data-cloud-sudo-btn>Verify Step-Up Sudo</button>
+        </div>
+      </article>
     </section>
 
     <section role="tabpanel" id="settings-pane-iam" aria-labelledby="settings-tab-iam" data-view="iam" hidden>
@@ -358,8 +419,9 @@
           <div class="iam-scope-strip">
             <div class="iam-breadcrumb" data-iam-breadcrumb></div>
             <div class="iam-scope-meta">
-              <code class="iam-scope-code" data-iam-scope-id>org:default</code>
+              <code class="iam-scope-code" data-iam-scope-id>—</code>
               <button type="button" class="iam-mini-btn" data-iam-copy-scope title="Copy canonical resource ID">Copy ID</button>
+              <span class="badge" data-iam-org-kind-badge hidden>Personal</span>
               <span class="badge" data-iam-epoch-badge>Epoch 1</span>
             </div>
           </div>
@@ -368,6 +430,9 @@
 
           <div class="iam-pill-tabs" role="tablist" aria-label="IAM panels">
             <button type="button" class="iam-pill active" data-iam-tab="members">IAM &amp; Members</button>
+            <button type="button" class="iam-pill" data-iam-tab="invites">Invites &amp; Joins <span class="pill-count" data-iam-inbox-count hidden>0</span></button>
+            <button type="button" class="iam-pill" data-iam-tab="pubkeys">Publisher Keys &amp; Trust</button>
+            <button type="button" class="iam-pill" data-iam-tab="dek">Volume DEK Requests</button>
             <button type="button" class="iam-pill" data-iam-tab="policies">Policies, Deny &amp; Tags</button>
             <button type="button" class="iam-pill" data-iam-tab="sa">Service Accounts &amp; SSO</button>
             <button type="button" class="iam-pill" data-iam-tab="audit">Audit Log</button>
@@ -414,6 +479,44 @@
             <div class="iam-list" data-iam-members-list></div>
           </article>
 
+          <article class="card" data-iam-org-lifecycle-card>
+            <header class="card-head">
+              <div>
+                <h2>Organizations &amp; Workspace Lifecycle</h2>
+                <p class="card-sub">Create isolated organizations (slugs <code>default</code> and <code>personal-*</code> are reserved), update settings, transfer ownership, leave, or delete.</p>
+              </div>
+              <span class="badge" data-iam-org-discoverable-badge hidden>Discoverable</span>
+            </header>
+
+            <h3 class="iam-subhead">Create Organization</h3>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Org slug (e.g. acme-team)" maxlength="32" autocomplete="off" data-iam-org-create-slug>
+              <input type="text" placeholder="Display name (optional)" maxlength="80" autocomplete="off" data-iam-org-create-name>
+              <button type="button" class="btn-primary" data-iam-org-create-btn>+ Create Org</button>
+            </div>
+
+            <div class="iam-info-banner" data-iam-org-personal-note hidden>
+              Selected workspace is your isolated personal workspace (<code>is_personal</code>). It cannot be left, deleted, or receive org invites.
+            </div>
+
+            <div data-iam-org-manage-wrap hidden>
+              <h3 class="iam-subhead">Manage <code data-iam-org-manage-slug></code></h3>
+              <div class="iam-inline-form">
+                <input type="text" placeholder="Display name" maxlength="80" autocomplete="off" data-iam-org-edit-name>
+                <label class="check-row"><input type="checkbox" data-iam-org-edit-discoverable><span>Discoverable (allow join requests)</span></label>
+                <button type="button" class="btn-secondary" data-iam-org-save-btn>Save Settings</button>
+              </div>
+              <div class="iam-inline-form" style="margin-top:8px;" data-iam-org-transfer-row>
+                <select data-iam-org-transfer-target aria-label="Transfer ownership to member"></select>
+                <button type="button" class="btn-secondary" data-iam-org-transfer-btn>Transfer Ownership</button>
+              </div>
+              <div class="iam-org-danger-row">
+                <button type="button" class="btn-secondary" data-iam-org-leave-btn>Leave Org</button>
+                <button type="button" class="btn-danger" data-iam-org-delete-btn hidden>Delete Org</button>
+              </div>
+            </div>
+          </article>
+
           <article class="card">
             <details class="iam-catalog-details">
               <summary class="iam-catalog-summary">
@@ -423,6 +526,224 @@
               <p class="card-sub iam-catalog-note">Predefined and custom roles available to bind in this organization.</p>
               <div class="iam-list iam-role-catalog" data-iam-roles-catalog></div>
             </details>
+          </article>
+        </div>
+
+        <div data-iam-panel="invites" hidden>
+          <div class="iam-info-banner" style="margin-bottom:12px;">
+            <strong>Zero DEKs on join:</strong> Joining an org exchanges zero encrypted volume DEKs. Request encrypted <code>os-cowfs</code> volume access separately under <strong>Volume DEK Requests</strong>.
+          </div>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Pending Invite Inbox</h2>
+                <p class="card-sub">Direct invitations sent to your Cloud account across all organizations. Joining an org exchanges zero encrypted volume DEKs.</p>
+              </div>
+              <span class="badge badge-accent" data-iam-inbox-badge>0 pending</span>
+            </header>
+            <div class="iam-list" data-iam-inbox-list></div>
+
+            <h3 class="iam-subhead">Redeem Invite Token</h3>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Paste one-time invite token…" autocomplete="off" spellcheck="false" data-iam-redeem-token>
+              <button type="button" class="btn-primary" data-iam-redeem-btn>Redeem Token</button>
+            </div>
+          </article>
+
+          <article class="card" data-iam-org-invites-card>
+            <header class="card-head">
+              <div>
+                <h2>Direct Username Invites (<code data-iam-invites-org-label></code>)</h2>
+                <p class="card-sub">Invite an existing Cloud user by username; they must explicitly accept before gaining baseline org membership.</p>
+              </div>
+            </header>
+            <div class="iam-info-banner" data-iam-invites-personal-note hidden>
+              Personal workspaces do not support org invites or invite links. Switch to or create a shared organization above.
+            </div>
+            <div data-iam-invites-org-body>
+              <div class="iam-inline-form">
+                <input type="text" placeholder="Cloud username (e.g. bob)" autocomplete="off" data-iam-invite-user>
+                <select data-iam-invite-role aria-label="Invite role">
+                  <option value="viewer">Viewer</option>
+                  <option value="member" selected>Member</option>
+                  <option value="admin">Admin</option>
+                  <option value="owner">Owner</option>
+                </select>
+                <select data-iam-invite-ttl aria-label="Invite TTL">
+                  <option value="86400">Expires in 24h</option>
+                  <option value="604800" selected>Expires in 7d</option>
+                  <option value="2592000">Expires in 30d</option>
+                </select>
+                <button type="button" class="btn-primary" data-iam-invite-send>Send Invite</button>
+              </div>
+              <div class="iam-list" data-iam-org-invites-list></div>
+            </div>
+          </article>
+
+          <article class="card" data-iam-links-card>
+            <header class="card-head">
+              <div>
+                <h2>Revocable Invite Links (<code data-iam-links-org-label></code>)</h2>
+                <p class="card-sub">Server stores only the SHA-384 hash of each token. Copy the one-time token right after creation (owner role disallowed on links).</p>
+              </div>
+            </header>
+            <div data-iam-links-org-body>
+              <div class="iam-inline-form">
+                <select data-iam-link-role aria-label="Invite link role">
+                  <option value="viewer">Viewer</option>
+                  <option value="member" selected>Member</option>
+                  <option value="admin">Admin</option>
+                </select>
+                <select data-iam-link-ttl aria-label="Invite link TTL">
+                  <option value="3600">1 hour</option>
+                  <option value="86400" selected>24 hours</option>
+                  <option value="604800">7 days</option>
+                </select>
+                <input type="number" min="1" max="1000" value="5" aria-label="Max uses" placeholder="Max uses" data-iam-link-max-uses style="max-width:110px;">
+                <button type="button" class="btn-primary" data-iam-link-create>+ Create Invite Link</button>
+              </div>
+              <div class="iam-invite-token-box" data-iam-link-token-box hidden>
+                <div>
+                  <strong>One-time invite token (save now — never shown again):</strong>
+                  <code data-iam-link-token-val></code>
+                </div>
+                <div class="iam-row-actions">
+                  <button type="button" class="btn-secondary" data-iam-link-token-copy>Copy Token</button>
+                  <button type="button" class="iam-mini-btn" data-iam-link-token-dismiss>Dismiss</button>
+                </div>
+              </div>
+              <div class="iam-list" data-iam-links-list></div>
+            </div>
+          </article>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Discoverable Orgs &amp; Join Requests</h2>
+                <p class="card-sub">Apply to join discoverable organizations with an optional note, or review incoming join requests for the selected org.</p>
+              </div>
+            </header>
+            <h3 class="iam-subhead">Browse Discoverable Organizations</h3>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Optional note when applying (e.g. Platform team)" maxlength="240" autocomplete="off" data-iam-discover-note>
+              <select data-iam-discover-role aria-label="Requested join role">
+                <option value="viewer">Viewer</option>
+                <option value="member" selected>Member</option>
+              </select>
+            </div>
+            <div class="iam-list" data-iam-discover-list></div>
+
+            <div data-iam-join-reqs-wrap>
+              <h3 class="iam-subhead">Incoming Join Requests (<code data-iam-join-org-label></code>)</h3>
+              <div class="iam-list" data-iam-join-reqs-list></div>
+            </div>
+          </article>
+        </div>
+
+        <div data-iam-panel="pubkeys" hidden>
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Dual Publisher Keys (<code>ML-DSA-87 + SLH-DSA-SHA2-256s</code>)</h2>
+                <p class="card-sub">Separate from your 96 B personal login vault so published images/DDIs stay continuously trusted when members depart. Signing stays strictly in lazy-loaded <code>pqc_auth_bg.wasm</code>.</p>
+              </div>
+            </header>
+            <div class="iam-inline-form">
+              <input type="text" placeholder="Key label / slug (e.g. release-prod)" maxlength="32" autocomplete="off" data-iam-pk-label>
+              <button type="button" class="btn-primary" data-iam-pk-gen-wrapped>Generate Wrapped Org Key</button>
+              <button type="button" class="btn-secondary" data-iam-pk-gen-offline>Generate Offline CI Key</button>
+            </div>
+            <p class="card-sub" style="margin:6px 0 0;"><strong>Wrapped (ZK Owners):</strong> private seed bundle is ZK-wrapped to active unlocked org owners' <code>ML-KEM-1024</code> public keys. <strong>Offline CI (Pubkey Only):</strong> triggers a one-time local bundle download and uploads public keys only.</p>
+
+            <details class="iam-catalog-details" style="margin-top:10px;">
+              <summary class="iam-catalog-summary">
+                <span>Register Existing Offline CI Public Keys</span>
+                <span class="badge">Pubkeys Only</span>
+              </summary>
+              <div class="iam-grant-panel iam-inline-form" style="margin-top:8px;">
+                <input type="text" placeholder="Key slug (e.g. github-ci)" maxlength="32" autocomplete="off" data-iam-pk-reg-slug>
+                <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url, 2592 B decoded)" data-iam-pk-reg-dsa></textarea>
+                <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url, 64 B decoded)" data-iam-pk-reg-slh></textarea>
+                <button type="button" class="btn-secondary" data-iam-pk-reg-btn>Register Offline CI Pubkeys</button>
+              </div>
+            </details>
+
+            <div class="iam-list" style="margin-top:12px;" data-iam-pk-list></div>
+          </article>
+
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Pinned Publisher Keys</h2>
+                <p class="card-sub">Dedicated trust store for verified publisher keys — <strong>Pinned independently of catalog metadata</strong>.</p>
+              </div>
+              <span class="badge badge-online">Pinned independently of catalog metadata</span>
+            </header>
+            <div class="iam-grant-panel iam-inline-form">
+              <div class="iam-form-grid iam-form-grid-3">
+                <input type="text" placeholder="Subject org ID (e.g. org:acme)" autocomplete="off" data-iam-pin-subject>
+                <input type="text" placeholder="Publisher key ID (e.g. pk-…)" autocomplete="off" data-iam-pin-key-id>
+                <input type="text" placeholder="Label (optional)" maxlength="80" autocomplete="off" data-iam-pin-label>
+              </div>
+              <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url)" data-iam-pin-dsa></textarea>
+              <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url)" data-iam-pin-slh></textarea>
+              <button type="button" class="btn-primary" data-iam-pin-add>+ Pin Publisher Key</button>
+            </div>
+            <div class="iam-list" data-iam-pins-list></div>
+          </article>
+        </div>
+
+        <div data-iam-panel="dek" hidden>
+          <article class="card">
+            <header class="card-head">
+              <div>
+                <h2>Volume DEK Access Requests &amp; Approved-Only Rotation</h2>
+                <p class="card-sub">Org membership is decoupled from encrypted <code>os-cowfs</code> volume keys. <strong>Unapproved org members never receive wraps.</strong></p>
+              </div>
+              <span class="badge" data-iam-dek-epoch-badge>Epoch —</span>
+            </header>
+
+            <div class="iam-form-grid iam-form-grid-3">
+              <label class="field-stack">
+                <span>Encrypted <code>os-cowfs</code> volume</span>
+                <select data-iam-dek-vol-select></select>
+              </label>
+              <label class="field-stack">
+                <span>Volume ID (or manual)</span>
+                <input type="text" placeholder="os-vol:… or volume ID" autocomplete="off" data-iam-dek-vol-id>
+              </label>
+              <label class="field-stack">
+                <span>Tenant (optional)</span>
+                <input type="text" placeholder="e.g. org-acme" autocomplete="off" data-iam-dek-tenant>
+              </label>
+            </div>
+            <div class="iam-quick-row" style="margin-top:8px;">
+              <button type="button" class="btn-secondary" data-iam-dek-load>Load Requests</button>
+              <span class="badge" data-iam-dek-holder-badge hidden>—</span>
+              <span class="badge" data-iam-dek-approved-count hidden>0 approved holders</span>
+              <button type="button" class="btn-primary iam-quick-submit" data-iam-dek-rotate disabled>Rotate DEK (Approved Holders Only)</button>
+            </div>
+
+            <div class="iam-warn-banner" data-iam-dek-rekey-banner hidden>
+              <strong>Rotation required (<code>rekey_required</code>):</strong> A previous wrap holder was revoked. Rotate the DEK to <code>epoch + 1</code> before approving new access requests. Unapproved org members will NOT receive wraps.
+            </div>
+            <div class="iam-info-banner" style="margin-top:8px;">
+              Rotating re-wraps strictly to <code>(existing approved wrap holders &minus; revoked) &cap; IAM-allowed</code>. Unapproved org members never receive wraps automatically.
+            </div>
+
+            <h3 class="iam-subhead">Apply for DEK Access</h3>
+            <div class="iam-inline-form">
+              <select data-iam-dek-req-role aria-label="Requested volume role">
+                <option value="reader" selected>Reader (ROX decrypt)</option>
+                <option value="writer">Writer (RWO encrypt/decrypt)</option>
+                <option value="admin">Admin (manage volume wraps)</option>
+              </select>
+              <button type="button" class="btn-secondary" data-iam-dek-apply>Request DEK Access</button>
+            </div>
+
+            <h3 class="iam-subhead">DEK Requests</h3>
+            <div class="iam-list" data-iam-dek-list></div>
           </article>
         </div>
 
@@ -437,7 +758,7 @@
             <div class="iam-form-grid iam-form-grid-3">
               <label class="field-stack">
                 <span>Target Resource</span>
-                <input type="text" placeholder="org:default" list="iam-resources-datalist" data-iam-exp-res autocomplete="off">
+                <input type="text" placeholder="org:personal-1000" list="iam-resources-datalist" data-iam-exp-res autocomplete="off">
               </label>
               <label class="field-stack">
                 <span>Permission to check</span>
@@ -495,7 +816,7 @@
                 </label>
                 <label class="field-stack">
                   <span>Target Scope (Resource ID)</span>
-                  <input type="text" placeholder="org:default" list="iam-resources-datalist" data-iam-bind-res autocomplete="off">
+                  <input type="text" placeholder="org:personal-1000" list="iam-resources-datalist" data-iam-bind-res autocomplete="off">
                 </label>
               </div>
               <p class="iam-role-preview" data-iam-bind-role-desc></p>
@@ -533,7 +854,7 @@
                 </label>
                 <label class="field-stack">
                   <span>Target Scope (Resource ID)</span>
-                  <input type="text" placeholder="org:default" list="iam-resources-datalist" data-iam-deny-res autocomplete="off">
+                  <input type="text" placeholder="org:personal-1000" list="iam-resources-datalist" data-iam-deny-res autocomplete="off">
                 </label>
               </div>
               <div class="iam-form-grid iam-form-grid-2">
@@ -565,7 +886,7 @@
               </div>
             </header>
 
-            <h3 class="iam-subhead">Attached Tags on <code data-iam-tag-scope-label>org:default</code></h3>
+            <h3 class="iam-subhead">Attached Tags on <code data-iam-tag-scope-label>—</code></h3>
             <div class="iam-inline-form">
               <select data-iam-tag-bind-key aria-label="Tag key to attach"></select>
               <select data-iam-tag-bind-val aria-label="Tag value to attach"></select>

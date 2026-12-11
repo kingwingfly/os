@@ -106,7 +106,7 @@ pub fn mknod(db: &mut Db, process: &Process, path: &str, mode: u16, rdev: &str) 
     }
     match (db.device(path), db.node(path)) {
         (Some(other), _)
-            if other.owner != who.id && who.id != 0 && db.user_by_id(other.owner).is_some() =>
+            if other.owner != who.id && db.user_by_id(other.owner).is_some() =>
         {
             return Err(Error::because(
                 Errno::EBUSY,
@@ -221,10 +221,9 @@ pub fn writer(db: &Db, device: &str) -> Option<(String, u32)> {
 pub fn unlink(db: &mut Db, who: &Identity, path: &str) -> Option<Result<()>> {
     let device = db.device(path)?;
     if driver(parent(path)).is_none() {
-        if who.id != 0
-            && !db
-                .node(parent(path))
-                .is_some_and(|dir| kernel::permission(who, &dir, WRITE | EXEC))
+        if !db
+            .node(parent(path))
+            .is_some_and(|dir| kernel::permission(who, &dir, WRITE | EXEC))
         {
             return Some(Err(Errno::EACCES.into()));
         }
@@ -233,7 +232,7 @@ pub fn unlink(db: &mut Db, who: &Identity, path: &str) -> Option<Result<()>> {
             "a device stays where its driver made it",
         )));
     }
-    if device.owner != who.id && who.id != 0 {
+    if device.owner != who.id {
         return Some(Err(Error::because(
             if is_guest_id(who.id) {
                 Errno::EACCES

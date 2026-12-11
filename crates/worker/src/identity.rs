@@ -7,7 +7,9 @@ use crate::{
     creds::{self, Credential},
     db::{Db, int, text},
     iam::{bump_policy_epoch, check_permission, org_policy_epoch, revoke_stale_org_credentials},
-    tenancy::{ApiCaller, clean_display_name, get_org_by_slug, member_role, resolve_api_caller},
+    tenancy::{
+        ApiCaller, clean_display_name, get_org_by_slug, member_role, resolve_api_caller_checked,
+    },
 };
 use abi::{
     auth_v2::{RemoteScope, valid_id},
@@ -903,6 +905,17 @@ fn interactive_link_uid(
     Ok(uid)
 }
 
+fn interactive_link_uid_checked(
+    db: &Db,
+    process_token: Option<&str>,
+    session_key: Option<&str>,
+    expected_uid: Option<u32>,
+) -> std::result::Result<u32, Reply> {
+    let uid = interactive_link_uid(db, process_token, session_key)?;
+    auth::check_expected_uid_value(expected_uid, uid)?;
+    Ok(uid)
+}
+
 pub(crate) fn org_login_allowed(
     db: &Db,
     org_id: &str,
@@ -930,7 +943,7 @@ pub(crate) fn org_login_allowed(
             return true;
         }
     }
-    !disabled
+    !(uid == 0 && disabled)
         && check_permission(
             db,
             org_id,
@@ -942,6 +955,33 @@ pub(crate) fn org_login_allowed(
             "org.owners.manage",
         )
         .allowed
+}
+
+/// True if `uid` has a persisted OIDC account link bound to an enabled `org_oidc_providers` row
+/// belonging to `org_id` (required for `uid == 0` to access `org_id` when `break_glass_disabled`).
+pub(crate) fn user_has_active_org_oidc_binding(db: &Db, org_id: &str, uid: u32) -> bool {
+    let has_links = !db
+        .rows::<Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_oidc_links'",
+            vec![],
+        )
+        .is_empty();
+    let has_providers = !db
+        .rows::<Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_oidc_providers'",
+            vec![],
+        )
+        .is_empty();
+    if !has_links || !has_providers {
+        return false;
+    }
+    !db.rows::<Value>(
+        "SELECT 1 FROM user_oidc_links l \
+         JOIN org_oidc_providers p ON p.id = l.provider_scope AND p.issuer = l.issuer \
+         WHERE l.uid = ? AND p.org_id = ? AND p.enabled = 1 LIMIT 1",
+        vec![int(uid), text(org_id)],
+    )
+    .is_empty()
 }
 
 pub fn check_org_sso_policy(
@@ -1090,8 +1130,16 @@ fn require_caller(
     instance_id: Option<&str>,
     key: Option<&str>,
     guest: Option<&str>,
+    expected_uid: Option<u32>,
 ) -> std::result::Result<ApiCaller, Reply> {
-    match resolve_api_caller(db, proc_token, instance_id, key, guest) {
+    match crate::tenancy::resolve_api_caller_checked(
+        db,
+        proc_token,
+        instance_id,
+        key,
+        guest,
+        expected_uid,
+    ) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
         Err(r) => Err(r),
@@ -1140,6 +1188,10 @@ pub async fn handle_top_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let url = req.url()?;
     let https = url.scheme() == "https";
@@ -1473,6 +1525,7 @@ pub async fn handle_top_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1498,7 +1551,12 @@ pub async fn handle_top_route(
         (Method::Delete, ["oidc", "links", link_id]) => {
             let link_id = (*link_id).to_owned();
             let reply = api::run(state, move |db| {
-                let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref()) {
+                let uid = match interactive_link_uid_checked(
+                    db,
+                    proc_token.as_deref(),
+                    key.as_deref(),
+                    expected_uid,
+                ) {
                     Ok(uid) => uid,
                     Err(r) => return r,
                 };
@@ -1522,7 +1580,12 @@ pub async fn handle_top_route(
                 let token = proc_token.clone();
                 if let Err(reply) = crate::db::transact(state, move |db| {
                     (
-                        interactive_link_uid(db, token.as_deref(), cookie.as_deref()),
+                        interactive_link_uid_checked(
+                            db,
+                            token.as_deref(),
+                            cookie.as_deref(),
+                            expected_uid,
+                        ),
                         false,
                     )
                 })? {
@@ -1697,11 +1760,25 @@ pub async fn handle_top_route(
 
                     // Mode A: Link this verified OIDC subject to the currently signed-in global user!
                     if body.link_to_current_user {
-                        let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref())
-                        {
+                        let uid = match interactive_link_uid_checked(
+                            db,
+                            proc_token.as_deref(),
+                            key.as_deref(),
+                            expected_uid,
+                        ) {
                             Ok(uid) => uid,
                             Err(r) => return r,
                         };
+                        if let Some(ref oid) = resolved.org_id
+                            && let Some(ov) = crate::tenancy::get_org_view_by_id(db, oid)
+                            && ov.is_personal
+                            && ov.owner_uid != Some(uid)
+                        {
+                            return Reply::error(
+                                "Only the personal workspace owner may link an OIDC identity to it",
+                                403,
+                            );
+                        }
                         if let Some(ref ex) = existing_link
                             && ex.uid != uid
                         {
@@ -1753,6 +1830,12 @@ pub async fn handle_top_route(
                     }
 
                     // Mode B: Sign in (or auto-provision global user + link), sync org groups, issue SSO cookie!
+                    let personal_org_owner = resolved
+                        .org_id
+                        .as_deref()
+                        .and_then(|oid| crate::tenancy::get_org_view_by_id(db, oid))
+                        .filter(|ov| ov.is_personal)
+                        .map(|ov| ov.owner_uid);
                     let (uid, provisioned) = if let Some(link) = existing_link {
                         let Some((_, u)) = db.user_by_id(link.uid) else {
                             return Reply::error("Linked cloud account no longer exists", 403);
@@ -1760,8 +1843,22 @@ pub async fn handle_top_route(
                         if u.locked {
                             return Reply::error("Cloud account is locked", 403);
                         }
+                        if let Some(owner_uid) = personal_org_owner
+                            && owner_uid != Some(link.uid)
+                        {
+                            return Reply::error(
+                                "Personal workspaces cannot add external members via OIDC",
+                                403,
+                            );
+                        }
                         (link.uid, false)
                     } else {
+                        if personal_org_owner.is_some() {
+                            return Reply::error(
+                                "OIDC auto-provisioning is disabled for personal workspaces",
+                                403,
+                            );
+                        }
                         if !resolved.auto_provision {
                             return Reply::error(
                                 "No cloud account linked to this OIDC identity and auto-provisioning is disabled",
@@ -1907,6 +2004,12 @@ fn sync_oidc_login_org_membership_db(
 ) -> (Vec<String>, Option<String>) {
     let now = auth::now();
     let needs_member = member_role(db, org_id, uid).is_none();
+    if needs_member
+        && crate::tenancy::get_org_view_by_id(db, org_id).is_some_and(|ov| ov.is_personal)
+    {
+        // Never add members to single-owner personal workspaces via OIDC login sync.
+        return (Vec::new(), None);
+    }
     let before_snap = (sync_groups || needs_member)
         .then(|| crate::tenancy::snapshot_org_user_volume_access(db, org_id, org_slug, uid));
     let mut changed = needs_member;
@@ -2593,6 +2696,10 @@ pub async fn handle_org_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let url = req.url()?;
     let org_slug_owned = org_slug.to_owned();
@@ -2602,7 +2709,7 @@ pub async fn handle_org_route(
         // Service Accounts CRUD
         // -------------------------------------------------------------------
         (Method::Get, ["service-accounts"]) => api::run(state, move |db| {
-            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
@@ -2636,7 +2743,7 @@ pub async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid description", 400)));
             }
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -2696,7 +2803,7 @@ pub async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid patch service account request", 400)));
             };
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -2780,7 +2887,7 @@ pub async fn handle_org_route(
         (Method::Delete, ["service-accounts", sa_slug]) => {
             let sa_slug = (*sa_slug).to_owned();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -2830,7 +2937,7 @@ pub async fn handle_org_route(
         (Method::Get, ["service-accounts", sa_slug, "keys"]) => {
             let sa_slug = (*sa_slug).to_owned();
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -2865,6 +2972,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2954,7 +3062,7 @@ pub async fn handle_org_route(
             let sa_slug = (*sa_slug).to_owned();
             let kid = (*kid).to_owned();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -3031,12 +3139,13 @@ pub async fn handle_org_route(
                 let key_c = key.clone();
                 let guest_c = guest.clone();
                 crate::db::transact(state, move |db| {
-                    let info = resolve_api_caller(
+                    let info = resolve_api_caller_checked(
                         db,
                         Some(&raw_tok_c),
                         inst_c.as_deref(),
                         key_c.as_deref(),
                         guest_c.as_deref(),
+                        expected_uid,
                     )
                     .ok()
                     .flatten()
@@ -3063,7 +3172,7 @@ pub async fn handle_org_route(
                 None => (None, None),
             };
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3128,7 +3237,7 @@ pub async fn handle_org_route(
         (Method::Get, ["service-accounts", sa_slug, "workload-identities"]) => {
             let sa_slug = (*sa_slug).to_owned();
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3158,7 +3267,7 @@ pub async fn handle_org_route(
                 Err(r) => return Ok(Some(r)),
             };
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3229,7 +3338,7 @@ pub async fn handle_org_route(
             let sa_slug = (*sa_slug).to_owned();
             let wi_id = (*wi_id).to_owned();
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3256,7 +3365,7 @@ pub async fn handle_org_route(
         // Org Security Policy (`disable_sa_key_creation`, `sso_only`)
         // -------------------------------------------------------------------
         (Method::Get, ["security-policy"]) => api::run(state, move |db| {
-            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
@@ -3274,7 +3383,7 @@ pub async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid org security policy request", 400)));
             };
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3337,7 +3446,7 @@ pub async fn handle_org_route(
         // Org Custom OIDC Identity Providers (Layer 2)
         // -------------------------------------------------------------------
         (Method::Get, ["oidc", "providers"]) => api::run(state, move |db| {
-            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
@@ -3362,15 +3471,28 @@ pub async fn handle_org_route(
                 Err(r) => return Ok(Some(r)),
             };
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                let Some(org_view) = crate::tenancy::get_org_view_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
+                let org = org_view.org;
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
                     return ((r, None), false);
+                }
+                if org_view.is_personal && parsed.auto_provision {
+                    return (
+                        (
+                            Reply::error(
+                                "Personal workspaces do not allow OIDC auto-provisioning",
+                                403,
+                            ),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 let (rec, rotated) = upsert_org_oidc_provider_db(
                     db,
@@ -3427,15 +3549,28 @@ pub async fn handle_org_route(
                 Err(r) => return Ok(Some(r)),
             };
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                let Some(org_view) = crate::tenancy::get_org_view_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
+                let org = org_view.org;
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
                     return ((r, None), false);
+                }
+                if org_view.is_personal && patch.auto_provision == Some(true) {
+                    return (
+                        (
+                            Reply::error(
+                                "Personal workspaces do not allow OIDC auto-provisioning",
+                                403,
+                            ),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 let (rec, rotated) = match patch_org_oidc_provider_db(
                     db,
@@ -3478,7 +3613,7 @@ pub async fn handle_org_route(
         (Method::Delete, ["oidc", "providers", prov_slug]) => {
             let prov_slug = (*prov_slug).to_owned();
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -3542,7 +3677,7 @@ pub async fn handle_org_route(
                 .unwrap_or(AUDIT_DEFAULT_LIMIT);
             let action_filter = query_param(&url, "action");
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3771,9 +3906,21 @@ mod security_tests {
         assert!(crate::iam::caller_org_group_gids(&db, "org:default", 7)[0] > before[0]);
     }
 
+    fn seed_test_org_fixture(db: &mut Db) {
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id,slug,display_name,created_at) VALUES('org:default','default','Test Org',0)",
+            vec![],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO namespaces(id,org_id,slug,display_name,created_at) VALUES('ns:default:default','org:default','default','default',0)",
+            vec![],
+        );
+    }
+
     #[test]
     fn exchange_rechecks_live_key_account_and_policy_and_sa_revocation() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-ci','org:default','ci','ci',200001,0,0)",vec![]);
         db.run("INSERT INTO service_account_keys(kid,sa_id,org_id,algorithm,public_jwk,created_by,created_at,expires_at) VALUES('k','sa-ci','org:default','ML-DSA-87','{}',0,0,300)",vec![]);
         let sa = get_service_account_by_id(&db, "sa-ci").unwrap();
@@ -3853,6 +4000,7 @@ mod security_tests {
     #[test]
     fn replacing_org_idp_trust_material_rotates_id_and_invalidates_links_sessions_and_groups() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         db.run(
             "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES('org:default',1,0)",
             vec![],
@@ -3965,7 +4113,6 @@ mod security_tests {
             ttl_secs: None,
         };
         let validated = validate_create_sa_key_req(&valid_req, now)
-            .ok()
             .expect("valid RFC 9964 SA key");
         assert_eq!(validated.kid, kp.public_jwk.kid);
         assert_eq!(validated.label.as_deref(), Some("deploy-bot"));
@@ -4213,6 +4360,7 @@ mod security_tests {
 
         // 4. M7: PATCH /oidc/providers/:slug preserves valid static_jwks_json & custom audience while toggling allow_classical_rsa!
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let static_str = serde_json::to_string(&json!({
             "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": valid_pub}]
         }))
@@ -4290,6 +4438,7 @@ mod security_tests {
     #[test]
     fn oidc_trust_change_and_disable_immediately_revoke_browser_sessions_and_pat_access() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let static_str = serde_json::to_string(&json!({
             "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": kp.kid, "pub": kp.public_jwk.pub_b64}]
@@ -4464,6 +4613,7 @@ mod security_tests {
     #[test]
     fn high4_orphaned_keyless_oidc_sessions_revoked_and_legacy_malformed_jwks_can_be_disabled() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let now = auth::now();
 
@@ -4604,6 +4754,7 @@ mod security_tests {
         // 5. Provider deletion ALSO deletes orphaned keyless OIDC sessions on a clean store,
         //    and M6 scrubs malformed/private legacy `static_jwks_json` to NULL on disable!
         let mut clean_db = Db::test_authority();
+        seed_test_org_fixture(&mut clean_db);
         clean_db.set_group("deloidc", 44);
         clean_db.set_user(
             "deloidc",
@@ -4664,6 +4815,7 @@ mod security_tests {
     #[test]
     fn high4_m6_r4_vault_enrolled_and_multi_provider_revocation_and_disabled_jwks_scrub() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let now = auth::now();
 
@@ -4896,6 +5048,7 @@ mod security_tests {
         // clean store MUST ALSO cause unattributed legacy metadata-less cookies to fail closed on
         // `db.session()` while explicit PQC and live OIDC sessions remain valid!
         let mut upsert_db = Db::test_authority();
+        seed_test_org_fixture(&mut upsert_db);
         upsert_db.set_group("upsert_user", 52);
         upsert_db.set_user(
             "upsert_user",
@@ -4978,6 +5131,7 @@ mod security_tests {
     #[test]
     fn h3_oidc_group_sync_removal_and_provider_policy_change_enqueue_revocation() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let now = auth::now();
         crate::test_sql::user(&mut db, 3001, "owner_o");
         crate::test_sql::user(&mut db, 3002, "alice_o");
@@ -5122,5 +5276,52 @@ mod security_tests {
         let cmd2: crate::storage_do::RevokeMemberKeysCmd =
             serde_json::from_str(&rows2[0].payload_json).unwrap();
         assert_eq!(cmd2.revoked_recipient_kids, vec![alice_kem]);
+    }
+
+    #[test]
+    fn phase2_break_glass_only_restricts_root_and_oidc_never_joins_personal_org() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 701, "owner");
+        test_sql::user(&mut db, 702, "outsider");
+
+        // Create a non-personal SSO-only org owned by non-root user 701.
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) \
+             VALUES('org:sso', 'sso', 'SSO Org', 1, 0, 701, 0)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:sso', 701, 'owner', 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:sso', 0, 'owner', 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_security_policies(org_id, sso_only, updated_at) VALUES('org:sso', 1, 1)",
+            vec![],
+        );
+        crate::tenancy::set_break_glass_disabled(&mut db, true);
+        // Root (uid 0) without an org OIDC session is denied.
+        assert!(!org_login_allowed(&db, "org:sso", "sso", 0, None, false, None));
+        // Non-root owner (uid 701) of unrelated SSO-only org keeps owner fallback!
+        assert!(org_login_allowed(&db, "org:sso", "sso", 701, None, false, None));
+        assert!(!user_has_active_org_oidc_binding(&db, "org:sso", 0));
+
+        // Medium #2: OIDC login membership sync MUST NOT add external user 702 to `org:personal-701`.
+        let (synced, drain) = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:personal-701",
+            "personal-701",
+            702,
+            "prov-personal",
+            false,
+            &[],
+        );
+        assert!(synced.is_empty());
+        assert!(drain.is_none());
+        assert!(member_role(&db, "org:personal-701", 702).is_none());
     }
 }

@@ -25,6 +25,7 @@ pqc-common = { path = "../pqc-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
 subtle = "2.6"
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
