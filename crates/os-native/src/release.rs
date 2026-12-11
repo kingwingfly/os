@@ -3,9 +3,16 @@
 
 use abi::Errno;
 use os_image::{
-    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,
-    SIGNING_DOMAIN_RELEASE_V3, Trust,
+    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V4, SIGNING_DOMAIN_KERNEL_V4,
+    SIGNING_DOMAIN_RELEASE_V4, Trust,
 };
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -209,7 +216,7 @@ fn verify_initramfs_descriptor_bytes(
     if let Some(trust) = trust {
         let sig = init_sig.ok_or_else(|| "missing initramfs descriptor signature".to_string())?;
         trust
-            .verify(SIGNING_DOMAIN_KERNEL_V3, init_raw, sig)
+            .verify_dual_at(SIGNING_DOMAIN_KERNEL_V4, init_raw, sig, current_unix_secs())
             .map_err(|e| format!("initramfs descriptor signature verification failed: {e}"))?;
     }
     let init_desc = abi::boot::parse_kernel_descriptor(init_raw)
@@ -264,8 +271,12 @@ pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> 
         }
     }
     let trust = Trust::parse(&read_regular(&anchor)?).map_err(|e| format!("parse --trust: {e}"))?;
-    if trust.release_keys.is_empty() {
-        return Err("--trust contains no release keys".into());
+    let has_release_pair = !trust.release_keys.is_empty() && !trust.release_slh_keys.is_empty();
+    if !has_release_pair {
+        return Err(
+            "--trust must contain active dual (ML-DSA-87 + SLH-DSA-SHA2-256s) release keys"
+                .into(),
+        );
     }
     Ok(trust)
 }
@@ -291,11 +302,12 @@ impl VerifiedReleaseBundle {
             return Err("release.json does not match releases/<id>/manifest.json".into());
         }
 
+        let now = current_unix_secs();
         let signer_key = if let Some(trust) = trust_override {
             let sig_bytes =
                 read_regular(&dir.join(format!("releases/{release_id}/signature.json")))?;
-            let signer = trust
-                .verify(SIGNING_DOMAIN_RELEASE_V3, &release_bytes, &sig_bytes)
+            let (signer, _slh_signer) = trust
+                .verify_dual_at(SIGNING_DOMAIN_RELEASE_V4, &release_bytes, &sig_bytes, now)
                 .map_err(|e| format!("release signature verification failed: {e}"))?;
             Some(signer)
         } else {
@@ -303,7 +315,7 @@ impl VerifiedReleaseBundle {
         };
 
         let release = Release::parse(&release_bytes)
-            .map_err(|e| format!("invalid Release v3 manifest: {e}"))?;
+            .map_err(|e| format!("invalid Release v4 manifest: {e}"))?;
         let release_initramfs_desc_sha =
             extract_release_initramfs_descriptor_sha384(&release_bytes)?;
         if let Some(trust) = trust_override {
@@ -318,11 +330,11 @@ impl VerifiedReleaseBundle {
             let kernel_raw = read_regular(&kernel_path)?;
             let kernel_sig = read_regular(&kernel_sig_path)?;
             trust
-                .verify(SIGNING_DOMAIN_KERNEL_V3, &kernel_raw, &kernel_sig)
+                .verify_dual_at(SIGNING_DOMAIN_KERNEL_V4, &kernel_raw, &kernel_sig, now)
                 .map_err(|e| format!("kernel descriptor signature verification failed: {e}"))?;
             let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_raw)
                 .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
-            if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+            if !kernel_desc.is_bootable_kernel() || kernel_desc.architecture != "wasm32" {
                 return Err("kernel descriptor kind/architecture mismatch".into());
             }
             release
@@ -337,7 +349,7 @@ impl VerifiedReleaseBundle {
             let kernel_raw = read_regular(&kernel_path)?;
             let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_raw)
                 .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
-            if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+            if !kernel_desc.is_bootable_kernel() || kernel_desc.architecture != "wasm32" {
                 return Err("kernel descriptor kind/architecture mismatch".into());
             }
             release
@@ -400,7 +412,7 @@ impl VerifiedReleaseBundle {
             if let Some(trust) = trust_override {
                 let img_sig = read_regular(&dir.join(format!("images/{expected_id}.sig")))?;
                 trust
-                    .verify(SIGNING_DOMAIN_IMAGE_V3, &img_bytes, &img_sig)
+                    .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, &img_bytes, &img_sig, now)
                     .map_err(|e| {
                         format!("image signature verification failed ({expected_id}): {e}")
                     })?;
@@ -584,10 +596,66 @@ pub fn compose_system_image_entries(
 }
 
 #[cfg(test)]
+pub(crate) fn test_slh_secret_key(tag: u8) -> [u8; os_image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN] {
+    use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
+    struct Drbg {
+        seed: [u8; 32],
+        counter: u64,
+        buf: [u8; 48],
+        pos: usize,
+    }
+    impl Drbg {
+        fn refill(&mut self) {
+            let mut h = Sha384::new();
+            h.update(b"os-native-test-slh-drbg-v1");
+            h.update(self.seed);
+            h.update(self.counter.to_be_bytes());
+            self.counter += 1;
+            self.buf.copy_from_slice(&h.finalize());
+            self.pos = 0;
+        }
+    }
+    impl TryRng for Drbg {
+        type Error = Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            let mut b = [0u8; 4];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            let mut b = [0u8; 8];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            let mut off = 0;
+            while off < dst.len() {
+                if self.pos >= self.buf.len() {
+                    self.refill();
+                }
+                let take = (dst.len() - off).min(self.buf.len() - self.pos);
+                dst[off..off + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                off += take;
+            }
+            Ok(())
+        }
+    }
+    impl TryCryptoRng for Drbg {}
+    let mut drbg = Drbg {
+        seed: [tag; 32],
+        counter: 0,
+        buf: [0u8; 48],
+        pos: 48,
+    };
+    os_image::slh_dsa_keygen(&mut drbg)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use os_image::{Entry, LoaderMeta, Range, TrustKeyEntry};
-    use std::collections::{BTreeMap, BTreeSet};
+    use os_image::{Entry, LoaderMeta, Range};
+    use std::collections::BTreeMap;
 
     #[test]
     fn signed_bundle_requires_independent_publisher_trust_and_signed_kernel() {
@@ -595,11 +663,21 @@ mod tests {
         let bundle = dir.join("candidate");
         fs::create_dir_all(bundle.join("images")).unwrap();
         let release_seed = [7u8; 32];
+        let release_slh_sk = test_slh_secret_key(7);
         let release_pk = os_image::mldsa87_public_key_from_seed(&release_seed);
-        let (key_id, key_entry) = TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &release_pk).unwrap();
+        let release_slh_pk = os_image::slh_dsa_public_key_from_secret(&release_slh_sk).unwrap();
+        let mut trust = Trust {
+            epoch: 1,
+            min_release_seq: 1,
+            ..Trust::default()
+        };
+        let key_id = trust.add_release_key(&release_pk).unwrap();
+        trust.add_release_slh_key(&release_slh_pk).unwrap();
         let sign = |domain, bytes: &[u8]| {
-            serde_json::to_vec(&os_image::sign_mldsa87(domain, bytes, &release_seed).unwrap())
-                .unwrap()
+            serde_json::to_vec(
+                &os_image::sign_dual_v4(domain, bytes, &release_seed, &release_slh_sk).unwrap(),
+            )
+            .unwrap()
         };
         let image = |kind, dirs: &[&str], files: &[&str]| {
             let mut entries: Vec<_> = dirs
@@ -642,7 +720,7 @@ mod tests {
             fs::write(bundle.join(format!("images/{id}.json")), &bytes).unwrap();
             fs::write(
                 bundle.join(format!("images/{id}.sig")),
-                sign(SIGNING_DOMAIN_IMAGE_V3, &bytes),
+                sign(SIGNING_DOMAIN_IMAGE_V4, &bytes),
             )
             .unwrap();
             id
@@ -679,12 +757,12 @@ mod tests {
             &initramfs_id,
         ))
         .unwrap();
-        let kernel_sig = sign(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes);
+        let kernel_sig = sign(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes);
         let initramfs_desc_bytes = serde_json::to_vec(
             &abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id),
         )
         .unwrap();
-        let initramfs_desc_sig = sign(SIGNING_DOMAIN_KERNEL_V3, &initramfs_desc_bytes);
+        let initramfs_desc_sig = sign(SIGNING_DOMAIN_KERNEL_V4, &initramfs_desc_bytes);
         let make_release = |release_seq: Option<u64>, kernel_raw: &[u8], init_desc_raw: &[u8]| {
             let release = Release {
                 format: "os.release".into(),
@@ -719,19 +797,19 @@ mod tests {
             fs::create_dir_all(&rel_dir).unwrap();
             fs::write(
                 rel_dir.join("signature.json"),
-                sign(SIGNING_DOMAIN_RELEASE_V3, &bytes),
+                sign(SIGNING_DOMAIN_RELEASE_V4, &bytes),
             )
             .unwrap();
             fs::write(rel_dir.join("kernel.json"), kernel_raw).unwrap();
             fs::write(
                 rel_dir.join("kernel.sig"),
-                sign(SIGNING_DOMAIN_KERNEL_V3, kernel_raw),
+                sign(SIGNING_DOMAIN_KERNEL_V4, kernel_raw),
             )
             .unwrap();
             fs::write(rel_dir.join("initramfs.json"), init_desc_raw).unwrap();
             fs::write(
                 rel_dir.join("initramfs.sig"),
-                sign(SIGNING_DOMAIN_KERNEL_V3, init_desc_raw),
+                sign(SIGNING_DOMAIN_KERNEL_V4, init_desc_raw),
             )
             .unwrap();
             fs::write(bundle.join("release.json"), &bytes).unwrap();
@@ -740,16 +818,6 @@ mod tests {
         let _ = make_release(Some(1), &kernel_bytes, &initramfs_desc_bytes);
 
         let publisher = bundle.join("publisher.json");
-        let trust = Trust {
-            format: "os.trust".into(),
-            version: os_image::TRUST_VERSION,
-            epoch: 1,
-            min_release_seq: 1,
-            root_mldsa_keys: BTreeMap::new(),
-            root_slh_keys: BTreeMap::new(),
-            release_keys: BTreeMap::from([(key_id.clone(), key_entry)]),
-            revoked: BTreeSet::new(),
-        };
         let bytes = serde_json::to_vec(&trust).unwrap();
         fs::write(&publisher, &bytes).unwrap();
         let external = dir.join("trust.json");
@@ -798,7 +866,7 @@ mod tests {
         fs::write(release_dir.join("kernel.json"), &transplanted_kernel).unwrap();
         fs::write(
             release_dir.join("kernel.sig"),
-            sign(SIGNING_DOMAIN_KERNEL_V3, &transplanted_kernel),
+            sign(SIGNING_DOMAIN_KERNEL_V4, &transplanted_kernel),
         )
         .unwrap();
         assert!(
@@ -828,7 +896,7 @@ mod tests {
         fs::write(release_dir.join("initramfs.json"), &transplanted_initrd).unwrap();
         fs::write(
             release_dir.join("initramfs.sig"),
-            sign(SIGNING_DOMAIN_KERNEL_V3, &transplanted_initrd),
+            sign(SIGNING_DOMAIN_KERNEL_V4, &transplanted_initrd),
         )
         .unwrap();
         assert!(

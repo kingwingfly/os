@@ -63,7 +63,8 @@ pub use publisher_key::{
 #[cfg(feature = "wasm")]
 pub use publisher_key::{
     wasm_generate_publisher_key_offline, wasm_generate_publisher_key_wrapped,
-    wasm_rewrap_publisher_key, wasm_sign_publisher_dual, wasm_verify_publisher_key_wrap,
+    wasm_rewrap_publisher_key, wasm_sign_publisher_dual, wasm_sign_wrapped_publisher_dual,
+    wasm_verify_publisher_key_wrap,
 };
 
 // ---------------------------------------------------------------------------

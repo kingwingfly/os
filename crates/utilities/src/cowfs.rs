@@ -1294,10 +1294,14 @@ fn run_oci_push(args: &[String]) -> i32 {
     };
     let req = CowfsOciPushReq {
         reference,
+        volume: None,
         snapshot,
         tar,
         max_layers_per_shard,
         allow_public_unencrypted,
+        expected_root_sha384: None,
+        tenant: None,
+        attach_signature: None,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PUSH, arg);
@@ -1676,6 +1680,9 @@ fn run_oci_import(args: &[String]) -> i32 {
             target_volume: effective_target_vol,
             strip_setuid,
             expected_diff_id,
+            expected_root_sha384: None,
+            stage_timestamp_secs: None,
+            dry_run: false,
         };
         let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
         let r = send_ioctl_on_fd(dev_fd, cowfs_ioctl::COWFS_IOC_OCI_IMPORT, arg).and_then(|v| {
@@ -1690,6 +1697,9 @@ fn run_oci_import(args: &[String]) -> i32 {
             target_volume: effective_target_vol,
             strip_setuid,
             expected_diff_id,
+            expected_root_sha384: None,
+            stage_timestamp_secs: None,
+            dry_run: false,
         };
         let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
         send_ioctl_on_fd(dev_fd, cowfs_ioctl::COWFS_IOC_OCI_IMPORT, arg)

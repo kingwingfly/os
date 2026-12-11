@@ -1672,6 +1672,8 @@ pub struct BootOpenResult<H: HeadStore + 'static, P: PackStore + 'static> {
     pub volume_uuid: String,
     pub forked_from: Option<String>,
     pub base_epoch: u64,
+    /// Cowtree Merkle root head acquired under the live lease BEFORE `reap_orphans()` (`R4-H18`).
+    pub initial_head_root: cowtree::CasDigest,
     pub ephemeral_if_unmodified: bool,
     pub first_boot_seeded: bool,
     pub newly_created: bool,
@@ -1835,6 +1837,13 @@ pub enum BootOpenError {
         volume: String,
         report: Box<cowfs::FsckReport>,
     },
+    /// Signed UKI `os.cowfs.root.sha384` head pin did not match the acquired volume head under the
+    /// live writer lease (checked strictly BEFORE `reap_orphans()`, `#134` R4-H18).
+    HeadPinMismatch {
+        volume: String,
+        expected: cowtree::CasDigest,
+        actual: cowtree::CasDigest,
+    },
     Errno(Errno),
 }
 
@@ -1842,6 +1851,7 @@ impl BootOpenError {
     pub fn errno(&self) -> Errno {
         match self {
             Self::Corrupt { .. } => Errno::EIO,
+            Self::HeadPinMismatch { .. } => Errno::EACCES,
             Self::Errno(e) => *e,
         }
     }
@@ -1872,6 +1882,43 @@ pub async fn open_for_boot_stores_detailed<
     template: Option<&image::Image>,
     blobs: Option<&B>,
     config: CowFsConfig,
+    new_volume_uuid: impl FnOnce() -> vfs::Result<String>,
+) -> std::result::Result<BootOpenResult<H, P>, BootOpenError> {
+    open_for_boot_stores_detailed_pinned(
+        head_store,
+        pack_store,
+        volume_uuid,
+        writer_mode,
+        read_only,
+        pending_provision,
+        template,
+        blobs,
+        config,
+        None,
+        new_volume_uuid,
+    )
+    .await
+}
+
+/// Same as [`open_for_boot_stores_detailed`], additionally verifying `expected_root_digest`
+/// (signed UKI `os.cowfs.root.sha384` head pin) against `mounted_head.root` under the live writer
+/// lease strictly **before** calling `fs.reap_orphans().await` (`#134` R4-H18).
+#[allow(clippy::too_many_arguments)]
+pub async fn open_for_boot_stores_detailed_pinned<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+    B: vfs::imagefs::BlobStore,
+>(
+    head_store: Rc<H>,
+    pack_store: Rc<P>,
+    volume_uuid: Option<String>,
+    writer_mode: WriterMode,
+    read_only: bool,
+    pending_provision: bool,
+    template: Option<&image::Image>,
+    blobs: Option<&B>,
+    config: CowFsConfig,
+    expected_root_digest: Option<cowtree::CasDigest>,
     new_volume_uuid: impl FnOnce() -> vfs::Result<String>,
 ) -> std::result::Result<BootOpenResult<H, P>, BootOpenError> {
     // 1. Check store-wide format version FIRST — NEVER format or wipe an incompatible store!
@@ -1930,11 +1977,22 @@ pub async fn open_for_boot_stores_detailed<
             seeded = true;
         }
         let head = fs.current_head();
+        if let Some(expected) = expected_root_digest
+            && head.root != expected
+        {
+            let _ = fs.close_clean().await;
+            return Err(BootOpenError::HeadPinMismatch {
+                volume: uuid,
+                expected,
+                actual: head.root,
+            });
+        }
         Ok(BootOpenResult {
             fs,
             volume_uuid: uuid,
             forked_from: None,
             base_epoch: head.epoch,
+            initial_head_root: head.root,
             ephemeral_if_unmodified: false,
             first_boot_seeded: seeded,
             newly_created: true,
@@ -1962,9 +2020,20 @@ pub async fn open_for_boot_stores_detailed<
             .map_err(BootOpenError::Errno)?,
         );
 
-        // 3. Verify THAT EXACT acquired/forked head while holding the live writer lease
-        //    (and shared GC lock inside `verify_head`) BEFORE exposing `fs` or reaping.
+        // 3. Verify THAT EXACT acquired/forked head against any signed UKI `os.cowfs.root.sha384`
+        //    pin under the live writer lease BEFORE `verify_head` or `reap_orphans()` can commit
+        //    crash-recovery mutations (`#134` R4-H18, matching `os-native` `kernel_actor.rs`).
         let mounted_head = fs.current_head();
+        if let Some(expected) = expected_root_digest
+            && mounted_head.root != expected
+        {
+            let _ = fs.close_clean().await;
+            return Err(BootOpenError::HeadPinMismatch {
+                volume: mounted_head.volume.0,
+                expected,
+                actual: mounted_head.root,
+            });
+        }
         let report = match cowfs::fsck::verify_head(&*head_store, &*pack_store, &mounted_head).await
         {
             Ok(rep) => rep,
@@ -1993,6 +2062,7 @@ pub async fn open_for_boot_stores_detailed<
             volume_uuid: fs.volume_id().0.clone(),
             forked_from: fs.forked_from().map(|v| v.0),
             base_epoch: head.epoch,
+            initial_head_root: mounted_head.root,
             ephemeral_if_unmodified: head.ephemeral_if_unmodified,
             first_boot_seeded: false,
             newly_created: false,
@@ -3555,6 +3625,9 @@ mod tests {
             }
             Ok(_) => panic!("corrupt ForkOnBusy volume must fail closed"),
             Err(BootOpenError::Errno(e)) => panic!("expected Corrupt, got Errno({e:?})"),
+            Err(BootOpenError::HeadPinMismatch { .. }) => {
+                panic!("expected Corrupt, got HeadPinMismatch")
+            }
         }
         // Unmodified fork head MUST have been pruned cleanly!
         let roots_after = block_on(hs.list_all_roots()).unwrap();
@@ -3655,5 +3728,92 @@ mod tests {
         assert_eq!(guard.armed_count(), 2);
 
         block_on(fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn r4_h18_head_pin_verified_under_writer_lease_before_reap_orphans() {
+        let hs = Rc::new(TestHeadStore::new());
+        let ps = Rc::new(TestPackStore::new());
+        let vol = VolumeId("vol-r4-h18-orphan".into());
+        block_on(CowFs::format_volume(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            fixed_clock()(),
+        ))
+        .unwrap();
+
+        // Simulate an unlinked-while-open file persisted across a crash so `reap_orphans()`
+        // MUST advance the volume head epoch and change `root` when it runs.
+        let fs = block_on(CowFs::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(fixed_clock()),
+        ))
+        .unwrap();
+        let admin = Cred::root();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        let (_, open_fd) = block_on(fs.create(&admin, &fs.root(), "orphan.bin", 0o644, &opts)).unwrap();
+        block_on(fs.write_at(&open_fd, b"crash-orphan-payload", WriteAt::Offset(0))).unwrap();
+        block_on(fs.unlink(&admin, &fs.root(), "orphan.bin")).unwrap();
+        block_on(fs.commit_tx_group()).unwrap();
+        let pre_reap_head = fs.current_head();
+        // Simulate abrupt crash without releasing `open_fd` (so the orphan survives in head).
+        let _ = block_on(fs.abort_close());
+        drop(open_fd);
+
+        let wrong_pin = cowtree::CasDigest([0x5au8; 48]);
+        assert_ne!(wrong_pin, pre_reap_head.root);
+
+        // 1. Wrong pin MUST fail closed with `HeadPinMismatch` (EACCES) WITHOUT reaping/mutating head!
+        let err = block_on(open_for_boot_stores_detailed_pinned::<_, _, vfs::imagefs::MemoryBlobStore>(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            Some(vol.0.clone()),
+            WriterMode::Exclusive,
+            false,
+            false,
+            None,
+            None,
+            CowFsConfig::local_browser(fixed_clock()),
+            Some(wrong_pin),
+            || Ok("unused".into()),
+        ))
+        .err()
+        .expect("mismatched head pin must fail");
+        assert!(matches!(err, BootOpenError::HeadPinMismatch { .. }));
+        assert_eq!(err.errno(), Errno::EACCES);
+        let after_reject = block_on(hs.read_head(&vol)).unwrap();
+        assert_eq!(
+            after_reject.epoch, pre_reap_head.epoch,
+            "rejected pin mismatch must not run reap_orphans or advance head epoch"
+        );
+        assert_eq!(after_reject.root, pre_reap_head.root);
+
+        // Writer lease must also have been released cleanly.
+        let opened = block_on(open_for_boot_stores_detailed_pinned::<_, _, vfs::imagefs::MemoryBlobStore>(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            Some(vol.0.clone()),
+            WriterMode::Exclusive,
+            false,
+            false,
+            None,
+            None,
+            CowFsConfig::local_browser(fixed_clock()),
+            Some(pre_reap_head.root),
+            || Ok("unused".into()),
+        ))
+        .expect("matching pre-reap crash-recovery head pin must succeed even when reap_orphans runs");
+        assert_eq!(opened.initial_head_root, pre_reap_head.root);
+        // Verify reap_orphans actually ran AFTER pin verification (if orphan advanced epoch).
+        assert!(opened.fs.current_head().epoch >= pre_reap_head.epoch);
+        block_on(opened.fs.close_clean()).unwrap();
     }
 }

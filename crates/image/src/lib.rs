@@ -2,9 +2,14 @@
 
 //! Exact-byte pure-PQC (CNSA 2.0) image verification shared by build tools and the runtime.
 //!
-//! Uses FIPS 204 ML-DSA-87 (`ml-dsa-87`), FIPS 205 SLH-DSA-SHA2-256s (`slh-dsa-sha2-256s`) for
-//! dual-signed root trust rotations, and FIPS 180-4 SHA-384 for all content & manifest digests.
+//! Uses mandatory dual FIPS 204 ML-DSA-87 (`ml-dsa-87`) + FIPS 205 SLH-DSA-SHA2-256s
+//! (`slh-dsa-sha2-256s`) v4 signatures over identical canonical bytes, offline cold-root
+//! delegations for `official_public` catalog publishing, dual-signed root trust rotations, and
+//! FIPS 180-4 SHA-384 for all content & manifest digests.
 //! A verified publisher is not an authorization to mount or execute anything.
+//!
+//! Disable the default `signing` Cargo feature (`default-features = false`) for a strictly
+//! verify-only build containing zero signing or key-generation code.
 
 mod composition;
 mod strict;
@@ -13,6 +18,7 @@ pub use strict::parse;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(feature = "signing")]
 use ml_dsa::Keypair as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -23,15 +29,29 @@ pub const ENTRIES_MAX: usize = 16_384;
 pub const ABI: u32 = 1;
 /// Matches `abi::contract::RELEASE_VERSION` (Contract v2 #76/#78).
 pub const PROTOCOL: u32 = 2;
-/// Pure-PQC v3 image manifest schema version.
-pub const IMAGE_VERSION: u32 = 3;
-/// Pure-PQC v3 release manifest schema version.
-pub const RELEASE_VERSION: u32 = 3;
-/// Pure-PQC v3 trust bundle schema version.
-pub const TRUST_VERSION: u32 = 3;
-/// Pure-PQC v3 detached signature schema version.
-pub const SIGNATURE_VERSION: u32 = 3;
-/// Pure-PQC v3 trust rotation payload & signature bundle schema version.
+
+/// Legacy pure-PQC v3 image manifest schema version (explicitly rejected by v4 verifiers).
+pub const IMAGE_VERSION_V3: u32 = 3;
+/// Legacy pure-PQC v3 release manifest schema version (explicitly rejected by v4 verifiers).
+pub const RELEASE_VERSION_V3: u32 = 3;
+/// Legacy pure-PQC v3 trust bundle schema version (explicitly rejected by v4 verifiers).
+pub const TRUST_VERSION_V3: u32 = 3;
+/// Legacy pure-PQC v3 detached signature schema version (explicitly rejected by v4 verifiers).
+pub const SIGNATURE_VERSION_V3: u32 = 3;
+
+/// Pure-PQC v4 image manifest schema version.
+pub const IMAGE_VERSION: u32 = 4;
+/// Pure-PQC v4 release manifest schema version.
+pub const RELEASE_VERSION: u32 = 4;
+/// Pure-PQC v4 trust bundle schema version.
+pub const TRUST_VERSION: u32 = 4;
+/// Pure-PQC v4 detached and dual signature schema version.
+pub const SIGNATURE_VERSION: u32 = 4;
+/// Pure-PQC v4 catalog DDI manifest schema version.
+pub const CATALOG_DDI_VERSION: u32 = 4;
+/// Pure-PQC v4 cold-root delegation schema version.
+pub const DELEGATION_VERSION: u32 = 4;
+/// Pure-PQC v3 trust rotation payload & signature bundle schema version (backward-compatible chain).
 pub const ROTATION_VERSION: u32 = 3;
 /// Matches `abi::contract::HOST_ADAPTER_VERSION` (HostAdapter v2, Contract v2).
 pub const HOST_ADAPTER: u32 = 2;
@@ -42,6 +62,19 @@ pub const CHUNK_SIZE_MIN: u32 = 64 * 1024;
 pub const CHUNK_SIZE_DEFAULT: u32 = 256 * 1024;
 pub const CHUNK_SIZE_MAX: u32 = 1024 * 1024;
 pub const MAX_CONCURRENT_CHUNK_FETCHES: usize = 4;
+/// Maximum number of embedded cold-root delegations permitted in a single [`Trust`] bundle.
+pub const MAX_TRUST_DELEGATIONS: usize = 256;
+/// Maximum number of revoked delegation IDs permitted in a single [`Trust`] bundle or rotation.
+pub const MAX_REVOKED_DELEGATIONS: usize = 4096;
+/// Maximum byte length of a kernel/UKI `default_cmdline` string.
+pub const MAX_KERNEL_CMDLINE_LEN: usize = 4096;
+
+/// Authoritative publisher name for `official_public` catalogs and cold-root delegations.
+pub const OFFICIAL_PUBLISHER: &str = "root";
+/// Declared encryption mode for `official_public` catalog DDIs.
+pub const ENCRYPTION_MODE_PUBLIC_UNENCRYPTED: &str = "public_unencrypted";
+/// Declared encryption mode for `private` and `org` catalog DDIs (mandatory Wave E ZK).
+pub const ENCRYPTION_MODE_ENCRYPTED: &str = "encrypted";
 
 /// FIPS 204 ML-DSA-87 algorithm identifier.
 pub const ALG_ML_DSA_87: &str = "ml-dsa-87";
@@ -64,16 +97,64 @@ pub const SLH_DSA_SHA2_256S_SIGNATURE_LEN: usize = 29_792;
 /// Maximum FIPS 204 §5.2 / FIPS 205 §10.2 context string length in bytes.
 pub const MAX_CONTEXT_LEN: usize = 255;
 
-/// Signing context (`ctx = domain.as_bytes()`) for Release v3 manifests (`ml-dsa-87`, `release_keys`).
+/// Legacy v3 signing context (explicitly rejected by v4 verifiers; kept for error reporting).
 pub const SIGNING_DOMAIN_RELEASE_V3: &str = "os.release.v3";
-/// Signing context (`ctx = domain.as_bytes()`) for Image v3 manifests (`ml-dsa-87`, `release_keys`).
+/// Legacy v3 signing context (explicitly rejected by v4 verifiers; kept for error reporting).
 pub const SIGNING_DOMAIN_IMAGE_V3: &str = "os.image.v3";
-/// Signing context (`ctx = domain.as_bytes()`) for OCI artifact referrers (`ml-dsa-87`, `release_keys`).
+/// Legacy v3 signing context (explicitly rejected by v4 verifiers; kept for error reporting).
 pub const SIGNING_DOMAIN_OCI_ARTIFACT_V3: &str = "os.oci.artifact.v3";
-/// Signing context (`ctx = domain.as_bytes()`) for `WasmKernelDescriptor` (`ml-dsa-87`, `release_keys`).
+/// Legacy v3 signing context (explicitly rejected by v4 verifiers; kept for error reporting).
 pub const SIGNING_DOMAIN_KERNEL_V3: &str = "os.kernel.v3";
 /// Signing context (`ctx = domain.as_bytes()`) for dual-signed root trust rotation (`root_mldsa_keys` AND `root_slh_keys`).
 pub const SIGNING_DOMAIN_TRUST_ROTATION_V3: &str = "os.trust.rotation.v3";
+
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for Release v4 manifests.
+pub const SIGNING_DOMAIN_RELEASE_V4: &str = "os.release.v4";
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for Image v4 manifests.
+pub const SIGNING_DOMAIN_IMAGE_V4: &str = "os.image.v4";
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for OCI artifact referrers.
+pub const SIGNING_DOMAIN_OCI_ARTIFACT_V4: &str = "os.oci.artifact.v4";
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for `WasmKernelDescriptor` / UKI artifacts.
+pub const SIGNING_DOMAIN_KERNEL_V4: &str = "os.kernel.v4";
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for `CatalogDdiManifestV4` transcripts.
+pub const SIGNING_DOMAIN_CATALOG_DDI_V4: &str = "os.catalog.ddi.v4";
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for `ColdRootDelegationV4` transcripts.
+pub const SIGNING_DOMAIN_DELEGATION_V4: &str = "os.delegation.v4";
+
+/// Returns `true` for any of the 6 pure-PQC v4 dual-signature domains.
+pub fn is_v4_signing_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        SIGNING_DOMAIN_RELEASE_V4
+            | SIGNING_DOMAIN_IMAGE_V4
+            | SIGNING_DOMAIN_OCI_ARTIFACT_V4
+            | SIGNING_DOMAIN_KERNEL_V4
+            | SIGNING_DOMAIN_CATALOG_DDI_V4
+            | SIGNING_DOMAIN_DELEGATION_V4
+    )
+}
+
+/// Returns `true` for the 4 v4 release/artifact domains accepted by [`Trust::verify_dual`].
+pub fn is_v4_artifact_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        SIGNING_DOMAIN_RELEASE_V4
+            | SIGNING_DOMAIN_IMAGE_V4
+            | SIGNING_DOMAIN_OCI_ARTIFACT_V4
+            | SIGNING_DOMAIN_KERNEL_V4
+    )
+}
+
+/// Returns `true` for legacy single-signature v3 artifact domains (always rejected in v4).
+pub fn is_legacy_v3_artifact_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        SIGNING_DOMAIN_RELEASE_V3
+            | SIGNING_DOMAIN_IMAGE_V3
+            | SIGNING_DOMAIN_OCI_ARTIFACT_V3
+            | SIGNING_DOMAIN_KERNEL_V3
+    )
+}
 
 /// FIPS 180-4 SHA-384 of the empty byte slice `b""`.
 pub const EMPTY_SHA384: &str = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
@@ -162,7 +243,10 @@ pub fn b64url_decode_strict(s: &str) -> Result<Vec<u8>> {
 /// Strictly decode an unpadded canonical base64url string of exact decoded byte length `expected_len`,
 /// checking the encoded length BEFORE decoding.
 pub fn b64url_decode_exact(s: &str, expected_len: usize) -> Result<Vec<u8>> {
-    let expected_b64_len = (expected_len * 4).div_ceil(3);
+    let expected_b64_len = expected_len
+        .checked_mul(4)
+        .ok_or_else(|| Error("base64url length overflow".into()))?
+        .div_ceil(3);
     require(s.len() == expected_b64_len, "invalid base64url length")?;
     let decoded = b64url_decode_strict(s)?;
     require(decoded.len() == expected_len, "decoded length mismatch")?;
@@ -176,12 +260,14 @@ pub fn key_id_hex(alg: &str, pubkey: &[u8]) -> String {
 }
 
 /// Derive the 2592-byte FIPS 204 ML-DSA-87 public key from a 32-byte seed.
+#[cfg(feature = "signing")]
 pub fn mldsa87_public_key_from_seed(seed: &[u8; ML_DSA_87_SEED_LEN]) -> Vec<u8> {
     let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(*seed));
     sk.verifying_key().encode().to_vec()
 }
 
 /// Generate a fresh 128-byte FIPS 205 SLH-DSA-SHA2-256s secret key using a cryptographic RNG.
+#[cfg(feature = "signing")]
 pub fn slh_dsa_keygen<R: slh_dsa::signature::rand_core::CryptoRng + ?Sized>(
     rng: &mut R,
 ) -> [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN] {
@@ -193,6 +279,7 @@ pub fn slh_dsa_keygen<R: slh_dsa::signature::rand_core::CryptoRng + ?Sized>(
 }
 
 /// Extract the 64-byte FIPS 205 SLH-DSA-SHA2-256s public key from a 128-byte serialized secret key.
+#[cfg(feature = "signing")]
 pub fn slh_dsa_public_key_from_secret(
     sk_bytes: &[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
 ) -> Result<Vec<u8>> {
@@ -240,20 +327,19 @@ pub fn verify_slh_dsa_raw(domain: &str, msg: &[u8], pubkey: &[u8], sig: &[u8]) -
 
 /// Deterministically sign raw payload bytes `msg` under explicit FIPS 204 context
 /// `ctx = domain.as_bytes()` using ML-DSA-87 (`sign_deterministic`).
+#[cfg(feature = "signing")]
 pub fn sign_mldsa87(
     domain: &str,
     msg: &[u8],
     seed: &[u8; ML_DSA_87_SEED_LEN],
 ) -> Result<Detached> {
+    if is_legacy_v3_artifact_domain(domain) {
+        return Err(Error(
+            "legacy v3 single-signature domain rejected; dual-signed v4 domain required".into(),
+        ));
+    }
     require(
-        matches!(
-            domain,
-            SIGNING_DOMAIN_RELEASE_V3
-                | SIGNING_DOMAIN_IMAGE_V3
-                | SIGNING_DOMAIN_OCI_ARTIFACT_V3
-                | SIGNING_DOMAIN_KERNEL_V3
-                | SIGNING_DOMAIN_TRUST_ROTATION_V3
-        ),
+        is_v4_signing_domain(domain) || domain == SIGNING_DOMAIN_TRUST_ROTATION_V3,
         "unknown ML-DSA-87 signing domain",
     )?;
     require(msg.len() <= MANIFEST_MAX, "manifest too large")?;
@@ -275,14 +361,20 @@ pub fn sign_mldsa87(
 
 /// Deterministically sign raw payload bytes `msg` under explicit FIPS 205 context
 /// `ctx = domain.as_bytes()` using SLH-DSA-SHA2-256s (`try_sign_with_context(..., None)`).
+#[cfg(feature = "signing")]
 pub fn sign_slh_dsa(
     domain: &str,
     msg: &[u8],
     sk_bytes: &[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
 ) -> Result<Detached> {
+    if is_legacy_v3_artifact_domain(domain) {
+        return Err(Error(
+            "legacy v3 single-signature domain rejected; dual-signed v4 domain required".into(),
+        ));
+    }
     require(
-        domain == SIGNING_DOMAIN_TRUST_ROTATION_V3,
-        "SLH-DSA-SHA2-256s is restricted to os.trust.rotation.v3",
+        is_v4_signing_domain(domain) || domain == SIGNING_DOMAIN_TRUST_ROTATION_V3,
+        "unknown SLH-DSA-SHA2-256s signing domain",
     )?;
     require(msg.len() <= MANIFEST_MAX, "manifest too large")?;
     let sk = slh_dsa::SigningKey::<slh_dsa::Sha2_256s>::try_from(sk_bytes.as_slice())
@@ -301,8 +393,70 @@ pub fn sign_slh_dsa(
     })
 }
 
+/// Deterministically dual-sign exact canonical payload bytes `msg` under a v4 domain using BOTH
+/// FIPS 204 `ML-DSA-87` AND FIPS 205 `SLH-DSA-SHA2-256s` with `ctx = domain.as_bytes()`.
+#[cfg(feature = "signing")]
+pub fn sign_dual_v4(
+    domain: &str,
+    msg: &[u8],
+    mldsa_seed: &[u8; ML_DSA_87_SEED_LEN],
+    slh_sk: &[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
+) -> Result<DualSignatureV4> {
+    if is_legacy_v3_artifact_domain(domain) {
+        return Err(Error(
+            "legacy v3 single-signature domain rejected; dual-signed v4 domain required".into(),
+        ));
+    }
+    require(is_v4_signing_domain(domain), "unknown v4 signing domain")?;
+    let mldsa = sign_mldsa87(domain, msg, mldsa_seed)?;
+    let slh = sign_slh_dsa(domain, msg, slh_sk)?;
+    Ok(DualSignatureV4 {
+        version: SIGNATURE_VERSION,
+        domain: domain.to_string(),
+        mldsa,
+        slh,
+    })
+}
+
+/// Validate exact `manifest_json` UTF-8 bytes as a [`CatalogDdiManifestV4`] and dual-sign its
+/// canonical [`catalog_ddi_v4_transcript`] under [`SIGNING_DOMAIN_CATALOG_DDI_V4`].
+#[cfg(feature = "signing")]
+pub fn sign_catalog_ddi_v4(
+    manifest_json: &[u8],
+    mldsa_seed: &[u8; ML_DSA_87_SEED_LEN],
+    slh_sk: &[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
+) -> Result<DualSignatureV4> {
+    let manifest = CatalogDdiManifestV4::parse(manifest_json)?;
+    let transcript = catalog_ddi_v4_transcript(&manifest, manifest_json)?;
+    sign_dual_v4(SIGNING_DOMAIN_CATALOG_DDI_V4, &transcript, mldsa_seed, slh_sk)
+}
+
+/// Validate a [`ColdRootDelegationV4`] and dual-sign its canonical [`delegation_v4_transcript`]
+/// with the offline cold-root (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) keys under
+/// [`SIGNING_DOMAIN_DELEGATION_V4`].
+#[cfg(feature = "signing")]
+pub fn sign_cold_root_delegation_v4(
+    delegation: ColdRootDelegationV4,
+    root_mldsa_seed: &[u8; ML_DSA_87_SEED_LEN],
+    root_slh_sk: &[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
+) -> Result<SignedColdRootDelegationV4> {
+    delegation.validate()?;
+    let transcript = delegation_v4_transcript(&delegation)?;
+    let signature = sign_dual_v4(
+        SIGNING_DOMAIN_DELEGATION_V4,
+        &transcript,
+        root_mldsa_seed,
+        root_slh_sk,
+    )?;
+    Ok(SignedColdRootDelegationV4 {
+        delegation,
+        signature,
+    })
+}
+
 /// Produce and self-verify a dual-signed `os.trust.rotation` v3 payload + `os.rotation-signatures`
 /// v3 bundle advancing `raw_current_trust_bytes` -> `raw_next_trust_bytes`.
+#[cfg(feature = "signing")]
 pub fn sign_trust_rotation(
     raw_current_trust_bytes: &[u8],
     raw_next_trust_bytes: &[u8],
@@ -323,12 +477,24 @@ pub fn sign_trust_rotation(
         current.revoked.is_subset(&next.revoked),
         "next trust cannot remove revoked keys",
     )?;
+    require(
+        next.min_delegation_revocation_seq >= current.min_delegation_revocation_seq,
+        "next trust min_delegation_revocation_seq cannot decrease",
+    )?;
+    require(
+        current
+            .revoked_delegations
+            .is_subset(&next.revoked_delegations),
+        "next trust cannot remove revoked delegations",
+    )?;
     let rotation = TrustRotation {
         format: "os.trust.rotation".into(),
         version: ROTATION_VERSION,
         epoch: next.epoch,
         previous_trust_sha384: sha384_hex(raw_current_trust_bytes),
         trust_b64: b64url_encode(raw_next_trust_bytes),
+        min_delegation_revocation_seq: Some(next.min_delegation_revocation_seq),
+        revoked_delegations: next.revoked_delegations.iter().cloned().collect(),
     };
     let raw_rotation_bytes = serde_json::to_vec(&rotation)?;
     let mldsa = sign_mldsa87(
@@ -553,6 +719,11 @@ impl Image {
         Ok(())
     }
     pub(crate) fn validate_shallow(&self) -> Result<()> {
+        if self.format == "os.image" && self.version == IMAGE_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 image manifest rejected; v4 required".into(),
+            ));
+        }
         require(
             self.format == "os.image" && self.version == IMAGE_VERSION,
             "unsupported image format/version",
@@ -791,6 +962,7 @@ pub struct Release {
     pub provenance: BTreeMap<String, String>,
 }
 
+pub type ReleaseV4 = Release;
 pub type ReleaseV3 = Release;
 
 impl Release {
@@ -833,6 +1005,11 @@ impl Release {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.format == "os.release" && self.version == RELEASE_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 release manifest rejected; v4 required".into(),
+            ));
+        }
         require(
             self.format == "os.release" && self.version == RELEASE_VERSION,
             "unsupported release format/version",
@@ -859,14 +1036,33 @@ impl Release {
         Ok(())
     }
 
-    /// Verify that exact `releases/<id>/kernel.json` bytes match `self.kernel_descriptor_sha384`
-    /// and that its `sha384` / `initramfs_sha384` fields bind to `self.loader.client_kernel_sha384`
-    /// and `self.initramfs` (the complete initramfs image manifest digest).
+    /// Verify that exact `releases/<id>/kernel.json` bytes match `self.kernel_descriptor_sha384`,
+    /// bind `sha384` / `initramfs_sha384` to `self.loader.client_kernel_sha384` and `self.initramfs`,
+    /// accept only `"os.wasm.kernel"` or `"os.wasm.uki"` (requiring `initramfs_sha384` on UKI),
+    /// sanitize `default_cmdline` (no NUL/control chars, `<= 4096` bytes), and verify that any
+    /// present `expected_root_sha384` is a valid 96-hex SHA-384 matching `self.root_template`.
     pub fn verify_kernel_descriptor_binding(
         &self,
         kernel_raw: &[u8],
         kernel_sha384: &str,
         initramfs_sha384: Option<&str>,
+    ) -> Result<()> {
+        self.verify_kernel_descriptor_binding_with_root(
+            kernel_raw,
+            kernel_sha384,
+            initramfs_sha384,
+            &self.root_template,
+        )
+    }
+
+    /// Like [`Self::verify_kernel_descriptor_binding`], pinning any present `expected_root_sha384`
+    /// field in `kernel_raw` against an explicit 96-hex `expected_root_sha384` digest.
+    pub fn verify_kernel_descriptor_binding_with_root(
+        &self,
+        kernel_raw: &[u8],
+        kernel_sha384: &str,
+        initramfs_sha384: Option<&str>,
+        expected_root_sha384: &str,
     ) -> Result<()> {
         require(
             digest(kernel_raw) == self.kernel_descriptor_sha384,
@@ -880,6 +1076,107 @@ impl Release {
             initramfs_sha384 == Some(self.initramfs.as_str()),
             "kernel descriptor initramfs_sha384 mismatch with release.initramfs",
         )?;
+        unhex::<48>(expected_root_sha384)?;
+        let serde_json::Value::Object(obj) = parse::<serde_json::Value>(kernel_raw)? else {
+            return Err(Error("kernel descriptor JSON must be an object".into()));
+        };
+        let kind = obj
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error("kernel descriptor missing string kind".into()))?;
+        require(
+            kind == "os.wasm.kernel" || kind == "os.wasm.uki",
+            "kernel descriptor kind must be os.wasm.kernel or os.wasm.uki",
+        )?;
+        if let Some(arch_val) = obj.get("architecture") {
+            let arch = arch_val
+                .as_str()
+                .ok_or_else(|| Error("kernel descriptor architecture must be a string".into()))?;
+            require(
+                arch == "wasm32",
+                "kernel descriptor architecture mismatch (expected wasm32)",
+            )?;
+        }
+        let raw_sha = obj
+            .get("sha384")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error("kernel descriptor missing string sha384".into()))?;
+        require(
+            raw_sha == kernel_sha384,
+            "kernel descriptor JSON sha384 disagrees with caller kernel_sha384",
+        )?;
+        match obj.get("initramfs_sha384") {
+            Some(serde_json::Value::String(raw_init)) => {
+                require(
+                    raw_init == &self.initramfs,
+                    "kernel descriptor JSON initramfs_sha384 mismatch with release.initramfs",
+                )?;
+            }
+            None | Some(serde_json::Value::Null) if kind == "os.wasm.uki" => {
+                return Err(Error(
+                    "UKI kernel descriptor missing initramfs_sha384 binding".into(),
+                ));
+            }
+            None | Some(serde_json::Value::Null) => {}
+            Some(_) => {
+                return Err(Error(
+                    "kernel descriptor initramfs_sha384 must be a string".into(),
+                ));
+            }
+        }
+        match obj.get("default_cmdline") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(cmdline)) => {
+                require(
+                    cmdline.len() <= MAX_KERNEL_CMDLINE_LEN
+                        && !cmdline.contains('\0')
+                        && !cmdline.chars().any(char::is_control),
+                    "kernel descriptor default_cmdline contains NUL/control characters or exceeds max length",
+                )?;
+            }
+            Some(_) => {
+                return Err(Error(
+                    "kernel descriptor default_cmdline must be a string".into(),
+                ));
+            }
+        }
+        let root_kind = match obj.get("expected_root_kind") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(k)) => {
+                require(
+                    k == "os.image.root_template.json.sha384" || k == "os.cowfs.root.sha384",
+                    "kernel descriptor expected_root_kind is unsupported",
+                )?;
+                Some(k.as_str())
+            }
+            Some(_) => {
+                return Err(Error(
+                    "kernel descriptor expected_root_kind must be a string".into(),
+                ));
+            }
+        };
+        match obj.get("expected_root_sha384") {
+            None | Some(serde_json::Value::Null) => {
+                require(
+                    root_kind.is_none(),
+                    "kernel descriptor expected_root_kind requires expected_root_sha384",
+                )?;
+            }
+            Some(serde_json::Value::String(root_sha)) => {
+                unhex::<48>(root_sha)?;
+                if root_kind != Some("os.cowfs.root.sha384") {
+                    require(
+                        root_sha == expected_root_sha384,
+                        "kernel descriptor expected_root_sha384 mismatch with release root image digest",
+                    )?;
+                }
+            }
+            Some(_) => {
+                return Err(Error(
+                    "kernel descriptor expected_root_sha384 must be a string".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -966,6 +1263,669 @@ pub struct Detached {
     pub signature: String,
 }
 
+/// Mandatory pure-PQC v4 dual signature (`ML-DSA-87` + `SLH-DSA-SHA2-256s`).
+///
+/// Both detached signatures MUST verify over the exact same canonical bytes using explicit
+/// FIPS 204 / FIPS 205 context `ctx = domain.as_bytes()` and canonical unpadded base64url.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DualSignatureV4 {
+    pub version: u32,
+    pub domain: String,
+    pub mldsa: Detached,
+    pub slh: Detached,
+}
+
+impl DualSignatureV4 {
+    /// Strictly parse a JSON [`DualSignatureV4`], rejecting duplicate keys, unknown fields, and
+    /// legacy single-signature `os.signature` payloads with an explicit downgrade error.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        match parse::<Self>(bytes) {
+            Ok(sig) => Ok(sig),
+            Err(err) => {
+                if let Ok(serde_json::Value::Object(obj)) = parse::<serde_json::Value>(bytes)
+                    && obj.get("format").and_then(serde_json::Value::as_str) == Some("os.signature")
+                {
+                    return Err(Error(
+                        "legacy single-signature payload rejected; mandatory dual ML-DSA-87 + SLH-DSA-SHA2-256s v4 signature required"
+                            .into(),
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Validate version, domain, algorithms, key ID formats, and canonical unpadded base64url
+    /// signature byte lengths, returning `(mldsa_sig_bytes, slh_sig_bytes)`.
+    pub fn validate_structure(&self, expected_domain: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        if is_legacy_v3_artifact_domain(expected_domain)
+            || is_legacy_v3_artifact_domain(&self.domain)
+        {
+            return Err(Error(
+                "legacy v3 single-signature domain rejected; dual-signed v4 domain required".into(),
+            ));
+        }
+        if self.version == SIGNATURE_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 signature version rejected; v4 dual signature required".into(),
+            ));
+        }
+        require(
+            self.version == SIGNATURE_VERSION,
+            "unsupported dual signature version",
+        )?;
+        require(
+            is_v4_signing_domain(expected_domain),
+            "unknown or disallowed v4 signing domain",
+        )?;
+        require(self.domain == expected_domain, "signature domain mismatch")?;
+        if self.mldsa.version == SIGNATURE_VERSION_V3 || self.slh.version == SIGNATURE_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 detached signature rejected inside v4 dual signature".into(),
+            ));
+        }
+        require(
+            self.mldsa.format == "os.signature"
+                && self.mldsa.version == SIGNATURE_VERSION
+                && self.mldsa.alg == ALG_ML_DSA_87,
+            "invalid dual signature mldsa header",
+        )?;
+        unhex::<48>(&self.mldsa.key)?;
+        let mldsa_sig = b64url_decode_exact(&self.mldsa.signature, ML_DSA_87_SIGNATURE_LEN)?;
+
+        require(
+            self.slh.format == "os.signature"
+                && self.slh.version == SIGNATURE_VERSION
+                && self.slh.alg == ALG_SLH_DSA_SHA2_256S,
+            "invalid dual signature slh header",
+        )?;
+        unhex::<48>(&self.slh.key)?;
+        let slh_sig = b64url_decode_exact(&self.slh.signature, SLH_DSA_SHA2_256S_SIGNATURE_LEN)?;
+        Ok((mldsa_sig, slh_sig))
+    }
+
+    /// Verify BOTH `ML-DSA-87` and `SLH-DSA-SHA2-256s` signatures against explicit raw public keys
+    /// over identical canonical bytes `msg` under `ctx = expected_domain.as_bytes()`.
+    pub fn verify_with_raw_keys(
+        &self,
+        expected_domain: &str,
+        msg: &[u8],
+        mldsa_pk: &[u8],
+        slh_pk: &[u8],
+    ) -> Result<(String, String)> {
+        require(msg.len() <= MANIFEST_MAX, "manifest too large")?;
+        let (mldsa_sig, slh_sig) = self.validate_structure(expected_domain)?;
+        require(
+            mldsa_pk.len() == ML_DSA_87_PUBLIC_KEY_LEN,
+            "invalid ML-DSA-87 public key length",
+        )?;
+        require(
+            slh_pk.len() == SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+            "invalid SLH-DSA-SHA2-256s public key length",
+        )?;
+        let dsa_kid = key_id_hex(ALG_ML_DSA_87, mldsa_pk);
+        let slh_kid = key_id_hex(ALG_SLH_DSA_SHA2_256S, slh_pk);
+        require(
+            self.mldsa.key == dsa_kid,
+            "ML-DSA-87 key identifier mismatch",
+        )?;
+        require(
+            self.slh.key == slh_kid,
+            "SLH-DSA-SHA2-256s key identifier mismatch",
+        )?;
+        require(
+            verify_mldsa87_raw(expected_domain, msg, mldsa_pk, &mldsa_sig),
+            "invalid ML-DSA-87 signature",
+        )?;
+        require(
+            verify_slh_dsa_raw(expected_domain, msg, slh_pk, &slh_sig),
+            "invalid SLH-DSA-SHA2-256s signature",
+        )?;
+        Ok((dsa_kid, slh_kid))
+    }
+}
+
+/// Permitted image / DDI catalog scopes (`#134` Phase 3 — 3rd-party public images are disallowed).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogScope {
+    OfficialPublic,
+    Private,
+    Org,
+}
+
+impl CatalogScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OfficialPublic => "official_public",
+            Self::Private => "private",
+            Self::Org => "org",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "official_public" => Ok(Self::OfficialPublic),
+            "private" => Ok(Self::Private),
+            "org" => Ok(Self::Org),
+            _ => Err(Error(format!(
+                "unsupported catalog scope '{raw}' (only official_public, private, org are permitted)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for CatalogScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Discoverable Disk Image (DDI) kind in the Phase 3 catalog.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DdiKind {
+    Rootfs,
+    Boot,
+    Sysext,
+    Confext,
+    Home,
+}
+
+impl DdiKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rootfs => "rootfs",
+            Self::Boot => "boot",
+            Self::Sysext => "sysext",
+            Self::Confext => "confext",
+            Self::Home => "home",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "rootfs" => Ok(Self::Rootfs),
+            "boot" => Ok(Self::Boot),
+            "sysext" => Ok(Self::Sysext),
+            "confext" => Ok(Self::Confext),
+            "home" => Ok(Self::Home),
+            _ => Err(Error(format!("unsupported DDI kind '{raw}'"))),
+        }
+    }
+}
+
+impl std::fmt::Display for DdiKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn valid_catalog_slug(slug: &str) -> bool {
+    let b = slug.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && (b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+pub fn valid_catalog_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 128
+        && !version.starts_with('.')
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn valid_publisher_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+
+pub fn valid_delegation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Canonical v4 catalog DDI manifest (`#1101` §1), dual-signed under
+/// [`SIGNING_DOMAIN_CATALOG_DDI_V4`] via [`catalog_ddi_v4_transcript`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogDdiManifestV4 {
+    pub schema_version: u32,
+    pub publisher: String,
+    pub scope: CatalogScope,
+    pub kind: DdiKind,
+    pub slug: String,
+    pub version: String,
+    pub publisher_key_id: String,
+    pub key_epoch: u32,
+    pub root_digest_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+}
+
+impl CatalogDdiManifestV4 {
+    /// Strictly parse UTF-8 JSON bytes (rejecting duplicate keys and unknown fields) and validate.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        std::str::from_utf8(bytes)
+            .map_err(|_| Error("catalog manifest must be valid UTF-8".into()))?;
+        let manifest: Self = parse(bytes)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Validate all canonical fields and scope/publisher/encryption invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version == IMAGE_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 catalog manifest rejected; schema_version 4 required".into(),
+            ));
+        }
+        require(
+            self.schema_version == CATALOG_DDI_VERSION,
+            "unsupported catalog manifest schema_version (expected 4)",
+        )?;
+        require(
+            valid_publisher_id(&self.publisher),
+            "invalid catalog manifest publisher",
+        )?;
+        if self.scope == CatalogScope::OfficialPublic {
+            require(
+                self.publisher == OFFICIAL_PUBLISHER,
+                "official_public catalog manifest publisher must be 'root'",
+            )?;
+        }
+        require(
+            valid_catalog_slug(&self.slug),
+            "invalid catalog manifest slug",
+        )?;
+        require(
+            valid_catalog_version(&self.version),
+            "invalid catalog manifest version",
+        )?;
+        require(
+            valid_publisher_id(&self.publisher_key_id),
+            "invalid catalog manifest publisher_key_id",
+        )?;
+        require(
+            self.key_epoch >= 1,
+            "catalog manifest key_epoch must be >= 1",
+        )?;
+        unhex::<48>(&self.root_digest_sha384)?;
+        if let Some(ref mode) = self.encryption_mode {
+            let expected = if self.scope == CatalogScope::OfficialPublic {
+                ENCRYPTION_MODE_PUBLIC_UNENCRYPTED
+            } else {
+                ENCRYPTION_MODE_ENCRYPTED
+            };
+            require(
+                mode == expected,
+                "catalog manifest encryption_mode violates scope policy",
+            )?;
+        }
+        if let Some(ref oci_ref) = self.oci_ref {
+            require(
+                !oci_ref.is_empty()
+                    && oci_ref.len() <= 512
+                    && !oci_ref.contains('\0')
+                    && !oci_ref
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace()),
+                "invalid catalog manifest oci_ref",
+            )?;
+        }
+        if let Some(ref vol) = self.volume_id {
+            require(
+                valid_delegation_id(vol),
+                "invalid catalog manifest volume_id",
+            )?;
+        }
+        if let Some(ref tenant) = self.tenant {
+            require(
+                valid_delegation_id(tenant),
+                "invalid catalog manifest tenant",
+            )?;
+        }
+        if let Some(ref desc) = self.description {
+            require(
+                desc.len() <= 1024 && !desc.contains('\0') && !desc.chars().any(char::is_control),
+                "invalid catalog manifest description",
+            )?;
+        }
+        if let Some(ref arch) = self.architecture {
+            require(
+                !arch.is_empty()
+                    && arch.len() <= 64
+                    && arch.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'_' | b'-')
+                    }),
+                "invalid catalog manifest architecture",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Compute the canonical length-prefixed signing transcript bound to exact `manifest_json` bytes.
+    pub fn transcript(&self, manifest_json: &[u8]) -> Result<Vec<u8>> {
+        catalog_ddi_v4_transcript(self, manifest_json)
+    }
+}
+
+/// Build the canonical `os.catalog.ddi.v4` signing transcript (`#1101` §1):
+/// `encode_fields(&[b"os.catalog.ddi.v4", b"4", publisher, scope, kind, slug, version, publisher_key_id, &key_epoch.to_be_bytes(), root_digest_sha384, &Sha384::digest(manifest_json)])`.
+///
+/// `root_digest_sha384` is encoded as its 96-byte lowercase ASCII hex string; the final element
+/// is the raw 48-byte SHA-384 digest of the exact `manifest_json` UTF-8 bytes.
+pub fn catalog_ddi_v4_transcript(
+    manifest: &CatalogDdiManifestV4,
+    manifest_json: &[u8],
+) -> Result<Vec<u8>> {
+    manifest.validate()?;
+    require(manifest_json.len() <= MANIFEST_MAX, "manifest too large")?;
+    let manifest_sha384 = Sha384::digest(manifest_json);
+    let key_epoch_be = manifest.key_epoch.to_be_bytes();
+    Ok(pqc_common::encode_fields(&[
+        SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        b"4",
+        manifest.publisher.as_bytes(),
+        manifest.scope.as_str().as_bytes(),
+        manifest.kind.as_str().as_bytes(),
+        manifest.slug.as_bytes(),
+        manifest.version.as_bytes(),
+        manifest.publisher_key_id.as_bytes(),
+        &key_epoch_be,
+        manifest.root_digest_sha384.as_bytes(),
+        manifest_sha384.as_slice(),
+    ]))
+}
+
+/// Strictly parse `manifest_json` as [`CatalogDdiManifestV4`] and verify BOTH `ML-DSA-87` and
+/// `SLH-DSA-SHA2-256s` signatures against explicit authoritative public keys (`mldsa_pk`, `slh_pk`)
+/// over [`catalog_ddi_v4_transcript`].
+pub fn verify_catalog_ddi_v4(
+    manifest_json: &[u8],
+    signature: &DualSignatureV4,
+    mldsa_pk: &[u8],
+    slh_pk: &[u8],
+) -> Result<(CatalogDdiManifestV4, String, String)> {
+    let manifest = CatalogDdiManifestV4::parse(manifest_json)?;
+    let transcript = catalog_ddi_v4_transcript(&manifest, manifest_json)?;
+    let (dsa_kid, slh_kid) = signature.verify_with_raw_keys(
+        SIGNING_DOMAIN_CATALOG_DDI_V4,
+        &transcript,
+        mldsa_pk,
+        slh_pk,
+    )?;
+    Ok((manifest, dsa_kid, slh_kid))
+}
+
+/// Verify an `official_public` [`CatalogDdiManifestV4`] end-to-end against a pinned [`Trust`]
+/// anchor and an accompanying [`SignedColdRootDelegationV4`] at Unix timestamp `now`.
+pub fn verify_official_catalog_ddi_v4(
+    manifest_json: &[u8],
+    signature: &DualSignatureV4,
+    delegation: &SignedColdRootDelegationV4,
+    trust: &Trust,
+    now: u64,
+) -> Result<(CatalogDdiManifestV4, String, String)> {
+    let (mldsa_pk, slh_pk) = delegation.verify_cold_root_delegation_v4(trust, now)?;
+    let manifest = CatalogDdiManifestV4::parse(manifest_json)?;
+    require(
+        manifest.scope == CatalogScope::OfficialPublic,
+        "cold-root delegation is strictly restricted to official_public scope",
+    )?;
+    require(
+        manifest.publisher == OFFICIAL_PUBLISHER,
+        "cold-root delegation is strictly restricted to publisher 'root'",
+    )?;
+    require(
+        manifest.publisher_key_id == delegation.delegation.publisher_key_id,
+        "catalog manifest publisher_key_id does not match delegation",
+    )?;
+    require(
+        manifest.key_epoch == delegation.delegation.key_epoch,
+        "catalog manifest key_epoch does not match delegation",
+    )?;
+    let transcript = catalog_ddi_v4_transcript(&manifest, manifest_json)?;
+    let (dsa_kid, slh_kid) = signature.verify_with_raw_keys(
+        SIGNING_DOMAIN_CATALOG_DDI_V4,
+        &transcript,
+        &mldsa_pk,
+        &slh_pk,
+    )?;
+    Ok((manifest, dsa_kid, slh_kid))
+}
+
+/// Offline cold-root delegation payload (`#1101` §2), strictly restricted to `official_public`
+/// publishing by `root` and dual-signed by `root_mldsa_keys` AND `root_slh_keys` under
+/// [`SIGNING_DOMAIN_DELEGATION_V4`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ColdRootDelegationV4 {
+    pub version: u32,
+    pub delegation_id: String,
+    pub scope: String,
+    pub publisher: String,
+    pub publisher_key_id: String,
+    pub key_epoch: u32,
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    pub slh_dsa_sha2_256s_pk_b64: String,
+    pub slh_kid_hex: String,
+    pub not_before: u64,
+    pub expires_at: u64,
+    pub revocation_seq: u64,
+}
+
+impl ColdRootDelegationV4 {
+    /// Validate policy invariants, canonical base64url public keys, and derived SHA-384 KIDs,
+    /// returning `(raw_mldsa_pk_2592, raw_slh_pk_64)`.
+    pub fn validate_and_decode_keys(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.version == TRUST_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 delegation rejected; version 4 required".into(),
+            ));
+        }
+        require(
+            self.version == DELEGATION_VERSION,
+            "unsupported delegation version (expected 4)",
+        )?;
+        require(
+            valid_delegation_id(&self.delegation_id),
+            "invalid delegation_id",
+        )?;
+        require(
+            self.scope == CatalogScope::OfficialPublic.as_str(),
+            "delegation scope must be official_public",
+        )?;
+        require(
+            self.publisher == OFFICIAL_PUBLISHER,
+            "delegation publisher must be root",
+        )?;
+        require(
+            valid_publisher_id(&self.publisher_key_id),
+            "invalid delegation publisher_key_id",
+        )?;
+        require(self.key_epoch >= 1, "delegation key_epoch must be >= 1")?;
+        require(
+            self.not_before < self.expires_at,
+            "delegation not_before must be strictly less than expires_at",
+        )?;
+        self.decode_and_verify_keys()
+    }
+
+    fn decode_and_verify_keys(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        unhex::<48>(&self.dsa_kid_hex)?;
+        unhex::<48>(&self.slh_kid_hex)?;
+        let mldsa_pk = b64url_decode_exact(&self.ml_dsa_87_pk_b64, ML_DSA_87_PUBLIC_KEY_LEN)?;
+        let slh_pk =
+            b64url_decode_exact(&self.slh_dsa_sha2_256s_pk_b64, SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN)?;
+        require(
+            key_id_hex(ALG_ML_DSA_87, &mldsa_pk) == self.dsa_kid_hex,
+            "delegation dsa_kid_hex does not match ml_dsa_87_pk_b64",
+        )?;
+        require(
+            key_id_hex(ALG_SLH_DSA_SHA2_256S, &slh_pk) == self.slh_kid_hex,
+            "delegation slh_kid_hex does not match slh_dsa_sha2_256s_pk_b64",
+        )?;
+        Ok((mldsa_pk, slh_pk))
+    }
+
+    /// Validate all structural, policy, and derived-KID invariants of this delegation.
+    pub fn validate(&self) -> Result<()> {
+        let _ = self.validate_and_decode_keys()?;
+        Ok(())
+    }
+
+    /// Compute the canonical [`delegation_v4_transcript`] bytes for this delegation.
+    pub fn transcript(&self) -> Result<Vec<u8>> {
+        delegation_v4_transcript(self)
+    }
+}
+
+/// Build the canonical `os.delegation.v4` signing transcript (`#1101` §2):
+/// `encode_fields(&[b"os.delegation.v4", b"4", delegation_id, scope, publisher, publisher_key_id, &key_epoch.to_be_bytes(), dsa_kid_hex, slh_kid_hex, &not_before.to_be_bytes(), &expires_at.to_be_bytes(), &revocation_seq.to_be_bytes(), &ml_dsa_87_pk, &slh_dsa_pk])`.
+///
+/// Decodes and checks exact key byte lengths (`2592 B` ML-DSA-87, `64 B` SLH-DSA-SHA2-256s) and
+/// KID parity (`key_id_hex`).
+pub fn delegation_v4_transcript(delegation: &ColdRootDelegationV4) -> Result<Vec<u8>> {
+    let (mldsa_pk, slh_pk) = delegation.decode_and_verify_keys()?;
+    let key_epoch_be = delegation.key_epoch.to_be_bytes();
+    let not_before_be = delegation.not_before.to_be_bytes();
+    let expires_at_be = delegation.expires_at.to_be_bytes();
+    let revocation_seq_be = delegation.revocation_seq.to_be_bytes();
+    Ok(pqc_common::encode_fields(&[
+        SIGNING_DOMAIN_DELEGATION_V4.as_bytes(),
+        b"4",
+        delegation.delegation_id.as_bytes(),
+        delegation.scope.as_bytes(),
+        delegation.publisher.as_bytes(),
+        delegation.publisher_key_id.as_bytes(),
+        &key_epoch_be,
+        delegation.dsa_kid_hex.as_bytes(),
+        delegation.slh_kid_hex.as_bytes(),
+        &not_before_be,
+        &expires_at_be,
+        &revocation_seq_be,
+        &mldsa_pk,
+        &slh_pk,
+    ]))
+}
+
+/// Signed offline cold-root delegation bundle (`#1101` §2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedColdRootDelegationV4 {
+    pub delegation: ColdRootDelegationV4,
+    pub signature: DualSignatureV4,
+}
+
+impl SignedColdRootDelegationV4 {
+    /// Strictly parse a JSON [`SignedColdRootDelegationV4`] (rejecting duplicate keys and unknown fields).
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        parse(bytes)
+    }
+
+    /// Verify this cold-root delegation against pinned `trust` at Unix timestamp `now` (seconds).
+    ///
+    /// Enforces:
+    /// - `version == 4`, `scope == "official_public"`, `publisher == "root"`, `key_epoch >= 1`
+    /// - `not_before < expires_at`, `now >= not_before`, `now < expires_at`
+    /// - `revocation_seq >= trust.min_delegation_revocation_seq`
+    /// - `delegation_id` not in `trust.revoked_delegations`
+    /// - neither `dsa_kid_hex` nor `slh_kid_hex` in `trust.revoked`
+    /// - canonical base64url decoded key lengths and derived SHA-384 KID parity
+    /// - valid dual cold-root signatures (`trust.root_mldsa_keys` AND `trust.root_slh_keys`,
+    ///   neither revoked) over [`delegation_v4_transcript`] with `ctx = b"os.delegation.v4"`.
+    ///
+    /// Returns the verified delegate raw public keys `(ml_dsa_87_pk, slh_dsa_sha2_256s_pk)`.
+    pub fn verify_cold_root_delegation_v4(
+        &self,
+        trust: &Trust,
+        now: u64,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        trust.validate()?;
+        let (mldsa_pk, slh_pk) = self.delegation.validate_and_decode_keys()?;
+        require(
+            now >= self.delegation.not_before,
+            "delegation is not yet valid",
+        )?;
+        require(now < self.delegation.expires_at, "delegation has expired")?;
+        require(
+            self.delegation.revocation_seq >= trust.min_delegation_revocation_seq,
+            "delegation revocation_seq is below trust min_delegation_revocation_seq floor",
+        )?;
+        require(
+            !trust
+                .revoked_delegations
+                .contains(&self.delegation.delegation_id),
+            "delegation has been revoked",
+        )?;
+        require(
+            !trust.revoked.contains(&self.delegation.dsa_kid_hex),
+            "delegation ML-DSA-87 key is revoked",
+        )?;
+        require(
+            !trust.revoked.contains(&self.delegation.slh_kid_hex),
+            "delegation SLH-DSA-SHA2-256s key is revoked",
+        )?;
+        self.signature
+            .validate_structure(SIGNING_DOMAIN_DELEGATION_V4)?;
+        let transcript = delegation_v4_transcript(&self.delegation)?;
+        verify_detached_against_map(
+            SIGNING_DOMAIN_DELEGATION_V4,
+            &transcript,
+            &self.signature.mldsa,
+            &trust.root_mldsa_keys,
+            &trust.revoked,
+            ALG_ML_DSA_87,
+        )?;
+        verify_detached_against_map(
+            SIGNING_DOMAIN_DELEGATION_V4,
+            &transcript,
+            &self.signature.slh,
+            &trust.root_slh_keys,
+            &trust.revoked,
+            ALG_SLH_DSA_SHA2_256S,
+        )?;
+        Ok((mldsa_pk, slh_pk))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TrustKeyEntry {
@@ -1005,7 +1965,15 @@ pub struct Trust {
     pub root_mldsa_keys: BTreeMap<String, TrustKeyEntry>,
     pub root_slh_keys: BTreeMap<String, TrustKeyEntry>,
     pub release_keys: BTreeMap<String, TrustKeyEntry>,
+    #[serde(default)]
+    pub release_slh_keys: BTreeMap<String, TrustKeyEntry>,
     pub revoked: BTreeSet<String>,
+    #[serde(default)]
+    pub min_delegation_revocation_seq: u64,
+    #[serde(default)]
+    pub revoked_delegations: BTreeSet<String>,
+    #[serde(default)]
+    pub delegations: Vec<SignedColdRootDelegationV4>,
 }
 
 impl Default for Trust {
@@ -1018,7 +1986,11 @@ impl Default for Trust {
             root_mldsa_keys: BTreeMap::new(),
             root_slh_keys: BTreeMap::new(),
             release_keys: BTreeMap::new(),
+            release_slh_keys: BTreeMap::new(),
             revoked: BTreeSet::new(),
+            min_delegation_revocation_seq: 0,
+            revoked_delegations: BTreeSet::new(),
+            delegations: Vec::new(),
         }
     }
 }
@@ -1031,6 +2003,10 @@ pub struct TrustRotation {
     pub epoch: u64,
     pub previous_trust_sha384: String,
     pub trust_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_delegation_revocation_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_delegations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1049,6 +2025,35 @@ pub struct RotationSignatures {
 pub struct TrustRotationRecord {
     pub payload_b64: String,
     pub signature: RotationSignatures,
+}
+
+fn validate_rotation_delegation_fields(rotation: &TrustRotation, next_trust: &Trust) -> Result<()> {
+    require(
+        rotation.revoked_delegations.len() <= MAX_REVOKED_DELEGATIONS,
+        "too many revoked delegations in rotation payload",
+    )?;
+    let mut seen = BTreeSet::new();
+    for id in &rotation.revoked_delegations {
+        require(
+            valid_delegation_id(id),
+            "invalid revoked delegation_id in rotation payload",
+        )?;
+        require(
+            seen.insert(id.as_str()),
+            "duplicate revoked delegation_id in rotation payload",
+        )?;
+        require(
+            next_trust.revoked_delegations.contains(id),
+            "rotation revoked_delegations entry missing from next trust bundle",
+        )?;
+    }
+    if let Some(rot_min) = rotation.min_delegation_revocation_seq {
+        require(
+            rot_min == next_trust.min_delegation_revocation_seq,
+            "rotation min_delegation_revocation_seq mismatch with next trust bundle",
+        )?;
+    }
+    Ok(())
 }
 
 impl TrustRotationRecord {
@@ -1095,6 +2100,7 @@ impl TrustRotationRecord {
             next_trust.epoch == rotation.epoch,
             "next trust epoch mismatch",
         )?;
+        validate_rotation_delegation_fields(&rotation, &next_trust)?;
         Ok((raw_payload, rotation, next_raw))
     }
 }
@@ -1133,6 +2139,11 @@ fn verify_detached_against_map(
     revoked: &BTreeSet<String>,
     required_alg: &str,
 ) -> Result<String> {
+    if sig.format == "os.signature" && sig.version == SIGNATURE_VERSION_V3 {
+        return Err(Error(
+            "legacy v3 signature rejected; v4 dual signature required".into(),
+        ));
+    }
     require(
         sig.format == "os.signature" && sig.version == SIGNATURE_VERSION,
         "unsupported signature format/version",
@@ -1178,6 +2189,11 @@ impl Trust {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.format == "os.trust" && self.version == TRUST_VERSION_V3 {
+            return Err(Error(
+                "legacy v3 trust bundle rejected; v4 trust bundle required".into(),
+            ));
+        }
         require(
             self.format == "os.trust" && self.version == TRUST_VERSION,
             "unsupported trust format/version",
@@ -1194,8 +2210,37 @@ impl Trust {
             SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
         )?;
         validate_key_map(&self.release_keys, ALG_ML_DSA_87, ML_DSA_87_PUBLIC_KEY_LEN)?;
+        validate_key_map(
+            &self.release_slh_keys,
+            ALG_SLH_DSA_SHA2_256S,
+            SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+        )?;
         for revoked_id in &self.revoked {
             unhex::<48>(revoked_id)?;
+        }
+        require(
+            self.revoked_delegations.len() <= MAX_REVOKED_DELEGATIONS,
+            "too many revoked delegations",
+        )?;
+        for revoked_del in &self.revoked_delegations {
+            require(
+                valid_delegation_id(revoked_del),
+                "invalid revoked delegation_id",
+            )?;
+        }
+        require(
+            self.delegations.len() <= MAX_TRUST_DELEGATIONS,
+            "too many embedded trust delegations",
+        )?;
+        let mut seen_delegations = BTreeSet::new();
+        for del in &self.delegations {
+            del.delegation.validate()?;
+            del.signature
+                .validate_structure(SIGNING_DOMAIN_DELEGATION_V4)?;
+            require(
+                seen_delegations.insert(del.delegation.delegation_id.as_str()),
+                "duplicate delegation_id in trust bundle",
+            )?;
         }
         Ok(())
     }
@@ -1204,6 +2249,13 @@ impl Trust {
     pub fn add_release_key(&mut self, pk: &[u8]) -> Result<String> {
         let (id, entry) = TrustKeyEntry::new(ALG_ML_DSA_87, pk)?;
         self.release_keys.insert(id.clone(), entry);
+        Ok(id)
+    }
+
+    /// Insert a release SLH-DSA-SHA2-256s public key into `release_slh_keys` and return its 96-hex key ID.
+    pub fn add_release_slh_key(&mut self, pk: &[u8]) -> Result<String> {
+        let (id, entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, pk)?;
+        self.release_slh_keys.insert(id.clone(), entry);
         Ok(id)
     }
 
@@ -1219,6 +2271,15 @@ impl Trust {
         let (id, entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, pk)?;
         self.root_slh_keys.insert(id.clone(), entry);
         Ok(id)
+    }
+
+    /// Verify a [`SignedColdRootDelegationV4`] against this pinned trust anchor at Unix time `now`.
+    pub fn verify_delegation(
+        &self,
+        delegation: &SignedColdRootDelegationV4,
+        now: u64,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        delegation.verify_cold_root_delegation_v4(self, now)
     }
 
     /// Enforce the signed `min_release_seq` floor against `release`.
@@ -1247,31 +2308,148 @@ impl Trust {
         Ok(())
     }
 
-    /// Verify a detached ML-DSA-87 (`os.signature` v3) signature under a single-signature v3 domain
-    /// (`os.release.v3`, `os.image.v3`, `os.oci.artifact.v3`, or `os.kernel.v3`) against
-    /// non-revoked `release_keys`.
-    pub fn verify(&self, domain: &str, bytes: &[u8], detached: &[u8]) -> Result<String> {
+    /// Verify a mandatory dual [`DualSignatureV4`] (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) under a v4
+    /// artifact domain (`os.release.v4`, `os.image.v4`, `os.oci.artifact.v4`, or `os.kernel.v4`)
+    /// against active non-revoked `(release_keys, release_slh_keys)`.
+    ///
+    /// Legacy single-signature v3 payloads and v3 domains are strictly rejected.
+    /// To also allow verification against embedded time-bounded [`ColdRootDelegationV4`] entries,
+    /// call [`Self::verify_dual_at`] with the current Unix timestamp `now`.
+    pub fn verify_dual(
+        &self,
+        domain: &str,
+        bytes: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<(String, String)> {
+        self.verify_dual_inner(domain, bytes, signature_bytes, None)
+    }
+
+    /// Verify a mandatory dual [`DualSignatureV4`] under a v4 signing domain:
+    /// 1. For the 4 v4 release/artifact domains (`os.release.v4`, `os.image.v4`,
+    ///    `os.oci.artifact.v4`, `os.kernel.v4`), accepts **ONLY** active non-revoked
+    ///    `(release_keys, release_slh_keys)`. Embedded `official_public`
+    ///    [`ColdRootDelegationV4`] entries are **never** accepted for unscoped release, image,
+    ///    kernel, or OCI bytes (Phase 3 R2 H1).
+    /// 2. For [`SIGNING_DOMAIN_CATALOG_DDI_V4`] (`os.catalog.ddi.v4`), accepts **ONLY** a single
+    ///    embedded [`SignedColdRootDelegationV4`] in `self.delegations` that verifies at Unix
+    ///    timestamp `now` (`official_public`, `root`, non-expired, non-revoked, above
+    ///    `min_delegation_revocation_seq`, valid dual cold-root signatures) over `bytes` parsed as
+    ///    a scope-bearing [`CatalogDdiManifestV4`] whose `scope`, `publisher`,
+    ///    `publisher_key_id`, and `key_epoch` match the delegation (via
+    ///    [`verify_official_catalog_ddi_v4`]).
+    ///
+    /// Never mixes an ML-DSA-87 key from one source with an SLH-DSA-SHA2-256s key from another.
+    pub fn verify_dual_at(
+        &self,
+        domain: &str,
+        bytes: &[u8],
+        signature_bytes: &[u8],
+        now: u64,
+    ) -> Result<(String, String)> {
+        self.verify_dual_inner(domain, bytes, signature_bytes, Some(now))
+    }
+
+    fn verify_dual_inner(
+        &self,
+        domain: &str,
+        bytes: &[u8],
+        signature_bytes: &[u8],
+        now: Option<u64>,
+    ) -> Result<(String, String)> {
         self.validate()?;
+        if is_legacy_v3_artifact_domain(domain) {
+            return Err(Error(
+                "legacy v3 single-signature domain rejected; dual-signed v4 domain required".into(),
+            ));
+        }
+        let is_catalog_ddi = domain == SIGNING_DOMAIN_CATALOG_DDI_V4;
         require(
-            matches!(
-                domain,
-                SIGNING_DOMAIN_RELEASE_V3
-                    | SIGNING_DOMAIN_IMAGE_V3
-                    | SIGNING_DOMAIN_OCI_ARTIFACT_V3
-                    | SIGNING_DOMAIN_KERNEL_V3
-            ),
-            "unknown or disallowed single-signature domain",
+            is_v4_artifact_domain(domain) || is_catalog_ddi,
+            "unknown or disallowed v4 artifact signing domain",
         )?;
         require(bytes.len() <= MANIFEST_MAX, "manifest too large")?;
-        let signature: Detached = parse(detached)?;
-        verify_detached_against_map(
-            domain,
-            bytes,
-            &signature,
-            &self.release_keys,
-            &self.revoked,
-            ALG_ML_DSA_87,
-        )
+        let signature = DualSignatureV4::parse(signature_bytes)?;
+        signature.validate_structure(domain)?;
+        require(
+            !self.revoked.contains(&signature.mldsa.key),
+            "publisher ML-DSA-87 key revoked",
+        )?;
+        require(
+            !self.revoked.contains(&signature.slh.key),
+            "publisher SLH-DSA-SHA2-256s key revoked",
+        )?;
+
+        if is_catalog_ddi {
+            let Some(ts) = now else {
+                return Err(Error(
+                    "os.catalog.ddi.v4 delegation verification requires explicit timestamp (use verify_dual_at)"
+                        .into(),
+                ));
+            };
+            // Parse and validate the scope-bearing `CatalogDdiManifestV4` before checking
+            // delegations so arbitrary unscoped bytes can never verify under `os.catalog.ddi.v4`.
+            let _ = CatalogDdiManifestV4::parse(bytes)?;
+            let mut last_err: Option<Error> = None;
+            for del in &self.delegations {
+                if del.delegation.dsa_kid_hex == signature.mldsa.key
+                    && del.delegation.slh_kid_hex == signature.slh.key
+                {
+                    match verify_official_catalog_ddi_v4(bytes, &signature, del, self, ts) {
+                        Ok((_manifest, dsa_kid, slh_kid)) => return Ok((dsa_kid, slh_kid)),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            return Err(Error(
+                "untrusted official_public catalog delegation key pair".into(),
+            ));
+        }
+
+        if self.release_keys.contains_key(&signature.mldsa.key)
+            && self.release_slh_keys.contains_key(&signature.slh.key)
+        {
+            let mldsa_kid = verify_detached_against_map(
+                domain,
+                bytes,
+                &signature.mldsa,
+                &self.release_keys,
+                &self.revoked,
+                ALG_ML_DSA_87,
+            )?;
+            let slh_kid = verify_detached_against_map(
+                domain,
+                bytes,
+                &signature.slh,
+                &self.release_slh_keys,
+                &self.revoked,
+                ALG_SLH_DSA_SHA2_256S,
+            )?;
+            return Ok((mldsa_kid, slh_kid));
+        }
+
+        if self.delegations.iter().any(|del| {
+            del.delegation.dsa_kid_hex == signature.mldsa.key
+                || del.delegation.slh_kid_hex == signature.slh.key
+        }) {
+            return Err(Error(
+                "official_public cold-root delegations are strictly restricted to os.catalog.ddi.v4 manifests"
+                    .into(),
+            ));
+        }
+
+        Err(Error("untrusted publisher key pair".into()))
+    }
+
+    /// Verify a mandatory dual [`DualSignatureV4`] under a v4 artifact domain against active
+    /// non-revoked `(release_keys, release_slh_keys)`, returning the verified `ML-DSA-87` key ID.
+    ///
+    /// Legacy single-signature v3 payloads and v3 domains are strictly rejected.
+    pub fn verify(&self, domain: &str, bytes: &[u8], detached: &[u8]) -> Result<String> {
+        let (mldsa_kid, _slh_kid) = self.verify_dual(domain, bytes, detached)?;
+        Ok(mldsa_kid)
     }
 
     /// Verify a dual-signed `os.trust.rotation` v3 + `os.rotation-signatures` v3 transition
@@ -1279,7 +2457,9 @@ impl Trust {
     ///
     /// Requires BOTH a valid non-revoked `root_mldsa_keys` ML-DSA-87 signature AND a valid
     /// non-revoked `root_slh_keys` SLH-DSA-SHA2-256s signature over `raw_rotation_bytes` under
-    /// `SIGNING_DOMAIN_TRUST_ROTATION_V3`.
+    /// `SIGNING_DOMAIN_TRUST_ROTATION_V3`, and enforces monotonic non-decreasing `min_release_seq`,
+    /// monotonic non-decreasing `min_delegation_revocation_seq`, superset `revoked`, and superset
+    /// `revoked_delegations`.
     pub fn verify_rotation(
         raw_current_trust_bytes: &[u8],
         raw_rotation_bytes: &[u8],
@@ -1345,6 +2525,17 @@ impl Trust {
             current.revoked.is_subset(&next_trust.revoked),
             "next trust dropped revoked keys",
         )?;
+        require(
+            next_trust.min_delegation_revocation_seq >= current.min_delegation_revocation_seq,
+            "next trust min_delegation_revocation_seq rollback rejected",
+        )?;
+        require(
+            current
+                .revoked_delegations
+                .is_subset(&next_trust.revoked_delegations),
+            "next trust dropped revoked delegations",
+        )?;
+        validate_rotation_delegation_fields(&rotation, &next_trust)?;
         Ok((next_raw_bytes, next_trust))
     }
 }

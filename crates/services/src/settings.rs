@@ -3,9 +3,10 @@
 use abi::auth_v2::RemoteScope;
 use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_ONESHOT_PATH,
-    BlsEntry, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, CryptMappingStatus, CrypttabEntry, FSTAB_PATH,
-    FstabEntry, LoaderTimeout, PROC_CMDLINE_PATH, parse_bls_entry, parse_crypttab, parse_fstab,
-    parse_loader_conf, sort_bls_entries, valid_bls_entry_id,
+    BlsEntry, BlsEntrySource, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, CryptMappingStatus,
+    CrypttabEntry, FSTAB_PATH, FstabEntry, LoaderTimeout, PROC_CMDLINE_PATH,
+    format_qualified_bls_id, parse_bls_entry, parse_crypttab, parse_fstab, parse_loader_conf,
+    sort_bls_entries, valid_bls_entry_id,
 };
 use os_gui_proto::{
     AccountPortalOutcome, CloudAccountSummary, DesktopPortalOutcome, LocalIdentitySummary,
@@ -91,15 +92,24 @@ pub fn read_boot_summary_at(root: &Path) -> BootSummary {
             }
             if let Ok(text) = fs::read_to_string(item.path())
                 && let Ok(entry) = parse_bls_entry(&name, &text)
+                && let Ok(qualified) = entry.with_source(BlsEntrySource::Local)
             {
-                entries.push(entry);
+                entries.push(qualified);
             }
         }
     }
     sort_bls_entries(&mut entries);
     let active_entry = fs::read_to_string(under(ACTIVE_BOOT_ENTRY_PATH))
         .ok()
-        .and_then(|s| serde_json::from_str::<ActiveBootEntry>(&s).ok());
+        .and_then(|s| serde_json::from_str::<ActiveBootEntry>(&s).ok())
+        .map(|mut a| {
+            if a.qualified_id.is_empty()
+                && let Ok(qid) = format_qualified_bls_id(&a.source, &a.entry_id)
+            {
+                a.qualified_id = qid;
+            }
+            a
+        });
     let cmdline = fs::read_to_string(under(PROC_CMDLINE_PATH))
         .ok()
         .map(|s| s.trim().to_string())
@@ -224,6 +234,7 @@ pub fn save_settings_file_atomic(path: &Path, settings: &DesktopSettingsFile) ->
 pub enum SettingsSection {
     Accounts,
     Iam,
+    Catalog,
     System,
     Appearance,
 }
@@ -232,6 +243,7 @@ impl SettingsSection {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "iam" | "governance" | "cloud-iam" => Self::Iam,
+            "catalog" | "images" | "ddi" => Self::Catalog,
             "system" | "users" | "local" => Self::System,
             "appearance" | "dock" | "display" => Self::Appearance,
             _ => Self::Accounts,
@@ -242,6 +254,7 @@ impl SettingsSection {
         match self {
             Self::Accounts => "accounts",
             Self::Iam => "iam",
+            Self::Catalog => "catalog",
             Self::System => "system",
             Self::Appearance => "appearance",
         }
@@ -279,6 +292,8 @@ pub enum SettingsUiMsg {
         namespace_slug: String,
         slug: String,
         backing: abi::sysroot::SysrootBacking,
+        #[serde(default)]
+        catalog_id: Option<String>,
         #[serde(default)]
         image_ref: Option<String>,
         #[serde(default)]
@@ -344,6 +359,57 @@ pub enum SettingsUiMsg {
     },
     SetBootTimeout {
         timeout: String,
+    },
+    AddBootEntry {
+        entry_id: String,
+        title: String,
+        #[serde(default)]
+        version: Option<String>,
+        options: String,
+        #[serde(default)]
+        linux: Option<String>,
+        #[serde(default)]
+        initrd: Option<String>,
+        #[serde(default)]
+        sort_key: Option<String>,
+        #[serde(default)]
+        set_default: bool,
+    },
+    VerifyCatalog {
+        req_id: u32,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        org: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_scope_org: Option<String>,
+        #[serde(default)]
+        include_revoked: bool,
+    },
+    PublishCatalogDdi {
+        org_slug: String,
+        publisher_key_id: String,
+        scope: String,
+        kind: String,
+        slug: String,
+        version: String,
+        root_digest_sha384: String,
+        #[serde(default)]
+        tenant: Option<String>,
+        #[serde(default)]
+        volume_id: Option<String>,
+        #[serde(default)]
+        oci_ref: Option<String>,
+        #[serde(default)]
+        delegation_id: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        architecture: Option<String>,
+        #[serde(default)]
+        size_bytes: Option<u64>,
     },
     CreateSaKey {
         org_slug: String,
@@ -1181,6 +1247,8 @@ mod tests {
         );
         let active = ActiveBootEntry {
             entry_id: "os-local.conf".into(),
+            source: BlsEntrySource::Local,
+            qualified_id: "local:os-local.conf".into(),
             title: "Local OS".into(),
             version: "2.0.0".into(),
             linux: "/boot/vmlinuz-os-wasm".into(),
@@ -1220,7 +1288,15 @@ mod tests {
         assert_eq!(summary.loader_timeout, "menu-force");
         assert_eq!(summary.oneshot.as_deref(), Some("os-alt.conf"));
         assert_eq!(summary.entries.len(), 2);
+        assert_eq!(summary.entries[0].source, BlsEntrySource::Local);
+        assert!(summary.entries[0].qualified_id.starts_with("local:"));
         assert_eq!(summary.active_entry.as_ref().unwrap().entry_id, "os-local.conf");
+        assert_eq!(
+            summary.active_entry.as_ref().unwrap().qualified_id,
+            "local:os-local.conf"
+        );
+        assert_eq!(SettingsSection::parse("catalog"), SettingsSection::Catalog);
+        assert_eq!(SettingsSection::Catalog.as_str(), "catalog");
         assert!(summary.cmdline.contains("root=cowfs:UUID=u1"));
         assert_eq!(summary.fstab.len(), 2);
         assert_eq!(summary.crypttab.len(), 1);

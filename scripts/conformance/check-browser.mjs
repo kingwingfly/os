@@ -80,12 +80,14 @@ export async function checkWasmAssetSizes({
     const details=oversized.map(file=>`${file.rel}: ${formatBytesAndHeadroom(file.bytes,maxBytes)}`).join('; ');
     assert.fail(`Raw WASM asset(s) exceed ${maxBytes} bytes (25 MiB): ${details} [${summary}]`);
   }
-  // Phase 2 (#133): dual publisher keygen/signing exports stay strictly inside lazy-loaded
+  // Phase 2/3 (#133/#134): dual publisher keygen/signing exports stay strictly inside lazy-loaded
   // `dist/pqc_auth_bg.wasm` (`dist/pqc-auth.js`), never inside `dist/client_kernel.js`.
   try {
     const kernelGlue=await readFile(join(distDir,'client_kernel.js'),'utf8');
     assert(
-      !kernelGlue.includes('wasm_generate_publisher_key') && !kernelGlue.includes('wasm_sign_publisher_dual'),
+      !kernelGlue.includes('wasm_generate_publisher_key')
+        && !kernelGlue.includes('wasm_sign_publisher_dual')
+        && !kernelGlue.includes('wasm_sign_wrapped_publisher_dual'),
       'publisher keygen/SLH-DSA signing export leaked into dist/client_kernel.js',
     );
   } catch(error) {
@@ -128,9 +130,17 @@ async function checkPqcDependencyIsolation() {
     const pkgs=cargoTreePackages(args);
     assert(!pkgs.has(forbidden),`forbidden crate '${forbidden}' found in cargo tree ${args.join(' ')}`);
   }
-  // Note: `os-image` already transitively references `slh-dsa` for verification (signing is DCE'd
-  // by LTO); keep `SLH-DSA-SHA2-256s` publisher keygen/signing strictly in `pqc-auth`
-  // (`dist/pqc_auth_bg.wasm`), completely isolated from `os-client-kernel` normal deps.
+  // Phase 3 (#134): `os-image/signing` MUST stay excluded from `os-client-kernel` wasm32 normal
+  // deps so `client_kernel_bg.wasm` compiles zero signing/keygen code.
+  const imgFeatureTree=run(
+    'cargo',
+    ['tree','--offline','--target','wasm32-unknown-unknown','-p','os-client-kernel','-e','normal,features','-i','os-image'],
+    {cwd:repoRoot},
+  );
+  assert(
+    !imgFeatureTree.includes('feature "signing"') && !imgFeatureTree.includes('os-image feature "default"'),
+    `forbidden os-image signing/default feature enabled in os-client-kernel wasm32 normal deps:\n${imgFeatureTree}`,
+  );
   const pqcAuthPkgs=cargoTreePackages(['--target','wasm32-unknown-unknown','-p','pqc-auth','-e','normal']);
   assert(pqcAuthPkgs.has('slh-dsa'),'expected slh-dsa in pqc-auth wasm32 normal deps for publisher keygen');
   const lockNames=lockfilePackageNames(await readFile(join(repoRoot,'Cargo.lock'),'utf8'));

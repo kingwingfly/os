@@ -657,7 +657,7 @@ test('ImageFs mounts validated private extensions at /opt/private/<name>, enforc
   const dirEntry = path => ({ path, uid: 0, gid: 0, mode: 0o755, node: { type: 'directory' } });
   const validManifest = {
     format: 'os.image',
-    version: 3,
+    version: 4,
     kind: 'sysext',
     name: 'devtools',
     revision: '1',

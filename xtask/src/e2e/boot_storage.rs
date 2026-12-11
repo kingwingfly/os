@@ -29,8 +29,8 @@ use crate::cdp::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use os_image::{
-    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,
-    SIGNING_DOMAIN_RELEASE_V3, Trust, b64url_encode, digest, sign_mldsa87, sign_trust_rotation,
+    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V4, SIGNING_DOMAIN_KERNEL_V4,
+    SIGNING_DOMAIN_RELEASE_V4, Trust, b64url_encode, digest, sign_dual_v4, sign_trust_rotation,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
@@ -132,9 +132,10 @@ fn resolve_dist_dir(ctx: &SuiteContext<'_>) -> Result<PathBuf> {
 }
 
 fn sign_detached(domain: &str, data: &[u8], key_seed: [u8; 32]) -> Result<Vec<u8>> {
-    let det = sign_mldsa87(domain, data, &key_seed)
-        .map_err(|e| fail(format!("sign_mldsa87: {e}")))?;
-    serde_json::to_vec(&det).map_err(|e| fail(format!("serialize detached sig: {e}")))
+    let slh_sk = super::common::derive_release_slh_sk(key_seed);
+    let dual = sign_dual_v4(domain, data, &key_seed, &slh_sk)
+        .map_err(|e| fail(format!("sign_dual_v4: {e}")))?;
+    serde_json::to_vec(&dual).map_err(|e| fail(format!("serialize dual sig: {e}")))
 }
 
 fn link_release_assets(bundle_dir: &Path, base_id: &str, new_id: &str) -> Result<()> {
@@ -191,7 +192,7 @@ fn derive_sequenced_release(
         bundle_dir.join(format!("images/{new_img_id}.json")),
         &new_img_bytes,
     )?;
-    let new_img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &new_img_bytes, key_seed)?;
+    let new_img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V4, &new_img_bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("images/{new_img_id}.sig")),
         &new_img_sig,
@@ -210,7 +211,7 @@ fn derive_sequenced_release(
         kernel_val["initramfs_sha384"] = json!(new_img_id);
         let kernel_bytes = serde_json::to_vec(&kernel_val)
             .map_err(|e| fail(format!("encode derived kernel.json: {e}")))?;
-        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes, key_seed)?;
         if manifest.get("kernel_descriptor_sha384").is_some() {
             manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
         }
@@ -229,7 +230,7 @@ fn derive_sequenced_release(
         init_desc_val["sha384"] = json!(new_img_id);
         let init_desc_bytes = serde_json::to_vec(&init_desc_val)
             .map_err(|e| fail(format!("encode derived initramfs.json: {e}")))?;
-        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &init_desc_bytes, key_seed)?;
         if manifest.get("initramfs_descriptor_sha384").is_some() {
             manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
         }
@@ -266,7 +267,7 @@ fn derive_sequenced_release(
         bundle_dir.join(format!("releases/{new_id}/manifest.json")),
         &bytes,
     )?;
-    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bytes, key_seed)?;
+    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V4, &bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{new_id}/signature.json")),
         &sig,
@@ -334,7 +335,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("images/{bad_img_id}.json")),
         &bad_img_bytes,
     )?;
-    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &bad_img_bytes, key_seed)?;
+    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V4, &bad_img_bytes, key_seed)?;
     fs::write(bundle_dir.join(format!("images/{bad_img_id}.sig")), &img_sig)?;
 
     manifest["name"] = json!("bad-stage1-init");
@@ -350,7 +351,7 @@ fn derive_bad_stage1_init_release(
         kernel_val["initramfs_sha384"] = json!(bad_img_id);
         let kernel_bytes = serde_json::to_vec(&kernel_val)
             .map_err(|e| fail(format!("encode bad kernel.json: {e}")))?;
-        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes, key_seed)?;
         if manifest.get("kernel_descriptor_sha384").is_some() {
             manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
         }
@@ -367,7 +368,7 @@ fn derive_bad_stage1_init_release(
         init_desc_val["sha384"] = json!(bad_img_id);
         let init_desc_bytes = serde_json::to_vec(&init_desc_val)
             .map_err(|e| fail(format!("encode bad initramfs.json: {e}")))?;
-        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &init_desc_bytes, key_seed)?;
         if manifest.get("initramfs_descriptor_sha384").is_some() {
             manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
         }
@@ -404,7 +405,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("releases/{bad_rel_id}/manifest.json")),
         &bad_rel_bytes,
     )?;
-    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bad_rel_bytes, key_seed)?;
+    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V4, &bad_rel_bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{bad_rel_id}/signature.json")),
         &rel_sig,
@@ -1294,35 +1295,52 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     wait_frame_contains(&sframe, "[data-boot-crypt-list]", "/dev/mapper/vault")?;
     wait_frame_contains(&sframe, "[data-boot-crypt-list]", "Unlocked")?;
-    sframe.wait_for(
-        READY,
-        POLL,
-        r#"(() => {
-            const e = document.querySelector('[data-boot-set-default="os-custom.conf"]');
-            if (!e) return false;
-            const r = e.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-        })()"#,
-    )?;
-
-    sframe.click_selector(r#"[data-boot-set-default="os-custom.conf"]"#)?;
+    let click_boot_set_default_settled = |selector: &str| -> Result<()> {
+        let deadline = Instant::now() + READY;
+        let visible_pred = format!(
+            r#"(() => {{
+                const e = document.querySelector({sel});
+                if (!e || !e.isConnected) return false;
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }})()"#,
+            sel = json!(selector)
+        );
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CdpError::Timeout(format!(
+                    "timed out waiting to click settled selector {selector}"
+                )));
+            }
+            sframe.wait_for(remaining, POLL, &visible_pred)?;
+            // Brief settle pause across Settings boot-list re-renders before clicking (`#1179`).
+            thread::sleep(Duration::from_millis(50));
+            match sframe.click_selector(selector) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let transient = msg.contains("empty bounds")
+                        || msg.contains("not found")
+                        || msg.contains("no element")
+                        || msg.contains("missing");
+                    if transient && Instant::now() < deadline {
+                        thread::sleep(POLL);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    };
+    click_boot_set_default_settled(r#"[data-boot-set-default="local:os-custom.conf"]"#)?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], "default os-custom.conf")?;
 
+    click_boot_set_default_settled(r#"[data-boot-set-default="local:os-local.conf"]"#)?;
     sframe.wait_for(
         READY,
         POLL,
-        r#"(() => {
-            const e = document.querySelector('[data-boot-set-default="os-local.conf"]');
-            if (!e) return false;
-            const r = e.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-        })()"#,
-    )?;
-    sframe.click_selector(r#"[data-boot-set-default="os-local.conf"]"#)?;
-    sframe.wait_for(
-        READY,
-        POLL,
-        r#"document.querySelector('[data-boot-set-default="os-local.conf"]') === null && document.querySelector('[data-boot-timeout-apply]')?.disabled === false"#,
+        r#"document.querySelector('[data-boot-set-default="local:os-local.conf"]') === null && document.querySelector('[data-boot-timeout-apply]')?.disabled === false"#,
     )?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], "default os-local.conf")?;
 
@@ -1342,7 +1360,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], conf_line)?;
     }
 
-    sframe.click_selector(r#"[data-boot-set-oneshot="os-custom.conf"]"#)?;
+    sframe.click_selector(r#"[data-boot-set-oneshot="local:os-custom.conf"]"#)?;
     wait_frame_contains(&sframe, "[data-boot-entries-list]", "One-Shot")?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/oneshot"], "os-custom.conf")?;
     sframe.click_selector(r#"[data-boot-set-oneshot=""]"#)?;
@@ -1497,7 +1515,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         READY,
         POLL,
         r#"document.querySelector('[data-active-bls-entry]')?.getAttribute('data-active-bls-entry') === 'os-local.conf'
-           && document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+           && document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
 
     // ArrowDown -> os-alt.conf, ArrowUp -> os-local.conf, ArrowDown -> os-alt.conf.
@@ -1505,20 +1523,20 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'
-           && document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '0'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'
+           && document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '0'"#,
     )?;
     kbd_page.press_key("ArrowUp", "ArrowUp", 38)?;
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
     kbd_page.press_key("ArrowDown", "ArrowDown", 40)?;
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
 
     // `d` sets selected entry as default in /boot/loader/loader.conf.
@@ -1526,7 +1544,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"(document.querySelector('[data-stage0-boot-menu]')?.textContent || '').includes('Default: os-alt.conf')"#,
+        r#"(document.querySelector('[data-stage0-boot-menu]')?.textContent || '').includes('Default: local:os-alt.conf')"#,
     )?;
     let loader_text = kbd_page
         .evaluate_async("window.osStandaloneConsole.readText('/boot/loader/loader.conf')")?;
@@ -1537,17 +1555,12 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("loader.conf missing default os-alt.conf: {loader_text}"),
     )?;
 
-    // Re-select os-alt.conf (refresh resets selection to active), press `e`, edit cmdline, Enter to reboot!
+    // `setSelectedAsDefault` preserves selection on `local:os-alt.conf` via `preferredQualifiedId`
+    // (`console-window.js`), so confirm `local:os-alt.conf` remains selected before pressing `e`!
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
-    )?;
-    kbd_page.press_key("ArrowDown", "ArrowDown", 40)?;
-    kbd_page.wait_for(
-        READY,
-        POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
     kbd_page.press_key("e", "KeyE", 69)?;
     kbd_page.wait_for(
@@ -1571,7 +1584,9 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         .evaluate_async("window.osStandaloneConsole.readText('/proc/cmdline')")?;
     check(
         edited_cmdline.as_str().map(str::trim)
-            == Some("BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw alt_entry=1 stage0_live_edit=42"),
+            == Some(
+                "BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw alt_entry=1 stage0_live_edit=42",
+            ),
         format!("unexpected live-edited /proc/cmdline: {edited_cmdline}"),
     )?;
 
@@ -2065,7 +2080,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
          -> Vec<u8> {
             let mut obj = json!({
                 "format": "os.boot",
-                "version": 3,
+                "version": os_image::RELEASE_VERSION,
                 "default": default_id,
                 "protocol": 2,
                 "schema": 10,

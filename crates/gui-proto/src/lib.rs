@@ -1521,6 +1521,25 @@ mod tests {
                     tenant: None,
                 },
             ),
+            (
+                r#"{"action":"publish_catalog_ddi","org_slug":"acme","publisher_key_id":"pk:acme:main","scope":"org","kind":"rootfs","slug":"app-base","version":"1.0.0","root_digest_sha384":"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","tenant":"org-acme","volume_id":"vol-42","oci_ref":"oci://reg.local/acme/app-base:1.0.0"}"#,
+                AccountPortalAction::PublishCatalogDdi {
+                    org_slug: "acme".into(),
+                    publisher_key_id: "pk:acme:main".into(),
+                    scope: "org".into(),
+                    kind: "rootfs".into(),
+                    slug: "app-base".into(),
+                    version: "1.0.0".into(),
+                    root_digest_sha384: "0".repeat(96),
+                    tenant: Some("org-acme".into()),
+                    volume_id: Some("vol-42".into()),
+                    oci_ref: Some("oci://reg.local/acme/app-base:1.0.0".into()),
+                    delegation_id: None,
+                    description: None,
+                    architecture: None,
+                    size_bytes: None,
+                },
+            ),
         ] {
             let parsed: AccountPortalAction = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, expected);
@@ -1548,6 +1567,42 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            serde_json::from_str::<AccountPortalAction>(
+                r#"{"action":"publish_catalog_ddi","org_slug":"acme","publisher_key_id":"pk:1","scope":"org","kind":"rootfs","slug":"s","version":"1.0","root_digest_sha384":"00","rogue":true}"#
+            )
+            .is_err()
+        );
+        let verify_cat: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"verify_catalog","request_id":9,"scope":"org","kind":"rootfs","org":"acme","target_scope_org":"beta","include_revoked":false,"expected_uid":1000}"#,
+        )
+        .unwrap();
+        assert!(
+            !PortalRequest::Account {
+                action: verify_cat.clone(),
+            }
+            .is_mutating()
+        );
+        assert_eq!(
+            serde_json::from_str::<AccountPortalAction>(&serde_json::to_string(&verify_cat).unwrap())
+                .unwrap(),
+            verify_cat
+        );
+        let verify_cat_no_target: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"verify_catalog","request_id":10,"scope":"org","kind":"rootfs","org":"acme","include_revoked":false}"#,
+        )
+        .unwrap();
+        assert!(
+            !serde_json::to_string(&verify_cat_no_target)
+                .unwrap()
+                .contains("target_scope_org")
+        );
+        assert!(
+            serde_json::from_str::<AccountPortalAction>(
+                r#"{"action":"verify_catalog","request_id":9,"rogue":1}"#
+            )
+            .is_err()
+        );
 
         // CloudApi path & method allowlist checks.
         for m in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
@@ -1563,6 +1618,11 @@ mod tests {
             "/api/cloud/orgs/acme/audit?limit=40",
             "/api/cloud/orgs/acme/audit?range=a..b",
             "/api/cloud/trust/publisher-pins",
+            "/api/cloud/trust/delegations",
+            "/api/cloud/trust/delegations/del-1?bump_min_seq=1",
+            "/api/cloud/catalog?scope=org&kind=rootfs",
+            "/api/cloud/catalog/ddi:acme:base:1.0.0/claim",
+            "/api/cloud/orgs/acme/catalog",
             "/api/volumes/members-keys?volume=vol-1",
             "/api/volumes/vol-1/dek-requests",
             "/api/volumes/vol-1/dek-requests?tenant=org-acme",

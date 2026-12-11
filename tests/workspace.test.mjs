@@ -1968,7 +1968,7 @@ test('private image inode identity uses UTF-8 and NativeMount accepts an explici
     const shaHan = await shaHex(blobBytesHan);
     const manifest = JSON.stringify({
       format: 'os.image',
-      version: 3,
+      version: 4,
       kind: 'sysext',
       name: 'unicode-pkg',
       revision: '1',

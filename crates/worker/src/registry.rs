@@ -13,8 +13,9 @@ use crate::{
 use abi::{Errno, auth_v2::RemoteScope};
 use os_core::sha256::ResumableSha256;
 use os_oci::{
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciAccessEntry, OciDescriptor,
-    OciErrorBody, OciErrorEntry, OciImageIndex, OciImageManifest, OciTagsList, OciTokenResponse,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OS_SIGNATURE_ARTIFACT_TYPE_V3,
+    OS_SIGNATURE_ARTIFACT_TYPE_V4, OciAccessEntry, OciDescriptor, OciErrorBody, OciErrorEntry,
+    OciImageIndex, OciImageManifest, OciTagsList, OciTokenResponse,
     REGISTRY_DEFAULT_MAX_BLOB_BYTES, REGISTRY_MANIFEST_MAX_BYTES, REGISTRY_TAGS_DEFAULT_N,
     REGISTRY_TAGS_MAX_N, REGISTRY_TOKEN_TTL_SECS, parse_sha256_digest, valid_repo_name, valid_tag,
 };
@@ -97,6 +98,78 @@ enum RegErr {
 }
 
 type RResult<T> = std::result::Result<T, RegErr>;
+
+pub(crate) const MAX_V4_SIGNATURE_BLOB_BYTES: usize = 256 * 1024;
+
+/// Enforce v4 dual-signature referrer policy (`#134` Phase 3): reject legacy single-signature v3
+/// referrers (`application/vnd.os.signature.v3+json`) and require v4 signature referrers
+/// (`application/vnd.os.signature.v4+json`) to carry a `subject` and at least one v4 layer.
+fn validate_referrer_artifact_types(
+    eff_artifact_type: Option<&str>,
+    layer_media_types: &[&str],
+    has_subject: bool,
+) -> RResult<bool> {
+    if eff_artifact_type == Some(OS_SIGNATURE_ARTIFACT_TYPE_V3)
+        || layer_media_types.contains(&OS_SIGNATURE_ARTIFACT_TYPE_V3)
+    {
+        return Err(oci_err(
+            400,
+            "MANIFEST_INVALID",
+            "legacy single-signature v3 referrer rejected; mandatory dual ML-DSA-87 + SLH-DSA-SHA2-256s v4 referrer (application/vnd.os.signature.v4+json) required",
+        ));
+    }
+    let has_v4_layer = layer_media_types.contains(&OS_SIGNATURE_ARTIFACT_TYPE_V4);
+    if eff_artifact_type == Some(OS_SIGNATURE_ARTIFACT_TYPE_V4) || has_v4_layer {
+        if eff_artifact_type != Some(OS_SIGNATURE_ARTIFACT_TYPE_V4) {
+            return Err(oci_err(
+                400,
+                "MANIFEST_INVALID",
+                "signature layer requires artifactType application/vnd.os.signature.v4+json",
+            ));
+        }
+        if !has_subject {
+            return Err(oci_err(
+                400,
+                "MANIFEST_INVALID",
+                "v4 signature referrer manifest must specify a subject descriptor",
+            ));
+        }
+        if !has_v4_layer {
+            return Err(oci_err(
+                400,
+                "MANIFEST_INVALID",
+                "v4 signature referrer manifest must include an application/vnd.os.signature.v4+json layer",
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Structurally validate an uploaded `application/vnd.os.signature.v4+json` referrer blob as a
+/// mandatory dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` [`os_image::DualSignatureV4`] scoped to
+/// `os.oci.artifact.v4`.
+fn validate_v4_signature_blob(sig_bytes: &[u8]) -> RResult<()> {
+    if sig_bytes.len() > MAX_V4_SIGNATURE_BLOB_BYTES {
+        return Err(oci_err(
+            400,
+            "MANIFEST_INVALID",
+            "v4 signature referrer blob exceeds maximum size",
+        ));
+    }
+    let parsed = os_image::DualSignatureV4::parse(sig_bytes)
+        .map_err(|e| oci_err(400, "MANIFEST_INVALID", format!("invalid v4 signature blob: {e}")))?;
+    parsed
+        .validate_structure(os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4)
+        .map_err(|e| {
+            oci_err(
+                400,
+                "MANIFEST_INVALID",
+                format!("invalid v4 dual-signature structure: {e}"),
+            )
+        })?;
+    Ok(())
+}
 
 fn io_err(_: worker::Error) -> RegErr {
     RegErr::Oci {
@@ -231,6 +304,14 @@ async fn verify_bearer_live(
     let claims = verify_jwt(env, &tok).map_err(|_| RegErr::Unauthorized {
         scope: scope_hint.clone(),
     })?;
+    // Phase 3 R5 (R4-B1): When a caller sends `X-OS-Tenant` on `/v2/...`, verify it matches the
+    // bearer JWT's sealed tenant (`claims.sub`) and reject empty/cross-tenant spoofing with 403.
+    if let Some(raw_tenant) = header(req, "X-OS-Tenant")? {
+        let asked = raw_tenant.trim();
+        if asked.is_empty() || asked != claims.sub {
+            return Err(RegErr::Denied);
+        }
+    }
     let body = json!({
         "uid": claims.uid,
         "tenant": claims.sub,
@@ -345,6 +426,9 @@ async fn storage_call(
         .map_err(io_err)?;
     if let Some(auth_hdr) = header(req, "Authorization")? {
         headers.set("Authorization", &auth_hdr).map_err(io_err)?;
+    }
+    if let Some(tenant_hdr) = header(req, "X-OS-Tenant")? {
+        headers.set("X-OS-Tenant", &tenant_hdr).map_err(io_err)?;
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
@@ -699,7 +783,16 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
                 ));
             }
         }
-        let asked_tenant = header(req, "X-OS-Tenant")?;
+        let asked_tenant = match header(req, "X-OS-Tenant")? {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    return Err(RegErr::Denied);
+                }
+                Some(t.to_owned())
+            }
+            None => None,
+        };
         let body = json!({
             "username": username,
             "password": password,
@@ -733,10 +826,17 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
         }
     } else if let Some(raw_token) = proc_tok.filter(|s| !s.is_empty()) {
         let headers = Headers::new();
-        for name in ["Cookie", "X-Process-Token", "X-OS-Instance", "X-OS-Tenant"] {
+        for name in ["Cookie", "X-Process-Token", "X-OS-Instance"] {
             if let Some(v) = header(req, name)? {
                 headers.set(name, &v).map_err(io_err)?;
             }
+        }
+        if let Some(raw_tenant) = header(req, "X-OS-Tenant")? {
+            let t = raw_tenant.trim();
+            if t.is_empty() {
+                return Err(RegErr::Denied);
+            }
+            headers.set("X-OS-Tenant", t).map_err(io_err)?;
         }
         headers
             .set("Content-Type", "application/json")
@@ -756,8 +856,10 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
             .fetch_with_request(sub)
             .await
             .map_err(io_err)?;
-        if resp.status_code() != 200 {
-            return Err(RegErr::Unauthorized { scope: None });
+        match resp.status_code() {
+            200 => {}
+            403 => return Err(RegErr::Denied),
+            _ => return Err(RegErr::Unauthorized { scope: None }),
         }
         let g: AuthGrantReply = resp.json().await.map_err(io_err)?;
         let ns = g.ns.clone().ok_or(RegErr::Unauthorized { scope: None })?;
@@ -2167,12 +2269,26 @@ async fn handle_manifest_put(
         .map(|s| s.split(';').next().unwrap_or(&s).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (media_type, artifact_type, subject_hex, annotations_json, refs) =
+    let (media_type, artifact_type, subject_hex, annotations_json, refs, v4_sig_layer_hexes) =
         if obj.contains_key("manifests") {
             let index: OciImageIndex = serde_json::from_value(val)
                 .map_err(|e| oci_err(400, "MANIFEST_INVALID", format!("invalid OCI index: {e}")))?;
             if index.schema_version != 2 {
                 return Err(oci_err(400, "MANIFEST_INVALID", "schemaVersion must be 2"));
+            }
+            if index.artifact_type.as_deref() == Some(OS_SIGNATURE_ARTIFACT_TYPE_V3) {
+                return Err(oci_err(
+                    400,
+                    "MANIFEST_INVALID",
+                    "legacy single-signature v3 referrer index rejected; dual-sig v4 required",
+                ));
+            }
+            if index.artifact_type.as_deref() == Some(OS_SIGNATURE_ARTIFACT_TYPE_V4) {
+                return Err(oci_err(
+                    400,
+                    "MANIFEST_INVALID",
+                    "v4 signature referrer must be an OCI image manifest, not an image index",
+                ));
             }
             let mt = index
                 .media_type
@@ -2200,7 +2316,7 @@ async fn handle_manifest_put(
             };
             let ann = serde_json::to_string(&index.annotations.unwrap_or_default())
                 .unwrap_or_else(|_| "{}".into());
-            (mt, index.artifact_type, subject_hex, ann, refs)
+            (mt, index.artifact_type, subject_hex, ann, refs, Vec::new())
         } else if obj.contains_key("config") && obj.contains_key("layers") {
             let manifest: OciImageManifest = serde_json::from_value(val).map_err(|e| {
                 oci_err(
@@ -2222,10 +2338,23 @@ async fn handle_manifest_put(
                 return Err(oci_err(400, "MANIFEST_INVALID", "invalid config digest"));
             };
             refs.push(("blob".into(), cfg_hex.to_string()));
+            let mut layer_media_types = Vec::with_capacity(manifest.layers.len());
+            let mut v4_sig_hexes = Vec::new();
             for layer in &manifest.layers {
                 let Some(lhex) = parse_sha256_digest(&layer.digest) else {
                     return Err(oci_err(400, "MANIFEST_INVALID", "invalid layer digest"));
                 };
+                layer_media_types.push(layer.media_type.as_str());
+                if layer.media_type == OS_SIGNATURE_ARTIFACT_TYPE_V4 {
+                    if layer.size > MAX_V4_SIGNATURE_BLOB_BYTES as u64 {
+                        return Err(oci_err(
+                            400,
+                            "MANIFEST_INVALID",
+                            "v4 signature referrer layer exceeds maximum size",
+                        ));
+                    }
+                    v4_sig_hexes.push(lhex.to_string());
+                }
                 refs.push(("blob".into(), lhex.to_string()));
             }
             let subject_hex = match &manifest.subject {
@@ -2237,9 +2366,21 @@ async fn handle_manifest_put(
                 None => None,
             };
             let eff_at = manifest.effective_artifact_type().map(str::to_owned);
+            let is_v4_sig = validate_referrer_artifact_types(
+                eff_at.as_deref(),
+                &layer_media_types,
+                subject_hex.is_some(),
+            )?;
             let ann = serde_json::to_string(&manifest.annotations.unwrap_or_default())
                 .unwrap_or_else(|_| "{}".into());
-            (mt, eff_at, subject_hex, ann, refs)
+            (
+                mt,
+                eff_at,
+                subject_hex,
+                ann,
+                refs,
+                if is_v4_sig { v4_sig_hexes } else { Vec::new() },
+            )
         } else {
             return Err(oci_err(
                 400,
@@ -2271,6 +2412,37 @@ async fn handle_manifest_put(
 
     let size = body.len() as u64;
     let bucket = env.bucket("FILES").map_err(io_err)?;
+    for sig_hex in &v4_sig_layer_hexes {
+        let bkey = oci_blob_key_hex(&live.grant.tenant, sig_hex);
+        let obj = bucket
+            .get(&bkey)
+            .execute()
+            .await
+            .map_err(io_err)?
+            .ok_or_else(|| {
+                oci_err(
+                    400,
+                    "MANIFEST_BLOB_UNKNOWN",
+                    "referenced v4 signature blob missing",
+                )
+            })?;
+        if obj.size() > MAX_V4_SIGNATURE_BLOB_BYTES as u64 {
+            return Err(oci_err(
+                400,
+                "MANIFEST_INVALID",
+                "v4 signature referrer blob exceeds maximum size",
+            ));
+        }
+        let sig_body = obj.body().ok_or_else(|| {
+            oci_err(
+                400,
+                "MANIFEST_BLOB_UNKNOWN",
+                "referenced v4 signature blob body unavailable",
+            )
+        })?;
+        let sig_bytes = sig_body.bytes().await.map_err(io_err)?;
+        validate_v4_signature_blob(&sig_bytes)?;
+    }
     let mkey = manifest_key(&live.grant.tenant, &actual_hex);
     bucket
         .put(&mkey, body)
@@ -2435,6 +2607,13 @@ async fn handle_referrers(
         .find(|(k, _)| k == "artifactType")
         .map(|(_, v)| v.into_owned())
         .filter(|s| !s.is_empty());
+    if artifact_type_filter.as_deref() == Some(OS_SIGNATURE_ARTIFACT_TYPE_V3) {
+        return Err(oci_err(
+            400,
+            "UNSUPPORTED",
+            "legacy single-signature v3 referrers are rejected; query application/vnd.os.signature.v4+json",
+        ));
+    }
 
     let reply = storage_call(
         req,
@@ -2457,6 +2636,7 @@ async fn handle_referrers(
     let cursor = rows.last().map(|r| r.digest.clone());
     let manifests: Vec<OciDescriptor> = rows
         .into_iter()
+        .filter(|r| r.artifact_type.as_deref() != Some(OS_SIGNATURE_ARTIFACT_TYPE_V3))
         .map(|r| {
             let annotations: BTreeMap<String, String> =
                 serde_json::from_str(&r.annotations_json).unwrap_or_default();
@@ -2683,6 +2863,8 @@ mod tests {
                 ml_dsa_87_pk_b64: None,
                 caller_keys: Vec::new(),
                 allow_public_unencrypted: false,
+                expected_public_root_sha384: None,
+                public_staging_revision: None,
             },
         };
         assert!(mk(Some("pat")).io_req(true, 1024).is_none());
@@ -2692,5 +2874,108 @@ mod tests {
         assert_eq!(sess.ns, "session.1");
         assert!(sess.write);
         assert_eq!(sess.bytes, 1024);
+    }
+
+    #[test]
+    fn v4_signature_referrer_gate_rejects_v3_and_single_sig() {
+        // Legacy v3 artifactType and layer media type rejected.
+        assert!(
+            validate_referrer_artifact_types(
+                Some(OS_SIGNATURE_ARTIFACT_TYPE_V3),
+                &[OS_SIGNATURE_ARTIFACT_TYPE_V3],
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_referrer_artifact_types(
+                Some(OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                &[OS_SIGNATURE_ARTIFACT_TYPE_V3],
+                true,
+            )
+            .is_err()
+        );
+        // v4 without subject or v4 layer rejected.
+        assert!(
+            validate_referrer_artifact_types(
+                Some(OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                &[OS_SIGNATURE_ARTIFACT_TYPE_V4],
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_referrer_artifact_types(
+                Some(OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                &["application/octet-stream"],
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_referrer_artifact_types(
+                Some("application/vnd.example.other"),
+                &[OS_SIGNATURE_ARTIFACT_TYPE_V4],
+                true,
+            )
+            .is_err()
+        );
+        // Valid v4 referrer manifest passes.
+        assert!(
+            validate_referrer_artifact_types(
+                Some(OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                &[OS_SIGNATURE_ARTIFACT_TYPE_V4],
+                true,
+            )
+            .unwrap()
+        );
+        // Non-signature manifest passes without blob inspection.
+        assert!(
+            !validate_referrer_artifact_types(
+                Some("application/vnd.os.cowfs.snapshot.v1"),
+                &["application/vnd.os.cowfs.pack.v1"],
+                false,
+            )
+            .unwrap()
+        );
+
+        // Single-sig legacy os.signature blob rejected.
+        let legacy_blob = serde_json::to_vec(&json!({
+            "format": "os.signature",
+            "version": 3,
+            "alg": "ml-dsa-87",
+            "key": "aa".repeat(48),
+            "signature": URL_SAFE_NO_PAD.encode(vec![1u8; os_image::ML_DSA_87_SIGNATURE_LEN]),
+        }))
+        .unwrap();
+        assert!(validate_v4_signature_blob(&legacy_blob).is_err());
+
+        // Valid structural DualSignatureV4 over wrong domain rejected; right domain accepted.
+        let mk_dual = |domain: &str| {
+            serde_json::to_vec(&os_image::DualSignatureV4 {
+                version: os_image::SIGNATURE_VERSION,
+                domain: domain.into(),
+                mldsa: os_image::Detached {
+                    format: "os.signature".into(),
+                    version: os_image::SIGNATURE_VERSION,
+                    alg: os_image::ALG_ML_DSA_87.into(),
+                    key: "aa".repeat(48),
+                    signature: URL_SAFE_NO_PAD.encode(vec![2u8; os_image::ML_DSA_87_SIGNATURE_LEN]),
+                },
+                slh: os_image::Detached {
+                    format: "os.signature".into(),
+                    version: os_image::SIGNATURE_VERSION,
+                    alg: os_image::ALG_SLH_DSA_SHA2_256S.into(),
+                    key: "bb".repeat(48),
+                    signature: URL_SAFE_NO_PAD
+                        .encode(vec![3u8; os_image::SLH_DSA_SHA2_256S_SIGNATURE_LEN]),
+                },
+            })
+            .unwrap()
+        };
+        assert!(validate_v4_signature_blob(&mk_dual(os_image::SIGNING_DOMAIN_RELEASE_V4)).is_err());
+        assert!(
+            validate_v4_signature_blob(&mk_dual(os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4)).is_ok()
+        );
     }
 }

@@ -3255,6 +3255,7 @@ async fn boot_oci_actor(
             cowfs_mounts,
             root_cowfs,
             root_volume_uuid,
+            sysroot_pin_ctx: Default::default(),
             dev_fs,
             dev_pts,
             vblk,

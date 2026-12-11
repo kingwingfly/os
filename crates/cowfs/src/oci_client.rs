@@ -8,9 +8,17 @@
 use abi::Errno;
 use os_oci::{
     OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_EMPTY_JSON_BYTES, OCI_EMPTY_JSON_DIGEST,
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OS_SIGNATURE_ARTIFACT_TYPE,
-    OciDescriptor, OciImageIndex, OciImageManifest, OciTagsList, OciTokenResponse,
-    parse_sha256_digest, valid_repo_name,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OS_SIGNATURE_ARTIFACT_TYPE_V3,
+    OS_SIGNATURE_ARTIFACT_TYPE_V4, OciDescriptor, OciImageIndex, OciImageManifest, OciTagsList,
+    OciTokenResponse, parse_sha256_digest, valid_repo_name,
+};
+pub use os_image::{
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, CatalogDdiManifestV4, CatalogScope,
+    ColdRootDelegationV4, DdiKind, Detached, DualSignatureV4, ENCRYPTION_MODE_ENCRYPTED,
+    ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OFFICIAL_PUBLISHER, SIGNING_DOMAIN_CATALOG_DDI_V4,
+    SIGNING_DOMAIN_DELEGATION_V4, SIGNING_DOMAIN_OCI_ARTIFACT_V4, SIGNATURE_VERSION,
+    SignedColdRootDelegationV4, Trust, catalog_ddi_v4_transcript, verify_catalog_ddi_v4,
+    verify_official_catalog_ddi_v4,
 };
 use cowtree::{oci_sha256, oci_sha256_from_hex, oci_sha256_to_hex};
 use std::cell::RefCell;
@@ -1231,9 +1239,10 @@ fn mirror_manifest_recursive<'a, S: OciTransport, D: OciTransport>(
     })
 }
 
-/// Publish a detached ML-DSA-87 signature (`os_image::Detached` v3 JSON bytes signed over
-/// `os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3`) as an OCI 1.1 referrer manifest targeting
-/// `subject_digest`.
+/// Publish a mandatory detached dual signature (`os_image::DualSignatureV4`: `ML-DSA-87` +
+/// `SLH-DSA-SHA2-256s` signed over identical canonical bytes under
+/// `os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4`) as an OCI 1.1 referrer manifest (`v4`) targeting
+/// `subject_digest`. Legacy single-signature v3 payloads are strictly rejected (`EINVAL`).
 pub async fn attach_pqc_signature<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
@@ -1242,15 +1251,11 @@ pub async fn attach_pqc_signature<T: OciTransport>(
     subject_size: u64,
     detached_signature_json: &[u8],
 ) -> Result<(String, Option<String>)> {
-    let parsed: os_image::Detached =
-        os_image::parse(detached_signature_json).map_err(|_| Errno::EINVAL)?;
-    if parsed.format != "os.signature"
-        || parsed.version != os_image::SIGNATURE_VERSION
-        || parsed.alg != os_image::ALG_ML_DSA_87
-        || os_image::unhex::<48>(&parsed.key).is_err()
-    {
-        return Err(Errno::EINVAL);
-    }
+    let parsed = os_image::DualSignatureV4::parse(detached_signature_json)
+        .map_err(|_| Errno::EINVAL)?;
+    parsed
+        .validate_structure(os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4)
+        .map_err(|_| Errno::EINVAL)?;
     if parse_sha256_digest(subject_digest).is_none() {
         return Err(Errno::EINVAL);
     }
@@ -1272,12 +1277,26 @@ pub async fn attach_pqc_signature<T: OciTransport>(
     }
 
     let mut annotations = BTreeMap::new();
-    annotations.insert("org.os.signature.alg".into(), parsed.alg);
-    annotations.insert("org.os.signature.key".into(), parsed.key);
+    annotations.insert("org.os.signature.version".into(), "4".into());
+    annotations.insert(
+        "org.os.signature.domain".into(),
+        os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4.into(),
+    );
+    annotations.insert(
+        "org.os.signature.alg".into(),
+        format!(
+            "{}+{}",
+            os_image::ALG_ML_DSA_87,
+            os_image::ALG_SLH_DSA_SHA2_256S
+        ),
+    );
+    annotations.insert("org.os.signature.key".into(), parsed.mldsa.key.clone());
+    annotations.insert("org.os.signature.mldsa.key".into(), parsed.mldsa.key);
+    annotations.insert("org.os.signature.slh.key".into(), parsed.slh.key);
     let referrer_manifest = OciImageManifest {
         schema_version: 2,
         media_type: Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE.into()),
-        artifact_type: Some(OS_SIGNATURE_ARTIFACT_TYPE.into()),
+        artifact_type: Some(OS_SIGNATURE_ARTIFACT_TYPE_V4.into()),
         config: OciDescriptor {
             media_type: OCI_EMPTY_CONFIG_MEDIA_TYPE.into(),
             digest: OCI_EMPTY_JSON_DIGEST.into(),
@@ -1289,7 +1308,7 @@ pub async fn attach_pqc_signature<T: OciTransport>(
             data: None,
         },
         layers: vec![OciDescriptor {
-            media_type: OS_SIGNATURE_ARTIFACT_TYPE.into(),
+            media_type: OS_SIGNATURE_ARTIFACT_TYPE_V4.into(),
             digest: sig_digest,
             size: detached_signature_json.len() as u64,
             urls: None,
@@ -1322,20 +1341,31 @@ pub async fn attach_pqc_signature<T: OciTransport>(
         .await
 }
 
-/// Verify at least one trusted, non-revoked ML-DSA-87 referrer signature (`os.oci.artifact.v3`)
-/// for the exact subject manifest bytes resolved at `repo`/`reference`. Fails closed (`EACCES`)
-/// if no valid signature exists or all signatures are tampered/untrusted/revoked.
-pub async fn verify_pqc_referrers<T: OciTransport>(
+/// Verify at least one trusted, non-revoked mandatory dual-signature (`ML-DSA-87` +
+/// `SLH-DSA-SHA2-256s`, `os.oci.artifact.v4`, `application/vnd.os.signature.v4+json`) referrer
+/// over the exact subject manifest bytes resolved at `repo`/`reference`, returning
+/// `(subject_digest, mldsa_key_id, slh_key_id)`.
+///
+/// Legacy single-signature v3 referrers (`application/vnd.os.signature.v3+json`) and single-sig
+/// payloads are strictly rejected (`EACCES`). When `now` is `Some(ts)`, embedded verified
+/// `ColdRootDelegationV4` entries in `trust.delegations` are also evaluated at Unix timestamp `ts`.
+pub async fn verify_pqc_referrers_dual_at<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
     reference: &str,
     trust: &os_image::Trust,
-) -> Result<(String, String)> {
+    now: Option<u64>,
+) -> Result<(String, String, String)> {
     let (subject_digest, _subject_mt, subject_bytes) = client.get_manifest(repo, reference).await?;
     let (ref_index, _) = client
-        .list_referrers(repo, &subject_digest, Some(OS_SIGNATURE_ARTIFACT_TYPE))
+        .list_referrers(repo, &subject_digest, Some(OS_SIGNATURE_ARTIFACT_TYPE_V4))
         .await?;
     for desc in ref_index.manifests {
+        if let Some(ref at) = desc.artifact_type
+            && (at == OS_SIGNATURE_ARTIFACT_TYPE_V3 || at != OS_SIGNATURE_ARTIFACT_TYPE_V4)
+        {
+            continue;
+        }
         let Ok((_ref_digest, _ref_mt, ref_bytes)) = client.get_manifest(repo, &desc.digest).await
         else {
             continue;
@@ -1343,26 +1373,67 @@ pub async fn verify_pqc_referrers<T: OciTransport>(
         let Ok(manifest) = serde_json::from_slice::<OciImageManifest>(&ref_bytes) else {
             continue;
         };
+        if manifest.effective_artifact_type() != Some(OS_SIGNATURE_ARTIFACT_TYPE_V4) {
+            continue;
+        }
         if manifest.subject.as_ref().map(|s| s.digest.as_str()) != Some(subject_digest.as_str()) {
             continue;
         }
         for layer in manifest.layers {
-            if layer.media_type != OS_SIGNATURE_ARTIFACT_TYPE {
+            if layer.media_type == OS_SIGNATURE_ARTIFACT_TYPE_V3
+                || layer.media_type != OS_SIGNATURE_ARTIFACT_TYPE_V4
+            {
                 continue;
             }
             let Ok(sig_bytes) = client.get_blob(repo, &layer.digest).await else {
                 continue;
             };
-            if let Ok(key_id) = trust.verify(
-                os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3,
-                &subject_bytes,
-                &sig_bytes,
-            ) {
-                return Ok((subject_digest, key_id));
+            let verified = match now {
+                Some(ts) => trust.verify_dual_at(
+                    os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+                    &subject_bytes,
+                    &sig_bytes,
+                    ts,
+                ),
+                None => trust.verify_dual(
+                    os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+                    &subject_bytes,
+                    &sig_bytes,
+                ),
+            };
+            if let Ok((mldsa_kid, slh_kid)) = verified {
+                return Ok((subject_digest, mldsa_kid, slh_kid));
             }
         }
     }
     Err(Errno::EACCES)
+}
+
+/// Verify at least one trusted, non-revoked v4 dual-signature referrer (`ML-DSA-87` +
+/// `SLH-DSA-SHA2-256s`, `os.oci.artifact.v4`), returning `(subject_digest, mldsa_key_id, slh_key_id)`.
+pub async fn verify_pqc_referrers_dual<T: OciTransport>(
+    client: &OciClient<T>,
+    repo: &str,
+    reference: &str,
+    trust: &os_image::Trust,
+) -> Result<(String, String, String)> {
+    verify_pqc_referrers_dual_at(client, repo, reference, trust, None).await
+}
+
+/// Verify at least one trusted, non-revoked mandatory v4 dual-signature (`ML-DSA-87` +
+/// `SLH-DSA-SHA2-256s`, `os.oci.artifact.v4`) referrer for the exact subject manifest bytes
+/// resolved at `repo`/`reference`, returning `(subject_digest, mldsa_key_id)`. Fails closed
+/// (`EACCES`) if no valid dual signature exists, if only a legacy v3 single-sig referrer exists,
+/// or if either signature is tampered/untrusted/revoked.
+pub async fn verify_pqc_referrers<T: OciTransport>(
+    client: &OciClient<T>,
+    repo: &str,
+    reference: &str,
+    trust: &os_image::Trust,
+) -> Result<(String, String)> {
+    let (subject_digest, mldsa_kid, _slh_kid) =
+        verify_pqc_referrers_dual_at(client, repo, reference, trust, None).await?;
+    Ok((subject_digest, mldsa_kid))
 }
 
 #[cfg(test)]
@@ -1382,7 +1453,7 @@ mod tests {
             size: 128,
             urls: None,
             annotations: None,
-            artifact_type: Some(OS_SIGNATURE_ARTIFACT_TYPE.into()),
+            artifact_type: Some(OS_SIGNATURE_ARTIFACT_TYPE_V4.into()),
             platform: None,
             data: None,
         }
@@ -1434,7 +1505,7 @@ mod tests {
         let d2 = desc('a', 2);
         let d3 = desc('a', 3);
         let d4 = desc('a', 4);
-        let want_at = OS_SIGNATURE_ARTIFACT_TYPE;
+        let want_at = OS_SIGNATURE_ARTIFACT_TYPE_V4;
         let encoded_at = percent_encode_query(want_at);
 
         let d1c = d1.clone();
@@ -1602,7 +1673,7 @@ mod tests {
         });
         let client = OciClient::new("http://origin.invalid", bad_at_transport);
         assert_eq!(
-            now_or_never(client.list_referrers("org/app", SUBJECT, Some(OS_SIGNATURE_ARTIFACT_TYPE)))
+            now_or_never(client.list_referrers("org/app", SUBJECT, Some(OS_SIGNATURE_ARTIFACT_TYPE_V4)))
                 .unwrap()
                 .unwrap_err(),
             Errno::EIO

@@ -9,14 +9,18 @@
 use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_DEFAULT_ENTRY_ID, BOOT_DEFAULT_INITRD_PATH,
     BOOT_DEFAULT_KERNEL_PATH, BOOT_DIR, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_LOADER_DIR,
-    BOOT_ONESHOT_PATH, BlsEntry, CRYPT_KEYS_DIR, CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH,
-    CryptMappingStatus, ESP_VOLUME_ID, FSTAB_PATH, LoaderConfig, default_crypttab, default_fstab,
+    BOOT_ONESHOT_PATH, BOOT_POLICY_PATH, BlsEntry, BlsEntrySource, CRYPT_KEYS_DIR, CRYPTTAB_PATH,
+    CRYPTTAB_STATUS_PATH, CryptMappingStatus, ESP_VOLUME_ID, ExtraSidecarEntry, FSTAB_PATH,
+    LOCKED_BOOT_POLICY_VERSION, LoaderConfig, LockedBootPolicy, default_crypttab, default_fstab,
     default_initramfs_descriptor, default_kernel_descriptor, default_loader_conf_text,
-    default_local_bls_entry, format_bls_entry, format_loader_conf, parse_bls_entry, parse_crypttab,
-    parse_fstab, parse_kernel_descriptor, parse_loader_conf, resolve_boot_entry,
+    default_local_bls_entry, format_bls_entry, format_loader_conf, format_qualified_bls_id,
+    parse_bls_entry,
+    parse_bls_entry_with_source, parse_crypttab, parse_fstab, parse_init_from_cmdline,
+    parse_kernel_descriptor, parse_loader_conf, parse_local_or_qualified_bls_id,
+    parse_root_target_from_cmdline, parse_systemd_volatile, resolve_boot_entry_scoped,
     resolve_fstab_source, sort_bls_entries, valid_bls_entry_id,
 };
-use abi::fs::SetAttr;
+use abi::fs::{FileType, SetAttr};
 use abi::{Errno, Error, S_IFDIR, S_IFREG};
 use cowfs::{CowFs, CowFsConfig, CowFsOpenMode};
 use cowtree::{HeadStore, PackStore, VolumeId, WriterMode};
@@ -25,7 +29,8 @@ use os_luks2::header::{
 };
 use os_luks2::kdf::KdfLimits;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use vfs::dmcrypt::DmCryptRegistry;
@@ -34,6 +39,179 @@ use zeroize::Zeroizing;
 
 const INIT_PID: u32 = 1;
 const MAX_BOOT_FILE_BYTES: usize = 512 * 1024;
+const MAX_EXTRA_SIDECARS: usize = 64;
+const MAX_CRYPTTAB_TRIES: u32 = 16;
+const LOCKED_SYSTEM_PATHS: &[&str] = &[
+    "/", "/boot", "/usr", "/etc", "/proc", "/dev", "/sys", "/run",
+];
+
+/// Write-once Stage 1 boot policy lock cell (`#134` Phase 3).
+///
+/// Once locked (immediately after UKI + `<entry>.extra.d/` verification and effective cmdline
+/// finalization — strictly BEFORE any `crypttab` prompt or `/var` unlock), any subsequent attempt
+/// to lock or mutate the policy fails with `Errno::EPERM`. Cleared ONLY on reboot or rollback.
+#[derive(Clone, Debug, Default)]
+pub struct BootPolicyCell {
+    locked: Option<LockedBootPolicy>,
+}
+
+impl BootPolicyCell {
+    pub const fn new() -> Self {
+        Self { locked: None }
+    }
+
+    pub fn get(&self) -> Option<&LockedBootPolicy> {
+        self.locked.as_ref()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.is_some()
+    }
+
+    pub fn lock(&mut self, policy: LockedBootPolicy) -> Result<&LockedBootPolicy, Error> {
+        if self.locked.is_some() {
+            return Err(Error::because(Errno::EPERM, "boot policy is already locked"));
+        }
+        policy
+            .validate()
+            .map_err(|e| Error::because(Errno::EINVAL, e))?;
+        self.locked = Some(policy);
+        Ok(self.locked.as_ref().expect("just inserted"))
+    }
+
+    /// Guard `/proc/cmdline` updates: fails closed with `Errno::EPERM` once locked.
+    pub fn try_set_cmdline(&self, vfs: &Vfs, cmdline: impl Into<String>) -> Result<(), Error> {
+        if self.locked.is_some() {
+            return Err(Error::because(
+                Errno::EPERM,
+                "cannot mutate /proc/cmdline after boot policy is locked",
+            ));
+        }
+        vfs.set_cmdline(cmdline);
+        Ok(())
+    }
+
+    /// Guard active boot entry mutation after Stage 1 policy lock.
+    pub fn verify_active_entry_matches(&self, entry: &ActiveBootEntry) -> Result<(), Error> {
+        if let Some(ref locked) = self.locked
+            && (entry.qualified_id != locked.qualified_id
+                || entry.source != locked.source
+                || entry.entry_id != locked.entry_id
+                || entry.cmdline != locked.effective_cmdline)
+        {
+            return Err(Error::because(
+                Errno::EPERM,
+                "active boot entry disagrees with locked boot policy",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clear the lock strictly on reboot or failed Stage 1 attempt rollback.
+    pub fn reset_for_reboot(&mut self) {
+        self.locked = None;
+    }
+}
+
+/// Returns `true` when `kernel` is a signed Unified Boot Bundle (`os.wasm.uki`) (`#134` H2 / R2-H6).
+pub(crate) fn kernel_locks_uki_cmdline(kernel: &abi::boot::WasmKernelDescriptor) -> bool {
+    abi::boot::kernel_locks_uki_cmdline(kernel)
+}
+
+fn verify_uki_cmdline_authority(
+    kernel: &abi::boot::WasmKernelDescriptor,
+    effective_cmdline: &str,
+) -> Result<(), Error> {
+    abi::boot::verify_uki_cmdline_authority(kernel, effective_cmdline)
+        .map_err(|msg| Error::because(Errno::EPERM, msg))
+}
+
+/// Construct and strictly validate a [`LockedBootPolicy`] from a verified BLS entry, verified
+/// kernel/UKI descriptor, lex-ordered same-ESP `<entry>.extra.d/` sidecars, and finalized cmdline.
+pub fn build_locked_boot_policy(
+    entry: &BlsEntry,
+    kernel: &abi::boot::WasmKernelDescriptor,
+    extra_sidecars: Vec<ExtraSidecarEntry>,
+    effective_cmdline: &str,
+) -> Result<LockedBootPolicy, Error> {
+    verify_uki_cmdline_authority(kernel, effective_cmdline)?;
+    let qualified_id = entry
+        .effective_qualified_id()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    let root_target = parse_root_target_from_cmdline(effective_cmdline)
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    let volatile_mode =
+        parse_systemd_volatile(effective_cmdline).map_err(|e| Error::because(Errno::EINVAL, e))?;
+    let init_path = parse_init_from_cmdline(effective_cmdline);
+    let policy = LockedBootPolicy {
+        version: LOCKED_BOOT_POLICY_VERSION,
+        qualified_id,
+        source: entry.source.clone(),
+        entry_id: entry.id.clone(),
+        uki_sha384: kernel.sha384.clone(),
+        initrd_sha384: kernel.initramfs_sha384.clone(),
+        default_cmdline: kernel.default_cmdline.clone(),
+        expected_root_sha384: kernel.expected_root_sha384.clone(),
+        extra_sidecars,
+        effective_cmdline: effective_cmdline.to_string(),
+        root_target,
+        volatile_mode,
+        init_path,
+        locked_at_stage: "stage1".to_string(),
+    };
+    policy
+        .validate()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    Ok(policy)
+}
+
+/// Write `/run/os/boot-policy.json` (`0444`) strictly once (rejecting overwrite with `Errno::EPERM`
+/// / `Errno::EROFS`) and stamp `/proc/cmdline` to `policy.effective_cmdline`.
+pub async fn publish_locked_boot_policy_file(
+    vfs: &Vfs,
+    policy: &LockedBootPolicy,
+) -> Result<(), Error> {
+    policy
+        .validate()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    match vfs
+        .statat(INIT_PID, StartAnchor::Root, BOOT_POLICY_PATH, false)
+        .await
+    {
+        Ok(_) => {
+            return Err(Error::because(
+                Errno::EPERM,
+                format!("{BOOT_POLICY_PATH} is already locked"),
+            ));
+        }
+        Err(Errno::ENOENT) => {}
+        Err(e) => return Err(boot_error(BOOT_POLICY_PATH, e)),
+    }
+    ensure_dir(vfs, "/run/os", 0o755)
+        .await
+        .map_err(|e| boot_error("/run/os", e))?;
+    let bytes = serde_json::to_vec_pretty(policy).map_err(|_| Errno::EIO)?;
+    write_file(vfs, BOOT_POLICY_PATH, &bytes, 0o444)
+        .await
+        .map_err(|e| boot_error(BOOT_POLICY_PATH, e))?;
+    vfs.set_cmdline(policy.effective_cmdline.clone());
+    Ok(())
+}
+
+/// Lock `cell` write-once and publish `/run/os/boot-policy.json` (`0444`) + `/proc/cmdline`.
+/// Rolls back `cell` ONLY if writing `/run/os/boot-policy.json` itself fails.
+pub async fn lock_and_publish_boot_policy(
+    vfs: &Vfs,
+    cell: &mut BootPolicyCell,
+    policy: LockedBootPolicy,
+) -> Result<LockedBootPolicy, Error> {
+    cell.lock(policy.clone())?;
+    if let Err(err) = publish_locked_boot_policy_file(vfs, &policy).await {
+        cell.reset_for_reboot();
+        return Err(err);
+    }
+    Ok(policy)
+}
 
 fn join_prefix(prefix: &str, abs_path: &str) -> String {
     let p = prefix.trim_end_matches('/');
@@ -187,19 +365,47 @@ async fn seed_file(vfs: &Vfs, path: &str, data: &[u8], mode: u16) -> Result<(), 
     }
 }
 
+async fn seed_file_ro_tolerant(
+    vfs: &Vfs,
+    path: &str,
+    data: &[u8],
+    mode: u16,
+) -> Result<(), Error> {
+    match vfs.statat(INIT_PID, StartAnchor::Root, path, false).await {
+        Ok(st) if st.kind() == S_IFREG => Ok(()),
+        Ok(_) => Err(boot_error(path, Errno::EINVAL)),
+        Err(Errno::ENOENT) => match write_file(vfs, path, data, mode).await {
+            Ok(()) | Err(Errno::EROFS) => Ok(()),
+            Err(e) => Err(boot_error(path, e)),
+        },
+        Err(e) => Err(boot_error(path, e)),
+    }
+}
+
+/// Non-destructively ensure `path` exists as a directory, tolerating `Errno::EROFS` so read-only
+/// build-time seeded `/etc` boots cleanly without failing Stage 1 (`#134` Phase 3).
+pub(crate) async fn ensure_dir_ro_tolerant(vfs: &Vfs, path: &str, mode: u16) -> Result<(), Error> {
+    match ensure_dir(vfs, path, mode).await {
+        Ok(()) | Err(Errno::EROFS) => Ok(()),
+        Err(e) => Err(boot_error(path, e)),
+    }
+}
+
+/// Seed `/etc/fstab` and `/etc/crypttab` ONLY when not already seeded at build time (`RootTemplate`
+/// / `seed_fresh_cowfs_root`), tolerating read-only `/etc` (`Errno::EROFS`) gracefully.
 pub(crate) async fn seed_local_tables(
     vfs: &Vfs,
     prefix: &str,
     uuid: Option<&str>,
 ) -> Result<(), Error> {
-    seed_file(
+    seed_file_ro_tolerant(
         vfs,
         &join_prefix(prefix, FSTAB_PATH),
         default_fstab(uuid).as_bytes(),
         0o644,
     )
     .await?;
-    seed_file(
+    seed_file_ro_tolerant(
         vfs,
         &join_prefix(prefix, CRYPTTAB_PATH),
         default_crypttab().as_bytes(),
@@ -333,7 +539,7 @@ pub async fn prepare_linux_boot_at_prefix(
             .map_err(|e| boot_error(&kernel_path, e))?,
     )
     .map_err(|e| boot_error(&kernel_path, e))?;
-    let cmdline = effective_cmdline(&entry, override_cmdline);
+    let cmdline = resolve_boot_cmdline_strict(&entry, Some(&kernel), override_cmdline, false)?;
     abi::boot::parse_root_target_from_cmdline(&cmdline)
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
     if used {
@@ -349,11 +555,39 @@ pub async fn prepare_linux_boot_at_prefix(
     publish_active_boot_entry(vfs, dm_reg, prefix, &entry, &cmdline, used, &version, kernel).await
 }
 
+#[cfg(test)]
 pub(crate) fn effective_cmdline(entry: &BlsEntry, cmdline: Option<&str>) -> String {
-    match cmdline {
-        Some(custom) => format!("BOOT_IMAGE={} {}", entry.kernel_path(), custom.trim()),
-        None => entry.full_proc_cmdline(),
+    effective_cmdline_with_kernel(entry, None, cmdline).expect("non-UKI cmdline is infallible")
+}
+
+/// Evaluate the effective kernel command line using the shared `os-abi` UKI authority evaluator
+/// (`#134` H2 / R2-H6). Fails closed (`Errno::EPERM`) on any `os.wasm.uki` missing a non-empty
+/// signed `default_cmdline` and strips all locked security keys (including `os.root.sha384`,
+/// `rootdigest`, and `pinned_root`).
+pub(crate) fn effective_cmdline_with_kernel(
+    entry: &BlsEntry,
+    kernel: Option<&abi::boot::WasmKernelDescriptor>,
+    cmdline: Option<&str>,
+) -> Result<String, Error> {
+    abi::boot::resolve_effective_cmdline_with_kernel(entry, kernel, cmdline)
+        .map_err(|msg| Error::because(Errno::EPERM, msg))
+}
+
+/// Strict Stage 1 cmdline resolution (`#134` R2-B1 / R2-H6): in addition to
+/// [`effective_cmdline_with_kernel`], fails closed with `Errno::EPERM` whenever a root-bound
+/// signed `os.wasm.uki` disagrees with an explicitly selected BLS/override `root=` or Stage 0
+/// cloud/catalog boot hints instead of silently falling back to a local root.
+pub(crate) fn resolve_boot_cmdline_strict(
+    entry: &BlsEntry,
+    kernel: Option<&abi::boot::WasmKernelDescriptor>,
+    cmdline: Option<&str>,
+    has_cloud_root_hints: bool,
+) -> Result<String, Error> {
+    if let Some(k) = kernel {
+        abi::boot::check_uki_requested_root_conflict(entry, k, cmdline, has_cloud_root_hints)
+            .map_err(|msg| Error::because(Errno::EPERM, msg))?;
     }
+    effective_cmdline_with_kernel(entry, kernel, cmdline)
 }
 
 fn select_entry(
@@ -363,20 +597,58 @@ fn select_entry(
     explicit: Option<&str>,
     cmdline_override: bool,
 ) -> Result<(BlsEntry, bool), Error> {
-    if let Some(id) = explicit {
+    select_entry_scoped(
+        entries,
+        loader,
+        oneshot,
+        explicit,
+        cmdline_override,
+        &BlsEntrySource::Local,
+    )
+}
+
+fn select_entry_scoped(
+    entries: &[BlsEntry],
+    loader: &LoaderConfig,
+    oneshot: Option<&str>,
+    explicit: Option<&str>,
+    cmdline_override: bool,
+    scope: &BlsEntrySource,
+) -> Result<(BlsEntry, bool), Error> {
+    scope
+        .validate()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    if let Some(raw_id) = explicit {
+        let trimmed = raw_id.trim();
+        let (target_source, bare_id) = parse_local_or_qualified_bls_id(trimmed)
+            .map_err(|e| Error::because(Errno::ENOENT, format!("{BOOT_ENTRIES_DIR}/{trimmed}: {e}")))?;
+        if target_source != *scope {
+            return Err(boot_error(&format!("{BOOT_ENTRIES_DIR}/{trimmed}"), Errno::ENOENT));
+        }
+        let expected_qid = format_qualified_bls_id(&target_source, &bare_id)
+            .map_err(|e| Error::because(Errno::EINVAL, e))?;
         return entries
             .iter()
-            .find(|e| e.id == id)
+            .find(|e| {
+                e.source == target_source
+                    && e.id == bare_id
+                    && e.effective_qualified_id().as_deref() == Ok(expected_qid.as_str())
+            })
             .cloned()
             .map(|e| (e, false))
-            .ok_or_else(|| boot_error(&format!("{BOOT_ENTRIES_DIR}/{id}"), Errno::ENOENT));
+            .ok_or_else(|| boot_error(&format!("{BOOT_ENTRIES_DIR}/{trimmed}"), Errno::ENOENT));
     }
-    let entry = resolve_boot_entry(entries, loader, oneshot)
+    let effective_oneshot = if scope.is_local() { oneshot } else { None };
+    let entry = resolve_boot_entry_scoped(entries, loader, effective_oneshot, scope)
         .ok_or_else(|| boot_error(BOOT_ENTRIES_DIR, Errno::ENOENT))?;
-    Ok((
-        entry.clone(),
-        !cmdline_override && oneshot == Some(entry.id.as_str()),
-    ))
+    let qid = entry
+        .effective_qualified_id()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    let oneshot_used = scope.is_local()
+        && !cmdline_override
+        && effective_oneshot
+            .is_some_and(|one| one == entry.id.as_str() || one == qid.as_str());
+    Ok((entry.clone(), oneshot_used))
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -401,7 +673,7 @@ fn validate_wasm_module(raw: &[u8]) -> vfs::Result<()> {
 
 fn validate_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let kernel = parse_kernel_descriptor(raw).map_err(|_| Errno::ENOEXEC)?;
-    if kernel.kind != "os.wasm.kernel"
+    if !kernel.is_bootable_kernel()
         || kernel.architecture != "wasm32"
         || kernel.wasm_path.trim().is_empty()
     {
@@ -421,34 +693,61 @@ fn validate_initramfs(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor
     Ok(initrd)
 }
 
-/// Verify a detached `os.kernel.v3` ML-DSA-87 signature over raw `WasmKernelDescriptor` bytes
-/// against `trust` before parsing and validating its SHA-384 digests.
+/// Verify a mandatory dual v4 (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) `os.kernel.v4` signature over
+/// raw `WasmKernelDescriptor` (`os.wasm.kernel` or `os.wasm.uki`) bytes against active non-revoked
+/// `(release_keys, release_slh_keys)` in `trust` (H1: embedded `official_public` catalog
+/// delegations are restricted to `os.catalog.ddi.v4` and never authorize kernel descriptors).
+/// Strictly rejects legacy single-signature v3 payloads.
+pub fn verify_descriptor_at(
+    raw_bytes: &[u8],
+    detached_sig: &[u8],
+    trust: &image::Trust,
+    now: u64,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let _ = now;
+    trust
+        .verify_dual(image::SIGNING_DOMAIN_KERNEL_V4, raw_bytes, detached_sig)
+        .map_err(|_| Errno::EACCES)?;
+    validate_kernel(raw_bytes)
+}
+
+/// Verify a mandatory dual v4 `os.kernel.v4` signature using the current kernel wall clock.
 pub fn verify_descriptor(
     raw_bytes: &[u8],
     detached_sig: &[u8],
     trust: &image::Trust,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
-    trust
-        .verify(image::SIGNING_DOMAIN_KERNEL_V3, raw_bytes, detached_sig)
-        .map_err(|_| Errno::EACCES)?;
-    validate_kernel(raw_bytes)
+    verify_descriptor_at(raw_bytes, detached_sig, trust, crate::now_secs())
 }
 
-/// Verify a detached `os.kernel.v3` ML-DSA-87 signature over raw `os.wasm.initramfs` descriptor
-/// bytes against `trust` before parsing and validating it.
+/// Verify a mandatory dual v4 `os.kernel.v4` signature over raw `os.wasm.initramfs` descriptor
+/// bytes against active non-revoked `(release_keys, release_slh_keys)` in `trust`.
+pub fn verify_initramfs_descriptor_at(
+    raw_bytes: &[u8],
+    detached_sig: &[u8],
+    trust: &image::Trust,
+    now: u64,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let _ = now;
+    trust
+        .verify_dual(image::SIGNING_DOMAIN_KERNEL_V4, raw_bytes, detached_sig)
+        .map_err(|_| Errno::EACCES)?;
+    validate_initramfs(raw_bytes)
+}
+
+/// Verify a mandatory dual v4 `os.kernel.v4` signature over raw `os.wasm.initramfs` descriptor
+/// bytes using the current kernel wall clock.
 pub fn verify_initramfs_descriptor(
     raw_bytes: &[u8],
     detached_sig: &[u8],
     trust: &image::Trust,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
-    trust
-        .verify(image::SIGNING_DOMAIN_KERNEL_V3, raw_bytes, detached_sig)
-        .map_err(|_| Errno::EACCES)?;
-    validate_initramfs(raw_bytes)
+    verify_initramfs_descriptor_at(raw_bytes, detached_sig, trust, crate::now_secs())
 }
 
-/// Release v3 artifact digests enforcing H2/C2 binding between verified ESP kernel/initramfs
-/// descriptors, the mounted initramfs image, and an authenticated Release v3 manifest.
+/// Release v4 artifact digests enforcing H2/C2/UKI binding between verified ESP kernel/UKI and
+/// initramfs descriptors, the mounted initramfs image, optional root template digest, and an
+/// authenticated dual-signed Release v4 manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseKernelBinding {
     /// Expected 96-lowercase-hex SHA-384 of `client_kernel_bg.wasm` (`release.loader.client_kernel_sha384`).
@@ -461,19 +760,34 @@ pub struct ReleaseKernelBinding {
     /// Expected 96-lowercase-hex SHA-384 of the exact `releases/<id>/initramfs.json` bytes
     /// (`release.initramfs_descriptor_sha384`).
     pub initramfs_descriptor_sha384: String,
+    /// Optional 96-lowercase-hex SHA-384 of `release.root_template` enforced against UKI
+    /// `expected_root_sha384`.
+    pub root_template_sha384: Option<String>,
 }
 
 impl ReleaseKernelBinding {
-    /// Cryptographically authenticate raw Release v3 manifest bytes against `trust`
-    /// (`os.release.v3` ML-DSA-87 signature + signed `min_release_seq` floor + duplicate-key
-    /// strict JSON parsing) BEFORE extracting H2/F1/C2 binding digests.
+    /// Cryptographically authenticate raw Release v4 manifest bytes against `trust`
+    /// (`os.release.v4` mandatory dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` signature + signed
+    /// `min_release_seq` floor + duplicate-key strict JSON parsing) BEFORE extracting binding digests.
     pub fn verify_authenticated_release(
         release_bytes: &[u8],
         release_sig: &[u8],
         trust: &image::Trust,
     ) -> vfs::Result<Self> {
+        Self::verify_authenticated_release_at(release_bytes, release_sig, trust, crate::now_secs())
+    }
+
+    /// Timestamp-parameterized variant (H1: `os.release.v4` verifies strictly against active
+    /// non-revoked `(release_keys, release_slh_keys)`, never embedded catalog delegations).
+    pub fn verify_authenticated_release_at(
+        release_bytes: &[u8],
+        release_sig: &[u8],
+        trust: &image::Trust,
+        now: u64,
+    ) -> vfs::Result<Self> {
+        let _ = now;
         trust
-            .verify(image::SIGNING_DOMAIN_RELEASE_V3, release_bytes, release_sig)
+            .verify_dual(image::SIGNING_DOMAIN_RELEASE_V4, release_bytes, release_sig)
             .map_err(|_| Errno::EACCES)?;
         let val: serde_json::Value = image::parse(release_bytes).map_err(|_| Errno::EINVAL)?;
         let obj = val.as_object().ok_or(Errno::EINVAL)?;
@@ -540,15 +854,25 @@ impl ReleaseKernelBinding {
             .filter(|s| abi::boot::is_lower_hex_sha384(s))
             .ok_or(Errno::EINVAL)?
             .to_string();
+        let root_template_sha384 = match obj.get("root_template") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| abi::boot::is_lower_hex_sha384(s))
+                    .ok_or(Errno::EINVAL)?
+                    .to_string(),
+            ),
+        };
         Ok(Self {
             client_kernel_sha384,
             initramfs_sha384,
             kernel_descriptor_sha384,
             initramfs_descriptor_sha384,
+            root_template_sha384,
         })
     }
 
-    /// Enforce C2/H2 binding on raw kernel descriptor bytes and parsed [`abi::boot::WasmKernelDescriptor`].
+    /// Enforce C2/H2/UKI binding on raw kernel descriptor bytes and parsed [`abi::boot::WasmKernelDescriptor`].
     pub fn verify_descriptor(
         &self,
         raw_bytes: &[u8],
@@ -557,8 +881,12 @@ impl ReleaseKernelBinding {
         if image::digest(raw_bytes) != self.kernel_descriptor_sha384 {
             return Err(Errno::EACCES);
         }
-        desc.validate_release_binding(&self.client_kernel_sha384, Some(&self.initramfs_sha384))
-            .map_err(|_| Errno::EACCES)?;
+        desc.validate_uki_binding(
+            &self.client_kernel_sha384,
+            &self.initramfs_sha384,
+            self.root_template_sha384.as_deref(),
+        )
+        .map_err(|_| Errno::EACCES)?;
         Ok(())
     }
 
@@ -651,12 +979,80 @@ pub struct KernelVerificationPolicy<'a> {
     pub allow_unsigned_kernel: bool,
 }
 
-/// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
-/// and auto-unlock any non-`noauto` keyfile-backed `/etc/crypttab` entries on `prefix`, returning
-/// both the active boot entry and the ordered list of mapper names created during this attempt
-/// (so callers such as `Stage1BootAttempt` can unwind them in reverse order on pre-commit failure).
+/// Request payload serialized to camelCase JSON and delivered to Worker-local
+/// `self.stage1_prompt_crypttab(reqJson) -> Promise<Uint8Array | null>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrypttabPromptRequest {
+    pub qualified_entry_id: String,
+    pub mapper_name: String,
+    pub device: String,
+    pub attempt: u32,
+    pub max_tries: u32,
+    pub readonly: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_namespace = self, js_name = stage1_prompt_crypttab)]
+    async fn stage1_prompt_crypttab(
+        req_json: &str,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+}
+
+#[cfg(target_arch = "wasm32")]
+struct JsUint8ArrayZeroizeGuard(js_sys::Uint8Array);
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for JsUint8ArrayZeroizeGuard {
+    fn drop(&mut self) {
+        self.0.fill(0, 0, self.0.length());
+    }
+}
+
+/// Default Worker-local interactive `crypttab` passphrase prompter.
+/// Copies bytes into `Zeroizing<Vec<u8>>` and immediately zeroizes the JS `Uint8Array` via
+/// [`JsUint8ArrayZeroizeGuard`] on drop. Returns `None` on cancel, non-wasm32 test builds,
+/// or when `self.stage1_prompt_crypttab` is not installed.
+pub async fn browser_crypttab_prompter(req: CrypttabPromptRequest) -> Option<Zeroizing<Vec<u8>>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if crate::cloudfs::installed("stage1_prompt_crypttab").is_err() {
+            return None;
+        }
+        let req_json = serde_json::to_string(&req).ok()?;
+        let val = stage1_prompt_crypttab(&req_json).await.ok()?;
+        if val.is_null() || val.is_undefined() {
+            return None;
+        }
+        let arr = val.dyn_into::<js_sys::Uint8Array>().ok()?;
+        let guard = JsUint8ArrayZeroizeGuard(arr);
+        let len = guard.0.length() as usize;
+        if len > abi::boot::LUKS2_MAX_KEYFILE_BYTES {
+            drop(guard);
+            return None;
+        }
+        let mut out = Zeroizing::new(vec![0u8; len]);
+        guard.0.copy_to(&mut out);
+        drop(guard);
+        Some(out)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = req;
+        None
+    }
+}
+
+/// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, verify any pre-locked
+/// [`LockedBootPolicy`] **BEFORE** unlocking `/etc/crypttab` (prompting interactively via
+/// `prompter` for non-keyfile entries), and return `(active_boot_entry, unlocked_mapper_names)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn publish_active_boot_entry_tracked(
+pub async fn publish_active_boot_entry_tracked_with_policy_and_prompter<F, Fut>(
     vfs: &Vfs,
     dm_reg: &DmCryptRegistry,
     prefix: &str,
@@ -665,8 +1061,49 @@ pub async fn publish_active_boot_entry_tracked(
     oneshot_used: bool,
     fallback_version: &str,
     kernel: abi::boot::WasmKernelDescriptor,
-) -> Result<(ActiveBootEntry, Vec<String>), Error> {
-    let (warnings, unlocked_mappers) = unlock_crypttab_at_prefix(vfs, dm_reg, prefix).await?;
+    locked_policy: Option<&LockedBootPolicy>,
+    prompter: F,
+) -> Result<(ActiveBootEntry, Vec<String>), Error>
+where
+    F: FnMut(CrypttabPromptRequest) -> Fut,
+    Fut: Future<Output = Option<Zeroizing<Vec<u8>>>>,
+{
+    let qualified_id = entry
+        .effective_qualified_id()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    if let Some(policy) = locked_policy {
+        if policy.qualified_id != qualified_id
+            || policy.source != entry.source
+            || policy.entry_id != entry.id
+            || policy.effective_cmdline != cmdline
+        {
+            return Err(Error::because(
+                Errno::EPERM,
+                "boot entry or cmdline disagrees with locked Stage 1 boot policy",
+            ));
+        }
+        // Fail closed if `/run/os/boot-policy.json` was not locked BEFORE any crypttab prompt!
+        match vfs
+            .statat(INIT_PID, StartAnchor::Root, BOOT_POLICY_PATH, false)
+            .await
+        {
+            Ok(st) if st.kind() == S_IFREG => {}
+            _ => {
+                return Err(Error::because(
+                    Errno::EPERM,
+                    format!("{BOOT_POLICY_PATH} must be locked before crypttab unlock"),
+                ));
+            }
+        }
+    }
+    let (warnings, unlocked_mappers) = unlock_crypttab_at_prefix_with_prompter(
+        vfs,
+        dm_reg,
+        prefix,
+        &qualified_id,
+        prompter,
+    )
+    .await?;
     let publish_res: Result<ActiveBootEntry, Error> = async {
         if !warnings.is_empty() {
             ensure_dir(vfs, "/run/crypttab", 0o755).await?;
@@ -680,6 +1117,8 @@ pub async fn publish_active_boot_entry_tracked(
         }
         let active = ActiveBootEntry {
             entry_id: entry.id.clone(),
+            source: entry.source.clone(),
+            qualified_id,
             title: entry.title.clone(),
             version: entry
                 .version
@@ -695,7 +1134,9 @@ pub async fn publish_active_boot_entry_tracked(
         ensure_dir(vfs, "/run/os", 0o755).await?;
         let bytes = serde_json::to_vec_pretty(&active).map_err(|_| Errno::EIO)?;
         write_file(vfs, ACTIVE_BOOT_ENTRY_PATH, &bytes, 0o444).await?;
-        vfs.set_cmdline(cmdline.to_string());
+        if locked_policy.is_none() {
+            vfs.set_cmdline(cmdline.to_string());
+        }
         Ok(active)
     }
     .await;
@@ -706,6 +1147,64 @@ pub async fn publish_active_boot_entry_tracked(
             Err(err)
         }
     }
+}
+
+/// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, verifying the pre-locked
+/// [`LockedBootPolicy`] before unlocking `/etc/crypttab` using [`browser_crypttab_prompter`].
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_active_boot_entry_tracked_with_policy(
+    vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
+    prefix: &str,
+    entry: &BlsEntry,
+    cmdline: &str,
+    oneshot_used: bool,
+    fallback_version: &str,
+    kernel: abi::boot::WasmKernelDescriptor,
+    locked_policy: &LockedBootPolicy,
+) -> Result<(ActiveBootEntry, Vec<String>), Error> {
+    publish_active_boot_entry_tracked_with_policy_and_prompter(
+        vfs,
+        dm_reg,
+        prefix,
+        entry,
+        cmdline,
+        oneshot_used,
+        fallback_version,
+        kernel,
+        Some(locked_policy),
+        browser_crypttab_prompter,
+    )
+    .await
+}
+
+/// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
+/// and unlock any non-`noauto` `/etc/crypttab` entries on `prefix`, returning both the active
+/// boot entry and the ordered list of mapper names created during this attempt.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_active_boot_entry_tracked(
+    vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
+    prefix: &str,
+    entry: &BlsEntry,
+    cmdline: &str,
+    oneshot_used: bool,
+    fallback_version: &str,
+    kernel: abi::boot::WasmKernelDescriptor,
+) -> Result<(ActiveBootEntry, Vec<String>), Error> {
+    publish_active_boot_entry_tracked_with_policy_and_prompter(
+        vfs,
+        dm_reg,
+        prefix,
+        entry,
+        cmdline,
+        oneshot_used,
+        fallback_version,
+        kernel,
+        None,
+        browser_crypttab_prompter,
+    )
+    .await
 }
 
 /// Publish the resolved [`ActiveBootEntry`] to `/run/os/boot-entry.json`, update `/proc/cmdline`,
@@ -749,6 +1248,8 @@ pub struct OpenedEsp<H: HeadStore + 'static, P: PackStore + 'static> {
 /// Snapshot of Stage 0 boot entries read directly from the independent ESP before mounting `/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EspBootState {
+    #[serde(default)]
+    pub source: BlsEntrySource,
     pub esp_volume: String,
     pub esp_read_only: bool,
     pub loader: LoaderConfig,
@@ -779,14 +1280,36 @@ async fn esp_ensure_dir<H: HeadStore + 'static, P: PackStore + 'static>(
     Ok(dir)
 }
 
-async fn esp_read_file<H: HeadStore + 'static, P: PackStore + 'static>(
-    esp: &CowFs<H, P>,
+async fn esp_read_file_fs<F: Filesystem + ?Sized>(
+    esp: &F,
     rel_parts: &[&str],
 ) -> vfs::Result<Vec<u8>> {
+    if rel_parts.is_empty()
+        || rel_parts
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains(['/', '\\', '\0']))
+    {
+        return Err(Errno::EINVAL);
+    }
     let cred = Cred::root();
     let mut cur = esp.root();
-    for seg in rel_parts {
+    for (idx, seg) in rel_parts.iter().enumerate() {
         let e = esp.lookup(&cred, &cur, seg).await?;
+        let is_last = idx + 1 == rel_parts.len();
+        let kind = e.metadata.file_type;
+        if kind == FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        if is_last {
+            if kind != FileType::File {
+                return Err(Errno::EINVAL);
+            }
+            if e.metadata.size > MAX_BOOT_FILE_BYTES as u64 {
+                return Err(Errno::EFBIG);
+            }
+        } else if kind != FileType::Dir {
+            return Err(Errno::ENOTDIR);
+        }
         cur = e.handle;
     }
     let mut ro = OpenOptions::new();
@@ -815,6 +1338,103 @@ async fn esp_read_file<H: HeadStore + 'static, P: PackStore + 'static>(
     }
     let _ = esp.release(&open).await;
     Ok(out)
+}
+
+async fn esp_read_file<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    rel_parts: &[&str],
+) -> vfs::Result<Vec<u8>> {
+    esp_read_file_fs(esp, rel_parts).await
+}
+
+fn classify_sidecar_kind(name: &str) -> &'static str {
+    if name.ends_with(".addon.wasm") || name.ends_with(".addon") {
+        "addon"
+    } else if name.ends_with(".raw") {
+        "sysext"
+    } else if name.ends_with(".conf") || name.ends_with(".cmdline") {
+        "cmdline"
+    } else if name.ends_with(".cred") || name.ends_with(".creds") {
+        "credential"
+    } else if name.ends_with(".sig") {
+        "signature"
+    } else {
+        "extra"
+    }
+}
+
+/// Discover lex-ordered `<entry_id>.extra.d/*` sidecar files strictly from the **same ESP**
+/// filesystem `esp` as the selected BLS entry, computing lowercase hex SHA-384 digests and
+/// rejecting symlinks, `..`/traversal, control chars, non-regular files, and oversized files.
+pub async fn discover_esp_entry_sidecars_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    entry_id: &str,
+) -> vfs::Result<Vec<ExtraSidecarEntry>> {
+    if !valid_bls_entry_id(entry_id) {
+        return Err(Errno::EINVAL);
+    }
+    let dir_name = format!("{entry_id}.extra.d");
+    let cred = Cred::root();
+    let loader = match esp.lookup(&cred, &esp.root(), "loader").await {
+        Ok(e) if e.metadata.file_type == FileType::Dir => e.handle,
+        Ok(e) if e.metadata.file_type == FileType::Symlink => return Err(Errno::ELOOP),
+        Ok(_) => return Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let entries_dir = match esp.lookup(&cred, &loader, "entries").await {
+        Ok(e) if e.metadata.file_type == FileType::Dir => e.handle,
+        Ok(e) if e.metadata.file_type == FileType::Symlink => return Err(Errno::ELOOP),
+        Ok(_) => return Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let extra_dir = match esp.lookup(&cred, &entries_dir, &dir_name).await {
+        Ok(e) if e.metadata.file_type == FileType::Dir => e.handle,
+        Ok(e) if e.metadata.file_type == FileType::Symlink => return Err(Errno::ELOOP),
+        Ok(_) => return Err(Errno::ENOTDIR),
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for de in esp.read_dir(&cred, &extra_dir).await? {
+        if de.name == "." || de.name == ".." {
+            continue;
+        }
+        if de.name.is_empty()
+            || de.name.len() > 128
+            || de.name.contains("..")
+            || de.name.contains(['/', '\\', '\0'])
+            || de.name.chars().any(char::is_control)
+        {
+            return Err(Errno::EINVAL);
+        }
+        names.push(de.name);
+    }
+    names.sort();
+    if names.len() > MAX_EXTRA_SIDECARS {
+        return Err(Errno::EFBIG);
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let raw = esp_read_file_fs(esp, &["loader", "entries", &dir_name, &name]).await?;
+        let sidecar = ExtraSidecarEntry {
+            kind: classify_sidecar_kind(&name).to_string(),
+            sha384: image::digest(&raw),
+            path: format!("{BOOT_ENTRIES_DIR}/{dir_name}/{name}"),
+            name,
+        };
+        sidecar.validate().map_err(|_| Errno::EINVAL)?;
+        out.push(sidecar);
+    }
+    Ok(out)
+}
+
+pub async fn discover_esp_entry_sidecars<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    entry_id: &str,
+) -> vfs::Result<Vec<ExtraSidecarEntry>> {
+    discover_esp_entry_sidecars_fs(esp, entry_id).await
 }
 
 async fn esp_write_file<H: HeadStore + 'static, P: PackStore + 'static>(
@@ -1049,11 +1669,16 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
             }
             let uuid =
                 default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+            let seeded_bls = seeded_default_bls_entry(
+                uuid,
+                version,
+                signed_kernel.map(|(raw, _)| raw),
+            );
             esp_write_file(
                 &fs,
                 &["loader", "entries"],
                 BOOT_DEFAULT_ENTRY_ID,
-                format_bls_entry(&default_local_bls_entry(uuid, version)).as_bytes(),
+                format_bls_entry(&seeded_bls).as_bytes(),
             )
             .await?;
             esp_write_file(
@@ -1082,12 +1707,19 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
             ("initramfs-os.img.sig", upg.initramfs_sig),
         ];
         let mut needs_upgrade = false;
+        let mut prev_kernel_raw: Option<Vec<u8>> = None;
         for (name, expected) in defaults {
             match esp_read_file(&fs, &[name]).await {
-                Ok(existing) if existing.as_slice() == expected => {}
-                Ok(_) | Err(Errno::ENOENT) => {
+                Ok(existing) => {
+                    if name == "vmlinuz-os-wasm" {
+                        prev_kernel_raw = Some(existing.clone());
+                    }
+                    if existing.as_slice() != expected {
+                        needs_upgrade = true;
+                    }
+                }
+                Err(Errno::ENOENT) => {
                     needs_upgrade = true;
-                    break;
                 }
                 Err(e) => {
                     let _ = fs.abort_close().await;
@@ -1095,11 +1727,38 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
                 }
             }
         }
-        if needs_upgrade {
+        let refreshed_bls = match esp_read_file(&fs, &["loader", "entries", BOOT_DEFAULT_ENTRY_ID])
+            .await
+        {
+            Ok(existing_raw) => stock_default_bls_refresh_for_upgrade(
+                &existing_raw,
+                prev_kernel_raw.as_deref(),
+                default_local_uuid,
+                version,
+                upg.kernel_raw,
+            ),
+            Err(Errno::ENOENT) => None,
+            Err(e) => {
+                let _ = fs.abort_close().await;
+                return Err(e);
+            }
+        };
+        if needs_upgrade || refreshed_bls.is_some() {
             let upgrade: vfs::Result<()> = async {
                 let _defer = fs.defer_auto_commit();
-                for (name, bytes) in defaults {
-                    esp_write_file(&fs, &[], name, bytes).await?;
+                if needs_upgrade {
+                    for (name, bytes) in defaults {
+                        esp_write_file(&fs, &[], name, bytes).await?;
+                    }
+                }
+                if let Some(ref bls_bytes) = refreshed_bls {
+                    esp_write_file(
+                        &fs,
+                        &["loader", "entries"],
+                        BOOT_DEFAULT_ENTRY_ID,
+                        bls_bytes,
+                    )
+                    .await?;
                 }
                 fs.commit_tx_group().await?;
                 Ok(())
@@ -1118,24 +1777,153 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
     })
 }
 
-/// Inspect the ESP without changing the loader configuration or consuming a selection.
-pub async fn read_esp_boot_state<H: HeadStore + 'static, P: PackStore + 'static>(
-    esp: &CowFs<H, P>,
+/// Build the stock default local BLS entry (`os-local.conf`), deriving options from the signed
+/// `os.wasm.uki` descriptor's `default_cmdline` when present (e.g. `--recovery` UKI with `ro` and
+/// `systemd.volatile=yes`) so a fresh recovery ESP never conflicts with its own stock entry
+/// (`#134` R3-H10).
+pub(crate) fn seeded_default_bls_entry(
+    uuid: Option<&str>,
+    version: &str,
+    signed_kernel_raw: Option<&[u8]>,
+) -> BlsEntry {
+    let mut entry = default_local_bls_entry(uuid, version);
+    if let Some(raw) = signed_kernel_raw
+        && let Ok(desc) = parse_kernel_descriptor(raw)
+        && desc.is_uki()
+        && let Some(def) = desc
+            .default_cmdline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        entry.options = vec![def.to_string()];
+        if def.split_whitespace().any(|t| t == "os.recovery=1") {
+            entry.title = "OS Recovery (CowFS)".into();
+        }
+    }
+    entry
+}
+
+const STOCK_RECOVERY_DEFAULT_CMDLINE: &str =
+    "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+
+fn bls_matches_stock_ignoring_version(existing: &BlsEntry, stock: &BlsEntry) -> bool {
+    existing.title == stock.title
+        && existing.machine_id == stock.machine_id
+        && existing.sort_key == stock.sort_key
+        && existing.linux == stock.linux
+        && existing.initrd == stock.initrd
+        && existing.options == stock.options
+        && existing.architecture == stock.architecture
+}
+
+fn stock_recovery_bls_entry(version: &str) -> BlsEntry {
+    let mut entry = default_local_bls_entry(None, version);
+    entry.title = "OS Recovery (CowFS)".into();
+    entry.options = vec![STOCK_RECOVERY_DEFAULT_CMDLINE.into()];
+    entry
+}
+
+/// If `existing_raw` is an unmodified generated stock default BLS entry (matching title, kernel,
+/// initrd, options, sort_key, machine_id, and architecture — never overwriting user-customized
+/// entries, `R4-M13`), return the refreshed BLS entry text for the authenticated incoming kernel
+/// descriptor (supporting both standard `rw` -> recovery/UKI upgrades and recovery/UKI -> standard
+/// generic kernel refreshes, `R3-H10` / `R4-M14`).
+pub(crate) fn stock_default_bls_refresh_for_upgrade(
+    existing_raw: &[u8],
+    prev_kernel_raw: Option<&[u8]>,
+    default_local_uuid: Option<&str>,
+    version: &str,
+    kernel_raw: &[u8],
+) -> Option<Vec<u8>> {
+    let existing_text = std::str::from_utf8(existing_raw).ok()?;
+    let existing_entry = abi::boot::parse_bls_entry(BOOT_DEFAULT_ENTRY_ID, existing_text).ok()?;
+    let desc = parse_kernel_descriptor(kernel_raw).ok()?;
+    if !desc.is_bootable_kernel() {
+        return None;
+    }
+    let clean_uuid =
+        default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+    let stock_auto = default_local_bls_entry(None, version);
+    let stock_uuid = clean_uuid.map(|u| default_local_bls_entry(Some(u), version));
+    let stock_recovery = stock_recovery_bls_entry(version);
+    let prev_auto = prev_kernel_raw.map(|raw| seeded_default_bls_entry(None, version, Some(raw)));
+    let prev_uuid = prev_kernel_raw
+        .zip(clean_uuid)
+        .map(|(raw, u)| seeded_default_bls_entry(Some(u), version, Some(raw)));
+
+    let matched_std_auto = bls_matches_stock_ignoring_version(&existing_entry, &stock_auto);
+    let matched_std_uuid = stock_uuid
+        .as_ref()
+        .is_some_and(|s| bls_matches_stock_ignoring_version(&existing_entry, s));
+    let matched_prev_or_recovery = bls_matches_stock_ignoring_version(&existing_entry, &stock_recovery)
+        || prev_auto
+            .as_ref()
+            .is_some_and(|s| bls_matches_stock_ignoring_version(&existing_entry, s))
+        || prev_uuid
+            .as_ref()
+            .is_some_and(|s| bls_matches_stock_ignoring_version(&existing_entry, s));
+    if !matched_std_auto && !matched_std_uuid && !matched_prev_or_recovery {
+        return None;
+    }
+    let target_uuid = if matched_std_auto && !desc.is_uki() {
+        None
+    } else {
+        clean_uuid
+    };
+    let refreshed = seeded_default_bls_entry(target_uuid, version, Some(kernel_raw));
+    if bls_matches_stock_ignoring_version(&existing_entry, &refreshed) {
+        return None;
+    }
+    Some(format_bls_entry(&refreshed).into_bytes())
+}
+
+/// If `existing_raw` is an unmodified stock `default_local_bls_entry` (`rw`) and `kernel_raw` is a
+/// signed UKI whose `default_cmdline` differs (e.g. upgrading to `--recovery` `ro`), return the
+/// refreshed BLS entry text; user-customized entries are never overwritten (`#134` R3-H10).
+#[cfg(test)]
+pub(crate) fn stock_default_bls_refresh_for_uki(
+    existing_raw: &[u8],
+    default_local_uuid: Option<&str>,
+    version: &str,
+    kernel_raw: &[u8],
+) -> Option<Vec<u8>> {
+    stock_default_bls_refresh_for_upgrade(existing_raw, None, default_local_uuid, version, kernel_raw)
+}
+
+/// Inspect any local or read-only Cloud `/boot` ESP filesystem, tagging every discovered BLS
+/// entry with its authoritative [`BlsEntrySource`] and canonical `qualified_id`.
+pub async fn read_esp_boot_state_for_source<F: Filesystem + ?Sized>(
+    esp: &F,
+    source: BlsEntrySource,
+    esp_volume: &str,
+    esp_read_only: bool,
     explicit: Option<&str>,
     cmdline_override: bool,
 ) -> Result<EspBootState, Error> {
-    let loader = read_esp_loader(esp)
-        .await
-        .map_err(|e| boot_error(BOOT_LOADER_CONF, e))?;
-    let oneshot = match esp_read_file(esp, &["loader", "oneshot"]).await {
-        Ok(raw) => {
-            let text = std::str::from_utf8(&raw)
-                .map_err(|_| boot_error(BOOT_ONESHOT_PATH, Errno::EINVAL))?
-                .trim();
-            (!text.is_empty()).then(|| text.to_owned())
+    source
+        .validate()
+        .map_err(|e| Error::because(Errno::EINVAL, e))?;
+    let loader = match esp_read_file_fs(esp, &["loader", "loader.conf"]).await {
+        Ok(raw) => parse_loader_conf(
+            std::str::from_utf8(&raw).map_err(|_| boot_error(BOOT_LOADER_CONF, Errno::EINVAL))?,
+        ),
+        Err(Errno::ENOENT) if source.is_cloud() => LoaderConfig::default(),
+        Err(e) => return Err(boot_error(BOOT_LOADER_CONF, e)),
+    };
+    let oneshot = if source.is_local() {
+        match esp_read_file_fs(esp, &["loader", "oneshot"]).await {
+            Ok(raw) => {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| boot_error(BOOT_ONESHOT_PATH, Errno::EINVAL))?
+                    .trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            }
+            Err(Errno::ENOENT) => None,
+            Err(e) => return Err(boot_error(BOOT_ONESHOT_PATH, e)),
         }
-        Err(Errno::ENOENT) => None,
-        Err(e) => return Err(boot_error(BOOT_ONESHOT_PATH, e)),
+    } else {
+        None
     };
     let cred = Cred::root();
     let dir_entries = async {
@@ -1151,32 +1939,51 @@ pub async fn read_esp_boot_state<H: HeadStore + 'static, P: PackStore + 'static>
         .filter(|de| valid_bls_entry_id(&de.name))
     {
         let path = format!("{BOOT_ENTRIES_DIR}/{}", de.name);
-        let raw = esp_read_file(esp, &["loader", "entries", &de.name])
+        let raw = esp_read_file_fs(esp, &["loader", "entries", &de.name])
             .await
             .map_err(|e| boot_error(&path, e))?;
         let text = std::str::from_utf8(&raw).map_err(|_| boot_error(&path, Errno::EINVAL))?;
         entries.push(
-            parse_bls_entry(&de.name, text)
+            parse_bls_entry_with_source(source.clone(), &de.name, text)
                 .map_err(|e| Error::because(Errno::EINVAL, format!("{path}: {e}")))?,
         );
     }
     sort_bls_entries(&mut entries);
-    let (selected, oneshot_used) = select_entry(
+    let (selected, oneshot_used) = select_entry_scoped(
         &entries,
         &loader,
         oneshot.as_deref(),
         explicit,
         cmdline_override,
+        &source,
     )?;
     Ok(EspBootState {
-        esp_volume: ESP_VOLUME_ID.into(),
-        esp_read_only: esp.is_read_only(),
+        source,
+        esp_volume: esp_volume.to_string(),
+        esp_read_only,
         loader,
         entries,
         oneshot,
         oneshot_used,
         selected,
     })
+}
+
+/// Inspect the local ESP without changing the loader configuration or consuming a selection.
+pub async fn read_esp_boot_state<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    explicit: Option<&str>,
+    cmdline_override: bool,
+) -> Result<EspBootState, Error> {
+    read_esp_boot_state_for_source(
+        esp,
+        BlsEntrySource::Local,
+        ESP_VOLUME_ID,
+        esp.is_read_only(),
+        explicit,
+        cmdline_override,
+    )
+    .await
 }
 
 pub(crate) async fn consume_esp_oneshot<H: HeadStore + 'static, P: PackStore + 'static>(
@@ -1209,13 +2016,32 @@ async fn read_esp_loader<H: HeadStore + 'static, P: PackStore + 'static>(
     ))
 }
 
-/// Update `default <entry_id>` inside the independent ESP's `/loader/loader.conf` durably.
+/// Update `default <entry_id>` inside the independent local ESP's `/loader/loader.conf` durably.
+/// Strips a `local:` prefix to canonical bare `<entry_id>` and strictly rejects `cloud:` IDs.
 pub async fn write_esp_default<H: HeadStore + 'static, P: PackStore + 'static>(
     esp: &CowFs<H, P>,
     entry_id: &str,
 ) -> vfs::Result<()> {
+    let trimmed = entry_id.trim();
+    let bare = if let Some(rest) = trimmed.strip_prefix("local:") {
+        rest
+    } else if trimmed.contains(':') {
+        return Err(Errno::EINVAL);
+    } else {
+        trimmed
+    };
+    if bare.is_empty()
+        || bare.len() > 128
+        || bare.starts_with('.')
+        || bare.contains([':', '/', '\\', '\0'])
+        || !bare.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'*' | b'?')
+        })
+    {
+        return Err(Errno::EINVAL);
+    }
     let mut cfg = read_esp_loader(esp).await?;
-    cfg.default = Some(entry_id.to_string());
+    cfg.default = Some(bare.to_string());
     esp_write_file(
         esp,
         &["loader"],
@@ -1227,15 +2053,17 @@ pub async fn write_esp_default<H: HeadStore + 'static, P: PackStore + 'static>(
     Ok(())
 }
 
-/// Save a BLS entry into `/loader/entries/<id>` on the independent ESP (optionally setting default).
+/// Save a local BLS entry into `/loader/entries/<id>` on the independent local ESP (optionally
+/// setting default). Strictly rejects `BlsEntrySource::Cloud` entries.
 pub async fn save_esp_entry<H: HeadStore + 'static, P: PackStore + 'static>(
     esp: &CowFs<H, P>,
     entry: &BlsEntry,
     set_default: bool,
 ) -> vfs::Result<()> {
-    if !valid_bls_entry_id(&entry.id) {
+    if entry.source.is_cloud() || !valid_bls_entry_id(&entry.id) {
         return Err(Errno::EINVAL);
     }
+    entry.effective_qualified_id().map_err(|_| Errno::EINVAL)?;
     esp_write_file(
         esp,
         &["loader", "entries"],
@@ -1251,9 +2079,9 @@ pub async fn save_esp_entry<H: HeadStore + 'static, P: PackStore + 'static>(
     Ok(())
 }
 
-/// Read a kernel descriptor directly from the independent ESP (path relative to `/boot`, e.g. `/boot/vmlinuz-os-wasm` or `/vmlinuz-os-wasm`).
-pub async fn read_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + 'static>(
-    esp: &CowFs<H, P>,
+/// Read a kernel/UKI descriptor directly from any local or Cloud ESP filesystem.
+pub async fn read_esp_kernel_descriptor_fs<F: Filesystem + ?Sized>(
+    esp: &F,
     linux_path: &str,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let rel = linux_path
@@ -1261,30 +2089,34 @@ pub async fn read_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + '
         .or_else(|| linux_path.strip_prefix('/'))
         .unwrap_or(linux_path);
     let parts: Vec<_> = rel.split('/').collect();
-    if parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
+    if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
         return Err(Errno::EINVAL);
     }
-    validate_kernel(&esp_read_file(esp, &parts).await?)
+    validate_kernel(&esp_read_file_fs(esp, &parts).await?)
 }
 
-/// Read and cryptographically verify (`os.kernel.v3` ML-DSA-87) a kernel descriptor and its
-/// adjacent `<linux_path>.sig` detached signature from the independent ESP.
+/// Read a kernel descriptor directly from the independent ESP (path relative to `/boot`, e.g. `/boot/vmlinuz-os-wasm` or `/vmlinuz-os-wasm`).
+pub async fn read_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    linux_path: &str,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    read_esp_kernel_descriptor_fs(esp, linux_path).await
+}
+
+/// Read and cryptographically verify (`os.kernel.v4` mandatory dual `ML-DSA-87` + `SLH-DSA-SHA2-256s`)
+/// a kernel/UKI descriptor and its adjacent `<linux_path>.sig` from the independent ESP.
 pub async fn read_verified_esp_kernel_descriptor<H: HeadStore + 'static, P: PackStore + 'static>(
     esp: &CowFs<H, P>,
     linux_path: &str,
     trust: &image::Trust,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
-    read_verified_esp_kernel_descriptor_with_binding(esp, linux_path, trust, None).await
+    read_verified_esp_kernel_descriptor_with_binding_fs(esp, linux_path, trust, None).await
 }
 
-/// Read and cryptographically verify (`os.kernel.v3` ML-DSA-87) a kernel descriptor and its
-/// adjacent `<linux_path>.sig` detached signature from the independent ESP, enforcing C2 release
-/// artifact binding when `binding` is provided.
-pub async fn read_verified_esp_kernel_descriptor_with_binding<
-    H: HeadStore + 'static,
-    P: PackStore + 'static,
->(
-    esp: &CowFs<H, P>,
+/// Generic `Filesystem` variant of [`read_verified_esp_kernel_descriptor_with_binding`] used by
+/// both local OPFS ESP and strictly read-only Cloud `/boot` ESP verification.
+pub async fn read_verified_esp_kernel_descriptor_with_binding_fs<F: Filesystem + ?Sized>(
+    esp: &F,
     linux_path: &str,
     trust: &image::Trust,
     binding: Option<&ReleaseKernelBinding>,
@@ -1297,13 +2129,13 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding<
     if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
         return Err(Errno::EINVAL);
     }
-    let raw = esp_read_file(esp, &parts).await?;
+    let raw = esp_read_file_fs(esp, &parts).await?;
     let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
     if let Some(last) = sig_parts.last_mut() {
         last.push_str(".sig");
     }
     let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
-    let sig = esp_read_file(esp, &sig_refs).await.map_err(|e| {
+    let sig = esp_read_file_fs(esp, &sig_refs).await.map_err(|e| {
         if e == Errno::ENOENT {
             Errno::EACCES
         } else {
@@ -1315,6 +2147,21 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding<
         b.verify_descriptor(&raw, &desc)?;
     }
     Ok(desc)
+}
+
+/// Read and cryptographically verify (`os.kernel.v4` mandatory dual signature) a kernel/UKI
+/// descriptor and its adjacent `<linux_path>.sig` from the independent ESP, enforcing C2/UKI
+/// release artifact binding when `binding` is provided.
+pub async fn read_verified_esp_kernel_descriptor_with_binding<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+>(
+    esp: &CowFs<H, P>,
+    linux_path: &str,
+    trust: &image::Trust,
+    binding: Option<&ReleaseKernelBinding>,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    read_verified_esp_kernel_descriptor_with_binding_fs(esp, linux_path, trust, binding).await
 }
 
 /// Read an `os.wasm.initramfs` descriptor from the independent ESP.
@@ -1330,18 +2177,13 @@ pub async fn read_esp_initramfs_descriptor<H: HeadStore + 'static, P: PackStore 
     if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
         return Err(Errno::EINVAL);
     }
-    let raw = esp_read_file(esp, &parts).await?;
+    let raw = esp_read_file_fs(esp, &parts).await?;
     validate_initramfs(&raw)
 }
 
-/// Read and cryptographically verify (`os.kernel.v3` ML-DSA-87) an `os.wasm.initramfs` descriptor
-/// and its adjacent `<initrd_path>.sig` detached signature from the independent ESP, enforcing
-/// F1/H2 release artifact binding when `binding` is provided.
-pub async fn read_verified_esp_initramfs_descriptor_with_binding<
-    H: HeadStore + 'static,
-    P: PackStore + 'static,
->(
-    esp: &CowFs<H, P>,
+/// Generic `Filesystem` variant of [`read_verified_esp_initramfs_descriptor_with_binding`].
+pub async fn read_verified_esp_initramfs_descriptor_with_binding_fs<F: Filesystem + ?Sized>(
+    esp: &F,
     initrd_path: &str,
     trust: &image::Trust,
     binding: Option<&ReleaseKernelBinding>,
@@ -1354,13 +2196,13 @@ pub async fn read_verified_esp_initramfs_descriptor_with_binding<
     if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
         return Err(Errno::EINVAL);
     }
-    let raw = esp_read_file(esp, &parts).await?;
+    let raw = esp_read_file_fs(esp, &parts).await?;
     let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
     if let Some(last) = sig_parts.last_mut() {
         last.push_str(".sig");
     }
     let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
-    let sig = esp_read_file(esp, &sig_refs).await.map_err(|e| {
+    let sig = esp_read_file_fs(esp, &sig_refs).await.map_err(|e| {
         if e == Errno::ENOENT {
             Errno::EACCES
         } else {
@@ -1374,25 +2216,29 @@ pub async fn read_verified_esp_initramfs_descriptor_with_binding<
     Ok(desc)
 }
 
-/// Fail-closed Stage 1 ESP kernel & initramfs verification shared by `boot_cowfs_root`,
-/// `boot_stage1_standalone`, and `TwoStageBoot`.
-///
-/// - When `policy.trust` is `Some(trust)`: cryptographically verifies `<linux>` + `<linux>.sig`
-///   under `os.kernel.v3` AND verifies ALL `entry.initrd` entries (falling back to
-///   `kernel.initramfs` when `entry.initrd` is empty) with their adjacent `<initrd>.sig` under
-///   `os.kernel.v3`, enforcing `policy.binding` (`kernel_descriptor_sha384`, `client_kernel_sha384`,
-///   `initramfs_descriptor_sha384`, and `release.initramfs`). `allow_unsigned_kernel` is ignored
-///   when trust is present.
-/// - When `policy.trust` is `None`: fails closed with `Errno::EACCES` unless
-///   `policy.allow_unsigned_kernel == true` AND `policy.binding.is_none()`.
-pub async fn verify_esp_boot_kernel<H: HeadStore + 'static, P: PackStore + 'static>(
+/// Read and cryptographically verify (`os.kernel.v4` mandatory dual signature) an `os.wasm.initramfs`
+/// descriptor and its adjacent `<initrd_path>.sig` from the independent ESP.
+pub async fn read_verified_esp_initramfs_descriptor_with_binding<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+>(
     esp: &CowFs<H, P>,
+    initrd_path: &str,
+    trust: &image::Trust,
+    binding: Option<&ReleaseKernelBinding>,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    read_verified_esp_initramfs_descriptor_with_binding_fs(esp, initrd_path, trust, binding).await
+}
+
+/// Fail-closed Stage 1 ESP kernel/UKI & initramfs verification over any local or Cloud `Filesystem`.
+pub async fn verify_esp_boot_kernel_fs<F: Filesystem + ?Sized>(
+    esp: &F,
     entry: &BlsEntry,
     policy: &KernelVerificationPolicy<'_>,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let linux_path = entry.kernel_path();
     if let Some(trust) = policy.trust {
-        let desc = read_verified_esp_kernel_descriptor_with_binding(
+        let desc = read_verified_esp_kernel_descriptor_with_binding_fs(
             esp,
             &linux_path,
             trust,
@@ -1413,7 +2259,7 @@ pub async fn verify_esp_boot_kernel<H: HeadStore + 'static, P: PackStore + 'stat
             return Err(Errno::EACCES);
         }
         for initrd_path in &initrd_paths {
-            let initrd_desc = read_verified_esp_initramfs_descriptor_with_binding(
+            let initrd_desc = read_verified_esp_initramfs_descriptor_with_binding_fs(
                 esp,
                 initrd_path,
                 trust,
@@ -1428,10 +2274,20 @@ pub async fn verify_esp_boot_kernel<H: HeadStore + 'static, P: PackStore + 'stat
         }
         Ok(desc)
     } else if policy.allow_unsigned_kernel && policy.binding.is_none() {
-        read_esp_kernel_descriptor(esp, &linux_path).await
+        read_esp_kernel_descriptor_fs(esp, &linux_path).await
     } else {
         Err(Errno::EACCES)
     }
+}
+
+/// Fail-closed Stage 1 ESP kernel & initramfs verification shared by `boot_cowfs_root`,
+/// `boot_stage1_standalone`, and `TwoStageBoot`.
+pub async fn verify_esp_boot_kernel<H: HeadStore + 'static, P: PackStore + 'static>(
+    esp: &CowFs<H, P>,
+    entry: &BlsEntry,
+    policy: &KernelVerificationPolicy<'_>,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    verify_esp_boot_kernel_fs(esp, entry, policy).await
 }
 
 // The ABI parsers serve inspection callers and skip malformed lines. At boot each
@@ -1894,11 +2750,21 @@ pub(crate) async fn unwind_dm_mappers(dm_reg: &DmCryptRegistry, names: &[String]
     }
 }
 
-async fn unlock_crypttab_at_prefix(
+/// Unlock all non-`noauto` `/etc/crypttab` LUKS2 devices under `prefix`, invoking `prompter` for
+/// interactive (`key_file: None`, i.e. `none` / `-`) entries up to `opts.tries.clamp(1, 16)`
+/// attempts on `Errno::EACCES`. Immediately zeroizes and drops each passphrase/keyfile buffer
+/// right after `stream_open_luks2`. Honors `nofail` on cancellation or retry exhaustion.
+pub async fn unlock_crypttab_at_prefix_with_prompter<F, Fut>(
     vfs: &Vfs,
     dm_reg: &DmCryptRegistry,
     prefix: &str,
-) -> Result<(Vec<String>, Vec<String>), Error> {
+    qualified_entry_id: &str,
+    mut prompter: F,
+) -> Result<(Vec<String>, Vec<String>), Error>
+where
+    F: FnMut(CrypttabPromptRequest) -> Fut,
+    Fut: Future<Output = Option<Zeroizing<Vec<u8>>>>,
+{
     let text = read_optional_text(vfs, &join_prefix(prefix, CRYPTTAB_PATH))
         .await?
         .unwrap_or_default();
@@ -1911,26 +2777,19 @@ async fn unlock_crypttab_at_prefix(
         if opts.noauto {
             continue;
         }
-        let result = async {
-            let key = entry.key_file.as_ref().ok_or(Errno::EACCES)?;
-            let key_bytes = read_secret_file_capped(
-                vfs,
-                &join_prefix(prefix, key),
-                abi::boot::LUKS2_MAX_KEYFILE_BYTES,
-            )
-            .await?;
-            let open_flags = if opts.readonly {
-                abi::O_RDONLY
-            } else {
-                abi::O_RDWR
-            };
-            // `/dev/*` backing devices live in Stage 1 `devtmpfs` at `/dev/...` pre-pivot
-            // (never under `/sysroot/dev/...`, `BOOT-R3-P1-02`).
-            let backing_path = if entry.device.starts_with("/dev/") {
-                entry.device.clone()
-            } else {
-                join_prefix(prefix, &entry.device)
-            };
+        let open_flags = if opts.readonly {
+            abi::O_RDONLY
+        } else {
+            abi::O_RDWR
+        };
+        // `/dev/*` backing devices live in Stage 1 `devtmpfs` at `/dev/...` pre-pivot
+        // (never under `/sysroot/dev/...`, `BOOT-R3-P1-02`).
+        let backing_path = if entry.device.starts_with("/dev/") {
+            entry.device.clone()
+        } else {
+            join_prefix(prefix, &entry.device)
+        };
+        let result: vfs::Result<CryptMappingStatus> = async {
             let backing_fd = vfs
                 .openat(
                     INIT_PID,
@@ -1945,15 +2804,82 @@ async fn unlock_crypttab_at_prefix(
                 fds.borrow().get(backing_fd)?
             };
             let _ = vfs.close(INIT_PID, backing_fd).await;
-
-            let file_size = backing_file.metadata().await?.size;
-            let unlocked = match stream_open_luks2(&backing_file, file_size, &key_bytes).await {
-                Ok(u) => u,
+            let file_size = match backing_file.metadata().await {
+                Ok(m) => m.size,
                 Err(e) => {
                     let _ = backing_file.close().await;
                     return Err(e);
                 }
             };
+
+            let unlocked = if let Some(ref key) = entry.key_file {
+                let key_bytes = match read_secret_file_capped(
+                    vfs,
+                    &join_prefix(prefix, key),
+                    abi::boot::LUKS2_MAX_KEYFILE_BYTES,
+                )
+                .await
+                {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = backing_file.close().await;
+                        return Err(e);
+                    }
+                };
+                let open_res = stream_open_luks2(&backing_file, file_size, &key_bytes).await;
+                drop(key_bytes);
+                match open_res {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = backing_file.close().await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                let max_tries = opts.tries.clamp(1, MAX_CRYPTTAB_TRIES);
+                let mut last_error: Option<String> = None;
+                let mut unlocked_opt = None;
+                for attempt in 1..=max_tries {
+                    let req = CrypttabPromptRequest {
+                        qualified_entry_id: qualified_entry_id.to_string(),
+                        mapper_name: entry.name.clone(),
+                        device: entry.device.clone(),
+                        attempt,
+                        max_tries,
+                        readonly: opts.readonly,
+                        error: last_error.take(),
+                    };
+                    let Some(passphrase) = prompter(req).await else {
+                        let _ = backing_file.close().await;
+                        return Err(Errno::EACCES);
+                    };
+                    let open_res = stream_open_luks2(&backing_file, file_size, &passphrase).await;
+                    drop(passphrase);
+                    match open_res {
+                        Ok(u) => {
+                            unlocked_opt = Some(u);
+                            break;
+                        }
+                        Err(Errno::EACCES) if attempt < max_tries => {
+                            last_error = Some(format!(
+                                "Incorrect passphrase (attempt {attempt}/{max_tries})."
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = backing_file.close().await;
+                            return Err(e);
+                        }
+                    }
+                }
+                match unlocked_opt {
+                    Some(u) => u,
+                    None => {
+                        let _ = backing_file.close().await;
+                        return Err(Errno::EACCES);
+                    }
+                }
+            };
+
             let status = match dm_reg
                 .create_mapping_from_unlocked(
                     &Cred::root(),
@@ -2007,11 +2933,330 @@ async fn unlock_crypttab_at_prefix(
     Ok((warnings, unlocked_names))
 }
 
-/// Mount non-`noauto`, non-`_netdev` entries from `/etc/fstab` onto `system_namespace()` right
-/// after `switch_root` pivots `/` (before user login sessions clone `system_namespace()`).
-/// Already-mounted targets (`/`, `/home`, `/usr`, `/tmp`, `/proc`, `/dev`, `/run`) are skipped
-/// idempotently. Respects `allow_mkdir` so unmodified `ForkOnBusy` forks are never dirtied.
-pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<Vec<String>, Error> {
+#[cfg(test)]
+async fn unlock_crypttab_at_prefix(
+    vfs: &Vfs,
+    dm_reg: &DmCryptRegistry,
+    prefix: &str,
+) -> Result<(Vec<String>, Vec<String>), Error> {
+    unlock_crypttab_at_prefix_with_prompter(
+        vfs,
+        dm_reg,
+        prefix,
+        "local:os-local.conf",
+        browser_crypttab_prompter,
+    )
+    .await
+}
+
+fn normalize_fstab_target(raw: &str) -> vfs::Result<String> {
+    if raw.is_empty()
+        || !raw.starts_with('/')
+        || raw.contains('\0')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(Errno::EINVAL);
+    }
+    // H8 (#134): Collapse duplicate and trailing `/` segments identically to VFS path walking
+    // (`crates/vfs/src/walk.rs`) so targets like `//usr`, `/usr//`, or `///boot` cannot bypass
+    // `LOCKED_SYSTEM_PATHS`.
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." || seg == "." {
+            return Err(Errno::EPERM);
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", segs.join("/")))
+    }
+}
+
+fn is_locked_system_path(norm_target: &str) -> bool {
+    LOCKED_SYSTEM_PATHS.iter().any(|&p| {
+        norm_target == p || (p != "/" && norm_target.starts_with(&format!("{p}/")))
+    })
+}
+
+fn is_canonical_default_system_fstab_entry(
+    norm_target: &str,
+    entry: &abi::boot::FstabEntry,
+    opts: &abi::boot::FstabOptions,
+) -> bool {
+    let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+    let is_remount = (opts.mount_flags & abi::mount_flags::MS_REMOUNT) != 0;
+    if is_bind || is_remount {
+        return false;
+    }
+    match norm_target {
+        "/" => matches!(entry.vfstype.as_str(), "cowfs" | "cloudfs" | "tmpfs"),
+        "/boot" => {
+            entry.vfstype == "cowfs" && entry.spec == format!("UUID={ESP_VOLUME_ID}")
+        }
+        "/usr" => {
+            entry.vfstype == "image" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0
+        }
+        _ => false,
+    }
+}
+
+fn policy_root_is_read_only(policy: &LockedBootPolicy) -> bool {
+    match &policy.root_target {
+        abi::boot::RootTarget::CowfsLocal { read_only, .. }
+        | abi::boot::RootTarget::CloudFs { read_only, .. }
+        | abi::boot::RootTarget::Oci { read_only, .. }
+        | abi::boot::RootTarget::RemoteCowfs { read_only, .. } => *read_only,
+        abi::boot::RootTarget::Ephemeral => false,
+    }
+}
+
+/// Strictly validate a single non-swap, non-`noauto` `/etc/fstab` entry against the immutable
+/// Stage 1 [`LockedBootPolicy`] and active `crypttab` mapper set (`#134` Phase 3).
+pub fn validate_fstab_entry_against_policy(
+    entry: &abi::boot::FstabEntry,
+    opts: &abi::boot::FstabOptions,
+    policy: Option<&LockedBootPolicy>,
+    active_crypt_mappers: &BTreeSet<String>,
+    already_mounted: &BTreeSet<String>,
+) -> vfs::Result<String> {
+    let norm_target = normalize_fstab_target(&entry.file)?;
+    let src = resolve_fstab_source(&entry.spec, &entry.vfstype);
+
+    // Reject network/remote filesystems lacking `_netdev`.
+    let is_remote_fs = entry.spec.starts_with("remote:")
+        || src.starts_with("remote:")
+        || matches!(entry.vfstype.as_str(), "sharefs" | "cloudfs");
+    if is_remote_fs && !opts.netdev {
+        return Err(Errno::EPERM);
+    }
+
+    // Reject `/dev/mapper/<name>` sources that were not unlocked from active `crypttab`.
+    for candidate in [entry.spec.as_str(), src.as_str()] {
+        if let Some(mapper) = candidate.strip_prefix("/dev/mapper/")
+            && (mapper.is_empty()
+                || mapper.contains(['/', '\\', '\0'])
+                || mapper == "."
+                || mapper == ".."
+                || !active_crypt_mappers.contains(mapper))
+        {
+            return Err(Errno::EPERM);
+        }
+    }
+
+    let is_remount = (opts.mount_flags & abi::mount_flags::MS_REMOUNT) != 0;
+    if is_locked_system_path(&norm_target) {
+        if is_remount {
+            return Err(Errno::EPERM);
+        }
+        let allowed_existing = already_mounted.contains(&norm_target)
+            && is_canonical_default_system_fstab_entry(&norm_target, entry, opts);
+        if !allowed_existing {
+            return Err(Errno::EPERM);
+        }
+    }
+
+    // Prevent weakening `nodev`/`nosuid` on `/tmp` or remounting read-only targets `rw`.
+    if norm_target == "/tmp" {
+        let required_tmp_flags = abi::mount_flags::MS_NODEV | abi::mount_flags::MS_NOSUID;
+        if is_remount || (opts.mount_flags & required_tmp_flags) != required_tmp_flags {
+            return Err(Errno::EPERM);
+        }
+    }
+    if is_remount
+        && policy.is_some_and(policy_root_is_read_only)
+        && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+    {
+        return Err(Errno::EPERM);
+    }
+
+    // Under `systemd.volatile=yes`, disallow persistent read-write mounts over `/var` or `/etc`.
+    // R2-H9 (#134): For `MS_BIND` mounts, `entry.vfstype` is ignored by the mount layer, so NEVER
+    // allow a spoofed `vfstype == "tmpfs"` on a bind mount under volatile `/var`/`/etc`; only an
+    // explicit read-only bind (enforced post-bind with `MS_BIND | MS_REMOUNT | MS_RDONLY`) with
+    // `vfstype` of `"none"` or `"auto"` may target volatile `/var`.
+    let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+    if policy.is_some_and(|p| p.volatile_mode)
+        && (norm_target == "/var"
+            || norm_target.starts_with("/var/")
+            || norm_target == "/etc"
+            || norm_target.starts_with("/etc/"))
+    {
+        if is_bind {
+            if !matches!(entry.vfstype.as_str(), "none" | "auto")
+                || (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+            {
+                return Err(Errno::EPERM);
+            }
+        } else if entry.vfstype != "tmpfs" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+        {
+            return Err(Errno::EPERM);
+        }
+    }
+
+    Ok(norm_target)
+}
+
+/// Reject any existing symlink component along `norm_target` rooted at `prefix` (`lstat` /
+/// `follow_symlinks = false`) BEFORE comparing against locked system paths or invoking `mount`
+/// (`#134` R2-H8). Stops at the first missing (`ENOENT`) segment when directories have not been
+/// created yet.
+pub async fn reject_symlink_ancestors_at_prefix(
+    vfs: &Vfs,
+    prefix: &str,
+    norm_target: &str,
+) -> vfs::Result<()> {
+    let clean_prefix = prefix.trim_end_matches('/');
+    let mut cur = if clean_prefix.is_empty() {
+        String::new()
+    } else {
+        clean_prefix.to_string()
+    };
+    for seg in norm_target.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(seg);
+        match vfs.statat(INIT_PID, StartAnchor::Root, &cur, false).await {
+            Ok(st) => {
+                if st.kind() == abi::S_IFLNK {
+                    return Err(Errno::EPERM);
+                }
+            }
+            Err(Errno::ENOENT) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Validate a Stage 1 / desktop boot-option `bind_mounts` entry target against the immutable
+/// [`LockedBootPolicy`] without modifying mounts, returning the normalized guest target path
+/// (`#134` R2-H8 / R3-H14).
+pub async fn validate_boot_bind_mount(
+    vfs: &Vfs,
+    prefix: &str,
+    target: &str,
+    read_only: bool,
+    policy: &LockedBootPolicy,
+) -> Result<String, Error> {
+    let raw_target = if target.starts_with('/') {
+        target.to_string()
+    } else {
+        return Err(boot_error(target, Errno::EPERM));
+    };
+    let norm_target = normalize_fstab_target(&raw_target).map_err(|e| boot_error(target, e))?;
+    reject_symlink_ancestors_at_prefix(vfs, prefix, &norm_target)
+        .await
+        .map_err(|e| boot_error(target, e))?;
+    if is_locked_system_path(&norm_target) {
+        return Err(boot_error(target, Errno::EPERM));
+    }
+    if policy.volatile_mode
+        && (norm_target == "/var"
+            || norm_target.starts_with("/var/")
+            || norm_target == "/etc"
+            || norm_target.starts_with("/etc/"))
+        && !read_only
+    {
+        return Err(boot_error(target, Errno::EPERM));
+    }
+    Ok(norm_target)
+}
+
+/// Validate and apply a Stage 1 / desktop boot-option `bind_mounts` entry against the immutable
+/// [`LockedBootPolicy`] (`#134` R2-H8 / R2-H9 / R4-H20): rejects locked system paths (`/`, `/boot`,
+/// `/usr`, `/etc`, `/proc`, `/dev`, `/sys`, `/run`), rejects any symlink component along the target
+/// path, rejects writable binds under volatile `/var` or `/etc`, and applies `MS_BIND | MS_RDONLY`
+/// atomically in the initial `Vfs::mount` call without a redundant pathname follow-up remount.
+pub async fn validate_and_apply_boot_bind_mount(
+    vfs: &Vfs,
+    prefix: &str,
+    source: &str,
+    target: &str,
+    read_only: bool,
+    policy: &LockedBootPolicy,
+) -> Result<(), Error> {
+    let _ = validate_and_apply_boot_bind_mount_tracked(
+        vfs, prefix, source, target, read_only, policy,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn mount_returning_ids_seam(
+    vfs: &Vfs,
+    pid: u32,
+    source: &str,
+    target: &str,
+    fstype: Option<&str>,
+    flags: u64,
+    data: Option<&str>,
+) -> vfs::Result<Vec<vfs::MountId>> {
+    vfs.mount_returning_ids(pid, source, target, fstype, flags, data)
+        .await
+}
+
+/// Same as [`validate_and_apply_boot_bind_mount`], additionally returning the resolved destination
+/// path and every allocated [`vfs::MountId`] (`[root_id, cloned_children...]`) so rollback
+/// strictly verifies full owned-subtree identity (`#134` R4-H20 / R5-H13 / R6-H10).
+pub async fn validate_and_apply_boot_bind_mount_tracked(
+    vfs: &Vfs,
+    prefix: &str,
+    source: &str,
+    target: &str,
+    read_only: bool,
+    policy: &LockedBootPolicy,
+) -> Result<(String, Vec<vfs::MountId>), Error> {
+    let norm_target = validate_boot_bind_mount(vfs, prefix, target, read_only, policy).await?;
+    let dst = if prefix.trim_end_matches('/').is_empty() {
+        norm_target
+    } else {
+        join_prefix(prefix, &norm_target)
+    };
+    let flags = abi::mount_flags::MS_BIND
+        | if read_only {
+            abi::mount_flags::MS_RDONLY
+        } else {
+            0
+        };
+    let mount_ids = mount_returning_ids_seam(vfs, INIT_PID, source, &dst, None, flags, None)
+        .await
+        .map_err(|e| boot_error(target, e))?;
+    Ok((dst, mount_ids))
+}
+
+/// Mount policy-validated non-`noauto`, non-`_netdev` entries from `/etc/fstab` onto
+/// `system_namespace()` right after `switch_root` pivots `/`.
+pub async fn mount_local_fstab_entries_with_policy(
+    vfs: &Vfs,
+    allow_mkdir: bool,
+    policy: Option<&LockedBootPolicy>,
+    active_crypt_mappers: &BTreeSet<String>,
+) -> Result<Vec<String>, Error> {
+    mount_local_fstab_entries_with_policy_tracked(
+        vfs,
+        allow_mkdir,
+        policy,
+        active_crypt_mappers,
+        None,
+    )
+    .await
+}
+
+/// Same as [`mount_local_fstab_entries_with_policy`], additionally recording each newly created
+/// `(target, MountId)` and any `MS_REC | MS_BIND` cloned descendant IDs into `created_mounts` so
+/// pre-pivot rollback unwinds only mounts created by this boot attempt (`#134` R5-H13 / R6-H10 /
+/// R6-M15). Pre-existing `MS_REMOUNT`/`MS_MOVE` targets are never enrolled.
+pub async fn mount_local_fstab_entries_with_policy_tracked(
+    vfs: &Vfs,
+    allow_mkdir: bool,
+    policy: Option<&LockedBootPolicy>,
+    active_crypt_mappers: &BTreeSet<String>,
+    created_mounts: Option<&std::cell::RefCell<crate::boot_stage::TrackedBootMounts>>,
+) -> Result<Vec<String>, Error> {
     let fstab_text = read_optional_text(vfs, FSTAB_PATH)
         .await?
         .unwrap_or_default();
@@ -2019,7 +3264,7 @@ pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<V
     if fstab_text.trim().is_empty() {
         return Ok(warnings);
     }
-    let mut mounted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut mounted: BTreeSet<String> = BTreeSet::new();
     {
         let mi_text = read_optional_text(vfs, "/proc/1/mountinfo")
             .await?
@@ -2028,8 +3273,9 @@ pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<V
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 5 {
                 let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
-                let norm = t.trim_end_matches('/');
-                mounted.insert(if norm.is_empty() { "/".into() } else { norm.into() });
+                if let Ok(norm) = normalize_fstab_target(&t) {
+                    mounted.insert(norm);
+                }
             }
         }
     }
@@ -2039,17 +3285,28 @@ pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<V
             continue;
         }
         let opts = entry.parsed_options();
-        if opts.noauto || opts.netdev {
+        if opts.noauto {
             continue;
         }
-        let norm_target = {
-            let t = entry.file.trim_end_matches('/');
-            if t.is_empty() {
-                "/".to_string()
-            } else {
-                t.to_string()
-            }
-        };
+        // R2-H8 (#134): Reject any symlink ancestor on disk BEFORE comparing against locked
+        // system paths or creating directories/mounting (and strictly before `nofail` tolerance).
+        let pre_norm = normalize_fstab_target(&entry.file).map_err(|e| boot_error(&entry.file, e))?;
+        reject_symlink_ancestors_at_prefix(vfs, "", &pre_norm)
+            .await
+            .map_err(|e| boot_error(&entry.file, e))?;
+        // Policy validation runs strictly BEFORE `nofail` tolerance or `_netdev` skip so
+        // `remote:`/`sharefs` lacking `_netdev` and system-path shadowing fail closed (`EPERM`).
+        let norm_target = validate_fstab_entry_against_policy(
+            &entry,
+            &opts,
+            policy,
+            active_crypt_mappers,
+            &mounted,
+        )
+        .map_err(|e| boot_error(&entry.file, e))?;
+        if opts.netdev {
+            continue;
+        }
         if mounted.contains(&norm_target) {
             continue;
         }
@@ -2061,16 +3318,37 @@ pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<V
             Some(entry.vfstype.as_str())
         };
         let data = (!opts.fs_data.is_empty()).then_some(opts.fs_data.as_str());
+        let creates_new_mount = (opts.mount_flags
+            & (abi::mount_flags::MS_REMOUNT | abi::mount_flags::MS_MOVE))
+            == 0;
         let result = async {
             if allow_mkdir {
-                ensure_dir(vfs, &entry.file, 0o755).await?;
+                ensure_dir(vfs, &norm_target, 0o755).await?;
             }
-            vfs.mount(INIT_PID, &src, &entry.file, fstype, opts.mount_flags, data)
-                .await
+            reject_symlink_ancestors_at_prefix(vfs, "", &norm_target).await?;
+            // R4-H20 / R5-H13 / R6-H10 (#134): `Vfs::mount_returning_ids` applies `MS_RDONLY`
+            // and requested bind flags atomically on initial `MS_BIND` (and recursive `MS_REC`
+            // clones), returning every allocated `MountId` for full-subtree rollback tracking.
+            let mount_ids = mount_returning_ids_seam(
+                vfs,
+                INIT_PID,
+                &src,
+                &norm_target,
+                fstype,
+                opts.mount_flags,
+                data,
+            )
+            .await?;
+            Ok(mount_ids)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(mount_ids) => {
+                // R6-M15 (#134): Only enroll newly created mounts, never pre-existing `MS_REMOUNT`
+                // / `MS_MOVE` mount IDs.
+                if creates_new_mount && let Some(cell) = created_mounts {
+                    cell.borrow_mut().record(norm_target.clone(), mount_ids);
+                }
                 mounted.insert(norm_target);
             }
             Err(e) if opts.nofail => warnings.push(boot_error(&entry.file, e).to_string()),
@@ -2078,6 +3356,95 @@ pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<V
         }
     }
     Ok(warnings)
+}
+
+/// Preflight-validate every non-swap, non-`noauto` entry in `<sysroot_prefix>/etc/fstab`
+/// against the kernel-held immutable [`LockedBootPolicy`] and active `crypttab` mappers before
+/// handing off to the packaged Stage 1 initramfs -> Stage 2 PID 1 (`#134` H8).
+pub async fn validate_sysroot_fstab_against_policy(
+    vfs: &Vfs,
+    sysroot_prefix: &str,
+    policy: &LockedBootPolicy,
+    active_crypt_mappers: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let fstab_path = join_prefix(sysroot_prefix, FSTAB_PATH);
+    let fstab_text = read_optional_text(vfs, &fstab_path)
+        .await?
+        .unwrap_or_default();
+    if fstab_text.trim().is_empty() {
+        return Ok(());
+    }
+    let prefix = sysroot_prefix.trim_end_matches('/');
+    let mut mounted: BTreeSet<String> = ["/proc", "/sys", "/dev", "/run"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mi_text = read_optional_text(vfs, "/proc/1/mountinfo")
+        .await?
+        .ok_or_else(|| boot_error("/proc/1/mountinfo", Errno::ENOENT))?;
+    for line in mi_text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
+            if let Ok(norm) = normalize_fstab_target(&t) {
+                if norm == prefix {
+                    mounted.insert("/".to_string());
+                } else if let Some(rest) = norm.strip_prefix(prefix)
+                    && rest.starts_with('/')
+                {
+                    mounted.insert(rest.to_string());
+                }
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    for entry in parse_boot_table(&fstab_text, &fstab_path, parse_fstab, &mut warnings)? {
+        if entry.is_swap_or_ignore() {
+            continue;
+        }
+        let opts = entry.parsed_options();
+        if opts.noauto {
+            continue;
+        }
+        let pre_norm = normalize_fstab_target(&entry.file).map_err(|e| boot_error(&entry.file, e))?;
+        reject_symlink_ancestors_at_prefix(vfs, sysroot_prefix, &pre_norm)
+            .await
+            .map_err(|e| boot_error(&entry.file, e))?;
+        validate_fstab_entry_against_policy(
+            &entry,
+            &opts,
+            Some(policy),
+            active_crypt_mappers,
+            &mounted,
+        )
+        .map_err(|e| boot_error(&entry.file, e))?;
+    }
+    Ok(())
+}
+
+/// Mount non-`noauto`, non-`_netdev` entries from `/etc/fstab` onto `system_namespace()` right
+/// after `switch_root` pivots `/`, automatically loading `/run/os/boot-policy.json` and active
+/// `crypttab` mappers from `/run/crypttab/status.json` when present.
+pub async fn mount_local_fstab_entries(vfs: &Vfs, allow_mkdir: bool) -> Result<Vec<String>, Error> {
+    let policy = match read_optional_text(vfs, BOOT_POLICY_PATH).await? {
+        Some(text) => {
+            let p: LockedBootPolicy = serde_json::from_str(&text)
+                .map_err(|_| boot_error(BOOT_POLICY_PATH, Errno::EINVAL))?;
+            p.validate()
+                .map_err(|e| Error::because(Errno::EINVAL, e))?;
+            Some(p)
+        }
+        None => None,
+    };
+    let active_mappers: BTreeSet<String> = match read_optional_text(vfs, CRYPTTAB_STATUS_PATH).await?
+    {
+        Some(text) => serde_json::from_str::<BTreeMap<String, CryptMappingStatus>>(&text)
+            .map_err(|_| boot_error(CRYPTTAB_STATUS_PATH, Errno::EINVAL))?
+            .into_keys()
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    mount_local_fstab_entries_with_policy(vfs, allow_mkdir, policy.as_ref(), &active_mappers).await
 }
 
 /// Complete live boot configuration snapshot returned by `ClientKernel::boot_menu_inspect`
@@ -2139,6 +3506,46 @@ pub async fn inspect_boot_menu(vfs: &Vfs, dm_reg: &DmCryptRegistry) -> BootMenuS
         crypttab,
         crypt_active,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_slh_sk(idx: u8) -> [u8; image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN] {
+    const KEYS: [&str; 3] = [
+        "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970ba60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b",
+        "25446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a680567a236718f52717916e6484e863f2d30b7949c8a63421b1d0e93070887ccd",
+        "34537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a597897b6d5f4133251708faecdec0b2a496887a6c5e4032241607f9ebddcfb1a39587796b5cc35cbb5f423575c1b4848a685d04f2782e0dafb7a455b3f56a9ca956e299c63",
+    ];
+    image::unhex::<128>(KEYS[(idx as usize) % KEYS.len()]).expect("valid test SLH-DSA key")
+}
+
+#[cfg(test)]
+pub(crate) fn test_dual_trust(
+    mldsa_seed: &[u8; image::ML_DSA_87_SEED_LEN],
+    slh_idx: u8,
+    min_release_seq: u64,
+) -> (image::Trust, [u8; image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN]) {
+    let slh_sk = test_slh_sk(slh_idx);
+    let pk = image::mldsa87_public_key_from_seed(mldsa_seed);
+    let slh_pk = image::slh_dsa_public_key_from_secret(&slh_sk).expect("slh pk");
+    let mut trust = image::Trust {
+        epoch: 1,
+        min_release_seq,
+        ..image::Trust::default()
+    };
+    trust.add_release_key(&pk).expect("add release mldsa");
+    trust.add_release_slh_key(&slh_pk).expect("add release slh");
+    (trust, slh_sk)
+}
+
+#[cfg(test)]
+pub(crate) fn test_sign_dual_bytes(
+    domain: &str,
+    bytes: &[u8],
+    mldsa_seed: &[u8; image::ML_DSA_87_SEED_LEN],
+    slh_sk: &[u8; image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
+) -> Vec<u8> {
+    serde_json::to_vec(&image::sign_dual_v4(domain, bytes, mldsa_seed, slh_sk).expect("dual sign"))
+        .expect("serialize dual sig")
 }
 
 #[cfg(test)]
@@ -2739,11 +4146,25 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let tracked_mounts =
+                std::cell::RefCell::new(crate::boot_stage::TrackedBootMounts::default());
             let result = crate::boot_stage::pivot_stage1_mounts(
                 &vfs,
                 "/sysroot",
+                None,
                 vec![("/proc", id, attachment)],
-                async { mount_local_fstab_entries(&vfs, false).await.map(drop) },
+                Some(&tracked_mounts),
+                async {
+                    mount_local_fstab_entries_with_policy_tracked(
+                        &vfs,
+                        false,
+                        None,
+                        &BTreeSet::new(),
+                        Some(&tracked_mounts),
+                    )
+                    .await
+                    .map(drop)
+                },
             )
             .await;
             assert!(result.unwrap_err().to_string().contains("/missing"));
@@ -3030,36 +4451,38 @@ mod tests {
     fn verify_descriptor_enforces_pqc_kernel_v3_signature_and_esp_sig_check() {
         block_on(async {
             let release_seed = [0x42u8; 32];
-            let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-            let trust = image::Trust {
-                format: "os.trust".to_string(),
-                version: image::TRUST_VERSION,
-                epoch: 1,
-                min_release_seq: 0,
-                root_mldsa_keys: BTreeMap::new(),
-                root_slh_keys: BTreeMap::new(),
-                release_keys: BTreeMap::from([
-                    image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
-                ]),
-                revoked: std::collections::BTreeSet::new(),
-            };
+            let (trust, slh_sk) = test_dual_trust(&release_seed, 0, 0);
 
-            let desc = default_kernel_descriptor("3.0.0-os");
+            let desc = default_kernel_descriptor("4.0.0-os");
             let raw = serde_json::to_vec(&desc).unwrap();
-            let sig = serde_json::to_vec(
-                &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &raw, &release_seed).unwrap(),
-            )
-            .unwrap();
+            let sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &raw,
+                &release_seed,
+                &slh_sk,
+            );
 
-            // Valid os.kernel.v3 signature succeeds.
+            // Valid os.kernel.v4 dual signature succeeds.
             let verified = verify_descriptor(&raw, &sig, &trust).unwrap();
             assert_eq!(verified, desc);
 
-            // Wrong domain signature (os.release.v3) is rejected with EACCES.
-            let wrong_domain_sig = serde_json::to_vec(
-                &image::sign_mldsa87(image::SIGNING_DOMAIN_RELEASE_V3, &raw, &release_seed).unwrap(),
+            // Legacy single-signature payload is strictly rejected (zero downgrade!).
+            let single_sig = serde_json::to_vec(
+                &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V4, &raw, &release_seed).unwrap(),
             )
             .unwrap();
+            assert_eq!(
+                verify_descriptor(&raw, &single_sig, &trust).unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Wrong domain signature (os.release.v4) is rejected with EACCES.
+            let wrong_domain_sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_RELEASE_V4,
+                &raw,
+                &release_seed,
+                &slh_sk,
+            );
             assert_eq!(
                 verify_descriptor(&raw, &wrong_domain_sig, &trust).unwrap_err(),
                 Errno::EACCES
@@ -3111,46 +4534,33 @@ mod tests {
     fn verify_esp_boot_kernel_enforces_c2_release_binding_and_fail_closed_policy() {
         block_on(async {
             let release_seed = [0x55u8; 32];
-            let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-            let mut trust = image::Trust {
-                format: "os.trust".to_string(),
-                version: image::TRUST_VERSION,
-                epoch: 1,
-                min_release_seq: 1,
-                root_mldsa_keys: BTreeMap::new(),
-                root_slh_keys: BTreeMap::new(),
-                release_keys: BTreeMap::from([
-                    image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
-                ]),
-                revoked: std::collections::BTreeSet::new(),
-            };
-            let k_sha = image::digest(b"client-kernel-wasm-v3");
-            let init_img_raw = b"{\"kind\":\"initramfs\",\"rev\":\"v3\"}";
+            let (mut trust, slh_sk) = test_dual_trust(&release_seed, 1, 1);
+            let k_sha = image::digest(b"client-kernel-wasm-v4");
+            let init_img_raw = b"{\"kind\":\"initramfs\",\"rev\":\"v4\"}";
             let init_sha = image::digest(init_img_raw);
             let other_sha = image::digest(b"other-artifact");
-            let desc = abi::boot::default_kernel_descriptor_with_digests("3.0.0", &k_sha, &init_sha);
+            let desc = abi::boot::default_kernel_descriptor_with_digests("4.0.0", &k_sha, &init_sha);
             let raw = serde_json::to_vec(&desc).unwrap();
             let raw_sha = image::digest(&raw);
-            let sig = serde_json::to_vec(
-                &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &raw, &release_seed).unwrap(),
-            )
-            .unwrap();
-            let init_desc = abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &init_sha);
+            let sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &raw,
+                &release_seed,
+                &slh_sk,
+            );
+            let init_desc = abi::boot::default_initramfs_descriptor_with_digest("4.0.0", &init_sha);
             let init_desc_raw = serde_json::to_vec(&init_desc).unwrap();
             let init_desc_sha = image::digest(&init_desc_raw);
-            let init_desc_sig = serde_json::to_vec(
-                &image::sign_mldsa87(
-                    image::SIGNING_DOMAIN_KERNEL_V3,
-                    &init_desc_raw,
-                    &release_seed,
-                )
-                .unwrap(),
-            )
-            .unwrap();
+            let init_desc_sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &init_desc_raw,
+                &release_seed,
+                &slh_sk,
+            );
 
             let release_json = serde_json::json!({
                 "format": "os.release",
-                "version": 3,
+                "version": image::RELEASE_VERSION,
                 "release_seq": 2,
                 "initramfs": init_sha,
                 "kernel_descriptor_sha384": raw_sha,
@@ -3160,15 +4570,12 @@ mod tests {
                 },
             });
             let release_bytes = serde_json::to_vec(&release_json).unwrap();
-            let release_sig = serde_json::to_vec(
-                &image::sign_mldsa87(
-                    image::SIGNING_DOMAIN_RELEASE_V3,
-                    &release_bytes,
-                    &release_seed,
-                )
-                .unwrap(),
-            )
-            .unwrap();
+            let release_sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_RELEASE_V4,
+                &release_bytes,
+                &release_seed,
+                &slh_sk,
+            );
             let binding =
                 ReleaseKernelBinding::verify_authenticated_release(&release_bytes, &release_sig, &trust)
                     .unwrap();
@@ -3207,22 +4614,19 @@ mod tests {
             // Missing initramfs_descriptor_sha384 (even if validly signed) is rejected with EINVAL.
             let missing_id = serde_json::json!({
                 "format": "os.release",
-                "version": 3,
+                "version": image::RELEASE_VERSION,
                 "release_seq": 2,
                 "initramfs": init_sha,
                 "kernel_descriptor_sha384": raw_sha,
                 "loader": { "client_kernel_sha384": k_sha },
             });
             let missing_id_bytes = serde_json::to_vec(&missing_id).unwrap();
-            let missing_id_sig = serde_json::to_vec(
-                &image::sign_mldsa87(
-                    image::SIGNING_DOMAIN_RELEASE_V3,
-                    &missing_id_bytes,
-                    &release_seed,
-                )
-                .unwrap(),
-            )
-            .unwrap();
+            let missing_id_sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_RELEASE_V4,
+                &missing_id_bytes,
+                &release_seed,
+                &slh_sk,
+            );
             assert_eq!(
                 ReleaseKernelBinding::verify_authenticated_release(
                     &missing_id_bytes,
@@ -3333,11 +4737,12 @@ mod tests {
             let evil_initrd =
                 abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &other_sha);
             let evil_raw = serde_json::to_vec(&evil_initrd).unwrap();
-            let evil_sig = serde_json::to_vec(
-                &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &evil_raw, &release_seed)
-                    .unwrap(),
-            )
-            .unwrap();
+            let evil_sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &evil_raw,
+                &release_seed,
+                &slh_sk,
+            );
             esp_write_file(&opened.fs, &[], "initramfs-extra.img", &evil_raw)
                 .await
                 .unwrap();
@@ -3528,39 +4933,29 @@ mod tests {
     fn esp_upgrade_atomically_updates_default_os_files_and_preserves_custom_entries() {
         block_on(async {
             let release_seed = [0x66u8; 32];
-            let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-            let trust = image::Trust {
-                format: "os.trust".to_string(),
-                version: image::TRUST_VERSION,
-                epoch: 1,
-                min_release_seq: 1,
-                root_mldsa_keys: BTreeMap::new(),
-                root_slh_keys: BTreeMap::new(),
-                release_keys: BTreeMap::from([
-                    image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
-                ]),
-                revoked: std::collections::BTreeSet::new(),
-            };
+            let (trust, slh_sk) = test_dual_trust(&release_seed, 2, 1);
             let mk_release = |ver: &str, seq: u64, k_tag: &[u8], i_tag: &[u8]| {
                 let k_sha = image::digest(k_tag);
                 let i_sha = image::digest(i_tag);
                 let k_desc = abi::boot::default_kernel_descriptor_with_digests(ver, &k_sha, &i_sha);
                 let k_raw = serde_json::to_vec(&k_desc).unwrap();
-                let k_sig = serde_json::to_vec(
-                    &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &k_raw, &release_seed)
-                        .unwrap(),
-                )
-                .unwrap();
+                let k_sig = test_sign_dual_bytes(
+                    image::SIGNING_DOMAIN_KERNEL_V4,
+                    &k_raw,
+                    &release_seed,
+                    &slh_sk,
+                );
                 let i_desc = abi::boot::default_initramfs_descriptor_with_digest(ver, &i_sha);
                 let i_raw = serde_json::to_vec(&i_desc).unwrap();
-                let i_sig = serde_json::to_vec(
-                    &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &i_raw, &release_seed)
-                        .unwrap(),
-                )
-                .unwrap();
+                let i_sig = test_sign_dual_bytes(
+                    image::SIGNING_DOMAIN_KERNEL_V4,
+                    &i_raw,
+                    &release_seed,
+                    &slh_sk,
+                );
                 let rel_bytes = serde_json::to_vec(&serde_json::json!({
                     "format": "os.release",
-                    "version": 3,
+                    "version": image::RELEASE_VERSION,
                     "release_seq": seq,
                     "initramfs": i_sha,
                     "kernel_descriptor_sha384": image::digest(&k_raw),
@@ -3568,15 +4963,12 @@ mod tests {
                     "loader": { "client_kernel_sha384": k_sha },
                 }))
                 .unwrap();
-                let rel_sig = serde_json::to_vec(
-                    &image::sign_mldsa87(
-                        image::SIGNING_DOMAIN_RELEASE_V3,
-                        &rel_bytes,
-                        &release_seed,
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
+                let rel_sig = test_sign_dual_bytes(
+                    image::SIGNING_DOMAIN_RELEASE_V4,
+                    &rel_bytes,
+                    &release_seed,
+                    &slh_sk,
+                );
                 let binding =
                     ReleaseKernelBinding::verify_authenticated_release(&rel_bytes, &rel_sig, &trust)
                         .unwrap();
@@ -3641,6 +5033,8 @@ mod tests {
             );
             let custom_entry = BlsEntry {
                 id: "os-user-custom.conf".into(),
+                source: BlsEntrySource::Local,
+                qualified_id: "local:os-user-custom.conf".into(),
                 title: "User Custom Entry".into(),
                 version: Some("9.9.9".into()),
                 machine_id: None,
@@ -4411,5 +5805,1584 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
                 b"stage1-dev-payload"
             );
         });
+    }
+
+    #[test]
+    fn phase3_source_qualified_bls_isolation_and_sidecar_validation() {
+        block_on(async {
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_780_000_000,
+                nsec: 0,
+            });
+            let head_local = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack_local = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let local_esp = open_or_create_esp(
+                head_local,
+                pack_local,
+                Some("local-vol"),
+                "4.0.0-os",
+                CowFsConfig::local_browser(clock.clone()),
+            )
+            .await
+            .unwrap();
+
+            let head_cloud = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack_cloud = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let cloud_esp = open_or_create_esp(
+                head_cloud,
+                pack_cloud,
+                Some("cloud-vol"),
+                "4.0.0-os",
+                CowFsConfig::local_browser(clock),
+            )
+            .await
+            .unwrap();
+
+            // Write distinct lex-ordered sidecars for IDENTICAL filename `os-local.conf` on local vs cloud ESP.
+            esp_write_file(
+                &local_esp.fs,
+                &["loader", "entries", "os-local.conf.extra.d"],
+                "20-second.cmdline",
+                b"quiet",
+            )
+            .await
+            .unwrap();
+            esp_write_file(
+                &local_esp.fs,
+                &["loader", "entries", "os-local.conf.extra.d"],
+                "10-first.addon",
+                b"local-addon-bytes",
+            )
+            .await
+            .unwrap();
+            esp_write_file(
+                &cloud_esp.fs,
+                &["loader", "entries", "os-local.conf.extra.d"],
+                "10-first.addon",
+                b"cloud-addon-bytes",
+            )
+            .await
+            .unwrap();
+
+            let cloud_src = BlsEntrySource::Cloud {
+                tenant: "acme".into(),
+                volume_id: "boot-1".into(),
+            };
+            let local_state = read_esp_boot_state(&local_esp.fs, Some("os-local.conf"), false)
+                .await
+                .unwrap();
+            assert_eq!(local_state.selected.source, BlsEntrySource::Local);
+            assert_eq!(local_state.selected.qualified_id, "local:os-local.conf");
+
+            // Legacy bare `os-local.conf` MUST NOT match a Cloud ESP entry!
+            let bare_on_cloud = read_esp_boot_state_for_source(
+                &*cloud_esp.fs,
+                cloud_src.clone(),
+                "boot-1",
+                true,
+                Some("os-local.conf"),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(bare_on_cloud.errno, Errno::ENOENT);
+
+            // Cross-tenant/volume cloud selector MUST NOT match!
+            let wrong_cloud = read_esp_boot_state_for_source(
+                &*cloud_esp.fs,
+                cloud_src.clone(),
+                "boot-1",
+                true,
+                Some("cloud:other/boot-2/os-local.conf"),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(wrong_cloud.errno, Errno::ENOENT);
+
+            // Exact qualified Cloud ID selects strictly from Cloud ESP.
+            let cloud_state = read_esp_boot_state_for_source(
+                &*cloud_esp.fs,
+                cloud_src.clone(),
+                "boot-1",
+                true,
+                Some("cloud:acme/boot-1/os-local.conf"),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(cloud_state.selected.source, cloud_src);
+            assert_eq!(
+                cloud_state.selected.qualified_id,
+                "cloud:acme/boot-1/os-local.conf"
+            );
+            assert_ne!(
+                local_state.selected.qualified_id,
+                cloud_state.selected.qualified_id
+            );
+
+            // Globs in combined entry lists NEVER cross between Local and Cloud!
+            let combined = vec![cloud_state.selected.clone(), local_state.selected.clone()];
+            let loader = LoaderConfig {
+                default: Some("os-*.conf".into()),
+                ..LoaderConfig::default()
+            };
+            let (picked_local, _) =
+                select_entry_scoped(&combined, &loader, None, None, false, &BlsEntrySource::Local)
+                    .unwrap();
+            assert_eq!(picked_local.qualified_id, "local:os-local.conf");
+            let (picked_cloud, _) =
+                select_entry_scoped(&combined, &loader, None, None, false, &cloud_src).unwrap();
+            assert_eq!(picked_cloud.qualified_id, "cloud:acme/boot-1/os-local.conf");
+
+            // Local ESP mutations reject `cloud:` defaults and Cloud-sourced entries.
+            assert_eq!(
+                write_esp_default(&local_esp.fs, "cloud:acme/boot-1/os-local.conf")
+                    .await
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+            write_esp_default(&local_esp.fs, "local:os-local.conf")
+                .await
+                .unwrap();
+            assert_eq!(
+                save_esp_entry(&local_esp.fs, &cloud_state.selected, false)
+                    .await
+                    .unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // Sidecars are strictly lexicographically ordered and isolated per ESP.
+            let local_sc = discover_esp_entry_sidecars(&local_esp.fs, "os-local.conf")
+                .await
+                .unwrap();
+            assert_eq!(local_sc.len(), 2);
+            assert_eq!(local_sc[0].name, "10-first.addon");
+            assert_eq!(local_sc[0].kind, "addon");
+            assert_eq!(local_sc[0].sha384, image::digest(b"local-addon-bytes"));
+            assert_eq!(local_sc[1].name, "20-second.cmdline");
+            assert_eq!(local_sc[1].kind, "cmdline");
+
+            let cloud_sc = discover_esp_entry_sidecars(&cloud_esp.fs, "os-local.conf")
+                .await
+                .unwrap();
+            assert_eq!(cloud_sc.len(), 1);
+            assert_eq!(cloud_sc[0].sha384, image::digest(b"cloud-addon-bytes"));
+
+            // Symlink inside `.extra.d/` MUST be rejected (`ELOOP`).
+            let cred = Cred::root();
+            let extra_dir = esp_ensure_dir(
+                &local_esp.fs,
+                &["loader", "entries", "os-local.conf.extra.d"],
+            )
+            .await
+            .unwrap();
+            local_esp
+                .fs
+                .symlink(&cred, &extra_dir, "30-evil.conf", "/etc/shadow")
+                .await
+                .unwrap();
+            assert_eq!(
+                discover_esp_entry_sidecars(&local_esp.fs, "os-local.conf")
+                    .await
+                    .unwrap_err(),
+                Errno::ELOOP
+            );
+            local_esp
+                .fs
+                .unlink(&cred, &extra_dir, "30-evil.conf")
+                .await
+                .unwrap();
+
+            // Oversized sidecar (> 512 KiB) MUST be rejected (`EFBIG`).
+            let huge = vec![0xABu8; MAX_BOOT_FILE_BYTES + 1];
+            esp_write_file(
+                &local_esp.fs,
+                &["loader", "entries", "os-local.conf.extra.d"],
+                "99-huge.raw",
+                &huge,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                discover_esp_entry_sidecars(&local_esp.fs, "os-local.conf")
+                    .await
+                    .unwrap_err(),
+                Errno::EFBIG
+            );
+        });
+    }
+
+    #[test]
+    fn phase3_locked_boot_policy_write_once_pre_crypttab_and_interactive_prompt() {
+        block_on(async {
+            let (vfs, dm_reg) = boot_test_vfs().await;
+            ensure_dir(&vfs, "/sysroot", 0o755).await.unwrap();
+            ensure_dir(&vfs, "/sysroot/etc", 0o755).await.unwrap();
+            ensure_dir(&vfs, "/sysroot/var", 0o755).await.unwrap();
+            let luks_img = make_luks2_with_payload(
+                b"correct-horse-battery",
+                "11111111-2222-3333-4444-555555555555",
+                "interactive-var",
+                b"unlocked-payload!",
+            );
+            write_file(&vfs, "/sysroot/var/vault.luks", &luks_img, 0o600)
+                .await
+                .unwrap();
+            write_file(
+                &vfs,
+                "/sysroot/etc/crypttab",
+                b"varcrypt /var/vault.luks none luks,tries=3\n",
+                0o600,
+            )
+            .await
+            .unwrap();
+
+            let entry = default_local_bls_entry(Some("vol-1"), "4.0.0-os");
+            let kernel = default_kernel_descriptor("4.0.0-os");
+            let cmdline = effective_cmdline(&entry, None);
+            let policy = build_locked_boot_policy(&entry, &kernel, Vec::new(), &cmdline).unwrap();
+
+            // Calling publish_active_boot_entry_tracked_with_policy BEFORE locking `/run/os/boot-policy.json` fails closed!
+            let err_before_lock = publish_active_boot_entry_tracked_with_policy_and_prompter(
+                &vfs,
+                &dm_reg,
+                "/sysroot",
+                &entry,
+                &cmdline,
+                false,
+                "4.0.0-os",
+                kernel.clone(),
+                Some(&policy),
+                |_req| async { Some(Zeroizing::new(b"correct-horse-battery".to_vec())) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_before_lock.errno, Errno::EPERM);
+
+            // Lock write-once cell & write `/run/os/boot-policy.json` (`0444`).
+            let mut cell = BootPolicyCell::new();
+            lock_and_publish_boot_policy(&vfs, &mut cell, policy.clone())
+                .await
+                .unwrap();
+            let st = vfs
+                .statat(INIT_PID, StartAnchor::Root, BOOT_POLICY_PATH, false)
+                .await
+                .unwrap();
+            assert_eq!(st.mode & 0o777, 0o444);
+
+            // Any post-lock mutation of policy, `/proc/cmdline`, or file MUST fail with EPERM!
+            assert_eq!(cell.lock(policy.clone()).unwrap_err().errno, Errno::EPERM);
+            assert_eq!(
+                cell.try_set_cmdline(&vfs, "root=tmpfs:evil").unwrap_err().errno,
+                Errno::EPERM
+            );
+            assert_eq!(
+                publish_locked_boot_policy_file(&vfs, &policy)
+                    .await
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+
+            // Interactive crypttab unlock: verify policy is ALREADY locked on disk inside prompter,
+            // attempt 1 returns wrong passphrase (triggers retry with error message), attempt 2 succeeds!
+            let seen_reqs = Rc::new(std::cell::RefCell::new(Vec::<CrypttabPromptRequest>::new()));
+            let saw_locked_policy = Rc::new(std::cell::Cell::new(false));
+            let vfs_probe = vfs.clone();
+            let seen_clone = Rc::clone(&seen_reqs);
+            let saw_clone = Rc::clone(&saw_locked_policy);
+            let (active, mappers) = publish_active_boot_entry_tracked_with_policy_and_prompter(
+                &vfs,
+                &dm_reg,
+                "/sysroot",
+                &entry,
+                &cmdline,
+                false,
+                "4.0.0-os",
+                kernel.clone(),
+                Some(&policy),
+                move |req| {
+                    let vfs_p = vfs_probe.clone();
+                    let seen = Rc::clone(&seen_clone);
+                    let saw = Rc::clone(&saw_clone);
+                    async move {
+                        let raw = read_file_capped(&vfs_p, BOOT_POLICY_PATH, MAX_BOOT_FILE_BYTES)
+                            .await
+                            .expect("boot-policy.json MUST exist before crypttab prompt");
+                        let on_disk: LockedBootPolicy = serde_json::from_slice(&raw).unwrap();
+                        assert_eq!(on_disk.qualified_id, req.qualified_entry_id);
+                        saw.set(true);
+                        let attempt = req.attempt;
+                        seen.borrow_mut().push(req);
+                        if attempt == 1 {
+                            Some(Zeroizing::new(b"wrong-passphrase".to_vec()))
+                        } else {
+                            Some(Zeroizing::new(b"correct-horse-battery".to_vec()))
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(saw_locked_policy.get());
+            assert_eq!(active.qualified_id, "local:os-local.conf");
+            assert_eq!(active.source, BlsEntrySource::Local);
+            assert_eq!(mappers, vec!["varcrypt".to_string()]);
+            {
+                let reqs = seen_reqs.borrow();
+                assert_eq!(reqs.len(), 2);
+                assert_eq!(reqs[0].qualified_entry_id, "local:os-local.conf");
+                assert_eq!(reqs[0].attempt, 1);
+                assert_eq!(reqs[0].max_tries, 3);
+                assert!(reqs[0].error.is_none());
+                assert_eq!(reqs[1].attempt, 2);
+                assert!(reqs[1].error.is_some());
+            }
+            assert_eq!(
+                read_prefix(&vfs, "/dev/mapper/varcrypt", b"unlocked-payload!".len()).await,
+                b"unlocked-payload!"
+            );
+            unwind_dm_mappers(&dm_reg, &mappers).await;
+
+            // Wrong passphrase exhausting tries=2 returns EACCES without creating mapper.
+            write_file(
+                &vfs,
+                "/sysroot/etc/crypttab",
+                b"varcrypt /var/vault.luks none luks,tries=2\n",
+                0o600,
+            )
+            .await
+            .unwrap();
+            let err_exhaust = unlock_crypttab_at_prefix_with_prompter(
+                &vfs,
+                &dm_reg,
+                "/sysroot",
+                "local:os-local.conf",
+                |_req| async { Some(Zeroizing::new(b"still-wrong".to_vec())) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_exhaust.errno, Errno::EACCES);
+
+            // Cancelled prompt (`None`) with `nofail` succeeds with warning and zero unlocked mappers.
+            write_file(
+                &vfs,
+                "/sysroot/etc/crypttab",
+                b"varcrypt /var/vault.luks - luks,nofail,tries=2\n",
+                0o600,
+            )
+            .await
+            .unwrap();
+            let (warns, unlocked_nf) = unlock_crypttab_at_prefix_with_prompter(
+                &vfs,
+                &dm_reg,
+                "/sysroot",
+                "local:os-local.conf",
+                |_req| async { None },
+            )
+            .await
+            .unwrap();
+            assert_eq!(warns.len(), 1);
+            assert!(unlocked_nf.is_empty());
+
+            // Reset ONLY on reboot allows re-locking cleanly.
+            cell.reset_for_reboot();
+            assert!(!cell.is_locked());
+            cell.lock(policy).unwrap();
+            assert!(cell.is_locked());
+        });
+    }
+
+    #[test]
+    fn phase3_policy_bound_fstab_validation_rejects_unsafe_entries() {
+        let entry = default_local_bls_entry(Some("vol-1"), "4.0.0-os");
+        let kernel = default_kernel_descriptor("4.0.0-os");
+        let cmdline = format!("{} systemd.volatile=yes", effective_cmdline(&entry, None));
+        let policy = build_locked_boot_policy(&entry, &kernel, Vec::new(), &cmdline).unwrap();
+        assert!(policy.volatile_mode);
+
+        let mounted: BTreeSet<String> = ["/", "/boot", "/usr", "/tmp", "/proc", "/dev", "/run"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let active_mappers: BTreeSet<String> = ["vault0".to_string()].into_iter().collect();
+
+        let check = |line: &str| {
+            let e = parse_fstab(line).pop().expect("valid fstab row");
+            let o = e.parsed_options();
+            validate_fstab_entry_against_policy(&e, &o, Some(&policy), &active_mappers, &mounted)
+        };
+
+        // Canonical default_fstab rows pass!
+        for line in default_fstab(Some("vol-1")).lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            assert!(check(t).is_ok(), "default fstab line rejected: {t}");
+        }
+        // Valid custom mount & active crypttab mapper pass!
+        assert!(check("tmpfs /mnt/scratch tmpfs rw,nodev,nosuid 0 0").is_ok());
+        assert!(check("/dev/mapper/vault0 /mnt/vault cowfs rw,nodev,nosuid 0 0").is_ok());
+        assert!(check("tmpfs /var tmpfs rw,nodev,nosuid 0 0").is_ok());
+        assert!(check("remote:volume:v1 /mnt/rem cowfs rw,_netdev 0 0").is_ok());
+
+        // Reject shadowing/remounting locked system paths & traversal!
+        for bad in [
+            "tmpfs /etc tmpfs rw,nofail 0 0",
+            "tmpfs /etc/shadow tmpfs rw 0 0",
+            "tmpfs /usr tmpfs rw 0 0",
+            "tmpfs //usr tmpfs rw 0 0",
+            "tmpfs /usr// tmpfs rw 0 0",
+            "tmpfs ///usr//bin tmpfs rw 0 0",
+            "tmpfs //etc//shadow tmpfs rw 0 0",
+            "tmpfs ///boot/loader tmpfs rw 0 0",
+            "tmpfs /tmp// tmpfs rw 0 0",
+            "UUID=vol-1 /// cowfs rw,remount 0 0",
+            "tmpfs /boot tmpfs rw 0 0",
+            "tmpfs /proc tmpfs rw 0 0",
+            "tmpfs /dev tmpfs rw 0 0",
+            "tmpfs /sys tmpfs rw 0 0",
+            "tmpfs /run tmpfs rw 0 0",
+            "UUID=vol-1 / cowfs rw,remount 0 0",
+            "/mnt/evil /usr/bin none bind 0 0",
+            "tmpfs /mnt/../etc tmpfs rw 0 0",
+            "tmpfs /tmp tmpfs rw 0 0", // weakened nodev/nosuid
+            "/dev/mapper/unlisted /mnt/bad cowfs rw 0 0", // not in active crypttab
+            "remote:volume:v1 /mnt/rem cowfs rw 0 0", // missing _netdev
+            "cloud-public /mnt/pub sharefs ro 0 0", // missing _netdev
+            "/dev/mapper/vault0 /var cowfs rw 0 0", // RW non-tmpfs /var under systemd.volatile=yes
+        ] {
+            assert_eq!(
+                check(bad).unwrap_err(),
+                Errno::EPERM,
+                "expected EPERM for unsafe fstab row: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase3_cold_root_delegation_and_uki_binding() {
+        let root_seed = [0x11u8; 32];
+        let root_slh_sk = test_slh_sk(0);
+        let root_pk = image::mldsa87_public_key_from_seed(&root_seed);
+        let root_slh_pk = image::slh_dsa_public_key_from_secret(&root_slh_sk).unwrap();
+
+        let del_seed = [0x22u8; 32];
+        let del_slh_sk = test_slh_sk(1);
+        let del_pk = image::mldsa87_public_key_from_seed(&del_seed);
+        let del_slh_pk = image::slh_dsa_public_key_from_secret(&del_slh_sk).unwrap();
+        let del_dsa_kid = image::key_id_hex(image::ALG_ML_DSA_87, &del_pk);
+        let del_slh_kid = image::key_id_hex(image::ALG_SLH_DSA_SHA2_256S, &del_slh_pk);
+
+        let delegation = image::ColdRootDelegationV4 {
+            version: image::DELEGATION_VERSION,
+            delegation_id: "del-official-2026".into(),
+            scope: "official_public".into(),
+            publisher: "root".into(),
+            publisher_key_id: "pub-root-1".into(),
+            key_epoch: 1,
+            ml_dsa_87_pk_b64: image::b64url_encode(&del_pk),
+            dsa_kid_hex: del_dsa_kid.clone(),
+            slh_dsa_sha2_256s_pk_b64: image::b64url_encode(&del_slh_pk),
+            slh_kid_hex: del_slh_kid,
+            not_before: 1_700_000_000,
+            expires_at: 1_800_000_000,
+            revocation_seq: 5,
+        };
+        let signed_del =
+            image::sign_cold_root_delegation_v4(delegation, &root_seed, &root_slh_sk).unwrap();
+
+        let rel_seed = [0x33u8; 32];
+        let rel_slh_sk = test_slh_sk(2);
+        let rel_pk = image::mldsa87_public_key_from_seed(&rel_seed);
+        let rel_slh_pk = image::slh_dsa_public_key_from_secret(&rel_slh_sk).unwrap();
+
+        let mut trust = image::Trust {
+            min_delegation_revocation_seq: 5,
+            ..image::Trust::default()
+        };
+        trust.add_root_mldsa_key(&root_pk).unwrap();
+        trust.add_root_slh_key(&root_slh_pk).unwrap();
+        trust.add_release_key(&rel_pk).unwrap();
+        trust.add_release_slh_key(&rel_slh_pk).unwrap();
+        trust.delegations.push(signed_del.clone());
+
+        let k_sha = image::digest(b"uki-kernel");
+        let i_sha = image::digest(b"uki-initrd");
+        let r_sha = image::digest(b"uki-root-template");
+        let uki = abi::boot::default_uki_descriptor(
+            "4.0.0-os",
+            &k_sha,
+            &i_sha,
+            Some("root=cowfs:UUID=auto ro init=/usr/bin/init"),
+            Some(&r_sha),
+        );
+        let uki_raw = serde_json::to_vec(&uki).unwrap();
+
+        // H1: `official_public` catalog delegation MUST be rejected on `os.kernel.v4`!
+        let delegated_uki_sig = test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_KERNEL_V4,
+            &uki_raw,
+            &del_seed,
+            &del_slh_sk,
+        );
+        assert_eq!(
+            verify_descriptor_at(&uki_raw, &delegated_uki_sig, &trust, 1_750_000_000).unwrap_err(),
+            Errno::EACCES
+        );
+
+        // Active dual `(release_keys, release_slh_keys)` signs UKI descriptors validly.
+        let uki_sig = test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_KERNEL_V4,
+            &uki_raw,
+            &rel_seed,
+            &rel_slh_sk,
+        );
+        let got = verify_descriptor_at(&uki_raw, &uki_sig, &trust, 1_750_000_000).unwrap();
+        assert!(got.is_uki());
+        assert_eq!(got.expected_root_sha384.as_deref(), Some(r_sha.as_str()));
+
+        // UKI default_cmdline fallback works when BLS entry options are empty.
+        let mut bare_entry = default_local_bls_entry(None, "4.0.0-os");
+        bare_entry.options.clear();
+        assert!(
+            effective_cmdline_with_kernel(&bare_entry, Some(&got), None)
+                .unwrap()
+                .contains("root=cowfs:UUID=auto ro")
+        );
+
+        // Delegation validity, expiry, floor, and revocation checks still hold strictly.
+        assert!(trust.verify_delegation(&signed_del, 1_750_000_000).is_ok());
+        assert!(trust.verify_delegation(&signed_del, 1_800_000_000).is_err());
+        let mut high_floor = trust.clone();
+        high_floor.min_delegation_revocation_seq = 6;
+        assert!(high_floor.verify_delegation(&signed_del, 1_750_000_000).is_err());
+        let mut rev_del = trust.clone();
+        rev_del.revoked_delegations.insert("del-official-2026".into());
+        assert!(rev_del.verify_delegation(&signed_del, 1_750_000_000).is_err());
+        let mut rev_key = trust.clone();
+        rev_key.revoked.insert(del_dsa_kid);
+        assert!(rev_key.verify_delegation(&signed_del, 1_750_000_000).is_err());
+
+        // ReleaseKernelBinding enforces UKI expected_root_sha384 against release.root_template.
+        let binding_ok = ReleaseKernelBinding {
+            client_kernel_sha384: k_sha.clone(),
+            initramfs_sha384: i_sha.clone(),
+            kernel_descriptor_sha384: image::digest(&uki_raw),
+            initramfs_descriptor_sha384: image::digest(b"id"),
+            root_template_sha384: Some(r_sha),
+        };
+        assert!(binding_ok.verify_descriptor(&uki_raw, &got).is_ok());
+        let binding_bad = ReleaseKernelBinding {
+            root_template_sha384: Some(image::digest(b"wrong-root")),
+            ..binding_ok
+        };
+        assert_eq!(
+            binding_bad.verify_descriptor(&uki_raw, &got).unwrap_err(),
+            Errno::EACCES
+        );
+    }
+
+    #[test]
+    fn h2_uki_default_cmdline_cannot_be_overridden_by_bls_or_caller_override() {
+        let k_sha = image::digest(b"uki-h2-kernel");
+        let i_sha = image::digest(b"uki-h2-initrd");
+        let r_sha = image::digest(b"uki-h2-root");
+        let uki = abi::boot::default_uki_descriptor(
+            "4.0.0-os",
+            &k_sha,
+            &i_sha,
+            Some("root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe"),
+            Some(&r_sha),
+        );
+        let mut entry = default_local_bls_entry(None, "4.0.0-os");
+        entry.options = vec![
+            "root=tmpfs:ephemeral rw init=/bin/sh os.usr=none systemd.volatile=no os.recovery=0 systemd.debug-shell=1 rd.break=pre-mount pinned_opt=evil quiet alt_entry=1".into(),
+        ];
+
+        // Unsigned BLS options cannot replace any security-critical or UKI-bound key.
+        let eff_bls = effective_cmdline_with_kernel(&entry, Some(&uki), None).unwrap();
+        assert_eq!(
+            eff_bls,
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe quiet alt_entry=1"
+        );
+        let policy_bls = build_locked_boot_policy(&entry, &uki, Vec::new(), &eff_bls).unwrap();
+        assert_eq!(policy_bls.init_path, "/usr/bin/init");
+        assert!(policy_bls.volatile_mode);
+        assert!(matches!(
+            policy_bls.root_target,
+            abi::boot::RootTarget::CowfsLocal { read_only: true, .. }
+        ));
+
+        // Caller cmdlineOverride cannot replace signed UKI security-critical parameters either.
+        let eff_override = effective_cmdline_with_kernel(
+            &entry,
+            Some(&uki),
+            Some("root=cloudfs:sr:a:b:c rw init=/tmp/evil os.usr=none systemd.volatile=no stage0_live_edit=42"),
+        )
+        .unwrap();
+        assert_eq!(
+            eff_override,
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe stage0_live_edit=42"
+        );
+
+        // Defense-in-depth: build_locked_boot_policy rejects a bypassed UKI cmdline with EPERM.
+        for forged in [
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=tmpfs:ephemeral ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/bin/sh os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto rw systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=no init=/usr/bin/init os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 os.usr=none pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=evil",
+        ] {
+            let err = build_locked_boot_policy(&entry, &uki, Vec::new(), forged).unwrap_err();
+            assert_eq!(err.errno, Errno::EPERM, "expected EPERM for forged UKI cmdline: {forged}");
+        }
+
+        // Legacy non-UKI kernel descriptors keep BLS / override precedence unchanged.
+        let legacy = abi::boot::default_kernel_descriptor_with_digests("4.0.0-os", &k_sha, &i_sha);
+        assert_eq!(
+            effective_cmdline_with_kernel(&entry, Some(&legacy), Some("root=tmpfs:ephemeral rw init=/bin/sh")).unwrap(),
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=tmpfs:ephemeral rw init=/bin/sh"
+        );
+    }
+
+    #[test]
+    fn r2_b1_r2_h6_uki_locks_root_digests_rejects_blank_default_and_conflicting_cloud_root() {
+        let k_sha = image::digest(b"r2-uki-k");
+        let i_sha = image::digest(b"r2-uki-i");
+        let r_sha = image::digest(b"r2-uki-r");
+        let fake_dig = "ab".repeat(48);
+
+        // R2-H6: Blank or absent UKI default_cmdline fails closed with EPERM (no fallback to BLS!).
+        for blank in [None, Some(""), Some("   \t  ")] {
+            let blank_uki =
+                abi::boot::default_uki_descriptor("4.0.0-os", &k_sha, &i_sha, blank, Some(&r_sha));
+            let entry = default_local_bls_entry(None, "4.0.0-os");
+            assert_eq!(
+                effective_cmdline_with_kernel(&entry, Some(&blank_uki), None)
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+            assert_eq!(
+                build_locked_boot_policy(&entry, &blank_uki, Vec::new(), &entry.full_proc_cmdline())
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+        }
+
+        // R2-H6: `os.root.sha384`, `rootdigest`, and `pinned_root` are locked UKI cmdline keys.
+        let uki = abi::boot::default_uki_descriptor(
+            "4.0.0-os",
+            &k_sha,
+            &i_sha,
+            Some("root=cowfs:UUID=auto rw init=/usr/bin/init"),
+            Some(&r_sha),
+        );
+        let mut digest_entry = default_local_bls_entry(None, "4.0.0-os");
+        digest_entry.options = vec![format!(
+            "os.root.sha384={fake_dig} rootdigest={fake_dig} pinned_root={fake_dig} quiet"
+        )];
+        let eff = effective_cmdline_with_kernel(&digest_entry, Some(&uki), None).unwrap();
+        assert_eq!(
+            eff,
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto rw init=/usr/bin/init quiet"
+        );
+        for tok in [
+            format!("os.root.sha384={fake_dig}"),
+            format!("rootdigest={fake_dig}"),
+            format!("pinned_root={fake_dig}"),
+        ] {
+            let forged = format!(
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto rw init=/usr/bin/init {tok}"
+            );
+            assert_eq!(
+                build_locked_boot_policy(&digest_entry, &uki, Vec::new(), &forged)
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+        }
+
+        // R2-B1: Root-bound UKI fails closed with EPERM when caller selects a conflicting cloud/catalog root!
+        let mut oci_entry = default_local_bls_entry(None, "4.0.0-os");
+        oci_entry.options = vec!["root=oci:sr:acme:default:app ro init=/usr/bin/init".into()];
+        assert_eq!(
+            resolve_boot_cmdline_strict(&oci_entry, Some(&uki), None, false)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        // Also fails closed when Stage 0 passes cloud boot hints against a local root-bound UKI.
+        let bare = default_local_bls_entry(None, "4.0.0-os");
+        assert_eq!(
+            resolve_boot_cmdline_strict(&bare, Some(&uki), None, true)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        // Generic multi-root `os.wasm.kernel` allows booting `root=oci:sr:... ro` cleanly!
+        let generic = abi::boot::default_kernel_descriptor_with_digests("4.0.0-os", &k_sha, &i_sha);
+        let generic_eff =
+            resolve_boot_cmdline_strict(&oci_entry, Some(&generic), None, true).unwrap();
+        assert!(generic_eff.contains("root=oci:sr:acme:default:app ro"));
+    }
+
+    #[test]
+    fn r2_h8_r2_h9_vfs_rejects_symlink_target_and_validates_desktop_bind_mounts() {
+        let root_fs = Rc::new(MemFs::new(
+            FsId("mem:r2-h8".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let cred = Cred::root();
+        let rr = root_fs.root();
+        block_on(root_fs.mkdir(&cred, &rr, "usr", 0o755)).unwrap();
+        let mnt = block_on(root_fs.mkdir(&cred, &rr, "mnt", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &mnt.handle, "src", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &mnt.handle, "ok", 0o755)).unwrap();
+        block_on(root_fs.symlink(&cred, &mnt.handle, "link", "/usr")).unwrap();
+        let var = block_on(root_fs.mkdir(&cred, &rr, "var", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &var.handle, "sub", 0o755)).unwrap();
+        let backing = Rc::new(MountBacking::new(root_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0))));
+        let vfs = block_on(Vfs::boot("test-r2-h8", backing, "tmpfs", factory)).unwrap();
+
+        let policy = LockedBootPolicy {
+            version: LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "aa".repeat(48),
+            initrd_sha384: Some("bb".repeat(48)),
+            default_cmdline: Some(
+                "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init".into(),
+            ),
+            expected_root_sha384: Some("cc".repeat(48)),
+            extra_sidecars: Vec::new(),
+            effective_cmdline:
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init"
+                    .into(),
+            root_target: abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+
+        // Symlink `/mnt/link -> /usr` rejected by both ancestor probe and desktop bind validator.
+        assert_eq!(
+            block_on(reject_symlink_ancestors_at_prefix(&vfs, "", "/mnt/link")).unwrap_err(),
+            Errno::EPERM
+        );
+        assert_eq!(
+            block_on(reject_symlink_ancestors_at_prefix(&vfs, "", "/mnt/link/bin")).unwrap_err(),
+            Errno::EPERM
+        );
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "",
+                "/mnt/src",
+                "/mnt/link",
+                true,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        // Locked system path `/usr` rejected for desktop bind mount.
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "",
+                "/mnt/src",
+                "/usr",
+                true,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        // Writable bind under volatile `/var/sub` rejected.
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "",
+                "/mnt/src",
+                "/var/sub",
+                false,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        // Read-only bind under volatile `/var/sub` succeeds AND enforces read-only (writes EROFS!).
+        block_on(validate_and_apply_boot_bind_mount(
+            &vfs,
+            "",
+            "/mnt/src",
+            "/var/sub",
+            true,
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(vfs.openat(
+                INIT_PID,
+                StartAnchor::Root,
+                "/var/sub/write-probe",
+                abi::O_WRONLY | abi::O_CREAT,
+                0o644,
+            ))
+            .unwrap_err(),
+            Errno::EROFS
+        );
+    }
+
+    #[test]
+    fn r3_h10_recovery_uki_seeds_ro_default_bls_and_refreshes_stock_entry() {
+        let rec_cmd =
+            "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+        let tpl = "ab".repeat(48);
+        let uki = abi::boot::default_uki_descriptor(
+            "3.0.0-os",
+            &"11".repeat(48),
+            &"22".repeat(48),
+            Some(rec_cmd),
+            Some(&tpl),
+        );
+        let uki_raw = serde_json::to_vec(&uki).unwrap();
+
+        let seeded = seeded_default_bls_entry(None, "3.0.0-os", Some(&uki_raw));
+        assert_eq!(seeded.options, vec![rec_cmd.to_string()]);
+        assert!(
+            abi::boot::check_uki_requested_root_conflict(&seeded, &uki, None, false).is_ok(),
+            "seeded recovery default BLS entry must match recovery UKI ro target"
+        );
+
+        // Stock `rw` default entry conflicts with recovery UKI and IS refreshed on upgrade.
+        let stock_rw = default_local_bls_entry(None, "3.0.0-os");
+        assert!(abi::boot::check_uki_requested_root_conflict(&stock_rw, &uki, None, false).is_err());
+        let refreshed_raw = stock_default_bls_refresh_for_uki(
+            format_bls_entry(&stock_rw).as_bytes(),
+            None,
+            "3.0.0-os",
+            &uki_raw,
+        )
+        .expect("stock rw default entry must refresh for recovery UKI");
+        let refreshed =
+            abi::boot::parse_bls_entry(BOOT_DEFAULT_ENTRY_ID, std::str::from_utf8(&refreshed_raw).unwrap())
+                .unwrap();
+        assert_eq!(refreshed.options, vec![rec_cmd.to_string()]);
+
+        // User-customized entry is NOT silently overwritten on upgrade (options, title, kernel, or initrd).
+        let mut custom = stock_rw.clone();
+        custom.options = vec!["root=cowfs:UUID=auto rw custom_opt=1".into()];
+        assert!(
+            stock_default_bls_refresh_for_uki(
+                format_bls_entry(&custom).as_bytes(),
+                None,
+                "3.0.0-os",
+                &uki_raw,
+            )
+            .is_none()
+        );
+        // R4-M13: customized title / linux / initrd with stock options MUST NOT be overwritten!
+        let mut custom_title = stock_rw.clone();
+        custom_title.title = "My Custom OS".into();
+        assert!(
+            stock_default_bls_refresh_for_uki(
+                format_bls_entry(&custom_title).as_bytes(),
+                None,
+                "3.0.0-os",
+                &uki_raw,
+            )
+            .is_none()
+        );
+        let mut custom_kernel = stock_rw.clone();
+        custom_kernel.linux = "/vmlinuz-custom".into();
+        assert!(
+            stock_default_bls_refresh_for_uki(
+                format_bls_entry(&custom_kernel).as_bytes(),
+                None,
+                "3.0.0-os",
+                &uki_raw,
+            )
+            .is_none()
+        );
+        let mut custom_initrd = stock_rw;
+        custom_initrd.initrd = vec!["/initramfs-custom.img".into()];
+        assert!(
+            stock_default_bls_refresh_for_uki(
+                format_bls_entry(&custom_initrd).as_bytes(),
+                None,
+                "3.0.0-os",
+                &uki_raw,
+            )
+            .is_none()
+        );
+
+        // R4-M14: recovery -> standard generic kernel upgrade refreshes stock recovery entry back to rw.
+        let generic_kernel = abi::boot::default_kernel_descriptor("3.0.1-os");
+        let generic_raw = serde_json::to_vec(&generic_kernel).unwrap();
+        let back_to_std_raw = stock_default_bls_refresh_for_upgrade(
+            &refreshed_raw,
+            Some(&uki_raw),
+            None,
+            "3.0.1-os",
+            &generic_raw,
+        )
+        .expect("stock recovery BLS entry must refresh back to standard rw on generic kernel upgrade");
+        let back_to_std = abi::boot::parse_bls_entry(
+            BOOT_DEFAULT_ENTRY_ID,
+            std::str::from_utf8(&back_to_std_raw).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back_to_std.title, "OS Local (CowFS)");
+        assert!(back_to_std.options[0].contains(" rw "));
+        assert!(!back_to_std.options[0].contains("os.recovery=1"));
+    }
+
+    #[test]
+    fn r4_h20_r4_h21_atomic_ro_bind_and_pivot_child_bind_unwind() {
+        let (vfs, _dm) = block_on(boot_test_vfs());
+        let sys_ns = vfs.system_namespace();
+        let root_cred = Cred::root();
+        let carrier_backing = Rc::new(vfs::MountBacking::new(
+            Rc::new(MemFs::new(
+                vfs::FsId("tmpfs:r4-h21-local".into()),
+                11,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            )),
+            vfs::FsType::TmpFs,
+        ));
+        let src_backing = Rc::new(vfs::MountBacking::new(
+            Rc::new(MemFs::new(
+                vfs::FsId("tmpfs:r4-h21-src".into()),
+                12,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            )),
+            vfs::FsType::TmpFs,
+        ));
+        for dir in [
+            "/mnt",
+            "/mnt/local",
+            "/sysroot",
+            "/sysroot/mnt",
+            "/sysroot/mnt/local",
+            "/sysroot/src",
+            "/sysroot/var",
+            "/sysroot/var/robind",
+        ] {
+            block_on(ensure_dir(&vfs, dir, 0o755)).unwrap();
+        }
+        block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            carrier_backing,
+            None,
+            "tmpfs:local",
+            "/mnt/local",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        block_on(ensure_dir(&vfs, "/mnt/local/child", 0o755)).unwrap();
+        block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            src_backing,
+            None,
+            "tmpfs:src",
+            "/sysroot/src",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        let policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "22".repeat(48),
+            initrd_sha384: None,
+            default_cmdline: Some("root=cowfs:UUID=auto ro systemd.volatile=yes".into()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=auto ro systemd.volatile=yes".into(),
+            root_target: abi::boot::parse_root_target_from_cmdline("root=cowfs:UUID=auto ro")
+                .unwrap(),
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+
+        // R4-H20: Initial atomic MS_BIND | MS_RDONLY (without follow-up remount) enforces EROFS
+        // and returns exact MountId for safe rollback.
+        let (bound_dst, mount_ids) = block_on(validate_and_apply_boot_bind_mount_tracked(
+            &vfs,
+            "/sysroot",
+            "/sysroot/src",
+            "/var/robind",
+            true,
+            &policy,
+        ))
+        .unwrap();
+        let mount_id = mount_ids[0];
+        assert_eq!(bound_dst, "/sysroot/var/robind");
+        assert!(sys_ns.borrow().contains_mount(mount_id));
+        let wr_err = block_on(vfs.openat(
+            INIT_PID,
+            StartAnchor::Root,
+            "/sysroot/var/robind/nope",
+            abi::O_WRONLY | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap_err();
+        assert_eq!(wr_err, Errno::EROFS);
+        block_on(vfs.umount2_expected(
+            INIT_PID,
+            &bound_dst,
+            abi::umount_flags::MNT_DETACH | abi::umount_flags::UMOUNT_NOFOLLOW,
+            Some(mount_id),
+        ))
+        .unwrap();
+
+        // R4-H21 / R5-H13: In `pivot_stage1_mounts`, exact boot-created child binds mounted under
+        // a moved carrier MUST be unwound in reverse order BEFORE the carrier returns to Stage 1,
+        // while an unrelated concurrent mount under that same carrier is NEVER detached!
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/mnt/local/concurrent", 0o755)).unwrap();
+        let (carrier_id, carrier_att) =
+            block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
+                .unwrap()
+                .expect("carrier mount attachment");
+        let mounts_before = sys_ns.borrow().len();
+        let tracked = std::cell::RefCell::new(crate::boot_stage::TrackedBootMounts::default());
+        let unrelated_id_cell = std::cell::Cell::new(None);
+        let pivot_err = block_on(crate::boot_stage::pivot_stage1_mounts(
+            &vfs,
+            "/sysroot",
+            None,
+            vec![("/mnt/local", carrier_id, carrier_att)],
+            Some(&tracked),
+            async {
+                let (dst, ids) = validate_and_apply_boot_bind_mount_tracked(
+                    &vfs,
+                    "",
+                    "/src",
+                    "/mnt/local/child",
+                    true,
+                    &policy,
+                )
+                .await?;
+                tracked.borrow_mut().record(dst, ids);
+                // Simulate an unrelated concurrent mount attached under `/mnt/local/concurrent`
+                // (NOT registered in `tracked`).
+                let unrelated_id = mount_returning_ids_seam(
+                    &vfs,
+                    INIT_PID,
+                    "/src",
+                    "/mnt/local/concurrent",
+                    None,
+                    abi::mount_flags::MS_BIND | abi::mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .map_err(|e| boot_error("/mnt/local/concurrent", e))?[0];
+                unrelated_id_cell.set(Some(unrelated_id));
+                // Second bind fails with ENOENT (non-policy error).
+                let (dst2, ids2) = validate_and_apply_boot_bind_mount_tracked(
+                    &vfs,
+                    "",
+                    "/does-not-exist",
+                    "/var/robind",
+                    true,
+                    &policy,
+                )
+                .await?;
+                tracked.borrow_mut().record(dst2, ids2);
+                Ok(())
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(pivot_err.errno, Errno::ENOENT);
+        let unrelated_id = unrelated_id_cell.get().expect("unrelated mount id");
+        assert!(
+            sys_ns.borrow().contains_mount(unrelated_id),
+            "unrelated concurrent mount under carrier must NOT be detached by rollback"
+        );
+        assert_eq!(
+            sys_ns.borrow().len(),
+            mounts_before + 1,
+            "boot-created child bind must be unwound while unrelated concurrent mount remains"
+        );
+        block_on(vfs.umount2_expected(
+            INIT_PID,
+            "/mnt/local/concurrent",
+            abi::umount_flags::MNT_DETACH | abi::umount_flags::UMOUNT_NOFOLLOW,
+            Some(unrelated_id),
+        ))
+        .unwrap();
+        assert!(
+            !sys_ns.borrow().has_children_on(carrier_id),
+            "restored Stage 1 carrier must have zero boot-created child binds remaining"
+        );
+
+        // R5-H13: If a boot-created bind under a moved carrier is overmounted by an unrelated
+        // mount before rollback, `umount2_expected(..., Some(boot_id))` leaves the unrelated
+        // overmount intact, surfaces the cleanup failure, and refuses to restore the contaminated
+        // carrier back into Stage 1!
+        let (carrier_id2, carrier_att2) =
+            block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
+                .unwrap()
+                .expect("carrier mount attachment 2");
+        let tracked2 = std::cell::RefCell::new(crate::boot_stage::TrackedBootMounts::default());
+        let overmount_id_cell = std::cell::Cell::new(None);
+        let boot_child_id_cell = std::cell::Cell::new(None);
+        let dirty_err = block_on(crate::boot_stage::pivot_stage1_mounts(
+            &vfs,
+            "/sysroot",
+            None,
+            vec![("/mnt/local", carrier_id2, carrier_att2)],
+            Some(&tracked2),
+            async {
+                let (dst, ids) = validate_and_apply_boot_bind_mount_tracked(
+                    &vfs,
+                    "",
+                    "/src",
+                    "/mnt/local/child",
+                    true,
+                    &policy,
+                )
+                .await?;
+                boot_child_id_cell.set(Some(ids[0]));
+                tracked2.borrow_mut().record(dst, ids);
+                let over_id = mount_returning_ids_seam(
+                    &vfs,
+                    INIT_PID,
+                    "/src",
+                    "/mnt/local/child",
+                    None,
+                    abi::mount_flags::MS_BIND | abi::mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .map_err(|e| boot_error("/mnt/local/child", e))?[0];
+                overmount_id_cell.set(Some(over_id));
+                Err(boot_error("/var/robind", Errno::ENOENT))
+            },
+        ))
+        .unwrap_err();
+        let dirty_msg = dirty_err.to_string();
+        assert!(
+            dirty_msg.contains("rollback cleanup failed")
+                && dirty_msg.contains("refusing to restore /mnt/local"),
+            "cleanup failure and refused carrier restore must be surfaced: {dirty_msg}"
+        );
+        assert!(
+            sys_ns.borrow().contains_mount(overmount_id_cell.get().unwrap()),
+            "unrelated overmount must NOT be detached when expected MountId does not match"
+        );
+        assert!(
+            sys_ns.borrow().contains_mount(boot_child_id_cell.get().unwrap()),
+            "underneath boot bind remains tracked under un-restored carrier"
+        );
+        assert_ne!(
+            block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
+                .unwrap()
+                .map(|(id, _)| id),
+            Some(carrier_id2),
+            "contaminated carrier must NOT be carried back into Stage 1 at /mnt/local"
+        );
+        assert!(
+            tracked2.borrow().blocked_rollback,
+            "R6-H11: blocked rollback must flag `blocked_rollback` so Stage1BootAttempt preserves /sysroot"
+        );
+    }
+
+    #[test]
+    fn r6_h10_and_r6_m15_foreign_child_mount_preserved_and_remount_not_enrolled() {
+        let (vfs, _dm) = block_on(boot_test_vfs());
+        let sys_ns = vfs.system_namespace();
+        let cred = Cred::root();
+        let sysroot_fs = Rc::new(vfs::fs::memfs::MemFs::new(
+            vfs::FsId("mem:r6-h10-sysroot".into()),
+            10,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/sysroot", 0o755)).unwrap();
+        let sysroot_id = block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &cred,
+            Rc::new(vfs::MountBacking::new(sysroot_fs, vfs::FsType::TmpFs)),
+            None,
+            "tmpfs",
+            "/sysroot",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        for p in [
+            "/sysroot/src",
+            "/sysroot/src/sub",
+            "/sysroot/mnt",
+            "/sysroot/mnt/local",
+            "/sysroot/etc",
+            "/sysroot/proc",
+            "/mnt",
+            "/mnt/local",
+        ] {
+            let _ = block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, p, 0o755));
+        }
+        let carrier_fs = Rc::new(vfs::fs::memfs::MemFs::new(
+            vfs::FsId("mem:r6-h10-carrier".into()),
+            11,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &cred,
+            Rc::new(vfs::MountBacking::new(carrier_fs, vfs::FsType::TmpFs)),
+            None,
+            "tmpfs",
+            "/mnt/local",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/mnt/local/owned", 0o755)).unwrap();
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/mnt/local/owned/nested", 0o755))
+            .unwrap();
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/mnt/local/rbind_dst", 0o755)).unwrap();
+
+        let policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "22".repeat(48),
+            initrd_sha384: None,
+            default_cmdline: Some("root=cowfs:UUID=auto rw".into()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=auto rw".into(),
+            root_target: abi::boot::parse_root_target_from_cmdline("root=cowfs:UUID=auto rw")
+                .unwrap(),
+            volatile_mode: false,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+
+        // (a) R6-H10: Foreign child attached BENEATH an owned bind (NOT overmounting its root)
+        // must fail rollback with EBUSY, leaving BOTH the foreign child AND owned bind intact,
+        // refusing carrier restoration, and flagging `blocked_rollback = true`.
+        let (carrier_id, carrier_att) =
+            block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
+                .unwrap()
+                .expect("carrier mount attachment");
+        let tracked = std::cell::RefCell::new(crate::boot_stage::TrackedBootMounts::default());
+        let owned_id_cell = std::cell::Cell::new(None);
+        let foreign_child_id_cell = std::cell::Cell::new(None);
+        let err = block_on(crate::boot_stage::pivot_stage1_mounts(
+            &vfs,
+            "/sysroot",
+            None,
+            vec![("/mnt/local", carrier_id, carrier_att)],
+            Some(&tracked),
+            async {
+                let (dst, ids) = validate_and_apply_boot_bind_mount_tracked(
+                    &vfs,
+                    "",
+                    "/src",
+                    "/mnt/local/owned",
+                    false,
+                    &policy,
+                )
+                .await?;
+                owned_id_cell.set(Some(ids[0]));
+                tracked.borrow_mut().record(dst, ids);
+                // Attach a FOREIGN child mount underneath `/mnt/local/owned/sub` (not owned!).
+                let foreign_id = mount_returning_ids_seam(
+                    &vfs,
+                    INIT_PID,
+                    "/src",
+                    "/mnt/local/owned/sub",
+                    None,
+                    abi::mount_flags::MS_BIND | abi::mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .map_err(|e| boot_error("/mnt/local/owned/sub", e))?[0];
+                foreign_child_id_cell.set(Some(foreign_id));
+                Err(boot_error("/abort", Errno::ENOENT))
+            },
+        ))
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("EBUSY") && msg.contains("refusing to restore /mnt/local"),
+            "expected EBUSY + refused carrier restore for foreign child, got: {msg}"
+        );
+        assert!(
+            sys_ns.borrow().contains_mount(foreign_child_id_cell.get().unwrap()),
+            "foreign child mount beneath owned bind MUST NOT be detached"
+        );
+        assert!(
+            sys_ns.borrow().contains_mount(owned_id_cell.get().unwrap()),
+            "owned parent bind MUST stay attached when foreign child prevents clean detach"
+        );
+        assert!(tracked.borrow().blocked_rollback);
+        assert!(sys_ns.borrow().contains_mount(sysroot_id));
+
+        // (b) R6-H10: Recursive bind (`MS_REC | MS_BIND`) captures root AND cloned descendant IDs,
+        // and clean rollback unwinds all of them when no foreign child exists.
+        let src_child_id = block_on(mount_returning_ids_seam(
+            &vfs,
+            INIT_PID,
+            "/sysroot/src",
+            "/sysroot/src/sub",
+            None,
+            abi::mount_flags::MS_BIND,
+            None,
+        ))
+        .unwrap()[0];
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/sysroot/rbind_ok", 0o755)).unwrap();
+        let rec_ids = block_on(mount_returning_ids_seam(
+            &vfs,
+            INIT_PID,
+            "/sysroot/src",
+            "/sysroot/rbind_ok",
+            None,
+            abi::mount_flags::MS_BIND | abi::mount_flags::MS_REC,
+            None,
+        ))
+        .unwrap();
+        assert!(
+            rec_ids.len() >= 2,
+            "MS_REC | MS_BIND must record root + cloned descendant IDs, got {rec_ids:?}"
+        );
+        let mut rec_tracked = crate::boot_stage::TrackedBootMounts::default();
+        rec_tracked.record("/sysroot/rbind_ok".into(), rec_ids.clone());
+        let (rec_errs, rec_rem) =
+            block_on(crate::boot_stage::rollback_boot_mounts(&vfs, &sys_ns, rec_tracked));
+        assert!(rec_errs.is_empty(), "unexpected rollback errs: {rec_errs:?}");
+        assert!(rec_rem.is_empty(), "unexpected remaining ids: {rec_rem:?}");
+        for id in rec_ids {
+            assert!(!sys_ns.borrow().contains_mount(id));
+        }
+        assert!(sys_ns.borrow().contains_mount(src_child_id));
+
+        // (c) R6-M15: A `remount` fstab entry must NOT enroll a pre-existing mount ID into
+        // `TrackedBootMounts` (even if absent from the initial mountinfo snapshot).
+        let fstab_vfs = block_on(boot_test_vfs()).0;
+        let fstab_ns = fstab_vfs.system_namespace();
+        let extra_fs = Rc::new(vfs::fs::memfs::MemFs::new(
+            vfs::FsId("mem:r6-m15-extra".into()),
+            12,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        block_on(fstab_vfs.mkdirat(INIT_PID, StartAnchor::Root, "/data", 0o755)).unwrap();
+        let existing_id = block_on(fstab_vfs.mount_on_namespace(
+            &fstab_ns,
+            &cred,
+            Rc::new(vfs::MountBacking::new(extra_fs, vfs::FsType::TmpFs)),
+            None,
+            "tmpfs",
+            "/data",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        // Also verify `TrackedBootMounts` skips remounts via `MS_REMOUNT` flag check:
+        block_on(fstab_vfs.mkdirat(INIT_PID, StartAnchor::Root, "/etc", 0o755)).ok();
+        let mut wo = abi::fs::OpenOptions::new();
+        wo.write(true);
+        wo.create(true);
+        wo.truncate(true);
+        let fd = block_on(fstab_vfs.openat(
+            INIT_PID,
+            StartAnchor::Root,
+            "/etc/fstab",
+            abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+            0o644,
+        ))
+        .unwrap();
+        block_on(fstab_vfs.pwrite(INIT_PID, fd, b"none /data tmpfs remount,ro 0 0\n", 0)).unwrap();
+        block_on(fstab_vfs.close(INIT_PID, fd)).unwrap();
+        let fstab_tracked =
+            std::cell::RefCell::new(crate::boot_stage::TrackedBootMounts::default());
+        block_on(mount_local_fstab_entries_with_policy_tracked(
+            &fstab_vfs,
+            false,
+            None,
+            &BTreeSet::new(),
+            Some(&fstab_tracked),
+        ))
+        .unwrap();
+        assert!(
+            !fstab_tracked.borrow().owned_ids.contains(&existing_id),
+            "pre-existing mount touched by MS_REMOUNT must never be enrolled in rollback"
+        );
+    }
+
+    #[test]
+    fn r3_h14_upfront_bind_validation_and_carrier_restore_preserve_mounts() {
+        let (vfs, _dm) = block_on(boot_test_vfs());
+        let sys_ns = vfs.system_namespace();
+        let root_cred = Cred::root();
+        let carrier_backing = |tag: &str| {
+            Rc::new(vfs::MountBacking::new(
+                Rc::new(MemFs::new(
+                    vfs::FsId(format!("tmpfs:{tag}")),
+                    10,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1_700_000_000, 0)),
+                )),
+                vfs::FsType::TmpFs,
+            ))
+        };
+        for dir in [
+            "/mnt",
+            "/mnt/local",
+            "/mnt/shared",
+            "/opt",
+            "/opt/private",
+            "/sysroot",
+            "/sysroot/mnt",
+            "/sysroot/mnt/local",
+            "/sysroot/mnt/shared",
+            "/sysroot/opt",
+            "/sysroot/opt/private",
+            "/sysroot/var",
+            "/sysroot/var/sub",
+            "/sysroot/usr",
+        ] {
+            block_on(ensure_dir(&vfs, dir, 0o755)).unwrap();
+        }
+        let _local_id = block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            carrier_backing("local"),
+            None,
+            "tmpfs:local",
+            "/mnt/local",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        let policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "11".repeat(48),
+            initrd_sha384: None,
+            default_cmdline: Some("root=cowfs:UUID=auto ro systemd.volatile=yes".into()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=auto ro systemd.volatile=yes".into(),
+            root_target: abi::boot::parse_root_target_from_cmdline("root=cowfs:UUID=auto ro")
+                .unwrap(),
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+
+        // Upfront validation catches locked paths and writable volatile targets before any MS_MOVE.
+        assert_eq!(
+            block_on(validate_boot_bind_mount(&vfs, "/sysroot", "/usr", true, &policy))
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert_eq!(
+            block_on(validate_boot_bind_mount(&vfs, "/sysroot", "/var/sub", false, &policy))
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert!(block_on(validate_boot_bind_mount(&vfs, "/sysroot", "/var/sub", true, &policy)).is_ok());
+
+        // Moving carrier to `/sysroot/mnt/local` and rolling back on bind rejection restores `/mnt/local`.
+        block_on(vfs.mount(
+            INIT_PID,
+            "/mnt/local",
+            "/sysroot/mnt/local",
+            None,
+            abi::mount_flags::MS_MOVE,
+            None,
+        ))
+        .unwrap();
+        let fd = block_on(vfs.openat(
+            INIT_PID,
+            StartAnchor::Root,
+            "/sysroot/mnt/local/keep",
+            abi::O_WRONLY | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap();
+        block_on(vfs.close(INIT_PID, fd)).unwrap();
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "/sysroot",
+                "/sysroot/mnt/local",
+                "/var/sub",
+                false,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        block_on(vfs.mount(
+            INIT_PID,
+            "/sysroot/mnt/local",
+            "/mnt/local",
+            None,
+            abi::mount_flags::MS_MOVE,
+            None,
+        ))
+        .unwrap();
+        assert!(block_on(vfs.statat(INIT_PID, StartAnchor::Root, "/mnt/local/keep", false)).is_ok());
     }
 }

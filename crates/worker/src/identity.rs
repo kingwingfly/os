@@ -726,6 +726,29 @@ fn mint_sa_credential_with_io(
     io_rbps: Option<u64>,
     io_wbps: Option<u64>,
 ) -> std::result::Result<Value, Reply> {
+    mint_sa_credential_with_io_and_pin(
+        db,
+        sa,
+        requested_scope,
+        instance_id,
+        ttl_secs,
+        io_rbps,
+        io_wbps,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_sa_credential_with_io_and_pin(
+    db: &mut Db,
+    sa: &ServiceAccountRecord,
+    requested_scope: Option<RemoteScope>,
+    instance_id: Option<String>,
+    ttl_secs: Option<u64>,
+    io_rbps: Option<u64>,
+    io_wbps: Option<u64>,
+    volume_pin_restricted: bool,
+) -> std::result::Result<Value, Reply> {
     if !(OSLOGIN_SA_UID_BASE..1_000_000).contains(&sa.posix_uid) {
         return Err(Reply::error(
             "Service account POSIX UID outside reserved range",
@@ -775,12 +798,16 @@ fn mint_sa_credential_with_io(
         "org_id": sa.org_id,
         "cgroup": "/services/sa",
         "scope": scope,
+        "pin_provenance_v2": true,
     });
     if let Some(r) = io_rbps {
         placement["io_rbps"] = json!(r);
     }
     if let Some(w) = io_wbps {
         placement["io_wbps"] = json!(w);
+    }
+    if volume_pin_restricted {
+        placement["volume_pin_restricted"] = json!(true);
     }
     let cloud_access = u8::from(scope.cloud_fs);
     db.run(
@@ -3185,7 +3212,51 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return Reply::error("Service account not found", 404);
                 };
-                let scope = act_as_scope(caller.scope.as_ref(), body.scope);
+                let req_scope = body.scope.unwrap_or_else(default_sa_scope);
+                if !crate::creds::valid_scope_ro_volume_ids(&req_scope) {
+                    return Reply::error("Invalid ro_volume_ids in scope", 400);
+                }
+                if caller
+                    .cred
+                    .as_ref()
+                    .is_some_and(|c| !c.has_pin_provenance_v2())
+                {
+                    return Reply::error(
+                        "Legacy credential lacks pin provenance; re-authenticate to impersonate",
+                        403,
+                    );
+                }
+                let scope = act_as_scope(caller.scope.as_ref(), Some(req_scope.clone()));
+                if let Some(parent_scope) = caller.scope.as_ref()
+                    && !crate::creds::attenuated_preserves_pins(parent_scope, &req_scope, &scope)
+                {
+                    return Reply::error(
+                        "Derived scope conflicts with parent tenant or volume pin",
+                        403,
+                    );
+                }
+                if let Some(parent_scope) = caller.scope.as_ref()
+                    && !crate::creds::derived_companion_volumes_allowed(db, parent_scope, &scope)
+                {
+                    return Reply::error(
+                        "Companion RO volume must already be explicitly listed read-only in parent scope",
+                        403,
+                    );
+                }
+                if !crate::creds::valid_scope_ro_volume_ids(&scope) {
+                    return Reply::error(
+                        "Effective ro_volume_ids exceeds maximum allowed entries",
+                        400,
+                    );
+                }
+                let volume_pin_restricted = caller
+                    .cred
+                    .as_ref()
+                    .is_some_and(|c| c.volume_pin_restricted())
+                    || caller
+                        .scope
+                        .as_ref()
+                        .is_some_and(|ps| !ps.volume_ids.is_empty() && scope.volume_ids.is_empty());
                 let mut ttl = body.ttl_secs.unwrap_or(SA_TOKEN_DEFAULT_TTL_SECS);
                 if let Some(cred) = caller.cred.as_ref() {
                     #[derive(Deserialize)]
@@ -3203,7 +3274,7 @@ pub async fn handle_org_route(
                     };
                     ttl = ttl.min(parent.expires.saturating_sub(auth::now()));
                 }
-                match mint_sa_credential_with_io(
+                match mint_sa_credential_with_io_and_pin(
                     db,
                     &sa,
                     Some(scope),
@@ -3211,6 +3282,7 @@ pub async fn handle_org_route(
                     Some(ttl),
                     parent_rbps,
                     parent_wbps,
+                    volume_pin_restricted,
                 ) {
                     Ok(v) => {
                         let actor = caller_actor_principal(&caller);

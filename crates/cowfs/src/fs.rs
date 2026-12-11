@@ -1490,6 +1490,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     pub fn volume_id(&self) -> &VolumeId {
         &self.volume_id
     }
+
+    /// Mounted subvolume name (e.g., `"@"`, `"@home"`).
+    pub fn subvol(&self) -> &str {
+        &self.subvol
+    }
     fn clone_volume_identity(&self) -> String {
         if self.capabilities.durability == abi::contract::Durability::FencedCommit {
             self.head_store.filesystem_identity(&self.volume_id)
@@ -2030,6 +2035,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.read_only
     }
 
+    pub(crate) fn is_fenced_remote(&self) -> bool {
+        self.capabilities.writer_model == abi::contract::WriterModel::Fenced
+            || self.capabilities.durability == abi::contract::Durability::FencedCommit
+    }
+
     pub fn is_closed(&self) -> bool {
         self.state.borrow().closed
     }
@@ -2065,6 +2075,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let elapsed_ns = (i128::from(now.sec) - i128::from(since.sec)) * 1_000_000_000
             + (i128::from(now.nsec) - i128::from(since.nsec));
         elapsed_ns >= i128::from(DIRTY_COMMIT_DEADLINE_SECS) * 1_000_000_000
+    }
+
+    /// True when this handle has uncommitted live writes, an in-flight commit, or a pending
+    /// post-commit view (`#134` R6-H8).
+    pub fn has_dirty_overlay(&self) -> bool {
+        self.state.borrow().is_dirty()
     }
 
     /// Milliseconds remaining until the 5-second dirty commit deadline fires, or `None` if clean /
@@ -2634,10 +2650,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         snapshot_name: Option<&str>,
     ) -> Result<VolumeHead> {
         self.check_rw()?;
-        if !self.is_read_only() {
-            self.commit_tx_group().await?;
-        }
-        let head_snap = self.current_head();
+        // R7-H21 (#134): Never eagerly flush pending/concurrent writes before verifying that this
+        // mount is still clean at `base`; flushing would advance the target root/epoch and then
+        // immediately reject with `ESTALE`.
+        let head_snap = {
+            let st = self.state.borrow();
+            if !base.same_revision(&st.head) || st.is_dirty() {
+                return Err(Errno::ESTALE);
+            }
+            st.head.clone()
+        };
         let start_lock_epoch = self.crypto_lock_epoch.get();
         let raw_root = self.head_store.get_node(&new_root).await?;
         self.check_crypto_epoch(start_lock_epoch)?;

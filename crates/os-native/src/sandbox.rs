@@ -148,7 +148,8 @@ fn resolve_sandbox_oci_trust(
         return Ok((Some(trust), false));
     }
     if let Some(trust) = auth.trust.as_ref() {
-        if trust.validate().is_err() || trust.release_keys.is_empty() {
+        let has_release_pair = !trust.release_keys.is_empty() && !trust.release_slh_keys.is_empty();
+        if trust.validate().is_err() || !has_release_pair {
             return Err(Errno::EACCES);
         }
         return Ok((Some(trust.clone()), false));
@@ -1412,6 +1413,7 @@ async fn boot_sandbox_actor(
             cowfs_mounts,
             root_cowfs,
             root_volume_uuid,
+            sysroot_pin_ctx: Default::default(),
             dev_fs,
             dev_pts,
             vblk,
@@ -1704,12 +1706,16 @@ mod tests {
 
     fn sign_manifest(seed: &[u8; 32], subject_bytes: &[u8]) -> (os_image::Trust, String, Vec<u8>) {
         let pk = os_image::mldsa87_public_key_from_seed(seed);
+        let slh_sk = crate::release::test_slh_secret_key(seed[0]);
+        let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
         let mut trust = os_image::Trust::default();
         let key_id = trust.add_release_key(&pk).unwrap();
-        let sig = os_image::sign_mldsa87(
-            os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3,
+        trust.add_release_slh_key(&slh_pk).unwrap();
+        let sig = os_image::sign_dual_v4(
+            os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4,
             subject_bytes,
             seed,
+            &slh_sk,
         )
         .unwrap();
         let sig_json = serde_json::to_vec(&sig).unwrap();

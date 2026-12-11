@@ -912,8 +912,7 @@ impl CloudMountDriver {
                     if let Err(err) = self.recheck_proc_cloud_access(pid, binding, &minted.token) {
                         self.state
                             .borrow_mut()
-                            .table
-                            .drop_revoked_remote_token(&minted.token);
+                            .retire_revoked_remote_token(&minted.token);
                         crate::revoke_remote_tokens_state(&self.state, vec![minted.token]).await;
                         return Err(err);
                     }
@@ -1700,6 +1699,10 @@ mod tests {
             host_epoch: 0,
             pending_revocations: Vec::new(),
             volume_tokens: Default::default(),
+            stripped_control_tokens: Default::default(),
+            explicit_proc_scope_ceilings: BTreeMap::new(),
+            next_proc_cred_gen: 1,
+            proc_cred_gen: BTreeMap::new(),
             pending_detach: false,
             attached_devices: BTreeMap::new(),
             init_state: Init::new("boot-1".into(), now),

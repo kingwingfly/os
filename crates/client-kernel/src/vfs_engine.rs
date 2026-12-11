@@ -1568,6 +1568,18 @@ pub(crate) struct BootVfsOptions {
     pub(crate) cloud_volume_id: Option<String>,
     #[serde(default, alias = "cloud_tenant")]
     pub(crate) cloud_tenant: Option<String>,
+    /// Optional Cloud `/boot` ESP source coordinates & pinned root (`#134` Phase 3).
+    #[serde(default, alias = "cloud_esp_tenant")]
+    pub(crate) cloud_esp_tenant: Option<String>,
+    #[serde(default, alias = "cloud_esp_volume_id")]
+    pub(crate) cloud_esp_volume_id: Option<String>,
+    #[serde(default, alias = "cloud_esp_expected_public_root")]
+    pub(crate) cloud_esp_expected_public_root: Option<String>,
+    /// Optional OCI image/catalog hint for `oci:sr:...` boots (`#134` Phase 3).
+    #[serde(default, alias = "cloud_image_ref")]
+    pub(crate) cloud_image_ref: Option<String>,
+    #[serde(default, alias = "cloud_catalog_id")]
+    pub(crate) cloud_catalog_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2230,7 +2242,9 @@ pub(crate) struct VfsRuntime {
     pub(crate) esp_mount_read_only: bool,
     pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
     pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
+    pub(crate) boot_policy: crate::linux_boot::BootPolicyCell,
     pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
+    pub(crate) stage1_failure_errno: Option<String>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
     pub(crate) boot_profile: crate::boot_stage::BootProfile,
     pub(crate) boot_stage: crate::boot_stage::BootStage,
@@ -2276,6 +2290,30 @@ pub(crate) struct VfsRuntime {
     pub(crate) gid_names: HashMap<u32, String>,
     next_tmp_id: u64,
     next_scoped_pid: u32,
+}
+
+impl VfsRuntime {
+    /// Guard `/proc/cmdline` writes against mutation after Stage 1 boot policy lock (`EPERM`).
+    #[allow(dead_code)]
+    pub(crate) fn try_set_cmdline(&self, cmdline: impl Into<String>) -> Result<(), abi::Error> {
+        self.boot_policy.try_set_cmdline(&self.vfs, cmdline)
+    }
+
+    /// Guard active boot entry assignment against post-lock mutation or policy divergence (`EPERM`).
+    pub(crate) fn try_set_active_boot_entry(
+        &mut self,
+        entry: abi::boot::ActiveBootEntry,
+    ) -> Result<(), abi::Error> {
+        if self.boot_policy.is_locked() && self.active_boot_entry.is_some() {
+            return Err(abi::Error::because(
+                Errno::EPERM,
+                "active boot entry is immutable after boot policy lock",
+            ));
+        }
+        self.boot_policy.verify_active_entry_matches(&entry)?;
+        self.active_boot_entry = Some(entry);
+        Ok(())
+    }
 }
 
 fn install_vfs_proc_hooks(vfs: &Vfs, state: &Rc<RefCell<crate::State>>) {
@@ -2612,7 +2650,10 @@ fn register_cowfs_mounter(
                 let view = existing_fs.open_subvol_view(&opts.subvol)?;
                 let root = view.root();
                 let dev: Rc<dyn vfs::vblk::VolumeDevice> = Rc::new(
-                    cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&existing_fs)),
+                    crate::boot_stage::cowfs_volume_device_for_subvol(
+                        Rc::clone(&existing_fs),
+                        &opts.subvol,
+                    ),
                 );
                 let mut backing =
                     MountBacking::new(view, vfs::FsType::Cowfs).with_volume_device(dev);
@@ -3511,7 +3552,9 @@ impl VfsRuntime {
             esp_mount_read_only: false,
             esp_dirty_guard: None,
             active_boot_entry: None,
+            boot_policy: crate::linux_boot::BootPolicyCell::new(),
             stage1_failure: None,
+            stage1_failure_errno: None,
             mounted_root: None,
             boot_profile: crate::boot_stage::BootProfile::default(),
             boot_stage: crate::boot_stage::BootStage::Stage1,
@@ -6793,9 +6836,15 @@ impl Kernel {
                     .proc(pid)
                     .map(|p| p.owner_host.clone())
                     .unwrap_or_else(|| "browser".into());
-                st.table
+                let rev = st
+                    .table
                     .set_cred(&host, pid, target_id.clone(), None)
-                    .map_err(|e| map_errno(e.errno))?
+                    .map_err(|e| map_errno(e.errno))?;
+                for tok in &rev {
+                    st.stripped_control_tokens.remove(tok);
+                }
+                st.bump_proc_cred_gen(pid);
+                rev
             };
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
             let enable_cloud_root_access = {
@@ -6848,16 +6897,41 @@ impl Kernel {
             .apply_device_grant(pid, parent_pid, &grant.devices);
         // Enforce declared `cloud_scope` monotonically (attenuates cloud_access & revokes excess).
         if let Some(scope) = grant.cloud_scope {
+            // R7-H14 / R7-H15 (#134): Reject malformed inactive `volume_ids` and enforce
+            // `RemoteScope::preserves_volume_pin_for_control` against both per-process ceilings
+            // and the active cloud session scope before narrowing `allowed_remote_scope`.
+            crate::validate_remote_scope_well_formed(&scope).map_err(|e| map_errno(e.errno))?;
             let revoked = {
                 let mut st = self.state.borrow_mut();
+                if let Some(eff_cap) = st.effective_proc_scope_cap(pid) {
+                    let narrowed = kernel::proc_table::intersect_remote_scope(&eff_cap, &scope);
+                    if !eff_cap.contains(&scope)
+                        || !eff_cap.contains(&narrowed)
+                        || !crate::intersection_preserves_volume_pin(&eff_cap, &scope, &narrowed)
+                    {
+                        return Err(map_errno(Errno::EPERM));
+                    }
+                }
+                if let Some(cs) = st.cloud_session.as_ref().filter(|cs| !cs.revoked) {
+                    let narrowed = kernel::proc_table::intersect_remote_scope(&cs.scope, &scope);
+                    if !crate::intersection_preserves_volume_pin(&cs.scope, &scope, &narrowed) {
+                        return Err(map_errno(Errno::EPERM));
+                    }
+                }
                 let host = st
                     .table
                     .proc(pid)
                     .map(|p| p.owner_host.clone())
                     .unwrap_or_else(|| "browser".into());
-                st.table
+                let rev = st
+                    .table
                     .set_remote_scope_cap(&host, pid, scope)
-                    .map_err(|e| map_errno(e.errno))?
+                    .map_err(|e| map_errno(e.errno))?;
+                for tok in &rev {
+                    st.stripped_control_tokens.remove(tok);
+                }
+                st.bump_proc_cred_gen(pid);
+                rev
             };
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
             self.sync_vfs_proc_creds(pid);
@@ -13848,12 +13922,27 @@ impl Kernel {
                 let oci_ref = os_oci::OciReference::parse(ref_str)
                     .ok_or_else(|| abi::Error::from(Errno::EINVAL))?;
                 let cred = vfs.process_cred(pid)?;
+                let requested_tenant =
+                    crate::oci_bridge::extract_oci_ioctl_requested_tenant(&arg, is_push)?;
+                let tenant = {
+                    let st = self.state.borrow();
+                    let proc = st.table.proc(pid);
+                    let eff_cap = st.effective_proc_scope_cap(pid);
+                    crate::oci_bridge::resolve_oci_ioctl_tenant(
+                        requested_tenant,
+                        proc.and_then(|p| p.cred.remote.as_ref().map(|r| &r.scope)),
+                        eff_cap.as_ref(),
+                        st.cloud_session.as_ref().map(|cs| &cs.scope),
+                        st.cloud_session.as_ref().map(|cs| cs.cloud_uid),
+                    )?
+                };
                 let transport = crate::oci_bridge::BrowserOciTransport::derive(
                     self.state.clone(),
                     Some(pid),
                     &cred,
                     &oci_ref.repo,
                     is_push,
+                    tenant,
                 )
                 .await?;
                 vblk.ioctl_fd_stream(

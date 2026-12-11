@@ -33,8 +33,12 @@ pub const COWFS_PACK_LAYER_MEDIA_TYPE: &str = "application/vnd.os.cowfs.pack.v1"
 pub const COWFS_NODEPACK_LAYER_MEDIA_TYPE: &str = "application/vnd.os.cowfs.nodepack.v1";
 pub const COWFS_BLOCKDIR_LAYER_MEDIA_TYPE: &str = "application/vnd.os.cowfs.blockdir.v1";
 
-/// Detached ML-DSA-87 signature referrer media / artifact type (`os_image::Detached` v3).
-pub const OS_SIGNATURE_ARTIFACT_TYPE: &str = "application/vnd.os.signature.v3+json";
+/// Legacy v3 detached ML-DSA-87 signature referrer media / artifact type (explicitly rejected by v4 verifiers).
+pub const OS_SIGNATURE_ARTIFACT_TYPE_V3: &str = "application/vnd.os.signature.v3+json";
+/// Detached dual-signature (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) referrer media / artifact type (`os_image::DualSignatureV4`).
+pub const OS_SIGNATURE_ARTIFACT_TYPE_V4: &str = "application/vnd.os.signature.v4+json";
+/// Active detached PQC signature referrer media / artifact type (v4 dual-signature).
+pub const OS_SIGNATURE_ARTIFACT_TYPE: &str = OS_SIGNATURE_ARTIFACT_TYPE_V4;
 
 /// Canonical OCI empty config payload (`"{}"`) and its SHA-256 digest.
 pub const OCI_EMPTY_JSON_BYTES: &[u8] = b"{}";
@@ -419,5 +423,19 @@ mod tests {
         assert!(OciReference::parse("team/app").is_none());
         assert!(OciReference::parse("BadRepo:v1").is_none());
         assert!(OciReference::parse("team/app@sha256:short").is_none());
+    }
+
+    #[test]
+    fn signature_artifact_type_defaults_to_v4_and_preserves_v3_constant() {
+        assert_eq!(
+            OS_SIGNATURE_ARTIFACT_TYPE_V4,
+            "application/vnd.os.signature.v4+json"
+        );
+        assert_eq!(
+            OS_SIGNATURE_ARTIFACT_TYPE_V3,
+            "application/vnd.os.signature.v3+json"
+        );
+        assert_eq!(OS_SIGNATURE_ARTIFACT_TYPE, OS_SIGNATURE_ARTIFACT_TYPE_V4);
+        assert_ne!(OS_SIGNATURE_ARTIFACT_TYPE_V4, OS_SIGNATURE_ARTIFACT_TYPE_V3);
     }
 }

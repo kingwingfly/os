@@ -47,6 +47,13 @@ import {
   pqcVerifyPublisherKeyWrap,
   pqcApproveDekRequest,
   pqcRotateVolumeDek,
+  pqcSignCatalogDdi,
+  pqcCatalogDdiV4Transcript,
+  pqcDelegationV4Transcript,
+  pqcVerifyCatalogDdiItem,
+  pqcVerifyCatalogDdiList,
+  CATALOG_DDI_V4_DOMAIN,
+  DELEGATION_V4_DOMAIN,
   restoreVaultOnReload,
   setStrictVolatileMode,
   isStrictVolatileMode,
@@ -6482,5 +6489,765 @@ test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client
   );
   assert.equal(ok, true);
   assert.equal(seenVkLen, 3);
+});
+
+test('Phase 3 (#134): pqcSignCatalogDdi, 11-field transcript parity, and independent pqc_verify_bg.wasm dual-sig verification', async () => {
+  const { webcrypto } = await import('node:crypto');
+  const { pathToFileURL } = await import('node:url');
+  const { buildCatalogDdiV4Transcript } = await import('../web/kernel/vault-host.js');
+
+  // 1. pqcSignCatalogDdi forwards strictly non-secret fields to vault_sign_publisher_dual.
+  let seenRpc = null;
+  const mockPort = {
+    request: async (type, args) => {
+      seenRpc = { type, args };
+      return { workerAck: true, committed: true, item: { id: 'ddi:acme:base:1.0.0' } };
+    },
+  };
+  await pqcSignCatalogDdi(
+    {
+      orgSlug: 'acme',
+      publisherKeyId: 'pk:acme:main',
+      scope: 'org',
+      kind: 'rootfs',
+      slug: 'base',
+      version: '1.0.0',
+      rootDigestSha384: 'd'.repeat(96),
+      tenant: 'org-acme',
+      volumeId: 'vol-1',
+    },
+    { kernelPort: mockPort },
+  );
+  assert.equal(seenRpc.type, 'vault_sign_publisher_dual');
+  assert.equal(seenRpc.args.orgSlug, 'acme');
+  assert.equal(seenRpc.args.publisherKeyId, 'pk:acme:main');
+  assert.equal('privateKey' in seenRpc.args, false);
+
+  // 2. Load real dist/pqc_auth_bg.wasm and dist/pqc_verify_bg.wasm for cryptographic parity tests.
+  const distDir = join(REPO_ROOT, 'dist');
+  const [authWasm, authMod, verifyWasm, verifyMod] = await Promise.all([
+    readFile(join(distDir, 'pqc_auth_bg.wasm')),
+    import(pathToFileURL(join(distDir, 'pqc-auth.js')).href),
+    readFile(join(distDir, 'pqc_verify_bg.wasm')),
+    import(pathToFileURL(join(distDir, 'pqc-verify.js')).href),
+  ]);
+  await authMod.default({ module_or_path: authWasm });
+  await verifyMod.default({ module_or_path: verifyWasm });
+
+  const orgKey = JSON.parse(authMod.wasm_generate_publisher_key_offline());
+  const orgBundle = new Uint8Array(Buffer.from(orgKey.offline_bundle_b64, 'base64url'));
+  const manifest = {
+    schema_version: 4,
+    publisher: 'org:acme',
+    scope: 'org',
+    kind: 'rootfs',
+    slug: 'sys-core',
+    version: '3.0.0',
+    publisher_key_id: 'pk:acme:release',
+    key_epoch: 2,
+    root_digest_sha384: 'e'.repeat(96),
+    encryption_mode: 'encrypted',
+    description: 'Core DDI',
+    architecture: 'wasm32',
+    size_bytes: 12345,
+  };
+  const manifestJson = JSON.stringify(manifest);
+  const manifestShaRaw = new Uint8Array(await webcrypto.subtle.digest('SHA-384', Buffer.from(manifestJson, 'utf8')));
+  const manifestShaHex = Buffer.from(manifestShaRaw).toString('hex');
+
+  const t1 = pqcCatalogDdiV4Transcript(manifest, manifestShaRaw);
+  const t2 = buildCatalogDdiV4Transcript(manifest, manifestShaRaw);
+  assert.deepEqual(t1, t2, 'pqc-auth-client and vault-host 11-field transcripts must be byte-identical');
+  assert.equal(new DataView(t1.buffer, t1.byteOffset, 4).getUint32(0, false), 11, 'transcript must encode exact 11 fields');
+
+  const sigOut = JSON.parse(authMod.wasm_sign_publisher_dual(orgBundle.slice(), t1, CATALOG_DDI_V4_DOMAIN));
+  const item = {
+    id: 'ddi:acme:sys-core:3.0.0',
+    slug: 'sys-core',
+    version: '3.0.0',
+    kind: 'rootfs',
+    scope: 'org',
+    publisher: 'org:acme',
+    publisher_org_id: 'org:acme',
+    publisher_key_id: 'pk:acme:release',
+    key_epoch: 2,
+    root_digest_sha384: 'e'.repeat(96),
+    manifest_json: manifestJson,
+    manifest_sha384: manifestShaHex,
+    mldsa_sig_b64: sigOut.ml_dsa_87_sig_b64,
+    slh_sig_b64: sigOut.slh_dsa_sha2_256s_sig_b64,
+    encryption_mode: 'encrypted',
+    revoked: false,
+    revoked_at: null,
+    // Spoofed raw pubkeys embedded in item metadata must be IGNORED when unpinned!
+    ml_dsa_87_pk_b64: orgKey.ml_dsa_87_pk_b64,
+    slh_dsa_sha2_256s_pk_b64: orgKey.slh_dsa_sha2_256s_pk_b64,
+  };
+  const validPin = {
+    id: 'pin-acme-1',
+    scope_org_id: 'org:acme',
+    subject_org_id: 'org:acme',
+    publisher_key_id: 'pk:acme:release',
+    ml_dsa_87_pk_b64: orgKey.ml_dsa_87_pk_b64,
+    dsa_kid_hex: orgKey.dsa_kid_hex,
+    slh_dsa_sha2_256s_pk_b64: orgKey.slh_dsa_sha2_256s_pk_b64,
+    slh_kid_hex: orgKey.slh_kid_hex,
+    revoked_at: null,
+  };
+
+  // Unpinned MUST return 'unpinned' even with raw pubkeys embedded in metadata.
+  const unpinnedRes = await pqcVerifyCatalogDdiItem(item, { pins: [], pqcVerify: verifyMod, crypto: webcrypto });
+  assert.equal(unpinnedRes.status, 'unpinned');
+  assert.equal(unpinnedRes.badge, 'Unpinned');
+
+  // Verified against independent pin -> 'verified'.
+  const okRes = await pqcVerifyCatalogDdiItem(item, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto });
+  assert.equal(okRes.status, 'verified');
+  assert.equal(okRes.badge, 'Verified (Pinned Dual-Sig)');
+  assert.equal(okRes.pin_id, 'pin-acme-1');
+
+  // Compact list helper strips giant raw signature blobs.
+  const summaries = await pqcVerifyCatalogDdiList([item], { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto });
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].verification.status, 'verified');
+  assert.equal('slh_sig_b64' in summaries[0], false);
+  assert.equal('mldsa_sig_b64' in summaries[0], false);
+
+  // Tampered SLH-DSA signature, missing ML-DSA signature, 3rd-party public scope, duplicate JSON key, v3 downgrade -> 'invalid'.
+  const badSlhBytes = Buffer.from(sigOut.slh_dsa_sha2_256s_sig_b64, 'base64url');
+  badSlhBytes[0] ^= 0x01;
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, slh_sig_b64: badSlhBytes.toString('base64url') }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, mldsa_sig_b64: '' }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, scope: 'public' }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, encryption_mode: 'public_unencrypted' }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, manifest_json: manifestJson.replace('"schema_version":4', '"schema_version":4,"schema_version":4') }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, manifest_json: manifestJson.replace('"schema_version":4', '"schema_version":3') }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...item, revoked: true, revoked_at: 1760001111 }, { pins: [validPin], pqcVerify: verifyMod, crypto: webcrypto })).status, 'revoked');
+
+  // 3. Official public DDI verified via real ColdRootDelegationV4 anchored to OS_IMAGE_TRUST_SHA384!
+  const coldRoot = JSON.parse(authMod.wasm_generate_publisher_key_offline());
+  const coldBundle = new Uint8Array(Buffer.from(coldRoot.offline_bundle_b64, 'base64url'));
+  const trustObj = {
+    format: 'os.trust',
+    version: 4,
+    epoch: 1,
+    min_release_seq: 1,
+    root_mldsa_keys: { [coldRoot.dsa_kid_hex]: { alg: 'ml-dsa-87', public_key: coldRoot.ml_dsa_87_pk_b64 } },
+    root_slh_keys: { [coldRoot.slh_kid_hex]: { alg: 'slh-dsa-sha2-256s', public_key: coldRoot.slh_dsa_sha2_256s_pk_b64 } },
+    release_keys: {},
+    release_slh_keys: {},
+    revoked: [],
+    min_delegation_revocation_seq: 1,
+    revoked_delegations: [],
+    delegations: [],
+  };
+  const trustJson = JSON.stringify(trustObj);
+  const pinnedTrustSha384 = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(trustJson, 'utf8'))).toString('hex');
+  const delPayload = {
+    version: 4,
+    delegation_id: 'del-root-2026',
+    scope: 'official_public',
+    publisher: 'root',
+    publisher_key_id: 'pk:root:official',
+    key_epoch: 1,
+    ml_dsa_87_pk_b64: orgKey.ml_dsa_87_pk_b64,
+    dsa_kid_hex: orgKey.dsa_kid_hex,
+    slh_dsa_sha2_256s_pk_b64: orgKey.slh_dsa_sha2_256s_pk_b64,
+    slh_kid_hex: orgKey.slh_kid_hex,
+    not_before: 1700000000,
+    expires_at: 1900000000,
+    revocation_seq: 2,
+  };
+  const delTranscript = pqcDelegationV4Transcript(
+    delPayload,
+    new Uint8Array(Buffer.from(orgKey.ml_dsa_87_pk_b64, 'base64url')),
+    new Uint8Array(Buffer.from(orgKey.slh_dsa_sha2_256s_pk_b64, 'base64url')),
+  );
+  const delSigs = JSON.parse(authMod.wasm_sign_publisher_dual(coldBundle.slice(), delTranscript, DELEGATION_V4_DOMAIN));
+  const signedDel = {
+    delegation: delPayload,
+    signature: {
+      version: 4,
+      domain: DELEGATION_V4_DOMAIN,
+      mldsa: { format: 'os.signature', version: 4, alg: 'ml-dsa-87', key: coldRoot.dsa_kid_hex, signature: delSigs.ml_dsa_87_sig_b64 },
+      slh: { format: 'os.signature', version: 4, alg: 'slh-dsa-sha2-256s', key: coldRoot.slh_kid_hex, signature: delSigs.slh_dsa_sha2_256s_sig_b64 },
+    },
+  };
+  const offManifest = {
+    schema_version: 4,
+    publisher: 'root',
+    scope: 'official_public',
+    kind: 'rootfs',
+    slug: 'os-official',
+    version: '3.0.0',
+    publisher_key_id: 'pk:root:official',
+    key_epoch: 1,
+    root_digest_sha384: 'f'.repeat(96),
+    encryption_mode: 'public_unencrypted',
+  };
+  const offManifestJson = JSON.stringify(offManifest);
+  const offShaRaw = new Uint8Array(await webcrypto.subtle.digest('SHA-384', Buffer.from(offManifestJson, 'utf8')));
+  const offSigs = JSON.parse(authMod.wasm_sign_publisher_dual(orgBundle.slice(), pqcCatalogDdiV4Transcript(offManifest, offShaRaw), CATALOG_DDI_V4_DOMAIN));
+  const offItem = {
+    id: 'ddi:official_public:os-official:3.0.0',
+    slug: 'os-official',
+    version: '3.0.0',
+    kind: 'rootfs',
+    scope: 'official_public',
+    publisher: 'root',
+    publisher_org_id: 'official:root',
+    publisher_key_id: 'pk:root:official',
+    key_epoch: 1,
+    root_digest_sha384: 'f'.repeat(96),
+    manifest_json: offManifestJson,
+    manifest_sha384: Buffer.from(offShaRaw).toString('hex'),
+    mldsa_sig_b64: offSigs.ml_dsa_87_sig_b64,
+    slh_sig_b64: offSigs.slh_dsa_sha2_256s_sig_b64,
+    delegation_id: 'del-root-2026',
+    encryption_mode: 'public_unencrypted',
+    revoked: false,
+    revoked_at: null,
+  };
+  const delRow = {
+    delegation_id: 'del-root-2026',
+    publisher_key_id: 'pk:root:official',
+    key_epoch: 1,
+    trust_sha384: pinnedTrustSha384,
+    delegation_json: JSON.stringify(signedDel),
+    revoked_at: null,
+  };
+  const offOk = await pqcVerifyCatalogDdiItem(offItem, {
+    delegations: [delRow],
+    trustJson,
+    pinnedTrustSha384,
+    nowSec: 1760000000,
+    pqcVerify: verifyMod,
+    crypto: webcrypto,
+  });
+  assert.equal(offOk.status, 'verified');
+  assert.equal(offOk.delegation_id, 'del-root-2026');
+  // Expired, revoked, below floor, or mismatched trust pin must all fail closed as 'invalid'.
+  assert.equal((await pqcVerifyCatalogDdiItem(offItem, { delegations: [delRow], trustJson, pinnedTrustSha384, nowSec: 1900000001, pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem(offItem, { delegations: [delRow], trustJson, pinnedTrustSha384, revokedDelegations: ['del-root-2026'], nowSec: 1760000000, pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem(offItem, { delegations: [delRow], trustJson, pinnedTrustSha384, minDelegationRevocationSeq: 3, nowSec: 1760000000, pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  assert.equal((await pqcVerifyCatalogDdiItem(offItem, { delegations: [delRow], trustJson, pinnedTrustSha384: '0'.repeat(96), nowSec: 1760000000, pqcVerify: verifyMod, crypto: webcrypto })).status, 'invalid');
+  // Missing local trust anchor -> 'unpinned' (never falsely 'verified').
+  assert.equal((await pqcVerifyCatalogDdiItem(offItem, { delegations: [delRow], pqcVerify: verifyMod, crypto: webcrypto })).status, 'unpinned');
+
+  orgBundle.fill(0);
+  coldBundle.fill(0);
+});
+
+test('Phase 3 R2 H13/H14/H15/H16: strict outer-vs-manifest parity, scope_org_id pin isolation, inner delegation parity, and fail-closed revocation', async () => {
+  const { webcrypto } = await import('node:crypto');
+  const { pathToFileURL } = await import('node:url');
+  const distDir = join(REPO_ROOT, 'dist');
+  const [authWasm, authMod, verifyWasm, verifyMod] = await Promise.all([
+    readFile(join(distDir, 'pqc_auth_bg.wasm')),
+    import(pathToFileURL(join(distDir, 'pqc-auth.js')).href),
+    readFile(join(distDir, 'pqc_verify_bg.wasm')),
+    import(pathToFileURL(join(distDir, 'pqc-verify.js')).href),
+  ]);
+  await authMod.default({ module_or_path: authWasm });
+  await verifyMod.default({ module_or_path: verifyWasm });
+  const orgKey = JSON.parse(authMod.wasm_generate_publisher_key_offline());
+  const orgBundle = new Uint8Array(Buffer.from(orgKey.offline_bundle_b64, 'base64url'));
+  const coldRoot = JSON.parse(authMod.wasm_generate_publisher_key_offline());
+  const coldBundle = new Uint8Array(Buffer.from(coldRoot.offline_bundle_b64, 'base64url'));
+
+  try {
+    // --- Signed org DDI WITH signed storage locators (tenant, volume_id, oci_ref) ---
+    const manifest = {
+      schema_version: 4,
+      publisher: 'org:acme',
+      scope: 'org',
+      kind: 'rootfs',
+      slug: 'signed-app',
+      version: '2.0.0',
+      publisher_key_id: 'pk:acme:rel',
+      key_epoch: 1,
+      root_digest_sha384: 'a'.repeat(96),
+      encryption_mode: 'encrypted',
+      tenant: 'org-acme',
+      volume_id: 'vol_acme_signed_app',
+      oci_ref: 'acme/signed-app@sha256:' + 'b'.repeat(64),
+    };
+    const mJson = JSON.stringify(manifest);
+    const mShaRaw = new Uint8Array(await webcrypto.subtle.digest('SHA-384', Buffer.from(mJson, 'utf8')));
+    const mShaHex = Buffer.from(mShaRaw).toString('hex');
+    const sigOut = JSON.parse(
+      authMod.wasm_sign_publisher_dual(orgBundle.slice(), pqcCatalogDdiV4Transcript(manifest, mShaRaw), CATALOG_DDI_V4_DOMAIN),
+    );
+    const validItem = {
+      id: 'ddi:acme:signed-app:2.0.0',
+      slug: 'signed-app',
+      version: '2.0.0',
+      kind: 'rootfs',
+      scope: 'org',
+      publisher: 'org:acme',
+      publisher_org_id: 'org:acme',
+      publisher_key_id: 'pk:acme:rel',
+      key_epoch: 1,
+      tenant: 'org-acme',
+      volume_id: 'vol_acme_signed_app',
+      oci_ref: 'acme/signed-app@sha256:' + 'b'.repeat(64),
+      root_digest_sha384: 'a'.repeat(96),
+      manifest_json: mJson,
+      manifest_sha384: mShaHex,
+      mldsa_sig_b64: sigOut.ml_dsa_87_sig_b64,
+      slh_sig_b64: sigOut.slh_dsa_sha2_256s_sig_b64,
+      encryption_mode: 'encrypted',
+      revoked: false,
+      revoked_at: null,
+    };
+    const acmePin = {
+      id: 'pin-acme',
+      scope_org_id: 'org:acme',
+      subject_org_id: 'org:acme',
+      publisher_key_id: 'pk:acme:rel',
+      ml_dsa_87_pk_b64: orgKey.ml_dsa_87_pk_b64,
+      dsa_kid_hex: orgKey.dsa_kid_hex,
+      slh_dsa_sha2_256s_pk_b64: orgKey.slh_dsa_sha2_256s_pk_b64,
+      slh_kid_hex: orgKey.slh_kid_hex,
+      revoked_at: null,
+    };
+
+    // Baseline verified & summary emits strictly inner signed fields.
+    const [okSummary] = await pqcVerifyCatalogDdiList([validItem], { pins: [acmePin], pqcVerify: verifyMod, crypto: webcrypto });
+    assert.equal(okSummary.verification.status, 'verified');
+    assert.equal(okSummary.id, 'ddi:acme:signed-app:2.0.0');
+    assert.equal(okSummary.volume_id, 'vol_acme_signed_app');
+    assert.equal(okSummary.tenant, 'org-acme');
+    assert.equal(okSummary.manifest_sha384, mShaHex);
+
+    // H13: Spoofed outer id, publisher, publisher_org_id, volume_id, tenant, oci_ref, or stray delegation_id -> INVALID!
+    for (const [label, patch] of [
+      ['spoofed id', { id: 'ddi:victim:signed-app:2.0.0' }],
+      ['spoofed publisher display', { publisher: 'root' }],
+      ['spoofed publisher_org_id', { publisher_org_id: 'org:victim' }],
+      ['spoofed volume_id', { volume_id: 'vol_evil_hijack' }],
+      ['spoofed tenant', { tenant: 'org-evil' }],
+      ['spoofed oci_ref', { oci_ref: 'evil/hijack@sha256:' + 'c'.repeat(64) }],
+      ['stripped volume_id', { volume_id: null }],
+      ['stray delegation_id on org item', { delegation_id: 'del-root-1' }],
+    ]) {
+      const [badSum] = await pqcVerifyCatalogDdiList(
+        [{ ...validItem, ...patch }],
+        { pins: [acmePin], pqcVerify: verifyMod, crypto: webcrypto },
+      );
+      assert.equal(badSum.verification.status, 'invalid', `H13: ${label} must fail closed as invalid`);
+      assert.equal(badSum.volume_id, null, `H13: invalid row (${label}) must not emit unverified volume_id`);
+      assert.equal(badSum.tenant, null, `H13: invalid row (${label}) must not emit unverified tenant`);
+      assert.equal(badSum.oci_ref, null, `H13: invalid row (${label}) must not emit unverified oci_ref`);
+    }
+
+    // H14: Cross-scope_org_id pin (Org B pinning Org A's key) MUST NOT verify Org A's item!
+    const orgBPin = { ...acmePin, id: 'pin-org-b', scope_org_id: 'org:beta' };
+    const personalPin = { ...acmePin, id: 'pin-personal', scope_org_id: 'org:personal-1000' };
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(validItem, { pins: [orgBPin], pqcVerify: verifyMod, crypto: webcrypto })).status,
+      'unpinned',
+      'H14: org:beta pin must NOT verify org:acme item under default org:acme scope',
+    );
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(validItem, { pins: [personalPin], pqcVerify: verifyMod, crypto: webcrypto })).status,
+      'unpinned',
+      'H14: personal pin must NOT pool into org:acme scope',
+    );
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(validItem, {
+        pins: [orgBPin, personalPin],
+        scopeOrgId: 'org:personal-1000',
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'verified',
+      'H14: explicit scopeOrgId selects ONLY matching personal trust store',
+    );
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(validItem, {
+        pins: [acmePin],
+        scopeOrgId: 'org:beta',
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'unpinned',
+      'H14: explicit scopeOrgId=org:beta must reject pin scoped to org:acme',
+    );
+
+    // H15 & H16: Official delegation inner-vs-outer parity + fail-closed revocation snapshot.
+    const delPayload = {
+      version: 4,
+      delegation_id: 'del-inner-real',
+      scope: 'official_public',
+      publisher: 'root',
+      publisher_key_id: 'pk:root:official',
+      key_epoch: 1,
+      ml_dsa_87_pk_b64: orgKey.ml_dsa_87_pk_b64,
+      dsa_kid_hex: orgKey.dsa_kid_hex,
+      slh_dsa_sha2_256s_pk_b64: orgKey.slh_dsa_sha2_256s_pk_b64,
+      slh_kid_hex: orgKey.slh_kid_hex,
+      not_before: 1700000000,
+      expires_at: 1900000000,
+      revocation_seq: 5,
+    };
+    const delTranscript = pqcDelegationV4Transcript(
+      delPayload,
+      new Uint8Array(Buffer.from(orgKey.ml_dsa_87_pk_b64, 'base64url')),
+      new Uint8Array(Buffer.from(orgKey.slh_dsa_sha2_256s_pk_b64, 'base64url')),
+    );
+    const delSigs = JSON.parse(authMod.wasm_sign_publisher_dual(coldBundle.slice(), delTranscript, DELEGATION_V4_DOMAIN));
+    const signedDel = {
+      delegation: delPayload,
+      signature: {
+        version: 4,
+        domain: DELEGATION_V4_DOMAIN,
+        mldsa: { format: 'os.signature', version: 4, alg: 'ml-dsa-87', key: coldRoot.dsa_kid_hex, signature: delSigs.ml_dsa_87_sig_b64 },
+        slh: { format: 'os.signature', version: 4, alg: 'slh-dsa-sha2-256s', key: coldRoot.slh_kid_hex, signature: delSigs.slh_dsa_sha2_256s_sig_b64 },
+      },
+    };
+    const trustWithEmbedded = JSON.stringify({
+      format: 'os.trust',
+      version: 4,
+      epoch: 1,
+      min_release_seq: 1,
+      root_mldsa_keys: { [coldRoot.dsa_kid_hex]: { alg: 'ml-dsa-87', public_key: coldRoot.ml_dsa_87_pk_b64 } },
+      root_slh_keys: { [coldRoot.slh_kid_hex]: { alg: 'slh-dsa-sha2-256s', public_key: coldRoot.slh_dsa_sha2_256s_pk_b64 } },
+      release_keys: {},
+      release_slh_keys: {},
+      revoked: [],
+      min_delegation_revocation_seq: 1,
+      revoked_delegations: [],
+      delegations: [signedDel],
+    });
+    const trustNoEmbedded = JSON.stringify({
+      ...JSON.parse(trustWithEmbedded),
+      delegations: [],
+    });
+    const shaEmbedded = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(trustWithEmbedded, 'utf8'))).toString('hex');
+    const shaNoEmbedded = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(trustNoEmbedded, 'utf8'))).toString('hex');
+
+    const offManifest = {
+      schema_version: 4,
+      publisher: 'root',
+      scope: 'official_public',
+      kind: 'rootfs',
+      slug: 'official-base',
+      version: '4.0.0',
+      publisher_key_id: 'pk:root:official',
+      key_epoch: 1,
+      root_digest_sha384: 'd'.repeat(96),
+      encryption_mode: 'public_unencrypted',
+    };
+    const offMJson = JSON.stringify(offManifest);
+    const offShaRaw = new Uint8Array(await webcrypto.subtle.digest('SHA-384', Buffer.from(offMJson, 'utf8')));
+    const offSigs = JSON.parse(authMod.wasm_sign_publisher_dual(orgBundle.slice(), pqcCatalogDdiV4Transcript(offManifest, offShaRaw), CATALOG_DDI_V4_DOMAIN));
+    const offItem = {
+      id: 'ddi:official_public:official-base:4.0.0',
+      ...offManifest,
+      publisher_org_id: 'official:root',
+      manifest_json: offMJson,
+      manifest_sha384: Buffer.from(offShaRaw).toString('hex'),
+      mldsa_sig_b64: offSigs.ml_dsa_87_sig_b64,
+      slh_sig_b64: offSigs.slh_dsa_sha2_256s_sig_b64,
+      delegation_id: 'del-inner-real',
+      revoked: false,
+      revoked_at: null,
+    };
+    const baseDelRow = {
+      delegation_id: 'del-inner-real',
+      scope: 'official_public',
+      publisher: 'root',
+      publisher_key_id: 'pk:root:official',
+      key_epoch: 1,
+      dsa_kid_hex: orgKey.dsa_kid_hex,
+      slh_kid_hex: orgKey.slh_kid_hex,
+      trust_sha384: shaNoEmbedded,
+      delegation_json: JSON.stringify(signedDel),
+      revoked_at: null,
+    };
+    // H15: Any outer-vs-inner delegation row discrepancy MUST fail closed as 'invalid'.
+    for (const [label, rowPatch, itemPatch] of [
+      ['outer delegation_id mismatch', { delegation_id: 'del-spoofed-outer' }, { delegation_id: 'del-spoofed-outer' }],
+      ['outer delegation_id differs from inner', { delegation_id: 'del-other' }, {}],
+      ['outer key_epoch mismatch', { key_epoch: 99 }, {}],
+      ['outer publisher_key_id mismatch', { publisher_key_id: 'pk:root:other' }, {}],
+      ['outer dsa_kid_hex mismatch', { dsa_kid_hex: '0'.repeat(96) }, {}],
+      ['outer slh_kid_hex mismatch', { slh_kid_hex: '0'.repeat(96) }, {}],
+      ['outer scope mismatch', { scope: 'org' }, {}],
+      ['outer publisher mismatch', { publisher: 'org:evil' }, {}],
+    ]) {
+      const res = await pqcVerifyCatalogDdiItem(
+        { ...offItem, ...itemPatch },
+        {
+          delegations: [{ ...baseDelRow, ...rowPatch }],
+          trustJson: trustNoEmbedded,
+          pinnedTrustSha384: shaNoEmbedded,
+          nowSec: 1760000000,
+          pqcVerify: verifyMod,
+          crypto: webcrypto,
+        },
+      );
+      assert.equal(res.status, 'invalid', `H15: ${label} must be rejected as invalid`);
+    }
+
+    // H16: Failed remote revocation lookup fails closed EVEN when embedded trust.delegations is valid!
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        delegationsFetchFailed: true,
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'unpinned',
+      'H16: delegationsFetchFailed must fail closed even with embedded delegation',
+    );
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        requireRemoteRevocations: true,
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'unpinned',
+      'H16: missing remote revocation snapshot with requireRemoteRevocations=true must fail closed',
+    );
+
+    // R2-H16: Omitted, null, or empty delegation_id on official_public row MUST NOT wildcard-match!
+    const offMissingDel = { ...offItem };
+    delete offMissingDel.delegation_id;
+    for (const [label, candidateItem] of [
+      ['omitted delegation_id', offMissingDel],
+      ['null delegation_id', { ...offItem, delegation_id: null }],
+      ['empty delegation_id', { ...offItem, delegation_id: '' }],
+    ]) {
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(candidateItem, {
+          delegations: [baseDelRow],
+          trustJson: trustWithEmbedded,
+          pinnedTrustSha384: shaEmbedded,
+          nowSec: 1760000000,
+          pqcVerify: verifyMod,
+          crypto: webcrypto,
+        })).status,
+        'invalid',
+        `R2-H16: ${label} must fail closed as invalid`,
+      );
+    }
+
+    // R2-H17: Active revokedKeys rejects BOTH revoked delegate KID and revoked cold-root signer KID!
+    for (const [label, revokedKid] of [
+      ['delegate dsa_kid_hex', orgKey.dsa_kid_hex],
+      ['delegate slh_kid_hex', orgKey.slh_kid_hex],
+      ['cold-root dsa_kid_hex', coldRoot.dsa_kid_hex],
+      ['cold-root slh_kid_hex', coldRoot.slh_kid_hex],
+    ]) {
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(offItem, {
+          delegations: [],
+          revokedKeys: [revokedKid],
+          trustJson: trustWithEmbedded,
+          pinnedTrustSha384: shaEmbedded,
+          nowSec: 1760000000,
+          pqcVerify: verifyMod,
+          crypto: webcrypto,
+        })).status,
+        'invalid',
+        `R2-H17: revokedKeys containing ${label} must reject`,
+      );
+    }
+    // R2-H17: Mismatched active trustSha384 without verified os.trust.rotation.v3 fails closed!
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        delegations: [],
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        trustSha384: 'e'.repeat(96),
+        trustEpoch: 2,
+        rotations: [],
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'invalid',
+      'R2-H17: active trustSha384 jump without rotation chain must fail closed',
+    );
+    // R2-H17: Verified dual-signed rotation chain advances trust and enforces rotated key revocation!
+    const rotatedObjOk = { ...JSON.parse(trustWithEmbedded), epoch: 2 };
+    const rotatedJsonOk = JSON.stringify(rotatedObjOk);
+    const rotatedShaOk = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(rotatedJsonOk, 'utf8'))).toString('hex');
+    const rotBytesOk = new Uint8Array(Buffer.from(JSON.stringify({
+      format: 'os.trust.rotation',
+      version: 3,
+      epoch: 2,
+      previous_trust_sha384: shaEmbedded,
+      trust_b64: Buffer.from(rotatedJsonOk, 'utf8').toString('base64url'),
+    }), 'utf8'));
+    const rotSigsOk = JSON.parse(authMod.wasm_sign_publisher_dual(coldBundle.slice(), rotBytesOk, 'os.trust.rotation.v3'));
+    const rotEntryOk = {
+      payload_b64: Buffer.from(rotBytesOk).toString('base64url'),
+      signature: {
+        format: 'os.rotation-signatures',
+        version: 3,
+        mldsa: { format: 'os.signature', version: 4, alg: 'ml-dsa-87', key: coldRoot.dsa_kid_hex, signature: rotSigsOk.ml_dsa_87_sig_b64 },
+        slh: { format: 'os.signature', version: 4, alg: 'slh-dsa-sha2-256s', key: coldRoot.slh_kid_hex, signature: rotSigsOk.slh_dsa_sha2_256s_sig_b64 },
+      },
+    };
+    const rotVerified = await pqcVerifyCatalogDdiItem(offItem, {
+      delegations: [],
+      revokedKeys: [],
+      trustJson: trustWithEmbedded,
+      pinnedTrustSha384: shaEmbedded,
+      trustSha384: rotatedShaOk,
+      trustEpoch: 2,
+      rotations: [rotEntryOk],
+      nowSec: 1760000000,
+      pqcVerify: verifyMod,
+      crypto: webcrypto,
+    });
+    assert.equal(rotVerified.status, 'verified', 'R2-H17: valid os.trust.rotation.v3 chain must verify');
+    assert.equal(rotVerified.trust_sha384, rotatedShaOk);
+
+    const rotatedObjRev = { ...JSON.parse(trustWithEmbedded), epoch: 2, revoked: [orgKey.dsa_kid_hex] };
+    const rotatedJsonRev = JSON.stringify(rotatedObjRev);
+    const rotatedShaRev = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(rotatedJsonRev, 'utf8'))).toString('hex');
+    const rotBytesRev = new Uint8Array(Buffer.from(JSON.stringify({
+      format: 'os.trust.rotation',
+      version: 3,
+      epoch: 2,
+      previous_trust_sha384: shaEmbedded,
+      trust_b64: Buffer.from(rotatedJsonRev, 'utf8').toString('base64url'),
+    }), 'utf8'));
+    const rotSigsRev = JSON.parse(authMod.wasm_sign_publisher_dual(coldBundle.slice(), rotBytesRev, 'os.trust.rotation.v3'));
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        delegations: [],
+        revokedKeys: [],
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        trustSha384: rotatedShaRev,
+        trustEpoch: 2,
+        rotations: [{
+          payload_b64: Buffer.from(rotBytesRev).toString('base64url'),
+          signature: {
+            format: 'os.rotation-signatures',
+            version: 3,
+            mldsa: { format: 'os.signature', version: 4, alg: 'ml-dsa-87', key: coldRoot.dsa_kid_hex, signature: rotSigsRev.ml_dsa_87_sig_b64 },
+            slh: { format: 'os.signature', version: 4, alg: 'slh-dsa-sha2-256s', key: coldRoot.slh_kid_hex, signature: rotSigsRev.slh_dsa_sha2_256s_sig_b64 },
+          },
+        }],
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'invalid',
+      'R2-H17: rotated bundle revoking delegate key must reject even if revokedKeys option omitted',
+    );
+
+    // R3-H21: Under requireRemoteRevocations=true, fail closed on ANY incomplete remote snapshot!
+    const completeEpoch1Snapshot = {
+      requireRemoteRevocations: true,
+      trustJson: trustWithEmbedded,
+      pinnedTrustSha384: shaEmbedded,
+      delegations: [],
+      revokedDelegations: [],
+      minDelegationRevocationSeq: 0,
+      revokedKeys: [],
+      trustSha384: shaEmbedded,
+      trustEpoch: 1,
+      rotations: [],
+      anchorTrustSha384: shaEmbedded,
+      serverPinnedTrustSha384: shaEmbedded,
+      nowSec: 1760000000,
+      pqcVerify: verifyMod,
+      crypto: webcrypto,
+    };
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, completeEpoch1Snapshot)).status,
+      'verified',
+      'R3-H21: complete epoch-1 snapshot with requireRemoteRevocations=true must verify',
+    );
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        ...completeEpoch1Snapshot,
+        trustSha384: rotatedShaOk,
+        trustEpoch: 2,
+        rotations: [rotEntryOk],
+      })).status,
+      'verified',
+      'R3-H21: complete rotated epoch-2 snapshot with requireRemoteRevocations=true must verify',
+    );
+    // Legacy snapshot omitting active-trust fields must fail closed even with embedded epoch-1 delegate!
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        requireRemoteRevocations: true,
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        delegations: [],
+        revokedDelegations: [],
+        minDelegationRevocationSeq: 0,
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'unpinned',
+      'R3-H21: legacy partial snapshot omitting trustSha384/trustEpoch/revokedKeys must fail closed',
+    );
+    for (const field of [
+      'delegations',
+      'revokedDelegations',
+      'minDelegationRevocationSeq',
+      'revokedKeys',
+      'trustSha384',
+      'trustEpoch',
+      'rotations',
+      'anchorTrustSha384',
+      'serverPinnedTrustSha384',
+    ]) {
+      const partial = { ...completeEpoch1Snapshot };
+      delete partial[field];
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(offItem, partial)).status,
+        'unpinned',
+        `R3-H21: omitting '${field}' under requireRemoteRevocations=true must fail closed`,
+      );
+    }
+    for (const [label, override] of [
+      ['null revokedKeys', { revokedKeys: null }],
+      ['empty revokedDelegations entry', { revokedDelegations: [''] }],
+      ['malformed rotation entry', { rotations: [{}] }],
+      ['mismatched unrotated serverPinnedTrustSha384', { serverPinnedTrustSha384: 'f'.repeat(96) }],
+      ['unrotated mismatched rotation tip', {
+        serverPinnedTrustSha384: 'f'.repeat(96),
+        rotations: [rotEntryOk],
+      }],
+      ['unrotated forged epoch-1 rotation tip', {
+        serverPinnedTrustSha384: 'f'.repeat(96),
+        rotations: [{
+          payload_b64: Buffer.from(JSON.stringify({
+            format: 'os.trust.rotation',
+            version: 3,
+            epoch: 1,
+            previous_trust_sha384: '0'.repeat(96),
+            trust_b64: Buffer.from(trustWithEmbedded, 'utf8').toString('base64url'),
+          }), 'utf8').toString('base64url'),
+          signature: rotEntryOk.signature,
+        }],
+      }],
+    ]) {
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(offItem, { ...completeEpoch1Snapshot, ...override })).status,
+        'invalid',
+        `R3-H21: ${label} must fail closed as invalid`,
+      );
+    }
+  } finally {
+    orgBundle.fill(0);
+    coldBundle.fill(0);
+  }
 });
 

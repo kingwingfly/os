@@ -1733,6 +1733,20 @@ button.cloud-auth-tab:focus-visible {
   --s0-pill-cloud-bg: #e0f2fe;
   --s0-pill-cloud-border: rgba(2, 132, 199, 0.42);
   --s0-pill-cloud-text: #0369a1;
+  --s0-pill-cloud-esp-bg: #ecfdf5;
+  --s0-pill-cloud-esp-border: rgba(5, 150, 105, 0.42);
+  --s0-pill-cloud-esp-text: #065f46;
+  --s0-cloud-esp-bg: #f0fdfa;
+  --s0-cloud-esp-border: rgba(5, 150, 105, 0.36);
+  --s0-cloud-esp-title: #065f46;
+  --s0-cloud-esp-note-bg: #fffbeb;
+  --s0-cloud-esp-note-border: rgba(217, 119, 6, 0.36);
+  --s0-cloud-esp-note-text: #92400e;
+  --s0-crypttab-scrim: rgba(15, 23, 42, 0.48);
+  --s0-crypttab-bg: #ffffff;
+  --s0-crypttab-border: rgba(15, 23, 42, 0.22);
+  --s0-crypttab-shadow: 0 24px 64px rgba(15, 23, 42, 0.30);
+  --s0-crypttab-meta-bg: #f8fafc;
   --s0-link-bg: #eff6ff;
   --s0-link-border: rgba(37, 99, 235, 0.42);
   --s0-link-text: #1d4ed8;
@@ -1777,8 +1791,14 @@ button.cloud-auth-tab:focus-visible {
   --s0-cursor: #1d4ed8;
   --s0-badge-esp-bg: #e2e8f0;
   --s0-badge-esp-text: #334155;
+  --s0-badge-local-bg: #e2e8f0;
+  --s0-badge-local-border: rgba(15, 23, 42, 0.14);
+  --s0-badge-local-text: #1e293b;
   --s0-badge-cloud-bg: #e0f2fe;
   --s0-badge-cloud-text: #0369a1;
+  --s0-badge-cloud-esp-bg: #d1fae5;
+  --s0-badge-cloud-esp-border: rgba(5, 150, 105, 0.36);
+  --s0-badge-cloud-esp-text: #065f46;
   --s0-badge-def-bg: #2563eb;
   --s0-badge-def-text: #ffffff;
   --s0-badge-oneshot-bg: #fef3c7;
@@ -1843,6 +1863,20 @@ button.cloud-auth-tab:focus-visible {
   --s0-pill-cloud-bg: rgba(14, 165, 233, 0.16);
   --s0-pill-cloud-border: rgba(56, 189, 248, 0.45);
   --s0-pill-cloud-text: #7dd3fc;
+  --s0-pill-cloud-esp-bg: rgba(16, 185, 129, 0.18);
+  --s0-pill-cloud-esp-border: rgba(52, 211, 153, 0.46);
+  --s0-pill-cloud-esp-text: #6ee7b7;
+  --s0-cloud-esp-bg: rgba(6, 42, 34, 0.56);
+  --s0-cloud-esp-border: rgba(52, 211, 153, 0.40);
+  --s0-cloud-esp-title: #a7f3d0;
+  --s0-cloud-esp-note-bg: rgba(120, 53, 15, 0.36);
+  --s0-cloud-esp-note-border: rgba(245, 158, 11, 0.44);
+  --s0-cloud-esp-note-text: #fde68a;
+  --s0-crypttab-scrim: rgba(2, 6, 23, 0.76);
+  --s0-crypttab-bg: #0f172a;
+  --s0-crypttab-border: rgba(148, 163, 184, 0.36);
+  --s0-crypttab-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
+  --s0-crypttab-meta-bg: rgba(2, 6, 23, 0.62);
   --s0-link-bg: rgba(37, 99, 235, 0.20);
   --s0-link-border: rgba(96, 165, 250, 0.50);
   --s0-link-text: #bfdbfe;
@@ -1887,8 +1921,14 @@ button.cloud-auth-tab:focus-visible {
   --s0-cursor: #60a5fa;
   --s0-badge-esp-bg: rgba(148, 163, 184, 0.24);
   --s0-badge-esp-text: #e2e8f0;
+  --s0-badge-local-bg: rgba(148, 163, 184, 0.24);
+  --s0-badge-local-border: rgba(148, 163, 184, 0.36);
+  --s0-badge-local-text: #e2e8f0;
   --s0-badge-cloud-bg: rgba(14, 165, 233, 0.26);
   --s0-badge-cloud-text: #7dd3fc;
+  --s0-badge-cloud-esp-bg: rgba(16, 185, 129, 0.24);
+  --s0-badge-cloud-esp-border: rgba(52, 211, 153, 0.44);
+  --s0-badge-cloud-esp-text: #6ee7b7;
   --s0-badge-def-bg: rgba(59, 130, 246, 0.40);
   --s0-badge-def-text: #eff6ff;
   --s0-badge-oneshot-bg: rgba(234, 179, 8, 0.28);
@@ -1980,6 +2020,11 @@ button.cloud-auth-tab:focus-visible {
   background: var(--s0-pill-cloud-bg);
   border-color: var(--s0-pill-cloud-border);
   color: var(--s0-pill-cloud-text);
+}
+.stage0-pill.cloud-esp {
+  background: var(--s0-pill-cloud-esp-bg);
+  border-color: var(--s0-pill-cloud-esp-border);
+  color: var(--s0-pill-cloud-esp-text);
 }
 .stage0-card button.stage0-link-btn {
   border: 1px solid var(--s0-link-border);
@@ -2170,7 +2215,17 @@ button.cloud-auth-tab:focus-visible {
   border-radius: 999px;
 }
 .stage0-badge.esp { background: var(--s0-badge-esp-bg); color: var(--s0-badge-esp-text); }
+.stage0-badge.local {
+  background: var(--s0-badge-local-bg);
+  color: var(--s0-badge-local-text);
+  border: 1px solid var(--s0-badge-local-border);
+}
 .stage0-badge.cloud { background: var(--s0-badge-cloud-bg); color: var(--s0-badge-cloud-text); }
+.stage0-badge.cloud-esp {
+  background: var(--s0-badge-cloud-esp-bg);
+  color: var(--s0-badge-cloud-esp-text);
+  border: 1px solid var(--s0-badge-cloud-esp-border);
+}
 .stage0-badge.def { background: var(--s0-badge-def-bg); color: var(--s0-badge-def-text); }
 .stage0-badge.oneshot { background: var(--s0-badge-oneshot-bg); color: var(--s0-badge-oneshot-text); }
 .stage0-entry-sub {
@@ -2343,7 +2398,9 @@ button.cloud-auth-tab:focus-visible {
 }
 .stage0-actions button,
 .stage0-alert-actions button,
-.stage0-signin-fields button {
+.stage0-signin-fields button,
+.stage0-cloud-esp-actions button,
+.stage0-crypttab-actions button {
   padding: 8px 13px;
   border-radius: 8px;
   border: 1px solid var(--s0-btn-border);
@@ -2357,38 +2414,216 @@ button.cloud-auth-tab:focus-visible {
 }
 .stage0-actions button:hover:not(:disabled),
 .stage0-alert-actions button:hover:not(:disabled),
-.stage0-signin-fields button:hover:not(:disabled) {
+.stage0-signin-fields button:hover:not(:disabled),
+.stage0-cloud-esp-actions button:hover:not(:disabled),
+.stage0-crypttab-actions button:hover:not(:disabled) {
   background: var(--s0-btn-hover-bg);
   border-color: var(--s0-btn-hover-border);
   color: var(--s0-btn-hover-text);
 }
 .stage0-actions button:focus-visible,
 .stage0-alert-actions button:focus-visible,
-.stage0-signin-fields button:focus-visible {
+.stage0-signin-fields button:focus-visible,
+.stage0-cloud-esp-actions button:focus-visible,
+.stage0-crypttab-actions button:focus-visible {
   outline: 2px solid var(--s0-focus);
   outline-offset: 2px;
 }
-.stage0-card button.primary {
+.stage0-card button.primary,
+.stage0-crypttab-dialog button.primary {
   background: var(--s0-primary-bg);
   border-color: var(--s0-primary-border);
   color: var(--s0-primary-text);
   font-weight: 600;
 }
-.stage0-card button.primary:hover:not(:disabled) {
+.stage0-card button.primary:hover:not(:disabled),
+.stage0-crypttab-dialog button.primary:hover:not(:disabled) {
   background: var(--s0-primary-hover-bg);
   border-color: var(--s0-primary-hover-border);
   color: var(--s0-primary-text);
   box-shadow: var(--s0-primary-hover-shadow);
 }
-.stage0-card button.primary:focus-visible {
+.stage0-card button.primary:focus-visible,
+.stage0-crypttab-dialog button.primary:focus-visible {
   outline: 2px solid var(--s0-focus);
   outline-offset: 2px;
 }
 .stage0-actions button:disabled,
 .stage0-alert-actions button:disabled,
-.stage0-signin-fields button:disabled {
+.stage0-signin-fields button:disabled,
+.stage0-cloud-esp-actions button:disabled,
+.stage0-crypttab-actions button:disabled {
   opacity: 0.48;
   cursor: default;
+}
+.stage0-cloud-esp-panel {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--s0-cloud-esp-border);
+  background: var(--s0-cloud-esp-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stage0-cloud-esp-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stage0-cloud-esp-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--s0-cloud-esp-title);
+}
+.stage0-cloud-esp-scope {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--s0-text-muted);
+}
+.stage0-cloud-esp-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--s0-cloud-esp-note-border);
+  background: var(--s0-cloud-esp-note-bg);
+  color: var(--s0-cloud-esp-note-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.stage0-cloud-esp-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.stage0-cloud-esp-fields input {
+  flex: 1 1 180px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--s0-input-border);
+  background: var(--s0-input-bg);
+  color: var(--s0-input-text);
+  font-family: var(--font-mono, monospace);
+  font-size: 12.5px;
+}
+.stage0-cloud-esp-fields input:focus-visible {
+  outline: 2px solid var(--s0-focus);
+  outline-offset: 1px;
+  border-color: var(--s0-focus);
+}
+.stage0-cloud-esp-fields input:disabled {
+  opacity: 0.56;
+}
+.stage0-cloud-esp-error,
+.stage0-crypttab-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--s0-alert-border);
+  background: var(--s0-alert-bg);
+  color: var(--s0-alert-msg);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.stage0-cloud-esp-actions,
+.stage0-crypttab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.stage0-menu-overlay.stage0-crypttab-standalone {
+  z-index: 320;
+}
+.stage0-crypttab-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 330;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--s0-crypttab-scrim);
+  backdrop-filter: blur(4px);
+}
+.stage0-crypttab-dialog {
+  width: min(480px, 100%);
+  padding: 20px 22px;
+  border-radius: 14px;
+  border: 1px solid var(--s0-crypttab-border);
+  background: var(--s0-crypttab-bg);
+  color: var(--s0-text);
+  box-shadow: var(--s0-crypttab-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.stage0-crypttab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stage0-crypttab-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--s0-text);
+}
+.stage0-crypttab-meta {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--s0-cmd-border);
+  background: var(--s0-crypttab-meta-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stage0-crypttab-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.stage0-crypttab-row dt {
+  color: var(--s0-text-muted);
+  font-weight: 600;
+}
+.stage0-crypttab-row dd {
+  margin: 0;
+}
+.stage0-crypttab-row code {
+  font-family: var(--font-mono, monospace);
+  color: var(--s0-cmd-code);
+  word-break: break-all;
+}
+.stage0-crypttab-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stage0-crypttab-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--s0-text-muted);
+}
+.stage0-crypttab-form input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--s0-input-border);
+  background: var(--s0-input-bg);
+  color: var(--s0-input-text);
+  font: inherit;
+  font-size: 13.5px;
+}
+.stage0-crypttab-form input[type="password"]:focus-visible {
+  outline: 2px solid var(--s0-focus);
+  outline-offset: 1px;
+  border-color: var(--s0-focus);
 }
 .stage0-hints {
   font-family: var(--font-mono, monospace);

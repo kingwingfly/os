@@ -347,6 +347,13 @@ impl Transport {
                 }
                 Reply::Head(h.fork_volume(&request).await?)
             }
+            Op::DeleteVolume {
+                expected: None,
+                only_unmodified: false,
+            } => {
+                h.delete_volume(v).await?;
+                Reply::Deleted(true)
+            }
             Op::ListPacks {} => Reply::Packs(peer.packs.list_packs().await?),
             Op::RunGc {} => {
                 let r = os_cowfs::collect_garbage(h, &peer.packs, now).await?;
