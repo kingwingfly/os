@@ -651,6 +651,11 @@ fn decode_b64url_exact_vec(
     if b64.is_empty() {
         return Err(format!("missing {label}"));
     }
+    if base64::encoded_len(expected_len, false) != Some(b64.len()) {
+        return Err(format!(
+            "invalid {label} length: expected {expected_len} bytes"
+        ));
+    }
     let raw = URL_SAFE_NO_PAD
         .decode(b64)
         .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?;
@@ -1135,6 +1140,7 @@ fn can_publish_official_public(db: &Db, caller: &ApiCaller) -> bool {
         && !caller.has_narrow_resource_pin()
         && caller.pinned_org().is_none()
         && caller.scope.as_ref().is_none_or(|s| s.registry_push)
+        && !crate::tenancy::break_glass_disabled(db)
         && db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
 }
 
@@ -3886,6 +3892,14 @@ fn publish_catalog_ddi_impl(
 
     // Prevent cross-tenant or private-sysroot volume hijacking.
     if let (Some(t), Some(v)) = (tenant.as_deref(), volume_id.as_deref()) {
+        if let Some(sc) = caller.scope.as_ref()
+            && !sc.allows_volume(v, false)
+        {
+            return Reply::error(
+                "Credential volume scope does not permit publishing this volume",
+                403,
+            );
+        }
         if t != expected_tenant {
             return Reply::error(
                 "Catalog volume tenant must belong to the publishing organization",
@@ -4389,6 +4403,28 @@ pub(crate) fn revoke_catalog_ddi_db(
         None => return Reply::error("Catalog entry has unsupported scope", 403),
     }
 
+    // M7: Enforce fine-grained `registry_repos` and `volumes`/`volumes_ro`/`ro_volume_ids`
+    // scope pins on catalog revocation (matching `publish_catalog_ddi_impl`).
+    if let Some(sc) = caller.scope.as_ref() {
+        if let Some(ref raw_oci) = row.oci_ref
+            && let Some((_, oci_repo, _)) = split_digest_pinned_oci_ref(raw_oci)
+            && !sc.allows_registry(&oci_repo, true)
+        {
+            return Reply::error(
+                "Credential registry_repos scope does not permit revoking this OCI repository",
+                403,
+            );
+        }
+        if let Some(ref vol_id) = row.volume_id
+            && !sc.allows_volume(vol_id, true)
+        {
+            return Reply::error(
+                "Credential volume scope does not permit revoking this volume-backed catalog entry",
+                403,
+            );
+        }
+    }
+
     if row.revoked_at.is_some() {
         return Reply::error("Catalog entry is already revoked", 409);
     }
@@ -4669,6 +4705,7 @@ fn verify_catalog_row_for_claim(
         && caller.uid == 0
         && caller.sa_principal.is_none()
         && !caller.machine_credential()
+        && !crate::tenancy::break_glass_disabled(db)
         && pinned_trust_sha384.is_some_and(is_lower_hex_96)
         && db.user_by_id(0).is_some_and(|(_, u)| !u.locked);
 
@@ -6063,7 +6100,11 @@ pub(crate) fn volume_public_unencrypted_policy(
     pinned_trust_sha384: Option<&str>,
     now: u64,
 ) -> Option<PublicUnencryptedGrant> {
-    if cred_uid != 0 || sa_principal.is_some() || is_node {
+    if cred_uid != 0
+        || sa_principal.is_some()
+        || is_node
+        || crate::tenancy::break_glass_disabled(db)
+    {
         return None;
     }
     let vol_id = volume_id.filter(|v| !v.is_empty())?;
@@ -13880,5 +13921,194 @@ pub(super) mod tests {
         assert_eq!(org_listed.body["feed"]["min_release_seq"], json!(5));
         assert_eq!(org_listed.body["feed"]["trust_epoch"], json!(1));
         assert_eq!(org_listed.body["feed"]["trust_sha384"], json!(trust_seq5_sha));
+    }
+
+    #[test]
+    fn m7_m13_break_glass_disabled_blocks_official_public_and_revoke_enforces_scope_pins() {
+        let mut db = Db::test_authority();
+        let now = 1_750_000_000u64;
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 7101, "owner_m7");
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id, slug, display_name, created_at) VALUES('org:acme', 'acme', 'Acme', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 7101, 'owner', ?)",
+            vec![int(now)],
+        );
+
+        let root_caller = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        assert!(can_publish_official_public(&db, &root_caller));
+        crate::tenancy::set_break_glass_disabled(&mut db, true);
+        assert!(
+            !can_publish_official_public(&db, &root_caller),
+            "break_glass_disabled must block root official_public publish/revoke"
+        );
+        assert!(
+            volume_public_unencrypted_policy(
+                &db,
+                "official-public",
+                Some("vol-pub"),
+                None,
+                0,
+                None,
+                false,
+                None,
+                now,
+            )
+            .is_none(),
+            "break_glass_disabled must block volume_public_unencrypted_policy"
+        );
+        crate::tenancy::set_break_glass_disabled(&mut db, false);
+
+        // Seed an OCI-backed org catalog entry (`acme/production`) and a volume-backed org catalog entry (`vol-prod`).
+        let digest = "a".repeat(96);
+        let oci_ref = format!("acme/production@sha256:{}", "b".repeat(64));
+        let oci_cat_id = "ddi:acme:prod-ext:1.0.0";
+        let vol_cat_id = "ddi:acme:vol-ext:1.0.0";
+        db.run(
+            "INSERT INTO catalog_ddis(\
+                id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+                tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+                mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+                created_by, created_at, revoked_at, release_seq\
+             ) VALUES(\
+                ?, 'prod-ext', '1.0.0', 'sysext', 'org', 'org:acme', 'pk-1', 1, \
+                NULL, NULL, ?, ?, '{}', ?, \
+                'AA', 'AA', NULL, NULL, 'encrypted', \
+                7101, ?, NULL, 1\
+             )",
+            vec![
+                text(oci_cat_id),
+                text(&oci_ref),
+                text(&digest),
+                text(&digest),
+                int(now),
+            ],
+        );
+        db.run(
+            "INSERT INTO catalog_ddis(\
+                id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+                tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+                mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+                created_by, created_at, revoked_at, release_seq\
+             ) VALUES(\
+                ?, 'vol-ext', '1.0.0', 'sysext', 'org', 'org:acme', 'pk-1', 1, \
+                'org-acme', 'vol-prod', NULL, ?, '{}', ?, \
+                'AA', 'AA', NULL, NULL, 'encrypted', \
+                7101, ?, NULL, 1\
+             )",
+            vec![text(vol_cat_id), text(&digest), text(&digest), int(now)],
+        );
+
+        // Token scoped only to `acme/staging` MUST be denied 403 revoking `acme/production`!
+        let wrong_repo_caller = ApiCaller {
+            uid: 7101,
+            username: "owner_m7".into(),
+            sa_principal: None,
+            scope: Some(abi::auth_v2::RemoteScope {
+                registry_pull: true,
+                registry_push: true,
+                registry_repos: vec!["acme/staging".into()],
+                ..Default::default()
+            }),
+            cred: None,
+            session_key: None,
+        };
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &wrong_repo_caller, oci_cat_id, now).status,
+            403,
+            "registry_repos pin must block revoking another repo's OCI catalog DDI"
+        );
+        // Matching `acme/production` repo pin succeeds!
+        let right_repo_caller = ApiCaller {
+            uid: 7101,
+            username: "owner_m7".into(),
+            sa_principal: None,
+            scope: Some(abi::auth_v2::RemoteScope {
+                registry_pull: true,
+                registry_push: true,
+                registry_repos: vec!["acme/production".into()],
+                ..Default::default()
+            }),
+            cred: None,
+            session_key: None,
+        };
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &right_repo_caller, oci_cat_id, now).status,
+            200,
+            "matching registry_repos pin should permit revoking the pinned OCI catalog DDI"
+        );
+
+        // Token with `volumes: false` or `volumes_ro: true` MUST be denied 403 revoking volume-backed catalog DDI!
+        let ro_vol_caller = ApiCaller {
+            uid: 7101,
+            username: "owner_m7".into(),
+            sa_principal: None,
+            scope: Some(abi::auth_v2::RemoteScope {
+                registry_pull: true,
+                registry_push: true,
+                volumes: true,
+                volumes_ro: true,
+                ..Default::default()
+            }),
+            cred: None,
+            session_key: None,
+        };
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &ro_vol_caller, vol_cat_id, now).status,
+            403,
+            "volumes_ro=true must block revoking volume-backed catalog DDI"
+        );
+        let no_vol_caller = ApiCaller {
+            uid: 7101,
+            username: "owner_m7".into(),
+            sa_principal: None,
+            scope: Some(abi::auth_v2::RemoteScope {
+                registry_pull: true,
+                registry_push: true,
+                volumes: false,
+                ..Default::default()
+            }),
+            cred: None,
+            session_key: None,
+        };
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &no_vol_caller, vol_cat_id, now).status,
+            403,
+            "volumes=false must block revoking volume-backed catalog DDI"
+        );
+        // Matching rw volume scope succeeds!
+        let rw_vol_caller = ApiCaller {
+            uid: 7101,
+            username: "owner_m7".into(),
+            sa_principal: None,
+            scope: Some(abi::auth_v2::RemoteScope {
+                registry_pull: true,
+                registry_push: true,
+                volumes: true,
+                volumes_ro: false,
+                ..Default::default()
+            }),
+            cred: None,
+            session_key: None,
+        };
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &rw_vol_caller, vol_cat_id, now).status,
+            200,
+            "volumes=true, volumes_ro=false should permit revoking volume-backed catalog DDI"
+        );
+
+        // M13: `decode_b64url_exact_vec` rejects oversized input immediately without decoding.
+        let huge = "A".repeat(1024 * 1024);
+        assert!(decode_b64url_exact_vec(&huge, 32, "test_key").is_err());
     }
 }

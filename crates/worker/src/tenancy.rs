@@ -4731,6 +4731,7 @@ pub(crate) fn leave_org_db(
         "DELETE FROM org_group_members WHERE uid = ? AND group_id IN (SELECT id FROM org_groups WHERE org_id = ?)",
         vec![int(caller.uid), text(&org.org.id)],
     );
+    crate::identity::revoke_org_member_oidc_state(db, &org.org.id, caller.uid);
     if role == OrgRole::Owner {
         sync_org_owner_uid(db, &org.org.id, caller.uid, org.owner_uid);
         publisher_keys::flag_org_wrapped_keys_rotation_required(db, &org.org.id);
@@ -5106,6 +5107,7 @@ pub(crate) fn remove_member_db(
         "DELETE FROM org_group_members WHERE uid = ? AND group_id IN (SELECT id FROM org_groups WHERE org_id = ?)",
         vec![int(target.id), text(&org.id)],
     );
+    crate::identity::revoke_org_member_oidc_state(db, &org.id, target.id);
     if target_role == OrgRole::Owner {
         sync_org_owner_uid(db, &org.id, target.id, current_owner_uid);
         publisher_keys::flag_org_wrapped_keys_rotation_required(db, &org.id);
@@ -7717,6 +7719,17 @@ pub async fn handle(
                 {
                     return ((Reply::error("Group not found", 404), None), false);
                 }
+                let group_principal = format!("group:{}:{group_slug}", org.slug);
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &group_principal,
+                    true,
+                ) {
+                    return ((r, None), false);
+                }
                 let Some(target) = db.user(&body.username) else {
                     return ((Reply::error("Cloud account not found", 404), None), false);
                 };
@@ -7788,6 +7801,17 @@ pub async fn handle(
                 let Some(target) = db.user(&target_name) else {
                     return ((Reply::error("Cloud account not found", 404), None), false);
                 };
+                let group_principal = format!("group:{}:{group_slug}", org.slug);
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &group_principal,
+                    true,
+                ) {
+                    return ((r, None), false);
+                }
                 let group_id = format!("grp:{}:{group_slug}", org.slug);
                 let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
                 db.run(

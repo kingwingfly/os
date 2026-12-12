@@ -20,13 +20,13 @@ use os_cloud_iam::{
     identity::{
         AUDIT_DEFAULT_LIMIT, AUDIT_MAX_LIMIT, AuditEventRecord, CreateSaKeyReq,
         CreateServiceAccountReq, CreateWorkloadIdentityReq, ImpersonateSaReq,
-        InstanceOidcProviderConfig, JWT_ALG_ML_DSA_87, LinkedOidcIdentityRecord, MAX_JWKS_BYTES,
-        MAX_JWKS_CANDIDATES, MAX_SA_KEY_LABEL_LEN, MIN_RSA_MODULUS_BITS, OidcExchangeReq,
-        OrgOidcProviderRecord, OrgSecurityPolicyRecord, PatchOrgOidcProviderReq,
-        PatchServiceAccountReq, PublicOidcProviderInfo, SA_TOKEN_DEFAULT_TTL_SECS,
-        SA_TOKEN_MAX_TTL_SECS, SaTokenExchangeReq, ServiceAccountKeyRecord, ServiceAccountRecord,
-        UpdateOrgSecurityPolicyReq, UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord,
-        WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
+        InstanceOidcProviderConfig, JWT_ALG_ML_DSA_87, JWT_CLOCK_SKEW_SECS,
+        LinkedOidcIdentityRecord, MAX_JWKS_BYTES, MAX_JWKS_CANDIDATES, MAX_SA_KEY_LABEL_LEN,
+        MIN_RSA_MODULUS_BITS, OidcExchangeReq, OrgOidcProviderRecord, OrgSecurityPolicyRecord,
+        PatchOrgOidcProviderReq, PatchServiceAccountReq, PublicOidcProviderInfo,
+        SA_TOKEN_DEFAULT_TTL_SECS, SA_TOKEN_MAX_TTL_SECS, SaTokenExchangeReq,
+        ServiceAccountKeyRecord, ServiceAccountRecord, UpdateOrgSecurityPolicyReq,
+        UpsertOrgOidcProviderReq, WorkloadIdentityBindingRecord, WorkloadTokenExchangeReq, checked_sa_posix_uid, clamp_audit_detail, email_matches_domain,
         jwk_has_private_fields, jwt_alg_allowed, parse_json_no_dup_keys, parse_jwt_unverified,
         rsa_jwk_modulus_bits, sa_email_for, sa_id_for, sa_principal_for, sanitize_oidc_username,
         select_jwks_candidates, valid_akp_ml_dsa_87_pub, valid_domain, valid_issuer_url,
@@ -42,6 +42,22 @@ use std::collections::BTreeSet;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 use worker::*;
+
+/// Maximum request body size accepted on public unauthenticated token-exchange endpoints
+/// (`sa-token`, `workload-token`, `oidc/exchange`) and small identity DTOs (64 KiB).
+pub const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted lifetime for OIDC ID tokens (`24 hours`, bounding `jwt_replay_jti` retention).
+pub const OIDC_ID_TOKEN_MAX_TTL_SECS: u64 = 86_400;
+
+/// Maximum permitted lifetime for Workload Identity JWT assertions (`24 hours`).
+pub const WORKLOAD_JWT_MAX_TTL_SECS: u64 = 86_400;
+
+/// Maximum number of expired `jwt_replay_jti` rows pruned per exchange call (bounded per-tx work).
+const JTI_PRUNE_BATCH_LIMIT: u64 = 512;
+
+/// Maximum Workload Identity bindings evaluated per `workload-token` request (JWKS fetch cap).
+const MAX_WI_BINDINGS_PER_EXCHANGE: usize = 4;
 
 // ---------------------------------------------------------------------------
 // PQC-First ML-DSA-87 (RFC 9964) & Opt-In Classical RSA WebCrypto Verifier
@@ -213,6 +229,16 @@ async fn resolve_jwks(static_jwks: Option<&str>, jwks_url: Option<&str>) -> Opti
     if resp.status_code() != 200 {
         return None;
     }
+    if resp
+        .headers()
+        .get("Content-Length")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|len| len > MAX_JWKS_BYTES as u64)
+    {
+        return None;
+    }
     let mut bytes = Vec::new();
     let mut stream = resp.stream().ok()?;
     while let Some(chunk) = stream.next().await {
@@ -264,6 +290,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS user_oidc_links(id TEXT PRIMARY KEY, uid INTEGER NOT NULL, provider_scope TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, linked_at INTEGER NOT NULL, UNIQUE(provider_scope, issuer, subject))",
     "CREATE INDEX IF NOT EXISTS user_oidc_links_uid ON user_oidc_links(uid)",
     "CREATE TABLE IF NOT EXISTS jwt_replay_jti(trust_domain TEXT NOT NULL, issuer TEXT NOT NULL, jti TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(trust_domain, issuer, jti))",
+    "CREATE INDEX IF NOT EXISTS jwt_replay_jti_exp ON jwt_replay_jti(expires_at)",
     "CREATE TABLE IF NOT EXISTS session_auth_meta(session_key TEXT PRIMARY KEY, auth_method TEXT NOT NULL, provider TEXT, org_id TEXT, created_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS iam_audit_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, org_id TEXT NOT NULL, actor_uid INTEGER NOT NULL, actor_principal TEXT NOT NULL, action TEXT NOT NULL, resource_id TEXT NOT NULL, decision TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS iam_audit_org_seq ON iam_audit_events(org_id, seq DESC)",
@@ -605,6 +632,201 @@ fn sa_is_current(db: &Db, sa: &ServiceAccountRecord, epoch: u64) -> bool {
         && org_policy_epoch(db, &sa.org_id) == epoch
 }
 
+/// Prune expired `jwt_replay_jti` entries in a bounded batch so `jwt_replay_jti` never grows
+/// unboundedly and a single exchange never stalls on a giant DELETE scan (H2 + M9).
+pub(crate) fn prune_expired_jti_bounded(db: &mut Db, now: u64) {
+    db.run(
+        "DELETE FROM jwt_replay_jti WHERE rowid IN (SELECT rowid FROM jwt_replay_jti WHERE expires_at < ? LIMIT ?)",
+        vec![int(now), int(JTI_PRUNE_BATCH_LIMIT)],
+    );
+}
+
+/// Returns `true` if `(trust_domain, issuer, jti)` is already recorded in `jwt_replay_jti`.
+pub(crate) fn jti_exists_in_domain(db: &Db, trust_domain: &str, issuer: &str, jti: &str) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM jwt_replay_jti WHERE trust_domain = ? AND issuer = ? AND jti = ? LIMIT 1",
+        vec![text(trust_domain), text(issuer), text(jti)],
+    )
+    .is_empty()
+}
+
+/// Record `(trust_domain, issuer, jti)` in `jwt_replay_jti` with a strictly bounded expiry
+/// timestamp (`<= now + 86_400 + skew`). Returns `true` if freshly inserted, `false` on replay.
+pub(crate) fn insert_jti_bounded(
+    db: &mut Db,
+    trust_domain: &str,
+    issuer: &str,
+    jti: &str,
+    exp: u64,
+    now: u64,
+) -> bool {
+    prune_expired_jti_bounded(db, now);
+    let bounded_exp = exp
+        .min(now.saturating_add(OIDC_ID_TOKEN_MAX_TTL_SECS))
+        .saturating_add(JWT_CLOCK_SKEW_SECS);
+    let inserted = db.rows::<Value>(
+        "INSERT INTO jwt_replay_jti(trust_domain, issuer, jti, expires_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING jti",
+        vec![
+            text(trust_domain),
+            text(issuer),
+            text(jti),
+            int(bounded_exp),
+        ],
+    );
+    inserted.len() == 1
+}
+
+/// Enforce a maximum lifetime (`exp - now` and `exp - iat` / stale `iat`) on validated JWT claims
+/// so callers cannot create permanent un-prunable `jwt_replay_jti` rows (M9).
+pub(crate) fn validate_jwt_bounded_lifetime(
+    claims: &os_cloud_iam::identity::ValidatedJwtClaims,
+    max_ttl_secs: u64,
+    now: u64,
+) -> std::result::Result<(), &'static str> {
+    let max_window = max_ttl_secs.saturating_add(JWT_CLOCK_SKEW_SECS);
+    if claims.exp > now.saturating_add(max_window) {
+        return Err("JWT lifetime exceeds maximum allowed TTL");
+    }
+    if let Some(iat) = claims.iat {
+        if claims.exp.saturating_sub(iat) > max_window {
+            return Err("JWT exp - iat duration exceeds maximum allowed TTL");
+        }
+        if now > iat.saturating_add(max_window) {
+            return Err("JWT iat timestamp is too old");
+        }
+    }
+    Ok(())
+}
+
+/// Enforce bounded lifetime & non-stale `iat` on an OIDC ID token (H4 + M9).
+fn validate_oidc_token_ttl(
+    raw_claims: &Value,
+    exp: u64,
+    now: u64,
+) -> std::result::Result<(), &'static str> {
+    let max_window = OIDC_ID_TOKEN_MAX_TTL_SECS.saturating_add(JWT_CLOCK_SKEW_SECS);
+    if exp > now.saturating_add(max_window) {
+        return Err("OIDC ID token lifetime exceeds maximum allowed TTL");
+    }
+    if let Some(iat) = raw_claims.get("iat").and_then(Value::as_u64) {
+        if exp.saturating_sub(iat) > max_window {
+            return Err("OIDC ID token exp - iat duration exceeds maximum allowed TTL");
+        }
+        if now > iat.saturating_add(max_window) {
+            return Err("OIDC ID token iat timestamp is too old");
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if a parsed JWT is explicitly typed or scoped for Varlink (`typ == "varlink+jwt"`
+/// or carries `varlink_scopes` / `varlink_targets`), preventing responder-to-Cloud-IAM escalation
+/// via `/api/cloud/auth/sa-token` (H2).
+pub(crate) fn is_varlink_scoped_jwt(parsed: &os_cloud_iam::identity::ParsedJwt) -> bool {
+    parsed
+        .header
+        .typ
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("varlink+jwt"))
+        || parsed.claims.get("varlink_scopes").is_some()
+        || parsed.claims.get("varlink_targets").is_some()
+}
+
+/// Consume an OIDC ID token in `jwt_replay_jti` (using `jti` when present or `sha256:<hash>`
+/// fallback when omitted) to eliminate unlimited OIDC ID token replay (H4).
+fn consume_oidc_id_token_db(
+    db: &mut Db,
+    scope_label: &str,
+    issuer: &str,
+    jti: Option<&str>,
+    raw_id_token: &str,
+    exp: u64,
+    now: u64,
+) -> std::result::Result<(), Reply> {
+    if exp <= now {
+        return Err(Reply::error("OIDC token expired during verification", 401));
+    }
+    let replay_key = jti
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(|c| c == '\0' || c.is_control()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("sha256:{}", auth::token_hash(raw_id_token)));
+    let trust_domain = format!("oidc:{scope_label}");
+    if insert_jti_bounded(db, &trust_domain, issuer, &replay_key, exp, now) {
+        Ok(())
+    } else {
+        Err(Reply::error("Replayed OIDC ID token", 401))
+    }
+}
+
+/// Validate Mode A (`link_to_current_user: true`) org access before writing `user_oidc_links` (H4).
+fn validate_oidc_mode_a_link_db(
+    db: &Db,
+    org_id: Option<&str>,
+    auto_provision: bool,
+    uid: u32,
+) -> std::result::Result<(), Reply> {
+    let Some(oid) = org_id else {
+        return Ok(());
+    };
+    if let Some(ov) = crate::tenancy::get_org_view_by_id(db, oid)
+        && ov.is_personal
+        && ov.owner_uid != Some(uid)
+    {
+        return Err(Reply::error(
+            "Only the personal workspace owner may link an OIDC identity to it",
+            403,
+        ));
+    }
+    if !auto_provision && member_role(db, oid, uid).is_none() {
+        return Err(Reply::error(
+            "Organization membership is required to link an OIDC identity when auto_provision is disabled",
+            403,
+        ));
+    }
+    Ok(())
+}
+
+/// Delete stale `user_oidc_links` and revoke org-scoped OIDC browser sessions for `uid` when the
+/// user leaves or is removed from `org_id` so they cannot re-admit themselves via OIDC (H4).
+pub(crate) fn revoke_org_member_oidc_state(db: &mut Db, org_id: &str, uid: u32) {
+    #[derive(Deserialize)]
+    struct SessionKeyRow {
+        session_key: String,
+    }
+    let session_keys = db.rows::<SessionKeyRow>(
+        "SELECT m.session_key \
+         FROM session_auth_meta m \
+         JOIN sessions s ON s.key = m.session_key \
+         WHERE s.uid = ? AND m.org_id = ? AND m.auth_method = 'oidc' \
+         UNION \
+         SELECT s.key AS session_key \
+         FROM sessions s \
+         JOIN org_oidc_providers p ON p.id = s.oidc_provider_id \
+         WHERE s.uid = ? AND p.org_id = ?",
+        vec![int(uid), text(org_id), int(uid), text(org_id)],
+    );
+    for row in &session_keys {
+        let session_ns = format!("session.{}", row.session_key);
+        let creds = db.rows::<Credential>(
+            "SELECT * FROM credentials WHERE ns = ?",
+            vec![text(&session_ns)],
+        );
+        for cred in creds {
+            db.revoke(&cred.ns, &cred.token);
+        }
+        db.delete_session(&row.session_key);
+        db.run(
+            "DELETE FROM session_auth_meta WHERE session_key = ?",
+            vec![text(&row.session_key)],
+        );
+    }
+    db.run(
+        "DELETE FROM user_oidc_links \
+         WHERE uid = ? AND provider_scope IN (SELECT id FROM org_oidc_providers WHERE org_id = ?)",
+        vec![int(uid), text(org_id)],
+    );
+}
+
 fn consume_assertion(
     db: &mut Db,
     trust_domain: &str,
@@ -617,22 +839,9 @@ fn consume_assertion(
     let jti = claims
         .jti
         .as_deref()
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(|c| c == '\0' || c.is_control()))
         .ok_or_else(|| Reply::error("JWT requires jti", 401))?;
-    db.run(
-        "DELETE FROM jwt_replay_jti WHERE expires_at < ?",
-        vec![int(now)],
-    );
-    let inserted = db.rows::<Value>(
-        "INSERT INTO jwt_replay_jti(trust_domain, issuer, jti, expires_at) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING jti",
-        vec![
-            text(trust_domain),
-            text(&claims.iss),
-            text(jti),
-            int(claims.exp.saturating_add(os_cloud_iam::identity::JWT_CLOCK_SKEW_SECS)),
-        ],
-    );
-    if inserted.len() == 1 {
+    if insert_jti_bounded(db, trust_domain, &claims.iss, jti, claims.exp, now) {
         Ok(())
     } else {
         Err(Reply::error("Replayed JWT assertion", 401))
@@ -672,9 +881,19 @@ fn reconcile_provider_groups(
     );
     let mut changed = false;
     let mut synced_groups = Vec::new();
+    let org_slug = org_id.strip_prefix("org:").unwrap_or("");
     let claims: BTreeSet<&str> = groups.iter().map(String::as_str).collect();
     for group in memberships {
-        let wanted = claims.contains(group.slug.as_str());
+        // H5: NEVER auto-sync users via OIDC into an organization group holding `org.owners.manage`!
+        let group_principal = format!("group:{org_slug}:{}", group.slug);
+        let owner_privileged = !org_slug.is_empty()
+            && crate::iam::principal_grants_permission(
+                db,
+                org_id,
+                &group_principal,
+                "org.owners.manage",
+            );
+        let wanted = !owner_privileged && claims.contains(group.slug.as_str());
         if wanted {
             synced_groups.push(group.slug);
         }
@@ -1200,6 +1419,48 @@ fn query_param(url: &Url, name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+async fn rate_limit_auth(
+    req: &Request,
+    env: &Env,
+    action: &str,
+) -> Result<std::result::Result<(), Reply>> {
+    if let Ok(limiter) = env.rate_limiter("LOGIN_LIMIT") {
+        let ip = req
+            .headers()
+            .get("CF-Connecting-IP")?
+            .unwrap_or_else(|| "local".into());
+        if !limiter.limit(format!("{action}:{ip}")).await?.success {
+            return Ok(Err(Reply::error(
+                "Too many authentication attempts; please try again later",
+                429,
+            )));
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn parse_bounded_auth_json<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    invalid_msg: &str,
+) -> std::result::Result<T, Reply> {
+    if raw.len() > MAX_AUTH_BODY_BYTES {
+        return Err(Reply::error("Request body exceeds 64 KiB limit", 413));
+    }
+    serde_json::from_slice::<T>(raw).map_err(|_| Reply::error(invalid_msg, 400))
+}
+
+pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    req: &mut Request,
+    max_bytes: usize,
+    invalid_msg: &str,
+) -> Result<std::result::Result<T, Reply>> {
+    let raw = match read_bounded_request_bytes(req, max_bytes).await? {
+        Ok(b) => b,
+        Err(r) => return Ok(Err(r)),
+    };
+    Ok(serde_json::from_slice::<T>(&raw).map_err(|_| Reply::error(invalid_msg, 400)))
+}
+
 // ---------------------------------------------------------------------------
 // Public / Top-Level `/api/cloud/auth/*` & `/api/cloud/oidc/*` Router
 // ---------------------------------------------------------------------------
@@ -1229,8 +1490,19 @@ pub async fn handle_top_route(
     match (method, segs) {
         // POST /api/cloud/auth/sa-token — RFC 9964 ML-DSA-87 JWT assertion -> short-lived ServiceAuth v2 token
         (Method::Post, ["auth", "sa-token"]) => {
-            let Ok(body) = req.json::<SaTokenExchangeReq>().await else {
-                return Ok(Some(Reply::error("Invalid service account token exchange request", 400)));
+            if let Err(r) = rate_limit_auth(req, env, "sa-token").await? {
+                return Ok(Some(r));
+            }
+            let raw = match read_bounded_request_bytes(req, MAX_AUTH_BODY_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let body: SaTokenExchangeReq = match parse_bounded_auth_json(
+                &raw,
+                "Invalid service account token exchange request",
+            ) {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if body.grant_type != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
                 return Ok(Some(Reply::error("Unsupported grant_type", 400)));
@@ -1242,6 +1514,12 @@ pub async fn handle_top_route(
             if parsed.header.alg != JWT_ALG_ML_DSA_87 {
                 return Ok(Some(Reply::error(
                     "Service account assertions must use ML-DSA-87 (RFC 9964)",
+                    401,
+                )));
+            }
+            if is_varlink_scoped_jwt(&parsed) {
+                return Ok(Some(Reply::error(
+                    "Varlink-scoped JWTs cannot be exchanged at /api/cloud/auth/sa-token",
                     401,
                 )));
             }
@@ -1265,6 +1543,9 @@ pub async fn handle_top_route(
                 Ok(c) => c,
                 Err(e) => return Ok(Some(Reply::error(&e, 401))),
             };
+            if let Err(msg) = validate_jwt_bounded_lifetime(&claims, SA_TOKEN_MAX_TTL_SECS, now) {
+                return Ok(Some(Reply::error(msg, 401)));
+            }
             if claims.iss != claims.sub {
                 return Ok(Some(Reply::error("Service account JWT requires iss == sub", 401)));
             }
@@ -1338,6 +1619,19 @@ pub async fn handle_top_route(
                     Ok(c) => c,
                     Err(e) => return Reply::error(&e, 401),
                 };
+                if let Err(msg) =
+                    validate_jwt_bounded_lifetime(&claims, SA_TOKEN_MAX_TTL_SECS, now)
+                {
+                    return Reply::error(msg, 401);
+                }
+                if let Some(jti) = claims.jti.as_deref().filter(|s| !s.is_empty())
+                    && jti_exists_in_domain(db, &format!("varlink:{}", sa.org_id), &claims.iss, jti)
+                {
+                    return Reply::error(
+                        "JWT assertion jti was already consumed at /api/varlink/authorize",
+                        401,
+                    );
+                }
                 let trust_domain = format!("sa-key:{}", sa.org_id);
                 if let Err(r) = consume_assertion(db, &trust_domain, &claims, now) {
                     return r;
@@ -1365,8 +1659,19 @@ pub async fn handle_top_route(
 
         // POST /api/cloud/auth/workload-token — k8s / CF Container / OIDC JWT -> SA ServiceAuth v2 token
         (Method::Post, ["auth", "workload-token"]) => {
-            let Ok(body) = req.json::<WorkloadTokenExchangeReq>().await else {
-                return Ok(Some(Reply::error("Invalid workload token exchange request", 400)));
+            if let Err(r) = rate_limit_auth(req, env, "workload-token").await? {
+                return Ok(Some(r));
+            }
+            let raw = match read_bounded_request_bytes(req, MAX_AUTH_BODY_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let body: WorkloadTokenExchangeReq = match parse_bounded_auth_json(
+                &raw,
+                "Invalid workload token exchange request",
+            ) {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if !valid_slug(&body.org_slug) || !valid_slug(&body.sa_slug) {
                 return Ok(Some(Reply::error("Invalid org_slug or sa_slug", 400)));
@@ -1380,6 +1685,10 @@ pub async fn handle_top_route(
                 Ok(c) => c,
                 Err(e) => return Ok(Some(Reply::error(&e, 401))),
             };
+            if let Err(msg) = validate_jwt_bounded_lifetime(&claims, WORKLOAD_JWT_MAX_TTL_SECS, now)
+            {
+                return Ok(Some(Reply::error(msg, 401)));
+            }
 
             let lookup = crate::db::transact(state, {
                 let org_slug = body.org_slug.clone();
@@ -1418,7 +1727,7 @@ pub async fn handle_top_route(
             };
 
             let mut verified_binding = None;
-            for b in bindings {
+            for b in bindings.into_iter().take(MAX_WI_BINDINGS_PER_EXCHANGE) {
                 let allow_rsa = b.allow_classical_rsa != 0;
                 if !jwt_alg_allowed(&parsed.header.alg, allow_rsa) {
                     continue;
@@ -1602,9 +1911,18 @@ pub async fn handle_top_route(
         // POST /api/cloud/oidc/exchange — Layer 1 (Instance) or Layer 2 (Org) OIDC JWT verification,
         // account linking, SSO login cookie issuance, and OIDC group-claim -> Org group sync!
         (Method::Post, ["oidc", "exchange"]) => {
-            let Ok(body) = req.json::<OidcExchangeReq>().await else {
-                return Ok(Some(Reply::error("Invalid OIDC exchange request", 400)));
+            if let Err(r) = rate_limit_auth(req, env, "oidc-exchange").await? {
+                return Ok(Some(r));
+            }
+            let raw = match read_bounded_request_bytes(req, MAX_AUTH_BODY_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
+            let body: OidcExchangeReq =
+                match parse_bounded_auth_json(&raw, "Invalid OIDC exchange request") {
+                    Ok(b) => b,
+                    Err(r) => return Ok(Some(r)),
+                };
             if body.link_to_current_user {
                 let cookie = key.clone();
                 let token = proc_token.clone();
@@ -1747,6 +2065,14 @@ pub async fn handle_top_route(
                 Ok(c) => c,
                 Err(e) => return Ok(Some(Reply::error(&e, 401))),
             };
+            if let Err(msg) = validate_oidc_token_ttl(&parsed.claims, claims.exp, now) {
+                return Ok(Some(Reply::error(msg, 401)));
+            }
+            let oidc_jti = parsed
+                .claims
+                .get("jti")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Some(ref req_dom) = resolved.verified_domain {
                 let ok = verified_domain(&parsed.claims, claims.email.as_deref(), req_dom);
                 if !ok {
@@ -1775,10 +2101,24 @@ pub async fn handle_top_route(
                     if now >= claims.exp {
                         return Reply::error("OIDC token expired during verification", 401);
                     }
+                    if let Err(msg) = validate_oidc_token_ttl(&parsed.claims, claims.exp, now) {
+                        return Reply::error(msg, 401);
+                    }
                     if let Some(p) = &resolved.verified_provider
                         && get_org_oidc_raw(db, &p.org_id, &p.slug).as_ref() != Some(p)
                     {
                         return Reply::error("OIDC provider changed during verification", 403);
+                    }
+                    if let Err(r) = consume_oidc_id_token_db(
+                        db,
+                        &resolved.scope_label,
+                        &claims.iss,
+                        oidc_jti.as_deref(),
+                        &body.id_token,
+                        claims.exp,
+                        now,
+                    ) {
+                        return r;
                     }
                     let existing_link = db
                         .rows::<OidcLinkRow>(
@@ -1799,15 +2139,13 @@ pub async fn handle_top_route(
                             Ok(uid) => uid,
                             Err(r) => return r,
                         };
-                        if let Some(ref oid) = resolved.org_id
-                            && let Some(ov) = crate::tenancy::get_org_view_by_id(db, oid)
-                            && ov.is_personal
-                            && ov.owner_uid != Some(uid)
-                        {
-                            return Reply::error(
-                                "Only the personal workspace owner may link an OIDC identity to it",
-                                403,
-                            );
+                        if let Err(r) = validate_oidc_mode_a_link_db(
+                            db,
+                            resolved.org_id.as_deref(),
+                            resolved.auto_provision,
+                            uid,
+                        ) {
+                            return r;
                         }
                         if let Some(ref ex) = existing_link
                             && ex.uid != uid
@@ -1956,15 +2294,19 @@ pub async fn handle_top_route(
                     if let (Some(org_id), Some(org_slug)) =
                         (resolved.org_id.as_deref(), resolved.org_slug.as_deref())
                     {
-                        let (synced, tenant) = sync_oidc_login_org_membership_db(
+                        let (synced, tenant) = match sync_oidc_login_org_membership_db(
                             db,
                             org_id,
                             org_slug,
                             uid,
                             &resolved.scope_label,
                             resolved.sync_groups,
+                            resolved.auto_provision,
                             &claims.groups,
-                        );
+                        ) {
+                            Ok(v) => v,
+                            Err(r) => return r,
+                        };
                         synced_groups = synced;
                         drain_tenant = tenant;
                         let uname = db.username(uid);
@@ -2022,7 +2364,9 @@ pub async fn handle_top_route(
 
 /// Ensure org membership and reconcile OIDC-synced org groups inside the caller's SQLite
 /// transaction, enqueuing durable volume key revocations if group removal or deny-group addition
-/// transitions effective volume access `allowed -> denied` (H3).
+/// transitions effective volume access `allowed -> denied` (H3), and failing closed when
+/// `auto_provision` is `false` for non-members (H4).
+#[allow(clippy::too_many_arguments)]
 fn sync_oidc_login_org_membership_db(
     db: &mut Db,
     org_id: &str,
@@ -2030,15 +2374,25 @@ fn sync_oidc_login_org_membership_db(
     uid: u32,
     provider_scope: &str,
     sync_groups: bool,
+    auto_provision: bool,
     claimed_groups: &[String],
-) -> (Vec<String>, Option<String>) {
+) -> std::result::Result<(Vec<String>, Option<String>), Reply> {
     let now = auth::now();
     let needs_member = member_role(db, org_id, uid).is_none();
     if needs_member
         && crate::tenancy::get_org_view_by_id(db, org_id).is_some_and(|ov| ov.is_personal)
     {
         // Never add members to single-owner personal workspaces via OIDC login sync.
-        return (Vec::new(), None);
+        return Err(Reply::error(
+            "Personal workspaces cannot add external members via OIDC",
+            403,
+        ));
+    }
+    if needs_member && !auto_provision {
+        return Err(Reply::error(
+            "Organization membership is required when OIDC auto_provision is disabled",
+            403,
+        ));
     }
     let before_snap = (sync_groups || needs_member)
         .then(|| crate::tenancy::snapshot_org_user_volume_access(db, org_id, org_slug, uid));
@@ -2067,7 +2421,7 @@ fn sync_oidc_login_org_membership_db(
             }
         }
     }
-    (synced_groups, drain_tenant)
+    Ok((synced_groups, drain_tenant))
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,8 +2546,9 @@ fn upsert_org_oidc_provider_db(
     let enabled_changed = existing
         .as_ref()
         .is_some_and(|old| (old.enabled != 0) != enabled);
+    let disabled_now = enabled_changed && !enabled;
 
-    let before_snap = (existing.is_some() && group_policy_changed).then(|| {
+    let before_snap = (existing.is_some() && (group_policy_changed || disabled_now)).then(|| {
         crate::tenancy::snapshot_org_volume_access(db, org_id, org_slug, None, &["*".to_owned()])
     });
 
@@ -2218,13 +2573,13 @@ fn upsert_org_oidc_provider_db(
             );
             format!("idp-{}", auth::random_token())
         } else {
-            if group_policy_changed {
+            if group_policy_changed || disabled_now {
                 db.run(
                     "DELETE FROM org_group_members WHERE source_kind = 'oidc' AND provider_id = ?",
                     vec![text(&old.id)],
                 );
             }
-            if enabled_changed && !enabled {
+            if disabled_now {
                 revoke_oidc_provider_sessions(db, &old.id);
             }
             old.id.clone()
@@ -2304,7 +2659,7 @@ async fn read_bounded_request_bytes(
         .is_some_and(|len| len > max_bytes as u64)
     {
         return Ok(Err(Reply::error(
-            "Request body exceeds 128 KiB limit",
+            &format!("Request body exceeds {} KiB limit", max_bytes / 1024),
             413,
         )));
     }
@@ -2317,7 +2672,7 @@ async fn read_bounded_request_bytes(
         let chunk = chunk?;
         if chunk.len() > max_bytes.saturating_sub(out.len()) {
             return Ok(Err(Reply::error(
-                "Request body exceeds 128 KiB limit",
+                &format!("Request body exceeds {} KiB limit", max_bytes / 1024),
                 413,
             )));
         }
@@ -2758,8 +3113,15 @@ pub async fn handle_org_route(
         }),
 
         (Method::Post, ["service-accounts"]) => {
-            let Ok(body) = req.json::<CreateServiceAccountReq>().await else {
-                return Ok(Some(Reply::error("Invalid service account request", 400)));
+            let body = match read_bounded_json::<CreateServiceAccountReq>(
+                req,
+                MAX_AUTH_BODY_BYTES,
+                "Invalid service account request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if !valid_slug(&body.slug) {
                 return Ok(Some(Reply::error("Invalid service account slug", 400)));
@@ -2829,8 +3191,15 @@ pub async fn handle_org_route(
 
         (Method::Patch, ["service-accounts", sa_slug]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let Ok(body) = req.json::<PatchServiceAccountReq>().await else {
-                return Ok(Some(Reply::error("Invalid patch service account request", 400)));
+            let body = match read_bounded_json::<PatchServiceAccountReq>(
+                req,
+                MAX_AUTH_BODY_BYTES,
+                "Invalid patch service account request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
@@ -2846,6 +3215,16 @@ pub async fn handle_org_route(
                 let Some(mut sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return ((Reply::error("Service account not found", 404), None), false);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return ((r, None), false);
+                }
                 let was_disabled = sa.disabled;
                 if let Some(d) = body.disabled {
                     sa.disabled = d;
@@ -2930,6 +3309,16 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return ((Reply::error("Service account not found", 404), None), false);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return ((r, None), false);
+                }
                 let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
                 let all_keys = crate::tenancy::sa_pqc_keys(db, &sa.id, true, true);
                 crate::tenancy::record_resolved_keys_history(db, &tenant, &all_keys);
@@ -3030,6 +3419,16 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return Reply::error("Service account not found", 404);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return r;
+                }
                 if sa.disabled {
                     return Reply::error("Service account is disabled", 403);
                 }
@@ -3104,6 +3503,16 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return ((Reply::error("Service account not found", 404), None), false);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return ((r, None), false);
+                }
                 let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
                 let plan = crate::tenancy::sa_pqc_key_by_kid(db, &sa.id, &kid).and_then(|k| {
                     crate::tenancy::record_granter_key_history(
@@ -3150,11 +3559,9 @@ pub async fn handle_org_route(
         // -------------------------------------------------------------------
         (Method::Post, ["service-accounts", sa_slug, "token"]) => {
             let sa_slug = (*sa_slug).to_owned();
-            let Ok(raw_body) = req.bytes().await else {
-                return Ok(Some(Reply::error(
-                    "Failed to read service account impersonation request body",
-                    400,
-                )));
+            let raw_body = match read_bounded_request_bytes(req, MAX_AUTH_BODY_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             let body = match parse_impersonate_sa_req(&raw_body) {
                 Ok(b) => b,
@@ -3214,6 +3621,16 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return Reply::error("Service account not found", 404);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return r;
+                }
                 let req_scope = body.scope.unwrap_or_else(default_sa_scope);
                 if !crate::creds::valid_scope_ro_volume_ids(&req_scope) {
                     return Reply::error("Invalid ro_volume_ids in scope", 400);
@@ -3354,6 +3771,16 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return Reply::error("Service account not found", 404);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return r;
+                }
                 let id = format!("wi-{}", &auth::random_token()[..16]);
                 let now = auth::now();
                 db.run(
@@ -3425,6 +3852,16 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return Reply::error("Service account not found", 404);
                 };
+                if let Err(r) = crate::iam::require_owners_manage_for_principal(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &sa.principal,
+                    true,
+                ) {
+                    return r;
+                }
                 db.run(
                     "DELETE FROM workload_identity_bindings WHERE id = ? AND sa_id = ?",
                     vec![text(&wi_id), text(&sa.id)],
@@ -3453,8 +3890,15 @@ pub async fn handle_org_route(
         }),
 
         (Method::Put, ["security-policy"]) => {
-            let Ok(body) = req.json::<UpdateOrgSecurityPolicyReq>().await else {
-                return Ok(Some(Reply::error("Invalid org security policy request", 400)));
+            let body = match read_bounded_json::<UpdateOrgSecurityPolicyReq>(
+                req,
+                MAX_AUTH_BODY_BYTES,
+                "Invalid org security policy request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             api::run(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
@@ -5285,8 +5729,10 @@ mod security_tests {
             3002,
             &prov.id,
             true,
+            false,
             &["eng".into()],
-        );
+        )
+        .unwrap();
         assert_eq!(synced1, vec!["eng".to_string()]);
         assert!(drain1.is_none());
         assert!(
@@ -5301,8 +5747,10 @@ mod security_tests {
             3002,
             &prov.id,
             true,
+            false,
             &[],
-        );
+        )
+        .unwrap();
         assert!(synced2.is_empty());
         assert_eq!(drain2.as_deref(), Some("org-default"));
         let rows = crate::tenancy::list_pending_volume_revocations(&db, "org-default", None);
@@ -5324,8 +5772,10 @@ mod security_tests {
             3002,
             &prov.id,
             true,
+            false,
             &["eng".into()],
-        );
+        )
+        .unwrap();
         let _ = upsert_org_oidc_provider_db(
             &mut db,
             "org:default",
@@ -5385,17 +5835,400 @@ mod security_tests {
         assert!(!user_has_active_org_oidc_binding(&db, "org:sso", 0));
 
         // Medium #2: OIDC login membership sync MUST NOT add external user 702 to `org:personal-701`.
-        let (synced, drain) = sync_oidc_login_org_membership_db(
+        let err = sync_oidc_login_org_membership_db(
             &mut db,
             "org:personal-701",
             "personal-701",
             702,
             "prov-personal",
             false,
+            true,
             &[],
-        );
-        assert!(synced.is_empty());
-        assert!(drain.is_none());
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 403);
         assert!(member_role(&db, "org:personal-701", 702).is_none());
+    }
+
+    #[test]
+    fn h4_oidc_auto_provision_false_replay_ttl_and_member_removal_cleanup() {
+        let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
+        let now = auth::now();
+        test_sql::user(&mut db, 6101, "owner_h4");
+        test_sql::user(&mut db, 6102, "outsider_h4");
+        test_sql::user(&mut db, 6103, "member_h4");
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) \
+             VALUES('org:default', 6101, 'owner', ?), ('org:default', 6103, 'viewer', ?)",
+            vec![int(now), int(now)],
+        );
+        let (prov, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            6101,
+            "strict-idp",
+            "Strict IDP",
+            "https://strict.idp.example",
+            "cid",
+            "aud",
+            None,
+            Some(r#"{"keys":[]}"#),
+            None,
+            "groups",
+            true,
+            false, // auto_provision = false!
+            false,
+            true,
+        );
+
+        // 1. Mode A (`link_to_current_user: true`) MUST reject non-member when `auto_provision: false`!
+        let err_a = validate_oidc_mode_a_link_db(&db, Some("org:default"), false, 6102).unwrap_err();
+        assert_eq!(err_a.status, 403, "non-member cannot link Mode A when auto_provision=false");
+        assert!(validate_oidc_mode_a_link_db(&db, Some("org:default"), false, 6103).is_ok());
+
+        // 2. Mode B (`sync_oidc_login_org_membership_db`) MUST reject non-member when `auto_provision: false`!
+        let err_b = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:default",
+            "default",
+            6102,
+            &prov.id,
+            true,
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err_b.status, 403, "Mode B must not auto-add non-member when auto_provision=false");
+        assert!(member_role(&db, "org:default", 6102).is_none());
+
+        // 3. OIDC ID token replay protection (BOTH with explicit `jti` AND without `jti` via sha256 hash)
+        //    and bounded TTL enforcement!
+        assert!(
+            validate_oidc_token_ttl(&json!({"iat": now}), now + 300, now).is_ok()
+        );
+        assert!(
+            validate_oidc_token_ttl(&json!({"iat": now}), now + OIDC_ID_TOKEN_MAX_TTL_SECS + 3600, now).is_err(),
+            "excessive OIDC exp must be rejected"
+        );
+        assert!(
+            validate_oidc_token_ttl(&json!({"iat": now.saturating_sub(OIDC_ID_TOKEN_MAX_TTL_SECS + 3600)}), now + 300, now).is_err(),
+            "stale OIDC iat must be rejected"
+        );
+        assert!(
+            consume_oidc_id_token_db(
+                &mut db,
+                &prov.id,
+                "https://strict.idp.example",
+                Some("oidc-jti-1"),
+                "hdr.pay.sig1",
+                now + 300,
+                now,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            consume_oidc_id_token_db(
+                &mut db,
+                &prov.id,
+                "https://strict.idp.example",
+                Some("oidc-jti-1"),
+                "hdr.pay.sig1",
+                now + 300,
+                now,
+            )
+            .unwrap_err()
+            .status,
+            401,
+            "replayed OIDC ID token with jti must fail 401"
+        );
+        // Without `jti` -> falls back to `sha256:<token_hash>` and STILL blocks replay!
+        assert!(
+            consume_oidc_id_token_db(
+                &mut db,
+                &prov.id,
+                "https://strict.idp.example",
+                None,
+                "hdr.pay.no-jti-token",
+                now + 300,
+                now,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            consume_oidc_id_token_db(
+                &mut db,
+                &prov.id,
+                "https://strict.idp.example",
+                None,
+                "hdr.pay.no-jti-token",
+                now + 300,
+                now,
+            )
+            .unwrap_err()
+            .status,
+            401,
+            "replayed OIDC ID token without jti must fail 401"
+        );
+
+        // 4. Removing an org member MUST delete stale `user_oidc_links` & revoke org OIDC sessions!
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, email, linked_at) \
+             VALUES('lnk-h4', 6103, ?, 'https://strict.idp.example', 'sub-6103', 'm@acme.example', ?)",
+            vec![text(&prov.id), int(now)],
+        );
+        let (_, sess_tok) = auth::issue(&mut db, None, 6103);
+        let sess_key = auth::token_hash(&sess_tok);
+        record_session_auth_meta(&mut db, &sess_key, "oidc", Some(&prov.id), Some("org:default"));
+        assert!(db.session(&sess_key).is_some());
+
+        let owner_caller = ApiCaller {
+            uid: 6101,
+            username: "owner_h4".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        let (rem_reply, _) =
+            crate::tenancy::remove_member_db(&mut db, &owner_caller, "default", "member_h4");
+        assert_eq!(rem_reply.status, 200, "{:?}", rem_reply.body);
+        assert!(
+            db.rows::<Value>(
+                "SELECT id FROM user_oidc_links WHERE uid = 6103 AND provider_scope = ?",
+                vec![text(&prov.id)],
+            )
+            .is_empty(),
+            "removing org member must delete org user_oidc_links"
+        );
+        assert!(
+            db.session(&sess_key).is_none(),
+            "removing org member must revoke org-scoped OIDC browser session"
+        );
+    }
+
+    #[test]
+    fn h8_m9_h2_auth_exchange_body_bounds_varlink_separation_and_ttl_caps() {
+        // 1. H8: `MAX_AUTH_BODY_BYTES = 64 KiB` enforced BEFORE serde_json::from_slice.
+        assert_eq!(MAX_AUTH_BODY_BYTES, 64 * 1024);
+        let oversized = vec![b' '; MAX_AUTH_BODY_BYTES + 1];
+        assert_eq!(
+            parse_bounded_auth_json::<SaTokenExchangeReq>(&oversized, "bad")
+                .unwrap_err()
+                .status,
+            413
+        );
+        assert_eq!(
+            parse_bounded_auth_json::<WorkloadTokenExchangeReq>(&oversized, "bad")
+                .unwrap_err()
+                .status,
+            413
+        );
+        assert_eq!(
+            parse_bounded_auth_json::<OidcExchangeReq>(&oversized, "bad")
+                .unwrap_err()
+                .status,
+            413
+        );
+
+        // 2. H2: `is_varlink_scoped_jwt` flags `typ: "varlink+jwt"`, `varlink_scopes`, `varlink_targets`.
+        let mk_jwt = |hdr: Value, claims: Value| {
+            use base64::Engine as _;
+            let h = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hdr.to_string().as_bytes());
+            let p = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+            parse_jwt_unverified(&format!("{h}.{p}.AAAA")).unwrap()
+        };
+        assert!(is_varlink_scoped_jwt(&mk_jwt(
+            json!({"alg":"ML-DSA-87","typ":"varlink+jwt"}),
+            json!({"iss":"a","sub":"a","exp":100})
+        )));
+        assert!(is_varlink_scoped_jwt(&mk_jwt(
+            json!({"alg":"ML-DSA-87","typ":"JWT"}),
+            json!({"iss":"a","sub":"a","exp":100,"varlink_scopes":["varlink.boot.read"]})
+        )));
+        assert!(is_varlink_scoped_jwt(&mk_jwt(
+            json!({"alg":"ML-DSA-87","typ":"JWT"}),
+            json!({"iss":"a","sub":"a","exp":100,"varlink_targets":{"hosts":["n1"]}})
+        )));
+        assert!(!is_varlink_scoped_jwt(&mk_jwt(
+            json!({"alg":"ML-DSA-87","typ":"JWT"}),
+            json!({"iss":"a","sub":"a","exp":100})
+        )));
+
+        // 3. M9: Excessive `exp` lifetime rejected for SA and Workload tokens.
+        let now = 1_700_000_000u64;
+        let huge_claims = validate_jwt_claims(
+            &json!({"iss":"a","sub":"a","aud":"gw","iat":now,"exp":i64::MAX as u64,"jti":"j1"}),
+            None,
+            Some("gw"),
+            None,
+            now,
+        )
+        .unwrap();
+        assert!(validate_jwt_bounded_lifetime(&huge_claims, SA_TOKEN_MAX_TTL_SECS, now).is_err());
+        assert!(validate_jwt_bounded_lifetime(&huge_claims, WORKLOAD_JWT_MAX_TTL_SECS, now).is_err());
+    }
+
+    #[test]
+    fn h9_disable_org_oidc_provider_clears_synced_groups_and_enqueues_volume_revocation() {
+        let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
+        let now = auth::now();
+        test_sql::user(&mut db, 6201, "owner_h9");
+        test_sql::user(&mut db, 6202, "alice_h9");
+        let kp = pqc_auth::generate_sa_keypair().unwrap();
+        db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+            uid: 6202,
+            user_id: "u-alice-h9".into(),
+            key_version: 1,
+            kdf_json: None,
+            recovery_salt_b64: None,
+            auth_pk_b64: None,
+            recovery_pk_b64: None,
+            ml_kem_1024_pk_b64: Some(kp.kem_public_key_b64.clone()),
+            ml_dsa_87_pk_b64: Some(kp.public_jwk.pub_b64.clone()),
+            pw_wrapped_at_rest: None,
+            recovery_wrapped_at_rest: None,
+            keyless: false,
+            updated_at: now,
+        });
+        let alice_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+            &kp.kem_public_key_b64,
+            "alice_h9_kem",
+        )
+        .unwrap();
+        let alice_kem = pqc_auth::volume_key_id_hex(&alice_pk);
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) \
+             VALUES('org:default', 6201, 'owner', ?), ('org:default', 6202, 'viewer', ?)",
+            vec![int(now), int(now)],
+        );
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) \
+             VALUES('grp:default:sec', 'org:default', 'sec', 'Sec', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, created_by, created_at, state) \
+             VALUES('sr:default:default:secvol', 'org:default', 'ns:default:default', 'secvol', 'SecVol', 'cowfs', 'org-default', 'sr_default_default_secvol', 6201, ?, 'ready')",
+            vec![int(now)],
+        );
+        let deny_rules = json!([{
+            "denied_principals": ["allOrgMembers"],
+            "exception_principals": ["group:default:sec"],
+            "denied_permissions": ["volume.read", "volume.write"],
+            "condition": null
+        }])
+        .to_string();
+        db.run(
+            "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+             VALUES('dp-sec-only', 'org:default', 'sr:default:default:secvol', 'Sec only', ?, 6201, ?)",
+            vec![text(&deny_rules), int(now)],
+        );
+        let (prov, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            6201,
+            "corp-h9",
+            "Corp H9",
+            "https://h9.idp.example",
+            "cid",
+            "aud",
+            None,
+            Some(r#"{"keys":[]}"#),
+            None,
+            "groups",
+            true,
+            false,
+            false,
+            true,
+        );
+        let (synced, _) = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:default",
+            "default",
+            6202,
+            &prov.id,
+            true,
+            false,
+            &["sec".into()],
+        )
+        .unwrap();
+        assert_eq!(synced, vec!["sec".to_owned()]);
+
+        // PATCH {"enabled": false} (ONLY disabling provider; sync_groups stays true & trust unchanged!)
+        let patch = PatchOrgOidcProviderReq {
+            display_name: None,
+            issuer: None,
+            client_id: None,
+            audience: None,
+            jwks_url: None,
+            static_jwks: None,
+            verified_domain: None,
+            group_claim: None,
+            sync_groups: None,
+            auto_provision: None,
+            allow_classical_rsa: None,
+            enabled: Some(false),
+        };
+        let (updated, rotated) =
+            patch_org_oidc_provider_db(&mut db, "org:default", "default", 6201, "corp-h9", &patch, None)
+                .unwrap();
+        assert!(!updated.enabled);
+        assert!(!rotated);
+        // Synced `org_group_members` MUST be cleared and encrypted volume revocation enqueued!
+        assert!(
+            db.rows::<Value>(
+                "SELECT group_id FROM org_group_members WHERE source_kind = 'oidc' AND provider_id = ?",
+                vec![text(&prov.id)],
+            )
+            .is_empty(),
+            "disabling org OIDC provider MUST clear synced org_group_members"
+        );
+        let rev_rows = crate::tenancy::list_pending_volume_revocations(&db, "org-default", None);
+        assert_eq!(rev_rows.len(), 1, "disabling OIDC provider must enqueue volume revocation");
+        let cmd: crate::storage_do::RevokeMemberKeysCmd =
+            serde_json::from_str(&rev_rows[0].payload_json).unwrap();
+        assert_eq!(cmd.revoked_recipient_kids, vec![alice_kem]);
+    }
+
+    #[test]
+    fn h5_oidc_group_sync_never_adds_user_to_owner_privileged_group() {
+        let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
+        let now = auth::now();
+        test_sql::user(&mut db, 6301, "user_h5_oidc");
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) \
+             VALUES('grp:default:owners', 'org:default', 'owners', 'Owners', ?), \
+                   ('grp:default:devs', 'org:default', 'devs', 'Devs', ?)",
+            vec![int(now), int(now)],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at) \
+             VALUES('b-owners-grp', 'org:default', 'org:default', 'roles/owner', 'group:default:owners', NULL, 0, ?)",
+            vec![int(now)],
+        );
+        let (_, synced) = reconcile_provider_groups(
+            &mut db,
+            "org:default",
+            6301,
+            "idp-test",
+            &["owners".into(), "devs".into()],
+        );
+        assert_eq!(
+            synced,
+            vec!["devs".to_owned()],
+            "OIDC group sync MUST skip owner-privileged groups"
+        );
+        assert!(
+            db.rows::<Value>(
+                "SELECT 1 FROM org_group_members WHERE group_id = 'grp:default:owners' AND uid = 6301",
+                vec![],
+            )
+            .is_empty()
+        );
     }
 }

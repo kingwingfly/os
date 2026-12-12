@@ -18,6 +18,9 @@ pub const MAX_IDL_BYTES: usize = 256 * 1024;
 /// Maximum permitted nesting depth for composite types (nullable/array/map/inline struct).
 pub const MAX_IDL_NESTING_DEPTH: usize = 32;
 
+/// Maximum permitted total top-level declarations (`types + methods + errors`) in a single IDL.
+pub const MAX_IDL_MEMBERS: usize = 2048;
+
 /// Canonical list of all 8 `io.systemd.*` control-plane Varlink interfaces.
 pub const ALL_SYSTEMD_INTERFACES: &[&str] = &[
     "io.systemd.Manager",
@@ -576,6 +579,7 @@ impl<'a> Parser<'a> {
         let mut types = Vec::new();
         let mut methods = Vec::new();
         let mut errors = Vec::new();
+        let mut member_count = 0usize;
 
         loop {
             let member_doc = self.skip_ws_and_collect_doc();
@@ -585,6 +589,16 @@ impl<'a> Parser<'a> {
             let decl_line = self.line;
             let decl_col = self.col;
             let keyword = self.read_word()?;
+            if matches!(keyword.as_str(), "type" | "method" | "error") {
+                if member_count >= MAX_IDL_MEMBERS {
+                    return Err(IdlError::new(
+                        decl_line,
+                        decl_col,
+                        format!("IDL exceeds maximum member count of {MAX_IDL_MEMBERS}"),
+                    ));
+                }
+                member_count += 1;
+            }
             match keyword.as_str() {
                 "type" => {
                     let t_line = self.line;
@@ -976,6 +990,18 @@ pub fn validate_interface(iface: &InterfaceDef) -> Result<(), IdlError> {
             format!("invalid interface name '{}'", iface.name),
         ));
     }
+    let total_members = iface
+        .types
+        .len()
+        .saturating_add(iface.methods.len())
+        .saturating_add(iface.errors.len());
+    if total_members > MAX_IDL_MEMBERS {
+        return Err(IdlError::new(
+            1,
+            1,
+            format!("IDL exceeds maximum member count of {MAX_IDL_MEMBERS}"),
+        ));
+    }
 
     let mut member_names = BTreeSet::new();
     let mut defined_types: BTreeMap<&str, &TypeDef> = BTreeMap::new();
@@ -1042,12 +1068,9 @@ pub fn validate_interface(iface: &InterfaceDef) -> Result<(), IdlError> {
         validate_fields(&e.fields, &defined_types, 0)?;
     }
 
-    // Reject direct non-nullable value recursion cycles (e.g. `type A (b: B)` + `type B (a: A)`).
-    let mut visited = BTreeSet::new();
-    let mut stack = BTreeSet::new();
-    for &type_name in defined_types.keys() {
-        check_direct_type_cycle(type_name, &defined_types, &mut visited, &mut stack)?;
-    }
+    // Reject direct non-nullable value recursion cycles (e.g. `type A (b: B)` + `type B (a: A)`)
+    // using an iterative heap-stack DFS (O(1) call-stack depth; immune to linear-chain stack overflow).
+    check_direct_type_cycles(&defined_types)?;
 
     Ok(())
 }
@@ -1140,51 +1163,81 @@ fn validate_type_expr(
 }
 
 fn collect_direct_named_deps<'a>(ty: &'a TypeExpr, out: &mut Vec<&'a str>) {
-    match ty {
-        TypeExpr::Named(name) => out.push(name.as_str()),
-        TypeExpr::Struct(fields) => {
-            for f in fields {
-                collect_direct_named_deps(&f.ty, out);
+    let mut work: Vec<&'a TypeExpr> = vec![ty];
+    while let Some(cur) = work.pop() {
+        match cur {
+            TypeExpr::Named(name) => out.push(name.as_str()),
+            TypeExpr::Struct(fields) => {
+                for f in fields.iter().rev() {
+                    work.push(&f.ty);
+                }
             }
+            // Nullable, Array, and Map break direct infinite-size recursion.
+            TypeExpr::Nullable(_)
+            | TypeExpr::Array(_)
+            | TypeExpr::Map(_)
+            | TypeExpr::Primitive(_)
+            | TypeExpr::Enum(_) => {}
         }
-        // Nullable, Array, and Map break direct infinite-size recursion.
-        TypeExpr::Nullable(_)
-        | TypeExpr::Array(_)
-        | TypeExpr::Map(_)
-        | TypeExpr::Primitive(_)
-        | TypeExpr::Enum(_) => {}
     }
 }
 
-fn check_direct_type_cycle<'a>(
-    name: &'a str,
+/// Iterative 3-color heap-stack DFS detecting direct non-nullable type recursion cycles in O(V+E)
+/// time and O(1) call-stack depth (prevents stack overflow on deep linear type chains).
+fn check_direct_type_cycles<'a>(
     defined_types: &BTreeMap<&'a str, &'a TypeDef>,
-    visited: &mut BTreeSet<&'a str>,
-    stack: &mut BTreeSet<&'a str>,
 ) -> Result<(), IdlError> {
-    if stack.contains(name) {
-        return Err(IdlError::new(
-            1,
-            1,
-            format!("cyclic non-nullable type definition involving '{name}'"),
-        ));
-    }
-    if visited.contains(name) {
-        return Ok(());
-    }
-    stack.insert(name);
-    if let Some(def) = defined_types.get(name)
-        && let TypeBody::Struct(fields) = &def.body
-    {
-        let mut deps = Vec::new();
-        for f in fields {
-            collect_direct_named_deps(&f.ty, &mut deps);
+    // 1 = Gray (currently on active DFS path), 2 = Black (fully explored, acyclic).
+    let mut color: BTreeMap<&'a str, u8> = BTreeMap::new();
+    let mut dfs: Vec<(&'a str, bool)> = Vec::new();
+    let mut deps: Vec<&'a str> = Vec::new();
+
+    for &start in defined_types.keys() {
+        if color.get(start) == Some(&2) {
+            continue;
         }
-        for dep in deps {
-            check_direct_type_cycle(dep, defined_types, visited, stack)?;
+        dfs.push((start, true));
+        while let Some((node, entering)) = dfs.pop() {
+            if !entering {
+                color.insert(node, 2);
+                continue;
+            }
+            match color.get(node).copied() {
+                Some(2) => continue,
+                Some(1) => {
+                    return Err(IdlError::new(
+                        1,
+                        1,
+                        format!("cyclic non-nullable type definition involving '{node}'"),
+                    ));
+                }
+                _ => {}
+            }
+            color.insert(node, 1);
+            dfs.push((node, false));
+
+            if let Some(def) = defined_types.get(node)
+                && let TypeBody::Struct(fields) = &def.body
+            {
+                deps.clear();
+                for f in fields {
+                    collect_direct_named_deps(&f.ty, &mut deps);
+                }
+                for &dep in deps.iter().rev() {
+                    match color.get(dep).copied() {
+                        Some(1) => {
+                            return Err(IdlError::new(
+                                1,
+                                1,
+                                format!("cyclic non-nullable type definition involving '{dep}'"),
+                            ));
+                        }
+                        Some(2) => {}
+                        _ => dfs.push((dep, true)),
+                    }
+                }
+            }
         }
     }
-    stack.remove(name);
-    visited.insert(name);
     Ok(())
 }
