@@ -676,6 +676,10 @@ pub(crate) fn check_permission_actor(
 }
 
 /// Intersect the enrolled service scope with the live IAM ceiling for a tenant gateway.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors check_permission's resource tuple plus the optional SA principal"
+)]
 pub(crate) fn check_tenant_permission(
     db: &Db,
     org_id: &str,
@@ -2654,8 +2658,8 @@ pub async fn handle_org_route(
                     let Some(canon) = canon else {
                         return Reply::error("Invalid principal to test", 400);
                     };
-                    if canon != self_p {
-                        if let Err(r) = require_iam(
+                    if canon != self_p
+                        && let Err(r) = require_iam(
                             db,
                             &org.id,
                             &org.slug,
@@ -2663,9 +2667,9 @@ pub async fn handle_org_route(
                             &caller,
                             "iam.policies.test",
                             false,
-                        ) {
-                            return r;
-                        }
+                        )
+                    {
+                        return r;
                     }
                     if let Some(uname) = canon.strip_prefix("user:") {
                         if let Some(u) = db.user(uname) {

@@ -162,6 +162,14 @@ pub struct IoBucketRow {
     pub write_bytes: u64,
 }
 
+/// Identity of one remote I/O pacing bucket: `(ns, instance_id, cgroup)`.
+#[derive(Clone, Copy, Debug)]
+struct IoBucketKey<'a> {
+    ns: &'a str,
+    instance_id: &'a str,
+    cgroup: &'a str,
+}
+
 #[derive(Deserialize)]
 struct MinRatesRow {
     min_rbps: Option<u64>,
@@ -779,9 +787,11 @@ impl Db {
 
     fn charge_bucket(
         &mut self,
-        ns: &str,
-        instance_id: &str,
-        cgroup: &str,
+        IoBucketKey {
+            ns,
+            instance_id,
+            cgroup,
+        }: IoBucketKey<'_>,
         write: bool,
         bytes: u64,
         rate: u64,
@@ -912,13 +922,24 @@ impl Db {
             let sa_client_rate =
                 sa_min_rates.and_then(|r| if write { r.min_wbps } else { r.min_rbps });
             let sa_rate = effective_server_io_rate(min_opt_rate(sa_client_rate, client_rate));
-            let sa_end =
-                self.charge_bucket(ns, &sa_key, "/services/sa", write, bytes, sa_rate, now_ms)?;
+            let sa_end = self.charge_bucket(
+                IoBucketKey {
+                    ns,
+                    instance_id: &sa_key,
+                    cgroup: "/services/sa",
+                },
+                write,
+                bytes,
+                sa_rate,
+                now_ms,
+            )?;
             if tok.instance_id != sa_key {
                 let inst_end = self.charge_bucket(
-                    ns,
-                    &tok.instance_id,
-                    &quota_cg,
+                    IoBucketKey {
+                        ns,
+                        instance_id: &tok.instance_id,
+                        cgroup: &quota_cg,
+                    },
                     write,
                     bytes,
                     inst_rate,
@@ -930,9 +951,11 @@ impl Db {
             }
         } else {
             self.charge_bucket(
-                ns,
-                &tok.instance_id,
-                &quota_cg,
+                IoBucketKey {
+                    ns,
+                    instance_id: &tok.instance_id,
+                    cgroup: &quota_cg,
+                },
                 write,
                 bytes,
                 inst_rate,
@@ -1016,9 +1039,11 @@ impl Db {
             now_ms
         } else {
             self.charge_bucket(
-                ns,
-                inst,
-                "/overlay",
+                IoBucketKey {
+                    ns,
+                    instance_id: inst,
+                    cgroup: "/overlay",
+                },
                 write,
                 bytes,
                 SERVER_IO_CEILING_BPS,

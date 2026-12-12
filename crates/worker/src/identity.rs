@@ -1186,7 +1186,6 @@ fn require_perm(
     org_slug: &str,
     resource_id: &str,
     caller: &ApiCaller,
-    _session_key: Option<&str>,
     permission: &str,
     write: bool,
 ) -> std::result::Result<(), Reply> {
@@ -1205,6 +1204,10 @@ fn query_param(url: &Url, name: &str) -> Option<String> {
 // Public / Top-Level `/api/cloud/auth/*` & `/api/cloud/oidc/*` Router
 // ---------------------------------------------------------------------------
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared top-route signature dispatched from tenancy alongside catalog/org_invites/publisher_keys"
+)]
 pub async fn handle_top_route(
     req: &mut Request,
     env: &Env,
@@ -2743,8 +2746,8 @@ pub async fn handle_org_route(
             let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                 return Reply::error("Organization not found", 404);
             };
-            if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.list", false)
-                && require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.get", false).is_err()
+            if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.list", false)
+                && require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.get", false).is_err()
             {
                 return r;
             }
@@ -2777,7 +2780,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.manage", true) {
                     return r;
                 }
                 if get_service_account(db, &org.id, &body.slug).is_some() {
@@ -2837,7 +2840,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.manage", true) {
                     return ((r, None), false);
                 }
                 let Some(mut sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -2921,7 +2924,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.manage", true) {
                     return ((r, None), false);
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -2971,7 +2974,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.list", false) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.list", false) {
                     return r;
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -3013,7 +3016,6 @@ pub async fn handle_org_route(
                     &org.slug,
                     &org.id,
                     &caller,
-                    key.as_deref(),
                     "iam.serviceAccounts.manage",
                     true,
                 ) {
@@ -3096,7 +3098,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.manage", true) {
                     return ((r, None), false);
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -3206,7 +3208,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.actAs", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.actAs", true) {
                     return r;
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -3316,7 +3318,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.list", false) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.list", false) {
                     return r;
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -3346,7 +3348,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.manage", true) {
                     return r;
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -3417,7 +3419,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.serviceAccounts.manage", true) {
                     return r;
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
@@ -3444,7 +3446,7 @@ pub async fn handle_org_route(
             let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                 return Reply::error("Organization not found", 404);
             };
-            if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.get", false) {
+            if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.get", false) {
                 return r;
             }
             Reply::ok(json!({ "security_policy": get_org_security_policy(db, &org.id) }))
@@ -3462,7 +3464,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.members.manage", true) {
                     return r;
                 }
                 let mut cur = get_org_security_policy(db, &org.id);
@@ -3525,7 +3527,7 @@ pub async fn handle_org_route(
             let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                 return Reply::error("Organization not found", 404);
             };
-            if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.get", false) {
+            if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.get", false) {
                 return r;
             }
             let items: Vec<OrgOidcProviderRecord> =
@@ -3551,7 +3553,7 @@ pub async fn handle_org_route(
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
                 let org = org_view.org;
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.members.manage", true) {
                     return ((r, None), false);
                 }
                 if org_view.is_personal && parsed.auto_provision {
@@ -3629,7 +3631,7 @@ pub async fn handle_org_route(
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
                 let org = org_view.org;
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.members.manage", true) {
                     return ((r, None), false);
                 }
                 if org_view.is_personal && patch.auto_provision == Some(true) {
@@ -3692,7 +3694,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "org.members.manage", true) {
                     return ((r, None), false);
                 }
                 let Some(provider) = get_org_oidc_raw(db, &org.id, &prov_slug) else {
@@ -3756,7 +3758,7 @@ pub async fn handle_org_route(
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
                     return Reply::error("Organization not found", 404);
                 };
-                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.audit.read", false) {
+                if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, "iam.audit.read", false) {
                     return r;
                 }
                 let events = list_audit_events(db, &org.id, limit, action_filter.as_deref());

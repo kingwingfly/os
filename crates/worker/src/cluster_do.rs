@@ -1273,7 +1273,7 @@ fn pull_subscription_tx(
         );
         return Some(WatchServerFrame::Compacted {
             watch_id: sub.watch_id,
-            floor: floor,
+            floor,
             revision: meta.current_revision,
         });
     }

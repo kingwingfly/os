@@ -3099,7 +3099,7 @@ fn check_fork_target(
             target,
             Some("sysroot"),
             Some(backing),
-            &caller,
+            caller,
             "sysroot.roots.create",
         )
         .allowed
@@ -3281,7 +3281,7 @@ fn list_user_sysroots(db: &Db, caller: &ApiCaller) -> Vec<SysrootRecord> {
                     &sr.id,
                     Some("sysroot"),
                     Some(sr.backing.as_str()),
-                    &caller,
+                    caller,
                     "sysroot.roots.list",
                 )
                 .allowed
@@ -10141,7 +10141,7 @@ mod security_tests {
             exclude_volume_ids: huge_non_sr,
             revoked_recipient_kids: vec![kid.clone()],
         };
-        assert!(try_enqueue_member_removed_revocations(&mut db, "org-huge", &[bad_target.clone()]).is_err());
+        assert!(try_enqueue_member_removed_revocations(&mut db, "org-huge", std::slice::from_ref(&bad_target)).is_err());
         let ids = enqueue_member_removed_revocations(&mut db, "org-huge", &[bad_target]);
         assert!(ids.is_empty());
         assert!(

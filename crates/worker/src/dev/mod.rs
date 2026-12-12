@@ -250,9 +250,8 @@ pub fn unlink(db: &mut Db, who: &Identity, path: &str) -> Option<Result<()>> {
 /// descriptors go, and its followers, and its account's pages, hear so (`told`).
 pub fn hangup(db: &mut Db, name: &str, told: bool) {
     let rdev = db.node(name).and_then(|node| node.rdev);
-    match rdev.as_deref() {
-        Some("snd") => snd::hangup(db, name),
-        Some(_) | None => {}
+    if rdev.as_deref() == Some("snd") {
+        snd::hangup(db, name);
     }
     if told {
         db.delete_device(name);
