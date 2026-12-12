@@ -162,10 +162,9 @@ fn parse_http_url(u: &str) -> Option<(String, String, u16, &str)> {
         let tail = &after_bracket[close + 1..];
         let port = if tail.is_empty() {
             default_port
-        } else if let Some(p_str) = tail.strip_prefix(':') {
-            p_str.parse::<u16>().ok().filter(|&p| p != 0)?
         } else {
-            return None;
+            let p_str = tail.strip_prefix(':')?;
+            p_str.parse::<u16>().ok().filter(|&p| p != 0)?
         };
         (format!("[{ip}]"), port)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
@@ -1621,7 +1620,7 @@ mod tests {
             format!("<http://origin.invalid@evil.invalid/v2/org/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
             format!("</v2/other/app/referrers/{SUBJECT}?last=p2>; rel=\"next\""),
             "</api/admin?last=p2>; rel=\"next\"".to_string(),
-            format!("</v2/org/app/referrers/sha256:2222222222222222222222222222222222222222222222222222222222222222?last=p2>; rel=\"next\""),
+            "</v2/org/app/referrers/sha256:2222222222222222222222222222222222222222222222222222222222222222?last=p2>; rel=\"next\"".to_string(),
         ];
         for link in bad_links {
             let link_clone = link.clone();

@@ -2069,7 +2069,7 @@ mod tests {
         // Single 10 MiB write of distinct non-zero blocks into an empty 8 MiB dirty slab.
         let total = 10 * 1024 * 1024;
         let mut big = vec![0u8; total];
-        for (i, chunk) in big.chunks_exact_mut(4096).enumerate() {
+        for (i, chunk) in big.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
             let tag = (i as u32).wrapping_add(1).to_le_bytes();
             chunk[..4].copy_from_slice(&tag);
             chunk[4092..4096].copy_from_slice(&tag);

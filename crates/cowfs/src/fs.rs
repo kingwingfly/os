@@ -9276,11 +9276,14 @@ mod tests {
         use std::sync::Arc;
         use std::task::{Context, Poll, Waker};
 
+        /// Shared log of `(op_id, retry)` pairs, one per `publish_commit` call.
+        type PublishCallLog = Rc<RefCell<Vec<([u8; 16], bool)>>>;
+
         struct UncertainHeadStore {
             inner: Rc<MemoryHeadStore>,
             gate: Rc<Cell<bool>>,
             /// `(op_id, retry)` for every `publish_commit` call.
-            calls: Rc<RefCell<Vec<([u8; 16], bool)>>>,
+            calls: PublishCallLog,
             /// Next mode: `0` = apply on server then return Uncertain, `1` = return receipt on matching op_id, `2` = return Aborted(EAGAIN).
             mode: Rc<Cell<u8>>,
             committed_receipts: Rc<RefCell<HashMap<[u8; 16], VolumeHead>>>,
@@ -9334,7 +9337,13 @@ mod tests {
                         }
                         .await;
                     }
-                    if retry && let Some(prev) = receipts.borrow().get(&req.op_id).cloned() {
+                    // Clone the receipt out first so the `RefCell` borrow ends before `.await`.
+                    let prior_receipt = if retry {
+                        receipts.borrow().get(&req.op_id).cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(prev) = prior_receipt {
                         return WaitOutcome {
                             gate,
                             outcome: Some(CommitOutcome::Committed(prev)),
