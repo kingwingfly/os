@@ -2399,11 +2399,14 @@ function boot(bootOverride = null) {
             st && (st.trustRoot || st.active || st.previous || Object.keys(st.generations ?? {}).length > 0),
           );
           if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
+            // W1: Skip redundant 228 MiB full-cache SHA-384 sweep on Stage 0 boot; Stage 0
+            // directly verifies `client_kernel_bg.wasm` and `pqc_verify_bg.wasm` below and
+            // `/offline-sw.js` verifies every other cached boot asset on serve.
             let resolved = await offlineInstaller.resolveInstalledForBoot({
               generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
               trackActiveBoot: !profile?.generation,
               verifyAllBlobs: false,
-              verifyCache: true,
+              verifyCache: false,
             });
             bootedOfflineReleaseId = resolved.releaseId;
             if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
@@ -2411,20 +2414,22 @@ function boot(bootOverride = null) {
             }
             bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
             resolvedOffline = resolved;
-            verifiedWasmBytes = new Uint8Array(await offlineInstaller.readVerifiedBootAsset(
-              resolved,
-              resolved.release.loader.client_kernel_wasm,
-            ));
-            const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedWasmBytes))]
+            const [rawKernelBytes, rawPqcBytes] = await Promise.all([
+              offlineInstaller.readVerifiedBootAsset(resolved, resolved.release.loader.client_kernel_wasm),
+              offlineInstaller.readVerifiedBootAsset(resolved, resolved.release.loader.pqc_verify_wasm),
+            ]);
+            verifiedWasmBytes = new Uint8Array(rawKernelBytes);
+            const verifiedPqcBytes = new Uint8Array(rawPqcBytes);
+            const [kernelDigestBuf, pqcDigestBuf] = await Promise.all([
+              crypto.subtle.digest('SHA-384', verifiedWasmBytes),
+              crypto.subtle.digest('SHA-384', verifiedPqcBytes),
+            ]);
+            const actualSha = [...new Uint8Array(kernelDigestBuf)]
               .map(b => b.toString(16).padStart(2, '0')).join('');
             if (actualSha !== resolved.release.loader.client_kernel_sha384) {
               throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
             }
-            const verifiedPqcBytes = new Uint8Array(await offlineInstaller.readVerifiedBootAsset(
-              resolved,
-              resolved.release.loader.pqc_verify_wasm,
-            ));
-            const actualPqcSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedPqcBytes))]
+            const actualPqcSha = [...new Uint8Array(pqcDigestBuf)]
               .map(b => b.toString(16).padStart(2, '0')).join('');
             if (actualPqcSha !== resolved.release.loader.pqc_verify_sha384) {
               throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
@@ -2457,7 +2462,7 @@ function boot(bootOverride = null) {
               }
               resolved = await offlineInstaller.verifyInstalledOffline(resolved.releaseId, {
                 verifyAllBlobs: false,
-                verifyCache: true,
+                verifyCache: false,
                 allowAuthorizedRollback: Boolean(resolved.rolledBack),
               });
               if (actualSha !== resolved.release.loader.client_kernel_sha384) {

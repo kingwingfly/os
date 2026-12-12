@@ -1424,8 +1424,10 @@ export function createVaultHost(options = {}) {
             try { options.onRemoteSync(msg); } catch {}
           }
         } else if (msg.type === 'vault-strict-volatile') {
-          strictVolatile = Boolean(msg.enabled);
-          if (strictVolatile) {
+          // H3: BroadcastChannel is reachable from main-page JS; only allow monotonic
+          // `false -> true` transitions over cross-tab broadcasts (never disable strictVolatile).
+          if (msg.enabled === true) {
+            strictVolatile = true;
             persistEpoch += 1;
             void wipeIdbSerialized().catch(() => {});
           }
@@ -1482,28 +1484,101 @@ export function createVaultHost(options = {}) {
     };
   }
 
+  function shouldVerifyServerPkPin(args = {}) {
+    // M4: In production browser Workers (`!isNodeRuntime()`), ALWAYS enforce authoritative
+    // server PK pinning on `vault_commit_staged` and `vault_unwrap_and_install`, even when
+    // `persistReload: false`, `strictVolatile` is active, or `/unlock-share` fails.
+    if (!isNodeRuntime()) return true;
+    if (options.requireServerPkPin === false) return false;
+    const hasTestFetch = typeof options.fetchFn === 'function'
+      || typeof options.api?.fetch === 'function'
+      || typeof options.cryptoApi?.fetch === 'function';
+    if (!hasTestFetch) return false;
+    if (options.requireServerPkPin === true) return true;
+    const hasOrigin = typeof args?.origin === 'string' && args.origin.trim().length > 0;
+    return hasOrigin || args?.persistReload !== false;
+  }
+
   async function workerFetchJson(path, { method = 'GET', body = undefined, origin = undefined, headers = undefined } = {}) {
-    const fetchFn = getFetch();
+    if (typeof path !== 'string' || !path.startsWith('/api/')) {
+      throw makeVaultError('invalid_argument', 'Worker vault API path must start with /api/.', { errno: 'EINVAL' });
+    }
+    const isNode = isNodeRuntime();
+    const hasNodeTestFetch = isNode && (
+      typeof options.fetchFn === 'function'
+      || typeof options.api?.fetch === 'function'
+      || typeof options.cryptoApi?.fetch === 'function'
+    );
+    const workerOrigin = (
+      typeof self !== 'undefined'
+      && typeof self.location?.origin === 'string'
+      && self.location.origin !== 'null'
+    )
+      ? self.location.origin.replace(/\/+$/, '')
+      : (
+          typeof globalThis.location?.origin === 'string'
+          && globalThis.location.origin !== 'null'
+            ? globalThis.location.origin.replace(/\/+$/, '')
+            : ''
+        );
+    const pinToWorkerOrigin = !isNode || (typeof self !== 'undefined' && Boolean(self.location?.origin) && !hasNodeTestFetch);
+
+    let fetchFn;
+    let url;
+    let reqHeaders;
+    if (pinToWorkerOrigin) {
+      // H3: In browser Workers, pin all vault API requests strictly to `self.location.origin`,
+      // reject cross-origin `args.origin`, and ignore untrusted caller `args.headers` overrides.
+      if (!workerOrigin) {
+        throw makeVaultError('forbidden_origin', 'Worker origin is unavailable or opaque (H3).', { errno: 'EACCES' });
+      }
+      if (typeof origin === 'string' && origin.trim()) {
+        const requestedOrigin = origin.trim().replace(/\/+$/, '');
+        if (requestedOrigin !== workerOrigin) {
+          throw makeVaultError(
+            'forbidden_origin',
+            `Cross-origin vault API request '${requestedOrigin}' rejected inside browser Worker (pinned to '${workerOrigin}').`,
+            { errno: 'EACCES' },
+          );
+        }
+      }
+      fetchFn = getAuthoritativeFetch();
+      url = `${workerOrigin}${path}`;
+      reqHeaders = new Headers({ Accept: 'application/json' });
+      if (body !== undefined) {
+        reqHeaders.set('Content-Type', 'application/json');
+      }
+    } else {
+      fetchFn = getFetch();
+      const resolvedOrigin = resolveOrigin(origin);
+      url = buildApiUrl(path, resolvedOrigin);
+      reqHeaders = new Headers(headers ?? {});
+      if (body !== undefined && !reqHeaders.has('Content-Type')) {
+        reqHeaders.set('Content-Type', 'application/json');
+      }
+      if (resolvedOrigin && !reqHeaders.has('Origin') && isNode) {
+        reqHeaders.set('Origin', resolvedOrigin);
+      }
+    }
     if (typeof fetchFn !== 'function') throw new Error('fetch is unavailable inside kernel Worker.');
-    const resolvedOrigin = resolveOrigin(origin);
-    const url = buildApiUrl(path, resolvedOrigin);
-    const reqHeaders = new Headers(headers ?? {});
-    if (body !== undefined && !reqHeaders.has('Content-Type')) {
-      reqHeaders.set('Content-Type', 'application/json');
-    }
-    if (resolvedOrigin && !reqHeaders.has('Origin') && isNodeRuntime()) {
-      reqHeaders.set('Origin', resolvedOrigin);
-    }
     const init = {
       method,
       headers: reqHeaders,
       cache: 'no-store',
       credentials: 'same-origin',
+      redirect: 'error',
     };
     if (body !== undefined) {
       init.body = typeof body === 'string' ? body : JSON.stringify(body);
     }
     const res = await fetchFn(url, init);
+    if (res.status >= 300 && res.status < 400) {
+      throw makeVaultError(
+        'unexpected_redirect',
+        `Worker request ${method} ${path} unexpectedly redirected (HTTP ${res.status}).`,
+        { errno: 'EACCES', status: res.status },
+      );
+    }
     const parsed = await res.json().catch(() => ({}));
     if (!res.ok) {
       const err = new Error(parsed?.error || `Worker request ${method} ${path} failed (HTTP ${res.status})`);
@@ -1512,6 +1587,46 @@ export function createVaultHost(options = {}) {
       throw err;
     }
     return parsed;
+  }
+
+  async function verifyServerStatusMatchesMeta(meta, { origin, headers } = {}) {
+    let statusResp;
+    try {
+      statusResp = await workerFetchJson('/api/cloud-auth/status', {
+        method: 'GET',
+        origin,
+        headers,
+      });
+    } catch (err) {
+      if (
+        err?.code === 'forbidden_origin'
+        || err?.code === 'invalid_argument'
+        || err?.code === 'unexpected_redirect'
+      ) {
+        throw err;
+      }
+      throw makeVaultError(
+        'share_auth_rejected',
+        err?.message || 'Authoritative /api/cloud-auth/status PK verification failed (M4).',
+        { errno: 'EACCES', status: err?.status, body: err?.body, cause: err },
+      );
+    }
+    if (
+      !statusResp
+      || typeof statusResp !== 'object'
+      || statusResp.signed_in !== true
+      || statusResp.user_id !== meta.userId
+      || Number(statusResp.key_version) !== Number(meta.keyVersion)
+      || statusResp.ml_kem_1024_pk_b64 !== meta.mlKem1024PkB64
+      || statusResp.ml_dsa_87_pk_b64 !== meta.mlDsa87PkB64
+    ) {
+      throw makeVaultError(
+        'share_metadata_mismatch',
+        'Authoritative /api/cloud-auth/status metadata does not match vault bundle (M4 PK pinning mismatch).',
+        { errno: 'EACCES' },
+      );
+    }
+    return statusResp;
   }
 
   function makeVaultError(code, message, extra = {}) {
@@ -1648,10 +1763,14 @@ export function createVaultHost(options = {}) {
           return {
             persisted: false,
             reason: 'strict_volatile',
+            serverIdentityVerified: true,
             ...(typeof b.strict_volatile_ver === 'number' ? { strict_volatile_ver: b.strict_volatile_ver } : {}),
             localCleared: wipe.localCleared,
             ...(wipe.localError ? { localError: wipe.localError } : {}),
           };
+        }
+        if (err?.code === 'forbidden_origin' || err?.code === 'invalid_argument' || err?.code === 'unexpected_redirect') {
+          throw err;
         }
         if (typeof err?.status === 'number' && [401, 403, 404, 409, 422].includes(err.status)) {
           throw makeVaultError(
@@ -1694,6 +1813,7 @@ export function createVaultHost(options = {}) {
           return {
             persisted: false,
             reason: (strictVolatile || Boolean(callerStrict)) ? 'strict_volatile' : 'stale_epoch',
+            serverIdentityVerified: true,
             compensatingDelete: true,
             serverCleared: delRes.serverCleared,
             ...(delRes.serverError ? { serverError: delRes.serverError } : {}),
@@ -1746,15 +1866,19 @@ export function createVaultHost(options = {}) {
               ['wrapped_bundle', record],
             ], idb);
           } catch (err) {
-            throw makeVaultError('persist_local_error', err?.message || 'IDB vault write failed', { cause: err });
+            throw makeVaultError('persist_local_error', err?.message || 'IDB vault write failed', {
+              cause: err,
+              serverIdentityVerified: true,
+            });
           }
-          return { persisted: true, session_id: sessionId };
+          return { persisted: true, session_id: sessionId, serverIdentityVerified: true };
         });
         if (idbRes.needsCompensatingDelete) {
           const delRes = await compensatingDeleteUnlockShare({ origin, headers });
           return {
             persisted: false,
             reason: idbRes.reason,
+            serverIdentityVerified: true,
             compensatingDelete: true,
             serverCleared: delRes.serverCleared,
             ...(delRes.serverError ? { serverError: delRes.serverError } : {}),
@@ -3655,6 +3779,7 @@ export function createVaultHost(options = {}) {
         let reloadPersisted = false;
         let reloadReason = null;
         let wrapMeta = null;
+        let serverIdentityVerified = false;
         const opPersistEpoch = persistEpoch;
         try {
           // Codex Additional High 1: Verify server unlock-share & persist BEFORE installing live
@@ -3671,17 +3796,48 @@ export function createVaultHost(options = {}) {
               wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
               reloadReason = wrapRes?.reason ?? null;
+              serverIdentityVerified = Boolean(wrapRes?.serverIdentityVerified);
             } catch (err) {
-              if (err?.code === 'share_auth_rejected' || err?.code === 'share_metadata_mismatch') {
+              if (
+                err?.code === 'share_auth_rejected'
+                || err?.code === 'share_metadata_mismatch'
+                || err?.code === 'forbidden_origin'
+                || err?.code === 'unexpected_redirect'
+              ) {
                 zeroizeCustody({ bumpEpoch: true, broadcastType: null });
                 await wipeIdbSerialized().catch(() => {});
                 throw err;
+              }
+              if (err?.serverIdentityVerified === true) {
+                serverIdentityVerified = true;
               }
               reloadPersisted = false;
               reloadReason = err?.code === 'persist_local_error' ? 'persist_local_error' : 'persist_failed';
             }
           } else if (strictVolatile || Boolean(args.strictVolatile)) {
             await wipeIdbSerialized().catch(() => {});
+          }
+
+          // M4: Verify server PK pinning via `/api/cloud-auth/status` even when `persistReload: false`,
+          // `strictVolatile` is active, or `/unlock-share` did not complete verification!
+          if (
+            !serverIdentityVerified
+            && shouldVerifyServerPkPin(args)
+            && entry.epoch === custodyEpoch
+            && (typeof entry.lockEpoch !== 'number' || entry.lockEpoch === lockEpoch)
+            && expectedLockEpoch === lockEpoch
+          ) {
+            try {
+              await verifyServerStatusMatchesMeta(meta, {
+                origin: args.origin,
+                headers: args.headers,
+              });
+              serverIdentityVerified = true;
+            } catch (err) {
+              zeroizeCustody({ bumpEpoch: true, broadcastType: null });
+              await wipeIdbSerialized().catch(() => {});
+              throw err;
+            }
           }
 
           if (
@@ -3783,6 +3939,7 @@ export function createVaultHost(options = {}) {
         let reloadPersisted = false;
         let reloadReason = null;
         let wrapMeta = null;
+        let serverIdentityVerified = false;
         const opPersistEpoch = persistEpoch;
         try {
           // H5: Discard unwrapped bundle if lock/logout/strict-toggle bumped epoch while KDF ran.
@@ -3804,17 +3961,42 @@ export function createVaultHost(options = {}) {
               wrapMeta = wrapRes;
               reloadPersisted = Boolean(wrapRes?.persisted);
               reloadReason = wrapRes?.reason ?? null;
+              serverIdentityVerified = Boolean(wrapRes?.serverIdentityVerified);
             } catch (err) {
-              if (err?.code === 'share_auth_rejected' || err?.code === 'share_metadata_mismatch') {
+              if (
+                err?.code === 'share_auth_rejected'
+                || err?.code === 'share_metadata_mismatch'
+                || err?.code === 'forbidden_origin'
+                || err?.code === 'unexpected_redirect'
+              ) {
                 zeroizeCustody({ bumpEpoch: true, broadcastType: null });
                 await wipeIdbSerialized().catch(() => {});
                 throw err;
+              }
+              if (err?.serverIdentityVerified === true) {
+                serverIdentityVerified = true;
               }
               reloadPersisted = false;
               reloadReason = err?.code === 'persist_local_error' ? 'persist_local_error' : 'persist_failed';
             }
           } else if (strictVolatile || Boolean(args.strictVolatile)) {
             await wipeIdbSerialized().catch(() => {});
+          }
+
+          // M4: Verify server PK pinning via `/api/cloud-auth/status` even when `persistReload: false`,
+          // `strictVolatile` is active, or `/unlock-share` did not complete verification!
+          if (!serverIdentityVerified && shouldVerifyServerPkPin(args) && opEpoch === custodyEpoch && opLockEpoch === lockEpoch) {
+            try {
+              await verifyServerStatusMatchesMeta(meta, {
+                origin: args.origin,
+                headers: args.headers,
+              });
+              serverIdentityVerified = true;
+            } catch (err) {
+              zeroizeCustody({ bumpEpoch: true, broadcastType: null });
+              await wipeIdbSerialized().catch(() => {});
+              throw err;
+            }
           }
 
           if (opEpoch !== custodyEpoch || opLockEpoch !== lockEpoch) {
@@ -3916,6 +4098,9 @@ export function createVaultHost(options = {}) {
             headers: args.headers,
           });
         } catch (err) {
+          if (err?.code === 'forbidden_origin' || err?.code === 'unexpected_redirect') {
+            throw err;
+          }
           if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
             await wipeIdbSerialized().catch(() => {});
             return { unlocked: false, workerAck: false, reason: 'session_or_share_invalid' };
@@ -3986,6 +4171,9 @@ export function createVaultHost(options = {}) {
             headers: args.headers,
           });
         } catch (err) {
+          if (err?.code === 'forbidden_origin' || err?.code === 'unexpected_redirect') {
+            throw err;
+          }
           if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
             await wipeIdbSerialized().catch(() => {});
             return { unlocked: false, workerAck: false, reason: 'session_or_share_invalid' };

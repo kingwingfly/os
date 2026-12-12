@@ -331,17 +331,36 @@ export function createCowfsStore(options = {}) {
     }
   }
 
+  const QUOTA_ESTIMATE_TTL_MS = 5000;
+  const QUOTA_ESTIMATE_MIN_HEADROOM_BYTES = 64 * 1024 * 1024;
+  const QUOTA_ESTIMATE_MAX_WRITTEN_BYTES = 1024 * 1024;
+  let cachedQuotaEstimate = null;
+  let cachedQuotaEstimateAt = 0;
+  let writtenSinceQuotaEstimate = 0;
+
   async function checkQuotaEstimate(neededBytes = 0) {
     if (storageApi && typeof storageApi.estimate === 'function') {
+      const now = Date.now();
+      const needed = Number.isFinite(neededBytes) && neededBytes > 0 ? neededBytes : 0;
+      if (
+        cachedQuotaEstimate !== null
+        && now - cachedQuotaEstimateAt < QUOTA_ESTIMATE_TTL_MS
+        && cachedQuotaEstimate.quota > 0
+        && writtenSinceQuotaEstimate + needed < QUOTA_ESTIMATE_MAX_WRITTEN_BYTES
+        && cachedQuotaEstimate.quota - (cachedQuotaEstimate.usage + writtenSinceQuotaEstimate + needed) > QUOTA_ESTIMATE_MIN_HEADROOM_BYTES
+      ) {
+        writtenSinceQuotaEstimate += needed;
+        return;
+      }
       try {
         const est = await storageApi.estimate();
-        if (
-          typeof est?.quota === 'number' &&
-          typeof est?.usage === 'number' &&
-          est.quota > 0 &&
-          est.usage + neededBytes > est.quota
-        ) {
-          throw errnoError('ENOSPC', 'browser storage quota exhausted');
+        if (typeof est?.quota === 'number' && typeof est?.usage === 'number') {
+          cachedQuotaEstimate = { usage: est.usage, quota: est.quota };
+          cachedQuotaEstimateAt = now;
+          writtenSinceQuotaEstimate = needed;
+          if (est.quota > 0 && est.usage + needed > est.quota) {
+            throw errnoError('ENOSPC', 'browser storage quota exhausted');
+          }
         }
       } catch (err) {
         if (err?.errno === 'ENOSPC') throw err;
@@ -1710,6 +1729,32 @@ export function createCowfsStore(options = {}) {
     };
   }
 
+  const PACK_HANDLE_CACHE_MAX = 32;
+  const packHandleCache = new Map();
+  function cachePackHandle(packId, handle) {
+    if (packHandleCache.has(packId)) {
+      packHandleCache.delete(packId);
+    } else if (packHandleCache.size >= PACK_HANDLE_CACHE_MAX) {
+      const oldest = packHandleCache.keys().next().value;
+      packHandleCache.delete(oldest);
+    }
+    packHandleCache.set(packId, handle);
+  }
+  async function getPackFileHandle(packId) {
+    const hit = packHandleCache.get(packId);
+    if (hit) {
+      packHandleCache.delete(packId);
+      packHandleCache.set(packId, hit);
+      return hit;
+    }
+    const dir = await getPacksDir();
+    const handle = await dir.getFileHandle(`${packId}.pack`, { create: false }).catch(err => {
+      throw mapDomError(err);
+    });
+    cachePackHandle(packId, handle);
+    return handle;
+  }
+
   async function readPackRange(packId, offset, len) {
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset < 0 || len < 0 || offset + len > PACK_MAX_BYTES) {
       throw errnoError('EIO', 'invalid pack range');
@@ -1718,14 +1763,19 @@ export function createCowfsStore(options = {}) {
       const override = await hooks.onReadPackRange(packId, offset, len);
       if (override !== undefined) return override;
     }
-    const dir = await getPacksDir();
-    const handle = await dir.getFileHandle(`${packId}.pack`, { create: false }).catch(err => {
-      throw mapDomError(err);
-    });
+    let handle = await getPackFileHandle(packId);
     // Lock-free cross-tab slice read (never contends with SyncAccessHandle once pack is closed).
-    const file = await handle.getFile().catch(err => {
-      throw mapDomError(err);
-    });
+    let file;
+    try {
+      file = await handle.getFile();
+    } catch (err) {
+      packHandleCache.delete(packId);
+      handle = await getPackFileHandle(packId);
+      file = await handle.getFile().catch(e => {
+        packHandleCache.delete(packId);
+        throw mapDomError(e);
+      });
+    }
     if (offset + len > file.size) {
       throw errnoError('EIO', `pack ${packId} truncated`);
     }
@@ -1761,6 +1811,7 @@ export function createCowfsStore(options = {}) {
   }
 
   async function deletePack(packId) {
+    packHandleCache.delete(packId);
     const dir = await getPacksDir();
     try {
       await dir.removeEntry(`${packId}.pack`);

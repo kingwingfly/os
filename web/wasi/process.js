@@ -2406,10 +2406,10 @@ const hostErrno = reply => { if (reply?.errno) throw new Errno(ERRNO[reply.errno
 
 function waitChild(pid, nohang, options = 0) {
   for (;;) {
-    const child = hostErrno(host('join', { pid, nohang: true, options }));
+    if (!nohang) pause(true);
+    const child = hostErrno(host('join', { pid, nohang: !!nohang, options }));
     if (!child.nothing || nohang) return child;
-    dispatchSignals(true);
-    sleepUntil(performance.now() + 50);
+    pause(true);
   }
 }
 
@@ -3111,7 +3111,7 @@ async function instantiate(module, type, snapshot, startSection = false, memoryB
   instance = await WebAssembly.instantiate(module, imports);
   memory = type ? env.memory : instance.exports.memory;
   if (!(memory instanceof WebAssembly.Memory)) throw new Error('the module exports no memory');
-  process.wasix = WebAssembly.Module.imports(module).some(entry => entry.module === 'wasix_32v1');
+  process.wasix = required.some(entry => entry.module === 'wasix_32v1');
   engine = snapshot ? Engine.child(instance, () => memory, snapshot) : new Engine(instance, () => memory);
   initializing = snapshot ? !!snapshot.initializing : !!instance.exports.__tw_initialize;
 }

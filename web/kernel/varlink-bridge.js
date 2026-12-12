@@ -66,7 +66,7 @@ function buildAggregatedGetInfoReply(baseInfo = null) {
 }
 
 function resolveIntrospectionSocketInterface(params, defaultSocketInterface = ORG_VARLINK_SERVICE_INTERFACE) {
-  const requested = isPlainObject(params) ? params.interface : null;
+  const requested = isPlainObject(params) && Object.hasOwn(params, 'interface') ? params.interface : null;
   if (typeof requested !== 'string' || !requested) {
     return {
       ok: false,
@@ -97,6 +97,8 @@ function resolveIntrospectionSocketInterface(params, defaultSocketInterface = OR
 
 // Mirror of `crates/varlink/src/authz.rs` target parameter mapping so the responder
 // forwards exact `target` alongside `parameters` to `POST /api/varlink/authorize`.
+// Note: `Boot.FactoryReset` and all `Sysext.*` / `Confext.*` methods use `host_target()` in
+// `crates/varlink/src/authz.rs` and MUST NOT appear here.
 const METHOD_TARGET_PARAMS = Object.freeze({
   'io.systemd.Manager.GetUnitStatus': 'unit',
   'io.systemd.Manager.StartUnit': 'unit',
@@ -105,14 +107,7 @@ const METHOD_TARGET_PARAMS = Object.freeze({
   'io.systemd.Manager.ReloadUnit': 'unit',
   'io.systemd.Boot.SoftRebootCheck': 'entry',
   'io.systemd.Boot.SoftRebootPrepare': 'entry',
-  'io.systemd.Boot.FactoryReset': 'volume',
   'io.systemd.SysUpdate.Update': 'entry',
-  'io.systemd.Sysext.Merge': 'extension',
-  'io.systemd.Sysext.Unmerge': 'extension',
-  'io.systemd.Sysext.Refresh': 'extension',
-  'io.systemd.Confext.Merge': 'extension',
-  'io.systemd.Confext.Unmerge': 'extension',
-  'io.systemd.Confext.Refresh': 'extension',
   'io.systemd.Home.Inspect': 'user',
   'io.systemd.Home.Activate': 'user',
   'io.systemd.Home.Deactivate': 'user',
@@ -333,7 +328,7 @@ export function decodeVarlinkFrame(frameInput) {
  */
 export function extractAndStripRemoteAuth(parameters) {
   if (parameters === undefined || parameters === null) {
-    return { auth: null, parameters: {} };
+    return { auth: null, parameters: Object.create(null) };
   }
   if (!isPlainObject(parameters)) {
     throw Object.assign(new Error('Varlink call parameters must be a JSON object.'), {
@@ -341,9 +336,15 @@ export function extractAndStripRemoteAuth(parameters) {
       parameter: 'parameters',
     });
   }
-  const stripped = {};
+  const stripped = Object.create(null);
   let rawAuth = null;
   for (const [key, val] of Object.entries(parameters)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw Object.assign(new Error(`Forbidden Varlink parameter key '${key}'.`), {
+        varlinkError: ERR_INVALID_PARAMETER,
+        parameter: key,
+      });
+    }
     if (key === REMOTE_AUTH_PARAM_KEY) {
       rawAuth = val;
     } else {
@@ -394,9 +395,11 @@ export function extractAndStripRemoteAuth(parameters) {
 }
 
 function extractTargetFromParams(qualifiedMethod, params, fallbackTarget = null) {
-  const paramKey = METHOD_TARGET_PARAMS[qualifiedMethod];
+  const paramKey = Object.hasOwn(METHOD_TARGET_PARAMS, qualifiedMethod)
+    ? METHOD_TARGET_PARAMS[qualifiedMethod]
+    : null;
   if (paramKey) {
-    if (isPlainObject(params) && typeof params[paramKey] === 'string' && params[paramKey]) {
+    if (isPlainObject(params) && Object.hasOwn(params, paramKey) && typeof params[paramKey] === 'string' && params[paramKey]) {
       return params[paramKey];
     }
     return null;
@@ -647,41 +650,44 @@ export class BrowserVarlinkTunnelInitiator {
     const responderId = options.responderId ?? `varlink-resp-${randomUuid()}`;
 
     let identity;
-    let seedCopy;
-    if (options.identitySeed) {
-      const rawSeed = toUint8Array(options.identitySeed, 'identitySeed');
-      seedCopy = rawSeed.slice();
-      const pub = pqcMod.wasm_identity_from_seed(rawSeed.slice());
-      identity = {
-        public_key: pub.public_key,
-        key_id: pub.key_id,
-        key_id_hex: pub.key_id_hex,
-      };
-    } else {
-      const generated = pqcMod.wasm_generate_identity_keypair();
-      seedCopy = generated.seed.slice();
-      generated.seed.fill(0);
-      identity = {
-        public_key: generated.public_key,
-        key_id: generated.key_id,
-        key_id_hex: generated.key_id_hex,
-      };
-    }
-
-    const prologue = pqcMod.wasm_build_prologue(
-      VARLINK_PROLOGUE_KIND,
-      channelId,
-      relayNonce,
-      initiatorId,
-      responderId,
-    );
-
-    const peerPublicKey = options.peerPublicKey ? toUint8Array(options.peerPublicKey, 'peerPublicKey') : null;
-    const peerKeyId = options.peerKeyId ? toUint8Array(options.peerKeyId, 'peerKeyId') : null;
-    const includeLocalPk = options.includeLocalPk !== false;
-
+    let seedCopy = null;
     let initiator;
     try {
+      if (options.identitySeed) {
+        const rawSeed = toUint8Array(options.identitySeed, 'identitySeed');
+        seedCopy = rawSeed.slice();
+        const pub = pqcMod.wasm_identity_from_seed(seedCopy);
+        identity = {
+          public_key: pub.public_key,
+          key_id: pub.key_id,
+          key_id_hex: pub.key_id_hex,
+        };
+      } else {
+        const generated = pqcMod.wasm_generate_identity_keypair();
+        try {
+          seedCopy = generated.seed.slice();
+        } finally {
+          generated.seed.fill(0);
+        }
+        identity = {
+          public_key: generated.public_key,
+          key_id: generated.key_id,
+          key_id_hex: generated.key_id_hex,
+        };
+      }
+
+      const prologue = pqcMod.wasm_build_prologue(
+        VARLINK_PROLOGUE_KIND,
+        channelId,
+        relayNonce,
+        initiatorId,
+        responderId,
+      );
+
+      const peerPublicKey = options.peerPublicKey ? toUint8Array(options.peerPublicKey, 'peerPublicKey') : null;
+      const peerKeyId = options.peerKeyId ? toUint8Array(options.peerKeyId, 'peerKeyId') : null;
+      const includeLocalPk = options.includeLocalPk !== false;
+
       initiator = new pqcMod.WasmTunnelInitiator(
         seedCopy,
         prologue,
@@ -692,7 +698,7 @@ export class BrowserVarlinkTunnelInitiator {
         null,
       );
     } finally {
-      seedCopy.fill(0);
+      if (seedCopy) seedCopy.fill(0);
     }
 
     return new BrowserVarlinkTunnelInitiator({
@@ -774,9 +780,13 @@ export class BrowserVarlinkTunnelInitiator {
       method: qualifiedMethod,
       parameters: wireParams,
     });
-    return piggybackClientFinished
-      ? this._session.seal_with_client_finished(frame)
-      : this._session.seal(frame);
+    try {
+      return piggybackClientFinished
+        ? this._session.seal_with_client_finished(frame)
+        : this._session.seal(frame);
+    } finally {
+      frame.fill(0);
+    }
   }
 
   /**
@@ -792,7 +802,12 @@ export class BrowserVarlinkTunnelInitiator {
     if (!opened || opened.kind !== 'data') {
       throw new Error(`Unexpected pqc-tunnel frame kind '${opened?.kind}' while awaiting Varlink response.`);
     }
-    return normalizeVarlinkResponseObject(decodeVarlinkFrame(opened.plaintext));
+    const pt = opened.plaintext;
+    try {
+      return normalizeVarlinkResponseObject(decodeVarlinkFrame(pt));
+    } finally {
+      if (pt instanceof Uint8Array) pt.fill(0);
+    }
   }
 
   close() {
@@ -867,43 +882,46 @@ export class BrowserVarlinkTunnelResponder {
     }
 
     let identity;
-    let seedCopy;
-    if (options.identitySeed) {
-      const rawSeed = toUint8Array(options.identitySeed, 'identitySeed');
-      seedCopy = rawSeed.slice();
-      const pub = pqcMod.wasm_identity_from_seed(rawSeed.slice());
-      identity = {
-        public_key: pub.public_key,
-        key_id: pub.key_id,
-        key_id_hex: pub.key_id_hex,
-      };
-    } else {
-      const generated = pqcMod.wasm_generate_identity_keypair();
-      seedCopy = generated.seed.slice();
-      generated.seed.fill(0);
-      identity = {
-        public_key: generated.public_key,
-        key_id: generated.key_id,
-        key_id_hex: generated.key_id_hex,
-      };
-    }
-
-    const prologue = pqcMod.wasm_build_prologue(
-      VARLINK_PROLOGUE_KIND,
-      channelId,
-      relayNonce,
-      initiatorId,
-      responderId,
-    );
-
-    const peerPublicKey = options.peerPublicKey ? toUint8Array(options.peerPublicKey, 'peerPublicKey') : null;
-    const peerKeyId = options.peerKeyId ? toUint8Array(options.peerKeyId, 'peerKeyId') : null;
-    const includeLocalPk = options.includeLocalPk !== false;
-    const nonceCache = options.nonceCache ?? getSharedNonceCache(pqcMod);
-    const clientHello = toUint8Array(clientHelloBytes, 'clientHello');
-
+    let seedCopy = null;
     let responder;
     try {
+      if (options.identitySeed) {
+        const rawSeed = toUint8Array(options.identitySeed, 'identitySeed');
+        seedCopy = rawSeed.slice();
+        const pub = pqcMod.wasm_identity_from_seed(seedCopy);
+        identity = {
+          public_key: pub.public_key,
+          key_id: pub.key_id,
+          key_id_hex: pub.key_id_hex,
+        };
+      } else {
+        const generated = pqcMod.wasm_generate_identity_keypair();
+        try {
+          seedCopy = generated.seed.slice();
+        } finally {
+          generated.seed.fill(0);
+        }
+        identity = {
+          public_key: generated.public_key,
+          key_id: generated.key_id,
+          key_id_hex: generated.key_id_hex,
+        };
+      }
+
+      const prologue = pqcMod.wasm_build_prologue(
+        VARLINK_PROLOGUE_KIND,
+        channelId,
+        relayNonce,
+        initiatorId,
+        responderId,
+      );
+
+      const peerPublicKey = options.peerPublicKey ? toUint8Array(options.peerPublicKey, 'peerPublicKey') : null;
+      const peerKeyId = options.peerKeyId ? toUint8Array(options.peerKeyId, 'peerKeyId') : null;
+      const includeLocalPk = options.includeLocalPk !== false;
+      const nonceCache = options.nonceCache ?? getSharedNonceCache(pqcMod);
+      const clientHello = toUint8Array(clientHelloBytes, 'clientHello');
+
       responder = pqcMod.WasmTunnelResponder.accept_with_cache(
         seedCopy,
         prologue,
@@ -916,7 +934,7 @@ export class BrowserVarlinkTunnelResponder {
         nonceCache,
       );
     } finally {
-      seedCopy.fill(0);
+      if (seedCopy) seedCopy.fill(0);
     }
 
     return new BrowserVarlinkTunnelResponder({
@@ -1019,12 +1037,16 @@ export class BrowserVarlinkTunnelResponder {
 
     const sealVarlinkResponse = (responseObj, meta = {}) => {
       const frame = encodeVarlinkFrame(responseObj);
-      const ciphertext = this._session.seal(frame);
-      return {
-        ciphertext,
-        response: normalizeVarlinkResponseObject(responseObj),
-        ...meta,
-      };
+      try {
+        const ciphertext = this._session.seal(frame);
+        return {
+          ciphertext,
+          response: normalizeVarlinkResponseObject(responseObj),
+          ...meta,
+        };
+      } finally {
+        frame.fill(0);
+      }
     };
 
     let callObj;
@@ -1035,6 +1057,8 @@ export class BrowserVarlinkTunnelResponder {
         error: ERR_INVALID_PARAMETER,
         parameters: { parameter: 'frame', reason: String(err?.message || err) },
       }, { allowed: false, authz: null });
+    } finally {
+      if (plaintext instanceof Uint8Array) plaintext.fill(0);
     }
 
     let resolved;
@@ -1290,13 +1314,16 @@ export async function callRemotePqcTunnel(options = {}) {
   const responderId = `browser-varlink-host-${hostId || 'unconfigured'}`;
 
   // Pre-generate responder identity so the initiator pins responder's exact ML-DSA-87 PK.
-  const responderIdentity = pqcMod.wasm_generate_identity_keypair();
-  const responderSeed = responderIdentity.seed.slice();
-  responderIdentity.seed.fill(0);
-
+  let responderSeed = null;
   let initiator = null;
   let responder = null;
   try {
+    const responderIdentity = pqcMod.wasm_generate_identity_keypair();
+    try {
+      responderSeed = responderIdentity.seed.slice();
+    } finally {
+      responderIdentity.seed.fill(0);
+    }
     initiator = await BrowserVarlinkTunnelInitiator.create({
       pqcMod,
       channelId,
@@ -1397,7 +1424,7 @@ export async function callRemotePqcTunnel(options = {}) {
       tunnel: tunnelMeta,
     };
   } finally {
-    responderSeed.fill(0);
+    if (responderSeed) responderSeed.fill(0);
     try { initiator?.close(); } catch {}
     try { responder?.close(); } catch {}
   }
