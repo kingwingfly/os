@@ -69,11 +69,11 @@ Commands:
   encrypt [--unit=UNIT] [--name=NAME] [--not-after=UNIX_S] [--scope=host|org|custom]
           [--with-key=host|tpm2|auto] [--key=FILE] [--key-dir=DIR] [--now=UNIX_S] [IN|-] [OUT|-]
       Seal plaintext into an OSCR v1 (host) or OSTC1 (tpm2) .cred blob.
-  decrypt [--unit=UNIT] [--name=NAME] [--with-key=host|tpm2|auto] [--key=FILE] [--key-dir=DIR]
-          [--timestamp=UNIX_S|--now=UNIX_S] [IN|-] [OUT|-]
+  decrypt [--unit=UNIT] [--name=NAME] [--require-unit-binding] [--with-key=host|tpm2|auto]
+          [--key=FILE] [--key-dir=DIR] [--timestamp=UNIX_S|--now=UNIX_S] [IN|-] [OUT|-]
       Verify bindings/expiry/AEAD (or TPM2 PCR policy) and unseal a .cred blob.
-  cat [--unit=UNIT] [--name=NAME] [--with-key=host|tpm2|auto] [--key=FILE] [--key-dir=DIR]
-      [--timestamp=UNIX_S|--now=UNIX_S] <NAME|PATH>
+  cat [--unit=UNIT] [--name=NAME] [--require-unit-binding] [--with-key=host|tpm2|auto]
+      [--key=FILE] [--key-dir=DIR] [--timestamp=UNIX_S|--now=UNIX_S] <NAME|PATH>
       Print a decrypted runtime credential or verify and unseal an encrypted .cred file.
   list [--unit=UNIT] [--extra-dir=DIR] [--encrypted-dir=DIR] [--runtime-dir=DIR]
        [--now=UNIX_S] [--json]
@@ -716,14 +716,46 @@ fn seal_tpm2_cred_blob(
     Ok(out)
 }
 
+fn check_tpm2_unit_binding(
+    actual_unit: Option<&str>,
+    expected_unit: Option<&str>,
+    require_unit_binding: bool,
+) -> Result<(), String> {
+    match (actual_unit, expected_unit) {
+        (Some(actual), Some(want)) if actual == want => Ok(()),
+        (Some(actual), Some(want)) => Err(format!(
+            "unit binding mismatch: credential is bound to '{actual}', expected '{want}'"
+        )),
+        (Some(actual), None) => Err(format!(
+            "unit binding mismatch: credential is bound to '{actual}', but no --unit was specified"
+        )),
+        (None, Some(want)) if require_unit_binding => Err(format!(
+            "unit binding mismatch: credential is unbound (host-wide), expected '{want}'"
+        )),
+        (None, None) if require_unit_binding => Err(
+            "unit binding mismatch: credential is unbound (host-wide), but --require-unit-binding was specified"
+                .to_owned(),
+        ),
+        (None, _) => Ok(()),
+    }
+}
+
 fn unseal_tpm2_cred_blob(
     tpm: &mut dyn TpmCtlBackend,
     blob: &[u8],
     expected_unit: Option<&str>,
     expected_name: Option<&str>,
+    require_unit_binding: bool,
     now_unix_s: u64,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let env = parse_tpm2_cred_envelope(blob)?;
+    // Pre-check envelope unit binding before invoking TPM2 unseal (fail-fast; inner payload
+    // is re-verified after unseal to catch any tampered envelope metadata).
+    check_tpm2_unit_binding(
+        env.unit_name.as_deref(),
+        expected_unit,
+        require_unit_binding,
+    )?;
     let req = TpmUnsealReq {
         blob_b64: env.blob_b64.clone(),
         pcrs: env.pcrs.clone(),
@@ -744,18 +776,13 @@ fn unseal_tpm2_cred_blob(
         inner.plaintext_b64.zeroize();
         return Err("TPM2 credential envelope metadata mismatch (tampered envelope)".to_owned());
     }
-    if let Some(actual) = inner.unit_name.as_deref()
-        && expected_unit != Some(actual)
-    {
+    if let Err(err) = check_tpm2_unit_binding(
+        inner.unit_name.as_deref(),
+        expected_unit,
+        require_unit_binding,
+    ) {
         inner.plaintext_b64.zeroize();
-        return Err(match expected_unit {
-            Some(want) => format!(
-                "unit binding mismatch: credential is bound to '{actual}', expected '{want}'"
-            ),
-            None => format!(
-                "unit binding mismatch: credential is bound to '{actual}', but no --unit was specified"
-            ),
-        });
+        return Err(err);
     }
     if let (Some(want), Some(actual)) = (expected_name, inner.cred_name.as_deref())
         && want != actual
@@ -1464,6 +1491,7 @@ fn unseal_blob_with_options(
     blob: &[u8],
     unit: Option<&str>,
     name: Option<&str>,
+    require_unit_binding: bool,
     key_file: Option<&Path>,
     key_dir: Option<&Path>,
     now_unix_s: u64,
@@ -1474,7 +1502,7 @@ fn unseal_blob_with_options(
         if with_key == WithKeyMode::Host {
             return Err("TPM2-sealed OSTC1 credential requires --with-key=tpm2 or auto".to_owned());
         }
-        return unseal_tpm2_cred_blob(tpm, blob, unit, name, now_unix_s);
+        return unseal_tpm2_cred_blob(tpm, blob, unit, name, require_unit_binding, now_unix_s);
     }
     let meta = inspect_cred_v1(blob).map_err(|e| e.to_string())?;
     let kp = load_host_keypair_for_id_with_tpm(
@@ -1486,7 +1514,7 @@ fn unseal_blob_with_options(
     )?;
     let policy = CredUnsealPolicy {
         expected_unit: unit,
-        require_unit_binding: false,
+        require_unit_binding,
         expected_name: name,
         require_cred_name: false,
         now_unix_s,
@@ -1501,6 +1529,7 @@ fn run_decrypt(
 ) -> (Option<Vec<u8>>, Option<String>, i32) {
     let mut unit: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut require_unit_binding = false;
     let mut with_key = WithKeyMode::Auto;
     let mut key_file: Option<PathBuf> = None;
     let mut key_dir: Option<PathBuf> = None;
@@ -1531,6 +1560,16 @@ fn run_decrypt(
                 Ok(v) => name = Some(v),
                 Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
             },
+            "--require-unit-binding" => {
+                if inline.is_some() {
+                    return (
+                        None,
+                        Some("systemd-creds decrypt: --require-unit-binding takes no value".to_owned()),
+                        2,
+                    );
+                }
+                require_unit_binding = true;
+            }
             "--key" => match take_opt_val(args, &mut i, inline, flag) {
                 Ok(v) => key_file = Some(PathBuf::from(v)),
                 Err(e) => return (None, Some(format!("systemd-creds decrypt: {e}")), 2),
@@ -1593,6 +1632,7 @@ fn run_decrypt(
         &blob,
         unit.as_deref(),
         name.as_deref(),
+        require_unit_binding,
         key_file.as_deref(),
         key_dir.as_deref(),
         now_unix_s,
@@ -1632,6 +1672,7 @@ fn run_cat(
 ) -> (Option<Vec<u8>>, Option<String>, i32) {
     let mut unit: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut require_unit_binding = false;
     let mut with_key = WithKeyMode::Auto;
     let mut key_file: Option<PathBuf> = None;
     let mut key_dir: Option<PathBuf> = None;
@@ -1665,6 +1706,16 @@ fn run_cat(
                 Ok(v) => name = Some(v),
                 Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
             },
+            "--require-unit-binding" => {
+                if inline.is_some() {
+                    return (
+                        None,
+                        Some("systemd-creds cat: --require-unit-binding takes no value".to_owned()),
+                        2,
+                    );
+                }
+                require_unit_binding = true;
+            }
             "--key" => match take_opt_val(args, &mut i, inline, flag) {
                 Ok(v) => key_file = Some(PathBuf::from(v)),
                 Err(e) => return (None, Some(format!("systemd-creds cat: {e}")), 2),
@@ -1730,6 +1781,7 @@ fn run_cat(
             &blob,
             unit.as_deref(),
             name.as_deref(),
+            require_unit_binding,
             key_file.as_deref(),
             key_dir.as_deref(),
             now_unix_s,
@@ -1796,6 +1848,7 @@ fn run_cat(
                 &blob,
                 unit.as_deref(),
                 eff_name,
+                require_unit_binding,
                 key_file.as_deref(),
                 key_dir.as_deref(),
                 now_unix_s,
@@ -2825,6 +2878,290 @@ mod tests {
         );
         assert_eq!((uerr, ucode), (None, 0));
         assert_eq!(uout.unwrap(), b"unbound-secret");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn require_unit_binding_rejects_unbound_oscr_v1_and_tpm2_ostc1_credentials() {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+
+        let root = temp_dir("require-unit-binding-h7");
+        let key_dir = root.join("credstore");
+        let unbound_oscr = root.join("unbound-host.cred");
+        let bound_oscr = root.join("bound-host.cred");
+        let unbound_tpm2 = root.join("unbound-tpm2.cred");
+        let bound_tpm2 = root.join("bound-tpm2.cred");
+        let mut hw = MockTpmCtlBackend::hardware_sha384();
+
+        // 1. Setup host keypair + seal unbound & unit-bound OSCR v1 credentials.
+        let (_, setup_err, setup_code) = run_with_stdin_and_tpm(
+            &s(&["setup", "--key-dir", key_dir.to_str().unwrap()]),
+            None,
+            &mut hw,
+        );
+        assert_eq!((setup_err, setup_code), (None, 0));
+
+        let (_, err, code) = run_with_stdin_and_tpm(
+            &s(&[
+                "encrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--now=1700000100",
+                "-",
+                unbound_oscr.to_str().unwrap(),
+            ]),
+            Some(b"unbound-oscr-host-secret"),
+            &mut hw,
+        );
+        assert_eq!((err, code), (None, 0));
+
+        let (_, err, code) = run_with_stdin_and_tpm(
+            &s(&[
+                "encrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=foo.service",
+                "--now=1700000100",
+                "-",
+                bound_oscr.to_str().unwrap(),
+            ]),
+            Some(b"bound-oscr-foo-secret"),
+            &mut hw,
+        );
+        assert_eq!((err, code), (None, 0));
+
+        // 2. Seal unbound & unit-bound TPM2 OSTC1 credentials.
+        let (_, err, code) = run_with_stdin_and_tpm(
+            &s(&[
+                "encrypt",
+                "--with-key=tpm2",
+                "--now=1700000100",
+                "-",
+                unbound_tpm2.to_str().unwrap(),
+            ]),
+            Some(b"unbound-tpm2-host-secret"),
+            &mut hw,
+        );
+        assert_eq!((err, code), (None, 0));
+
+        let (_, err, code) = run_with_stdin_and_tpm(
+            &s(&[
+                "encrypt",
+                "--with-key=tpm2",
+                "--unit=foo.service",
+                "--now=1700000100",
+                "-",
+                bound_tpm2.to_str().unwrap(),
+            ]),
+            Some(b"bound-tpm2-foo-secret"),
+            &mut hw,
+        );
+        assert_eq!((err, code), (None, 0));
+
+        // 3. Unbound OSCR v1 MUST fail closed with `--require-unit-binding` (both decrypt & cat).
+        let (out, err, code) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=foo.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                unbound_oscr.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_none());
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("unit binding mismatch")),
+            "unbound OSCR v1 must fail closed under --require-unit-binding, got: {err:?}"
+        );
+
+        let (out_cat, err_cat, code_cat) = run_with_stdin_and_tpm(
+            &s(&[
+                "cat",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=foo.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                unbound_oscr.to_str().unwrap(),
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_cat, 1);
+        assert!(out_cat.is_none());
+        assert!(
+            err_cat
+                .as_deref()
+                .is_some_and(|e| e.contains("unit binding mismatch")),
+            "cat on unbound OSCR v1 must fail closed under --require-unit-binding, got: {err_cat:?}"
+        );
+
+        // Standalone `--require-unit-binding` without `--unit` also fails closed on unbound blobs.
+        let (out_no_u, err_no_u, code_no_u) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                unbound_oscr.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_no_u, 1);
+        assert!(out_no_u.is_none());
+        assert!(
+            err_no_u
+                .as_deref()
+                .is_some_and(|e| e.contains("unit binding mismatch"))
+        );
+
+        // Inline value on boolean flag is rejected cleanly (exit 2).
+        let (_, bad_flag_err, bad_flag_code) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--require-unit-binding=true",
+                unbound_oscr.to_str().unwrap(),
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(bad_flag_code, 2);
+        assert!(
+            bad_flag_err
+                .as_deref()
+                .is_some_and(|e| e.contains("takes no value"))
+        );
+
+        // 4. Unbound TPM2 OSTC1 MUST fail closed with `--require-unit-binding`!
+        let (out_t, err_t, code_t) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=foo.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                unbound_tpm2.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(code_t, 1);
+        assert!(out_t.is_none());
+        assert!(
+            err_t
+                .as_deref()
+                .is_some_and(|e| e.contains("unit binding mismatch")),
+            "unbound TPM2 OSTC1 must fail closed under --require-unit-binding, got: {err_t:?}"
+        );
+
+        // 5. Tampering an unbound OSTC1 envelope to claim `unit_name = "foo.service"` MUST fail closed!
+        let raw_unbound_tpm2 = fs::read(&unbound_tpm2).unwrap();
+        let mut tampered_env: serde_json::Value =
+            serde_json::from_slice(&raw_unbound_tpm2[TPM2_CRED_MAGIC.len()..]).unwrap();
+        tampered_env["unit_name"] = serde_json::Value::String("foo.service".to_owned());
+        let mut tampered_blob = Vec::from(TPM2_CRED_MAGIC.as_slice());
+        tampered_blob.extend_from_slice(&serde_json::to_vec(&tampered_env).unwrap());
+        let (out_tamp, err_tamp, code_tamp) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=foo.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                "-",
+                "-",
+            ]),
+            Some(&tampered_blob),
+            &mut hw,
+        );
+        assert_eq!(code_tamp, 1);
+        assert!(out_tamp.is_none());
+        assert!(
+            err_tamp
+                .as_deref()
+                .is_some_and(|e| e.contains("tampered envelope") || e.contains("unit binding")),
+            "tampered OSTC1 envelope claiming fake unit must fail closed, got: {err_tamp:?}"
+        );
+
+        // 6. Unit-bound OSCR v1 and TPM2 OSTC1 succeed with matching `--unit` + `--require-unit-binding`,
+        //    and fail closed on mismatched `--unit`.
+        let (ok_oscr, err_ok_oscr, code_ok_oscr) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=foo.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                bound_oscr.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!((err_ok_oscr, code_ok_oscr), (None, 0));
+        assert_eq!(ok_oscr.unwrap(), b"bound-oscr-foo-secret");
+
+        let (ok_tpm2, err_ok_tpm2, code_ok_tpm2) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=foo.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                bound_tpm2.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!((err_ok_tpm2, code_ok_tpm2), (None, 0));
+        assert_eq!(ok_tpm2.unwrap(), b"bound-tpm2-foo-secret");
+
+        let (_, bad_u_oscr, bad_u_oscr_code) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--key-dir",
+                key_dir.to_str().unwrap(),
+                "--unit=bar.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                bound_oscr.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(bad_u_oscr_code, 1);
+        assert!(bad_u_oscr.unwrap().contains("unit binding mismatch"));
+
+        let (_, bad_u_tpm2, bad_u_tpm2_code) = run_with_stdin_and_tpm(
+            &s(&[
+                "decrypt",
+                "--with-key=tpm2",
+                "--unit=bar.service",
+                "--require-unit-binding",
+                "--timestamp=1700000500",
+                bound_tpm2.to_str().unwrap(),
+                "-",
+            ]),
+            None,
+            &mut hw,
+        );
+        assert_eq!(bad_u_tpm2_code, 1);
+        assert!(bad_u_tpm2.unwrap().contains("unit binding mismatch"));
 
         let _ = fs::remove_dir_all(&root);
     }

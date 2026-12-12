@@ -9,6 +9,7 @@ mod gui_apps;
 mod hostfs_mounts;
 mod services_net;
 mod suites;
+mod sysmon;
 
 use crate::cdp::{self, Browser, BrowserConfig, CdpError, server::StaticServer};
 pub use common::SuiteContext;
@@ -36,6 +37,7 @@ fn all_suites() -> Vec<suites::Suite> {
     all.extend(gui_apps::suites());
     all.extend(hostfs_mounts::suites());
     all.extend(services_net::suites());
+    all.extend(sysmon::suites());
     all
 }
 
@@ -323,11 +325,12 @@ mod tests {
     #[test]
     fn registered_suites_are_complete_and_uniquely_named() {
         let all = all_suites();
-        assert_eq!(all.len(), 34);
+        assert_eq!(all.len(), 35);
         let names: HashSet<&str> = all.iter().map(|s| s.name).collect();
         assert_eq!(names.len(), all.len(), "duplicate suite name registered");
         assert!(names.contains("phase4-amutable-immutable-and-homed"));
         assert!(names.contains("phase5-amutable-resilience-and-updates"));
         assert!(names.contains("phase6-varlink-and-tpm2-boundary"));
+        assert!(names.contains("gui-sysmon"));
     }
 }
