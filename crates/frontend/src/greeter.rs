@@ -230,6 +230,9 @@ pub fn Greeter(
                     aria-modal="true"
                     data-role="greeter"
                     aria-labelledby="greeter-title"
+                    on:keydown=move |e: web_sys::KeyboardEvent| {
+                        crate::trap_tab_focus(&e, ".greeter-lock-card");
+                    }
                 >
                     <Show
                         when=move || switch_mode.get()
@@ -311,7 +314,24 @@ pub fn Greeter(
                         }
                     >
                         <h1 id="greeter-title" class="greeter-lock-user">"Switch Local Account"</h1>
-                        <div class="greeter-account-list" role="radiogroup" aria-label="Local accounts">
+                        <div
+                            class="greeter-account-list"
+                            role="radiogroup"
+                            aria-label="Local accounts"
+                            on:keydown=move |e: web_sys::KeyboardEvent| {
+                                let list = accounts.get_untracked();
+                                let cur = selected_account.get_untracked();
+                                let idx = list.iter().position(|a| a.username == cur);
+                                if let Some(next_idx) = crate::next_cycle_index(&e.key(), idx, list.len()) {
+                                    e.prevent_default();
+                                    let next_acc = list[next_idx].username.clone();
+                                    error.set(String::new());
+                                    password.set(String::new());
+                                    selected_account.set(next_acc);
+                                    crate::focus_selector_async(".greeter-account-list [role=\"radio\"][aria-checked=\"true\"]");
+                                }
+                            }
+                        >
                             {move || {
                                 let cur_name = username.get();
                                 let sel_name = selected_account.get();
@@ -341,6 +361,7 @@ pub fn Greeter(
                                             class="greeter-account-item"
                                             class:selected=is_selected
                                             aria-checked=is_selected.to_string()
+                                            tabindex=if is_selected { "0" } else { "-1" }
                                             on:click=move |_| {
                                                 error.set(String::new());
                                                 password.set(String::new());

@@ -298,12 +298,136 @@ fn toggle_desktop_fullscreen() {
     }
 }
 
+pub(crate) fn next_cycle_index(key: &str, current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match key {
+        "ArrowDown" | "ArrowRight" => Some(current.map(|i| (i + 1) % len).unwrap_or(0)),
+        "ArrowUp" | "ArrowLeft" => Some(current.map(|i| (i + len - 1) % len).unwrap_or(len - 1)),
+        "Home" => Some(0),
+        "End" => Some(len - 1),
+        _ => None,
+    }
+}
+
+pub(crate) fn focus_selector_now(selector: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(selector).ok().flatten())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+pub(crate) fn focus_selector_async(selector: &'static str) {
+    if let Some(win) = web_sys::window() {
+        let cb = Closure::once(move || {
+            focus_selector_now(selector);
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            0,
+        );
+        cb.forget();
+    }
+}
+
+fn collect_visible_elements(selector: &str) -> Vec<web_sys::HtmlElement> {
+    let Some(list) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector_all(selector).ok())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..list.length() {
+        if let Some(node) = list.item(i)
+            && let Ok(el) = node.dyn_into::<web_sys::HtmlElement>()
+        {
+            let rect = el.get_bounding_client_rect();
+            if rect.width() > 0.0 || rect.height() > 0.0 {
+                out.push(el);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn trap_tab_focus(e: &web_sys::KeyboardEvent, container_selector: &str) {
+    if e.key() != "Tab" {
+        return;
+    }
+    let selector = format!(
+        "{container_selector} button:not([disabled]), {container_selector} input:not([disabled]), {container_selector} select:not([disabled]), {container_selector} a[href], {container_selector} [tabindex]:not([tabindex=\"-1\"])"
+    );
+    let items = collect_visible_elements(&selector);
+    if items.is_empty() {
+        return;
+    }
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let idx = active.and_then(|act| {
+        let act_node: &web_sys::Node = act.as_ref();
+        items.iter().position(|el| el.is_same_node(Some(act_node)))
+    });
+    if e.shift_key() {
+        if idx.is_none() || idx == Some(0) {
+            e.prevent_default();
+            if let Some(last) = items.last() {
+                let _ = last.focus();
+            }
+        }
+    } else if idx.is_none() || idx == Some(items.len() - 1) {
+        e.prevent_default();
+        if let Some(first) = items.first() {
+            let _ = first.focus();
+        }
+    }
+}
+
+fn traverse_selector_items(e: &web_sys::KeyboardEvent, item_selector: &str) -> bool {
+    let key = e.key();
+    if !matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End") {
+        return false;
+    }
+    let items = collect_visible_elements(item_selector);
+    if items.is_empty() {
+        return false;
+    }
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let idx = active.and_then(|act| {
+        let act_node: &web_sys::Node = act.as_ref();
+        items.iter().position(|el| el.is_same_node(Some(act_node)))
+    });
+    let Some(next) = next_cycle_index(&key, idx, items.len()) else {
+        return false;
+    };
+    e.prevent_default();
+    let _ = items[next].focus();
+    true
+}
+
+fn set_selector_inert(selector: &str, inert: bool) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(selector).ok().flatten())
+    {
+        let _ = js_sys::Reflect::set(&el, &JsValue::from_str("inert"), &JsValue::from_bool(inert));
+    }
+}
+
 fn dock_svg(id: &str) -> impl IntoView + use<> {
     let cls = match id {
         "terminal" => "dock-tile dock-tile-terminal",
         "files" => "dock-tile dock-tile-files",
         "mounts" => "dock-tile dock-tile-mounts",
         "settings" => "dock-tile dock-tile-settings",
+        "sysmon" => "dock-tile dock-tile-sysmon",
         "preview" => "dock-tile dock-tile-preview",
         "present" => "dock-tile dock-tile-present",
         "editor" => "dock-tile dock-tile-editor",
@@ -335,6 +459,11 @@ fn dock_svg(id: &str) -> impl IntoView + use<> {
             <svg class="dock-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="3.2"/>
                 <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+            </svg>
+        }.into_any(),
+        "sysmon" => view! {
+            <svg class="dock-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 12 7 12 10 5 14 19 17 12 21 12"/>
             </svg>
         }.into_any(),
         "editor" => view! {
@@ -725,6 +854,7 @@ fn App() -> impl IntoView {
                 "files" => "Files".to_owned(),
                 "mounts" => "Mounts".to_owned(),
                 "settings" => "Settings".to_owned(),
+                "sysmon" => "System Monitor".to_owned(),
                 "editor" => "Editor".to_owned(),
                 "preview" => "Preview".to_owned(),
                 "present" => "Present".to_owned(),
@@ -736,6 +866,38 @@ fn App() -> impl IntoView {
                 .with(|s| s.focused_title.clone().unwrap_or_else(|| "Desktop".into()))
         }
     };
+
+    // Focus first Applications menuitem when launcher opens.
+    let prev_launcher_open = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let prev = prev_launcher_open.clone();
+        Effect::new(move |_| {
+            let open = desktop.shell_state.with(|s| s.launcher_open);
+            let was_open = prev.replace(open);
+            if open && !was_open {
+                focus_selector_async(".launcher [role=\"menuitem\"]:not([disabled])");
+            }
+        });
+    }
+
+    // Isolate background desktop controls with `inert` and move focus when powered off.
+    let poweroff_inert = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let applied = poweroff_inert.clone();
+        Effect::new(move |_| {
+            if desktop.powered_off.get() {
+                set_selector_inert(".topbar", true);
+                set_selector_inert(".dock", true);
+                set_selector_inert(".desktop-area", true);
+                applied.set(true);
+                focus_selector_async("[data-power-on-btn=\"1\"]");
+            } else if applied.replace(false) {
+                set_selector_inert(".topbar", false);
+                set_selector_inert(".dock", false);
+                set_selector_inert(".desktop-area", false);
+            }
+        });
+    }
 
     view! {
         <main
@@ -749,7 +911,19 @@ fn App() -> impl IntoView {
                         class="topbar-menu-wrap"
                         on:keydown=move |e: web_sys::KeyboardEvent| {
                             if e.key() == "Escape" {
-                                sys_menu_open.set(false);
+                                if sys_menu_open.get_untracked() {
+                                    e.prevent_default();
+                                    sys_menu_open.set(false);
+                                    focus_selector_now(".wordmark-btn");
+                                }
+                            } else if sys_menu_open.get_untracked() {
+                                traverse_selector_items(&e, ".sys-menu-popover [role=\"menuitem\"]:not([disabled])");
+                            } else if e.key() == "ArrowDown" {
+                                e.prevent_default();
+                                nc_open.set(false);
+                                cc_open.set(false);
+                                sys_menu_open.set(true);
+                                focus_selector_async(".sys-menu-popover [role=\"menuitem\"]:not([disabled])");
                             }
                         }
                         on:focusout=move |e: web_sys::FocusEvent| {
@@ -775,6 +949,9 @@ fn App() -> impl IntoView {
                                 nc_open.set(false);
                                 cc_open.set(false);
                                 sys_menu_open.set(next);
+                                if next {
+                                    focus_selector_async(".sys-menu-popover [role=\"menuitem\"]:not([disabled])");
+                                }
                             }
                         >
                             <span class="signal"></span>
@@ -889,8 +1066,10 @@ fn App() -> impl IntoView {
                     <div
                         class="topbar-menu-wrap"
                         on:keydown=move |e: web_sys::KeyboardEvent| {
-                            if e.key() == "Escape" {
+                            if e.key() == "Escape" && nc_open.get_untracked() {
+                                e.prevent_default();
                                 nc_open.set(false);
+                                focus_selector_now(".topbar-clock-btn");
                             }
                         }
                         on:focusout=move |e: web_sys::FocusEvent| {
@@ -918,6 +1097,7 @@ fn App() -> impl IntoView {
                                 nc_open.set(next);
                                 if next {
                                     unread_notifs.set(0);
+                                    focus_selector_async(".nc-popover button:not([disabled]), .nc-popover");
                                 }
                             }
                         >
@@ -998,7 +1178,13 @@ fn App() -> impl IntoView {
                         class="topbar-menu-wrap"
                         on:keydown=move |e: web_sys::KeyboardEvent| {
                             if e.key() == "Escape" {
-                                cc_open.set(false);
+                                if cc_open.get_untracked() {
+                                    e.prevent_default();
+                                    cc_open.set(false);
+                                    focus_selector_now(".topbar-qs-btn");
+                                }
+                            } else if cc_open.get_untracked() {
+                                traverse_selector_items(&e, ".cc-popover button:not([disabled])");
                             }
                         }
                         on:focusout=move |e: web_sys::FocusEvent| {
@@ -1024,6 +1210,9 @@ fn App() -> impl IntoView {
                                 sys_menu_open.set(false);
                                 nc_open.set(false);
                                 cc_open.set(next);
+                                if next {
+                                    focus_selector_async(".cc-popover button:not([disabled])");
+                                }
                             }
                         >
                             <span class="topbar-theme-glyph" aria-hidden="true">
@@ -1205,7 +1394,16 @@ fn App() -> impl IntoView {
             </Show>
 
             <Show when=move || desktop.powered_off.get()>
-                <section class="system-poweroff-overlay" role="dialog" aria-modal="true" aria-label="System powered off" data-poweroff-overlay="1">
+                <section
+                    class="system-poweroff-overlay"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="System powered off"
+                    data-poweroff-overlay="1"
+                    on:keydown=move |e: web_sys::KeyboardEvent| {
+                        trap_tab_focus(&e, ".system-poweroff-overlay");
+                    }
+                >
                     <div class="system-poweroff-card">
                         <span class="signal" aria-hidden="true"></span>
                         <h2>"System powered off"</h2>
@@ -1277,7 +1475,16 @@ fn App() -> impl IntoView {
             >
               <div class="dock-launcher-group"
                 on:keydown=move |event: web_sys::KeyboardEvent| {
-                    if event.key() == "Escape" { desktop.close_launcher(); }
+                    let is_open = desktop.shell_state.with_untracked(|s| s.launcher_open);
+                    if event.key() == "Escape" {
+                        if is_open {
+                            event.prevent_default();
+                            desktop.close_launcher();
+                            focus_selector_now(".dock-launcher");
+                        }
+                    } else if is_open {
+                        traverse_selector_items(&event, ".launcher [role=\"menuitem\"]:not([disabled])");
+                    }
                 }
                 on:focusout=move |event: web_sys::FocusEvent| {
                     let inside = event.current_target().and_then(|node| node.dyn_into::<web_sys::Node>().ok())
@@ -1331,6 +1538,7 @@ fn App() -> impl IntoView {
 
               <span class="dock-divider" aria-hidden="true"></span>
 
+              <div class="dock-apps">
               {move || {
                   desktop.shell_state.with(|s| s.dock.clone()).into_iter().filter(|entry| entry.app_id != "settings").map(|entry| {
                       let app_id = entry.app_id.clone();
@@ -1341,7 +1549,7 @@ fn App() -> impl IntoView {
                       let focused = entry.focused;
                       let sid = entry.surface_id;
                       let is_known = entry.pinned
-                          || matches!(app_id.as_str(), "files" | "terminal" | "mounts" | "settings" | "preview" | "present" | "editor");
+                          || matches!(app_id.as_str(), "files" | "terminal" | "mounts" | "settings" | "sysmon" | "preview" | "present" | "editor");
                       let app_id_launch = app_id.clone();
                       let app_id_busy = app_id.clone();
                       let is_launching = move || {
@@ -1373,6 +1581,7 @@ fn App() -> impl IntoView {
                       }
                   }).collect_view()
               }}
+              </div>
 
               <span class="dock-divider" aria-hidden="true"></span>
 
@@ -1507,7 +1716,7 @@ pub fn start() {
 
 #[cfg(test)]
 mod tests {
-    use super::build_power_on_href;
+    use super::{build_power_on_href, next_cycle_index};
 
     #[test]
     fn power_on_href_strips_boot_menu_only_on_normal_boot() {
@@ -1528,5 +1737,17 @@ mod tests {
             build_power_on_href("/", "?foo=bar", "#x", true, false).as_deref(),
             Some("/?foo=bar&boot_menu=1#x")
         );
+    }
+
+    #[test]
+    fn cycle_index_wraps_arrows_and_supports_home_end() {
+        assert_eq!(next_cycle_index("ArrowDown", None, 4), Some(0));
+        assert_eq!(next_cycle_index("ArrowDown", Some(3), 4), Some(0));
+        assert_eq!(next_cycle_index("ArrowUp", None, 4), Some(3));
+        assert_eq!(next_cycle_index("ArrowUp", Some(0), 4), Some(3));
+        assert_eq!(next_cycle_index("Home", Some(2), 4), Some(0));
+        assert_eq!(next_cycle_index("End", Some(1), 4), Some(3));
+        assert_eq!(next_cycle_index("ArrowDown", Some(0), 0), None);
+        assert_eq!(next_cycle_index("Enter", Some(0), 4), None);
     }
 }

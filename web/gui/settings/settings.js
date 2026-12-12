@@ -551,7 +551,7 @@
       tab.setAttribute('aria-selected', String(active));
       tab.tabIndex = active ? 0 : -1;
     }
-    for (const pane of root.querySelectorAll('[role="tabpanel"]')) {
+    for (const pane of root.querySelectorAll('[role="tabpanel"][data-view]')) {
       pane.hidden = pane.dataset.view !== section;
     }
 
@@ -629,6 +629,7 @@
       const active = tabBtn.dataset.cloudTab === cloudAuthTab;
       tabBtn.classList.toggle('active', active);
       tabBtn.setAttribute('aria-selected', String(active));
+      tabBtn.tabIndex = active ? 0 : -1;
       tabBtn.disabled = busy;
     }
     const userLabel = root.querySelector('[data-cloud-user-label]');
@@ -2552,7 +2553,10 @@
     populateIamDatalists(ctx, org);
 
     for (const pill of root.querySelectorAll('[data-iam-tab]')) {
-      pill.classList.toggle('active', pill.dataset.iamTab === iamActiveTab);
+      const active = pill.dataset.iamTab === iamActiveTab;
+      pill.classList.toggle('active', active);
+      pill.setAttribute('aria-selected', String(active));
+      pill.tabIndex = active ? 0 : -1;
     }
     for (const panel of root.querySelectorAll('[data-iam-panel]')) {
       panel.hidden = panel.dataset.iamPanel !== iamActiveTab;
@@ -4861,8 +4865,59 @@
     }
   });
 
+  function handleTablistKeydown(e, selector, vertical, onActivate) {
+    const tab = e.target.closest(selector);
+    if (!tab) return false;
+    const tabs = [...root.querySelectorAll(selector)].filter(t => !t.hidden && !t.disabled);
+    const idx = tabs.indexOf(tab);
+    if (idx < 0 || tabs.length === 0) return false;
+    const nextKeys = vertical ? ['ArrowDown', 'ArrowRight'] : ['ArrowRight', 'ArrowDown'];
+    const prevKeys = vertical ? ['ArrowUp', 'ArrowLeft'] : ['ArrowLeft', 'ArrowUp'];
+    let next = null;
+    if (nextKeys.includes(e.key)) next = (idx + 1) % tabs.length;
+    else if (prevKeys.includes(e.key)) next = (idx + tabs.length - 1) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabs.length - 1;
+    if (next === null) return false;
+    e.preventDefault();
+    const target = tabs[next];
+    onActivate(target);
+    target.focus();
+    return true;
+  }
+
   root.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (handleTablistKeydown(e, '.settings-nav [role="tab"]', true, target => {
+      const sec = target.dataset.section;
+      if (!sec) return;
+      if (sec === 'security') {
+        localSection = 'security';
+        render();
+      } else {
+        localSection = null;
+        if (state) state.section = sec;
+        render();
+        send({ t: 'select_section', section: sec });
+      }
+    })) return;
+    if (handleTablistKeydown(e, '.cloud-auth-tabs [role="tab"][data-cloud-tab]', false, target => {
+      const nextTab = target.dataset.cloudTab;
+      if ((nextTab === 'signin' || nextTab === 'register') && cloudAuthTab !== nextTab) {
+        cloudAuthTab = nextTab;
+        const confirmInput = root.querySelector('#cloud-auth-pass-confirm');
+        if (confirmInput) confirmInput.value = '';
+        render();
+      }
+    })) return;
+    if (handleTablistKeydown(e, '.iam-pill-tabs [role="tab"][data-iam-tab]', false, target => {
+      const nextTab = target.dataset.iamTab;
+      if (nextTab && iamActiveTab !== nextTab) {
+        iamActiveTab = nextTab;
+        renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+      }
+    })) return;
+    if (e.key !== 'Enter') return;
     if (!(e.target instanceof HTMLInputElement)) return;
     const inline = e.target.closest('.iam-inline-form, .sysroot-create-form');
     if (!inline) return;

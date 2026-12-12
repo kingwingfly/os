@@ -783,6 +783,7 @@ function buildAssetSizesOption() {
       '/usr/bin/files.wasm',
       '/usr/bin/mounts.wasm',
       '/usr/bin/settings.wasm',
+      '/usr/bin/sysmon.wasm',
       '/usr/bin/editor.wasm',
       '/usr/bin/preview.wasm',
       '/usr/bin/present-app.wasm',
@@ -791,6 +792,7 @@ function buildAssetSizesOption() {
       '/usr/share/gui/files/files.json',
       '/usr/share/gui/mounts/mounts.json',
       '/usr/share/gui/settings/settings.json',
+      '/usr/share/gui/sysmon/sysmon.json',
       '/usr/share/gui/editor/editor.json',
       '/usr/share/gui/preview/preview.json',
       '/usr/share/gui/present/present.json',
@@ -4193,6 +4195,7 @@ const GUI_APP_LOADING_LABELS = {
   files: 'Opening Files…',
   mounts: 'Opening Mounts…',
   settings: 'Opening Settings…',
+  sysmon: 'Opening System Monitor…',
   editor: 'Opening Editor…',
   preview: 'Opening Preview…',
   'present-app': 'Opening Present…',
@@ -4235,7 +4238,7 @@ setPreviewActivityListener(({ id, appId, active, label }) => {
 const SILENT_WASM_BINARIES = new Set([
   'init', 'early-init', 'mountd', 'exportd', 'netd', 'kubelet', 'devattach',
   'compositor', 'desktop-shell', 'greeter',
-  'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app',
+  'terminal', 'files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app',
   'gui-sample-doc', 'gui-sample-pixel',
 ]);
 const cliLoadingActivities = new Map(); // id -> label
@@ -5177,6 +5180,63 @@ async function guiRequest(type, args) {
       await sockOp({ op: 'close', sockId }).catch(() => {});
     }
   }
+  if (type === 'gui_sysmon_focus' || type === 'gui_sysmon_refresh') {
+    await awaitLoginRefresh();
+    const workspace = await guiExecutor.currentWorkspace();
+    const sid = workspace?.id || login?.current()?.session?.id;
+    const uid = workspace?.identity?.uid ?? login?.current()?.session?.uid;
+    if (!sid || typeof uid !== 'number') throw { errno: 'EACCES' };
+    const pid = kernel.gui_session_helper(sid);
+    const sockOp = a => guiExecutor.mountSocketOp({ pid, args: a });
+    const created = await sockOp({ op: 'create', sockType: 1 });
+    const sockId = created.sockId;
+    const tab = typeof args?.tab === 'string' && args.tab ? args.tab : null;
+    const reqObj = type === 'gui_sysmon_focus'
+      ? { op: 'focus', ...(tab ? { tab } : {}) }
+      : { op: 'refresh' };
+    try {
+      const conn = await sockOp({ op: 'connect', sockId, path: `/run/user/${uid}/sysmon.sock` });
+      const peerCred = conn?.peerCred ?? await sockOp({ op: 'peercred', sockId });
+      if (peerCred?.uid !== uid) throw { errno: 'EACCES', detail: 'sysmon control socket peer UID mismatch' };
+      const reqLine = textEncoder.encode(JSON.stringify(reqObj) + '\n');
+      await sendSocketBytes(pid, sockId, reqLine);
+      const deadline = Date.now() + 2000;
+      let buf = '';
+      let bufBytes = 0;
+      while (Date.now() < deadline && !buf.includes('\n')) {
+        const r = await sockOp({ op: 'recvmsg', sockId, sabStream: true, bufLen: 1024, maxFds: 0 });
+        if (r?.wouldBlock) { await new Promise(res => setTimeout(res, 15)); continue; }
+        const chunk = typeof r?.data === 'string'
+          ? base64ToBytes(r.data)
+          : r?.data instanceof Uint8Array ? r.data : new Uint8Array(r?.data ?? []);
+        if (!chunk.length) break;
+        bufBytes += chunk.length;
+        if (bufBytes > MAX_TERMINAL_CTRL_REPLY_BYTES) throw { errno: 'E2BIG', detail: 'sysmon control reply too large' };
+        buf += textDecoder.decode(chunk, { stream: true });
+      }
+      const nl = buf.indexOf('\n');
+      if (nl < 0) throw { errno: 'EIO', detail: 'sysmon control socket closed without reply' };
+      let reply;
+      try { reply = JSON.parse(buf.slice(0, nl)); } catch {
+        throw { errno: 'EIO', detail: 'malformed sysmon control reply' };
+      }
+      if (!reply?.ok) {
+        throw { errno: 'EIO', detail: typeof reply?.error === 'string' ? reply.error : 'sysmon control request failed' };
+      }
+      return { ok: true, reused: true, tab: reply.tab ?? null };
+    } catch (err) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(err?.errno)) throw err;
+      if (type !== 'gui_sysmon_focus') return { ok: true, reused: false };
+      const launchArgv = tab ? ['--tab', tab] : [];
+      const spawned = await guiRequest('gui_start', {
+        program: 'sysmon',
+        argv: launchArgv,
+      });
+      return { ok: true, reused: false, pid: spawned };
+    } finally {
+      await sockOp({ op: 'close', sockId }).catch(() => {});
+    }
+  }
   if (type === 'gui_user_settings_read') {
     await awaitLoginRefresh();
     const workspace = await guiExecutor.currentWorkspace();
@@ -5586,7 +5646,7 @@ async function guiRequest(type, args) {
   if (type === 'gui_start') {
     // Only this immutable system image can receive the host's explicit seat grant.
     const name = args.program;
-    if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'].includes(name)) throw { errno: 'EINVAL' };
+    if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app'].includes(name)) throw { errno: 'EINVAL' };
     const compositor = name === 'compositor';
     const workspace = await guiExecutor.currentWorkspace();
     // The host can designate a verified modal client for this login's compositor.
@@ -7779,8 +7839,8 @@ async function dispatch(message, host, tab, internal = false) {
         let hadTerminal = false;
         if (uidChanged) {
           const killPrograms = args?.relaunchTerminal
-            ? ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'terminal']
-            : ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
+            ? ['files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app', 'terminal']
+            : ['files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app'];
           const priorEntries = [];
           const stopping = [];
           for (const entry of guiJobs.values()) {

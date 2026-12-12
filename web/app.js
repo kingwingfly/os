@@ -1581,7 +1581,7 @@ function installDesktopActionBridge() {
         return;
       }
       if (req.op === 'focus_app') {
-        if (!['terminal', 'mounts', 'files'].includes(req.app_id)) {
+        if (!['terminal', 'mounts', 'files', 'sysmon'].includes(req.app_id)) {
           await reply(id, { done: true, status: 2, stderr: 'focus_app: unsupported app\n' });
           return;
         }
@@ -1718,6 +1718,7 @@ window.os = {
   activatePrivate,
   localMounts,
   openSettings: (section = 'accounts') => desktopBridge.openSettings(section),
+  openSysmon: (tab = 'overview') => desktopBridge.openSysmon(tab),
   loginSession,
   configureSeatSharing,
   configureLoginServices,

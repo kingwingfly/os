@@ -190,6 +190,8 @@ export function installDesktopCompatBridge({
   let mountsRefreshReset = false;
   let settingsRefreshInFlight = false;
   let settingsRefreshPending = false;
+  let sysmonRefreshInFlight = false;
+  let sysmonRefreshPending = false;
   let loginChangeEpoch = 0;
   const savedHandles = new Map();
   let savedHandlesOwner = null;
@@ -617,6 +619,61 @@ export function installDesktopCompatBridge({
         } while (settingsRefreshPending);
       } finally {
         settingsRefreshInFlight = false;
+      }
+    })();
+  }
+
+  async function openSysmon(tab = 'overview') {
+    if (!desktopActive) await waitDesktopReady();
+    if (!supported || !desktopActive || !port) return null;
+    if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = 'sysmon';
+    const normalized = ['overview', 'services', 'updates', 'storage', 'api'].includes(tab) ? tab : 'overview';
+    let res = null;
+    if (!nativeAppToSurface.has('sysmon')) {
+      if (pendingAppLaunches.has('sysmon')) {
+        await waitForNativeSurface('sysmon', 5000);
+        if (nativeAppToSurface.has('sysmon')) {
+          res = await port.request('gui_sysmon_focus', { tab: normalized }).catch(err => {
+            console.warn('openSysmon failed:', err);
+            return null;
+          });
+        }
+      } else {
+        res = await startTrackedAppLaunch('sysmon', () =>
+          port.request('gui_sysmon_focus', { tab: normalized }),
+        );
+      }
+    } else {
+      res = await port.request('gui_sysmon_focus', { tab: normalized }).catch(err => {
+        console.warn('openSysmon failed:', err);
+        return null;
+      });
+    }
+    const nativeId = nativeAppToSurface.get('sysmon') ?? await waitForNativeSurface('sysmon', 5000);
+    if (nativeId != null) {
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
+      focusNativeSurface(nativeId);
+    }
+    return res;
+  }
+
+  function refreshSysmon() {
+    if (!supported || !desktopActive || !port || !nativeAppToSurface.has('sysmon')) return;
+    if (sysmonRefreshInFlight) {
+      sysmonRefreshPending = true;
+      return;
+    }
+    sysmonRefreshInFlight = true;
+    void (async () => {
+      try {
+        do {
+          sysmonRefreshPending = false;
+          if (!desktopActive || !nativeAppToSurface.has('sysmon')) break;
+          await port.request('gui_sysmon_refresh').catch(() => {});
+        } while (sysmonRefreshPending);
+      } finally {
+        sysmonRefreshInFlight = false;
       }
     })();
   }
@@ -1736,6 +1793,7 @@ export function installDesktopCompatBridge({
     else if (appId === 'files') await launchFiles();
     else if (appId === 'mounts') await openMounts('mounted');
     else if (appId === 'settings') await openSettings('accounts');
+    else if (appId === 'sysmon') await openSysmon('overview');
     else if (appId === 'present') await openPresent();
     else if (appId === 'manual') await openManual(null);
   }
@@ -1785,6 +1843,8 @@ export function installDesktopCompatBridge({
         void openMounts('mounted');
       } else if (id === 'settings') {
         void openSettings('accounts');
+      } else if (id === 'sysmon') {
+        void openSysmon('overview');
       } else if (id === 'present') {
         void openPresent();
       } else if (id === 'terminal' || id === 'files') {
@@ -2453,6 +2513,8 @@ export function installDesktopCompatBridge({
     refreshMounts() { refreshMounts(); },
     openSettings(section = 'accounts') { return openSettings(section); },
     refreshSettings() { refreshSettings(); },
+    openSysmon(tab = 'overview') { return openSysmon(tab); },
+    refreshSysmon() { refreshSysmon(); },
     openPreview(path) { return openPreview(path); },
     openManual(command = null) { return openManual(command); },
     openSpeaker(path) { return openSpeaker(path); },
