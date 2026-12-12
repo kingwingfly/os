@@ -5416,12 +5416,8 @@ mod r3_unit_tests {
             assert_eq!(loaded.record.uid, HOMED_UID_MIN);
             assert!(loaded.privileged.is_none());
 
-            let scanned = scan_inactive_cloud_homes(
-                &vfs,
-                &signers,
-                &kernel.vfs_rt.borrow().homed_state.borrow().registry,
-            )
-            .await;
+            let active_registry = kernel.vfs_rt.borrow().homed_state.borrow().registry.clone();
+            let scanned = scan_inactive_cloud_homes(&vfs, &signers, &active_registry).await;
             assert_eq!(scanned.len(), 1);
             assert_eq!(scanned[0].0, "cloudalice");
 
@@ -7679,7 +7675,7 @@ mod r3_unit_tests {
             let state_boot1 = Rc::new(RefCell::new(HomedManagerState::new()));
             state_boot1
                 .borrow_mut()
-                .load_pinned_signers(None, &[signer_json.clone()], &[])
+                .load_pinned_signers(None, std::slice::from_ref(&signer_json), &[])
                 .unwrap();
 
             create_luks2_home_image(
@@ -7776,7 +7772,7 @@ mod r3_unit_tests {
             let state_boot2 = Rc::new(RefCell::new(HomedManagerState::new()));
             state_boot2
                 .borrow_mut()
-                .load_pinned_signers(None, &[signer_json.clone()], &[])
+                .load_pinned_signers(None, std::slice::from_ref(&signer_json), &[])
                 .unwrap();
             assert!(state_boot2.borrow().pending_stale_keyslots.is_empty());
             activate_homed_user_core(
@@ -7903,7 +7899,7 @@ mod r3_unit_tests {
             let state_boot2b = Rc::new(RefCell::new(HomedManagerState::new()));
             state_boot2b
                 .borrow_mut()
-                .load_pinned_signers(None, &[signer_json.clone()], &[])
+                .load_pinned_signers(None, std::slice::from_ref(&signer_json), &[])
                 .unwrap();
             activate_homed_user_core(
                 &vfs,
@@ -7983,7 +7979,7 @@ mod r3_unit_tests {
             let state_boot3 = Rc::new(RefCell::new(HomedManagerState::new()));
             state_boot3
                 .borrow_mut()
-                .load_pinned_signers(None, &[signer_json.clone()], &[])
+                .load_pinned_signers(None, std::slice::from_ref(&signer_json), &[])
                 .unwrap();
             activate_homed_user_core(
                 &vfs,

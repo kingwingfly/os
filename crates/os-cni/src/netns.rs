@@ -229,6 +229,13 @@ mod linux {
         Ok(())
     }
 
+    fn ioctl_val(file: &File, cmd: libc::c_ulong, arg: libc::c_ulong) -> io::Result<()> {
+        if unsafe { libc::ioctl(file.as_raw_fd(), cmd, arg) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn tun(name: &str, exclusive: bool) -> io::Result<File> {
         let fd = OpenOptions::new()
             .read(true)
@@ -307,7 +314,7 @@ mod linux {
                 (&mut route as *mut libc::rtentry).cast(),
             )?;
             save_cni_attachment(state, desc).map_err(io::Error::other)?;
-            ioctl(&interface, libc::TUNSETPERSIST as _, 1usize as *mut _)
+            ioctl_val(&interface, libc::TUNSETPERSIST as _, 1)
         })
     }
 
@@ -378,7 +385,7 @@ mod linux {
                 return Err(e);
             }
             let interface = tun(ifname, false)?;
-            ioctl(&interface, libc::TUNSETPERSIST as _, std::ptr::null_mut())
+            ioctl_val(&interface, libc::TUNSETPERSIST as _, 0)
         })
     }
 }

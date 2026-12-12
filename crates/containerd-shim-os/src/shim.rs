@@ -4,7 +4,8 @@
 use crate::SHIM_VERSION;
 use crate::events::{
     EventPublisher, PublishBinaryEventPublisher, PublishedEvent, TOPIC_TASK_CREATE,
-    TOPIC_TASK_DELETE, TOPIC_TASK_EXIT, TOPIC_TASK_START, encode_task_create_event,
+    TOPIC_TASK_DELETE, TOPIC_TASK_EXIT, TOPIC_TASK_START, TaskCreateEvent,
+    encode_task_create_event,
     encode_task_delete_event, encode_task_exit_event, encode_task_start_event,
 };
 use crate::oci_spec::{OciProcess, OciSpec, validate_no_parent_traversal};
@@ -644,17 +645,17 @@ impl OsShimService {
 
         self.emit_event(
             TOPIC_TASK_CREATE,
-            encode_task_create_event(
-                &req.id,
-                &req.bundle,
-                &req.rootfs,
-                &req.stdin,
-                &req.stdout,
-                &req.stderr,
-                req.terminal,
-                &req.checkpoint,
+            encode_task_create_event(&TaskCreateEvent {
+                container_id: &req.id,
+                bundle: &req.bundle,
+                rootfs: &req.rootfs,
+                stdin: &req.stdin,
+                stdout: &req.stdout,
+                stderr: &req.stderr,
+                terminal: req.terminal,
+                checkpoint: &req.checkpoint,
                 pid,
-            ),
+            }),
         );
 
         Ok(CreateTaskResponse { pid }.encode())

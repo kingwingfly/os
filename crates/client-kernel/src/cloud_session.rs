@@ -13767,10 +13767,12 @@ mod stage1_validation_tests {
             Some("sr_acme_default_app"),
             Some("ddi:acme:app:1.0.0"),
         );
-        let mut vol_scope = RemoteScope::default();
-        vol_scope.volumes = true;
-        vol_scope.volumes_ro = true;
-        vol_scope.volume_ids = vec!["sr_acme_default_app".into()];
+        let vol_scope = RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["sr_acme_default_app".into()],
+            ..RemoteScope::default()
+        };
 
         // Materialized canonical (tenant, volume_id) + matching Volumes scope selects RemoteCowfs.
         assert_eq!(
@@ -13792,9 +13794,11 @@ mod stage1_validation_tests {
             }
         );
         // Missing Volumes scope fails closed with EACCES.
-        let mut reg_only = RemoteScope::default();
-        reg_only.registry_pull = true;
-        reg_only.registry_repos = vec!["acme/app".into()];
+        let reg_only = RemoteScope {
+            registry_pull: true,
+            registry_repos: vec!["acme/app".into()],
+            ..RemoteScope::default()
+        };
         assert_eq!(
             select_oci_sysroot_transport(&mat_rec, &cat_meta, &reg_only, true, Some(digest), None, None)
                 .unwrap_err()
@@ -14051,13 +14055,15 @@ mod stage1_validation_tests {
 
         // R2-H13: Unioned Stage 0 scope (distinct RW Cloud root + Cloud ESP) WITHOUT `ro_volume_ids`
         // (and `volumes_ro = false`) MUST be rejected fail-closed with EACCES!
-        let mut unioned_rw_esp = RemoteScope::default();
-        unioned_rw_esp.volumes = true;
-        unioned_rw_esp.volumes_ro = false;
-        unioned_rw_esp.volume_ids = vec![
-            "sr_acme_default_root".into(),
-            "sr_acme_default_esp".into(),
-        ];
+        let unioned_rw_esp = RemoteScope {
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec![
+                "sr_acme_default_root".into(),
+                "sr_acme_default_esp".into(),
+            ],
+            ..RemoteScope::default()
+        };
         assert_eq!(
             check_cloud_esp_ro_scope(&unioned_rw_esp, "sr_acme_default_esp")
                 .unwrap_err()
@@ -15580,8 +15586,10 @@ mod stage1_validation_tests {
             Some(&pinned_req_a),
             &volumeless_session,
         ));
-        let mut r8_account = LocalAccount::default();
-        r8_account.uid = 1000;
+        let r8_account = LocalAccount {
+            uid: 1000,
+            ..LocalAccount::default()
+        };
         let r8_id = r8_account.identity();
         let volumeless_cs = crate::CloudSession {
             cloud_user: "alice".into(),
@@ -15675,8 +15683,10 @@ mod stage1_validation_tests {
             Errno::EACCES
         );
 
-        let mut account = LocalAccount::default();
-        account.uid = 1000;
+        let account = LocalAccount {
+            uid: 1000,
+            ..LocalAccount::default()
+        };
         let cs = crate::CloudSession {
             cloud_user: "alice".into(),
             cloud_uid: 1000,

@@ -2893,35 +2893,50 @@ fn register_cowfs_mounter(
             }
 
             #[cfg(test)]
-            if cowfs_ctx.borrow().store.is_none()
-                && let Some((hs, ps)) = cowfs_ctx.borrow().test_mem_stores.clone()
             {
-                let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
-                let cfg = cowfs::CowFsConfig::local_browser(clock)
-                    .with_arena(cowtree::ArenaConfig::fixed_32mib())
-                    .with_subvol(&opts.subvol);
-                let open_mode = if ro {
-                    cowfs::CowFsOpenMode::ReadOnly
-                } else {
-                    cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive)
+                let test_stores = {
+                    let ctx = cowfs_ctx.borrow();
+                    if ctx.store.is_none() {
+                        ctx.test_mem_stores.clone()
+                    } else {
+                        None
+                    }
                 };
-                let fs = Rc::new(
-                    cowfs::CowFs::open(hs, ps, cowtree::VolumeId(volume_id.clone()), open_mode, cfg)
+                if let Some((hs, ps)) = test_stores {
+                    let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+                    let cfg = cowfs::CowFsConfig::local_browser(clock)
+                        .with_arena(cowtree::ArenaConfig::fixed_32mib())
+                        .with_subvol(&opts.subvol);
+                    let open_mode = if ro {
+                        cowfs::CowFsOpenMode::ReadOnly
+                    } else {
+                        cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive)
+                    };
+                    let fs = Rc::new(
+                        cowfs::CowFs::open(
+                            hs,
+                            ps,
+                            cowtree::VolumeId(volume_id.clone()),
+                            open_mode,
+                            cfg,
+                        )
                         .await?,
-                );
-                let root = fs.root();
-                let dev: Rc<dyn vfs::vblk::VolumeDevice> =
-                    Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
-                let mut backing = MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
-                    .with_volume_device(dev);
-                if ro {
-                    backing = backing.with_ceilings(true, false);
+                    );
+                    let root = fs.root();
+                    let dev: Rc<dyn vfs::vblk::VolumeDevice> =
+                        Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                    let mut backing =
+                        MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
+                            .with_volume_device(dev);
+                    if ro {
+                        backing = backing.with_ceilings(true, false);
+                    }
+                    return Ok(vfs::MountedFs {
+                        backing: Rc::new(backing),
+                        root,
+                        root_in_fs: "/".to_string(),
+                    });
                 }
-                return Ok(vfs::MountedFs {
-                    backing: Rc::new(backing),
-                    root,
-                    root_in_fs: "/".to_string(),
-                });
             }
 
             let store = cowfs_ctx.borrow().store.clone().ok_or(Errno::ENODEV)?;
@@ -17057,11 +17072,11 @@ mod l25c_ioctl_validation_tests {
         let vfd_a = sess.alloc_delegated_fd(remote_a.clone(), wpin1).unwrap();
         let vfd_b = sess.alloc_delegated_fd(remote_b.clone(), wpin2).unwrap();
         assert_ne!(vfd_a, vfd_b, "concurrent secondary DO fd=3 opens must get distinct virtual fds");
-        assert!(vfd_a >= DELEGATED_UPLOAD_FD_BASE && vfd_a < SERVER_DEV_FD_BASE);
-        assert!(vfd_b >= DELEGATED_UPLOAD_FD_BASE && vfd_b < SERVER_DEV_FD_BASE);
+        assert!((DELEGATED_UPLOAD_FD_BASE..SERVER_DEV_FD_BASE).contains(&vfd_a));
+        assert!((DELEGATED_UPLOAD_FD_BASE..SERVER_DEV_FD_BASE).contains(&vfd_b));
         assert!(vfd_a < CLIENT_PAGE_FD_BASE && vfd_b < CLIENT_PAGE_FD_BASE);
         assert!(!is_delegated_upload_fd(3), "raw primary DO fd=3 must never enter delegated range");
-        assert!(sess.delegated_uploads.get(&3).is_none());
+        assert!(!sess.delegated_uploads.contains_key(&3));
         assert_eq!(sess.delegated_uploads.get(&vfd_a).unwrap().0.fd, 3);
         assert_eq!(
             sess.delegated_uploads.get(&vfd_a).unwrap().0.sysroot,

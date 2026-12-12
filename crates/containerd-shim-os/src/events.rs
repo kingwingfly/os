@@ -94,31 +94,34 @@ impl EventPublisher for RecordingEventPublisher {
     }
 }
 
-pub fn encode_task_create_event(
-    container_id: &str,
-    bundle: &str,
-    rootfs: &[Mount],
-    stdin: &str,
-    stdout: &str,
-    stderr: &str,
-    terminal: bool,
-    checkpoint: &str,
-    pid: u32,
-) -> Vec<u8> {
+/// Borrowed fields for encoding a `containerd.events.TaskCreate` Protobuf v3 payload.
+pub struct TaskCreateEvent<'a> {
+    pub container_id: &'a str,
+    pub bundle: &'a str,
+    pub rootfs: &'a [Mount],
+    pub stdin: &'a str,
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+    pub terminal: bool,
+    pub checkpoint: &'a str,
+    pub pid: u32,
+}
+
+pub fn encode_task_create_event(event: &TaskCreateEvent<'_>) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_string_field(&mut out, 1, container_id);
-    encode_string_field(&mut out, 2, bundle);
-    for m in rootfs {
+    encode_string_field(&mut out, 1, event.container_id);
+    encode_string_field(&mut out, 2, event.bundle);
+    for m in event.rootfs {
         encode_message_field(&mut out, 3, &m.encode());
     }
     let mut io_msg = Vec::new();
-    encode_string_field(&mut io_msg, 1, stdin);
-    encode_string_field(&mut io_msg, 2, stdout);
-    encode_string_field(&mut io_msg, 3, stderr);
-    encode_bool_field(&mut io_msg, 4, terminal);
+    encode_string_field(&mut io_msg, 1, event.stdin);
+    encode_string_field(&mut io_msg, 2, event.stdout);
+    encode_string_field(&mut io_msg, 3, event.stderr);
+    encode_bool_field(&mut io_msg, 4, event.terminal);
     encode_message_field(&mut out, 4, &io_msg);
-    encode_string_field(&mut out, 5, checkpoint);
-    encode_u32_field(&mut out, 6, pid);
+    encode_string_field(&mut out, 5, event.checkpoint);
+    encode_u32_field(&mut out, 6, event.pid);
     out
 }
 
