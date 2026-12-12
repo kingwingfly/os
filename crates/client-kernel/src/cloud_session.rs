@@ -7408,6 +7408,7 @@ impl Kernel {
                         ("/usr/bin/editor", "/usr/bin/editor.wasm"),
                         ("/usr/bin/preview", "/usr/bin/preview.wasm"),
                         ("/usr/bin/present-app", "/usr/bin/present-app.wasm"),
+                        ("/usr/bin/sysmon", "/usr/bin/sysmon.wasm"),
                         ("/usr/bin/supervise", "/usr/bin/supervise.wasm"),
                         ("/usr/bin/dash", "/usr/bin/dash.wasm"),
                         ("/usr/bin/coreutils", "/usr/bin/coreutils.wasm"),
@@ -7941,7 +7942,7 @@ impl Kernel {
                 stage1_entries_seeded = count;
                 let mut rt = self.vfs_rt.borrow_mut();
                 rt.usr_fs_id = usr_fs_id;
-                rt.usr_blob_paths = usr_blob_paths;
+                rt.usr_blob_paths = Rc::new(usr_blob_paths);
                 rt.trusted_service_digests = trusted_service_digests;
                 if let Some(active) = active_boot_entry_opt
                     && let Err(e) = rt.try_set_active_boot_entry(active)
@@ -8121,7 +8122,7 @@ impl Kernel {
                 let set_active_res = {
                     let mut rt = self.vfs_rt.borrow_mut();
                     rt.usr_fs_id = usr_fs_id;
-                    rt.usr_blob_paths = usr_blob_paths;
+                    rt.usr_blob_paths = Rc::new(usr_blob_paths);
                     rt.trusted_service_digests = trusted_service_digests;
                     if let Some(active) = active_boot_entry_opt {
                         rt.try_set_active_boot_entry(active)
@@ -8256,10 +8257,12 @@ impl Kernel {
                     .await;
             }
             if !handoff_stage1 {
+                self.vfs_rt.borrow_mut().clear_negative_account_caches();
                 self.with_page_scope(false, self.refresh_local_account_caches(&vfs))
                     .await;
             }
         } else if !handoff_stage1 {
+            self.vfs_rt.borrow_mut().clear_negative_account_caches();
             self.refresh_local_account_caches(&vfs).await;
         }
         if handoff_stage1 {
@@ -9246,7 +9249,7 @@ impl Kernel {
             .map_err(fail)?;
         {
             let mut rt = self.vfs_rt.borrow_mut();
-            rt.usr_blob_paths.clear();
+            rt.usr_blob_paths = Rc::new(HashMap::new());
             rt.stage1_reclaimed_entries = stage1_entry_count;
             rt.boot_stage = BootStage::Stage1;
             rt.recovery = None;
@@ -11098,7 +11101,7 @@ impl Kernel {
                         .unwrap_or("root")
                 ))
             };
-            rt.usr_blob_paths.clear();
+            rt.usr_blob_paths = Rc::new(HashMap::new());
             rt.trusted_service_digests = extract_service_digests_from_image(&base);
         }
         Ok(self.standalone_status_json().to_string())
@@ -11174,6 +11177,7 @@ impl Kernel {
             }
         };
         self.apply_account_update(account.clone());
+        self.vfs_rt.borrow_mut().clear_negative_account_caches();
         self.refresh_local_account_caches(&vfs).await;
 
         // Allocate a real local PTY `/dev/pts/0` and spawn a separate non-PID-1 login process!

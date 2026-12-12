@@ -38,6 +38,7 @@ const SYSTEM_BINS: &[&str] = &[
     "editor",
     "preview",
     "present-app",
+    "sysmon",
 ];
 
 const PREVIEW_BINS: &[&str] = &[

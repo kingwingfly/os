@@ -424,7 +424,7 @@ test('G-08 a lost GPU context receives a fresh software canvas and stale loss is
 
 test('packaged service modules expose only their own GUI entry points', async () => {
   const guests = (await readdir(new URL('../dist/usr/bin/', import.meta.url))).filter(name => name.endsWith('.wasm')).map(name => name.slice(0, -5));
-  for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','editor','preview','present-app','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
+  for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','sysmon','editor','preview','present-app','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
   for (const name of guests) {
     const module = await WebAssembly.compile(await readFile(new URL('../dist/usr/bin/' + name + '.wasm', import.meta.url)));
     const imports = WebAssembly.Module.imports(module).filter(i => i.name.startsWith('gui_') || i.module.startsWith('gui')).map(i => i.module + '.' + i.name).sort();
@@ -481,6 +481,13 @@ test('packaged service modules expose only their own GUI entry points', async ()
   assert.equal(typeof presentBundle.js, 'string');
   const presentHtml = await documentSource({ bundle: presentBundle, script_sha384: sha(presentBundle.js), style_sha384: sha(presentBundle.css) }, '48'.repeat(16));
   assert.ok(presentHtml.includes('present-app'));
+  const sysmonBundleRaw = await readFile(new URL('../dist/usr/share/gui/sysmon/sysmon.json', import.meta.url));
+  const sysmonBundle = JSON.parse(sysmonBundleRaw.toString('utf8'));
+  assert.equal(typeof sysmonBundle.html, 'string');
+  assert.equal(typeof sysmonBundle.css, 'string');
+  assert.equal(typeof sysmonBundle.js, 'string');
+  const sysmonHtml = await documentSource({ bundle: sysmonBundle, script_sha384: sha(sysmonBundle.js), style_sha384: sha(sysmonBundle.css) }, '49'.repeat(16));
+  assert.ok(sysmonHtml.includes('sysmon-app'));
 });
 
 test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private events and recover', { timeout: 60000 }, async t => {

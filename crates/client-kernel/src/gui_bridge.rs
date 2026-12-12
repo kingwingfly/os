@@ -1466,6 +1466,7 @@ mod tests {
             "editor",
             "mounts",
             "settings",
+            "sysmon",
             "preview",
             "present",
         ] {

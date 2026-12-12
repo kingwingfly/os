@@ -67,6 +67,7 @@ fn assets(root: &Path) {
         "editor",
         "preview",
         "present-app",
+        "sysmon",
     ] {
         let bytes: &[u8] = if bin == "utilities" {
             &large_wasm
@@ -88,6 +89,7 @@ fn assets(root: &Path) {
         "usr/share/gui/editor/editor.json",
         "usr/share/gui/preview/preview.json",
         "usr/share/gui/present/present.json",
+        "usr/share/gui/sysmon/sysmon.json",
         "usr/share/os/config.json",
         "usr/share/desktop/associations.json",
     ] {
@@ -186,6 +188,7 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
         "editor",
         "preview",
         "present-app",
+        "sysmon",
     ] {
         let path = format!("/usr/bin/{bin}");
         assert!(
@@ -203,6 +206,7 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
         "/usr/share/gui/editor/editor.json",
         "/usr/share/gui/preview/preview.json",
         "/usr/share/gui/present/present.json",
+        "/usr/share/gui/sysmon/sysmon.json",
         "/usr/share/desktop/associations.json",
         "/usr/share/os/config.json",
     ] {

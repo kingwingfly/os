@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
@@ -2371,7 +2371,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) console_home: Option<String>,
     pub(crate) console_shell: Option<String>,
     pub(crate) usr_fs_id: FsId,
-    pub(crate) usr_blob_paths: HashMap<u64, String>,
+    pub(crate) usr_blob_paths: Rc<HashMap<u64, String>>,
     /// Verified SHA-256 digests of trusted supervisor binaries (`/usr/bin/init`, `/usr/bin/supervise`)
     /// from the active verified Release v2 `Kind::Base` system image (used when `/usr` executes via
     /// local verified OPFS bytes instead of HTTP build-asset URLs).
@@ -2402,6 +2402,20 @@ pub(crate) struct VfsRuntime {
     pub(crate) pending_sock_cleanup: crate::unix_sock_bridge::PendingSockCleanup,
     pub(crate) uid_names: HashMap<u32, String>,
     pub(crate) gid_names: HashMap<u32, String>,
+    /// Bounded negative lookup caches for UIDs/GIDs absent from `/etc/passwd`, `/etc/group`,
+    /// and active `homed` records (`R5`), avoiding repeated `/etc/{passwd,group}` reads & parses
+    /// on every `stat`/`dirent` for unmapped owners.
+    pub(crate) negative_uid_names: HashSet<u32>,
+    negative_uid_order: VecDeque<u32>,
+    pub(crate) negative_gid_names: HashSet<u32>,
+    negative_gid_order: VecDeque<u32>,
+    /// Last observed `(homed mount_gen, active homed registry fingerprint)` when account caches
+    /// were populated/validated (`R5`).
+    account_cache_homed_fp: (u64, u64),
+    /// Last observed `(/etc/passwd, /etc/group)` stat stamps when negative caches were populated.
+    account_cache_etc_stamps: Option<(AccountFileStamp, AccountFileStamp)>,
+    #[cfg(test)]
+    pub(crate) account_cache_refresh_count: u64,
     next_tmp_id: u64,
     next_scoped_pid: u32,
 }
@@ -2508,6 +2522,80 @@ fn install_vfs_proc_hooks(vfs: &Vfs, state: &Rc<RefCell<crate::State>>) {
     }));
 }
 
+const MAX_NEGATIVE_ACCOUNT_CACHE: usize = 512;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AccountFileStamp {
+    exists: bool,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: u64,
+    mtime_nsec: u32,
+    ctime: u64,
+    ctime_nsec: u32,
+}
+
+fn homed_account_fingerprint(homed: &crate::homed_bridge::HomedManagerState) -> (u64, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for active in homed.registry.list() {
+        let r = active.record();
+        for b in r.uid.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for b in r.gid.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for b in r.user_name.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (homed.mount_gen, h)
+}
+
+fn insert_negative_account_id(set: &mut HashSet<u32>, order: &mut VecDeque<u32>, id: u32) {
+    if set.contains(&id) {
+        return;
+    }
+    while set.len() >= MAX_NEGATIVE_ACCOUNT_CACHE {
+        if let Some(evicted) = order.pop_front() {
+            set.remove(&evicted);
+        } else {
+            set.clear();
+            break;
+        }
+    }
+    set.insert(id);
+    order.push_back(id);
+}
+
+async fn stat_account_file(vfs: &Vfs, path: &str) -> AccountFileStamp {
+    match vfs.statat(INIT, StartAnchor::Root, path, false).await {
+        Ok(st) => AccountFileStamp {
+            exists: true,
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtime: st.mtime,
+            mtime_nsec: st.mtime_nsec,
+            ctime: st.ctime,
+            ctime_nsec: st.ctime_nsec,
+        },
+        Err(_) => AccountFileStamp::default(),
+    }
+}
+
+async fn read_etc_account_stamps(vfs: &Vfs) -> (AccountFileStamp, AccountFileStamp) {
+    let pw = stat_account_file(vfs, "/etc/passwd").await;
+    let gr = stat_account_file(vfs, "/etc/group").await;
+    (pw, gr)
+}
+
 fn default_uid_names() -> HashMap<u32, String> {
     HashMap::from([
         (0u32, "root".to_string()),
@@ -2557,7 +2645,7 @@ type ConstructedVfs = (
     Rc<RefCell<CowfsMountContext>>,
     std::rc::Weak<MemFs>,
     FsId,
-    HashMap<u64, String>,
+    Rc<HashMap<u64, String>>,
 );
 
 struct DmCryptArchiveReader(std::sync::Arc<vfs::dmcrypt::DmCryptDevice>);
@@ -3221,6 +3309,7 @@ async fn construct_vfs(
             ("/usr/bin/editor", "/usr/bin/editor.wasm"),
             ("/usr/bin/preview", "/usr/bin/preview.wasm"),
             ("/usr/bin/present-app", "/usr/bin/present-app.wasm"),
+            ("/usr/bin/sysmon", "/usr/bin/sysmon.wasm"),
             ("/usr/bin/supervise", "/usr/bin/supervise.wasm"),
             ("/usr/bin/dash", "/usr/bin/dash.wasm"),
             ("/usr/bin/coreutils", "/usr/bin/coreutils.wasm"),
@@ -3736,7 +3825,7 @@ async fn construct_vfs(
         cowfs_ctx,
         stage1_fs_weak,
         usr_fs_id,
-        usr_blob_paths,
+        Rc::new(usr_blob_paths),
     ))
 }
 
@@ -3805,6 +3894,8 @@ impl VfsRuntime {
         let mut init_meta = ProcessVfsMeta::with_cred(None, false, Cred::root());
         init_meta.supervisor = true;
         proc_meta.insert(INIT, init_meta);
+        let homed_state = Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new()));
+        let account_cache_homed_fp = homed_account_fingerprint(&homed_state.borrow());
         Self {
             vfs,
             cloud_mount,
@@ -3815,7 +3906,7 @@ impl VfsRuntime {
             dps_cowfs: Vec::new(),
             dps_dirty_guards: Vec::new(),
             ext_state: Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new())),
-            homed_state: Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new())),
+            homed_state,
             esp_cowfs: None,
             esp_mount_read_only: false,
             esp_dirty_guard: None,
@@ -3868,8 +3959,36 @@ impl VfsRuntime {
             pending_sock_cleanup: crate::unix_sock_bridge::PendingSockCleanup::default(),
             uid_names: default_uid_names(),
             gid_names: default_gid_names(),
+            negative_uid_names: HashSet::new(),
+            negative_uid_order: VecDeque::new(),
+            negative_gid_names: HashSet::new(),
+            negative_gid_order: VecDeque::new(),
+            account_cache_homed_fp,
+            account_cache_etc_stamps: None,
+            #[cfg(test)]
+            account_cache_refresh_count: 0,
             next_tmp_id: 100,
             next_scoped_pid: SCOPED_PAGE_PID_BASE,
+        }
+    }
+
+    pub(crate) fn clear_negative_account_caches(&mut self) {
+        self.negative_uid_names.clear();
+        self.negative_uid_order.clear();
+        self.negative_gid_names.clear();
+        self.negative_gid_order.clear();
+        self.account_cache_etc_stamps = None;
+    }
+
+    pub(crate) fn remove_negative_uid(&mut self, uid: u32) {
+        if self.negative_uid_names.remove(&uid) {
+            self.negative_uid_order.retain(|&x| x != uid);
+        }
+    }
+
+    pub(crate) fn remove_negative_gid(&mut self, gid: u32) {
+        if self.negative_gid_names.remove(&gid) {
+            self.negative_gid_order.retain(|&x| x != gid);
         }
     }
 
@@ -4304,7 +4423,7 @@ impl Kernel {
             (
                 rt.vfs.clone(),
                 rt.usr_fs_id.clone(),
-                rt.usr_blob_paths.clone(),
+                Rc::clone(&rt.usr_blob_paths),
             )
         };
         // Fast path for unsigned dev build assets (`!usr_blob_paths.is_empty()`): avoid probing
@@ -4417,30 +4536,101 @@ impl Kernel {
         }))
     }
 
-    async fn fill_stat_names(&self, vfs: &Vfs, _pid: u32, st: &mut abi::Stat) {
+    async fn fill_stat_names(&self, vfs: &Vfs, pid: u32, st: &mut abi::Stat) {
+        self.fill_stat_names_inner(vfs, pid, st, None).await;
+    }
+
+    async fn fill_stat_names_inner(
+        &self,
+        vfs: &Vfs,
+        _pid: u32,
+        st: &mut abi::Stat,
+        mut batch_checked_etc: Option<&mut bool>,
+    ) {
         st.writing = None;
-        let missing = {
+        let (missing_uid, missing_gid, homed_changed, cached_stamps) = {
             let rt = self.vfs_rt.borrow();
-            (st.user.is_empty() && !rt.uid_names.contains_key(&st.uid))
-                || (st.group.is_empty() && !rt.gid_names.contains_key(&st.gid))
+            let homed_fp = homed_account_fingerprint(&rt.homed_state.borrow());
+            let homed_changed = homed_fp != rt.account_cache_homed_fp;
+            let missing_uid = st.user.is_empty() && !rt.uid_names.contains_key(&st.uid);
+            let missing_gid = st.group.is_empty() && !rt.gid_names.contains_key(&st.gid);
+            (
+                missing_uid,
+                missing_gid,
+                homed_changed,
+                rt.account_cache_etc_stamps,
+            )
         };
-        if missing {
-            self.refresh_local_account_caches(vfs).await;
+
+        if homed_changed || missing_uid || missing_gid {
+            let already_checked_etc = batch_checked_etc.as_deref().copied().unwrap_or(false);
+            let (needs_refresh, stamps_for_refresh) = if homed_changed || cached_stamps.is_none() {
+                (true, None)
+            } else if already_checked_etc {
+                (false, cached_stamps)
+            } else {
+                let current = read_etc_account_stamps(vfs).await;
+                if let Some(checked) = batch_checked_etc.as_deref_mut() {
+                    *checked = true;
+                }
+                (Some(current) != cached_stamps, Some(current))
+            };
+
+            if needs_refresh {
+                let stamps_before = match stamps_for_refresh {
+                    Some(s) => s,
+                    None => read_etc_account_stamps(vfs).await,
+                };
+                self.refresh_local_account_caches(vfs).await;
+                let mut rt = self.vfs_rt.borrow_mut();
+                rt.clear_negative_account_caches();
+                rt.account_cache_etc_stamps = Some(stamps_before);
+                let homed_fp = homed_account_fingerprint(&rt.homed_state.borrow());
+                rt.account_cache_homed_fp = homed_fp;
+                #[cfg(test)]
+                {
+                    rt.account_cache_refresh_count += 1;
+                }
+                if let Some(checked) = batch_checked_etc {
+                    *checked = true;
+                }
+            }
         }
-        let rt = self.vfs_rt.borrow();
+
+        let mut rt = self.vfs_rt.borrow_mut();
         if st.user.is_empty() {
-            st.user = rt
-                .uid_names
-                .get(&st.uid)
-                .cloned()
-                .unwrap_or_else(|| st.uid.to_string());
+            if let Some(name) = rt.uid_names.get(&st.uid).cloned() {
+                rt.remove_negative_uid(st.uid);
+                st.user = name;
+            } else {
+                if rt.account_cache_etc_stamps.is_some() {
+                    let uid = st.uid;
+                    let VfsRuntime {
+                        negative_uid_names,
+                        negative_uid_order,
+                        ..
+                    } = &mut *rt;
+                    insert_negative_account_id(negative_uid_names, negative_uid_order, uid);
+                }
+                st.user = st.uid.to_string();
+            }
         }
         if st.group.is_empty() {
-            st.group = rt
-                .gid_names
-                .get(&st.gid)
-                .cloned()
-                .unwrap_or_else(|| st.gid.to_string());
+            if let Some(name) = rt.gid_names.get(&st.gid).cloned() {
+                rt.remove_negative_gid(st.gid);
+                st.group = name;
+            } else {
+                if rt.account_cache_etc_stamps.is_some() {
+                    let gid = st.gid;
+                    let VfsRuntime {
+                        negative_gid_names,
+                        negative_gid_order,
+                        ..
+                    } = &mut *rt;
+                    insert_negative_account_id(negative_gid_names, negative_gid_order, gid);
+                }
+                st.group = st.gid.to_string();
+            }
         }
     }
 
@@ -5166,6 +5356,9 @@ impl Kernel {
             rt.boot_ctl.soft_reboot_count = 0;
             rt.ext_state = Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new()));
             rt.homed_state = Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new()));
+            rt.clear_negative_account_caches();
+            let homed_fp = homed_account_fingerprint(&rt.homed_state.borrow());
+            rt.account_cache_homed_fp = homed_fp;
             rt.active_session_id = None;
             rt.exec_tickets.clear();
             rt.proc_meta.clear();
@@ -9331,7 +9524,7 @@ impl Kernel {
                 rt.vfs.clone(),
                 Rc::clone(&rt.cloud_mount),
                 rt.usr_fs_id.clone(),
-                rt.usr_blob_paths.clone(),
+                Rc::clone(&rt.usr_blob_paths),
             )
         };
 
@@ -13141,6 +13334,7 @@ impl Kernel {
                     (Vec::new(), 0, 0)
                 }
             };
+            let mut checked_etc = false;
             for (fd_num, target_path) in local_fds {
                 let name = fd_num.to_string();
                 let mut st = abi::Stat {
@@ -13157,7 +13351,8 @@ impl Kernel {
                     link: (!path.trim_end_matches('/').ends_with("fdinfo")).then_some(target_path),
                     ..abi::Stat::default()
                 };
-                self.fill_stat_names(vfs, pid, &mut st).await;
+                self.fill_stat_names_inner(vfs, pid, &mut st, Some(&mut checked_etc))
+                    .await;
                 combined.insert(
                     name.clone(),
                     Dirent {
@@ -13174,32 +13369,175 @@ impl Kernel {
             return Ok(json!(&all[start..end]));
         }
 
-        let dir_entries = vfs.readdir(pid, StartAnchor::AtFdCwd, path).await?;
-        let total = dir_entries.len();
-        let start = (cookie as usize).min(total);
-        let max_items = count.map(|c| c as usize).unwrap_or(total);
-        let end = start.saturating_add(max_items).min(total);
+        let mut checked_etc = false;
+        let resolved = vfs
+            .resolve_open(
+                pid,
+                StartAnchor::AtFdCwd,
+                path,
+                abi::O_PATH | abi::O_DIRECTORY,
+            )
+            .await?;
+        let vfs::walk::WalkResult::Found {
+            pin,
+            entry: dir_entry,
+            ..
+        } = resolved
+        else {
+            return Err(Errno::ENOENT.into());
+        };
         let base = if path == "/" {
             ""
         } else {
             path.trim_end_matches('/')
         };
-        let mut out = Vec::with_capacity(end.saturating_sub(start));
-        for de in &dir_entries[start..end] {
-            let child_path = format!("{base}/{}", de.name);
-            let mut stat = vfs
-                .statat(pid, StartAnchor::AtFdCwd, &child_path, false)
-                .await
-                .ok();
-            if let Some(st) = stat.as_mut() {
-                self.fill_stat_names(vfs, pid, st).await;
-                if de.name != "." && de.name != ".." {
-                    self.fill_symlink_target(vfs, pid, StartAnchor::AtFdCwd, &child_path, st)
+
+        if pin.fstype() == vfs::FsType::Proc {
+            let dir_entries = vfs.readdir(pid, StartAnchor::AtFdCwd, path).await?;
+            let total = dir_entries.len();
+            let start = usize::try_from(cookie).unwrap_or(total).min(total);
+            let max_items = count
+                .map(|c| usize::try_from(c).unwrap_or(total))
+                .unwrap_or(total);
+            let end = start.saturating_add(max_items).min(total);
+            let mut out = Vec::with_capacity(end.saturating_sub(start));
+            for de in &dir_entries[start..end] {
+                let child_path = format!("{base}/{}", de.name);
+                let mut stat = vfs
+                    .statat(pid, StartAnchor::AtFdCwd, &child_path, false)
+                    .await
+                    .ok();
+                if let Some(st) = stat.as_mut() {
+                    self.fill_stat_names_inner(vfs, pid, st, Some(&mut checked_etc))
+                        .await;
+                    if de.name != "." && de.name != ".." {
+                        self.fill_symlink_target(vfs, pid, StartAnchor::AtFdCwd, &child_path, st)
+                            .await;
+                    }
+                }
+                out.push(Dirent {
+                    name: de.name.clone(),
+                    stat,
+                });
+            }
+            return Ok(json!(out));
+        }
+
+        let cred = vfs.process_cred(pid)?;
+        let ns = vfs.process_namespace(pid)?;
+        let page_entries: Vec<vfs::DirEntry> =
+            if cookie == 0 && count.is_some_and(|c| c <= vfs::DIR_PAGE_MAX as u64) {
+                let max_items = count.unwrap_or(0) as usize;
+                pin.guard_op(
+                    &cred,
+                    false,
+                    false,
+                    pin.fs()
+                        .read_dir_page(&cred, &dir_entry.handle, 0, max_items),
+                )
+                .await?
+                .entries
+            } else {
+                let dir_entries = pin
+                    .guard_op(
+                        &cred,
+                        false,
+                        false,
+                        pin.fs().read_dir(&cred, &dir_entry.handle),
+                    )
+                    .await?;
+                let total = dir_entries.len();
+                let start = usize::try_from(cookie).unwrap_or(total).min(total);
+                let max_items = count
+                    .map(|c| usize::try_from(c).unwrap_or(total))
+                    .unwrap_or(total);
+                let end = start.saturating_add(max_items).min(total);
+                dir_entries
+                    .into_iter()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect()
+            };
+
+        let can_fast_lookup = !pin.is_detached() && ns.borrow().id() == pin.ns_id();
+        let mut out = Vec::with_capacity(page_entries.len());
+        for de in page_entries {
+            let use_fallback = !can_fast_lookup
+                || de.name == "."
+                || de.name == ".."
+                || ns.borrow().may_be_mountpoint_name(pin.id(), &de.name);
+            let mut stat = if use_fallback {
+                let child_path = format!("{base}/{}", de.name);
+                let mut st = vfs
+                    .statat(pid, StartAnchor::AtFdCwd, &child_path, false)
+                    .await
+                    .ok();
+                if let Some(s) = st.as_mut()
+                    && de.name != "."
+                    && de.name != ".."
+                {
+                    self.fill_symlink_target(vfs, pid, StartAnchor::AtFdCwd, &child_path, s)
                         .await;
                 }
+                st
+            } else {
+                match pin
+                    .guard_op(
+                        &cred,
+                        false,
+                        false,
+                        pin.fs().lookup(&cred, &dir_entry.handle, &de.name),
+                    )
+                    .await
+                {
+                    Ok(child) => {
+                        if ns.borrow().is_mountpoint(pin.id(), child.handle.node) {
+                            let child_path = format!("{base}/{}", de.name);
+                            let mut st = vfs
+                                .statat(pid, StartAnchor::AtFdCwd, &child_path, false)
+                                .await
+                                .ok();
+                            if let Some(s) = st.as_mut() {
+                                self.fill_symlink_target(
+                                    vfs,
+                                    pid,
+                                    StartAnchor::AtFdCwd,
+                                    &child_path,
+                                    s,
+                                )
+                                .await;
+                            }
+                            st
+                        } else {
+                            let mut st = vfs::stat::stat(
+                                &child.handle.fs,
+                                child.handle.node,
+                                &child.metadata,
+                            );
+                            if child.metadata.file_type == FileType::Symlink
+                                && let Ok(target) = pin
+                                    .guard_op(
+                                        &cred,
+                                        false,
+                                        false,
+                                        pin.fs().read_link(&cred, &child.handle),
+                                    )
+                                    .await
+                            {
+                                st.link = Some(target);
+                            }
+                            Some(st)
+                        }
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(st) = stat.as_mut() {
+                self.fill_stat_names_inner(vfs, pid, st, Some(&mut checked_etc))
+                    .await;
             }
             out.push(Dirent {
-                name: de.name.clone(),
+                name: de.name,
                 stat,
             });
         }
@@ -18804,13 +19142,13 @@ mod l25c_ioctl_validation_tests {
             {
                 let mut rt = kernel.vfs_rt.borrow_mut();
                 rt.usr_fs_id = base_usr_fs_id;
-                rt.usr_blob_paths.clear();
-                rt.usr_blob_paths.insert(
+                let mut blob_paths = HashMap::new();
+                blob_paths.insert(
                     comp_entry.handle.node.ino,
                     "/usr/bin/compositor.wasm".to_string(),
                 );
-                rt.usr_blob_paths
-                    .insert(init_entry.handle.node.ino, "/usr/bin/init.wasm".to_string());
+                blob_paths.insert(init_entry.handle.node.ino, "/usr/bin/init.wasm".to_string());
+                rt.usr_blob_paths = Rc::new(blob_paths);
             }
 
             // Build a higher-priority `sysext` layer overriding ONLY `/usr/bin/exportd`, plus a
@@ -21025,5 +21363,317 @@ mod l25c_ioctl_validation_tests {
             dm_reg.remove_mapping(&rcred, "p4ro").await.unwrap();
         })
         .expect("future ready");
+    }
+
+    #[test]
+    fn r5_negative_uid_gid_cache_hits_bounds_and_invalidation() {
+        let kernel = Kernel::new("r5-neg-cache", "inst-r5-neg-cache").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            // Prepare `/tmp/r5-neg` containing unmapped owners, a mapped file, a symlink,
+            // and a mounted child filesystem to verify `eval_getdents` fast-path + fallback.
+            vfs.mkdirat(INIT, StartAnchor::Root, "/tmp/r5-neg", 0o755)
+                .await
+                .unwrap();
+            for (name, uid, gid) in [
+                ("a-unmapped", 4242u32, 4343u32),
+                ("b-unmapped", 4244u32, 4345u32),
+                ("c-root", 0u32, 0u32),
+            ] {
+                let p = format!("/tmp/r5-neg/{name}");
+                let fd = vfs
+                    .openat(
+                        INIT,
+                        StartAnchor::Root,
+                        &p,
+                        abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
+                        0o644,
+                    )
+                    .await
+                    .unwrap();
+                vfs.close(INIT, fd).await.unwrap();
+                vfs.setattrat(
+                    INIT,
+                    StartAnchor::Root,
+                    &p,
+                    &SetAttr {
+                        uid: Some(uid),
+                        gid: Some(gid),
+                        ..SetAttr::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            vfs.symlinkat(INIT, "a-unmapped", StartAnchor::Root, "/tmp/r5-neg/d-link")
+                .await
+                .unwrap();
+            vfs.mkdirat(INIT, StartAnchor::Root, "/tmp/r5-neg/e-mnt", 0o755)
+                .await
+                .unwrap();
+            let child_mem = Rc::new(MemFs::new(
+                FsId("tmpfs:r5-child-mnt".into()),
+                88,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let child_dev = child_mem.id().dev();
+            let sys_ns = vfs.system_namespace();
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &Cred::root(),
+                Rc::new(MountBacking::new(
+                    child_mem as Rc<dyn Filesystem>,
+                    vfs::FsType::TmpFs,
+                )),
+                None,
+                "tmpfs",
+                "/tmp/r5-neg/e-mnt",
+                MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 1. First `eval_getdents`: refreshes `/etc/{passwd,group}` ONCE for all unmapped IDs.
+            let val = kernel
+                .eval_getdents(&vfs, INIT, None, false, 0, 0o022, "/tmp/r5-neg", 0, None)
+                .await
+                .unwrap();
+            let entries: Vec<Dirent> = serde_json::from_value(val).unwrap();
+            let by_name: HashMap<String, abi::Stat> = entries
+                .iter()
+                .filter_map(|d| d.stat.clone().map(|s| (d.name.clone(), s)))
+                .collect();
+            assert_eq!(by_name["a-unmapped"].user, "4242");
+            assert_eq!(by_name["a-unmapped"].group, "4343");
+            assert_eq!(by_name["b-unmapped"].user, "4244");
+            assert_eq!(by_name["b-unmapped"].group, "4345");
+            assert_eq!(by_name["c-root"].user, "root");
+            assert_eq!(by_name["c-root"].group, "root");
+            assert_eq!(by_name["d-link"].link.as_deref(), Some("a-unmapped"));
+            assert_eq!(
+                by_name["e-mnt"].dev, child_dev,
+                "mountpoint entry in eval_getdents must cross into mounted child fs"
+            );
+            {
+                let rt = kernel.vfs_rt.borrow();
+                assert_eq!(rt.account_cache_refresh_count, 1);
+                assert!(rt.negative_uid_names.contains(&4242));
+                assert!(rt.negative_gid_names.contains(&4343));
+                assert!(rt.negative_uid_names.contains(&4244));
+                assert!(rt.negative_gid_names.contains(&4345));
+            }
+
+            // 2. Paginated `eval_getdents` (`cookie=0, count=2` fast path + `cookie=2, count=2`)
+            //    and repeated `fill_stat_names` must hit the negative cache with ZERO extra parses.
+            let p0: Vec<Dirent> = serde_json::from_value(
+                kernel
+                    .eval_getdents(&vfs, INIT, None, false, 0, 0o022, "/tmp/r5-neg", 0, Some(2))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let p1: Vec<Dirent> = serde_json::from_value(
+                kernel
+                    .eval_getdents(&vfs, INIT, None, false, 0, 0o022, "/tmp/r5-neg", 2, Some(2))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(p0.len(), 2);
+            assert_eq!(p1.len(), 2);
+            assert_eq!(p0[0].name, entries[0].name);
+            assert_eq!(p0[1].name, entries[1].name);
+            assert_eq!(p1[0].name, entries[2].name);
+            assert_eq!(p1[1].name, entries[3].name);
+
+            for _ in 0..20 {
+                let mut st = abi::Stat {
+                    uid: 4242,
+                    gid: 4343,
+                    ..abi::Stat::default()
+                };
+                kernel.fill_stat_names(&vfs, INIT, &mut st).await;
+                assert_eq!(st.user, "4242");
+                assert_eq!(st.group, "4343");
+            }
+            assert_eq!(
+                kernel.vfs_rt.borrow().account_cache_refresh_count,
+                1,
+                "negative cache hits must not re-parse /etc/passwd + /etc/group"
+            );
+
+            // 3. Boundedness: querying > MAX_NEGATIVE_ACCOUNT_CACHE distinct unmapped IDs
+            //    keeps both negative caches strictly bounded without triggering re-parses.
+            for offset in 0..(MAX_NEGATIVE_ACCOUNT_CACHE + 64) as u32 {
+                let mut st = abi::Stat {
+                    uid: 20_000 + offset,
+                    gid: 30_000 + offset,
+                    ..abi::Stat::default()
+                };
+                kernel.fill_stat_names(&vfs, INIT, &mut st).await;
+                assert_eq!(st.user, (20_000 + offset).to_string());
+                assert_eq!(st.group, (30_000 + offset).to_string());
+            }
+            {
+                let rt = kernel.vfs_rt.borrow();
+                assert_eq!(rt.negative_uid_names.len(), MAX_NEGATIVE_ACCOUNT_CACHE);
+                assert_eq!(rt.negative_gid_names.len(), MAX_NEGATIVE_ACCOUNT_CACHE);
+                assert_eq!(rt.account_cache_refresh_count, 1);
+            }
+
+            // 4. Invalidation when `/etc/passwd` and `/etc/group` are updated on disk.
+            let mut st_reseed = abi::Stat {
+                uid: 4242,
+                gid: 4343,
+                ..abi::Stat::default()
+            };
+            kernel.fill_stat_names(&vfs, INIT, &mut st_reseed).await;
+            assert!(kernel.vfs_rt.borrow().negative_uid_names.contains(&4242));
+            assert!(kernel.vfs_rt.borrow().negative_gid_names.contains(&4343));
+
+            let pw_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/etc/passwd",
+                    abi::O_WRONLY | abi::O_APPEND,
+                    0,
+                )
+                .await
+                .unwrap();
+            vfs.write(INIT, pw_fd, b"r5user:x:4242:4343:R5:/home/r5user:/bin/sh\n")
+                .await
+                .unwrap();
+            vfs.close(INIT, pw_fd).await.unwrap();
+            let gr_fd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/etc/group",
+                    abi::O_WRONLY | abi::O_APPEND,
+                    0,
+                )
+                .await
+                .unwrap();
+            vfs.write(INIT, gr_fd, b"r5group:x:4343:\n").await.unwrap();
+            vfs.close(INIT, gr_fd).await.unwrap();
+
+            let mut st_after_etc = abi::Stat {
+                uid: 4242,
+                gid: 4343,
+                ..abi::Stat::default()
+            };
+            kernel.fill_stat_names(&vfs, INIT, &mut st_after_etc).await;
+            assert_eq!(st_after_etc.user, "r5user");
+            assert_eq!(st_after_etc.group, "r5group");
+            {
+                let rt = kernel.vfs_rt.borrow();
+                assert_eq!(rt.account_cache_refresh_count, 2);
+                assert!(!rt.negative_uid_names.contains(&4242));
+                assert!(!rt.negative_gid_names.contains(&4343));
+            }
+
+            // 5. Invalidation when `homed` dynamic userdb activates a previously unmapped UID/GID.
+            let mut st_homed = abi::Stat {
+                uid: 60_123,
+                gid: 60_123,
+                ..abi::Stat::default()
+            };
+            kernel.fill_stat_names(&vfs, INIT, &mut st_homed).await;
+            assert_eq!(st_homed.user, "60123");
+            assert_eq!(st_homed.group, "60123");
+            assert!(kernel.vfs_rt.borrow().negative_uid_names.contains(&60_123));
+            assert_eq!(kernel.vfs_rt.borrow().account_cache_refresh_count, 2);
+
+            let priv_rec = abi::homed::HomedPrivileged {
+                hashed_password: vec![kernel::accounts::hash_password("pw", [0x11u8; 16])],
+            };
+            let priv_sha =
+                image::digest(&abi::homed::encode_homed_privileged(&priv_rec).unwrap());
+            let signed = abi::homed::SignedHomedRecord {
+                record: abi::homed::HomedRecord {
+                    format: abi::homed::HOMED_RECORD_FORMAT.to_string(),
+                    version: abi::homed::HOMED_RECORD_VERSION,
+                    user_name: "r5homed".to_string(),
+                    uid: 60_123,
+                    gid: 60_123,
+                    real_name: "R5 Homed".to_string(),
+                    home_directory: "/home/r5homed".to_string(),
+                    shell: "/bin/sh".to_string(),
+                    member_of: vec![],
+                    environment: vec![],
+                    quota_bytes: None,
+                    storage: abi::homed::HomedStorage::Luks2 {
+                        image_path: "/home/r5homed.home".to_string(),
+                        luks_uuid: "22222222-3333-4444-5555-666666666666".to_string(),
+                        luks_cipher: abi::homed::HOMED_LUKS_CIPHER.to_string(),
+                        luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                    },
+                    pqc_pubkey_b64: None,
+                    privileged_hash_sha384: priv_sha,
+                    revision: 1,
+                    last_change_usec: 1_735_000_000_000_000,
+                },
+                signature: abi::homed::HomedSignature {
+                    alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.to_string(),
+                    signer_key_id: "b".repeat(96),
+                    sig_b64: image::b64url_encode(&[0u8; 4627]),
+                },
+                privileged: Some(priv_rec),
+            };
+            {
+                let static_pw =
+                    kernel::accounts::parse_passwd(kernel::accounts::DEFAULT_PASSWD).unwrap();
+                let static_gr =
+                    kernel::accounts::parse_group(kernel::accounts::DEFAULT_GROUP).unwrap();
+                let rt = kernel.vfs_rt.borrow();
+                let mut hst = rt.homed_state.borrow_mut();
+                hst.registry
+                    .register_active(signed, &static_pw, &static_gr, "/home/r5homed")
+                    .unwrap();
+                hst.mount_gen = hst.mount_gen.wrapping_add(1);
+            }
+
+            let mut st_after_homed = abi::Stat {
+                uid: 60_123,
+                gid: 60_123,
+                ..abi::Stat::default()
+            };
+            kernel.fill_stat_names(&vfs, INIT, &mut st_after_homed).await;
+            assert_eq!(st_after_homed.user, "r5homed");
+            assert_eq!(st_after_homed.group, "r5homed");
+            {
+                let rt = kernel.vfs_rt.borrow();
+                assert_eq!(rt.account_cache_refresh_count, 3);
+                assert!(!rt.negative_uid_names.contains(&60_123));
+                assert!(!rt.negative_gid_names.contains(&60_123));
+            }
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r5_usr_blob_paths_rc_shared_and_sysmon_wiring() {
+        let kernel = Kernel::new("r5-rc-blobs", "inst-r5-rc-blobs").unwrap();
+        let first = Rc::clone(&kernel.vfs_rt.borrow().usr_blob_paths);
+        let second = Rc::clone(&kernel.vfs_rt.borrow().usr_blob_paths);
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "usr_blob_paths clones must share one Rc without deep-cloning the HashMap"
+        );
+        assert_eq!(
+            crate::canonical_verified_service_path("/usr/bin/sysmon"),
+            Some(("/usr/bin/sysmon", "sysmon"))
+        );
+        assert_eq!(
+            crate::builtin_app_id_for_verified_service("sysmon"),
+            Some("sysmon")
+        );
     }
 }

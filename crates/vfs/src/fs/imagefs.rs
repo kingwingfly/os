@@ -1017,6 +1017,7 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/share/gui/editor",
                 "/usr/share/gui/preview",
                 "/usr/share/gui/present",
+                "/usr/share/gui/sysmon",
             ] {
                 entries.push(ImageEntry {
                     path: path.into(),
@@ -1040,6 +1041,7 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/bin/editor",
                 "/usr/bin/preview",
                 "/usr/bin/present-app",
+                "/usr/bin/sysmon",
                 os_gui_proto::SAMPLE_BUNDLE,
                 os_gui_proto::TERMINAL_BUNDLE,
                 os_gui_proto::FILES_BUNDLE,
@@ -1048,6 +1050,7 @@ impl<B: BlobStore> ImageFs<B> {
                 os_gui_proto::EDITOR_BUNDLE,
                 os_gui_proto::PREVIEW_BUNDLE,
                 os_gui_proto::PRESENT_BUNDLE,
+                "/usr/share/gui/sysmon/sysmon.json",
                 "/usr/share/desktop/associations.json",
                 "/usr/share/os/config.json",
             ] {

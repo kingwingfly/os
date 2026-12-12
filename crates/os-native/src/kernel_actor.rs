@@ -574,7 +574,8 @@ pub struct KernelActor {
     /// Digest-verified `/usr/bin/<name>` SHA-384 table for GUI services and built-in apps (`USER3-P1-01`).
     pub trusted_gui_digests: HashMap<String, String>,
     /// Digest-verified GUI image identity per live PID (e.g. `"desktop-shell"`, `"greeter"`,
-    /// `"terminal"`, `"files"`, `"mounts"`, `"settings"`, `"editor"`, `"preview"`, `"present-app"`).
+    /// `"terminal"`, `"files"`, `"mounts"`, `"settings"`, `"sysmon"`, `"editor"`, `"preview"`,
+    /// `"present-app"`).
     pub verified_gui_images: HashMap<u32, &'static str>,
     /// Supervised GUI unit image (`"desktop-shell"` or `"greeter"`) spawned by verified `init`.
     pub gui_unit_images: HashMap<u32, &'static str>,
@@ -689,6 +690,7 @@ fn canonical_gui_service_path(path: &str) -> Option<(&'static str, &'static str)
         "editor" => Some(("/usr/bin/editor", "editor")),
         "preview" => Some(("/usr/bin/preview", "preview")),
         "present-app" => Some(("/usr/bin/present-app", "present-app")),
+        "sysmon" => Some(("/usr/bin/sysmon", "sysmon")),
         _ => None,
     }
 }
@@ -723,6 +725,7 @@ fn builtin_app_id_for_gui_service(service: &str) -> Option<&'static str> {
         "editor" => Some("editor"),
         "preview" => Some("preview"),
         "present-app" => Some("present"),
+        "sysmon" => Some("sysmon"),
         _ => None,
     }
 }

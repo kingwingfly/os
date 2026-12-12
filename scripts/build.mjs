@@ -193,7 +193,7 @@ async function copyTree(from, to) {
     else await copy(join(from, item.name), join(to, item.name));
   }
 }
-const serviceBins = ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
+const serviceBins = ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'sysmon'];
 const systemAssets = ['coreutils', 'utilities', 'dash', ...serviceBins.filter(name => name !== 'early_init')]
   .map(name => `/usr/bin/${name}.wasm`);
 const previews = [
@@ -526,6 +526,13 @@ await writeFile(join(out, presentAsset), JSON.stringify({
   css: tooltipCss + '\n' + (await readFile('web/gui/present/present.css', 'utf8')),
   js: tooltipJs + '\n' + (await readFile('web/gui/present/present.js', 'utf8')),
 }));
+const sysmonAsset = '/usr/share/gui/sysmon/sysmon.json';
+await mkdir(dirname(join(out, sysmonAsset)), { recursive: true });
+await writeFile(join(out, sysmonAsset), JSON.stringify({
+  html: await readFile('web/gui/sysmon/index.html', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/sysmon/sysmon.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/sysmon/sysmon.js', 'utf8')),
+}));
 const osConfigAsset = '/usr/share/os/config.json';
 await mkdir(dirname(join(out, osConfigAsset)), { recursive: true });
 await writeFile(join(out, osConfigAsset), JSON.stringify({ version: 1, games }));
@@ -536,7 +543,7 @@ const transformed = { format: LOCAL_FORMAT, digests: transformedDigests };
 // What the kernel's /usr says of its binaries (crates/worker/src/usr.rs), which it cannot ask the
 // assets: their sizes, plus pre-transformed sidecar integrity metadata.
 const sizes = {};
-for (const asset of [...systemAssets, docAsset, terminalAsset, filesAsset, mountsAsset, settingsAsset, editorAsset, previewAsset, presentAsset, osConfigAsset, associationsAsset, '/pkg/frontend_bg.wasm']) sizes[asset] = (await stat(join(out, asset))).size;
+for (const asset of [...systemAssets, docAsset, terminalAsset, filesAsset, mountsAsset, settingsAsset, editorAsset, previewAsset, presentAsset, sysmonAsset, osConfigAsset, associationsAsset, '/pkg/frontend_bg.wasm']) sizes[asset] = (await stat(join(out, asset))).size;
 await writeFile(join(out, 'usr/manifest.json'), JSON.stringify({ ...sizes, transformed }));
 await build({
   absWorkingDir: root,
