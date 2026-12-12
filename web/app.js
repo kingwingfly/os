@@ -38,6 +38,7 @@ import { installLocalFiles } from './local-files.js';
 import { shareMount, attachShared, sharedMounts, revokeMount, mountTransports, sharingDialog, mountLocal, localMountList, unmountLocal, activatePrivate, localMounts } from './mount-api.js';
 import { installDesktopCompatBridge } from './gui/compat-bridge.js';
 import { installStage0BootMenu } from './stage0-menu.js';
+import './gui/tooltip.js';
 
 installLocalFiles();
 installStage0BootMenu();
@@ -356,15 +357,17 @@ async function handleFinalizeSaKey(action, ctx = {}) {
     }, null, 2);
     void showOneTimeSecretDialog({
       kind: 'sa-key',
-      title: `Service Account PQC Key (${stashed.sa_id})`,
-      subtitle: 'Generated locally in your browser (ML-DSA-87 + ML-KEM-1024) and registered via scoped /dev/cloud-ctl. Only public keys were uploaded. Save this private key bundle now — it will not be shown again.',
+      title: `Service Account Key (${stashed.sa_id})`,
+      subtitle: 'Generated locally — only the public key was uploaded. Save this private key now; it will not be shown again.',
+      badgeLabel: 'PQC',
+      badgeTooltip: 'ML-DSA-87 + ML-KEM-1024 generated locally; only public keys uploaded via /dev/cloud-ctl',
       secretText: clientSecretDoc,
       filename: `${stashed.org_slug}-${stashed.sa_id}-${stashed.kid.slice(0, 12)}.pqc-sa-key.json`,
       requireAck: false,
     });
     return {
       status: 'action_done',
-      notice: `Created ML-DSA-87 + ML-KEM-1024 key ${stashed.kid.slice(0, 16)}… for ${stashed.sa_id} (save private key from dialog).`,
+      notice: `Created PQC key ${stashed.kid.slice(0, 12)}… for ${stashed.sa_id} — save it from the dialog.`,
     };
   } finally {
     if (pendingSaKeys.get(keyRequestId) === stashed) {
@@ -566,7 +569,9 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
       void showOneTimeSecretDialog({
         kind: 'publisher-key',
         title: `Offline CI Publisher Key (${orgSlug}/${finalSlug})`,
-        subtitle: 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle generated inside the isolated vault Worker. Only public keys were uploaded to Cloud. Download this bundle now — it will not be shown again.',
+        subtitle: 'Dual-signed publisher key generated in your local vault. Only public keys were uploaded. Download now — it will not be shown again.',
+        badgeLabel: 'Dual-Signed',
+        badgeTooltip: 'ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle',
         secretText: secretDoc,
         filename: `${orgSlug}-${finalSlug}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
         requireAck: false,
@@ -577,7 +582,7 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
         ? (canRevealSecret
             ? `Registered Offline CI publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) — save private bundle from dialog.`
             : `Registered Offline CI publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…), but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`)
-        : `Created ZK-wrapped publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) for ${recipientCount} owner(s).`,
+        : `Created encrypted publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) for ${recipientCount} owner(s).`,
     };
   } finally {
     offlineBundleB64 = '';
@@ -658,7 +663,9 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
         void showOneTimeSecretDialog({
           kind: 'publisher-key',
           title: `Rotated Offline CI Publisher Key (${orgSlug}/${target.slug || target.id} v${committedVer})`,
-          subtitle: 'New dual ML-DSA-87 + SLH-DSA-SHA2-256s seed bundle. Replace the previous exported CI key — this bundle is shown only once.',
+          subtitle: 'New dual-signed publisher key generated. Replace the previous exported CI key — this bundle is shown only once.',
+          badgeLabel: 'Dual-Signed',
+          badgeTooltip: 'ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle',
           secretText: secretDoc,
           filename: `${orgSlug}-${target.slug || target.id}-v${committedVer}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
           requireAck: false,
@@ -728,7 +735,7 @@ async function handlePublishCatalogDdi(action, ctx = {}) {
   const itemId = rpcRes?.item?.id || `ddi:${scope === 'official_public' ? 'official_public' : orgSlug}:${slug}:${version}`;
   return {
     item: rpcRes?.item ?? null,
-    notice: `Published dual-signed v4 DDI "${itemId}" (${kind} · ${scope}).`,
+    notice: `Published signed image "${itemId}" (${kind} · ${scope}).`,
   };
 }
 
@@ -751,7 +758,7 @@ async function handleApproveDekRequest(action, ctx = {}) {
   }, ctx);
   const who = rpcRes?.requester_username ? ` for ${rpcRes.requester_username}` : '';
   return {
-    notice: `Approved DEK request${who} on ${volumeId} (epoch ${rpcRes?.key_epoch ?? '?'}).`,
+    notice: `Approved encryption key access${who} on ${volumeId}.`,
   };
 }
 
@@ -770,7 +777,7 @@ async function handleRotateVolumeDek(action, ctx = {}) {
   const count = Number(rpcRes?.recipient_count) || 0;
   const newKeyEpoch = rpcRes?.new_key_epoch ?? rpcRes?.newKeyEpoch ?? '?';
   return {
-    notice: `Rotated DEK for ${volumeId} to epoch ${newKeyEpoch} (${count} approved holder${count === 1 ? '' : 's'} only).`,
+    notice: `Rotated encryption key for ${volumeId} (${count} approved holder${count === 1 ? '' : 's'}).`,
   };
 }
 
@@ -785,7 +792,7 @@ async function handleVaultAction(action) {
     if (!lockRes.workerErased) {
       throw new Error(lockRes.workerError || 'Failed to erase vault bundle from kernel Worker memory.');
     }
-    return { notice: 'Vault locked and secret bundle zeroized from kernel memory.' };
+    return { notice: 'Vault locked and keys cleared.' };
   }
   if (op === 'set_strict_volatile') {
     const res = await setStrictVolatileMode(Boolean(action?.enabled), { origin, kernelPort: port });
@@ -810,8 +817,8 @@ async function handleVaultAction(action) {
     }
     return {
       notice: res.strict_volatile
-        ? 'Strict volatile-only mode enabled (server unlock share cleared & IDB wiped).'
-        : 'Reload split-share custody enabled (applies on next vault unlock).',
+        ? 'Memory-only vault mode enabled.'
+        : 'Auto-unlock across reloads enabled (applies on next unlock).',
     };
   }
   if (op === 'unlock') {
@@ -819,7 +826,7 @@ async function handleVaultAction(action) {
     if (!res?.unlocked || !res?.workerAck) {
       throw new Error('Vault unlock was not acknowledged by the dedicated kernel Worker.');
     }
-    return { notice: 'Vault unlocked in dedicated kernel Worker memory.' };
+    return { notice: 'Vault unlocked.' };
   }
   if (op === 'enroll_vault') {
     // Codex H3: NEVER pass `null`! Bind enrollment explicitly to the displayed & attached kernel
@@ -855,7 +862,9 @@ async function handleVaultAction(action) {
       await showOneTimeSecretDialog({
         kind: 'recovery-key',
         title: 'Save Your Account Recovery Key',
-        subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline — it is shown only once and is required to recover your vault if you forget your passphrase.',
+        subtitle: 'Your encrypted vault is ready. Save this one-time recovery key offline — it will not be shown again.',
+        badgeLabel: 'PQC',
+        badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
         secretText: formatRecoveryKeyDisplay(enrolled.recovery_key_display),
         filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
         username: kernelCloud.cloud_user,
@@ -864,7 +873,7 @@ async function handleVaultAction(action) {
         requireAck: true,
       });
     }
-    return { notice: 'Vault enrolled (ML-KEM-1024 + ML-DSA-87). Recovery key acknowledged.' };
+    return { notice: 'Vault ready. Recovery key acknowledged.' };
   }
   if (op === 'verify_recovery_key') {
     const res = await pqcVerifyRecoveryKeyDryRun(action?.recovery_key, {
@@ -891,7 +900,7 @@ async function handleVaultAction(action) {
       kernelPort: port,
       onSessionRotated: handleSessionRotated,
     });
-    return { notice: 'Cloud password updated, vault reload wrap rebound, and kernel credentials refreshed.' };
+    return { notice: 'Cloud password updated and session refreshed.' };
   }
   if (op === 'recover') {
     await pqcRecoverPassword(action?.username, action?.recovery_key, action?.new_password, {
@@ -926,8 +935,10 @@ async function handleVaultAction(action) {
           ? 'Save & Verify Your New Recovery Key'
           : `Confirm Your Recovery Key (Key Version v${newVer || ''})`,
         subtitle: typeof res?.recovery_key_display === 'string' && res.recovery_key_display
-          ? 'Your recovery key has been rotated. Save this new 256-bit key offline and complete the 2-group spot-check before continuing.'
-          : 'Your ML-KEM-1024 + ML-DSA-87 identity keys were rotated and re-wrapped under this 256-bit recovery key. Save an offline copy and complete the 2-group spot-check to confirm backup.',
+          ? 'Your recovery key has been rotated. Save this new key offline and verify two groups below.'
+          : 'Your identity keys were rotated and re-wrapped under this recovery key. Save an offline copy and verify two groups below.',
+        badgeLabel: 'PQC',
+        badgeTooltip: 'CNSA 2.0 identity keys · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
         secretText: displayKey,
         filename: `os-recovery-key-${uid || 'account'}-v${newVer || 'rotated'}.txt`,
         username: action?.username || priorStatus?.cloud_user || null,
@@ -940,7 +951,7 @@ async function handleVaultAction(action) {
         markRecoveryKeyVerified(uid, newVer, window.localStorage);
       }
     }
-    return { notice: `Identity keys rotated to key version ${res.new_key_version}, recovery key verified, and session credentials refreshed.` };
+    return { notice: `Identity keys rotated (version ${res.new_key_version}), recovery key verified, and session refreshed.` };
   }
   throw new Error(`Unsupported vault action: ${op}`);
 }
@@ -996,7 +1007,9 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
         await showOneTimeSecretDialog({
           kind: 'recovery-key',
           title: 'Save Your One-Time Root Recovery Key',
-          subtitle: 'Root PQC vault bootstrap succeeded with your independent root passphrase. Save this 256-bit recovery key offline before continuing — it will NOT be shown again, and the deployment bootstrap secret is now permanently disabled.',
+          subtitle: 'Root account ready. Save this one-time recovery key offline — it will not be shown again.',
+          badgeLabel: 'PQC',
+          badgeTooltip: '256-bit CNSA 2.0 recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
           secretText: recovery_key_display,
           filename: `os-root-recovery-key-${user_id || 'root'}.txt`,
           username: 'root',
@@ -1108,7 +1121,9 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
       await showOneTimeSecretDialog({
         kind: 'recovery-key',
         title: 'Save & Verify Your One-Time Recovery Key',
-        subtitle: 'Your Pure-PQC Cloud account is now registered. Copy or download this 256-bit recovery key offline and complete the 2-group spot-check before continuing — it will NOT be shown again.',
+        subtitle: 'Account created. Copy or download this recovery key offline and verify two groups below — it will not be shown again.',
+        badgeLabel: 'PQC',
+        badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
         secretText: displayKey,
         filename: `os-recovery-key-${user_id || cleanUser}.txt`,
         username: body?.username ?? cleanUser,

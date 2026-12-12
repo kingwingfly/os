@@ -256,7 +256,16 @@ pub fn Greeter(
                                     </button>
                                     <Show when=move || ready.get()>
                                         <p class="greeter-lock-hint">
-                                            {move || format!("No local password set. Run sudo passwd {} in Terminal to require one.", username.get())}
+                                            "No password set"
+                                            <span
+                                                class="info-tip"
+                                                tabindex="0"
+                                                role="img"
+                                                aria-label="More info"
+                                                data-tooltip=move || format!("Run sudo passwd {} in Terminal to set a password.", username.get())
+                                            >
+                                                "i"
+                                            </span>
                                         </p>
                                     </Show>
                                 }
@@ -424,9 +433,19 @@ pub fn Greeter(
                                     </form>
                                 }.into_any()
                             } else {
+                                let hint_tip = format!("Run sudo passwd {sel} in Terminal first to sign in as {sel}.");
                                 view! {
                                     <p class="greeter-lock-hint">
-                                        {format!("No local password set for '{sel}'. Run sudo passwd {sel} in Terminal first to sign in to the desktop as {sel}.")}
+                                        "Password required"
+                                        <span
+                                            class="info-tip"
+                                            tabindex="0"
+                                            role="img"
+                                            aria-label="More info"
+                                            data-tooltip=hint_tip
+                                        >
+                                            "i"
+                                        </span>
                                     </p>
                                 }.into_any()
                             }
@@ -733,14 +752,15 @@ pub fn Greeter(
                         </div>
                         <div class="greeter-brand-text">
                             <h1 id="greeter-title">"OS"</h1>
-                            <p class="greeter-subtitle">"Local browser workspace with optional Cloud sync"</p>
+                            <p class="greeter-subtitle">"Browser OS"</p>
                         </div>
                     </div>
                     <button
                         type="button"
                         class="greeter-theme-btn"
                         aria-label="Toggle color theme"
-                        title="Switch Light / Dark theme"
+                        data-tooltip="Switch Light / Dark theme"
+                        data-tooltip-align="end"
                         on:click=toggle_theme
                     >
                         {move || if theme.get() == "dark" { "Light" } else { "Dark" }}
@@ -787,10 +807,21 @@ pub fn Greeter(
                             <span class=move || if signed_in.get() { "greeter-dot online" } else { "greeter-dot" } aria-hidden="true"></span>
                             <p class="greeter-account">
                                 {move || if signed_in.get() {
-                                    format!("Cloud account: {} (local OS stays on local user)", current.get())
+                                    format!("Signed in as {}", current.get())
                                 } else {
-                                    "Local mode (Cloud signed out)".into()
+                                    "Local mode".into()
                                 }}
+                                <Show when=move || signed_in.get()>
+                                    <span
+                                        class="info-tip"
+                                        tabindex="0"
+                                        role="img"
+                                        aria-label="More info"
+                                        data-tooltip="Your local OS account stays independent of Cloud."
+                                    >
+                                        "i"
+                                    </span>
+                                </Show>
                             </p>
                         </div>
                         <button
@@ -808,7 +839,7 @@ pub fn Greeter(
                                 disabled=move || busy.get()
                                 on:click=move |_| submit("guest")
                             >
-                                "Sign out of Cloud & continue offline"
+                                "Sign out & continue offline"
                             </button>
                         </Show>
                     </div>
@@ -834,14 +865,36 @@ pub fn Greeter(
                     }
                 >
                     <div class="greeter-form-head">
-                        <h2>{move || if auth_tab.get() == "register" { "Create Cloud account (CNSA 2.0)" } else { "Cloud sign-in (optional)" }}</h2>
-                        <p class="greeter-form-hint">{crate::cloud_panel::CLOUD_MOUNT_EXPLICIT_NOTE}</p>
+                        <h2>
+                            {move || if auth_tab.get() == "register" { "Create Cloud account" } else { "Cloud sign-in" }}
+                            <Show
+                                when=move || auth_tab.get() == "register"
+                                fallback=move || view! {
+                                    <span
+                                        class="info-tip"
+                                        tabindex="0"
+                                        role="img"
+                                        aria-label="More info"
+                                        data-tooltip=crate::cloud_panel::CLOUD_MOUNT_EXPLICIT_NOTE
+                                    >
+                                        "i"
+                                    </span>
+                                }
+                            >
+                                <span
+                                    class="pqc-badge"
+                                    tabindex="0"
+                                    data-tooltip="Post-quantum encryption (CNSA 2.0: ML-KEM-1024 + ML-DSA-87 + Argon2id + AES-256-GCM). Passphrase never leaves your browser."
+                                >
+                                    "PQC"
+                                </span>
+                            </Show>
+                        </h2>
                     </div>
                     <div
                         class="cloud-auth-tabs"
                         role="tablist"
                         aria-label="Cloud authentication mode"
-                        style="display:flex;gap:6px;margin:0 0 10px;"
                     >
                         <button
                             type="button"
@@ -851,11 +904,6 @@ pub fn Greeter(
                             aria-selected=move || (auth_tab.get() == "signin").to_string()
                             data-cloud-tab="signin"
                             disabled=move || busy.get()
-                            style=move || if auth_tab.get() == "signin" {
-                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
-                            } else {
-                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
-                            }
                             on:click=move |_| {
                                 auth_tab.set("signin");
                                 confirm_password.set(String::new());
@@ -872,11 +920,6 @@ pub fn Greeter(
                             aria-selected=move || (auth_tab.get() == "register").to_string()
                             data-cloud-tab="register"
                             disabled=move || busy.get()
-                            style=move || if auth_tab.get() == "register" {
-                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
-                            } else {
-                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
-                            }
                             on:click=move |_| {
                                 auth_tab.set("register");
                                 password.set(String::new());
@@ -891,7 +934,7 @@ pub fn Greeter(
                         when=move || auth_tab.get() == "register"
                         fallback=move || view! {
                             <div class="greeter-field">
-                                <label for="login-user">"Cloud username"</label>
+                                <label for="login-user">"Username"</label>
                                 <input
                                     id="login-user"
                                     name="username"
@@ -905,12 +948,12 @@ pub fn Greeter(
                                 />
                             </div>
                             <div class="greeter-field">
-                                <label for="login-password">"Cloud password"</label>
+                                <label for="login-password">"Password"</label>
                                 <input
                                     id="login-password"
                                     name="password"
                                     type="password"
-                                    placeholder="Enter Cloud password"
+                                    placeholder="Enter password"
                                     autocomplete="current-password"
                                     required
                                     disabled=move || busy.get()
@@ -924,7 +967,6 @@ pub fn Greeter(
                             <p
                                 class="greeter-form-hint cloud-register-disabled-note"
                                 role="status"
-                                style="margin:0 0 8px;padding:8px 10px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel-subtle);color:var(--text-secondary);"
                             >
                                 {move || crate::cloud_panel::registration_disabled_note(&registration_mode.get())}
                             </p>
@@ -935,7 +977,18 @@ pub fn Greeter(
                             </p>
                         </Show>
                         <div class="greeter-field">
-                            <label for="register-user">"Choose Cloud username"</label>
+                            <label for="register-user">
+                                "Username"
+                                <span
+                                    class="info-tip"
+                                    tabindex="0"
+                                    role="img"
+                                    aria-label="More info"
+                                    data-tooltip="Start with a lowercase letter; up to 32 lowercase letters, digits, _ or -. Reserved names (root, admin, system, guest, root-*) are disallowed."
+                                >
+                                    "i"
+                                </span>
+                            </label>
                             <input
                                 id="register-user"
                                 name="register_username"
@@ -951,9 +1004,6 @@ pub fn Greeter(
                                     error.set(String::new());
                                 }
                             />
-                            <p class="greeter-form-hint">
-                                "Start with a lowercase letter; up to 32 lowercase letters, digits, _ or -. Reserved names (root, admin, system, guest, root-*) are disallowed."
-                            </p>
                             <Show when=move || register_user_hint().is_some()>
                                 <p class="greeter-error" role="alert">
                                     {move || register_user_hint().unwrap_or_default()}
@@ -961,12 +1011,23 @@ pub fn Greeter(
                             </Show>
                         </div>
                         <div class="greeter-field">
-                            <label for="register-password">"Cloud password"</label>
+                            <label for="register-password">
+                                "Password"
+                                <span
+                                    class="info-tip"
+                                    tabindex="0"
+                                    role="img"
+                                    aria-label="More info"
+                                    data-tooltip="Derived locally — never sent to server."
+                                >
+                                    "i"
+                                </span>
+                            </label>
                             <input
                                 id="register-password"
                                 name="register_password"
                                 type="password"
-                                placeholder="Create Cloud password (never sent to server)"
+                                placeholder="Create passphrase (stays on device)"
                                 autocomplete="new-password"
                                 required
                                 maxlength="512"
@@ -979,12 +1040,12 @@ pub fn Greeter(
                             />
                         </div>
                         <div class="greeter-field">
-                            <label for="register-password-confirm">"Confirm Cloud password"</label>
+                            <label for="register-password-confirm">"Confirm password"</label>
                             <input
                                 id="register-password-confirm"
                                 name="register_password_confirm"
                                 type="password"
-                                placeholder="Re-enter Cloud password"
+                                placeholder="Re-enter password"
                                 autocomplete="new-password"
                                 required
                                 maxlength="512"
@@ -1045,8 +1106,9 @@ pub fn Greeter(
                             </div>
                             <Show when=move || scope_volumes.get()>
                                 <div class="greeter-volume-extra">
-                                    <label for="greeter-volume-ids">"Volume IDs (optional, comma or space separated)"</label>
+                                    <label for="greeter-volume-ids">"Volume IDs (optional)"</label>
                                     <input id="greeter-volume-ids" type="text" name="volume_ids" autocomplete="off"
+                                        placeholder="vol-1, vol-2"
                                         prop:value=move || scope_volume_ids.get()
                                         on:input=move |e| scope_volume_ids.set(event_target_value(&e))/>
                                     <label class="greeter-check-row">
@@ -1091,7 +1153,7 @@ pub fn Greeter(
                     <details class="greeter-controls">
                         <summary>"Session controls"</summary>
                         <div class="greeter-controls-body">
-                            <p>"End session stops its commands in every window. Restart Machine stops all browser workloads in this Machine. Files are preserved."</p>
+                            <p>"Stops running workloads. Your files are kept."</p>
                             <div class="greeter-controls-actions">
                                 <Show when=move || can_end.get()>
                                     <button type="button" class="greeter-btn-secondary" disabled=move || busy.get() on:click=move |_| stop("end")>"End session"</button>

@@ -61,7 +61,8 @@ export function formatBootAttemptBadge(attemptRecord, securityFloor = null) {
           cls: 'bad',
           status: 'rollback-blocked',
           triesLeft: 0,
-          label: 'Blocked (< min_release_seq)',
+          label: 'Blocked',
+          tooltip: 'Below minimum security version (min_release_seq)',
           rollbackBlocked: true,
         });
       }
@@ -213,7 +214,7 @@ function failureHeading(failureOrKind) {
     return failureHeading(failureOrKind.kind);
   }
   switch (failureOrKind) {
-    case 'amutable_legacy_etc_reset_required': return 'Legacy Mutable /etc Root Incompatible (Amutable v1)';
+    case 'amutable_legacy_etc_reset_required': return 'Legacy Root Format Requires Reset';
     case 'legacy_profile': return 'Legacy Pre-PQC Profile Detected';
     case 'cloud_auth_required': return 'Cloud Sign-In Required';
     case 'cloud_offline': return 'Cloud Sysroot Unreachable';
@@ -322,7 +323,7 @@ export function installStage0BootMenu() {
         <div class="stage0-countdown is-paused" role="status" data-stage0-countdown data-stage0-countdown-state="paused">
           <div class="stage0-countdown-row">
             <span class="stage0-countdown-pill" data-stage0-countdown-seconds>Paused</span>
-            <span class="stage0-countdown-text" data-stage0-countdown-text>Auto-boot paused — press Enter or click Boot Selected when ready.</span>
+            <span class="stage0-countdown-text" data-stage0-countdown-text>Auto-boot paused</span>
           </div>
           <div class="stage0-countdown-track" role="progressbar" aria-label="Auto-boot countdown (paused)" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${roundedPct}">
             <div class="stage0-countdown-bar" data-stage0-countdown-bar style="width: ${pct.toFixed(1)}%"></div>
@@ -334,7 +335,7 @@ export function installStage0BootMenu() {
       <div class="stage0-countdown is-active" role="status" aria-live="off" data-stage0-countdown data-stage0-countdown-state="active">
         <div class="stage0-countdown-row">
           <span class="stage0-countdown-pill" data-stage0-countdown-seconds>${countdown}s</span>
-          <span class="stage0-countdown-text" data-stage0-countdown-text>Auto-booting &ldquo;${escHtml(label)}&rdquo; in ${countdown}s &mdash; press any key or click to pause</span>
+          <span class="stage0-countdown-text" data-stage0-countdown-text>Booting &ldquo;${escHtml(label)}&rdquo; in ${countdown}s</span>
           <button type="button" class="stage0-countdown-pause" data-stage0-countdown-pause>Pause</button>
         </div>
         <div class="stage0-countdown-track" role="progressbar" aria-label="Auto-boot countdown" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${roundedPct}">
@@ -360,7 +361,7 @@ export function installStage0BootMenu() {
       wrap.classList.add('is-paused');
       wrap.dataset.stage0CountdownState = 'paused';
       if (pill) pill.textContent = 'Paused';
-      if (text) text.textContent = 'Auto-boot paused — press Enter or click Boot Selected when ready.';
+      if (text) text.textContent = 'Auto-boot paused';
       if (pauseBtn) pauseBtn.remove();
       if (track) {
         track.setAttribute('aria-label', 'Auto-boot countdown (paused)');
@@ -377,7 +378,7 @@ export function installStage0BootMenu() {
       wrap.classList.add('is-active');
       wrap.dataset.stage0CountdownState = 'active';
       if (pill) pill.textContent = `${countdown}s`;
-      if (text) text.textContent = `Auto-booting "${label}" in ${countdown}s — press any key or click to pause`;
+      if (text) text.textContent = `Booting "${label}" in ${countdown}s`;
       if (track) {
         track.setAttribute('aria-label', 'Auto-boot countdown');
         track.setAttribute('aria-valuenow', String(roundedPct));
@@ -675,7 +676,9 @@ export function installStage0BootMenu() {
     const title = document.createElement('h2');
     title.id = titleId;
     title.className = 'stage0-crypttab-title';
-    title.textContent = 'Unlock Encrypted Volume (crypttab)';
+    title.textContent = 'Unlock Encrypted Volume';
+    title.setAttribute('data-tooltip', 'Stage 1 crypttab volume unlock');
+    title.setAttribute('data-tooltip-align', 'start');
     head.appendChild(title);
     if (prompt.readonly) {
       const roBadge = document.createElement('span');
@@ -724,7 +727,15 @@ export function installStage0BootMenu() {
     label.className = 'stage0-crypttab-label';
     const inputId = `stage1-crypttab-input-${String(prompt.requestId).replace(/[^A-Za-z0-9_-]/g, '')}`;
     label.setAttribute('for', inputId);
-    label.textContent = 'LUKS2 Passphrase';
+    label.textContent = 'Volume Passphrase';
+    const passTip = document.createElement('span');
+    passTip.className = 'info-tip';
+    passTip.setAttribute('tabindex', '0');
+    passTip.setAttribute('role', 'img');
+    passTip.setAttribute('aria-label', 'More info');
+    passTip.setAttribute('data-tooltip', 'LUKS2 encrypted volume passphrase');
+    passTip.textContent = 'i';
+    label.appendChild(passTip);
 
     const input = document.createElement('input');
     input.id = inputId;
@@ -747,7 +758,8 @@ export function installStage0BootMenu() {
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
     cancelBtn.dataset.crypttabCancel = '1';
-    cancelBtn.textContent = 'Cancel (Esc)';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.setAttribute('data-tooltip', 'Cancel unlock (Esc)');
     cancelBtn.addEventListener('click', () => {
       void cancelCrypttabPrompt(input);
     });
@@ -1134,7 +1146,7 @@ export function installStage0BootMenu() {
     if (busy || !state) return;
     stopCountdown();
     busy = true;
-    statusNote = 'Resetting legacy mutable /etc root volume for clean Amutable v1 cutover…';
+    statusNote = 'Resetting legacy root volume…';
     render();
     try {
       const volumeUuid = typeof state.failure?.volume_uuid === 'string' ? state.failure.volume_uuid : '';
@@ -1144,7 +1156,7 @@ export function installStage0BootMenu() {
       if (Array.isArray(fresh?.cloudEntries)) state.cloudEntries = fresh.cloudEntries;
       state.failure = fresh?.failure ?? null;
       busy = false;
-      statusNote = 'Legacy root volume reset. Select a boot entry to provision a clean immutable amutable-v1 root (passwordless local root bootstrap).';
+      statusNote = 'Legacy root reset. Select a boot entry to initialize a clean system root.';
       render();
     } catch (err) {
       busy = false;
@@ -1200,23 +1212,25 @@ export function installStage0BootMenu() {
         // Codex B2 & M3: Collect an independent new root passphrase separate from the deployment
         // bootstrap secret, then require explicit acknowledgement of the one-time Recovery Key
         // before loading presets or booting.
-        statusNote = 'Root account requires first-time CNSA 2.0 bootstrap…';
+        statusNote = 'First-time root setup required…';
         render();
         const creds = await promptRootBootstrapCredentials({
           initialBootstrapSecret: password || '',
         });
-        statusNote = 'Bootstrapping root account (ML-KEM-1024 + ML-DSA-87)…';
+        statusNote = 'Setting up post-quantum root keys…';
         render();
         let recoveryModalShown = false;
         const presentRootRecoveryKey = async ({ recovery_key_display }) => {
           if (recoveryModalShown || !recovery_key_display) return;
           recoveryModalShown = true;
-          statusNote = 'Root account bootstrapped. Save and acknowledge your one-time Recovery Key to continue.';
+          statusNote = 'Root account ready. Save and acknowledge your one-time recovery key to continue.';
           render();
           await showOneTimeSecretDialog({
             kind: 'root-recovery-key',
             title: 'Save Your One-Time Root Recovery Key',
-            subtitle: 'Your root account is now bootstrapped with CNSA 2.0 keys. Store this 256-bit recovery key offline before continuing — it will NOT be shown again and is required if you lose your root passphrase.',
+            subtitle: 'Root account ready. Save this one-time recovery key offline — it will not be shown again.',
+            badgeLabel: 'PQC',
+            badgeTooltip: '256-bit CNSA 2.0 recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
             secretText: recovery_key_display,
             filename: 'os-root-recovery-key.txt',
             requireAck: true,
@@ -1439,7 +1453,7 @@ export function installStage0BootMenu() {
 
     const signInHtml = showSignIn ? `
       <form class="stage0-signin" data-stage0-signin-form>
-        <div class="stage0-signin-title">Cloud Sign-In (Stage 0)</div>
+        <div class="stage0-signin-title">Cloud Sign-In <span class="pqc-badge" tabindex="0" data-tooltip="Post-quantum authentication (CNSA 2.0: ML-KEM-1024 + ML-DSA-87)">PQC</span></div>
         <div class="stage0-signin-fields">
           <input type="text" name="username" placeholder="Username (e.g. root)" autocomplete="username" required data-stage0-user>
           <input type="password" name="password" placeholder="Password" autocomplete="current-password" required data-stage0-pass>
@@ -1460,26 +1474,25 @@ export function installStage0BootMenu() {
     const cloudEspPanelHtml = showCloudEspPanel ? `
       <form class="stage0-cloud-esp-panel" data-stage0-cloud-esp-form>
         <div class="stage0-cloud-esp-head">
-          <span class="stage0-cloud-esp-title">Load Read-Only Cloud <code>/boot</code> ESP</span>
-          <span class="stage0-cloud-esp-scope">Strict RO remote volume scope · 0 network requests until loaded</span>
+          <span class="stage0-cloud-esp-title">Load Cloud Boot Volume <span class="info-tip" tabindex="0" role="img" aria-label="More info" data-tooltip="Read-only remote /boot ESP scope. Zero network requests are made until loaded.">i</span></span>
         </div>
         ${isOffline
-          ? '<div class="stage0-cloud-esp-note" data-stage0-cloud-esp-offline>Offline — local <code>/boot</code> ESP remains primary. Reconnect and sign in to Cloud to load a remote <code>/boot</code> ESP.</div>'
+          ? '<div class="stage0-cloud-esp-note" data-stage0-cloud-esp-offline>Offline — showing local boot entries only. Reconnect and sign in to load a Cloud boot volume.</div>'
           : !cloudSignedIn
-            ? '<div class="stage0-cloud-esp-note" data-stage0-cloud-esp-offline>Local <code>/boot</code> ESP remains primary. Sign in to Cloud to inspect a remote read-only <code>/boot</code> ESP.</div>'
+            ? '<div class="stage0-cloud-esp-note" data-stage0-cloud-esp-offline>Sign in to Cloud to inspect a read-only remote boot volume.</div>'
             : ''}
         <div class="stage0-cloud-esp-fields">
           <input type="text" name="tenant" placeholder="Tenant / org (e.g. acme)" value="${escHtml(cloudEspTenantDraft)}" list="stage0-cloud-esp-tenants" spellcheck="false" autocomplete="off" ${busy || isOffline || !cloudSignedIn ? 'disabled' : ''} data-stage0-cloud-esp-tenant required>
           <input type="text" name="volumeId" placeholder="Remote boot volume ID" value="${escHtml(cloudEspVolumeDraft)}" list="stage0-cloud-esp-volumes" spellcheck="false" autocomplete="off" ${busy || isOffline || !cloudSignedIn ? 'disabled' : ''} data-stage0-cloud-esp-volume required>
-          <input type="text" name="expectedPublicRoot" placeholder="Optional pinned SHA-384 root (96 hex)" value="${escHtml(cloudEspRootDraft)}" spellcheck="false" autocomplete="off" ${busy || isOffline || !cloudSignedIn ? 'disabled' : ''} data-stage0-cloud-esp-root>
+          <input type="text" name="expectedPublicRoot" placeholder="Pinned SHA-384 digest (optional)" value="${escHtml(cloudEspRootDraft)}" spellcheck="false" autocomplete="off" ${busy || isOffline || !cloudSignedIn ? 'disabled' : ''} data-stage0-cloud-esp-root>
         </div>
         ${knownTenants.length ? `<datalist id="stage0-cloud-esp-tenants">${knownTenants.map(t => `<option value="${escHtml(t)}"></option>`).join('')}</datalist>` : ''}
         ${knownBootVols.length ? `<datalist id="stage0-cloud-esp-volumes">${knownBootVols.map(v => `<option value="${escHtml(v)}"></option>`).join('')}</datalist>` : ''}
         ${cloudEspError ? `<div class="stage0-cloud-esp-error" role="alert" data-stage0-cloud-esp-error>${escHtml(cloudEspError)}</div>` : ''}
         <div class="stage0-cloud-esp-actions">
-          <button type="submit" class="primary" ${busy || isOffline || !cloudSignedIn ? 'disabled' : ''} data-stage0-cloud-esp-submit>Load Cloud /boot ESP</button>
+          <button type="submit" class="primary" ${busy || isOffline || !cloudSignedIn ? 'disabled' : ''} data-stage0-cloud-esp-submit>Load Boot Volume</button>
           ${!cloudSignedIn && !isOffline ? `<button type="button" data-stage0-toggle-signin ${busy ? 'disabled' : ''}>Sign in to Cloud…</button>` : ''}
-          ${hasLoadedCloudEsp ? `<button type="button" data-stage0-cloud-esp-clear ${busy ? 'disabled' : ''}>Clear Cloud ESP</button>` : ''}
+          ${hasLoadedCloudEsp ? `<button type="button" data-stage0-cloud-esp-clear ${busy ? 'disabled' : ''}>Clear Cloud Volume</button>` : ''}
           <button type="button" data-stage0-cloud-esp-cancel>Close</button>
         </div>
       </form>
@@ -1493,7 +1506,7 @@ export function installStage0BootMenu() {
     const securityFloor = state.esp?.security_floor ?? null;
     const minReleaseSeq = Number(securityFloor?.min_release_seq ?? 0);
     const securityFloorPill = minReleaseSeq > 0
-      ? `<span class="stage0-pill" data-stage0-min-release-seq="${minReleaseSeq}">min_release_seq: ${minReleaseSeq}</span>`
+      ? `<span class="stage0-pill" tabindex="0" data-stage0-min-release-seq="${minReleaseSeq}" data-tooltip="Anti-rollback minimum release sequence (min_release_seq)">Security Floor: #${minReleaseSeq}</span>`
       : '';
     const autoFallback = state.esp?.auto_fallback ?? null;
     const autoFallbackHtml = autoFallback
@@ -1504,17 +1517,16 @@ export function installStage0BootMenu() {
       && isFactoryResetConfirmValid(factoryResetConfirmDraft)
       && (!factoryResetIncludeCloud || (factoryResetCloudTenantDraft.trim().length > 0 && factoryResetCloudVolumeDraft.trim().length > 0));
     const factoryResetModalHtml = showFactoryResetModal ? `
-      <form class="stage0-factory-reset-modal" role="dialog" aria-modal="true" aria-label="Confirm Cryptographic Factory Reset" data-stage0-factory-reset-dialog="1" data-stage0-factory-reset-modal>
-        <div class="stage0-factory-reset-title">Cryptographic Factory Reset</div>
+      <form class="stage0-factory-reset-modal" role="dialog" aria-modal="true" aria-label="Confirm Factory Reset" data-stage0-factory-reset-dialog="1" data-stage0-factory-reset-modal>
+        <div class="stage0-factory-reset-title">Factory Reset <span class="info-tip" tabindex="0" role="img" aria-label="More info" data-tooltip="Cryptographically shreds local /var LUKS2 keyslots and DEK, then creates a blank /var volume. Out-of-/var min_release_seq and key revocations remain preserved.">i</span></div>
         <div class="stage0-factory-reset-desc">
-          Shreds local <code>/var</code> LUKS2 keyslots / DEK and re-provisions a clean blank <code>/var</code> volume.
-          Out-of-<code>/var</code> anti-rollback <code>min_release_seq</code> and key revocations are strictly preserved.
+          Erases all local <code>/var</code> data and keys to start fresh. Security rollback limits and key revocations are preserved.
         </div>
         ${cloudSignedIn ? `
           <div class="stage0-factory-reset-cloud-row">
             <label>
               <input type="checkbox" data-stage0-factory-reset-cloud ${factoryResetIncludeCloud ? 'checked' : ''} ${busy ? 'disabled' : ''}>
-              Also purge Cloud <code>/var</code> snapshots &amp; revoke all historical DEK wraps
+              Also erase Cloud <code>/var</code> snapshots &amp; revoke encryption keys
             </label>
             ${factoryResetIncludeCloud ? `
               <div class="stage0-factory-reset-cloud-fields">
@@ -1565,7 +1577,7 @@ export function installStage0BootMenu() {
       const attemptRecord = bootAttemptsMap[qid] ?? bootAttemptsMap[entry.id] ?? null;
       for (const b of formatBootAttemptBadge(attemptRecord, securityFloor)) {
         if (b.rollbackBlocked) {
-          badges.push(`<span class="stage0-badge ${b.cls}" data-stage0-rollback-blocked="1">${escHtml(b.label)}</span>`);
+          badges.push(`<span class="stage0-badge ${b.cls}" tabindex="0" data-stage0-rollback-blocked="1" data-tooltip="${escHtml(b.tooltip || 'Below minimum security version (min_release_seq)')}">${escHtml(b.label)}</span>`);
         } else {
           badges.push(`<span class="stage0-badge ${b.cls}" data-stage0-attempt-status="${escHtml(b.status)}" data-stage0-tries-left="${b.triesLeft}">${escHtml(b.label)}</span>`);
         }
@@ -1602,26 +1614,27 @@ export function installStage0BootMenu() {
     `;
 
     const cloudEspToggleLabel = loadedCloudEsps.size > 0
-      ? `Cloud /boot ESP (${loadedCloudEsps.size})`
-      : 'Load Cloud /boot ESP';
+      ? `Cloud Boot (${loadedCloudEsps.size})`
+      : 'Cloud Boot…';
+    const espVolumeId = state.esp?.esp_volume || 'os-esp-boot-v1';
 
     rootEl.innerHTML = `
       <div class="stage0-card">
         <header class="stage0-header">
           <div>
-            <div class="stage0-eyebrow">OS STAGE 0 · SYSTEMD-BOOT (BLS TYPE #1)</div>
+            <div class="stage0-eyebrow" tabindex="0" data-tooltip="Stage 0 systemd-boot (BLS Type #1) · Local /boot ESP primary" data-tooltip-align="start">OS BOOT LOADER</div>
             <h1>Select Boot Entry</h1>
           </div>
           <div class="stage0-meta">
-            <span class="stage0-pill">ESP: ${escHtml(state.esp?.esp_volume || 'os-esp-boot-v1')}${state.esp?.esp_read_only ? ' (ro)' : ''}</span>
+            <span class="stage0-pill" tabindex="0" data-tooltip="Local /boot ESP volume: ${escHtml(espVolumeId)}">Local ESP${state.esp?.esp_read_only ? ' (ro)' : ''}</span>
             ${securityFloorPill}
             ${loadedCloudEspPills}
             ${cloudContextUser
               ? `<span class="stage0-pill cloud">Cloud: ${escHtml(cloudContextUser)}</span>`
-              : `<button type="button" class="stage0-link-btn" data-stage0-load-cloud-presets ${busy ? 'disabled' : ''}>Load Cloud Presets</button>
-                 <button type="button" class="stage0-link-btn" data-stage0-toggle-signin>Sign in for Cloud Presets…</button>`}
-            <button type="button" class="stage0-link-btn stage0-cloud-esp-toggle" data-stage0-toggle-cloud-esp aria-expanded="${showCloudEspPanel ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${escHtml(cloudEspToggleLabel)}</button>
-            <button type="button" class="stage0-theme-btn" data-stage0-theme-toggle aria-label="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" aria-pressed="${currentTheme === 'dark' ? 'true' : 'false'}" title="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme">
+              : `<button type="button" class="stage0-link-btn" data-stage0-load-cloud-presets data-tooltip="Load Cloud boot presets" ${busy ? 'disabled' : ''}>Cloud Presets</button>
+                 <button type="button" class="stage0-link-btn" data-stage0-toggle-signin data-tooltip="Sign in to Cloud for remote boot presets">Sign in…</button>`}
+            <button type="button" class="stage0-link-btn stage0-cloud-esp-toggle" data-stage0-toggle-cloud-esp data-tooltip="Load a read-only Cloud /boot volume" aria-expanded="${showCloudEspPanel ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${escHtml(cloudEspToggleLabel)}</button>
+            <button type="button" class="stage0-theme-btn" data-stage0-theme-toggle aria-label="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" aria-pressed="${currentTheme === 'dark' ? 'true' : 'false'}" data-tooltip="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" data-tooltip-align="end">
               ${themeToggleIconSvg(currentTheme)}
               <span>${currentTheme === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
@@ -1645,13 +1658,13 @@ export function installStage0BootMenu() {
 
         <footer class="stage0-footer">
           <div class="stage0-actions">
-            <button type="button" class="primary" data-stage0-boot-btn ${busy || !active ? 'disabled' : ''}>Boot Selected (Enter)</button>
-            ${state.esp?.loader?.editor !== false ? `<button type="button" data-stage0-edit-btn ${busy || !active ? 'disabled' : ''}>${editorOpen ? 'Close Editor' : 'Edit Cmdline (e)'}</button>` : ''}
-            <button type="button" data-stage0-default-btn ${busy || !active || activeIsCloudEsp ? 'disabled' : ''}${activeIsCloudEsp ? ' title="Local /boot ESP default only accepts local: entries"' : ''}>Set Default (d)</button>
-            ${active?._source === 'cloud-preset' ? `<button type="button" data-stage0-save-btn ${busy ? 'disabled' : ''}>Save to /boot (s)</button>` : ''}
-            <button type="button" class="stage0-danger-btn" data-stage0-factory-reset ${busy ? 'disabled' : ''}>Factory Reset…</button>
+            <button type="button" class="primary" data-stage0-boot-btn data-tooltip="Boot selected entry (Enter)" ${busy || !active ? 'disabled' : ''}>Boot</button>
+            ${state.esp?.loader?.editor !== false ? `<button type="button" data-stage0-edit-btn data-tooltip="Edit kernel options (e)" ${busy || !active ? 'disabled' : ''}>${editorOpen ? 'Close Editor' : 'Edit Options'}</button>` : ''}
+            <button type="button" data-stage0-default-btn ${busy || !active || activeIsCloudEsp ? 'disabled' : ''} data-tooltip="${activeIsCloudEsp ? 'Local /boot ESP default only accepts local entries' : 'Set as default boot entry (d)'}">Set Default</button>
+            ${active?._source === 'cloud-preset' ? `<button type="button" data-stage0-save-btn data-tooltip="Save Cloud preset to /boot (s)" ${busy ? 'disabled' : ''}>Save to /boot</button>` : ''}
+            <button type="button" class="stage0-danger-btn" data-stage0-factory-reset data-tooltip="Erase local /var data and keys" ${busy ? 'disabled' : ''}>Factory Reset…</button>
           </div>
-          <div class="stage0-hints">↑/↓ select · Enter boot · e edit · d default (local only) · s save cloud preset</div>
+          <div class="stage0-hints">↑/↓ select · Enter boot · e edit · d default (local only) · s save preset</div>
         </footer>
       </div>
     `;
@@ -1751,7 +1764,7 @@ export function installStage0BootMenu() {
       void (async () => {
         busy = true;
         factoryResetError = null;
-        statusNote = 'Executing cryptographic factory reset…';
+        statusNote = 'Running factory reset…';
         render();
         try {
           const payload = {
@@ -1774,7 +1787,7 @@ export function installStage0BootMenu() {
           showFactoryResetModal = false;
           factoryResetConfirmDraft = '';
           const seqMsg = res?.preserved_min_release_seq != null
-            ? ` (preserved min_release_seq=${res.preserved_min_release_seq})`
+            ? ` (security floor #${res.preserved_min_release_seq} preserved)`
             : '';
           statusNote = `Factory reset completed${seqMsg}. Select an entry to boot.`;
         } catch (err) {

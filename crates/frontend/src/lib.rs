@@ -1126,11 +1126,13 @@ fn App() -> impl IntoView {
                                 <div class="cc-card cc-meta-card">
                                     <div class="cc-meta-row">
                                         <span class="cc-label">"Local user"</span>
-                                        <span class="cc-val">
-                                            {move || {
-                                                let info = local_identity.get();
-                                                format!("{} (uid {})", info.username, info.uid)
-                                            }}
+                                        <span
+                                            class="cc-val"
+                                            tabindex="0"
+                                            data-tooltip=move || format!("UID {}", local_identity.get().uid)
+                                            data-tooltip-align="end"
+                                        >
+                                            {move || local_identity.get().username}
                                         </span>
                                     </div>
                                     <div class="cc-meta-row">
@@ -1192,12 +1194,12 @@ fn App() -> impl IntoView {
 
             <Show when=move || desktop.graphical_ended.get()>
                 <aside class="graphical-ended-banner" role="alert">
-                    <span>"Graphical session ended. Background services and your terminal remain running."</span>
+                    <span>"Desktop session ended. Background services are still running."</span>
                     <div class="graphical-ended-actions">
                         <button type="button" disabled=move || desktop.restarting.get() on:click=move |_| desktop.restart_graphical()>
-                            {move || if desktop.restarting.get() { "Restarting…" } else { "Restart graphical session" }}
+                            {move || if desktop.restarting.get() { "Restarting…" } else { "Restart desktop" }}
                         </button>
-                        <a href="/shell.html">"Open terminal shell"</a>
+                        <a href="/shell.html">"Open shell"</a>
                     </div>
                 </aside>
             </Show>
@@ -1207,7 +1209,7 @@ fn App() -> impl IntoView {
                     <div class="system-poweroff-card">
                         <span class="signal" aria-hidden="true"></span>
                         <h2>"System powered off"</h2>
-                        <p>"All services stopped and filesystems were cleanly unmounted."</p>
+                        <p>"Services stopped and storage safely unmounted."</p>
                         <div class="system-poweroff-actions">
                             <button
                                 type="button"
@@ -1232,7 +1234,7 @@ fn App() -> impl IntoView {
             <div class="desktop-area">
                 // The wallpaper: luminous Liquid Glass backdrop with brand hero when clear.
                 <section class="intro wallpaper">
-                    <span class="eyebrow">"OS WORKSPACE"</span>
+                    <span class="eyebrow">"WORKSPACE"</span>
                     <h1>{heading}</h1>
                     <p>{description}</p>
                 </section>
