@@ -21,6 +21,7 @@ pub mod present;
 pub mod preview;
 pub mod settings;
 pub(crate) mod state_io;
+pub mod sysmon;
 pub mod terminal;
 pub mod unit;
 
