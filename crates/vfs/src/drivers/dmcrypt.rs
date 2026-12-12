@@ -436,6 +436,16 @@ impl DmCryptRegistry {
         }
     }
 
+    /// Construct a shared `Arc<DmCryptRegistry>` for VFS device backends and sysfs hooks.
+    pub fn new_shared() -> Arc<Self> {
+        // Public VFS/device-backend APIs (`DmCryptDeviceBackend::new`, `SysFs::with_dm`, and
+        // cross-crate `os-cowfs`/`client-kernel`/`os-native` consumers) expect
+        // `Arc<DmCryptRegistry>`, even though backing `FileRef`s and the weak `DevTmpFs` node
+        // manager live on the single-threaded VFS event loop.
+        #[allow(clippy::arc_with_non_send_sync)]
+        Arc::new(Self::new())
+    }
+
     /// Attach the `DevTmpFs` node manager (stored weakly to avoid a strong reference cycle with
     /// `DmCryptDeviceBackend`) so `DM_DEV_CREATE` and `DM_DEV_REMOVE` dynamically create and
     /// remove `/dev/mapper/<name>` nodes.
@@ -702,6 +712,10 @@ impl DmCryptRegistry {
                 label: params.label,
                 dm_minor,
             };
+            // Public API (`get_device`, `acquire_mount_guard`, `os_cowfs::DmCryptBlockBacking`)
+            // returns `Arc<DmCryptDevice>` even though the VFS `FileRef` and `WaitQueue` live on
+            // the single-threaded VFS event loop.
+            #[allow(clippy::arc_with_non_send_sync)]
             let dev = Arc::new(DmCryptDevice {
                 name: params.name.clone(),
                 dm_minor,
@@ -1250,7 +1264,7 @@ mod tests {
             .await
             .unwrap();
 
-        let dm_reg = Arc::new(DmCryptRegistry::new());
+        let dm_reg = DmCryptRegistry::new_shared();
         let dev_fs = Rc::new(DevTmpFs::new(
             FsId("devtmpfs".into()),
             1,
@@ -2065,7 +2079,7 @@ mod tests {
                 .unwrap();
 
             let loop_reg = LoopRegistry::new();
-            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let dm_reg = DmCryptRegistry::new_shared();
             let dev_fs = Rc::new(DevTmpFs::new(
                 FsId("devtmpfs".into()),
                 1,
@@ -2353,7 +2367,7 @@ mod tests {
                 .unwrap();
 
             let loop_reg = LoopRegistry::new();
-            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let dm_reg = DmCryptRegistry::new_shared();
             let dev_fs = Rc::new(DevTmpFs::new(
                 FsId("devtmpfs".into()),
                 1,
@@ -2835,7 +2849,7 @@ mod tests {
             &releases,
         );
 
-        let dm_reg = Arc::new(DmCryptRegistry::new());
+        let dm_reg = DmCryptRegistry::new_shared();
         let key = Zeroizing::new(vec![0x33u8; 64]);
         run(dm_reg.create_mapping_inner(
             &root_cred,

@@ -248,9 +248,8 @@ impl TimerFd {
         if let Some(exp) = st.next_expiry_ns
             && now >= exp
         {
-            if st.interval_ns > 0 {
-                let elapsed = now - exp;
-                let ticks = 1 + elapsed / st.interval_ns;
+            if let Some(extra_ticks) = (now - exp).checked_div(st.interval_ns) {
+                let ticks = 1 + extra_ticks;
                 st.pending_ticks = st.pending_ticks.saturating_add(ticks);
                 st.next_expiry_ns = Some(exp.saturating_add(ticks.saturating_mul(st.interval_ns)));
             } else {

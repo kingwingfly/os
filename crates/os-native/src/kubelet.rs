@@ -1738,13 +1738,13 @@ impl KubeletHostServer {
                         };
                     }
                 };
-                if let Some(url) = control_plane_url {
-                    if let Err(message) = enroll.set_endpoint(&url) {
-                        return KubeletHostReply::Error {
-                            errno: Errno::EACCES,
-                            message,
-                        };
-                    }
+                if let Some(url) = control_plane_url
+                    && let Err(message) = enroll.set_endpoint(&url)
+                {
+                    return KubeletHostReply::Error {
+                        errno: Errno::EACCES,
+                        message,
+                    };
                 }
                 if !self.running {
                     let (tx, rx) = watch::channel(false);

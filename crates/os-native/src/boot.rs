@@ -979,6 +979,42 @@ impl Shutdown {
     }
 }
 
+fn check_exec_io(cancel: &AtomicBool, deadline: Instant) -> Result<(), Errno> {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        Err(Errno::ETIMEDOUT)
+    } else {
+        Ok(())
+    }
+}
+
+fn capture_pipe(
+    pipe: PipeHandle,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, Errno> {
+    const MAX_CAPTURE: usize = 16 * 1024 * 1024;
+    let mut output = Vec::new();
+    let mut buf = [0; 8192];
+    let mut overflow = false;
+    loop {
+        check_exec_io(cancel, deadline)?;
+        let n = pipe
+            .buf
+            .read(&mut buf, false, || check_exec_io(cancel, deadline))?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(MAX_CAPTURE - output.len());
+        output.extend_from_slice(&buf[..take]);
+        overflow |= take != n;
+    }
+    if overflow {
+        Err(Errno::EFBIG)
+    } else {
+        Ok(output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,41 +1209,5 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err3, "kernel actor exited before storage closed");
-    }
-}
-
-fn check_exec_io(cancel: &AtomicBool, deadline: Instant) -> Result<(), Errno> {
-    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-        Err(Errno::ETIMEDOUT)
-    } else {
-        Ok(())
-    }
-}
-
-fn capture_pipe(
-    pipe: PipeHandle,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Result<Vec<u8>, Errno> {
-    const MAX_CAPTURE: usize = 16 * 1024 * 1024;
-    let mut output = Vec::new();
-    let mut buf = [0; 8192];
-    let mut overflow = false;
-    loop {
-        check_exec_io(cancel, deadline)?;
-        let n = pipe
-            .buf
-            .read(&mut buf, false, || check_exec_io(cancel, deadline))?;
-        if n == 0 {
-            break;
-        }
-        let take = n.min(MAX_CAPTURE - output.len());
-        output.extend_from_slice(&buf[..take]);
-        overflow |= take != n;
-    }
-    if overflow {
-        Err(Errno::EFBIG)
-    } else {
-        Ok(output)
     }
 }

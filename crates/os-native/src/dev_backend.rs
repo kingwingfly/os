@@ -189,7 +189,7 @@ pub fn build_native_dev_backend(
     gui_reg: GuiDeviceRegistry,
     tun_reg: Rc<TunRegistry>,
 ) -> NativeDevBackend {
-    let dm_reg = Arc::new(DmCryptRegistry::new());
+    let dm_reg = DmCryptRegistry::new_shared();
     let vblk = VblkDeviceBackend::new(NativeRandomBackend);
     let loop_b = LoopDeviceBackend::new(loop_reg, vblk);
     let dm_b = DmCryptDeviceBackend::new(Arc::clone(&dm_reg), loop_b);
@@ -213,7 +213,7 @@ pub fn build_native_dev_backend_with_vblk(
         gui_reg,
         vblk_reg,
         tun_reg,
-        Arc::new(DmCryptRegistry::new()),
+        DmCryptRegistry::new_shared(),
     )
 }
 
@@ -429,7 +429,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let loop_reg = LoopRegistry::new();
-            let dm_reg = Arc::new(DmCryptRegistry::new());
+            let dm_reg = DmCryptRegistry::new_shared();
             let caller = Rc::new(Cell::new(Some(1u32)));
             let gui_reg = GuiDeviceRegistry::new(
                 Rc::new(DummyGuiSink) as Rc<dyn os_gui_proto::GuiHostSink>,
