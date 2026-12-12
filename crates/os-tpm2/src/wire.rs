@@ -909,13 +909,39 @@ pub fn build_keyedhash_ak_public(bank: PcrBank) -> Vec<u8> {
     w.finish_raw()
 }
 
-/// Build an unrestricted keyed-hash HMAC `pcrlock` PolicyAuthorize authority key `TPMT_PUBLIC`
-/// template derived deterministically under `TPM_RH_OWNER` with domain-separated `unique`.
+/// Build an unrestricted keyed-hash HMAC `pcrlock` PolicyAuthorize authority child key
+/// `TPMT_PUBLIC` template for `TPM2_Create` under the SRK (`TPM_RH_OWNER`).
 ///
-/// Unrestricted (`TPMA_OBJECT_SIGN_ENCRYPT` without `TPMA_OBJECT_RESTRICTED`) so both `TPM2_Sign`
-/// (signing approved `PolicyPCR`/`PolicyOR` digests) and `TPM2_VerifySignature` (producing
-/// `TPMT_TK_VERIFIED` tickets for `TPM2_PolicyAuthorize`) succeed on real hardware TPM 2.0,
-/// `swtpm`, and `SimTpm2Transport`.
+/// Unlike a deterministic `TPM2_CreatePrimary` key with empty auth (which any process with TPM
+/// access could recreate to forge `PolicyAuthorize` tickets), a child key created via
+/// `TPM2_Create` with `TPMA_OBJECT_SENSITIVEDATAORIGIN` generates fresh hardware-random key
+/// material and binds a caller-supplied random 32-byte `userAuth` inside the SRK-encrypted
+/// `outPrivate` blob. Pre-unlock `TPM2_VerifySignature` requires no `userAuth`, while
+/// `TPM2_Sign` requires the persisted `0o600` random `userAuth` secret.
+pub fn build_pcrlock_authority_child_public(bank: PcrBank) -> Vec<u8> {
+    let alg = bank.tpm_alg_id();
+    let mut w = WireWriter::new();
+    w.write_u16(TPM_ALG_KEYEDHASH);
+    w.write_u16(alg);
+    let attrs = TPMA_OBJECT_FIXEDTPM
+        | TPMA_OBJECT_FIXEDPARENT
+        | TPMA_OBJECT_SENSITIVEDATAORIGIN
+        | TPMA_OBJECT_USERWITHAUTH
+        | TPMA_OBJECT_NODA
+        | TPMA_OBJECT_SIGN_ENCRYPT;
+    w.write_u32(attrs);
+    w.write_u16(0); // authPolicy (empty)
+    // TPMS_KEYEDHASH_PARMS: scheme = TPM_ALG_HMAC with hashAlg = alg
+    w.write_u16(TPM_ALG_HMAC);
+    w.write_u16(alg);
+    // unique: empty TPM2B_DIGEST (populated randomly by TPM2_Create)
+    w.write_u16(0);
+    w.finish_raw()
+}
+
+/// Legacy deterministic unrestricted keyed-hash HMAC `TPMT_PUBLIC` template retained for wire
+/// compatibility and adversarial regression tests. Do NOT use for `pcrlock` authority creation;
+/// use [`build_pcrlock_authority_child_public`] with a random `userAuth` via `TPM2_Create` instead.
 pub fn build_pcrlock_authority_public(bank: PcrBank) -> Vec<u8> {
     let alg = bank.tpm_alg_id();
     let mut w = WireWriter::new();
@@ -1612,23 +1638,78 @@ pub fn encode_create(
     sensitive_data: &[u8],
     in_public_area: &[u8],
 ) -> Result<Vec<u8>, WireError> {
-    let mut w = WireWriter::with_header_placeholder();
+    let mut buf = encode_create_zeroizing(parent_handle, &[], sensitive_data, in_public_area)?;
+    Ok(std::mem::take(&mut *buf))
+}
+
+/// Encode `TPM2_Create` with caller-supplied `user_auth` and `sensitive_data` into a pre-sized
+/// [`Zeroizing<Vec<u8>>`] wire buffer (avoiding heap reallocations that could leave unzeroized
+/// copies of sealed secrets or object authorization values in memory).
+pub fn encode_create_zeroizing(
+    parent_handle: u32,
+    user_auth: &[u8],
+    sensitive_data: &[u8],
+    in_public_area: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, WireError> {
+    if user_auth.len() > 64 {
+        return Err(WireError::Oversized);
+    }
+    let user_auth_len = u16::try_from(user_auth.len()).map_err(|_| WireError::Oversized)?;
+    let sens_data_len = u16::try_from(sensitive_data.len()).map_err(|_| WireError::Oversized)?;
+    let in_pub_len = u16::try_from(in_public_area.len()).map_err(|_| WireError::Oversized)?;
+
+    let sens_inner_len = 2usize
+        .checked_add(user_auth.len())
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(sensitive_data.len()))
+        .ok_or(WireError::Oversized)?;
+    let sens_inner_u16 = u16::try_from(sens_inner_len).map_err(|_| WireError::Oversized)?;
+
+    // Empty password auth area for parent handle: u32(9) + u32(TPM_RS_PW) + u16(0) + u8(0) + u16(0) = 13B.
+    let auth_area_total = 13usize;
+    let total_len = TPM_HEADER_LEN
+        .checked_add(4) // parentHandle
+        .and_then(|n| n.checked_add(auth_area_total))
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(sens_inner_len))
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(in_public_area.len()))
+        .and_then(|n| n.checked_add(2)) // outsideInfo
+        .and_then(|n| n.checked_add(4)) // creationPCR
+        .ok_or(WireError::Oversized)?;
+    if total_len > MAX_TPM_PACKET_BYTES {
+        return Err(WireError::Oversized);
+    }
+    let total_u32 = u32::try_from(total_len).map_err(|_| WireError::Oversized)?;
+
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+    // Header
+    out.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+    out.extend_from_slice(&total_u32.to_be_bytes());
+    out.extend_from_slice(&TPM2_CC_CREATE.to_be_bytes());
     // Handle: parentHandle
-    w.write_u32(parent_handle);
+    out.extend_from_slice(&parent_handle.to_be_bytes());
     // Auth: empty password for parent
-    AuthCommand::password_empty().write_to(&mut w)?;
-    // inSensitive: TPM2B_SENSITIVE_CREATE { userAuth: empty, data: sensitive_data }
-    let mut sens = WireWriter::new();
-    sens.write_u16(0); // userAuth (empty)
-    sens.write_tpm2b(sensitive_data)?;
-    w.write_tpm2b(&sens.finish_raw())?;
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(&TPM_RS_PW.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.push(0u8);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // inSensitive: TPM2B_SENSITIVE_CREATE { userAuth, data }
+    out.extend_from_slice(&sens_inner_u16.to_be_bytes());
+    out.extend_from_slice(&user_auth_len.to_be_bytes());
+    out.extend_from_slice(user_auth);
+    out.extend_from_slice(&sens_data_len.to_be_bytes());
+    out.extend_from_slice(sensitive_data);
     // inPublic: TPM2B_PUBLIC
-    w.write_tpm2b(in_public_area)?;
+    out.extend_from_slice(&in_pub_len.to_be_bytes());
+    out.extend_from_slice(in_public_area);
     // outsideInfo: empty TPM2B_DATA
-    w.write_u16(0);
+    out.extend_from_slice(&0u16.to_be_bytes());
     // creationPCR: empty TPML_PCR_SELECTION
-    w.write_u32(0);
-    w.finish_packet(TPM_ST_SESSIONS, TPM2_CC_CREATE)
+    out.extend_from_slice(&0u32.to_be_bytes());
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1803,17 +1884,64 @@ pub fn decode_verify_signature_response(resp: &[u8]) -> Result<VerifiedTicket, W
 // ============================================================================
 
 pub fn encode_sign(key_handle: u32, digest: &[u8]) -> Result<Vec<u8>, WireError> {
-    let mut w = WireWriter::with_header_placeholder();
-    w.write_u32(key_handle);
-    AuthCommand::password_empty().write_to(&mut w)?;
-    w.write_tpm2b(digest)?;
+    let mut buf = encode_sign_with_auth(key_handle, &[], digest)?;
+    Ok(std::mem::take(&mut *buf))
+}
+
+/// Encode `TPM2_Sign` using password authorization `user_auth` (`TPM_RS_PW`) into a pre-sized
+/// [`Zeroizing<Vec<u8>>`] wire buffer so the authorization secret is wiped before deallocation.
+pub fn encode_sign_with_auth(
+    key_handle: u32,
+    user_auth: &[u8],
+    digest: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, WireError> {
+    if user_auth.len() > 64 {
+        return Err(WireError::Oversized);
+    }
+    let user_auth_u16 = u16::try_from(user_auth.len()).map_err(|_| WireError::Oversized)?;
+    let digest_u16 = u16::try_from(digest.len()).map_err(|_| WireError::Oversized)?;
+
+    // TPMS_AUTH_COMMAND = handle(4) + nonce(2) + attrs(1) + hmac(2 + user_auth.len())
+    let auth_body_len = 9usize
+        .checked_add(user_auth.len())
+        .ok_or(WireError::Oversized)?;
+    let auth_body_u32 = u32::try_from(auth_body_len).map_err(|_| WireError::Oversized)?;
+
+    let total_len = TPM_HEADER_LEN
+        .checked_add(4) // keyHandle
+        .and_then(|n| n.checked_add(4)) // authSize
+        .and_then(|n| n.checked_add(auth_body_len))
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(digest.len()))
+        .and_then(|n| n.checked_add(2)) // inScheme = TPM_ALG_NULL
+        .and_then(|n| n.checked_add(2 + 4 + 2)) // validation = null TPMT_TK_HASHCHECK
+        .ok_or(WireError::Oversized)?;
+    if total_len > MAX_TPM_PACKET_BYTES {
+        return Err(WireError::Oversized);
+    }
+    let total_u32 = u32::try_from(total_len).map_err(|_| WireError::Oversized)?;
+
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+    out.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+    out.extend_from_slice(&total_u32.to_be_bytes());
+    out.extend_from_slice(&TPM2_CC_SIGN.to_be_bytes());
+    out.extend_from_slice(&key_handle.to_be_bytes());
+    out.extend_from_slice(&auth_body_u32.to_be_bytes());
+    out.extend_from_slice(&TPM_RS_PW.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // nonce
+    out.push(0u8); // sessionAttributes
+    out.extend_from_slice(&user_auth_u16.to_be_bytes());
+    out.extend_from_slice(user_auth);
+    out.extend_from_slice(&digest_u16.to_be_bytes());
+    out.extend_from_slice(digest);
     // inScheme = TPM_ALG_NULL (use signing key's default scheme)
-    w.write_u16(TPM_ALG_NULL);
+    out.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
     // validation = null TPMT_TK_HASHCHECK (unrestricted signing key)
-    w.write_u16(TPM_ST_HASHCHECK);
-    w.write_u32(TPM_RH_NULL);
-    w.write_u16(0);
-    w.finish_packet(TPM_ST_SESSIONS, TPM2_CC_SIGN)
+    out.extend_from_slice(&TPM_ST_HASHCHECK.to_be_bytes());
+    out.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
 }
 
 pub fn decode_sign_response(resp: &[u8]) -> Result<TpmSignature, WireError> {

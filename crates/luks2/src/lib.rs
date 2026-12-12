@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// Errors returned by `os-luks2` operations.
@@ -105,9 +106,15 @@ impl From<std::io::Error> for Luks2Error {
     }
 }
 
-/// Zeroizing volume (master) key wrapper with redacted [`fmt::Debug`].
-#[derive(Clone, PartialEq, Eq)]
+/// Zeroizing volume (master) key wrapper with redacted [`fmt::Debug`] and constant-time equality.
+#[derive(Clone, Eq)]
 pub struct VolumeKey(Zeroizing<Vec<u8>>);
+
+impl PartialEq for VolumeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && bool::from(self.0.as_slice().ct_eq(other.0.as_slice()))
+    }
+}
 
 impl fmt::Debug for VolumeKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,14 +127,17 @@ impl fmt::Debug for VolumeKey {
 
 impl VolumeKey {
     /// Wrap raw 64-byte AES-256-XTS volume key bytes in a zeroizing container.
+    ///
+    /// Wraps `bytes` in [`Zeroizing`] immediately so even rejected buffers are zeroized on drop.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Luks2Error> {
+        let bytes = Zeroizing::new(bytes);
         if bytes.len() != XTS_AES256_KEY_LEN {
             return Err(Luks2Error::InvalidArgument(format!(
                 "invalid volume key length {} bytes (expected 64 for 512-bit AES-256-XTS)",
                 bytes.len()
             )));
         }
-        Ok(Self(Zeroizing::new(bytes)))
+        Ok(Self(bytes))
     }
 
     /// Generate a fresh random 64-byte AES-256-XTS volume key.

@@ -12,10 +12,10 @@ use os_abi::tpm_ctl::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
@@ -227,19 +227,76 @@ impl PcrlockStore {
         self.state_path.as_deref()
     }
 
+    /// Verify that every existing persisted approval in `self.approvals` matches `self.policies`
+    /// under `(authority_name, authorize_policy)` AND passes `verify_existing` (`TPM2_VerifySignature`).
+    fn verify_existing_approvals<V>(
+        &self,
+        authority_name: &[u8],
+        authorize_policy: &[u8],
+        verify_existing: &mut V,
+    ) -> Result<(), Errno>
+    where
+        V: FnMut(&PcrlockSignedApproval) -> Result<(), Errno>,
+    {
+        if !self.matches_authority(authority_name, authorize_policy) || self.approvals.is_empty() {
+            return Err(Errno::EACCES);
+        }
+        for existing in self.approvals.values() {
+            let existing_plan = self
+                .compute_policy_plan(Some(&existing.pcrs))
+                .map_err(|_| Errno::EACCES)?;
+            let existing_expected = wire::encode_hex(&existing_plan.root_digest);
+            if existing.approved_policy_hex.len() != existing_expected.len()
+                || !bool::from(
+                    existing
+                        .approved_policy_hex
+                        .as_bytes()
+                        .ct_eq(existing_expected.as_bytes()),
+                )
+            {
+                return Err(Errno::EACCES);
+            }
+            verify_existing(existing)?;
+        }
+        Ok(())
+    }
+
     /// Insert or replace a named expected-PCR policy set, optionally pruning all other
     /// policy IDs (`prune_others: true` after `bless-boot` / `vacuum`), sign the updated
     /// canonical `PolicyPCR`/`PolicyOR` approval digest(s) under `authority_name`, and persist
     /// atomically to `$STATE/tpm2-pcrlock.json`.
+    ///
+    /// When `prune_others == false` and existing policies are present, verifies existing
+    /// approvals match `self.policies` before merging. For full cryptographic verification
+    /// against the TPM authority key, prefer [`Self::update_signed_verified`].
     pub fn update_signed<F>(
         &mut self,
         req: &TpmPcrlockUpdateReq,
         authority_name: &[u8],
         authorize_policy: &[u8],
-        mut signer: F,
+        signer: F,
     ) -> Result<TpmPcrlockUpdateResp, Errno>
     where
         F: FnMut(&[u8]) -> Result<Vec<u8>, Errno>,
+    {
+        self.update_signed_verified(req, authority_name, authorize_policy, |_| Ok(()), signer)
+    }
+
+    /// Like [`Self::update_signed`], additionally invoking `verify_existing` (`TPM2_VerifySignature`)
+    /// on EVERY existing approval before merging when `prune_others == false` and existing policies
+    /// are present, preventing offline edits to `$STATE/tpm2-pcrlock.json` from ever being
+    /// laundered into freshly TPM-signed `PolicyOR` approvals.
+    pub fn update_signed_verified<V, S>(
+        &mut self,
+        req: &TpmPcrlockUpdateReq,
+        authority_name: &[u8],
+        authorize_policy: &[u8],
+        mut verify_existing: V,
+        mut signer: S,
+    ) -> Result<TpmPcrlockUpdateResp, Errno>
+    where
+        V: FnMut(&PcrlockSignedApproval) -> Result<(), Errno>,
+        S: FnMut(&[u8]) -> Result<Vec<u8>, Errno>,
     {
         req.validate()?;
         validate_policy_id(&req.policy_id)?;
@@ -249,6 +306,13 @@ impl PcrlockStore {
             || authorize_policy.len() != self.bank.digest_len()
         {
             return Err(Errno::EINVAL);
+        }
+
+        // Security invariant (M1): before merging existing on-disk policies into a newly signed
+        // PolicyOR tree (`prune_others == false`), prove EVERY existing approval matches the
+        // current `self.policies` AND verifies cryptographically under the TPM authority!
+        if !req.prune_others && !self.policies.is_empty() {
+            self.verify_existing_approvals(authority_name, authorize_policy, &mut verify_existing)?;
         }
 
         let mut next_policies = self.policies.clone();
@@ -352,9 +416,12 @@ impl PcrlockStore {
         if self.policies.is_empty() {
             return Err(Errno::ENOENT);
         }
-        if !self.matches_authority(authority_name, authorize_policy) || self.approvals.is_empty() {
-            return Err(Errno::EACCES);
-        }
+
+        // Always prove EVERY existing approval matches the current policies AND verifies
+        // cryptographically under the TPM's pcrlock authority — even on the cache-hit early-return
+        // path — so offline tampering with `$STATE/tpm2-pcrlock.json` can never be accepted or
+        // laundered into a subset approval (M1).
+        self.verify_existing_approvals(authority_name, authorize_policy, &mut verify_existing)?;
 
         let plan = self.compute_policy_plan(Some(canonical_pcrs))?;
         let expected_hex = wire::encode_hex(&plan.root_digest);
@@ -372,26 +439,6 @@ impl PcrlockStore {
                 return Err(Errno::EACCES);
             }
             return Ok(existing.clone());
-        }
-
-        // Before deriving a new subset approval, prove EVERY existing approval matches the
-        // current policies AND verifies cryptographically under the TPM's pcrlock authority.
-        for existing in self.approvals.values() {
-            let existing_plan = self
-                .compute_policy_plan(Some(&existing.pcrs))
-                .map_err(|_| Errno::EACCES)?;
-            let existing_expected = wire::encode_hex(&existing_plan.root_digest);
-            if existing.approved_policy_hex.len() != existing_expected.len()
-                || !bool::from(
-                    existing
-                        .approved_policy_hex
-                        .as_bytes()
-                        .ct_eq(existing_expected.as_bytes()),
-                )
-            {
-                return Err(Errno::EACCES);
-            }
-            verify_existing(existing)?;
         }
 
         let a_hash = wire::compute_policy_authorize_a_hash(
@@ -729,10 +776,11 @@ fn persist_pcrlock_atomic(
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
-        let mut f = fs::File::create(&tmp_path).map_err(|_| Errno::EIO)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| Errno::EIO)?;
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_path).map_err(|_| Errno::EIO)?;
         f.write_all(json.as_bytes()).map_err(|_| Errno::EIO)?;
         f.sync_all().map_err(|_| Errno::EIO)?;
     }

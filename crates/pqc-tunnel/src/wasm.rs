@@ -271,9 +271,13 @@ impl WasmTunnelResponder {
     }
 
     /// Always errors (`NotEstablished`) before `ClientFinished`.
-    pub fn seal(&mut self, plaintext: &[u8]) -> Result<js_sys::Uint8Array, JsValue> {
+    ///
+    /// Accepts owned `plaintext: Vec<u8>` wrapped in [`Zeroizing`] so caller plaintext is wiped
+    /// from WASM linear memory even on early `NotEstablished` error (H11).
+    pub fn seal(&mut self, plaintext: Vec<u8>) -> Result<js_sys::Uint8Array, JsValue> {
+        let plaintext = Zeroizing::new(plaintext);
         self.inner
-            .seal(plaintext)
+            .seal(plaintext.as_slice())
             .map(|b| js_sys::Uint8Array::from(b.as_slice()))
             .map_err(to_js_err)
     }
@@ -298,6 +302,7 @@ impl WasmTunnelResponder {
             .inner
             .open_after_client_finished(piggybacked)
             .map_err(to_js_err)?;
+        let plaintext = Zeroizing::new(plaintext);
         let obj = js_sys::Object::new();
         set_prop(&obj, "session", JsValue::from(WasmTunnelSession { inner: session }))?;
         set_prop(
@@ -376,19 +381,27 @@ impl WasmTunnelSession {
     }
 
     /// Encrypt application `plaintext` into a `FRAME_DATA` (`0x10`) wire frame.
-    pub fn seal(&mut self, plaintext: &[u8]) -> Result<js_sys::Uint8Array, JsValue> {
-        let frame = self.inner.seal(plaintext).map_err(to_js_err)?;
+    ///
+    /// Takes owned `plaintext: Vec<u8>` wrapped in [`Zeroizing`] so WASM linear-memory plaintext
+    /// is zeroized before deallocation (H11).
+    pub fn seal(&mut self, plaintext: Vec<u8>) -> Result<js_sys::Uint8Array, JsValue> {
+        let plaintext = Zeroizing::new(plaintext);
+        let frame = self.inner.seal(plaintext.as_slice()).map_err(to_js_err)?;
         Ok(js_sys::Uint8Array::from(frame.as_slice()))
     }
 
     /// Piggyback `ClientFinished` onto the first outbound `FRAME_DATA` frame.
+    ///
+    /// Takes owned `plaintext: Vec<u8>` wrapped in [`Zeroizing`] so WASM linear-memory plaintext
+    /// is zeroized before deallocation (H11).
     pub fn seal_with_client_finished(
         &mut self,
-        plaintext: &[u8],
+        plaintext: Vec<u8>,
     ) -> Result<js_sys::Uint8Array, JsValue> {
+        let plaintext = Zeroizing::new(plaintext);
         let combined = self
             .inner
-            .seal_with_client_finished(plaintext)
+            .seal_with_client_finished(plaintext.as_slice())
             .map_err(to_js_err)?;
         Ok(js_sys::Uint8Array::from(combined.as_slice()))
     }
@@ -404,6 +417,7 @@ impl WasmTunnelSession {
         let obj = js_sys::Object::new();
         match self.inner.open(frame).map_err(to_js_err)? {
             ReceivedFrame::Data(pt) => {
+                let pt = Zeroizing::new(pt);
                 set_prop(&obj, "kind", JsValue::from_str("data"))?;
                 set_prop(
                     &obj,
@@ -563,6 +577,9 @@ pub fn wasm_identity_key_id(public_key: &[u8]) -> Result<js_sys::Uint8Array, JsV
     Ok(js_sys::Uint8Array::from(kid.as_slice()))
 }
 
+/// Maximum input length accepted by [`wasm_decode_base64url`] (16 MiB encoded, M13 DoS guard).
+const MAX_WASM_B64URL_INPUT_LEN: usize = 16 * 1024 * 1024;
+
 /// Encode bytes as canonical unpadded base64url.
 #[wasm_bindgen]
 pub fn wasm_encode_base64url(bytes: &[u8]) -> String {
@@ -572,7 +589,10 @@ pub fn wasm_encode_base64url(bytes: &[u8]) -> String {
 /// Decode canonical unpadded base64url into `Uint8Array`.
 #[wasm_bindgen]
 pub fn wasm_decode_base64url(input: &str) -> Result<js_sys::Uint8Array, JsValue> {
-    let raw = decode_base64url(input).map_err(to_js_err)?;
+    if input.len() > MAX_WASM_B64URL_INPUT_LEN {
+        return Err(JsValue::from_str("base64url input exceeds maximum length"));
+    }
+    let raw = Zeroizing::new(decode_base64url(input).map_err(to_js_err)?);
     Ok(js_sys::Uint8Array::from(raw.as_slice()))
 }
 

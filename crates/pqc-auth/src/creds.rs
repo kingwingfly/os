@@ -19,8 +19,9 @@
 
 use crate::{
     AES_GCM_NONCE_LEN, AES_GCM_TAG_LEN, ML_KEM_1024_CIPHERTEXT_LEN, ML_KEM_1024_PUBLIC_KEY_LEN,
-    ML_KEM_1024_SEED_LEN, ML_KEM_1024_SHARED_KEY_LEN, SHA384_LEN, decode_b64url_vec,
-    encode_b64url, encode_hex_lower, fill_random, ml_kem_1024_public_from_seed, sha384,
+    ML_KEM_1024_SEED_LEN, ML_KEM_1024_SHARED_KEY_LEN, SHA384_LEN, decode_b64url_bounded,
+    decode_b64url_exact, decode_b64url_exact_secret, encode_b64url, encode_hex_lower, fill_random,
+    ml_kem_1024_public_from_seed, sha384,
 };
 use aes_gcm::{
     Aes256Gcm, KeyInit as AesKeyInit, Nonce,
@@ -539,28 +540,16 @@ impl HostCredKeypair {
             )));
         }
         let declared_kid = decode_hex_lower_exact::<SHA384_LEN>(&dto.key_id_hex, "key_id_hex")?;
-        let raw_seed = Zeroizing::new(
-            decode_b64url_vec(&dto.ml_kem_1024_seed_b64, "ml_kem_1024_seed_b64")
-                .map_err(CredError::InvalidFormat)?,
-        );
-        if raw_seed.len() != ML_KEM_1024_SEED_LEN {
-            return Err(CredError::InvalidFormat(format!(
-                "invalid ml_kem_1024_seed_b64 length: expected {ML_KEM_1024_SEED_LEN} bytes, got {}",
-                raw_seed.len()
-            )));
-        }
-        let mut seed = Zeroizing::new([0u8; ML_KEM_1024_SEED_LEN]);
-        seed.copy_from_slice(&raw_seed);
-        drop(raw_seed);
-
-        let declared_pk = decode_b64url_vec(&dto.ml_kem_1024_pk_b64, "ml_kem_1024_pk_b64")
-            .map_err(CredError::InvalidFormat)?;
-        if declared_pk.len() != ML_KEM_1024_PUBLIC_KEY_LEN {
-            return Err(CredError::InvalidFormat(format!(
-                "invalid ml_kem_1024_pk_b64 length: expected {ML_KEM_1024_PUBLIC_KEY_LEN} bytes, got {}",
-                declared_pk.len()
-            )));
-        }
+        let seed = decode_b64url_exact_secret::<ML_KEM_1024_SEED_LEN>(
+            &dto.ml_kem_1024_seed_b64,
+            "ml_kem_1024_seed_b64",
+        )
+        .map_err(CredError::InvalidFormat)?;
+        let declared_pk = decode_b64url_exact::<ML_KEM_1024_PUBLIC_KEY_LEN>(
+            &dto.ml_kem_1024_pk_b64,
+            "ml_kem_1024_pk_b64",
+        )
+        .map_err(CredError::InvalidFormat)?;
 
         let kp = Self::from_zeroizing_seed(seed, dto.scope, dto.created_unix_s);
         if !bool::from(kp.ek.as_slice().ct_eq(&declared_pk)) {
@@ -634,8 +623,11 @@ impl HostCredPublicKey {
             )));
         }
         let declared_kid = decode_hex_lower_exact::<SHA384_LEN>(&dto.key_id_hex, "key_id_hex")?;
-        let ek = decode_b64url_vec(&dto.ml_kem_1024_pk_b64, "ml_kem_1024_pk_b64")
-            .map_err(CredError::InvalidFormat)?;
+        let ek = decode_b64url_exact::<ML_KEM_1024_PUBLIC_KEY_LEN>(
+            &dto.ml_kem_1024_pk_b64,
+            "ml_kem_1024_pk_b64",
+        )
+        .map_err(CredError::InvalidFormat)?;
         let pub_key = Self::from_encapsulation_key(&ek, dto.scope, dto.created_unix_s)?;
         if !bool::from(pub_key.key_id.ct_eq(&declared_kid)) {
             return Err(CredError::InvalidFormat(
@@ -1319,19 +1311,21 @@ where
 
     let cipher = <Aes256Gcm as AesKeyInit>::new((&*cek).into());
     let gcm_nonce = Nonce::from(*parsed.nonce);
-    let plaintext = cipher
-        .decrypt(
-            &gcm_nonce,
-            Payload {
-                msg: parsed.ciphertext_tag,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| CredError::AuthFailed)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                &gcm_nonce,
+                Payload {
+                    msg: parsed.ciphertext_tag,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CredError::AuthFailed)?,
+    );
     drop(cipher);
     drop(cek);
 
-    Ok(Zeroizing::new(plaintext))
+    Ok(plaintext)
 }
 
 /// Unseal an `OSCR` v1 `.cred` blob using an explicit [`CredUnsealPolicy`].
@@ -1540,7 +1534,8 @@ fn parse_luks2_pqc_token(token: &serde_json::Value) -> Result<ParsedLuks2PqcToke
             "LUKS2 PQC token missing string 'cred_b64' field".into(),
         ));
     };
-    let cred_blob = decode_b64url_vec(cred_b64, "cred_b64").map_err(CredError::InvalidFormat)?;
+    let cred_blob = decode_b64url_bounded(cred_b64, CRED_MAX_BLOB_LEN, "cred_b64")
+        .map_err(CredError::InvalidFormat)?;
 
     Ok(ParsedLuks2PqcToken {
         keyslots,

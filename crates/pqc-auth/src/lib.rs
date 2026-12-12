@@ -186,6 +186,19 @@ pub const SA_JWK_KTY: &str = "AKP";
 /// RFC 9964 JWK / JWS algorithm identifier for FIPS 204 ML-DSA-87.
 pub const SA_JWK_ALG: &str = "ML-DSA-87";
 
+/// Maximum accepted decoded length for challenge nonces (bytes, M13 DoS guard).
+pub const MAX_CHALLENGE_NONCE_LEN: usize = 256;
+/// Maximum accepted decoded length for RFC 9964 JWS protected headers (bytes, M13 DoS guard).
+pub const MAX_JWS_PROTECTED_LEN: usize = 8 * 1024;
+/// Maximum accepted decoded length for RFC 9964 JWS payloads (bytes, M13 DoS guard).
+pub const MAX_JWS_PAYLOAD_LEN: usize = 64 * 1024;
+/// Maximum accepted plaintext length for server at-rest AEAD envelopes (64 KiB, M13 DoS guard).
+pub const AT_REST_MAX_PLAINTEXT_LEN: usize = 64 * 1024;
+/// Maximum accepted decoded ciphertext+tag length for server at-rest AEAD envelopes.
+pub const AT_REST_MAX_CIPHERTEXT_LEN: usize = AT_REST_MAX_PLAINTEXT_LEN + AES_GCM_TAG_LEN;
+/// Maximum accepted raw input string length for [`parse_recovery_key`] (M13 DoS guard).
+pub const MAX_RECOVERY_KEY_INPUT_LEN: usize = 256;
+
 // ---------------------------------------------------------------------------
 // Internal Encoding / Crypto Helpers
 // ---------------------------------------------------------------------------
@@ -208,14 +221,65 @@ fn encode_b64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Exact encoded length in ASCII characters of `raw_len` bytes under unpadded base64url.
+pub(crate) const fn b64url_nopad_encoded_len(raw_len: usize) -> usize {
+    let full = raw_len / 3;
+    let tail = match raw_len % 3 {
+        0 => 0,
+        1 => 2,
+        _ => 3,
+    };
+    full * 4 + tail
+}
+
+#[cfg(test)]
 fn decode_b64url_vec(s: &str, label: &str) -> Result<Vec<u8>, String> {
     URL_SAFE_NO_PAD
         .decode(s)
         .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))
 }
 
-fn decode_b64url_exact<const N: usize>(s: &str, label: &str) -> Result<[u8; N], String> {
-    let raw = Zeroizing::new(decode_b64url_vec(s, label)?);
+/// Decode canonical unpadded base64url with an upfront encoded-length bound checked strictly
+/// BEFORE allocating or decoding (M13 DoS guard).
+pub(crate) fn decode_b64url_bounded(
+    s: &str,
+    max_decoded_len: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let max_b64_len = b64url_nopad_encoded_len(max_decoded_len);
+    if s.len() > max_b64_len {
+        return Err(format!(
+            "{label} base64url length {} exceeds maximum {max_b64_len} chars ({max_decoded_len} bytes)",
+            s.len()
+        ));
+    }
+    let raw = URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?;
+    if raw.len() > max_decoded_len {
+        return Err(format!(
+            "{label} decoded length {} exceeds maximum {max_decoded_len} bytes",
+            raw.len()
+        ));
+    }
+    Ok(raw)
+}
+
+/// Decode canonical unpadded base64url of exact decoded byte length `N`, rejecting mismatched
+/// input lengths strictly BEFORE allocating or decoding (M13 DoS guard).
+pub(crate) fn decode_b64url_exact<const N: usize>(s: &str, label: &str) -> Result<[u8; N], String> {
+    let expected_b64_len = b64url_nopad_encoded_len(N);
+    if s.len() != expected_b64_len {
+        return Err(format!(
+            "invalid {label} length: expected {N} bytes ({expected_b64_len} base64url chars), got {} chars",
+            s.len()
+        ));
+    }
+    let raw = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(s)
+            .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?,
+    );
     if raw.len() != N {
         return Err(format!(
             "invalid {label} length: expected {N} bytes, got {}",
@@ -223,6 +287,35 @@ fn decode_b64url_exact<const N: usize>(s: &str, label: &str) -> Result<[u8; N], 
         ));
     }
     let mut out = [0u8; N];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+/// Secret-safe variant of [`decode_b64url_exact`] that places decoded bytes directly into
+/// [`Zeroizing`] without exposing an unzeroized stack array (M13 + M14).
+pub(crate) fn decode_b64url_exact_secret<const N: usize>(
+    s: &str,
+    label: &str,
+) -> Result<Zeroizing<[u8; N]>, String> {
+    let expected_b64_len = b64url_nopad_encoded_len(N);
+    if s.len() != expected_b64_len {
+        return Err(format!(
+            "invalid {label} length: expected {N} bytes ({expected_b64_len} base64url chars), got {} chars",
+            s.len()
+        ));
+    }
+    let raw = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(s)
+            .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?,
+    );
+    if raw.len() != N {
+        return Err(format!(
+            "invalid {label} length: expected {N} bytes, got {}",
+            raw.len()
+        ));
+    }
+    let mut out = Zeroizing::new([0u8; N]);
     out.copy_from_slice(&raw);
     Ok(out)
 }
@@ -552,15 +645,22 @@ pub fn format_recovery_key(key: &[u8; RECOVERY_KEY_LEN]) -> String {
 /// (case-insensitive, hyphens and ASCII whitespace ignored) or canonical 43-char
 /// unpadded base64url.
 pub fn parse_recovery_key(input: &str) -> Result<Zeroizing<[u8; RECOVERY_KEY_LEN]>, String> {
+    if input.len() > MAX_RECOVERY_KEY_INPUT_LEN {
+        return Err(format!(
+            "invalid recovery key: input length {} exceeds maximum {MAX_RECOVERY_KEY_INPUT_LEN} bytes",
+            input.len()
+        ));
+    }
     let trimmed = input.trim();
-    if trimmed.len() == 43
+    if trimmed.len() == b64url_nopad_encoded_len(RECOVERY_KEY_LEN)
         && !trimmed.contains([' ', '\t', '\r', '\n'])
-        && let Ok(bytes) = decode_b64url_exact::<RECOVERY_KEY_LEN>(trimmed, "recovery key")
+        && let Ok(bytes) = decode_b64url_exact_secret::<RECOVERY_KEY_LEN>(trimmed, "recovery key")
     {
-        return Ok(Zeroizing::new(bytes));
+        return Ok(bytes);
     }
 
-    let mut hex_digits = Zeroizing::new(Vec::with_capacity(RECOVERY_KEY_LEN * 2));
+    let mut hex_digits = Zeroizing::new([0u8; RECOVERY_KEY_LEN * 2]);
+    let mut count = 0usize;
     for &b in trimmed.as_bytes() {
         if b == b'-' || b.is_ascii_whitespace() {
             continue;
@@ -575,10 +675,17 @@ pub fn parse_recovery_key(input: &str) -> Result<Zeroizing<[u8; RECOVERY_KEY_LEN
                 );
             }
         };
-        hex_digits.push(nibble);
+        if count >= RECOVERY_KEY_LEN * 2 {
+            return Err(format!(
+                "invalid recovery key length: expected {} hex digits or 43-char base64url",
+                RECOVERY_KEY_LEN * 2
+            ));
+        }
+        hex_digits[count] = nibble;
+        count += 1;
     }
 
-    if hex_digits.len() != RECOVERY_KEY_LEN * 2 {
+    if count != RECOVERY_KEY_LEN * 2 {
         return Err(format!(
             "invalid recovery key length: expected {} hex digits or 43-char base64url",
             RECOVERY_KEY_LEN * 2
@@ -727,14 +834,11 @@ pub fn validate_wrapped_key_slot(
         return Err("wrapped key slot key_version must be >= 1".to_string());
     }
     let nonce = decode_b64url_exact::<AES_GCM_NONCE_LEN>(&wrapped.nonce_b64, "wrapped slot nonce")?;
-    let ct = decode_b64url_vec(&wrapped.ct_b64, "wrapped slot ciphertext")?;
-    if ct.len() != WRAPPED_BUNDLE_CT_LEN {
-        return Err(format!(
-            "invalid wrapped slot ciphertext length: expected {WRAPPED_BUNDLE_CT_LEN} bytes, got {}",
-            ct.len()
-        ));
-    }
-    Ok((nonce, ct))
+    let ct = decode_b64url_exact::<WRAPPED_BUNDLE_CT_LEN>(
+        &wrapped.ct_b64,
+        "wrapped slot ciphertext",
+    )?;
+    Ok((nonce, ct.to_vec()))
 }
 
 /// Compute canonical SHA-384 digest of a [`WrappedKeySlot`] independent of JSON formatting.
@@ -1805,13 +1909,11 @@ pub fn sign_jws_ml_dsa_87(
     if protected_b64.is_empty() {
         return Err("JWS protected header must not be empty".to_string());
     }
-    let _ = decode_b64url_vec(protected_b64, "JWS protected header")?;
-    let _ = decode_b64url_vec(payload_b64, "JWS payload")?;
+    let _ = decode_b64url_bounded(protected_b64, MAX_JWS_PROTECTED_LEN, "JWS protected header")?;
+    let _ = decode_b64url_bounded(payload_b64, MAX_JWS_PAYLOAD_LEN, "JWS payload")?;
 
-    let seed = Zeroizing::new(decode_b64url_exact::<ML_DSA_87_SEED_LEN>(
-        priv_seed_b64,
-        "ML-DSA-87 private seed",
-    )?);
+    let seed =
+        decode_b64url_exact_secret::<ML_DSA_87_SEED_LEN>(priv_seed_b64, "ML-DSA-87 private seed")?;
     let signing_input = format!("{protected_b64}.{payload_b64}");
     let sig = sign_ml_dsa_87(&seed, signing_input.as_bytes(), b"")?;
     Ok(encode_b64url(&sig))
@@ -1828,12 +1930,9 @@ pub fn verify_jws_ml_dsa_87(pub_b64: &str, signing_input: &str, sig_b64: &str) -
     let Ok(pk) = decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(pub_b64, "JWS pub") else {
         return false;
     };
-    let Ok(sig) = decode_b64url_vec(sig_b64, "JWS sig") else {
+    let Ok(sig) = decode_b64url_exact::<ML_DSA_87_SIGNATURE_LEN>(sig_b64, "JWS sig") else {
         return false;
     };
-    if sig.len() != ML_DSA_87_SIGNATURE_LEN {
-        return false;
-    }
     verify_ml_dsa_87(&pk, signing_input.as_bytes(), b"", &sig)
 }
 
@@ -1852,10 +1951,16 @@ pub fn sign_sa_jwt(private_jwk: &SaPrivateJwk, payload_json: &str) -> Result<Str
             private_jwk.alg
         ));
     }
-    let seed = Zeroizing::new(decode_b64url_exact::<ML_DSA_87_SEED_LEN>(
+    if payload_json.len() > MAX_JWS_PAYLOAD_LEN {
+        return Err(format!(
+            "JWT payload JSON length {} exceeds maximum {MAX_JWS_PAYLOAD_LEN} bytes",
+            payload_json.len()
+        ));
+    }
+    let seed = decode_b64url_exact_secret::<ML_DSA_87_SEED_LEN>(
         &private_jwk.priv_b64,
         "SA private JWK priv",
-    )?);
+    )?;
     let derived_pk = ml_dsa_87_public_from_seed(&seed);
     let expected_pub = decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(
         &private_jwk.pub_b64,
@@ -1884,8 +1989,10 @@ pub fn sign_sa_jwt(private_jwk: &SaPrivateJwk, payload_json: &str) -> Result<Str
         serde_json::to_string(&header).map_err(|e| format!("header serialization failed: {e}"))?;
     let protected_b64 = encode_b64url(protected_json.as_bytes());
     let payload_b64 = encode_b64url(payload_json.as_bytes());
-    let sig_b64 = sign_jws_ml_dsa_87(&private_jwk.priv_b64, &protected_b64, &payload_b64)?;
-    Ok(format!("{protected_b64}.{payload_b64}.{sig_b64}"))
+    let signing_input = format!("{protected_b64}.{payload_b64}");
+    let sig = sign_ml_dsa_87(&seed, signing_input.as_bytes(), b"")?;
+    let sig_b64 = encode_b64url(&sig);
+    Ok(format!("{signing_input}.{sig_b64}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1921,6 +2028,12 @@ pub fn seal_at_rest(
     if user_id.is_empty() || slot.is_empty() {
         return Err("user_id and slot must not be empty".to_string());
     }
+    if plaintext.len() > AT_REST_MAX_PLAINTEXT_LEN {
+        return Err(format!(
+            "at-rest plaintext length {} exceeds maximum {AT_REST_MAX_PLAINTEXT_LEN} bytes",
+            plaintext.len()
+        ));
+    }
     let key = derive_at_rest_key(session_secret, user_id);
     let aad = at_rest_aad(user_id, slot);
     let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
@@ -1945,13 +2058,14 @@ pub fn seal_at_rest(
     ))
 }
 
-/// Open a server at-rest AEAD envelope produced by [`seal_at_rest`].
+/// Open a server at-rest AEAD envelope produced by [`seal_at_rest`], returning the decrypted
+/// plaintext wrapped in [`Zeroizing`].
 pub fn open_at_rest(
     session_secret: &[u8],
     user_id: &str,
     slot: &str,
     sealed: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Zeroizing<Vec<u8>>, String> {
     if session_secret.is_empty() {
         return Err("session_secret must not be empty".to_string());
     }
@@ -1978,7 +2092,7 @@ pub fn open_at_rest(
     }
 
     let nonce_bytes = decode_b64url_exact::<AES_GCM_NONCE_LEN>(nonce_b64, "at-rest nonce")?;
-    let ct = decode_b64url_vec(ct_b64, "at-rest ciphertext")?;
+    let ct = decode_b64url_bounded(ct_b64, AT_REST_MAX_CIPHERTEXT_LEN, "at-rest ciphertext")?;
     if ct.len() < AES_GCM_TAG_LEN {
         return Err("at-rest ciphertext truncated below 16-byte GCM tag".to_string());
     }
@@ -1988,7 +2102,7 @@ pub fn open_at_rest(
     let nonce = Nonce::from(nonce_bytes);
     let cipher = Aes256Gcm::new((&*key).into());
 
-    cipher
+    let plaintext = cipher
         .decrypt(
             &nonce,
             Payload {
@@ -1996,7 +2110,10 @@ pub fn open_at_rest(
                 aad: &aad,
             },
         )
-        .map_err(|_| "at-rest AEAD open failed (wrong key, wrong binding, or tampered data)".to_string())
+        .map_err(|_| {
+            "at-rest AEAD open failed (wrong key, wrong binding, or tampered data)".to_string()
+        })?;
+    Ok(Zeroizing::new(plaintext))
 }
 
 // ---------------------------------------------------------------------------
@@ -2083,12 +2200,20 @@ fn unwrap_slot_from_json(
     let wrapped: WrappedKeySlot = serde_json::from_str(wrapped_slot_json)
         .map_err(|e| format!("invalid wrapped_slot_json: {e}"))?;
 
-    let wrap_key: Zeroizing<[u8; 32]> = match slot {
+    match slot {
         SLOT_PASSWORD => {
             let params: KdfParams = serde_json::from_str(kdf_params_or_salt)
                 .map_err(|e| format!("invalid kdf_params_json: {e}"))?;
             let derived = derive_password_keys(secret, user_id, &params)?;
-            Zeroizing::new(*derived.key_wrap_key)
+            unwrap_and_verify_user_bundle(
+                &derived.key_wrap_key,
+                user_id,
+                slot,
+                key_version,
+                &wrapped,
+                expected_kem_pk_b64,
+                expected_dsa_pk_b64,
+            )
         }
         SLOT_RECOVERY => {
             let salt = if kdf_params_or_salt.trim_start().starts_with('{') {
@@ -2100,24 +2225,20 @@ fn unwrap_slot_from_json(
             };
             let rk = parse_recovery_key(secret)?;
             let derived = derive_recovery_keys(&rk, user_id, &salt);
-            Zeroizing::new(*derived.rk_wrap_key)
+            unwrap_and_verify_user_bundle(
+                &derived.rk_wrap_key,
+                user_id,
+                slot,
+                key_version,
+                &wrapped,
+                expected_kem_pk_b64,
+                expected_dsa_pk_b64,
+            )
         }
-        other => {
-            return Err(format!(
-                "unsupported key slot '{other}': expected '{SLOT_PASSWORD}' or '{SLOT_RECOVERY}'"
-            ));
-        }
-    };
-
-    unwrap_and_verify_user_bundle(
-        &wrap_key,
-        user_id,
-        slot,
-        key_version,
-        &wrapped,
-        expected_kem_pk_b64,
-        expected_dsa_pk_b64,
-    )
+        other => Err(format!(
+            "unsupported key slot '{other}': expected '{SLOT_PASSWORD}' or '{SLOT_RECOVERY}'"
+        )),
+    }
 }
 
 #[cfg(any(feature = "wasm", test))]
@@ -2131,7 +2252,8 @@ fn sign_login_challenge_json(
 ) -> Result<String, String> {
     let params: KdfParams = serde_json::from_str(kdf_params_json)
         .map_err(|e| format!("invalid kdf_params_json: {e}"))?;
-    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let nonce_bytes =
+        decode_b64url_bounded(nonce_b64, MAX_CHALLENGE_NONCE_LEN, "challenge nonce")?;
     let derived = derive_password_keys(password, user_id, &params)?;
     let sig = sign_login_challenge(
         &derived.auth_sign_seed,
@@ -2192,7 +2314,8 @@ fn sign_reauth_challenge_digest_json(
 ) -> Result<String, String> {
     let params: KdfParams = serde_json::from_str(kdf_params_json)
         .map_err(|e| format!("invalid kdf_params_json: {e}"))?;
-    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let nonce_bytes =
+        decode_b64url_bounded(nonce_b64, MAX_CHALLENGE_NONCE_LEN, "challenge nonce")?;
     let derived = derive_password_keys(password, user_id, &params)?;
     let sig = sign_reauth_challenge(
         &derived.auth_sign_seed,
@@ -2251,7 +2374,8 @@ fn sign_recovery_challenge_json(
 ) -> Result<String, String> {
     let rk = parse_recovery_key(recovery_key)?;
     let salt = decode_b64url_exact::<KDF_SALT_LEN>(salt_b64, "recovery salt")?;
-    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let nonce_bytes =
+        decode_b64url_bounded(nonce_b64, MAX_CHALLENGE_NONCE_LEN, "challenge nonce")?;
     let new_auth_pk =
         decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(new_auth_pk_b64, "new auth_pk")?;
     let new_pw_wrapped: WrappedKeySlot = serde_json::from_str(new_pw_wrapped_json)
@@ -2299,7 +2423,8 @@ fn sign_rotate_identity_recovery_proof_json(
     }
     let rk_salt = decode_b64url_exact::<KDF_SALT_LEN>(recovery_salt_b64, "recovery salt")?;
     let rk = parse_recovery_key(recovery_key)?;
-    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let nonce_bytes =
+        decode_b64url_bounded(nonce_b64, MAX_CHALLENGE_NONCE_LEN, "challenge nonce")?;
     let payload_sha384 =
         decode_b64url_exact::<SHA384_LEN>(payload_sha384_b64, "payload_sha384")?;
     let rk_keys = derive_recovery_keys(&rk, user_id, &rk_salt);
@@ -2337,7 +2462,8 @@ fn sign_recovery_unlock_challenge_json(
     } else {
         decode_b64url_exact::<KDF_SALT_LEN>(salt_or_kdf_json, "recovery salt")?
     };
-    let nonce_bytes = decode_b64url_vec(nonce_b64, "challenge nonce")?;
+    let nonce_bytes =
+        decode_b64url_bounded(nonce_b64, MAX_CHALLENGE_NONCE_LEN, "challenge nonce")?;
     let rk_keys = derive_recovery_keys(&rk, user_id, &salt);
     let sig = sign_recovery_unlock_challenge(
         &rk_keys.recovery_sign_seed,
@@ -2395,14 +2521,14 @@ fn bundle_to_js_uint8_array(bundle: &UserSecretBundle) -> js_sys::Uint8Array {
 
 #[cfg(feature = "wasm")]
 fn public_and_bundle_to_js(
-    public_json: String,
+    public_json: &str,
     bundle: &UserSecretBundle,
 ) -> Result<JsValue, JsValue> {
     let obj = js_sys::Object::new();
     js_sys::Reflect::set(
         &obj,
         &JsValue::from_str("public_json"),
-        &JsValue::from_str(&public_json),
+        &JsValue::from_str(public_json),
     )?;
     let arr = bundle_to_js_uint8_array(bundle);
     js_sys::Reflect::set(&obj, &JsValue::from_str("bundle_bytes"), &arr.into())?;
@@ -2412,12 +2538,19 @@ fn public_and_bundle_to_js(
 /// Generate a fresh enrollment bundle using production Argon2id defaults (`64 MiB`, `t=3`, `p=1`).
 ///
 /// Returns JSON of [`EnrollmentOutput`] (public keys, wrapped slots, recovery key, KDF params —
-/// never plaintext vault seed strings).
+/// never plaintext vault seed strings). Owned `password` and serialized JSON are wrapped in
+/// [`Zeroizing`] so WASM linear-memory copies are wiped before deallocation (Opus H11).
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
-pub fn wasm_generate_enrollment(user_id: &str, password: &str) -> Result<String, JsValue> {
-    let out = generate_enrollment(user_id, password).map_err(to_js_err)?;
-    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+pub fn wasm_generate_enrollment(
+    user_id: &str,
+    password: String,
+) -> Result<js_sys::JsString, JsValue> {
+    let password = Zeroizing::new(password);
+    let out = generate_enrollment(user_id, password.as_str()).map_err(to_js_err)?;
+    let json =
+        Zeroizing::new(serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?);
+    Ok(js_sys::JsString::from(json.as_str()))
 }
 
 /// Generate a fresh enrollment bundle inside the dedicated kernel Worker (Codex H4),
@@ -2427,11 +2560,14 @@ pub fn wasm_generate_enrollment(user_id: &str, password: &str) -> Result<String,
 #[wasm_bindgen]
 pub fn wasm_generate_user_enrollment_with_bundle_bytes(
     user_id: &str,
-    password: &str,
+    password: String,
 ) -> Result<JsValue, JsValue> {
-    let (out, bundle) = generate_enrollment_with_bundle(user_id, password).map_err(to_js_err)?;
-    let public_json = serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    public_and_bundle_to_js(public_json, &bundle)
+    let password = Zeroizing::new(password);
+    let (out, bundle) =
+        generate_enrollment_with_bundle(user_id, password.as_str()).map_err(to_js_err)?;
+    let public_json =
+        Zeroizing::new(serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?);
+    public_and_bundle_to_js(public_json.as_str(), &bundle)
 }
 
 /// Derive password auth key (enforcing Argon2id floor) and sign a login challenge.
@@ -2440,15 +2576,16 @@ pub fn wasm_generate_user_enrollment_with_bundle_bytes(
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
 pub fn wasm_sign_login_challenge(
-    password: &str,
+    password: String,
     user_id: &str,
     kdf_params_json: &str,
     origin: &str,
     challenge_id: &str,
     nonce_b64: &str,
 ) -> Result<String, JsValue> {
+    let password = Zeroizing::new(password);
     sign_login_challenge_json(
-        password,
+        password.as_str(),
         user_id,
         kdf_params_json,
         origin,
@@ -2465,7 +2602,7 @@ pub fn wasm_sign_login_challenge(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_unwrap_and_verify_user_bundle_bytes(
-    password: &str,
+    password: String,
     user_id: &str,
     kdf_params_json: &str,
     pw_wrapped_json: &str,
@@ -2473,8 +2610,9 @@ pub fn wasm_unwrap_and_verify_user_bundle_bytes(
     expected_ml_kem_pk_b64: &str,
     expected_ml_dsa_pk_b64: &str,
 ) -> Result<js_sys::Uint8Array, JsValue> {
+    let password = Zeroizing::new(password);
     let bundle = unwrap_slot_from_json(
-        password,
+        password.as_str(),
         user_id,
         kdf_params_json,
         pw_wrapped_json,
@@ -2494,7 +2632,7 @@ pub fn wasm_unwrap_and_verify_user_bundle_bytes(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_unwrap_and_verify_recovery_bundle_bytes(
-    recovery_key: &str,
+    recovery_key: String,
     user_id: &str,
     recovery_salt_b64: &str,
     recovery_wrapped_json: &str,
@@ -2502,11 +2640,12 @@ pub fn wasm_unwrap_and_verify_recovery_bundle_bytes(
     expected_ml_kem_pk_b64: &str,
     expected_ml_dsa_pk_b64: &str,
 ) -> Result<js_sys::Uint8Array, JsValue> {
+    let recovery_key = Zeroizing::new(recovery_key);
     if recovery_salt_b64.is_empty() {
         return Err(JsValue::from_str("recovery_salt_b64 must not be empty"));
     }
     let bundle = unwrap_slot_from_json(
-        recovery_key,
+        recovery_key.as_str(),
         user_id,
         recovery_salt_b64,
         recovery_wrapped_json,
@@ -2642,7 +2781,7 @@ pub fn wasm_rotate_identity_payload_sha384_b64(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_sign_reauth_challenge(
-    password: &str,
+    password: String,
     user_id: &str,
     kdf_params_json: &str,
     origin: &str,
@@ -2651,8 +2790,9 @@ pub fn wasm_sign_reauth_challenge(
     nonce_b64: &str,
     payload_bytes: &[u8],
 ) -> Result<String, JsValue> {
+    let password = Zeroizing::new(password);
     sign_reauth_challenge_json(
-        password,
+        password.as_str(),
         user_id,
         kdf_params_json,
         origin,
@@ -2672,7 +2812,7 @@ pub fn wasm_sign_reauth_challenge(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_sign_reauth_challenge_digest(
-    password: &str,
+    password: String,
     user_id: &str,
     kdf_params_json: &str,
     origin: &str,
@@ -2681,10 +2821,11 @@ pub fn wasm_sign_reauth_challenge_digest(
     nonce_b64: &str,
     payload_sha384_b64: &str,
 ) -> Result<String, JsValue> {
+    let password = Zeroizing::new(password);
     let payload_sha384 = decode_b64url_exact::<SHA384_LEN>(payload_sha384_b64, "payload_sha384")
         .map_err(to_js_err)?;
     sign_reauth_challenge_digest_json(
-        password,
+        password.as_str(),
         user_id,
         kdf_params_json,
         origin,
@@ -2705,7 +2846,7 @@ pub fn wasm_sign_reauth_challenge_digest(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_sign_recovery_challenge(
-    recovery_key: &str,
+    recovery_key: String,
     user_id: &str,
     salt_b64: &str,
     origin: &str,
@@ -2715,8 +2856,9 @@ pub fn wasm_sign_recovery_challenge(
     new_pw_wrapped_json: &str,
     new_kdf_params_json: &str,
 ) -> Result<String, JsValue> {
+    let recovery_key = Zeroizing::new(recovery_key);
     sign_recovery_challenge_json(
-        recovery_key,
+        recovery_key.as_str(),
         user_id,
         salt_b64,
         origin,
@@ -2737,15 +2879,16 @@ pub fn wasm_sign_recovery_challenge(
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
 pub fn wasm_sign_recovery_unlock_challenge(
-    recovery_key: &str,
+    recovery_key: String,
     user_id: &str,
     salt_or_kdf_json: &str,
     origin: &str,
     challenge_id: &str,
     nonce_b64: &str,
 ) -> Result<String, JsValue> {
+    let recovery_key = Zeroizing::new(recovery_key);
     sign_recovery_unlock_challenge_json(
-        recovery_key,
+        recovery_key.as_str(),
         user_id,
         salt_or_kdf_json,
         origin,
@@ -2764,7 +2907,7 @@ pub fn wasm_sign_recovery_unlock_challenge(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_sign_rotate_identity_recovery_proof(
-    recovery_key: &str,
+    recovery_key: String,
     user_id: &str,
     recovery_salt_b64: &str,
     origin: &str,
@@ -2772,8 +2915,9 @@ pub fn wasm_sign_rotate_identity_recovery_proof(
     nonce_b64: &str,
     payload_sha384_b64: &str,
 ) -> Result<String, JsValue> {
+    let recovery_key = Zeroizing::new(recovery_key);
     sign_rotate_identity_recovery_proof_json(
-        recovery_key,
+        recovery_key.as_str(),
         user_id,
         recovery_salt_b64,
         origin,
@@ -2792,18 +2936,20 @@ pub fn wasm_sign_rotate_identity_recovery_proof(
 #[wasm_bindgen]
 pub fn wasm_generate_rotated_identity(
     user_id: &str,
-    password: &str,
-    recovery_key: &str,
+    password: String,
+    recovery_key: String,
     kdf_params_json: &str,
     recovery_salt_b64: &str,
     new_key_version: u32,
 ) -> Result<String, JsValue> {
+    let password = Zeroizing::new(password);
+    let recovery_key = Zeroizing::new(recovery_key);
     let kdf_params: KdfParams = serde_json::from_str(kdf_params_json)
         .map_err(|e| JsValue::from_str(&format!("invalid kdf_params_json: {e}")))?;
     let out = generate_rotated_identity(
         user_id,
-        password,
-        recovery_key,
+        password.as_str(),
+        recovery_key.as_str(),
         &kdf_params,
         recovery_salt_b64,
         new_key_version,
@@ -2818,25 +2964,28 @@ pub fn wasm_generate_rotated_identity(
 #[wasm_bindgen]
 pub fn wasm_generate_rotated_identity_with_bundle_bytes(
     user_id: &str,
-    password: &str,
-    recovery_key: &str,
+    password: String,
+    recovery_key: String,
     kdf_params_json: &str,
     recovery_salt_b64: &str,
     new_key_version: u32,
 ) -> Result<JsValue, JsValue> {
+    let password = Zeroizing::new(password);
+    let recovery_key = Zeroizing::new(recovery_key);
     let kdf_params: KdfParams = serde_json::from_str(kdf_params_json)
         .map_err(|e| JsValue::from_str(&format!("invalid kdf_params_json: {e}")))?;
     let (out, bundle) = generate_rotated_identity_with_bundle(
         user_id,
-        password,
-        recovery_key,
+        password.as_str(),
+        recovery_key.as_str(),
         &kdf_params,
         recovery_salt_b64,
         new_key_version,
     )
     .map_err(to_js_err)?;
-    let public_json = serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    public_and_bundle_to_js(public_json, &bundle)
+    let public_json =
+        Zeroizing::new(serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?);
+    public_and_bundle_to_js(public_json.as_str(), &bundle)
 }
 
 /// Verify a login challenge signature (unpadded base64url `auth_pk_b64`, `nonce_b64`, `signature_b64`).
@@ -2850,13 +2999,13 @@ pub fn wasm_verify_login_challenge(
     nonce_b64: &str,
     signature_b64: &str,
 ) -> bool {
-    let Ok(pk) = decode_b64url_vec(auth_pk_b64, "auth_pk") else {
+    let Ok(pk) = decode_b64url_exact::<ML_DSA_87_PUBLIC_KEY_LEN>(auth_pk_b64, "auth_pk") else {
         return false;
     };
-    let Ok(nonce) = decode_b64url_vec(nonce_b64, "nonce") else {
+    let Ok(nonce) = decode_b64url_bounded(nonce_b64, MAX_CHALLENGE_NONCE_LEN, "nonce") else {
         return false;
     };
-    let Ok(sig) = decode_b64url_vec(signature_b64, "signature") else {
+    let Ok(sig) = decode_b64url_exact::<ML_DSA_87_SIGNATURE_LEN>(signature_b64, "signature") else {
         return false;
     };
     verify_login_challenge(&pk, origin, user_id, challenge_id, &nonce, &sig)
@@ -2878,7 +3027,7 @@ pub fn wasm_verify_jws_ml_dsa_87(pub_b64: &str, signing_input: &str, sig_b64: &s
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_rewrap_for_password_change(
-    old_secret: &str,
+    old_secret: String,
     old_slot: &str,
     user_id: &str,
     old_kdf_params_json: &str,
@@ -2886,13 +3035,15 @@ pub fn wasm_rewrap_for_password_change(
     key_version: u32,
     expected_kem_pk_b64: &str,
     expected_dsa_pk_b64: &str,
-    new_password: &str,
+    new_password: String,
 ) -> Result<String, JsValue> {
+    let old_secret = Zeroizing::new(old_secret);
+    let new_password = Zeroizing::new(new_password);
     let mut new_salt = [0u8; KDF_SALT_LEN];
     fill_random(&mut new_salt).map_err(to_js_err)?;
     let new_kdf_params = default_kdf_params(new_salt);
     rewrap_for_password_change_json_with_params(
-        old_secret,
+        old_secret.as_str(),
         old_slot,
         user_id,
         old_kdf_params_json,
@@ -2900,7 +3051,7 @@ pub fn wasm_rewrap_for_password_change(
         key_version,
         expected_kem_pk_b64,
         expected_dsa_pk_b64,
-        new_password,
+        new_password.as_str(),
         new_kdf_params,
     )
     .map_err(to_js_err)
@@ -2913,7 +3064,7 @@ pub fn wasm_rewrap_for_password_change(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn wasm_rewrap_for_password_change_with_bundle_bytes(
-    old_secret: &str,
+    old_secret: String,
     old_slot: &str,
     user_id: &str,
     old_kdf_params_json: &str,
@@ -2921,10 +3072,12 @@ pub fn wasm_rewrap_for_password_change_with_bundle_bytes(
     key_version: u32,
     expected_kem_pk_b64: &str,
     expected_dsa_pk_b64: &str,
-    new_password: &str,
+    new_password: String,
 ) -> Result<JsValue, JsValue> {
+    let old_secret = Zeroizing::new(old_secret);
+    let new_password = Zeroizing::new(new_password);
     let bundle = unwrap_slot_from_json(
-        old_secret,
+        old_secret.as_str(),
         user_id,
         old_kdf_params_json,
         old_wrapped_slot_json,
@@ -2941,12 +3094,13 @@ pub fn wasm_rewrap_for_password_change_with_bundle_bytes(
         user_id,
         key_version,
         &bundle,
-        new_password,
+        new_password.as_str(),
         new_kdf_params,
     )
     .map_err(to_js_err)?;
-    let public_json = serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    public_and_bundle_to_js(public_json, &bundle)
+    let public_json =
+        Zeroizing::new(serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?);
+    public_and_bundle_to_js(public_json.as_str(), &bundle)
 }
 
 /// Re-wrap an already-verified 96-byte bundle held in dedicated Worker custody under `new_password`
@@ -2962,9 +3116,10 @@ pub fn wasm_rewrap_bundle_bytes_for_new_password(
     user_id: &str,
     key_version: u32,
     bundle_bytes: Vec<u8>,
-    new_password: &str,
+    new_password: String,
 ) -> Result<String, JsValue> {
     let bundle_bytes = Zeroizing::new(bundle_bytes);
+    let new_password = Zeroizing::new(new_password);
     let bundle = UserSecretBundle::from_bytes(bundle_bytes.as_slice()).map_err(to_js_err)?;
     let mut new_salt = [0u8; KDF_SALT_LEN];
     fill_random(&mut new_salt).map_err(to_js_err)?;
@@ -2973,7 +3128,7 @@ pub fn wasm_rewrap_bundle_bytes_for_new_password(
         user_id,
         key_version,
         &bundle,
-        new_password,
+        new_password.as_str(),
         new_kdf_params,
     )
     .map_err(to_js_err)?;
@@ -2982,12 +3137,15 @@ pub fn wasm_rewrap_bundle_bytes_for_new_password(
 
 /// Generate a fresh client-side RFC 9964 Service Account keypair (`ML-DSA-87` + `ML-KEM-1024`).
 ///
-/// Returns JSON of [`SaGeneratedKeypair`].
+/// Returns JSON of [`SaGeneratedKeypair`]. The intermediate WASM heap JSON buffer containing
+/// private seeds is zeroized before deallocation (Opus H11).
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
-pub fn wasm_generate_sa_keypair() -> Result<String, JsValue> {
+pub fn wasm_generate_sa_keypair() -> Result<js_sys::JsString, JsValue> {
     let kp = generate_sa_keypair().map_err(to_js_err)?;
-    serde_json::to_string(&kp).map_err(|e| JsValue::from_str(&e.to_string()))
+    let json =
+        Zeroizing::new(serde_json::to_string(&kp).map_err(|e| JsValue::from_str(&e.to_string()))?);
+    Ok(js_sys::JsString::from(json.as_str()))
 }
 
 /// Sign an RFC 9964 ML-DSA-87 Service Account JWT (empty context `b""`) from a
@@ -2996,8 +3154,9 @@ pub fn wasm_generate_sa_keypair() -> Result<String, JsValue> {
 /// Returns the compact JWS `"{protected_b64}.{payload_b64}.{sig_b64}"`.
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
-pub fn wasm_sign_sa_jwt(private_jwk_json: &str, payload_json: &str) -> Result<String, JsValue> {
-    let private_jwk: SaPrivateJwk = serde_json::from_str(private_jwk_json)
+pub fn wasm_sign_sa_jwt(private_jwk_json: String, payload_json: &str) -> Result<String, JsValue> {
+    let private_jwk_json = Zeroizing::new(private_jwk_json);
+    let private_jwk: SaPrivateJwk = serde_json::from_str(private_jwk_json.as_str())
         .map_err(|e| JsValue::from_str(&format!("invalid private_jwk_json: {e}")))?;
     sign_sa_jwt(&private_jwk, payload_json).map_err(to_js_err)
 }
@@ -4220,5 +4379,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unwrapped, bundle);
+    }
+
+    #[test]
+    fn m13_bounded_b64url_and_recovery_key_reject_oversized_inputs_before_decode() {
+        // Exact encoded-length check rejects oversized strings without allocating.
+        let huge_b64 = "A".repeat(1024 * 1024);
+        assert!(decode_b64url_exact::<32>(&huge_b64, "salt").is_err());
+        assert!(decode_b64url_exact_secret::<32>(&huge_b64, "seed").is_err());
+        assert!(decode_b64url_bounded(&huge_b64, 64, "nonce").is_err());
+
+        // parse_recovery_key rejects huge whitespace/hyphen/hex payloads up front.
+        assert!(parse_recovery_key(&"-".repeat(MAX_RECOVERY_KEY_INPUT_LEN + 1)).is_err());
+        assert!(parse_recovery_key(&"A".repeat(MAX_RECOVERY_KEY_INPUT_LEN + 1)).is_err());
+        assert!(parse_recovery_key(&"0".repeat(RECOVERY_KEY_LEN * 2 + 2)).is_err());
+
+        // Valid 43-char base64url and formatted hex still round-trip cleanly.
+        let rk = [0x5Au8; RECOVERY_KEY_LEN];
+        let b64 = encode_b64url(&rk);
+        let display = format_recovery_key(&rk);
+        assert_eq!(*parse_recovery_key(&b64).unwrap(), rk);
+        assert_eq!(*parse_recovery_key(&display).unwrap(), rk);
+
+        // open_at_rest & seal_at_rest reject oversized ciphertexts/plaintexts.
+        let secret = b"0123456789abcdef0123456789abcdef";
+        assert!(seal_at_rest(secret, "usr_1", SLOT_PASSWORD, &vec![0u8; AT_REST_MAX_PLAINTEXT_LEN + 1]).is_err());
+        let valid_nonce = encode_b64url(&[0u8; AES_GCM_NONCE_LEN]);
+        let oversized_sealed = format!(
+            "{AT_REST_VERSION_TAG}.{valid_nonce}.{}",
+            "A".repeat(b64url_nopad_encoded_len(AT_REST_MAX_CIPHERTEXT_LEN) + 4)
+        );
+        assert!(open_at_rest(secret, "usr_1", SLOT_PASSWORD, &oversized_sealed).is_err());
+
+        // verify_jws_ml_dsa_87 & sign_jws_ml_dsa_87 reject oversized inputs.
+        assert!(!verify_jws_ml_dsa_87(&huge_b64, "a.b", &huge_b64));
+        let seed_b64 = encode_b64url(&[0x33u8; ML_DSA_87_SEED_LEN]);
+        let oversized_hdr = "A".repeat(b64url_nopad_encoded_len(MAX_JWS_PROTECTED_LEN) + 4);
+        assert!(sign_jws_ml_dsa_87(&seed_b64, &oversized_hdr, "e30").is_err());
+        let oversized_pay = "A".repeat(b64url_nopad_encoded_len(MAX_JWS_PAYLOAD_LEN) + 4);
+        assert!(sign_jws_ml_dsa_87(&seed_b64, "e30", &oversized_pay).is_err());
+
+        // LUKS2 PQC token parser rejects oversized cred_b64 before base64 decode.
+        let oversized_cred_b64 = "A".repeat(b64url_nopad_encoded_len(CRED_MAX_BLOB_LEN) + 4);
+        let token_val = serde_json::json!({
+            "type": LUKS2_PQC_TOKEN_TYPE,
+            "keyslots": ["0"],
+            "pqc_cred_version": 1,
+            "alg": CRED_KEY_ID_ALG,
+            "key_id_hex": "0".repeat(SHA384_LEN * 2),
+            "cred_b64": oversized_cred_b64,
+        });
+        assert!(inspect_luks2_pqc_token(&token_val).is_err());
     }
 }

@@ -1081,9 +1081,12 @@ pub fn wasm_generate_publisher_key_wrapped(
 
 #[cfg(feature = "wasm")]
 #[wasm_bindgen]
-pub fn wasm_generate_publisher_key_offline() -> Result<String, JsValue> {
+pub fn wasm_generate_publisher_key_offline() -> Result<js_sys::JsString, JsValue> {
     let out = generate_publisher_key_offline().map_err(crate::to_js_err)?;
-    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+    let json = Zeroizing::new(
+        serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))?,
+    );
+    Ok(js_sys::JsString::from(json.as_str()))
 }
 
 #[cfg(feature = "wasm")]
