@@ -1691,13 +1691,16 @@ export function createCowfsStore(options = {}) {
 
       await withOptionalPackLock(packId, async () => {
         if (await existingPackVerified(dir, filename, packId, raw.byteLength)) {
+          packHandleCache.delete(packId);
           return;
         }
         if (typeof tmpHandle.move === 'function') {
           try {
             await tmpHandle.move(filename);
             tmpExists = false;
+            packHandleCache.delete(packId);
           } catch (moveErr) {
+            packHandleCache.delete(packId);
             if (await existingPackVerified(dir, filename, packId, raw.byteLength)) {
               return;
             }
@@ -1709,6 +1712,7 @@ export function createCowfsStore(options = {}) {
             throw mapDomError(err);
           });
           await writeBytesToHandle(finalHandle, raw);
+          packHandleCache.delete(packId);
         }
         stats.packWrites += 1;
         stats.packBytesWritten += raw.byteLength;

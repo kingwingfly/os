@@ -87,7 +87,12 @@ function stripWasmCustomSections(bytes) {
     }
     state.at = secEnd;
   }
-  if (removed === 0) return bytes;
+  if (removed === 0) {
+    if (!WebAssembly.validate(bytes)) {
+      throw new Error('WebAssembly validation failed');
+    }
+    return bytes;
+  }
   const stripped = new Uint8Array(bytes.byteLength - removed);
   let off = 0;
   for (const part of kept) {
@@ -143,12 +148,24 @@ function resolveWasmOpt() {
   return resolvedWasmOptCache;
 }
 
+// Standard WebAssembly 2.0 browser-supported features (avoid `--all-features`, which in
+// Binaryen >= 132 enables experimental `compact-imports` (`0x7f`) rejected by V8/browsers).
+const WASM_OPT_BROWSER_FEATURES = [
+  '--enable-bulk-memory',
+  '--enable-sign-ext',
+  '--enable-mutable-globals',
+  '--enable-nontrapping-float-to-int',
+  '--enable-reference-types',
+  '--enable-multivalue',
+  '--enable-simd',
+];
+
 function runWasmOpt(wasmPath, label, optFlags = ['-Oz']) {
   const tool = resolveWasmOpt();
   const args = [
     ...tool.prefixArgs,
     ...optFlags,
-    '--all-features',
+    ...WASM_OPT_BROWSER_FEATURES,
     '--strip-debug',
     '--strip-producers',
     '-o',
@@ -162,6 +179,9 @@ function runWasmOpt(wasmPath, label, optFlags = ['-Oz']) {
   }
   if (res.status !== 0) {
     throw new Error(`wasm-opt failed on ${label} (status ${res.status})`);
+  }
+  if (!WebAssembly.validate(readFileSync(wasmPath))) {
+    throw new Error(`wasm-opt produced invalid WebAssembly for ${label}`);
   }
   return true;
 }
