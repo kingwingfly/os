@@ -84,8 +84,9 @@ html, body {
 
 .toast-stack {
   position: fixed;
-  top: 12px;
-  right: 12px;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 9999;
   display: flex;
   flex-direction: column;
@@ -113,7 +114,7 @@ html, body {
   animation: toast-in 150ms ease-out;
 }
 .present-toast-error { border-left-color: var(--danger); }
-.present-toast-notice { border-left-color: var(--ok); }
+.present-toast-notice { border-left-color: var(--ok); pointer-events: none; }
 
 .toast-dot {
   width: 7px;
@@ -153,7 +154,7 @@ html, body {
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translateY(-6px) scale(0.98);
+    transform: translateY(6px) scale(0.98);
   }
   to {
     opacity: 1;
