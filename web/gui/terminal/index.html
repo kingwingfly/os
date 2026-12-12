@@ -2,8 +2,8 @@
   <header class="term-tabs" role="tablist" aria-label="Terminal tabs">
     <div id="tab-list" class="term-tab-list"></div>
     <span id="term-loading" class="term-loading-pill" role="status" aria-live="polite" hidden></span>
-    <button id="new-tab" class="term-new-tab" type="button" title="New tab (Alt+T)" aria-label="New tab">+</button>
-    <button id="restart-tab" class="term-restart-tab" type="button" hidden>Restart</button>
+    <button id="new-tab" class="term-new-tab" type="button" aria-label="New tab" data-tooltip="New tab (Alt+T)" data-tooltip-pos="bottom" data-tooltip-align="end">+</button>
+    <button id="restart-tab" class="term-restart-tab" type="button" data-tooltip="Restart exited shell" data-tooltip-pos="bottom" data-tooltip-align="end" hidden>Restart</button>
   </header>
   <main id="viewport" class="term-viewport" tabindex="-1">
     <span id="prompt-path" class="sr-only"></span>

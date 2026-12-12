@@ -155,7 +155,7 @@
         btn.setAttribute('aria-disabled', 'true');
       }
       btn.dataset.kind = entry.directory ? 'directory' : (entry.kind || 'text');
-      if (entry.title) btn.title = entry.title;
+      if (entry.title) btn.setAttribute('data-tooltip', entry.title);
 
       const iconWrap = document.createElement('span');
       iconWrap.className = 'file-kind';

@@ -718,7 +718,8 @@
     const regexBtn = document.createElement('button');
     regexBtn.type = 'button';
     regexBtn.className = 'search-toggle';
-    regexBtn.title = 'Regular expression';
+    regexBtn.setAttribute('data-tooltip', 'Regex mode (on)');
+    regexBtn.setAttribute('data-tooltip-pos', 'bottom');
     regexBtn.setAttribute('aria-label', 'Regular expression');
     regexBtn.setAttribute('aria-pressed', 'true');
     regexBtn.textContent = '.*';
@@ -726,7 +727,8 @@
     const caseBtn = document.createElement('button');
     caseBtn.type = 'button';
     caseBtn.className = 'search-toggle';
-    caseBtn.title = 'Match case';
+    caseBtn.setAttribute('data-tooltip', 'Match case');
+    caseBtn.setAttribute('data-tooltip-pos', 'bottom');
     caseBtn.setAttribute('aria-label', 'Match case');
     caseBtn.setAttribute('aria-pressed', 'false');
     caseBtn.textContent = 'Aa';
@@ -737,19 +739,23 @@
 
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
-    prevBtn.title = 'Previous match · Shift+Enter';
+    prevBtn.setAttribute('data-tooltip', 'Previous match (Shift+Enter)');
+    prevBtn.setAttribute('data-tooltip-pos', 'bottom');
     prevBtn.setAttribute('aria-label', 'Previous match');
     prevBtn.textContent = '↑';
 
     const nextBtn = document.createElement('button');
     nextBtn.type = 'button';
-    nextBtn.title = 'Next match · Enter';
+    nextBtn.setAttribute('data-tooltip', 'Next match (Enter)');
+    nextBtn.setAttribute('data-tooltip-pos', 'bottom');
     nextBtn.setAttribute('aria-label', 'Next match');
     nextBtn.textContent = '↓';
 
     const closeSearchBtn = document.createElement('button');
     closeSearchBtn.type = 'button';
-    closeSearchBtn.title = 'Close search · Esc';
+    closeSearchBtn.setAttribute('data-tooltip', 'Close search (Esc)');
+    closeSearchBtn.setAttribute('data-tooltip-pos', 'bottom');
+    closeSearchBtn.setAttribute('data-tooltip-align', 'end');
     closeSearchBtn.setAttribute('aria-label', 'Close search');
     closeSearchBtn.textContent = '×';
 
@@ -849,6 +855,7 @@
     regexBtn.onclick = () => {
       isRegex = !isRegex;
       regexBtn.setAttribute('aria-pressed', String(isRegex));
+      regexBtn.setAttribute('data-tooltip', isRegex ? 'Regex mode (on)' : 'Regex mode (off)');
       input.placeholder = isRegex ? 'Regular expression' : 'Text';
       if (isOpen) runSearch(false);
     };
@@ -934,9 +941,12 @@
         : audience.paused
           ? `Follow ${audience.owner}`
           : `Following ${audience.owner}`;
-      btn.title = audience.paused
-        ? `Back to where ${audience.device} is`
-        : `${audience.device}: turn yourself to pause following`;
+      btn.setAttribute(
+        'data-tooltip',
+        audience.paused
+          ? `Return to ${audience.device}`
+          : `${audience.device} · step manually to pause following`,
+      );
     }
     render();
     return {
@@ -995,9 +1005,9 @@
         root.classList.remove('signed-out');
         const state = bar.asking?.state || null;
         const label = state === 'asking' ? 'Asking to speak · click to withdraw'
-          : state === 'connecting' ? 'Starting your microphone'
-          : state === 'speaking' ? 'Speaking: everyone following hears you · click to stop'
-          : state === 'denied' ? 'Not now, says the presenter'
+          : state === 'connecting' ? 'Starting microphone…'
+          : state === 'speaking' ? 'Speaking · click to stop'
+          : state === 'denied' ? 'Request declined by presenter'
           : state === 'error' ? (bar.asking?.error || 'Could not speak')
           : 'Ask to speak';
         const askBtn = document.createElement('button');
@@ -1007,7 +1017,7 @@
         if (state === 'speaking') askBtn.classList.add('on');
         askBtn.setAttribute('aria-label', 'Ask to speak');
         askBtn.setAttribute('aria-pressed', String(state === 'asking' || state === 'connecting' || state === 'speaking'));
-        askBtn.title = label;
+        askBtn.setAttribute('data-tooltip', label);
         askBtn.disabled = audienceWidget.isEnded();
         askBtn.append(makeSvgIcon(ICON_PATHS.hand));
         askBtn.onclick = () => sendMsg({ t: 'ask_to_speak' });
@@ -1036,7 +1046,7 @@
       presBtn.type = 'button';
       presBtn.className = 'preview-button';
       presBtn.setAttribute('aria-label', 'Present to others');
-      presBtn.title = 'Open in the Present app to share slides and live audio';
+      presBtn.setAttribute('data-tooltip', 'Present slides & live audio');
       presBtn.append(makeSvgIcon(ICON_PATHS.present));
       presBtn.onclick = () => sendMsg({ t: 'toggle_presenting', path });
       root.append(presBtn);
@@ -1174,7 +1184,7 @@
     const elapsedBtn = document.createElement('button');
     elapsedBtn.type = 'button';
     elapsedBtn.className = 'slides-elapsed';
-    elapsedBtn.title = 'Restart the timer';
+    elapsedBtn.setAttribute('data-tooltip', 'Restart timer');
     elapsedBtn.setAttribute('aria-label', 'Restart the timer');
     elapsedBtn.onclick = () => { startedAt = Date.now(); updateClock(); };
     const clockSpan = document.createElement('span');
@@ -1198,13 +1208,13 @@
     smallerBtn.type = 'button';
     smallerBtn.className = 'preview-button';
     smallerBtn.setAttribute('aria-label', 'Smaller notes');
-    smallerBtn.title = 'Smaller notes';
+    smallerBtn.setAttribute('data-tooltip', 'Smaller notes');
     smallerBtn.textContent = 'A−';
     const largerBtn = document.createElement('button');
     largerBtn.type = 'button';
     largerBtn.className = 'preview-button';
     largerBtn.setAttribute('aria-label', 'Larger notes');
-    largerBtn.title = 'Larger notes';
+    largerBtn.setAttribute('data-tooltip', 'Larger notes');
     largerBtn.textContent = 'A+';
     notesBar.append(notesLabel, smallerBtn, largerBtn);
 
@@ -1281,7 +1291,7 @@
       if (!enlargedSrc) return;
       enlargedEl = document.createElement('div');
       enlargedEl.className = 'slides-enlarged';
-      enlargedEl.title = 'Close · Esc';
+      enlargedEl.setAttribute('aria-label', 'Close enlarged image');
       const img = document.createElement('img');
       img.src = enlargedSrc;
       img.alt = 'The image, enlarged';
@@ -1324,7 +1334,8 @@
     const overviewBtn = document.createElement('button');
     overviewBtn.type = 'button';
     overviewBtn.className = 'preview-button';
-    overviewBtn.title = 'Overview · O';
+    overviewBtn.setAttribute('data-tooltip', 'Overview (O)');
+    overviewBtn.setAttribute('data-tooltip-pos', 'top');
     overviewBtn.setAttribute('aria-label', 'Overview');
     overviewBtn.setAttribute('aria-pressed', 'false');
     overviewBtn.append(makeSvgIcon(ICON_PATHS.overview));
@@ -1333,7 +1344,8 @@
     const speakerBtn = document.createElement('button');
     speakerBtn.type = 'button';
     speakerBtn.className = 'preview-button';
-    speakerBtn.title = 'Speaker view; S opens it in a window';
+    speakerBtn.setAttribute('data-tooltip', 'Speaker view (S for window)');
+    speakerBtn.setAttribute('data-tooltip-pos', 'top');
     speakerBtn.setAttribute('aria-label', 'Speaker view');
     speakerBtn.setAttribute('aria-pressed', String(speakerOpen));
     speakerBtn.append(makeSvgIcon(ICON_PATHS.speaker));
@@ -1358,7 +1370,8 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = extraCls ? `preview-button ${extraCls}` : 'preview-button';
-      b.title = label;
+      b.setAttribute('data-tooltip', label);
+      b.setAttribute('data-tooltip-pos', 'top');
       b.setAttribute('aria-label', label);
       b.append(makeSvgIcon(ICON_PATHS[iconKey]));
       b.onclick = onClick;
@@ -1472,7 +1485,8 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'slides-counter';
-      btn.title = 'Go to slide · G';
+      btn.setAttribute('data-tooltip', 'Go to slide (G)');
+      btn.setAttribute('data-tooltip-pos', 'top');
       const st = document.createElement('span');
       st.setAttribute('role', 'status');
       st.textContent = noticeText || (deck[pos[0]].length === 1
@@ -1665,6 +1679,8 @@
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
     prevBtn.setAttribute('aria-label', 'Previous page');
+    prevBtn.setAttribute('data-tooltip', 'Previous page');
+    prevBtn.setAttribute('data-tooltip-pos', 'bottom');
     prevBtn.textContent = '↑';
 
     const statusEl = document.createElement('span');
@@ -1673,6 +1689,8 @@
     const nextBtn = document.createElement('button');
     nextBtn.type = 'button';
     nextBtn.setAttribute('aria-label', 'Next page');
+    nextBtn.setAttribute('data-tooltip', 'Next page');
+    nextBtn.setAttribute('data-tooltip-pos', 'bottom');
     nextBtn.textContent = '↓';
 
     const zoomSpan = document.createElement('span');
@@ -1680,13 +1698,20 @@
     const zoomOutBtn = document.createElement('button');
     zoomOutBtn.type = 'button';
     zoomOutBtn.setAttribute('aria-label', 'Zoom out');
+    zoomOutBtn.setAttribute('data-tooltip', 'Zoom out');
+    zoomOutBtn.setAttribute('data-tooltip-pos', 'bottom');
     zoomOutBtn.textContent = '−';
     const zoomFitBtn = document.createElement('button');
     zoomFitBtn.type = 'button';
     zoomFitBtn.setAttribute('aria-label', 'Fit width');
+    zoomFitBtn.setAttribute('data-tooltip', 'Fit width');
+    zoomFitBtn.setAttribute('data-tooltip-pos', 'bottom');
     const zoomInBtn = document.createElement('button');
     zoomInBtn.type = 'button';
     zoomInBtn.setAttribute('aria-label', 'Zoom in');
+    zoomInBtn.setAttribute('data-tooltip', 'Zoom in');
+    zoomInBtn.setAttribute('data-tooltip-pos', 'bottom');
+    zoomInBtn.setAttribute('data-tooltip-align', 'end');
     zoomInBtn.textContent = '+';
     zoomSpan.append(zoomOutBtn, zoomFitBtn, zoomInBtn);
 
@@ -1849,8 +1874,9 @@
     }
 
     function updateToolbar() {
-      const label = presenting ? 'Scroll the pages' : 'Present one page at a time';
-      presentBtn.title = label;
+      const label = presenting ? 'Scroll view' : 'Slide view';
+      presentBtn.setAttribute('data-tooltip', label);
+      presentBtn.setAttribute('data-tooltip-pos', 'bottom');
       presentBtn.setAttribute('aria-label', label);
       presentBtn.setAttribute('aria-pressed', String(presenting));
       presentBtn.replaceChildren(makeSvgIcon(presenting ? ICON_PATHS.asDoc : ICON_PATHS.asSlides));
@@ -2213,7 +2239,7 @@
     bdi.textContent = msg.title || '';
     titleEl.replaceChildren(bdi);
     backBtn.hidden = !msg.can_back;
-    backBtn.title = msg.back_title || '';
+    backBtn.setAttribute('data-tooltip', msg.back_title || 'Back');
     downloadBtn.hidden = !msg.can_download;
 
     const version = msg.version;
@@ -2291,8 +2317,10 @@
         while (contentEl.lastChild && contentEl.lastChild !== modeBar) {
           contentEl.lastChild.remove();
         }
-        const label = asSlides ? 'View as a document' : 'View as slides';
-        modeBtn.title = label;
+        const label = asSlides ? 'Scroll view' : 'Slide view';
+        modeBtn.setAttribute('data-tooltip', label);
+        modeBtn.setAttribute('data-tooltip-pos', 'bottom');
+        modeBtn.setAttribute('data-tooltip-align', 'end');
         modeBtn.setAttribute('aria-label', label);
         modeBtn.replaceChildren(makeSvgIcon(asSlides ? ICON_PATHS.asDoc : ICON_PATHS.asSlides));
         surfaceEl.classList.toggle('slides-view', asSlides);

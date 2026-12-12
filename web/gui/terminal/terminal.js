@@ -164,6 +164,8 @@
       close.type = 'button';
       close.className = 'term-tab-close';
       close.setAttribute('aria-label', 'Close tab ' + (tab.title || tab.id));
+      close.setAttribute('data-tooltip', 'Close tab (Alt+W)');
+      close.setAttribute('data-tooltip-pos', 'bottom');
       close.textContent = '×';
       close.addEventListener('click', (e) => {
         e.stopPropagation();

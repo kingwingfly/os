@@ -408,7 +408,7 @@ impl EditorCore {
         } else if pending_draft.is_some() {
             "Unsaved recovery draft found. Restore or discard it.".to_owned()
         } else if existing {
-            "Ctrl / Cmd S to save; Esc to close".to_owned()
+            "Press Ctrl/Cmd+S to save · Esc to close".to_owned()
         } else {
             "New file: save to create it at this path".to_owned()
         };
@@ -524,7 +524,7 @@ impl EditorCore {
         self.dirty = true;
         self.show_discard = false;
         self.conflict = None;
-        self.status = "Draft restored. Ctrl / Cmd S to save.".to_owned();
+        self.status = "Draft restored. Press Ctrl/Cmd+S to save.".to_owned();
         Some(EditorHostMsg::ReplaceContent {
             content: self.content.clone(),
             dirty: self.dirty,
@@ -540,7 +540,7 @@ impl EditorCore {
     pub fn discard_pending_draft(&mut self) -> EditorHostMsg {
         self.pending_draft = None;
         self.status = if self.existing {
-            "Draft discarded. Ctrl / Cmd S to save; Esc to close".to_owned()
+            "Draft discarded. Press Ctrl/Cmd+S to save · Esc to close".to_owned()
         } else {
             "Draft discarded. New file: save to create it at this path".to_owned()
         };

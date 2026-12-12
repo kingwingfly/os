@@ -37,15 +37,21 @@
           <button type="button" class="subview-pill" data-subview="saved" aria-pressed="false">Saved <span class="count-badge" data-count-saved>0</span></button>
         </div>
         <div class="mount-heading-actions">
+          <span
+            class="storage-legend-trigger"
+            data-storage-class-legend
+            tabindex="0"
+            aria-label="Storage classes"
+            data-tooltip="Storage classes — os-cowfs: client-side zero-knowledge encrypted volumes (RWO/ROX) · cloudfs: non-ZK server-mediated concurrent RWX Filestore/NFS claims (gen #N) · ShareFs (osfs:): peer-to-peer E2EE live-host RWX shared folders"
+            data-tooltip-pos="bottom"
+            data-tooltip-align="end"
+          >
+            <span class="info-tip" aria-hidden="true">i</span>
+            <span>Storage classes</span>
+          </span>
           <button type="button" class="primary" data-action="add-top">Add mount</button>
           <button type="button" data-action="refresh">Refresh</button>
         </div>
-      </div>
-
-      <div class="mount-pills" data-storage-class-legend aria-label="Storage classes" style="margin:0 0 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-        <span class="pill pill-rw" title="Client-side zero-knowledge encrypted os-cowfs volumes (RWO/ROX)">os-cowfs · ZK Encrypted RWO/ROX</span>
-        <span class="pill pill-warn" title="Non-ZK server-mediated concurrent multi-writer Filestore / NFS claims bound to monotonic generation (gen #N)">cloudfs · Non-ZK RWX Filestore/NFS (gen #N)</span>
-        <span class="pill pill-accent" title="Live-host peer-to-peer end-to-end encrypted folder sharing (osfs:)">ShareFs (osfs:) · P2P E2EE RWX</span>
       </div>
 
       <div data-subpane="user">
@@ -132,12 +138,14 @@
         <div class="mount-grants">
           <div>
             <fieldset class="mount-export-mode" aria-label="Mount permissions">
-              <legend>Mount access</legend>
+              <legend class="legend-with-tip">
+                <span>Mount access</span>
+                <span class="info-tip" tabindex="0" role="img" aria-label="More info" data-tooltip="Use chmod or setfacl to grant other OS accounts access.">i</span>
+              </legend>
               <label><input type="checkbox" checked disabled aria-label="User read">r</label>
               <label><input type="checkbox" name="writable" aria-label="User write">w</label>
               <label><input type="checkbox" name="execute" checked aria-label="User execute">x</label>
             </fieldset>
-            <p class="mount-hint">Use <code>chmod</code> or <code>setfacl</code> to grant other OS accounts access.</p>
           </div>
           <div class="mount-toggles">
             <label class="mount-check">
@@ -160,7 +168,11 @@
       </form>
 
       <form class="mount-form" data-shared-form hidden>
-        <p class="mount-hint" style="margin:0 0 8px;"><strong>ShareFs (<code>osfs:</code>)</strong> — P2P E2EE live-host RWX shared folder. For Cloud storage claims (ZK <code>os-cowfs</code> RWO/ROX or non-ZK server-mediated <code>cloudfs</code> RWX Filestore/NFS), manage claims in <strong>Settings &rarr; Accounts &amp; Cloud</strong>.</p>
+        <div class="mount-intro-row">
+          <p class="mount-intro">Connect a peer-to-peer shared folder (<code>osfs:</code>).</p>
+          <span class="pqc-badge" tabindex="0" data-tooltip="ShareFs (osfs:) · P2P E2EE live-host RWX shared folder">E2EE</span>
+          <span class="info-tip" tabindex="0" role="img" aria-label="More info" data-tooltip="Manage Cloud storage claims (ZK os-cowfs RWO/ROX or non-ZK server-mediated cloudfs RWX Filestore/NFS) in Settings → Accounts &amp; Cloud.">i</span>
+        </div>
         <div class="mount-fields">
           <label class="mount-field-wide">Export address
             <input name="address" placeholder="osfs:…" required autocomplete="off" spellcheck="false">
@@ -200,12 +212,18 @@
         <button type="button" data-action="sharing-refresh">Refresh</button>
       </div>
       <section class="mount-sharing-section">
-        <h3>Published by you</h3>
-        <p class="mount-hint" style="margin:0 0 8px;">Exports use <strong>ShareFs (<code>osfs:</code>)</strong> P2P E2EE live-host RWX sharing.</p>
+        <div class="section-head-row">
+          <h3>Published by you</h3>
+          <span class="pqc-badge" tabindex="0" data-tooltip="ShareFs (osfs:) · P2P E2EE live-host RWX sharing">E2EE</span>
+        </div>
+        <p class="mount-intro">Peer-to-peer encrypted folder sharing.</p>
         <ul class="mount-share-list" data-shares></ul>
       </section>
       <form class="mount-form mount-export" data-export-form>
-        <h3>New export</h3>
+        <div class="section-head-row">
+          <h3>New export</h3>
+          <span class="info-tip" tabindex="0" role="img" aria-label="More info" data-tooltip="Use chmod or setfacl to allow other OS accounts access.">i</span>
+        </div>
         <div class="mount-fields">
           <label>Filesystem<select name="source" required></select></label>
           <label>Subdirectory<input name="path" placeholder="Whole filesystem" autocomplete="off"></label>
@@ -219,7 +237,6 @@
           </label>
           <label>Export password (optional)<input type="password" name="password" maxlength="256" autocomplete="new-password"></label>
         </div>
-        <p class="mount-hint">Use <code>chmod</code> or <code>setfacl</code> to allow other accounts.</p>
         <div class="mount-actions">
           <button type="button" class="primary" data-share disabled>Publish</button>
         </div>

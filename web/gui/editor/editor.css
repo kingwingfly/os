@@ -172,15 +172,6 @@ button.primary:hover:not(:disabled) {
   outline-offset: 2px;
 }
 
-.eyebrow {
-  font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--muted);
-  text-transform: uppercase;
-}
-
 .editor-bar, .editor-footer {
   display: flex;
   align-items: center;
@@ -289,9 +280,6 @@ button.primary:hover:not(:disabled) {
 }
 
 @media (max-width: 650px) {
-  .editor-bar .eyebrow {
-    display: none;
-  }
   .editor-footer-actions {
     width: 100%;
     justify-content: flex-end;
