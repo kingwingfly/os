@@ -538,6 +538,9 @@ pub struct FileRef {
     /// Process/fd-table owner ID for POSIX (`F_SETLK`/`F_SETLKW`) locks when obtained from an
     /// [`crate::FdTable`], or `None` for standalone open file description references.
     posix_owner: Option<u64>,
+    /// Tracks whether any POSIX advisory lock was requested via this reference so `close` and
+    /// `FdTable::drop` skip unconditional `fs.unlock(Posix, WHOLE)` RPCs when unused.
+    has_posix_lock: Cell<bool>,
 }
 
 impl std::ops::Deref for FileRef {
@@ -554,6 +557,7 @@ impl Clone for FileRef {
             file: self.file.clone(),
             counted: true,
             posix_owner: self.posix_owner,
+            has_posix_lock: Cell::new(self.has_posix_lock.get()),
         }
     }
 }
@@ -610,6 +614,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -648,6 +653,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -701,6 +707,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -749,6 +756,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -801,6 +809,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         };
         let w_file = Self {
             file: Rc::new(File {
@@ -830,6 +839,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         };
         (r_file, w_file)
     }
@@ -878,6 +888,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -927,6 +938,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -975,6 +987,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         }
     }
 
@@ -1017,6 +1030,7 @@ impl FileRef {
             }),
             counted: true,
             posix_owner: None,
+            has_posix_lock: Cell::new(false),
         })
     }
 
@@ -1052,6 +1066,9 @@ impl FileRef {
         if !matches!(self.file.payload, FilePayload::Driver)
             || self.file.open.access == Access::Path
         {
+            return None;
+        }
+        if !self.has_posix_lock.get() && !crate::locks::has_posix_lock(owner, &self.file.open.fs) {
             return None;
         }
         let provider = self.file.effective_provider().cloned();
@@ -1091,6 +1108,8 @@ impl FileRef {
         if let Some(owner) = self.posix_owner
             && matches!(self.file.payload, FilePayload::Driver)
             && self.file.open.access != Access::Path
+            && (self.has_posix_lock.get()
+                || crate::locks::has_posix_lock(owner, &self.file.open.fs))
         {
             let connected = self
                 .file
@@ -1641,6 +1660,12 @@ impl FileRef {
         }
         let _call = self.clone();
         let owner = self.posix_owner;
+        if family == LockFamily::Posix {
+            self.has_posix_lock.set(true);
+            if let Some(o) = owner {
+                crate::locks::record_posix_lock(o, &self.open.fs);
+            }
+        }
         crate::locks::with_posix_lock_owner(owner, async move {
             self.guard(
                 cred,
@@ -1675,6 +1700,12 @@ impl FileRef {
         }
         let _call = self.clone();
         let owner = self.posix_owner;
+        if family == LockFamily::Posix {
+            self.has_posix_lock.set(true);
+            if let Some(o) = owner {
+                crate::locks::record_posix_lock(o, &self.open.fs);
+            }
+        }
         crate::locks::with_posix_lock_owner(owner, async move {
             self.guard(
                 cred,

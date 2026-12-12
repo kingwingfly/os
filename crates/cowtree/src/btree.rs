@@ -17,7 +17,7 @@ use crate::node::{InternalEntry, KEY_TAIL_MAX_BYTES, LeafEntry, NODE_HEADER_BYTE
 use crate::store::{Digest, HeadStore};
 use abi::Errno;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
 use vfs::Result;
@@ -65,21 +65,22 @@ impl TreeOverlay {
     }
 
     pub fn put(&mut self, key: TreeKey, value: Vec<u8>) {
-        let added = key.heap_bytes() + value.len();
-        if let Some(old) = self.ops.insert(key.clone(), Some(value)) {
-            let removed = key.heap_bytes() + old.as_ref().map_or(0, Vec::len);
+        let key_bytes = key.heap_bytes();
+        let added = key_bytes + value.len();
+        if let Some(old) = self.ops.insert(key, Some(value)) {
+            let removed = key_bytes + old.as_ref().map_or(0, Vec::len);
             self.bytes = self.bytes.saturating_sub(removed);
         }
         self.bytes += added;
     }
 
     pub fn delete(&mut self, key: TreeKey) {
-        let added = key.heap_bytes();
-        if let Some(old) = self.ops.insert(key.clone(), None) {
-            let removed = key.heap_bytes() + old.as_ref().map_or(0, Vec::len);
+        let key_bytes = key.heap_bytes();
+        if let Some(old) = self.ops.insert(key, None) {
+            let removed = key_bytes + old.as_ref().map_or(0, Vec::len);
             self.bytes = self.bytes.saturating_sub(removed);
         }
-        self.bytes += added;
+        self.bytes += key_bytes;
     }
 
     pub fn get(&self, key: &TreeKey) -> Option<Option<&[u8]>> {
@@ -151,6 +152,154 @@ impl TreeOverlay {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// Find the largest live (`Some`) entry in `[min_key, max_key]` across optional `lower` and
+    /// `upper` overlays (`upper` takes precedence, including tombstones hiding `lower` entries),
+    /// in `O(log D)` without cloning either overlay.
+    pub fn find_merged_live_le(
+        lower: Option<&TreeOverlay>,
+        upper: Option<&TreeOverlay>,
+        min_key: &TreeKey,
+        max_key: &TreeKey,
+    ) -> Option<(TreeKey, Vec<u8>)> {
+        if min_key > max_key {
+            return None;
+        }
+        let upper_best = upper.and_then(|u| {
+            u.ops
+                .range((Bound::Included(min_key), Bound::Included(max_key)))
+                .rev()
+                .find_map(|(k, v)| v.as_ref().map(|bytes| (k, bytes)))
+        });
+        let lower_min = upper_best.map_or(min_key, |(k, _)| k);
+        let lower_best = lower.and_then(|l| {
+            let start_bound = if upper_best.is_some() {
+                Bound::Excluded(lower_min)
+            } else {
+                Bound::Included(min_key)
+            };
+            l.ops
+                .range((start_bound, Bound::Included(max_key)))
+                .rev()
+                .find_map(|(k, v)| {
+                    if upper.is_some_and(|u| u.ops.contains_key(k)) {
+                        return None;
+                    }
+                    v.as_ref().map(|bytes| (k, bytes))
+                })
+        });
+        match (upper_best, lower_best) {
+            (Some((uk, uv)), Some((lk, lv))) => {
+                if lk > uk {
+                    Some((lk.clone(), lv.clone()))
+                } else {
+                    Some((uk.clone(), uv.clone()))
+                }
+            }
+            (Some((uk, uv)), None) => Some((uk.clone(), uv.clone())),
+            (None, Some((lk, lv))) => Some((lk.clone(), lv.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// Collect only tombstone keys in `(after_excl, max_key]` (or `[min_key, max_key]` when
+    /// `after_excl` is `None`) across optional `lower` and `upper` overlays (`upper` takes
+    /// precedence). Allocates nothing when no tombstones fall in that window.
+    pub fn collect_merged_tombstones(
+        lower: Option<&TreeOverlay>,
+        upper: Option<&TreeOverlay>,
+        min_key: &TreeKey,
+        after_excl: Option<&TreeKey>,
+        max_key: &TreeKey,
+    ) -> HashSet<TreeKey> {
+        let mut tombstones = HashSet::new();
+        let start_bound = match after_excl {
+            Some(sk) => {
+                if sk >= max_key {
+                    return tombstones;
+                }
+                Bound::Excluded(sk)
+            }
+            None => {
+                if min_key > max_key {
+                    return tombstones;
+                }
+                Bound::Included(min_key)
+            }
+        };
+        if let Some(u) = upper {
+            for (k, v) in u.ops.range((start_bound, Bound::Included(max_key))) {
+                if v.is_none() {
+                    tombstones.insert(k.clone());
+                }
+            }
+        }
+        if let Some(l) = lower {
+            for (k, v) in l.ops.range((start_bound, Bound::Included(max_key))) {
+                if v.is_none() && !upper.is_some_and(|u| u.ops.contains_key(k)) {
+                    tombstones.insert(k.clone());
+                }
+            }
+        }
+        tombstones
+    }
+
+    /// Extract only the merged entries in `[start_key, end_key_excl)` from optional `lower` and
+    /// `upper` overlays (`upper` takes precedence) in sorted order, without cloning keys outside
+    /// the requested range.
+    pub fn collect_merged_range(
+        lower: Option<&TreeOverlay>,
+        upper: Option<&TreeOverlay>,
+        start_key: &TreeKey,
+        end_key_excl: &TreeKey,
+    ) -> Vec<(TreeKey, Option<Vec<u8>>)> {
+        if start_key >= end_key_excl {
+            return Vec::new();
+        }
+        let range = (Bound::Included(start_key), Bound::Excluded(end_key_excl));
+        match (lower, upper) {
+            (None, None) => Vec::new(),
+            (Some(o), None) | (None, Some(o)) => o
+                .ops
+                .range(range)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            (Some(l), Some(u)) => {
+                let mut l_it = l.ops.range(range).peekable();
+                let mut u_it = u.ops.range(range).peekable();
+                let mut out = Vec::new();
+                loop {
+                    match (l_it.peek(), u_it.peek()) {
+                        (None, None) => break,
+                        (Some(_), None) => {
+                            let (k, v) = l_it.next().unwrap();
+                            out.push((k.clone(), v.clone()));
+                        }
+                        (None, Some(_)) => {
+                            let (k, v) = u_it.next().unwrap();
+                            out.push((k.clone(), v.clone()));
+                        }
+                        (Some((lk, _)), Some((uk, _))) => match lk.cmp(uk) {
+                            std::cmp::Ordering::Less => {
+                                let (k, v) = l_it.next().unwrap();
+                                out.push((k.clone(), v.clone()));
+                            }
+                            std::cmp::Ordering::Greater => {
+                                let (k, v) = u_it.next().unwrap();
+                                out.push((k.clone(), v.clone()));
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let _ = l_it.next();
+                                let (k, v) = u_it.next().unwrap();
+                                out.push((k.clone(), v.clone()));
+                            }
+                        },
+                    }
+                }
+                out
+            }
+        }
     }
 }
 
@@ -418,11 +567,14 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         }
     }
 
-    /// Floor lookup `min_key <= k <= max_key` respecting uncommitted puts and deletes in `overlay`.
-    pub async fn find_le_with_overlay(
+    /// Floor lookup `min_key <= k <= max_key` given a pre-extracted `staged_live` maximum and
+    /// `tombstones` set above `staged_live` (eliminates cloning full [`TreeOverlay`] maps across
+    /// `.await` points while preserving exact snapshot semantics).
+    pub async fn find_le_with_staged(
         &self,
         root: &Digest,
-        overlay: &TreeOverlay,
+        staged_live: Option<(TreeKey, Vec<u8>)>,
+        tombstones: &HashSet<TreeKey>,
         min_key: &TreeKey,
         max_key: &TreeKey,
     ) -> Result<Option<(TreeKey, Vec<u8>)>> {
@@ -430,15 +582,11 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         if min_key > max_key {
             return Ok(None);
         }
-        // Best live staged entry in [min_key, max_key].
-        let staged_live = overlay
-            .ops
-            .range((Bound::Included(min_key), Bound::Included(max_key)))
-            .rev()
-            .find_map(|(k, v)| v.as_ref().map(|bytes| (k.clone(), bytes.clone())));
-
-        // Search committed tree backwards past any tombstones using an exact exclusive upper bound
-        // so arbitrary variable-length keys (e.g. `aa` < `b`) are never skipped.
+        if let Some((sk, _)) = &staged_live
+            && sk == max_key
+        {
+            return Ok(staged_live);
+        }
         let lower_bound = staged_live.as_ref().map(|(k, _)| k).unwrap_or(min_key);
         let mut exclusive_upper: Option<TreeKey> = None;
         loop {
@@ -454,18 +602,39 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
             {
                 return Ok(staged_live);
             }
-            match overlay.get(&ck) {
-                None => return Ok(Some((ck, cv))),
-                Some(Some(val)) => return Ok(Some((ck, val.to_vec()))),
-                Some(None) => {
-                    // Tombstoned in overlay; step strictly below `ck`.
-                    if ck <= *lower_bound {
-                        return Ok(staged_live);
-                    }
-                    exclusive_upper = Some(ck);
+            if tombstones.contains(&ck) {
+                if ck <= *lower_bound {
+                    return Ok(staged_live);
                 }
+                exclusive_upper = Some(ck);
+            } else {
+                return Ok(Some((ck, cv)));
             }
         }
+    }
+
+    /// Floor lookup `min_key <= k <= max_key` respecting uncommitted puts and deletes in `overlay`.
+    pub async fn find_le_with_overlay(
+        &self,
+        root: &Digest,
+        overlay: &TreeOverlay,
+        min_key: &TreeKey,
+        max_key: &TreeKey,
+    ) -> Result<Option<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
+        if min_key > max_key {
+            return Ok(None);
+        }
+        let staged_live = TreeOverlay::find_merged_live_le(None, Some(overlay), min_key, max_key);
+        let tombstones = TreeOverlay::collect_merged_tombstones(
+            None,
+            Some(overlay),
+            min_key,
+            staged_live.as_ref().map(|(k, _)| k),
+            max_key,
+        );
+        self.find_le_with_staged(root, staged_live, &tombstones, min_key, max_key)
+            .await
     }
 
     /// Scan up to `limit` items in `[start_key, end_key_excl)` directly from the committed tree,
@@ -555,6 +724,112 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         }
     }
 
+    /// Scan up to `limit` items in `[start_key, end_key_excl)` merging a pre-extracted sorted
+    /// slice `staged` of uncommitted mutations over the committed B+tree without cloning full
+    /// [`TreeOverlay`] maps or double-cloning yielded items.
+    pub async fn scan_range_with_staged(
+        &self,
+        root: &Digest,
+        staged: Vec<(TreeKey, Option<Vec<u8>>)>,
+        start_key: &TreeKey,
+        end_key_excl: &TreeKey,
+        limit: usize,
+    ) -> Result<Vec<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
+        if limit == 0 || start_key >= end_key_excl {
+            return Ok(Vec::new());
+        }
+        if staged.is_empty() {
+            return self.scan_range(root, start_key, end_key_excl, limit).await;
+        }
+
+        let mut staged_it = staged.into_iter().peekable();
+        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut base_start = start_key.clone();
+
+        while out.len() < limit {
+            let need = limit - out.len();
+            // Fetch a bounded batch from committed tree (extra margin for tombstones).
+            let fetch = need.saturating_add(16).min(1024);
+            let base_batch = if base_start < *end_key_excl {
+                self.scan_range(root, &base_start, end_key_excl, fetch)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            let base_exhausted = base_batch.len() < fetch;
+            let next_base_start = if !base_exhausted {
+                base_batch.last().map(|(k, _)| successor_key(k))
+            } else {
+                None
+            };
+            let mut base_it = base_batch.into_iter().peekable();
+
+            while out.len() < limit {
+                match (base_it.peek(), staged_it.peek()) {
+                    (None, None) => {
+                        if base_exhausted {
+                            return Ok(out);
+                        }
+                        break;
+                    }
+                    (None, Some(_)) => {
+                        if !base_exhausted {
+                            // Need more base items before emitting staged items past last base key.
+                            break;
+                        }
+                        let (sk, sv) = staged_it.next().unwrap();
+                        if let Some(val) = sv {
+                            out.push((sk, val));
+                        }
+                    }
+                    (Some(_), None) => {
+                        let (bk, bv) = base_it.next().unwrap();
+                        out.push((bk, bv));
+                    }
+                    (Some((bk, _)), Some((sk, _))) => match bk.cmp(sk) {
+                        std::cmp::Ordering::Less => {
+                            let (bk, bv) = base_it.next().unwrap();
+                            out.push((bk, bv));
+                        }
+                        std::cmp::Ordering::Greater => {
+                            let (sk, sv) = staged_it.next().unwrap();
+                            if let Some(val) = sv {
+                                out.push((sk, val));
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let _ = base_it.next();
+                            let (sk, sv) = staged_it.next().unwrap();
+                            if let Some(val) = sv {
+                                out.push((sk, val));
+                            }
+                        }
+                    },
+                }
+            }
+
+            if out.len() >= limit || base_exhausted {
+                // Drain remaining staged entries if base is exhausted.
+                while out.len() < limit {
+                    let Some((sk, sv)) = staged_it.next() else {
+                        break;
+                    };
+                    if let Some(val) = sv {
+                        out.push((sk, val));
+                    }
+                }
+                break;
+            }
+            if let Some(next_start) = next_base_start {
+                base_start = next_start;
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Scan up to `limit` items in `[start_key, end_key_excl)` merging uncommitted `overlay`
     /// changes over the committed B+tree in O(log N + limit) node loads.
     pub async fn scan_range_with_overlay(
@@ -572,90 +847,9 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         if overlay.is_empty() {
             return self.scan_range(root, start_key, end_key_excl, limit).await;
         }
-
-        let staged: Vec<(TreeKey, Option<Vec<u8>>)> = overlay
-            .ops
-            .range((Bound::Included(start_key), Bound::Excluded(end_key_excl)))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut s_idx = 0usize;
-        let mut out = Vec::with_capacity(limit.min(1024));
-        let mut base_start = start_key.clone();
-
-        while out.len() < limit {
-            let need = limit - out.len();
-            // Fetch a bounded batch from committed tree (extra margin for tombstones).
-            let fetch = need.saturating_add(16).min(1024);
-            let base_batch = if base_start < *end_key_excl {
-                self.scan_range(root, &base_start, end_key_excl, fetch)
-                    .await?
-            } else {
-                Vec::new()
-            };
-            let base_exhausted = base_batch.len() < fetch;
-            let mut b_idx = 0usize;
-
-            while out.len() < limit {
-                match (base_batch.get(b_idx), staged.get(s_idx)) {
-                    (None, None) => {
-                        if base_exhausted {
-                            return Ok(out);
-                        }
-                        break;
-                    }
-                    (None, Some((sk, sv))) => {
-                        if !base_exhausted {
-                            // Need more base items before emitting staged items past last base key.
-                            break;
-                        }
-                        if let Some(val) = sv {
-                            out.push((sk.clone(), val.clone()));
-                        }
-                        s_idx += 1;
-                    }
-                    (Some((bk, bv)), None) => {
-                        out.push((bk.clone(), bv.clone()));
-                        b_idx += 1;
-                    }
-                    (Some((bk, bv)), Some((sk, sv))) => match bk.cmp(sk) {
-                        std::cmp::Ordering::Less => {
-                            out.push((bk.clone(), bv.clone()));
-                            b_idx += 1;
-                        }
-                        std::cmp::Ordering::Greater => {
-                            if let Some(val) = sv {
-                                out.push((sk.clone(), val.clone()));
-                            }
-                            s_idx += 1;
-                        }
-                        std::cmp::Ordering::Equal => {
-                            if let Some(val) = sv {
-                                out.push((sk.clone(), val.clone()));
-                            }
-                            b_idx += 1;
-                            s_idx += 1;
-                        }
-                    },
-                }
-            }
-
-            if out.len() >= limit || base_exhausted {
-                // Drain remaining staged entries if base is exhausted.
-                while out.len() < limit && s_idx < staged.len() {
-                    if let Some(val) = &staged[s_idx].1 {
-                        out.push((staged[s_idx].0.clone(), val.clone()));
-                    }
-                    s_idx += 1;
-                }
-                break;
-            }
-            if let Some((last_bk, _)) = base_batch.last() {
-                base_start = successor_key(last_bk);
-            } else {
-                break;
-            }
-        }
-        Ok(out)
+        let staged = TreeOverlay::collect_merged_range(None, Some(overlay), start_key, end_key_excl);
+        self.scan_range_with_staged(root, staged, start_key, end_key_excl, limit)
+            .await
     }
 
     /// Apply a sorted deduplicated batch of mutations onto `root` via Copy-on-Write, returning
@@ -695,7 +889,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         if children.is_empty() {
             let d =
                 self.with_crypto_ref(|ctx| insert_pending(Node::empty_leaf(), ctx, &mut pending))?;
-            let new_nodes = collect_reachable_pending(d, &pending);
+            let new_nodes = collect_reachable_pending(d, pending);
             return Ok((d, new_nodes));
         }
 
@@ -712,7 +906,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                     _ => break,
                 }
             }
-            let new_nodes = collect_reachable_pending(root_dig, &pending);
+            let new_nodes = collect_reachable_pending(root_dig, pending);
             return Ok((root_dig, new_nodes));
         }
 
@@ -728,7 +922,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                 self.with_crypto_ref(|ctx| pack_internal_nodes(level, entries, ctx, &mut pending))?;
             if packed.len() == 1 {
                 let root_dig = packed[0].1;
-                let new_nodes = collect_reachable_pending(root_dig, &pending);
+                let new_nodes = collect_reachable_pending(root_dig, pending);
                 return Ok((root_dig, new_nodes));
             }
             if packed.len() >= prev_count {
@@ -875,25 +1069,21 @@ fn insert_pending(
     Ok(digest)
 }
 
-fn collect_reachable_pending(root: Digest, pending: &PendingNodes) -> Vec<(Digest, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut visited = std::collections::HashSet::new();
+fn collect_reachable_pending(root: Digest, mut pending: PendingNodes) -> Vec<(Digest, Vec<u8>)> {
+    let mut out = Vec::with_capacity(pending.len());
     let mut stack = vec![root];
     while let Some(d) = stack.pop() {
-        if !visited.insert(d) {
-            continue;
-        }
-        let Some((node, bytes)) = pending.get(&d) else {
+        let Some((node, bytes)) = pending.remove(&d) else {
             continue;
         };
-        if let Node::Internal { entries, .. } = &**node {
+        if let Node::Internal { entries, .. } = &*node {
             for e in entries {
-                if pending.contains_key(&e.child) && !visited.contains(&e.child) {
+                if pending.contains_key(&e.child) {
                     stack.push(e.child);
                 }
             }
         }
-        out.push((d, bytes.clone()));
+        out.push((d, bytes));
     }
     out
 }

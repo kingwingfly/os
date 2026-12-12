@@ -22,7 +22,10 @@
 
 use abi::Errno;
 use abi::fs::Timespec;
-use cowtree::pack::decode_pack_trailer;
+use cowtree::pack::{
+    PACK_FOOTER_BYTES, PACK_TRAILER_HEADER_BYTES, decode_pack_footer, decode_pack_trailer,
+    decode_pack_trailer_bytes,
+};
 use cowtree::{
     BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest, ForkRequest, GcLockGuard,
     GcRoot, HeadStore, NODE_MAX_BYTES, PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer,
@@ -973,7 +976,13 @@ async fn read_exact_aligned<B: BlockBacking>(
         done += n;
     }
     let in_start = (offset - aligned_start) as usize;
-    Ok(raw[in_start..in_start + len].to_vec())
+    if in_start == 0 {
+        raw.truncate(len);
+        return Ok(raw);
+    }
+    raw.copy_within(in_start..in_start + len, 0);
+    raw.truncate(len);
+    Ok(raw)
 }
 
 async fn write_all_aligned<B: BlockBacking>(
@@ -1023,7 +1032,7 @@ async fn read_verified_record<B: BlockBacking>(
     let total_rec = RECORD_OVERHEAD_BYTES
         .checked_add(usize::try_from(expected_len).map_err(|_| Errno::EIO)?)
         .ok_or(Errno::EIO)?;
-    let raw = read_exact_aligned(backing, total_bytes, sector_size, offset, total_rec).await?;
+    let mut raw = read_exact_aligned(backing, total_bytes, sector_size, offset, total_rec).await?;
     if raw[0..4] != RECORD_MAGIC || raw[4] != expected_kind || raw[5..8] != [0, 0, 0] {
         return Err(Errno::EIO);
     }
@@ -1040,7 +1049,9 @@ async fn read_verified_record<B: BlockBacking>(
     if trailer_digest != *expected_digest || sha384(payload) != *expected_digest {
         return Err(Errno::EIO);
     }
-    Ok(payload.to_vec())
+    raw.copy_within(RECORD_HEADER_BYTES..payload_end, 0);
+    raw.truncate(expected_len as usize);
+    Ok(raw)
 }
 
 struct AsyncLockState {
@@ -1114,6 +1125,29 @@ struct PersistedCommit {
     index: BlockStoreIndex,
 }
 
+const PACK_TRAILER_CACHE_MAX: usize = 64;
+
+struct CachedPackTrailer {
+    trailer: PackTrailer,
+    /// Block entries sorted by `(offset, len)` for O(log E) range lookup in `read_pack_range`.
+    sorted_entries: Vec<(u32, u32, Digest)>,
+}
+
+impl CachedPackTrailer {
+    fn from_trailer(trailer: PackTrailer) -> Self {
+        let mut sorted_entries: Vec<(u32, u32, Digest)> = trailer
+            .entries
+            .iter()
+            .map(|e| (e.offset, e.len, e.digest))
+            .collect();
+        sorted_entries.sort_unstable_by_key(|&(off, len, _)| (off, len));
+        Self {
+            trailer,
+            sorted_entries,
+        }
+    }
+}
+
 struct BlockState {
     volume_id: VolumeId,
     total_bytes: u64,
@@ -1137,6 +1171,10 @@ struct BlockState {
     staged_nodes: HashMap<Digest, NodeLoc>,
     staged_packs: HashMap<Digest, PackLoc>,
     staged_blocks: HashMap<Digest, BlockLoc>,
+    /// Bounded MRU cache of verified pack headers/trailers keyed by `(pack_dig, offset, size)`
+    /// so partial block reads (`read_pack_range`) verify per-block digests without re-reading
+    /// and re-hashing up-to-8 MiB packs on every 64 KiB read.
+    verified_pack_trailers: Vec<((Digest, u64, u32), Rc<CachedPackTrailer>)>,
     active_writer: Option<u64>,
     next_lock_token: u64,
     ro_pins: HashMap<u64, Digest>,
@@ -1162,6 +1200,40 @@ impl BlockState {
             self.staged_packs.clear();
             self.staged_blocks.clear();
         }
+        self.verified_pack_trailers.retain(|((dig, _, _), _)| {
+            self.index.packs.contains_key(dig) || self.staged_packs.contains_key(dig)
+        });
+    }
+
+    fn get_cached_pack_trailer(
+        &mut self,
+        key: (Digest, u64, u32),
+    ) -> Option<Rc<CachedPackTrailer>> {
+        let pos = self
+            .verified_pack_trailers
+            .iter()
+            .position(|(k, _)| *k == key)?;
+        let entry = self.verified_pack_trailers.remove(pos);
+        let rc = Rc::clone(&entry.1);
+        self.verified_pack_trailers.push(entry);
+        Some(rc)
+    }
+
+    fn insert_cached_pack_trailer(
+        &mut self,
+        key: (Digest, u64, u32),
+        cached: Rc<CachedPackTrailer>,
+    ) {
+        if let Some(pos) = self
+            .verified_pack_trailers
+            .iter()
+            .position(|(k, _)| *k == key)
+        {
+            self.verified_pack_trailers.remove(pos);
+        } else if self.verified_pack_trailers.len() >= PACK_TRAILER_CACHE_MAX {
+            self.verified_pack_trailers.remove(0);
+        }
+        self.verified_pack_trailers.push((key, cached));
     }
 }
 
@@ -1299,6 +1371,7 @@ pub async fn format_block_store<B: BlockBacking + 'static>(
                 staged_nodes: HashMap::new(),
                 staged_packs: HashMap::new(),
                 staged_blocks: HashMap::new(),
+                verified_pack_trailers: Vec::new(),
                 active_writer: None,
                 next_lock_token: 1,
                 ro_pins: HashMap::new(),
@@ -1437,6 +1510,7 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
                         staged_nodes: HashMap::new(),
                         staged_packs: HashMap::new(),
                         staged_blocks: HashMap::new(),
+                        verified_pack_trailers: Vec::new(),
                         active_writer: None,
                         next_lock_token: 1,
                         ro_pins: HashMap::new(),
@@ -1799,6 +1873,91 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
         )
         .await
     }
+
+    async fn read_pack_trailer_cached(
+        &self,
+        pack_dig: Digest,
+        loc: PackLoc,
+        total_bytes: u64,
+        sector_size: u32,
+        tail: u64,
+    ) -> Result<Rc<CachedPackTrailer>> {
+        let cache_key = (pack_dig, loc.offset, loc.size);
+        if let Some(hit) = self
+            .inner
+            .state
+            .borrow_mut()
+            .get_cached_pack_trailer(cache_key)
+        {
+            return Ok(hit);
+        }
+        check_record_bounds(loc.offset, u64::from(loc.size), tail)?;
+        if (loc.size as usize) < PACK_FOOTER_BYTES + PACK_TRAILER_HEADER_BYTES {
+            return Err(Errno::EIO);
+        }
+        // Verify the 64-byte OWBR record header.
+        let hdr = read_exact_aligned(
+            &*self.inner.backing,
+            total_bytes,
+            sector_size,
+            loc.offset,
+            RECORD_HEADER_BYTES,
+        )
+        .await?;
+        if hdr[0..4] != RECORD_MAGIC || hdr[4] != RECORD_KIND_PACK || hdr[5..8] != [0, 0, 0] {
+            return Err(Errno::EIO);
+        }
+        let hdr_digest = CasDigest::from_slice(&hdr[8..56]).map_err(|_| Errno::EIO)?;
+        let rec_len = u64::from_be_bytes(hdr[56..64].try_into().map_err(|_| Errno::EIO)?);
+        if hdr_digest != pack_dig || rec_len != u64::from(loc.size) {
+            return Err(Errno::EIO);
+        }
+        // Read the 56-byte COWP footer + 48-byte OWBR record trailer together.
+        let payload_base = loc
+            .offset
+            .checked_add(RECORD_HEADER_BYTES as u64)
+            .ok_or(Errno::EIO)?;
+        let footer_off = payload_base
+            .checked_add(u64::from(loc.size) - PACK_FOOTER_BYTES as u64)
+            .ok_or(Errno::EIO)?;
+        let tail_bytes = read_exact_aligned(
+            &*self.inner.backing,
+            total_bytes,
+            sector_size,
+            footer_off,
+            PACK_FOOTER_BYTES + RECORD_TRAILER_BYTES,
+        )
+        .await?;
+        let owbr_trailer = CasDigest::from_slice(&tail_bytes[PACK_FOOTER_BYTES..])
+            .map_err(|_| Errno::EIO)?;
+        if owbr_trailer != pack_dig {
+            return Err(Errno::EIO);
+        }
+        let (trailer_len, trailer_sha384) = decode_pack_footer(&tail_bytes[..PACK_FOOTER_BYTES])?;
+        let payload_limit = loc
+            .size
+            .checked_sub(PACK_FOOTER_BYTES as u32)
+            .and_then(|v| v.checked_sub(trailer_len))
+            .ok_or(Errno::EIO)?;
+        let trailer_off = payload_base
+            .checked_add(u64::from(payload_limit))
+            .ok_or(Errno::EIO)?;
+        let trailer_bytes = read_exact_aligned(
+            &*self.inner.backing,
+            total_bytes,
+            sector_size,
+            trailer_off,
+            trailer_len as usize,
+        )
+        .await?;
+        let trailer = decode_pack_trailer_bytes(&trailer_bytes, trailer_sha384, payload_limit)?;
+        let cached = Rc::new(CachedPackTrailer::from_trailer(trailer));
+        self.inner
+            .state
+            .borrow_mut()
+            .insert_cached_pack_trailer(cache_key, Rc::clone(&cached));
+        Ok(cached)
+    }
 }
 
 impl<B: BlockBacking + 'static> PackStore for BlockStore<B> {
@@ -1870,6 +2029,10 @@ impl<B: BlockBacking + 'static> PackStore for BlockStore<B> {
                 let mut st = self.inner.state.borrow_mut();
                 st.staged_packs.insert(pack_dig, loc);
                 st.staging_tail = next_staging;
+                st.insert_cached_pack_trailer(
+                    (pack_dig, loc.offset, loc.size),
+                    Rc::new(CachedPackTrailer::from_trailer(trailer)),
+                );
             }
             Ok(PackMeta {
                 pack_id: pack_id.clone(),
@@ -1887,20 +2050,106 @@ impl<B: BlockBacking + 'static> PackStore for BlockStore<B> {
         len: u32,
     ) -> BoxFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            let payload = self.read_pack_bytes_verified(pack_id).await?;
-            let start = offset as usize;
-            let end = start.checked_add(len as usize).ok_or(Errno::EIO)?;
-            if end > payload.len() {
+            let pack_dig = digest_from_hex(&pack_id.0)?;
+            let (loc, total_bytes, sector_size, tail) = {
+                let st = self.inner.state.borrow();
+                let loc = st
+                    .index
+                    .packs
+                    .get(&pack_dig)
+                    .or_else(|| st.staged_packs.get(&pack_dig))
+                    .copied()
+                    .ok_or(Errno::ENOENT)?;
+                (loc, st.total_bytes, st.sector_size, st.staging_tail)
+            };
+            let end = offset.checked_add(len).ok_or(Errno::EIO)?;
+            if end > loc.size {
                 return Err(Errno::EIO);
             }
-            Ok(payload[start..end].to_vec())
+            check_record_bounds(loc.offset, u64::from(loc.size), tail)?;
+
+            // Full-pack read: verify entire pack record once without extra copies.
+            if offset == 0 && len == loc.size {
+                return self.read_pack_bytes_verified(pack_id).await;
+            }
+
+            // Use the cached verified pack header/trailer to read & SHA-384 verify only the
+            // requested block (eliminating 128x full-pack read+hash amplification).
+            let cached = self
+                .read_pack_trailer_cached(pack_dig, loc, total_bytes, sector_size, tail)
+                .await?;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let payload_base = loc
+                .offset
+                .checked_add(RECORD_HEADER_BYTES as u64)
+                .ok_or(Errno::EIO)?;
+            let pos = cached
+                .sorted_entries
+                .partition_point(|&(e_off, _, _)| e_off <= offset);
+            if let Some(idx) = pos.checked_sub(1) {
+                let (e_off, e_len, e_dig) = cached.sorted_entries[idx];
+                if e_off <= offset && e_off.checked_add(e_len).is_some_and(|e_end| end <= e_end) {
+                    let read_off = payload_base
+                        .checked_add(u64::from(e_off))
+                        .ok_or(Errno::EIO)?;
+                    let mut block = read_exact_aligned(
+                        &*self.inner.backing,
+                        total_bytes,
+                        sector_size,
+                        read_off,
+                        e_len as usize,
+                    )
+                    .await?;
+                    if sha384(&block) != e_dig {
+                        return Err(Errno::EIO);
+                    }
+                    if e_off == offset && e_len == len {
+                        return Ok(block);
+                    }
+                    let rel = (offset - e_off) as usize;
+                    if rel > 0 {
+                        block.copy_within(rel..rel + len as usize, 0);
+                    }
+                    block.truncate(len as usize);
+                    return Ok(block);
+                }
+            }
+
+            // Multi-block or trailer-spanning arbitrary range: verify full pack and slice in place.
+            let mut payload = self.read_pack_bytes_verified(pack_id).await?;
+            let start = offset as usize;
+            let end_usize = end as usize;
+            if end_usize > payload.len() {
+                return Err(Errno::EIO);
+            }
+            if start > 0 {
+                payload.copy_within(start..end_usize, 0);
+            }
+            payload.truncate(len as usize);
+            Ok(payload)
         })
     }
 
     fn read_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, PackTrailer> {
         Box::pin(async move {
-            let payload = self.read_pack_bytes_verified(pack_id).await?;
-            decode_pack_trailer(&payload)
+            let pack_dig = digest_from_hex(&pack_id.0)?;
+            let (loc, total_bytes, sector_size, tail) = {
+                let st = self.inner.state.borrow();
+                let loc = st
+                    .index
+                    .packs
+                    .get(&pack_dig)
+                    .or_else(|| st.staged_packs.get(&pack_dig))
+                    .copied()
+                    .ok_or(Errno::ENOENT)?;
+                (loc, st.total_bytes, st.sector_size, st.staging_tail)
+            };
+            let cached = self
+                .read_pack_trailer_cached(pack_dig, loc, total_bytes, sector_size, tail)
+                .await?;
+            Ok(cached.trailer.clone())
         })
     }
 
@@ -1941,6 +2190,8 @@ impl<B: BlockBacking + 'static> PackStore for BlockStore<B> {
             // Staged uncommitted packs can be dropped from the in-memory table immediately;
             // committed arena slots are append-only and dropped from the index during sweep.
             st.staged_packs.remove(&pack_dig);
+            st.verified_pack_trailers
+                .retain(|((dig, _, _), _)| *dig != pack_dig);
             Ok(())
         })
     }
@@ -2049,7 +2300,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 loc.validate()?;
             }
             let _guard = self.inner.io_lock.acquire().await;
-            let (base_off, total_bytes, sector_size, existing_nodes) = {
+            let (base_off, total_bytes, sector_size, mut batch, new_locs) = {
                 let st = self.inner.state.borrow();
                 if st.commit_uncertain {
                     return Err(Errno::EIO);
@@ -2060,36 +2311,39 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                         return Err(Errno::ENOENT);
                     }
                 }
-                let mut seen: HashSet<Digest> = st.index.nodes.keys().copied().collect();
-                seen.extend(st.staged_nodes.keys().copied());
-                (st.staging_tail, st.total_bytes, st.sector_size, seen)
+                let mut batch = Vec::new();
+                let mut new_locs = Vec::new();
+                if !nodes.is_empty() {
+                    let mut batch_seen: HashSet<Digest> = HashSet::with_capacity(nodes.len());
+                    for (dig, bytes) in nodes {
+                        if bytes.len() > NODE_MAX_BYTES {
+                            return Err(Errno::E2BIG);
+                        }
+                        if sha384(bytes) != *dig {
+                            return Err(Errno::EIO);
+                        }
+                        if st.index.nodes.contains_key(dig)
+                            || st.staged_nodes.contains_key(dig)
+                            || !batch_seen.insert(*dig)
+                        {
+                            continue;
+                        }
+                        let rec_off = st
+                            .staging_tail
+                            .checked_add(batch.len() as u64)
+                            .ok_or(Errno::ENOSPC)?;
+                        append_record(&mut batch, RECORD_KIND_NODE, dig, bytes);
+                        new_locs.push((
+                            *dig,
+                            NodeLoc {
+                                offset: rec_off,
+                                len: bytes.len() as u32,
+                            },
+                        ));
+                    }
+                }
+                (st.staging_tail, st.total_bytes, st.sector_size, batch, new_locs)
             };
-
-            let mut batch = Vec::new();
-            let mut new_locs = Vec::new();
-            let mut local_seen = existing_nodes;
-            for (dig, bytes) in nodes {
-                if bytes.len() > NODE_MAX_BYTES {
-                    return Err(Errno::E2BIG);
-                }
-                if sha384(bytes) != *dig {
-                    return Err(Errno::EIO);
-                }
-                if !local_seen.insert(*dig) {
-                    continue;
-                }
-                let rec_off = base_off
-                    .checked_add(batch.len() as u64)
-                    .ok_or(Errno::ENOSPC)?;
-                append_record(&mut batch, RECORD_KIND_NODE, dig, bytes);
-                new_locs.push((
-                    *dig,
-                    NodeLoc {
-                        offset: rec_off,
-                        len: bytes.len() as u32,
-                    },
-                ));
-            }
 
             let next_staging = if batch.is_empty() {
                 base_off

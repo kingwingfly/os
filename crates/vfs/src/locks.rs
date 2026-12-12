@@ -2,8 +2,8 @@
 //! queued waits across all inodes for POSIX deadlock detection.
 use crate::*;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +22,30 @@ pub fn next_posix_lock_owner() -> u64 {
 
 thread_local! {
     static ACTIVE_POSIX_LOCK_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
+    static POSIX_LOCK_HOLDERS: RefCell<HashMap<u64, HashSet<FsId>>> = RefCell::new(HashMap::new());
+}
+
+/// Record that `owner` has requested a POSIX (`F_SETLK`/`F_SETLKW`) advisory lock on `fs`.
+pub(crate) fn record_posix_lock(owner: u64, fs: &FsId) {
+    POSIX_LOCK_HOLDERS.with(|m| {
+        let mut map = m.borrow_mut();
+        let set = map.entry(owner).or_default();
+        if !set.contains(fs) {
+            set.insert(fs.clone());
+        }
+    });
+}
+
+/// Whether `owner` has ever requested a POSIX lock on `fs` since creation/last owner teardown.
+pub(crate) fn has_posix_lock(owner: u64, fs: &FsId) -> bool {
+    POSIX_LOCK_HOLDERS.with(|m| m.borrow().get(&owner).is_some_and(|set| set.contains(fs)))
+}
+
+/// Clear tracked POSIX lock state for `owner` when its [`crate::FdTable`] drops.
+pub(crate) fn clear_posix_owner(owner: u64) {
+    POSIX_LOCK_HOLDERS.with(|m| {
+        m.borrow_mut().remove(&owner);
+    });
 }
 
 /// Returns the active process/fd-table POSIX lock owner ID during a [`crate::FileRef`]

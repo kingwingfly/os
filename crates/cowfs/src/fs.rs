@@ -338,7 +338,7 @@ impl AsyncMutex {
 }
 
 struct PendingCommit {
-    commit_req: CommitRequest,
+    commit_req: Rc<CommitRequest>,
     /// Decoded next root object for fast retirement while unlocked; scrubbed to `None` on
     /// `lock_and_purge_plaintext_caches()` so zero decoded metadata remains while locked and
     /// re-decoded from the committed ciphertext root node upon reconciliation after unlock.
@@ -836,7 +836,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 // reconcile its receipt after unlock without self-fencing (`ESTALE`).
                 if let Some(mut pending) = committing.pending.take() {
                     pending.next_root_obj = None;
-                    Self::scrub_unencrypted_nodes(&mut pending.commit_req.put_nodes);
+                    Self::scrub_unencrypted_nodes(&mut Rc::make_mut(&mut pending.commit_req).put_nodes);
                     committing.pending = Some(pending);
                     st.committing = Some(committing);
                 }
@@ -3415,7 +3415,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.head_store.prepare_publication(&mut commit_req).await?;
         self.check_crypto_unlocked()?;
         Ok(PendingCommit {
-            commit_req,
+            commit_req: Rc::new(commit_req),
             next_root_obj: Some(next_root_obj),
         })
     }
@@ -3452,7 +3452,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 st.committing.as_ref().and_then(|c| {
                     c.pending
                         .as_ref()
-                        .map(|p| (p.commit_req.clone(), p.next_root_obj.clone()))
+                        .map(|p| (Rc::clone(&p.commit_req), p.next_root_obj.clone()))
                 })
             };
             if let Some((commit_req, next_root_obj)) = pending_replay {
@@ -3620,7 +3620,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             // From dispatch onwards even cancellation (or a vault lock mid-flight) must leave the
             // exact non-secret `op_id` + ciphertext payload available for receipt reconciliation.
             self.check_crypto_unlocked()?;
-            let request = pending.commit_req.clone();
+            let request = Rc::clone(&pending.commit_req);
             let next_root = pending.next_root_obj.clone();
             {
                 let mut st = self.state.borrow_mut();
@@ -3866,14 +3866,21 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> Result<Vec<(TreeKey, Vec<u8>)>> {
         self.check_crypto_unlocked()?;
         self.ensure_root_obj_loaded().await?;
-        let (base_root, overlay_clone) = {
+        let (base_root, staged) = {
             let st = self.state.borrow();
-            (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
+            let base_root = st.subvol_root(subvol)?;
+            let live = st.overlays.get(subvol);
+            let committing = st
+                .committing
+                .as_ref()
+                .and_then(|c| c.overlays.get(subvol));
+            let staged = TreeOverlay::collect_merged_range(committing, live, start, end);
+            (base_root, staged)
         };
         let start_lock_epoch = self.crypto_lock_epoch.get();
         let res = self
             .cow_tree()
-            .scan_range_with_overlay(&base_root, &overlay_clone, start, end, limit)
+            .scan_range_with_staged(&base_root, staged, start, end, limit)
             .await;
         if self.check_crypto_epoch(start_lock_epoch).is_err() {
             if self.crypto_is_locked() {
@@ -3892,14 +3899,33 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> Result<Option<(TreeKey, Vec<u8>)>> {
         self.check_crypto_unlocked()?;
         self.ensure_root_obj_loaded().await?;
-        let (base_root, overlay_clone) = {
+        let (base_root, staged_live, tombstones) = {
             let st = self.state.borrow();
-            (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
+            let base_root = st.subvol_root(subvol)?;
+            let live = st.overlays.get(subvol);
+            let committing = st
+                .committing
+                .as_ref()
+                .and_then(|c| c.overlays.get(subvol));
+            let staged_live = TreeOverlay::find_merged_live_le(committing, live, min_key, max_key);
+            if let Some((sk, _)) = &staged_live
+                && sk == max_key
+            {
+                return Ok(staged_live);
+            }
+            let tombstones = TreeOverlay::collect_merged_tombstones(
+                committing,
+                live,
+                min_key,
+                staged_live.as_ref().map(|(k, _)| k),
+                max_key,
+            );
+            (base_root, staged_live, tombstones)
         };
         let start_lock_epoch = self.crypto_lock_epoch.get();
         let res = self
             .cow_tree()
-            .find_le_with_overlay(&base_root, &overlay_clone, min_key, max_key)
+            .find_le_with_staged(&base_root, staged_live, &tombstones, min_key, max_key)
             .await;
         if self.check_crypto_epoch(start_lock_epoch).is_err() {
             if self.crypto_is_locked() {
@@ -4397,69 +4423,111 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         }
         let target_len =
             usize::try_from(file_size - offset).map_or(buf.len(), |left| left.min(buf.len()));
-        let mut done = 0usize;
+        let end_off = offset.saturating_add(target_len as u64);
         let min_k = TreeKey::kind_start(ino, KIND_EXTENT_DATA);
+        let max_k = TreeKey::extent_data(ino, offset);
 
-        while done < target_len {
-            let at = offset + done as u64;
-            let max_k = TreeKey::extent_data(ino, at);
-            if let Some((ext_key, ext_raw)) = self.tree_find_le(subvol, &min_k, &max_k).await?
-                && let Some(ext_start) = ext_key.tail_u64()
-            {
-                match ExtentDataValue::decode(&ext_raw)? {
-                    ExtentDataValue::Inline(data) => {
-                        let ext_end = ext_start.saturating_add(data.len() as u64);
-                        if at < ext_end {
-                            let within = (at - ext_start) as usize;
-                            let avail = data.len() - within;
-                            let take = avail.min(target_len - done);
-                            buf[done..done + take].copy_from_slice(&data[within..within + take]);
-                            done += take;
-                            continue;
+        let mut extents: Vec<(u64, ExtentDataValue)> = Vec::new();
+        if let Some((ext_key, ext_raw)) = self.tree_find_le(subvol, &min_k, &max_k).await?
+            && let Some(ext_start) = ext_key.tail_u64()
+        {
+            let ext = ExtentDataValue::decode(&ext_raw)?;
+            let ext_end = ext_start.saturating_add(ext.byte_len());
+            if offset < ext_end {
+                extents.push((ext_start, ext));
+            }
+        }
+
+        // Only scan additional extents when the initial covering extent does not satisfy the full
+        // read range (eliminating per-chunk root-to-leaf tree_find_le traversals on large reads).
+        let covered_end = extents
+            .first()
+            .map_or(offset, |(s, e)| s.saturating_add(e.byte_len()));
+        if covered_end < end_off {
+            let mut scan_start = TreeKey::extent_data(ino, offset.saturating_add(1));
+            let scan_end = if end_off == u64::MAX {
+                TreeKey::kind_end(ino, KIND_EXTENT_DATA)
+            } else {
+                TreeKey::extent_data(ino, end_off)
+            };
+            if scan_start < scan_end {
+                loop {
+                    let batch = self.tree_scan(subvol, &scan_start, &scan_end, 128).await?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let full = batch.len() == 128;
+                    let mut last_off = 0u64;
+                    for (k, raw) in batch {
+                        if let Some(ext_start) = k.tail_u64() {
+                            last_off = ext_start;
+                            extents.push((ext_start, ExtentDataValue::decode(&raw)?));
                         }
                     }
-                    ExtentDataValue::Extent {
-                        len: ext_len,
-                        digest,
-                        block_offset,
-                    } => {
-                        let ext_end = ext_start.saturating_add(u64::from(ext_len));
-                        if at < ext_end {
-                            let block = self.read_verified_block(&digest).await?;
-                            let rel = (at - ext_start) as usize;
-                            let start_in_blk =
-                                (block_offset as usize).checked_add(rel).ok_or(Errno::EIO)?;
-                            let avail_in_ext = (ext_len as usize) - rel;
-                            let take = avail_in_ext.min(target_len - done);
-                            let end_in_blk = start_in_blk.checked_add(take).ok_or(Errno::EIO)?;
-                            if end_in_blk > block.len() {
-                                return Err(Errno::EIO);
-                            }
-                            buf[done..done + take]
-                                .copy_from_slice(&block[start_in_blk..end_in_blk]);
-                            done += take;
-                            continue;
-                        }
+                    if !full || last_off == u64::MAX {
+                        break;
+                    }
+                    scan_start = TreeKey::extent_data(ino, last_off.saturating_add(1));
+                    if scan_start >= scan_end {
+                        break;
                     }
                 }
             }
+        }
 
-            // `at` lies in a sparse hole. Find the next extent strictly after `at` (if any) to
-            // know how many zeros to emit in one step.
-            let next_start = TreeKey::extent_data(ino, at.saturating_add(1));
-            let next_end = TreeKey::kind_end(ino, KIND_EXTENT_DATA);
-            let next_ext = self.tree_scan(subvol, &next_start, &next_end, 1).await?;
-            let hole_end = next_ext
-                .first()
-                .and_then(|(k, _)| k.tail_u64())
-                .unwrap_or(file_size)
-                .min(file_size);
-            let hole_len = usize::try_from(hole_end.saturating_sub(at))
-                .unwrap_or(usize::MAX)
-                .min(target_len - done)
-                .max(1);
-            buf[done..done + hole_len].fill(0);
-            done += hole_len;
+        let mut done = 0usize;
+        for (ext_start, ext) in extents {
+            if done >= target_len {
+                break;
+            }
+            let at = offset + done as u64;
+            if ext_start > at {
+                let hole_len = usize::try_from(ext_start - at)
+                    .unwrap_or(usize::MAX)
+                    .min(target_len - done);
+                buf[done..done + hole_len].fill(0);
+                done += hole_len;
+                if done >= target_len {
+                    break;
+                }
+            }
+            let at = offset + done as u64;
+            match ext {
+                ExtentDataValue::Inline(data) => {
+                    let ext_end = ext_start.saturating_add(data.len() as u64);
+                    if at < ext_end {
+                        let within = (at - ext_start) as usize;
+                        let avail = data.len() - within;
+                        let take = avail.min(target_len - done);
+                        buf[done..done + take].copy_from_slice(&data[within..within + take]);
+                        done += take;
+                    }
+                }
+                ExtentDataValue::Extent {
+                    len: ext_len,
+                    digest,
+                    block_offset,
+                } => {
+                    let ext_end = ext_start.saturating_add(u64::from(ext_len));
+                    if at < ext_end {
+                        let block = self.read_verified_block(&digest).await?;
+                        let rel = (at - ext_start) as usize;
+                        let start_in_blk =
+                            (block_offset as usize).checked_add(rel).ok_or(Errno::EIO)?;
+                        let avail_in_ext = (ext_len as usize) - rel;
+                        let take = avail_in_ext.min(target_len - done);
+                        let end_in_blk = start_in_blk.checked_add(take).ok_or(Errno::EIO)?;
+                        if end_in_blk > block.len() {
+                            return Err(Errno::EIO);
+                        }
+                        buf[done..done + take].copy_from_slice(&block[start_in_blk..end_in_blk]);
+                        done += take;
+                    }
+                }
+            }
+        }
+        if done < target_len {
+            buf[done..target_len].fill(0);
         }
         Ok(target_len)
     }
@@ -4483,15 +4551,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let mut delete_extents: Vec<(TreeKey, Option<Digest>, u64)> = Vec::new();
         let mut start = TreeKey::extent_data(ino, new_size);
         let end = TreeKey::kind_end(ino, KIND_EXTENT_DATA);
-        let (base_root, read_overlay) = {
-            let st = self.state.borrow();
-            (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
-        };
-        let tree = self.cow_tree();
         loop {
-            let batch = tree
-                .scan_range_with_overlay(&base_root, &read_overlay, &start, &end, 256)
-                .await?;
+            let batch = self.tree_scan(subvol, &start, &end, 256).await?;
             if batch.is_empty() {
                 break;
             }
@@ -4542,9 +4603,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         if new_size > 0 {
             let min_k = TreeKey::kind_start(ino, KIND_EXTENT_DATA);
             let max_k = TreeKey::extent_data(ino, new_size - 1);
-            if let Some((ext_key, ext_raw)) = tree
-                .find_le_with_overlay(&base_root, &read_overlay, &min_k, &max_k)
-                .await?
+            if let Some((ext_key, ext_raw)) = self.tree_find_le(subvol, &min_k, &max_k).await?
                 && let Some(ext_start) = ext_key.tail_u64()
             {
                 match ExtentDataValue::decode(&ext_raw)? {
@@ -4888,16 +4947,22 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 }
             }
 
-            // Build the new 64 KiB block content (copy-on-write).
-            let mut blk = vec![0u8; BLOCK_SIZE as usize];
+            // Build the new 64 KiB block content (copy-on-write). Skip 64 KiB zero-fill on full
+            // aligned block writes.
+            let full_block_write = within == 0 && chunk == BLOCK_SIZE as usize;
+            let mut blk = if full_block_write {
+                data[done..done + chunk].to_vec()
+            } else {
+                vec![0u8; BLOCK_SIZE as usize]
+            };
             if let Some((old_key, ext_start, ext_len, old_digest, old_blk_off)) = covering {
-                let need_read = chunk < BLOCK_SIZE as usize || ext_len > BLOCK_SIZE;
+                let need_read = !full_block_write || ext_len > BLOCK_SIZE;
                 let old_bytes = if need_read {
                     Some(self.read_verified_block(&old_digest).await?)
                 } else {
                     None
                 };
-                if chunk < BLOCK_SIZE as usize
+                if !full_block_write
                     && let Some(ref bytes) = old_bytes
                 {
                     let src_off = (old_blk_off as usize) + (blk_start - ext_start) as usize;
@@ -4957,7 +5022,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 st.allocated_bytes = st.allocated_bytes.saturating_add(blk_size);
             }
 
-            blk[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
+            if !full_block_write {
+                blk[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
+            }
             let new_digest = sha384(&blk);
             let enc = ExtentDataValue::Extent {
                 len: BLOCK_SIZE,

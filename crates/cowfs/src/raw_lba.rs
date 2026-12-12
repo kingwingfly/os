@@ -576,12 +576,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
     }
 
     async fn read_range_unlocked(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let (size_bytes, subvol_root, overlay) = {
+        let (size_bytes, subvol_root) = {
             let st = self.state.borrow();
             if st.closed {
                 return Err(Errno::EBADF);
             }
-            (st.meta.size_bytes, st.subvol_root()?, st.overlay.clone())
+            (st.meta.size_bytes, st.subvol_root()?)
         };
         if buf.is_empty() || offset >= size_bytes {
             return Ok(0);
@@ -594,15 +594,24 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
         let end = offset + to_read as u64;
         let tree = CowTree::new(&*self.head_store, &self.arena);
         let min_key = TreeKey::kind_start(RAW_BLOCK_INO, KIND_EXTENT_DATA);
+        let max_key = TreeKey::raw_lba_extent(offset);
         let mut extents: Vec<(u64, ExtentDataValue)> = Vec::new();
 
-        if let Some((k, v)) = tree
-            .find_le_with_overlay(
-                &subvol_root,
-                &overlay,
+        let (staged_live, tombstones) = {
+            let st = self.state.borrow();
+            let live =
+                TreeOverlay::find_merged_live_le(None, Some(&st.overlay), &min_key, &max_key);
+            let tombs = TreeOverlay::collect_merged_tombstones(
+                None,
+                Some(&st.overlay),
                 &min_key,
-                &TreeKey::raw_lba_extent(offset),
-            )
+                live.as_ref().map(|(k, _)| k),
+                &max_key,
+            );
+            (live, tombs)
+        };
+        if let Some((k, v)) = tree
+            .find_le_with_staged(&subvol_root, staged_live, &tombstones, &min_key, &max_key)
             .await?
             && let Some(ext_off) = k.tail_u64()
         {
@@ -614,10 +623,19 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
 
         let mut scan_start = TreeKey::raw_lba_extent(offset.saturating_add(1));
         let scan_end = TreeKey::raw_lba_extent(end);
-        if offset < end {
+        if offset < end && scan_start < scan_end {
             loop {
+                let staged = {
+                    let st = self.state.borrow();
+                    TreeOverlay::collect_merged_range(
+                        None,
+                        Some(&st.overlay),
+                        &scan_start,
+                        &scan_end,
+                    )
+                };
                 let batch = tree
-                    .scan_range_with_overlay(&subvol_root, &overlay, &scan_start, &scan_end, 128)
+                    .scan_range_with_staged(&subvol_root, staged, &scan_start, &scan_end, 128)
                     .await?;
                 if batch.is_empty() {
                     break;
@@ -635,6 +653,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
                     break;
                 }
                 scan_start = TreeKey::raw_lba_extent(last_off.saturating_add(1));
+                if scan_start >= scan_end {
+                    break;
+                }
             }
         }
 
@@ -682,21 +703,27 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
         if start >= end {
             return Ok(());
         }
-        let (subvol_root, overlay_snapshot) = {
+        let min_key = TreeKey::kind_start(RAW_BLOCK_INO, KIND_EXTENT_DATA);
+        let max_key = TreeKey::raw_lba_extent(start);
+        let (subvol_root, staged_live, tombstones) = {
             let st = self.state.borrow();
-            (st.subvol_root()?, st.overlay.clone())
+            let subvol_root = st.subvol_root()?;
+            let live =
+                TreeOverlay::find_merged_live_le(None, Some(&st.overlay), &min_key, &max_key);
+            let tombs = TreeOverlay::collect_merged_tombstones(
+                None,
+                Some(&st.overlay),
+                &min_key,
+                live.as_ref().map(|(k, _)| k),
+                &max_key,
+            );
+            (subvol_root, live, tombs)
         };
         let tree = CowTree::new(&*self.head_store, &self.arena);
-        let min_key = TreeKey::kind_start(RAW_BLOCK_INO, KIND_EXTENT_DATA);
         let mut overlapping: Vec<(u64, u32, Digest, u32)> = Vec::new();
 
         if let Some((k, v)) = tree
-            .find_le_with_overlay(
-                &subvol_root,
-                &overlay_snapshot,
-                &min_key,
-                &TreeKey::raw_lba_extent(start),
-            )
+            .find_le_with_staged(&subvol_root, staged_live, &tombstones, &min_key, &max_key)
             .await?
             && let Some(ext_off) = k.tail_u64()
         {
@@ -715,39 +742,47 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
 
         let mut scan_start = TreeKey::raw_lba_extent(start.saturating_add(1));
         let scan_end = TreeKey::raw_lba_extent(end);
-        loop {
-            let batch = tree
-                .scan_range_with_overlay(
-                    &subvol_root,
-                    &overlay_snapshot,
-                    &scan_start,
-                    &scan_end,
-                    128,
-                )
-                .await?;
-            if batch.is_empty() {
-                break;
-            }
-            let full = batch.len() == 128;
-            let mut last_off = 0u64;
-            for (k, v) in batch {
-                if let Some(ext_off) = k.tail_u64() {
-                    last_off = ext_off;
-                    let ExtentDataValue::Extent {
-                        len,
-                        digest,
-                        block_offset,
-                    } = ExtentDataValue::decode(&v)?
-                    else {
-                        return Err(Errno::EIO);
-                    };
-                    overlapping.push((ext_off, len, digest, block_offset));
+        if scan_start < scan_end {
+            loop {
+                let staged = {
+                    let st = self.state.borrow();
+                    TreeOverlay::collect_merged_range(
+                        None,
+                        Some(&st.overlay),
+                        &scan_start,
+                        &scan_end,
+                    )
+                };
+                let batch = tree
+                    .scan_range_with_staged(&subvol_root, staged, &scan_start, &scan_end, 128)
+                    .await?;
+                if batch.is_empty() {
+                    break;
+                }
+                let full = batch.len() == 128;
+                let mut last_off = 0u64;
+                for (k, v) in batch {
+                    if let Some(ext_off) = k.tail_u64() {
+                        last_off = ext_off;
+                        let ExtentDataValue::Extent {
+                            len,
+                            digest,
+                            block_offset,
+                        } = ExtentDataValue::decode(&v)?
+                        else {
+                            return Err(Errno::EIO);
+                        };
+                        overlapping.push((ext_off, len, digest, block_offset));
+                    }
+                }
+                if !full || last_off == u64::MAX {
+                    break;
+                }
+                scan_start = TreeKey::raw_lba_extent(last_off.saturating_add(1));
+                if scan_start >= scan_end {
+                    break;
                 }
             }
-            if !full || last_off == u64::MAX {
-                break;
-            }
-            scan_start = TreeKey::raw_lba_extent(last_off.saturating_add(1));
         }
 
         if overlapping.is_empty() {
