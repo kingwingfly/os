@@ -479,12 +479,7 @@
     }
     addForm.hidden = mode === 'share';
     sharedForm.hidden = mode !== 'share';
-    if ((state.tab || 'mounted') === 'add') {
-      dirtyTabs.add = false;
-      syncAddSourceUi();
-    } else {
-      dirtyTabs.add = true;
-    }
+    syncAddSourceUi();
   }
 
   function syncAllowOtherInputs() {
@@ -994,12 +989,13 @@
     }
     query('[data-selected]').textContent = state.selected || '';
     dirtyTabs.mounted = true;
-    dirtyTabs.add = true;
+    dirtyTabs.add = false;
     dirtyTabs.publish = true;
     dirtySubviews.user = true;
     dirtySubviews.system = true;
     dirtySubviews.saved = true;
     renderTabs();
+    syncAddSourceUi();
   }
 
   function dispatch(msg) {
@@ -1041,8 +1037,8 @@
         seq: msg.seq || 0,
       });
       state.submitting = Boolean(msg.submitting);
-      dirtyTabs.add = true;
       dirtyTabs.publish = true;
+      syncAddSourceUi();
       flushActiveTab();
     } else if (msg.t === 'paste') {
       insertPastedText(msg.text);

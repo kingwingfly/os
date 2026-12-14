@@ -785,7 +785,37 @@ fn focus_preview(page: &Page<'_>, pf: &OpaqueFrame<'_>) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(fail("timed out focusing Preview iframe"));
+            let host_diag = page
+                .evaluate(
+                    r#"(() => {
+                        const s = document.querySelector('.surface[data-app-id="preview"]');
+                        const f = s?.querySelector('iframe');
+                        const fr = f?.getBoundingClientRect();
+                        return {
+                            focused: s?.dataset.focused ?? null,
+                            hidden: s?.hidden ?? null,
+                            shieldVisible: Boolean(s?.querySelector('.focus-shield')?.checkVisibility?.()),
+                            activeTag: document.activeElement?.tagName ?? null,
+                            activeCls: document.activeElement?.className ?? null,
+                            frameRect: fr ? { x: fr.x, y: fr.y, w: fr.width, h: fr.height } : null,
+                            title: s?.querySelector('.title')?.textContent ?? null,
+                        };
+                    })()"#,
+                )
+                .unwrap_or(Value::Null);
+            let frame_diag = pf
+                .evaluate(
+                    r#"(() => ({
+                        hasFocus: document.hasFocus(),
+                        activeTag: document.activeElement?.tagName ?? null,
+                        title: document.querySelector('#viewer-title')?.textContent ?? null,
+                        viewerRect: document.querySelector('#viewer-content')?.getBoundingClientRect()?.toJSON?.() ?? null,
+                    }))()"#,
+                )
+                .unwrap_or(Value::Null);
+            return Err(fail(format!(
+                "timed out focusing Preview iframe: host={host_diag} frame={frame_diag}"
+            )));
         }
         thread::sleep(Duration::from_millis(80));
     }

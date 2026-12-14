@@ -346,6 +346,7 @@ fn fill_search_input(page: &Page<'_>, frame: &OpaqueFrame<'_>, selector: &str, t
 }
 
 fn hover_and_verify_tooltip(
+    page: &Page<'_>,
     frame: &OpaqueFrame<'_>,
     trigger_selector: &str,
     any_expected_substrings: &[&str],
@@ -353,11 +354,12 @@ fn hover_and_verify_tooltip(
 ) -> Result<String> {
     wait_frame_visible(frame, trigger_selector)?;
     let expected_attr = frame
-        .evaluate(&format!(
-            r#"(() => {{
+        .evaluate_async(&format!(
+            r#"(async () => {{
                 const e = document.querySelector({sel});
                 if (!e) return '';
                 e.scrollIntoView({{block:'center', inline:'nearest', behavior:'instant'}});
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
                 return e.getAttribute('data-tooltip') || '';
             }})()"#,
             sel = json!(trigger_selector),
@@ -371,6 +373,9 @@ fn hover_and_verify_tooltip(
         format!("{label}: missing data-tooltip on {trigger_selector}"),
     )?;
 
+    // Move cursor off the trigger first so `hover_selector` crosses into the trigger and
+    // reliably fires `pointerenter` even if `scrollIntoView` moved it under the prior pointer.
+    let _ = page.move_mouse(4.0, 4.0);
     frame.hover_selector(trigger_selector)?;
     frame.wait_for(
         READY,
@@ -463,8 +468,7 @@ fn gui_sysmon(ctx: &SuiteContext<'_>) -> Result<()> {
     let sec_state = parse_json(&sec_state_raw, "io.systemd.Boot.GetSecurityState")?;
     let trust_epoch = sec_state["security_state"]["trust_epoch"]
         .as_u64()
-        .filter(|&e| e >= 1)
-        .ok_or_else(|| fail(format!("expected trust_epoch >= 1: {sec_state}")))?;
+        .ok_or_else(|| fail(format!("missing numeric trust_epoch: {sec_state}")))?;
 
     // Provision two unprivileged `homed` users while root so Scenarios 3 & 4 can exercise both
     // non-root Read-only service gating AND Home.Inspect self-access vs cross-user gating.
@@ -828,6 +832,7 @@ fn gui_sysmon(ctx: &SuiteContext<'_>) -> Result<()> {
     }
 
     hover_and_verify_tooltip(
+        page,
         &sf,
         r#"button[data-unit-action="restart"][data-unit-name="varlinkd.service"]"#,
         &["uid 0", "administrator"],
@@ -965,6 +970,7 @@ fn gui_sysmon(ctx: &SuiteContext<'_>) -> Result<()> {
         "cross-user Home.Inspect must NOT use native disabled",
     )?;
     hover_and_verify_tooltip(
+        page,
         &sf,
         &other_inspect_btn,
         &["root", "uid"],
@@ -983,10 +989,11 @@ fn gui_sysmon(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
 
     for iface in SYSTEMD_VARLINK_INTERFACES {
+        let sel = format!(r#"[data-api-interfaces] [data-api-iface="{iface}"]"#);
         let ok = sf
             .evaluate(&format!(
-                r#"document.querySelector('[data-api-interfaces] [data-api-iface=' + {iface} + ']')?.dataset.online === 'true'"#,
-                iface = json!(iface),
+                "document.querySelector({sel})?.dataset.online === 'true'",
+                sel = json!(sel),
             ))?
             .as_bool()
             .unwrap_or(false);

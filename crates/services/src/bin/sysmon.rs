@@ -25,7 +25,8 @@ use os_services::gui_doc::{DocChunkAssembler, chunk_document_message};
 use os_services::sysmon::{
     LiveInterfaceProbe, RefreshBatch, SubsystemError, SysmonControlReply,
     SysmonControlReq, SysmonCore, SysmonHostMsg, SysmonTab, SysmonUiMsg, ToastLevel,
-    UnitActionKind, format_bytes_human, parse_boot_status, parse_ext_list, parse_ext_status,
+    UnitActionKind, UnitRowView, format_bytes_human, parse_boot_status, parse_ext_list,
+    parse_ext_status,
     parse_home_inspect, parse_home_list, parse_manager_description, parse_repart_inspect,
     parse_repart_list, parse_security_state, parse_soft_reboot_check, parse_sysupdate_check,
     parse_sysupdate_list, parse_tpm2_status, parse_unit_action_status, parse_units_list,
@@ -46,6 +47,8 @@ const VARLINK_MUTATE_TIMEOUT_MS: u64 = 10_000;
 const TAB_STALE_REFRESH_SECS: u64 = 5;
 const STARTUP_RETRY_LIMIT: u8 = 5;
 const STARTUP_RETRY_INTERVAL_MS: u64 = 1_000;
+const UNIT_SETTLE_POLL_LIMIT: u8 = 40;
+const UNIT_SETTLE_POLL_INTERVAL_MS: u64 = 250;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -638,6 +641,22 @@ impl SeatConn {
 // Application Controller
 // ---------------------------------------------------------------------------
 
+fn unit_needs_settle(action: UnitActionKind, row: &UnitRowView) -> bool {
+    if matches!(
+        row.state.as_str(),
+        "activating" | "deactivating" | "reloading" | "restarting"
+    ) {
+        return true;
+    }
+    match action {
+        UnitActionKind::Start | UnitActionKind::Restart => {
+            row.state != "failed" && (row.state != "active" || row.pid.is_none())
+        }
+        UnitActionKind::Stop => row.state == "active",
+        UnitActionKind::Reload => false,
+    }
+}
+
 enum PendingSeatReq {
     Other,
     Clipboard(String),
@@ -655,6 +674,7 @@ struct SysmonApp {
     idl_cache: BTreeMap<String, String>,
     last_refresh: Option<Instant>,
     startup_retries: u8,
+    pending_unit_settle: Option<(String, UnitActionKind, Instant, u8)>,
     ctrl_listener: Option<UnixListener>,
     ctrl_path: Option<String>,
     ctrl_ino: Option<u64>,
@@ -950,6 +970,12 @@ impl SysmonApp {
 
         match res {
             Ok(updated) => {
+                if unit_needs_settle(action, &updated) {
+                    self.pending_unit_settle =
+                        Some((unit.clone(), action, Instant::now(), 0));
+                } else {
+                    self.pending_unit_settle = None;
+                }
                 self.core.apply_unit_update(updated);
                 self.push_snapshot()?;
                 self.send_toast(
@@ -1290,6 +1316,44 @@ impl SysmonApp {
                 let _ = self.push_snapshot();
             }
 
+            // Follow async `Type=notify` / transitioning unit lifecycle changes (e.g.
+            // `activating` -> `active` with live PID) briefly after a user-initiated action,
+            // then return to quiet idle once settled.
+            if self.doc_ready
+                && let Some((unit_name, action, last_poll, tries)) =
+                    self.pending_unit_settle.clone()
+                && last_poll.elapsed() >= Duration::from_millis(UNIT_SETTLE_POLL_INTERVAL_MS)
+            {
+                let next_tries = tries.saturating_add(1);
+                match oneshot_varlink_call(
+                    "io.systemd.Manager",
+                    "io.systemd.Manager.GetUnitStatus",
+                    json!({ "unit": unit_name }),
+                    VARLINK_READ_TIMEOUT_MS,
+                )
+                .and_then(|p| parse_unit_action_status(&p))
+                {
+                    Ok(updated) => {
+                        let still_settling = unit_needs_settle(action, &updated)
+                            && next_tries < UNIT_SETTLE_POLL_LIMIT;
+                        self.pending_unit_settle = if still_settling {
+                            Some((unit_name, action, Instant::now(), next_tries))
+                        } else {
+                            None
+                        };
+                        self.core.apply_unit_update(updated);
+                        let _ = self.push_snapshot();
+                    }
+                    Err(_) => {
+                        self.pending_unit_settle = if next_tries < UNIT_SETTLE_POLL_LIMIT {
+                            Some((unit_name, action, Instant::now(), next_tries))
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+
             self.service_control_socket()?;
             self.seat.flush()?;
 
@@ -1427,6 +1491,7 @@ fn run() -> Result<(), Errno> {
         idl_cache: BTreeMap::new(),
         last_refresh: None,
         startup_retries: 0,
+        pending_unit_settle: None,
         ctrl_listener,
         ctrl_path,
         ctrl_ino,
