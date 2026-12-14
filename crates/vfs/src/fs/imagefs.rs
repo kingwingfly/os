@@ -1050,7 +1050,7 @@ impl<B: BlobStore> ImageFs<B> {
                 os_gui_proto::EDITOR_BUNDLE,
                 os_gui_proto::PREVIEW_BUNDLE,
                 os_gui_proto::PRESENT_BUNDLE,
-                "/usr/share/gui/sysmon/sysmon.json",
+                os_gui_proto::SYSMON_BUNDLE,
                 "/usr/share/desktop/associations.json",
                 "/usr/share/os/config.json",
             ] {
