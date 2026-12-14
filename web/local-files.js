@@ -232,12 +232,17 @@ export function installLocalFiles() {
         if (!Number.isSafeInteger(index) || index < 0 || body.length > 8 * 1024 * 1024) {
           return json({ errno: 'E2BIG' }, 400);
         }
+        const transfer = body.byteOffset === 0
+          && body.byteLength === body.buffer.byteLength
+          && body.buffer instanceof ArrayBuffer
+          ? [body.buffer]
+          : [];
         const written = await kernelCall('mount_vfs_pwrite', {
           fd: Number(url.searchParams.get('fd')),
           offset: 0,
           chunkIndex: index,
           data: body,
-        });
+        }, transfer);
         return json({ written });
       }
 

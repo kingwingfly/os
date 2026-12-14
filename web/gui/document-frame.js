@@ -34,13 +34,35 @@ function bootstrap(nonce, shortcut) {
   const stop = Function.prototype.call.bind(Event.prototype.stopImmediatePropagation);
   const encode = TextEncoder.prototype.encode.bind(new TextEncoder());
   const byteLength = getter(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength');
-  const later = window.setTimeout.bind(window);
+  const defer = typeof queueMicrotask === 'function'
+    ? queueMicrotask.bind(window)
+    : (p => fn => p.then(fn))(Promise.resolve());
   const ready = event => {
     if (event.source !== parent || event.data?.type !== 'gui-frame-port' || event.data.bootNonce !== nonce || event.ports.length !== 2) return;
     stop(event);
     removeEventListener('message', ready, true);
     const [appPort, controlPort] = event.ports;
     let onmessage, onbinary, head, tail, pending = 0, serial = 0, acknowledged = 0, pasteChord = false;
+    let booted = false, inHead = null, inTail = null, draining = false;
+    const deliver = data => {
+      if (typeof data?.text === 'string') onmessage?.(data.text);
+      else if (data && typeof data.type === 'string') onbinary?.(data);
+    };
+    const drainInbox = () => {
+      if (draining || !booted) return;
+      draining = true;
+      try {
+        while (inHead) {
+          const item = inHead;
+          inHead = item.next;
+          if (!inHead) inTail = null;
+          deliver(item.data);
+        }
+      } finally {
+        draining = false;
+        if (inHead) defer(drainInbox);
+      }
+    };
     const control = data => post(controlPort, { serial: ++serial, data });
     // Application actions produced by a click wait until its trusted input has
     // reached the seat. Only strings or bounded range-read descriptors leave via the application port.
@@ -91,8 +113,14 @@ function bootstrap(nonce, shortcut) {
       if (!head) tail = null;
     };
     appPort.onmessage = ({ data }) => {
-      if (typeof data?.text === 'string') later(() => onmessage?.(data.text), 0);
-      else if (data && typeof data.type === 'string') later(() => onbinary?.(data), 0);
+      if (!booted || draining || inHead) {
+        const item = { data, next: null };
+        if (inTail) inTail.next = item; else inHead = item;
+        inTail = item;
+        if (booted && !draining) drainInbox();
+        return;
+      }
+      deliver(data);
     };
     addEventListener('focusin', e => { if (e.isTrusted) control({ op: 'focus_request' }); }, true);
     addEventListener('pointerdown', e => {
@@ -141,16 +169,21 @@ function bootstrap(nonce, shortcut) {
         pasteChord = false; control({ op: 'paste', text: null });
       }
     }, true);
-    later(() => {
-      const bundle = JSON.parse(document.getElementById('gui-application').textContent);
-      const style = document.createElement('style');
-      style.textContent = bundle.css; document.head.append(style);
-      const content = document.createElement('template');
-      content.innerHTML = bundle.html; document.body.append(content.content);
-      const script = document.createElement('script');
-      script.textContent = bundle.js;
-      document.body.append(script);
-    }, 0);
+    defer(() => {
+      try {
+        const bundle = JSON.parse(document.getElementById('gui-application').textContent);
+        const style = document.createElement('style');
+        style.textContent = bundle.css; document.head.append(style);
+        const content = document.createElement('template');
+        content.innerHTML = bundle.html; document.body.append(content.content);
+        const script = document.createElement('script');
+        script.textContent = bundle.js;
+        document.body.append(script);
+      } finally {
+        booted = true;
+        drainInbox();
+      }
+    });
   };
   addEventListener('message', ready, true);
   parent.postMessage({ type: 'gui-frame-ready', bootNonce: nonce }, '*');
@@ -161,16 +194,57 @@ async function hash(source) {
 }
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 const base64 = bytes => btoa(String.fromCharCode(...bytes));
+const BOOT_PREFIX = '(' + bootstrap.toString() + ')(';
+const BOOT_SUFFIX = ',' + reservedShortcut.toString() + ');';
+const bundleCache = new WeakMap();
+function sameBundleFields(cached, bundle) {
+  if (cached.js !== bundle.js || cached.css !== bundle.css || cached.html !== bundle.html) return false;
+  const keys = Object.keys(bundle);
+  if (keys.length !== cached.keys.length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k !== cached.keys[i] || bundle[k] !== cached.values[i]) return false;
+  }
+  return true;
+}
 export async function documentSource(verified, nonce, theme) {
   const { bundle, script_sha384, style_sha384 } = verified;
   const resolvedTheme = theme === 'dark' ? 'dark' : 'light';
-  const boot = '(' + bootstrap.toString() + ')(' + JSON.stringify(nonce) + ',' + reservedShortcut.toString() + ');';
-  const [script, style, bootHash] = await Promise.all([hash(bundle.js), hash(bundle.css), hash(boot)]);
-  if (hex(script) !== script_sha384 || hex(style) !== style_sha384) throw new Error('Invalid GUI document digest');
-  const csp = "default-src 'none'; script-src 'sha384-" + base64(bootHash) + "' 'sha384-" + base64(script) +
+  const boot = BOOT_PREFIX + JSON.stringify(nonce) + BOOT_SUFFIX;
+  const canCache = bundle !== null && typeof bundle === 'object';
+  const cached = canCache ? bundleCache.get(bundle) : null;
+  let scriptHex, scriptB64, styleHex, serialized, bootHash;
+  if (cached && sameBundleFields(cached, bundle)) {
+    bootHash = await hash(boot);
+    ({ scriptHex, scriptB64, styleHex, serialized } = cached);
+  } else {
+    const [script, style, bootBytes] = await Promise.all([hash(bundle.js), hash(bundle.css), hash(boot)]);
+    bootHash = bootBytes;
+    scriptHex = hex(script);
+    styleHex = hex(style);
+    if (scriptHex !== script_sha384 || styleHex !== style_sha384) throw new Error('Invalid GUI document digest');
+    scriptB64 = base64(script);
+    serialized = JSON.stringify(bundle).replaceAll('<', '\\u003c');
+    if (canCache) {
+      const keys = Object.keys(bundle);
+      bundleCache.set(bundle, {
+        keys,
+        values: keys.map(k => bundle[k]),
+        js: bundle.js,
+        css: bundle.css,
+        html: bundle.html,
+        scriptHex,
+        scriptB64,
+        styleHex,
+        serialized,
+      });
+    }
+  }
+  if (scriptHex !== script_sha384 || styleHex !== style_sha384) throw new Error('Invalid GUI document digest');
+  const csp = "default-src 'none'; script-src 'sha384-" + base64(bootHash) + "' 'sha384-" + scriptB64 +
     "'; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'";
   return '<!doctype html><html data-theme="' + resolvedTheme + '"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp +
-    '"><script>' + boot + '</script><body><script type="application/json" id="gui-application">' + JSON.stringify(bundle).replaceAll('<', '\\u003c') + '</script></body></html>';
+    '"><script>' + boot + '</script><body><script type="application/json" id="gui-application">' + serialized + '</script></body></html>';
 }
 export async function documentFrame(verified, title, transport, signal) {
   const frame = document.createElement('iframe');

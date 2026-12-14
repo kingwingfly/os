@@ -1398,7 +1398,17 @@ export class KubeletAgent {
           worker.onerror = ev => finish({ aborted: false, code: 1, error: String(ev?.message || 'worker error') });
         }
 
-        worker.postMessage({ type: 'boot', wasmBytes, argv, env, memoryMaxBytes, sab });
+        const transfer = wasmBytes instanceof Uint8Array
+          && wasmBytes.byteOffset === 0
+          && wasmBytes.byteLength === wasmBytes.buffer.byteLength
+          && wasmBytes.buffer instanceof ArrayBuffer
+          ? [wasmBytes.buffer]
+          : [];
+        if (transfer.length) {
+          worker.postMessage({ type: 'boot', wasmBytes, argv, env, memoryMaxBytes, sab }, transfer);
+        } else {
+          worker.postMessage({ type: 'boot', wasmBytes, argv, env, memoryMaxBytes, sab });
+        }
       });
 
       try { await worker.terminate(); } catch { /* ignore */ }

@@ -7,6 +7,15 @@ export const STORE_FORMAT_VERSION = 3;
 const HANDLE_REGISTRY_DB = 'os-fs-handles';
 const LOCK_CHANNEL_NAME = 'os-fs-locks';
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+const LIST_DIR_CONCURRENCY = 16;
+
+function isSyncHandleFallbackError(err) {
+  return err?.name === 'NoModificationAllowedError'
+    || err?.name === 'NotSupportedError'
+    || err?.name === 'TypeError'
+    || err?.errno === 'EOPNOTSUPP'
+    || err?.errno === 'EBUSY';
+}
 
 const error = (errno, message = errno) => Object.assign(new Error(message), { errno });
 
@@ -627,16 +636,43 @@ function buildStore({
     listDir(path) {
       return runHost(async () => {
         const dir = await resolveDirHandle(splitPath(path), false);
-        const out = [];
-        for await (const [name, entry] of dir.entries()) {
-          await verifyConfined(entry);
-          if (entry.kind === 'directory') {
-            out.push([name, dirHostEntry()]);
-          } else if (entry.kind === 'file') {
-            out.push([name, await hostEntryFromFileHandle(entry)]);
-          }
+        const rawEntries = [];
+        for await (const pair of dir.entries()) {
+          rawEntries.push(pair);
         }
-        return out;
+        if (rawEntries.length === 0) return [];
+        const results = new Array(rawEntries.length);
+        let nextIdx = 0;
+        let failed = false;
+        let firstErr = null;
+        let firstErrIdx = Infinity;
+        const workerCount = Math.min(LIST_DIR_CONCURRENCY, rawEntries.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (!failed) {
+            const idx = nextIdx++;
+            if (idx >= rawEntries.length) return;
+            const [name, entry] = rawEntries[idx];
+            try {
+              await verifyConfined(entry);
+              if (entry.kind === 'directory') {
+                results[idx] = [name, dirHostEntry()];
+              } else if (entry.kind === 'file') {
+                results[idx] = [name, await hostEntryFromFileHandle(entry)];
+              } else {
+                results[idx] = null;
+              }
+            } catch (err) {
+              failed = true;
+              if (idx < firstErrIdx) {
+                firstErrIdx = idx;
+                firstErr = err;
+              }
+              return;
+            }
+          }
+        }));
+        if (firstErr !== null) throw firstErr;
+        return results.filter(Boolean);
       });
     },
 
@@ -668,12 +704,34 @@ function buildStore({
           await verifyConfined(fh);
           if (truncate) {
             await serializeFile(`path:${path}`, async () => {
-              const stream = await fh.createWritable({ keepExistingData: false });
-              try {
-                await stream.close();
-              } catch (err) {
-                await stream.abort().catch(() => {});
-                throw err;
+              let usedSync = false;
+              if (originPrivate && typeof fh.createSyncAccessHandle === 'function') {
+                let sh = null;
+                try {
+                  sh = await fh.createSyncAccessHandle();
+                } catch (err) {
+                  if (!isSyncHandleFallbackError(err) || typeof fh.createWritable !== 'function') {
+                    throw err;
+                  }
+                }
+                if (sh) {
+                  try {
+                    await verifyConfined(fh);
+                    sh.truncate(0);
+                    usedSync = true;
+                  } finally {
+                    sh.close();
+                  }
+                }
+              }
+              if (!usedSync) {
+                const stream = await fh.createWritable({ keepExistingData: false });
+                try {
+                  await stream.close();
+                } catch (err) {
+                  await stream.abort().catch(() => {});
+                  throw err;
+                }
               }
             });
           }
@@ -742,31 +800,69 @@ function buildStore({
             expectedFp,
             expectedIno,
           );
-          if (typeof fh.createWritable !== 'function') {
-            throw error('EOPNOTSUPP', 'this browser cannot write local files');
+          const bytes = data instanceof Uint8Array
+            ? data
+            : (ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data));
+          let pos = offset;
+          let usedSync = false;
+          if (originPrivate && typeof fh.createSyncAccessHandle === 'function') {
+            let sh = null;
+            try {
+              sh = await fh.createSyncAccessHandle();
+            } catch (err) {
+              if (!isSyncHandleFallbackError(err) || typeof fh.createWritable !== 'function') {
+                throw err;
+              }
+            }
+            if (sh) {
+              try {
+                if (kind === 'path') {
+                  await verifyConfined(fh);
+                }
+                pos = append
+                  ? (typeof sh.getSize === 'function' ? sh.getSize() : (validatedFile ?? await fh.getFile()).size)
+                  : offset;
+                let written = 0;
+                while (written < bytes.byteLength) {
+                  const n = sh.write(bytes.subarray(written), { at: pos + written });
+                  if (typeof n !== 'number' || n <= 0) {
+                    throw error('EIO', 'short OPFS sync write');
+                  }
+                  written += n;
+                }
+                usedSync = true;
+              } finally {
+                sh.close();
+              }
+            }
           }
-          const before = validatedFile ?? await fh.getFile();
-          const pos = append ? before.size : offset;
-          const stream = await fh.createWritable({ keepExistingData: true });
-          try {
-            if (data.byteLength > 0) {
-              await stream.write({ type: 'write', position: pos, data });
+          if (!usedSync) {
+            if (typeof fh.createWritable !== 'function') {
+              throw error('EOPNOTSUPP', 'this browser cannot write local files');
             }
-            if (kind === 'path' && !originPrivate) {
-              await assertBackingUnchanged(target, fh, expectedFp, expectedIno);
-            } else if (kind === 'path') {
-              await verifyConfined(fh);
+            const before = validatedFile ?? await fh.getFile();
+            pos = append ? before.size : offset;
+            const stream = await fh.createWritable({ keepExistingData: true });
+            try {
+              if (bytes.byteLength > 0) {
+                await stream.write({ type: 'write', position: pos, data: bytes });
+              }
+              if (kind === 'path' && !originPrivate) {
+                await assertBackingUnchanged(target, fh, expectedFp, expectedIno);
+              } else if (kind === 'path') {
+                await verifyConfined(fh);
+              }
+              await stream.close();
+            } catch (err) {
+              await stream.abort().catch(() => {});
+              throw err;
             }
-            await stream.close();
-          } catch (err) {
-            await stream.abort().catch(() => {});
-            throw err;
           }
           dirtyFiles.add(key);
           const after = await fh.getFile();
           return {
             offset: pos,
-            len: data.byteLength,
+            len: bytes.byteLength,
             size: after.size,
             mtimeMs: typeof after.lastModified === 'number' ? after.lastModified : 0,
           };
@@ -784,21 +880,45 @@ function buildStore({
             expectedFp,
             expectedIno,
           );
-          if (typeof fh.createWritable !== 'function') {
-            throw error('EOPNOTSUPP', 'this browser cannot truncate local files');
-          }
-          const stream = await fh.createWritable({ keepExistingData: true });
-          try {
-            await stream.truncate(size);
-            if (kind === 'path' && !originPrivate) {
-              await assertBackingUnchanged(target, fh, expectedFp, expectedIno);
-            } else if (kind === 'path') {
-              await verifyConfined(fh);
+          let usedSync = false;
+          if (originPrivate && typeof fh.createSyncAccessHandle === 'function') {
+            let sh = null;
+            try {
+              sh = await fh.createSyncAccessHandle();
+            } catch (err) {
+              if (!isSyncHandleFallbackError(err) || typeof fh.createWritable !== 'function') {
+                throw err;
+              }
             }
-            await stream.close();
-          } catch (err) {
-            await stream.abort().catch(() => {});
-            throw err;
+            if (sh) {
+              try {
+                if (kind === 'path') {
+                  await verifyConfined(fh);
+                }
+                sh.truncate(size);
+                usedSync = true;
+              } finally {
+                sh.close();
+              }
+            }
+          }
+          if (!usedSync) {
+            if (typeof fh.createWritable !== 'function') {
+              throw error('EOPNOTSUPP', 'this browser cannot truncate local files');
+            }
+            const stream = await fh.createWritable({ keepExistingData: true });
+            try {
+              await stream.truncate(size);
+              if (kind === 'path' && !originPrivate) {
+                await assertBackingUnchanged(target, fh, expectedFp, expectedIno);
+              } else if (kind === 'path') {
+                await verifyConfined(fh);
+              }
+              await stream.close();
+            } catch (err) {
+              await stream.abort().catch(() => {});
+              throw err;
+            }
           }
           dirtyFiles.add(key);
           const after = await fh.getFile();

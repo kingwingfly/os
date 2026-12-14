@@ -301,13 +301,16 @@
   let lastNoticeSeq = 0;
   let toastTimer = null;
   let outSeq = 0;
+  const utf8Encoder = new TextEncoder();
+  const dirtyTabs = { mounted: true, add: true, publish: true };
+  const dirtySubviews = { user: true, system: true, saved: true };
 
   const chunks = new Map();
   let chunkBytes = 0;
 
   function send(msg) {
     const raw = JSON.stringify(msg);
-    if (new TextEncoder().encode(raw).length <= 3900) {
+    if (utf8Encoder.encode(raw).length <= 3900) {
       window.gui?.send(raw);
       return;
     }
@@ -476,7 +479,12 @@
     }
     addForm.hidden = mode === 'share';
     sharedForm.hidden = mode !== 'share';
-    syncAddSourceUi();
+    if ((state.tab || 'mounted') === 'add') {
+      dirtyTabs.add = false;
+      syncAddSourceUi();
+    } else {
+      dirtyTabs.add = true;
+    }
   }
 
   function syncAllowOtherInputs() {
@@ -523,6 +531,27 @@
     syncAllowOtherInputs();
   }
 
+  function flushActiveTab() {
+    const activeTab = state.tab || 'mounted';
+    if (activeTab === 'mounted') {
+      if (dirtyTabs.mounted) {
+        dirtyTabs.mounted = false;
+        renderMountedHeader();
+      }
+      renderSubviews();
+    } else if (activeTab === 'add') {
+      if (dirtyTabs.add) {
+        dirtyTabs.add = false;
+        syncAddSourceUi();
+      }
+    } else if (activeTab === 'publish') {
+      if (dirtyTabs.publish) {
+        dirtyTabs.publish = false;
+        renderPublish();
+      }
+    }
+  }
+
   function renderTabs() {
     const activeTab = state.tab || 'mounted';
     for (const tab of root.querySelectorAll('[data-pane]')) {
@@ -533,6 +562,7 @@
     for (const view of root.querySelectorAll('[data-view]')) {
       view.hidden = view.dataset.view !== activeTab;
     }
+    flushActiveTab();
   }
 
   function renderSubviews() {
@@ -543,6 +573,12 @@
     }
     for (const pane of root.querySelectorAll('[data-subpane]')) {
       pane.hidden = pane.dataset.subpane !== activeSubview;
+    }
+    if ((state.tab || 'mounted') === 'mounted' && dirtySubviews[activeSubview]) {
+      dirtySubviews[activeSubview] = false;
+      if (activeSubview === 'user') renderMountedUser();
+      else if (activeSubview === 'system') renderMountedSystem();
+      else if (activeSubview === 'saved') renderMountedSaved();
     }
     const addTopBtn = query('[data-action="add-top"]');
     if (addTopBtn) {
@@ -603,20 +639,29 @@
     return null;
   }
 
-  function renderMounted() {
+  function getUserMounts() {
     const attachments = Array.isArray(state.attachments) ? state.attachments : [];
-    const sources = Array.isArray(state.sources) ? state.sources : [];
-    const userMounts = attachments.filter(
+    return attachments.filter(
       m => m.user_mount
         || m.target === '/mnt/cloud'
         || m.target.startsWith('/mnt/cloud/')
         || m.target.startsWith('/mnt/sysroots/'),
     );
+  }
+
+  function renderMountedHeader() {
+    const attachments = Array.isArray(state.attachments) ? state.attachments : [];
+    const sources = Array.isArray(state.sources) ? state.sources : [];
+    const userMounts = getUserMounts();
 
     query('[data-count-user]').textContent = String(userMounts.length);
     query('[data-count-system]').textContent = String(attachments.length);
     query('[data-count-saved]').textContent = String(sources.length);
     query('[data-selected]').textContent = state.selected || '';
+  }
+
+  function renderMountedUser() {
+    const userMounts = getUserMounts();
 
     // 1. Your mounts (clean card list)
     const cardsHost = query('[data-user-mounts]');
@@ -743,6 +788,10 @@
 
       cardsHost.append(card);
     }
+  }
+
+  function renderMountedSystem() {
+    const attachments = Array.isArray(state.attachments) ? state.attachments : [];
 
     // 2. System view (full findmnt-style attachments table + Filesystems)
     const tbody = query('[data-mounts]');
@@ -800,6 +849,10 @@
       li.append(meta, barWrap);
       fsList.append(li);
     }
+  }
+
+  function renderMountedSaved() {
+    const sources = Array.isArray(state.sources) ? state.sources : [];
 
     // 3. Saved sources view
     const srcList = query('[data-sources]');
@@ -851,8 +904,6 @@
       li.append(meta, actions);
       srcList.append(li);
     }
-
-    renderSubviews();
   }
 
   function renderPublish() {
@@ -941,10 +992,14 @@
     } else {
       hideToast();
     }
+    query('[data-selected]').textContent = state.selected || '';
+    dirtyTabs.mounted = true;
+    dirtyTabs.add = true;
+    dirtyTabs.publish = true;
+    dirtySubviews.user = true;
+    dirtySubviews.system = true;
+    dirtySubviews.saved = true;
     renderTabs();
-    renderMounted();
-    renderPublish();
-    syncAddSourceUi();
   }
 
   function dispatch(msg) {
@@ -986,7 +1041,9 @@
         seq: msg.seq || 0,
       });
       state.submitting = Boolean(msg.submitting);
-      syncAddSourceUi();
+      dirtyTabs.add = true;
+      dirtyTabs.publish = true;
+      flushActiveTab();
     } else if (msg.t === 'paste') {
       insertPastedText(msg.text);
     }

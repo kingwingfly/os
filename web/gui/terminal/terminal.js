@@ -17,6 +17,14 @@
   let currentTotalRows = 0;
   let rowData = [];
   let cursorState = { row: 0, col: 0, visible: true };
+  let renderedCursorRow = 0;
+  let renderedCursorVis = false;
+  let pendingRender = false;
+  let pendingFull = false;
+  let pendingFrameRaf = 0;
+  let latestFrameMeta = null;
+  const pendingDirtyRows = new Set();
+  const SURROGATE_RE = /[\uD800-\uDFFF]/;
   let stickToBottom = true;
   let composing = false;
   const chunkBuckets = new Map();
@@ -137,6 +145,7 @@
   }
 
   function reportSize(isInitial) {
+    flushPendingFrame();
     const { cols, rows } = measureGrid();
     if (!isInitial && cols === lastCols && rows === lastRows) return;
     lastCols = cols;
@@ -187,73 +196,101 @@
     restartBtn.hidden = activeExited === null || activeExited === undefined;
   }
 
-  function buildRowElement(rowIdx, runs, cursorCol) {
-    const div = document.createElement('div');
-    div.className = 'term-row';
-    div.dataset.row = String(rowIdx);
-    const line = document.createElement('span');
-    line.className = 'term-row-line';
+  function setPlainText(line, text) {
+    if (line.firstChild?.nodeType === 3 && line.childNodes?.length === 1) {
+      if (line.firstChild.nodeValue !== text) line.firstChild.nodeValue = text;
+    } else {
+      line.textContent = text;
+    }
+  }
 
+  function populateRowLine(line, runs, cursorCol) {
     const list = Array.isArray(runs) ? runs : [];
     if (cursorCol < 0) {
       if (list.length === 0) {
-        line.textContent = ' ';
-      } else {
-        for (const run of list) {
-          const text = run[0] || '';
-          const css = run[1] || '';
-          const link = run[2] || '';
-          if (link && /^https?:\/\//i.test(link)) {
-            const a = document.createElement('a');
-            a.className = 'term-link';
-            a.href = link;
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            if (css) a.setAttribute('style', css);
-            a.textContent = text;
-            line.appendChild(a);
-          } else if (css) {
-            const span = document.createElement('span');
-            span.setAttribute('style', css);
-            span.textContent = text;
-            line.appendChild(span);
-          } else {
-            line.appendChild(document.createTextNode(text));
-          }
+        setPlainText(line, ' ');
+        return;
+      }
+      if (list.length === 1) {
+        const run = list[0];
+        const css = run[1] || '';
+        const link = run[2] || '';
+        if (!css && !link) {
+          setPlainText(line, run[0] || '');
+          return;
         }
       }
-      div.appendChild(line);
-      div.appendChild(document.createTextNode('\n'));
-      return div;
+      line.textContent = '';
+      for (const run of list) {
+        const text = run[0] || '';
+        const css = run[1] || '';
+        const link = run[2] || '';
+        if (link && /^https?:\/\//i.test(link)) {
+          const a = document.createElement('a');
+          a.className = 'term-link';
+          a.href = link;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          if (css) a.setAttribute('style', css);
+          a.textContent = text;
+          line.appendChild(a);
+        } else if (css) {
+          const span = document.createElement('span');
+          span.setAttribute('style', css);
+          span.textContent = text;
+          line.appendChild(span);
+        } else {
+          line.appendChild(document.createTextNode(text));
+        }
+      }
+      return;
     }
 
     // Active cursor row: split run containing `cursorCol` to highlight the cursor cell.
+    line.textContent = '';
     let col = 0;
     let placed = false;
     for (const run of list) {
       const text = run[0] || '';
       const css = run[1] || '';
-      const chars = Array.from(text);
-      if (!placed && cursorCol >= col && cursorCol < col + chars.length) {
+      const hasSurrogate = SURROGATE_RE.test(text);
+      const runLen = hasSurrogate ? Array.from(text).length : text.length;
+      if (!placed && cursorCol >= col && cursorCol < col + runLen) {
         const offset = cursorCol - col;
-        const before = chars.slice(0, offset).join('');
-        const at = chars[offset] || ' ';
-        const after = chars.slice(offset + 1).join('');
+        let before, at, after;
+        if (hasSurrogate) {
+          const chars = Array.from(text);
+          before = chars.slice(0, offset).join('');
+          at = chars[offset] || ' ';
+          after = chars.slice(offset + 1).join('');
+        } else {
+          before = text.slice(0, offset);
+          at = text[offset] || ' ';
+          after = text.slice(offset + 1);
+        }
         if (before) {
-          const s = document.createElement('span');
-          if (css) s.setAttribute('style', css);
-          s.textContent = before;
-          line.appendChild(s);
+          if (css) {
+            const s = document.createElement('span');
+            s.setAttribute('style', css);
+            s.textContent = before;
+            line.appendChild(s);
+          } else {
+            line.appendChild(document.createTextNode(before));
+          }
         }
         const cur = document.createElement('span');
         cur.className = 'term-cursor';
         cur.textContent = at;
         line.appendChild(cur);
         if (after) {
-          const s = document.createElement('span');
-          if (css) s.setAttribute('style', css);
-          s.textContent = after;
-          line.appendChild(s);
+          if (css) {
+            const s = document.createElement('span');
+            s.setAttribute('style', css);
+            s.textContent = after;
+            line.appendChild(s);
+          } else {
+            line.appendChild(document.createTextNode(after));
+          }
         }
         placed = true;
       } else if (css) {
@@ -264,7 +301,7 @@
       } else {
         line.appendChild(document.createTextNode(text));
       }
-      col += chars.length;
+      col += runLen;
     }
     if (!placed) {
       if (cursorCol > col) {
@@ -275,39 +312,59 @@
       cur.textContent = ' ';
       line.appendChild(cur);
     }
+  }
+
+  function buildRowElement(rowIdx, runs, cursorCol) {
+    const div = document.createElement('div');
+    div.className = 'term-row';
+    div.dataset.row = String(rowIdx);
+    const line = document.createElement('span');
+    line.className = 'term-row-line';
+    populateRowLine(line, runs, cursorCol);
     div.appendChild(line);
     div.appendChild(document.createTextNode('\n'));
     return div;
   }
 
-  function applyFrame(msg) {
-    if (msg.tab && activeTabId && msg.tab !== activeTabId) {
+  function updateRowElement(div, rowIdx, runs, cursorCol) {
+    const idxStr = String(rowIdx);
+    if (div.dataset.row !== idxStr) div.dataset.row = idxStr;
+    const line = div.firstElementChild;
+    if (line) {
+      populateRowLine(line, runs, cursorCol);
       return;
     }
-    appCursor = Boolean(msg.app_cursor);
-    const prevCursorRow = cursorState.row;
-    const prevCursorVis = cursorState.visible;
-    cursorState = msg.cursor || { row: 0, col: 0, visible: false };
-    const total = Number(msg.total) || 0;
+    screenEl.replaceChild(buildRowElement(rowIdx, runs, cursorCol), div);
+  }
 
-    if (msg.exited !== null && msg.exited !== undefined) {
-      restartBtn.hidden = false;
-    } else {
-      restartBtn.hidden = true;
+  function flushPendingFrame() {
+    if (pendingFrameRaf) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pendingFrameRaf);
+      pendingFrameRaf = 0;
     }
-    viewportEl.dataset.state = msg.state || (msg.exited !== null && msg.exited !== undefined ? 'exited' : 'busy');
-    viewportEl.dataset.promptSeq = String(msg.prompt_seq ?? 0);
-    screenEl.dataset.alternate = String(Boolean(msg.alt));
-    if (typeof msg.cwd === 'string') {
-      viewportEl.dataset.cwd = msg.cwd;
-      if (promptPathEl) promptPathEl.textContent = msg.cwd;
-    }
+    if (!pendingRender) return;
+    pendingRender = false;
 
-    if (msg.full) {
-      rowData = new Array(total);
-      for (const entry of msg.lines || []) {
-        rowData[entry[0]] = entry[1];
+    const meta = latestFrameMeta;
+    if (meta) {
+      if (meta.exited !== null && meta.exited !== undefined) {
+        restartBtn.hidden = false;
+      } else {
+        restartBtn.hidden = true;
       }
+      viewportEl.dataset.state = meta.state || (meta.exited !== null && meta.exited !== undefined ? 'exited' : 'busy');
+      viewportEl.dataset.promptSeq = String(meta.prompt_seq ?? 0);
+      screenEl.dataset.alternate = String(Boolean(meta.alt));
+      if (typeof meta.cwd === 'string') {
+        viewportEl.dataset.cwd = meta.cwd;
+        if (promptPathEl) promptPathEl.textContent = meta.cwd;
+      }
+    }
+
+    const total = currentTotalRows;
+    if (pendingFull) {
+      pendingFull = false;
+      pendingDirtyRows.clear();
       const frag = document.createDocumentFragment();
       for (let r = 0; r < total; r++) {
         const curCol = (cursorState.visible && r === cursorState.row) ? cursorState.col : -1;
@@ -315,38 +372,81 @@
       }
       screenEl.textContent = '';
       screenEl.appendChild(frag);
-      currentTotalRows = total;
     } else {
-      const dirtyRows = new Set();
-      for (const entry of msg.lines || []) {
-        rowData[entry[0]] = entry[1];
-        dirtyRows.add(entry[0]);
-      }
-      if (prevCursorVis && prevCursorRow < total) dirtyRows.add(prevCursorRow);
-      if (cursorState.visible && cursorState.row < total) dirtyRows.add(cursorState.row);
+      if (renderedCursorVis && renderedCursorRow < total) pendingDirtyRows.add(renderedCursorRow);
+      if (cursorState.visible && cursorState.row < total) pendingDirtyRows.add(cursorState.row);
 
       while (screenEl.children.length > total) {
         screenEl.lastElementChild.remove();
       }
-      if (rowData.length > total) rowData.length = total;
-      while (screenEl.children.length < total) {
-        const r = screenEl.children.length;
-        const curCol = (cursorState.visible && r === cursorState.row) ? cursorState.col : -1;
-        screenEl.appendChild(buildRowElement(r, rowData[r], curCol));
-        dirtyRows.delete(r);
+      if (screenEl.children.length < total) {
+        const frag = document.createDocumentFragment();
+        for (let r = screenEl.children.length; r < total; r++) {
+          const curCol = (cursorState.visible && r === cursorState.row) ? cursorState.col : -1;
+          frag.appendChild(buildRowElement(r, rowData[r], curCol));
+          pendingDirtyRows.delete(r);
+        }
+        screenEl.appendChild(frag);
       }
-      for (const r of dirtyRows) {
+      for (const r of pendingDirtyRows) {
         if (r >= 0 && r < screenEl.children.length) {
           const curCol = (cursorState.visible && r === cursorState.row) ? cursorState.col : -1;
-          screenEl.replaceChild(buildRowElement(r, rowData[r], curCol), screenEl.children[r]);
+          updateRowElement(screenEl.children[r], r, rowData[r], curCol);
         }
       }
-      currentTotalRows = total;
+      pendingDirtyRows.clear();
     }
+    renderedCursorRow = cursorState.row;
+    renderedCursorVis = cursorState.visible;
 
     const hasSelection = Boolean(window.getSelection()?.toString());
     if (stickToBottom && !hasSelection) {
       viewportEl.scrollTop = viewportEl.scrollHeight;
+    }
+  }
+
+  function applyFrame(msg) {
+    if (msg.tab && activeTabId && msg.tab !== activeTabId) {
+      return;
+    }
+    appCursor = Boolean(msg.app_cursor);
+    cursorState = msg.cursor || { row: 0, col: 0, visible: false };
+    latestFrameMeta = {
+      exited: msg.exited,
+      state: msg.state,
+      prompt_seq: msg.prompt_seq,
+      alt: msg.alt,
+      cwd: typeof msg.cwd === 'string' ? msg.cwd : latestFrameMeta?.cwd,
+    };
+    const total = Number(msg.total) || 0;
+
+    if (msg.full) {
+      rowData = new Array(total);
+      for (const entry of msg.lines || []) {
+        rowData[entry[0]] = entry[1];
+      }
+      pendingFull = true;
+      pendingDirtyRows.clear();
+      currentTotalRows = total;
+    } else {
+      for (const entry of msg.lines || []) {
+        rowData[entry[0]] = entry[1];
+        if (!pendingFull) pendingDirtyRows.add(entry[0]);
+      }
+      if (rowData.length > total) rowData.length = total;
+      currentTotalRows = total;
+    }
+
+    pendingRender = true;
+    if (!pendingFrameRaf) {
+      if (typeof requestAnimationFrame === 'function') {
+        pendingFrameRaf = requestAnimationFrame(() => {
+          pendingFrameRaf = 0;
+          flushPendingFrame();
+        });
+      } else {
+        flushPendingFrame();
+      }
     }
   }
 
@@ -385,6 +485,7 @@
       return;
     }
     if (msg.t === 'tabs') {
+      flushPendingFrame();
       activeTabId = msg.active || 0;
       tabs = Array.isArray(msg.tabs) ? msg.tabs : [];
       renderTabs();

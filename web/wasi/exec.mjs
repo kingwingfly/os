@@ -297,18 +297,36 @@ function release(pid) {
     if (pipe.writerGone && pipe.readerGone) pipes.delete(buffer);
   }
 }
-// What a process's waiting call is answered with, in the memory it waits on: a JSON reply.
+// What a process's waiting call is answered with, in the memory it waits on:
+// tag 1 = UTF-8 JSON reply, tag 2 = raw binary bytes (zero Base64/JSON for VFS reads).
 const CHANNEL = 1024 * 1024;
+export const CHANNEL_REPLY_JSON = 1;
+export const CHANNEL_REPLY_BINARY = 2;
 const encoder = new TextEncoder();
 const E2BIG_REPLY_BYTES = encoder.encode('{"errno":"E2BIG"}');
-function respond(channel, reply) {
-  const data = encoder.encode(JSON.stringify(reply ?? {}));
+export function respond(channel, reply) {
   const state = new Int32Array(channel, 0, 2);
   const payload = new Uint8Array(channel, 8);
+  if (reply instanceof Uint8Array) {
+    if (reply.byteLength <= payload.length) {
+      payload.set(reply);
+      Atomics.store(state, 1, reply.byteLength);
+      Atomics.store(state, 0, CHANNEL_REPLY_BINARY);
+      Atomics.notify(state, 0);
+      return;
+    }
+    // Oversized binary reply falls back cleanly to JSON E2BIG error path.
+    payload.set(E2BIG_REPLY_BYTES);
+    Atomics.store(state, 1, E2BIG_REPLY_BYTES.length);
+    Atomics.store(state, 0, CHANNEL_REPLY_JSON);
+    Atomics.notify(state, 0);
+    return;
+  }
+  const data = encoder.encode(JSON.stringify(reply ?? {}));
   const bytes = data.length <= payload.length ? data : E2BIG_REPLY_BYTES;
   payload.set(bytes);
   Atomics.store(state, 1, bytes.length);
-  Atomics.store(state, 0, 1);
+  Atomics.store(state, 0, CHANNEL_REPLY_JSON);
   Atomics.notify(state, 0);
 }
 const toBase64 = data => {
@@ -317,6 +335,16 @@ const toBase64 = data => {
   return btoa(text);
 };
 const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+const toUint8Array = data => data instanceof Uint8Array
+  ? data
+  : ArrayBuffer.isView(data)
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : new Uint8Array(data ?? 0);
+export const decodeVfsWriteData = data => typeof data === 'string'
+  ? fromBase64(data)
+  : toUint8Array(data);
 // One request and one acknowledgement per pipe chunk. The kernel cannot advance
 // while the process worker is blocked on its pipe or terminal.
 export function beginStorageTransfer(start) {
@@ -1178,10 +1206,16 @@ export async function exec(stages, options = {}) {
           storageTransfer = null;
           return {};
         case 'sys': return await kernelCall('proc_sys', { pid, batch: args.batch });
-        case 'read': return { data: toBase64(await kernelCall('kfd_read', { pid, kfd: args.kfd, len: args.len })) };
-        case 'write': return { written: await kernelCall('kfd_write', { pid, kfd: args.kfd, data: fromBase64(args.data) }) };
-        case 'pread': return { data: toBase64(await kernelCall('kfd_pread', { pid, kfd: args.kfd, len: args.len, offset: args.offset })) };
-        case 'pwrite': return { written: await kernelCall('kfd_pwrite', { pid, kfd: args.kfd, data: fromBase64(args.data), offset: args.offset }) };
+        case 'read': {
+          const data = toUint8Array(await kernelCall('kfd_read', { pid, kfd: args.kfd, len: args.len }));
+          return args.binary ? data : { data: toBase64(data) };
+        }
+        case 'write': return { written: await kernelCall('kfd_write', { pid, kfd: args.kfd, data: decodeVfsWriteData(args.data) }) };
+        case 'pread': {
+          const data = toUint8Array(await kernelCall('kfd_pread', { pid, kfd: args.kfd, len: args.len, offset: args.offset }));
+          return args.binary ? data : { data: toBase64(data) };
+        }
+        case 'pwrite': return { written: await kernelCall('kfd_pwrite', { pid, kfd: args.kfd, data: decodeVfsWriteData(args.data), offset: args.offset }) };
         case 'seek': return { pos: await kernelCall('kfd_seek', { pid, kfd: args.kfd, offset: args.offset, whence: args.whence }) };
         case 'readdir': return { entries: await kernelCall('kfd_readdir', { pid, kfd: args.kfd }) };
         case 'fstat': return await kernelCall('kfd_fstat', { pid, kfd: args.kfd });
@@ -1576,7 +1610,7 @@ export async function exec(stages, options = {}) {
     void (async () => {
       await reconciling; await reconcile();
       await kernelCall('proc_set_umask', { pid, umask }).catch(() => {});
-      if (!process.ended) worker.postMessage({ ...start, module, memory, memoryBytes, startSection, argv, umask, sudo, pid, ppid, proc: token, stderr: { tty: !!terminal }, pty: terminal?.transferable, control: control?.buffer, outputCredit: outputCredit?.buffer, channel, membership: ids.buffer, shares: files?.shares.buffer, sockArena, sockNotify: sockNotify?.buffer }, transfer);
+      if (!process.ended) worker.postMessage({ ...start, module, memory, memoryBytes, startSection, argv, umask, sudo, pid, ppid, proc: token, stderr: { tty: !!terminal }, pty: terminal?.transferable, control: control?.buffer, outputCredit: outputCredit?.buffer, channel, vfsBinary: !!channel, membership: ids.buffer, shares: files?.shares.buffer, sockArena, sockNotify: sockNotify?.buffer }, transfer);
     })().catch(() => end({ code: 126 }, true));
     return process;
   };

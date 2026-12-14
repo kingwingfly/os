@@ -372,7 +372,7 @@ const ttyCall = (found, request, arg) => {
   if (!found.tty || found.kind !== 'pty' && !ttyState) throw new Errno(ERRNO.ENOTTY);
   return hostErrno(host('tty', { handle: found.handle, request, arg, readable: found.readable !== false }));
 };
-const vfsCall = (op, args = {}) => hostErrno(host('vfs', { op, ...args }));
+const vfsCall = (op, args = {}, transfer) => hostErrno(host('vfs', { op, ...args }, channel, transfer));
 const sockCall = (op, args = {}) => hostErrno(host('sock', { op, ...args }));
 
 function attachSockRings(found) {
@@ -588,6 +588,15 @@ function writeRawStatFs(outPtr, sfs) {
   v.setBigUint64(outPtr + 72, BigInt(sfs.flags ?? 0), true);
 }
 
+function isOwnedTransferableUint8Array(buf) {
+  return buf instanceof Uint8Array
+    && buf.byteOffset === 0
+    && buf.byteLength === buf.buffer.byteLength
+    && typeof ArrayBuffer === 'function'
+    && buf.buffer instanceof ArrayBuffer
+    && (!memory || buf.buffer !== memory.buffer);
+}
+
 function kfdRead(found, offset, count) {
   if (!found.read) throw new Errno(EBADF);
   if (found.isDir) throw new Errno(EISDIR);
@@ -595,25 +604,30 @@ function kfdRead(found, offset, count) {
     try { return readDevice(found.device, count); } catch { throw new Errno(EIO); }
   }
   if (count === 0) return new Uint8Array(0);
-  const out = new Uint8Array(count);
+  let out = null;
   let got = 0;
   while (got < count) {
     const want = Math.min(VFS_CHUNK, count - got);
     let reply;
     try {
       reply = offset != null
-        ? vfsCall('pread', { kfd: found.kfd, len: want, offset: (BigInt(offset) + BigInt(got)).toString() })
-        : vfsCall('read', { kfd: found.kfd, len: want });
+        ? vfsCall('pread', { kfd: found.kfd, len: want, offset: (BigInt(offset) + BigInt(got)).toString(), ...(vfsBinary ? { binary: true } : {}) })
+        : vfsCall('read', { kfd: found.kfd, len: want, ...(vfsBinary ? { binary: true } : {}) });
     } catch (error) {
       if (got > 0 && error instanceof Errno) break;
       throw error;
     }
-    const chunk = unbase64(reply.data);
-    out.set(chunk, got);
-    got += chunk.length;
+    const chunk = reply instanceof Uint8Array ? reply : unbase64(reply.data);
+    if (got === 0 && (chunk.length < want || chunk.length >= count)) {
+      return chunk.length > count ? chunk.subarray(0, count) : chunk;
+    }
+    if (!out) out = new Uint8Array(count);
+    const take = Math.min(chunk.length, count - got);
+    out.set(take < chunk.length ? chunk.subarray(0, take) : chunk, got);
+    got += take;
     if (chunk.length < want) break;
   }
-  return out.subarray(0, got);
+  return out ? out.subarray(0, got) : new Uint8Array(0);
 }
 
 function kfdWrite(found, offset, data) {
@@ -622,22 +636,37 @@ function kfdWrite(found, offset, data) {
     if (found.device === 'full') throw new Errno(ERRNO.ENOSPC);
     return data.length;
   }
-  if (!data.length) return 0;
+  const totalLen = data.length;
+  if (!totalLen) return 0;
   let sent = 0;
-  while (sent < data.length) {
-    const chunk = data.subarray(sent, sent + VFS_CHUNK);
+  while (sent < totalLen) {
+    const end = Math.min(totalLen, sent + VFS_CHUNK);
+    const chunkLen = end - sent;
+    let payload;
+    let transfer;
+    if (vfsBinary) {
+      if (sent === 0 && end === totalLen && isOwnedTransferableUint8Array(data)) {
+        payload = data;
+        transfer = [data.buffer];
+      } else {
+        payload = data.slice(sent, end);
+        transfer = [payload.buffer];
+      }
+    } else {
+      payload = base64(data.subarray(sent, end));
+    }
     let reply;
     try {
       reply = offset != null
-        ? vfsCall('pwrite', { kfd: found.kfd, data: base64(chunk), offset: (BigInt(offset) + BigInt(sent)).toString() })
-        : vfsCall('write', { kfd: found.kfd, data: base64(chunk) });
+        ? vfsCall('pwrite', { kfd: found.kfd, data: payload, offset: (BigInt(offset) + BigInt(sent)).toString() }, transfer)
+        : vfsCall('write', { kfd: found.kfd, data: payload }, transfer);
     } catch (error) {
       if (sent > 0 && error instanceof Errno) return sent;
       throw error;
     }
     if (!reply.written) break;
     sent += reply.written;
-    if (reply.written < chunk.length) break;
+    if (reply.written < chunkLen) break;
   }
   return sent;
 }
@@ -1705,8 +1734,8 @@ const wasi = {
             pause(true);
             const seen = sockNotify ? Atomics.load(sockNotify, 0) : 0;
             try {
-              const reply = vfsCall('read', { kfd: found.kfd, len: want });
-              const data = unbase64(reply.data);
+              const reply = vfsCall('read', { kfd: found.kfd, len: want, ...(vfsBinary ? { binary: true } : {}) });
+              const data = reply instanceof Uint8Array ? reply : unbase64(reply.data);
               const mem = bytes();
               let off = 0;
               for (const [ptr, len] of vectors) {
@@ -1895,7 +1924,7 @@ const wasi = {
             try {
               // Always invoke VFS write directly (even for 0-byte writes) so unbound fds return
               // EBADF and bound fds return EINVAL on empty packets instead of short-circuiting to 0.
-              const reply = vfsCall('write', { kfd: found.kfd, data: base64(data) });
+              const reply = vfsCall('write', { kfd: found.kfd, data: vfsBinary ? data : base64(data) });
               total = reply.written ?? data.length;
               return;
             } catch (err) {
@@ -2386,20 +2415,34 @@ function pause(interruptible = false) {
 
 const preopen = fd => !!fds.get(fd)?.preopen;
 let channel = null;
+let vfsBinary = false;
 let seatChannel = null;
 const replyChannel = buffer => ({ state: new Int32Array(buffer, 0, 2), data: new Uint8Array(buffer, 8) });
 
-function host(type, args, response = channel) {
+export function decodeChannelReply(response) {
+  const tag = Atomics.load(response.state, 0);
+  const len = Atomics.load(response.state, 1);
+  if (tag === 2) return response.data.slice(0, len);
+  return JSON.parse(decoder.decode(response.data.slice(0, len)));
+}
+
+function host(type, args, response = channel, transfer) {
   if (!channel) throw new Errno(ENOSYS);
   flush();
   Atomics.store(response.state, 0, 0);
-  postMessage({ host: { type, args, replyBuffer: response === channel ? undefined : response.state.buffer } });
+  const message = { host: { type, args, replyBuffer: response === channel ? undefined : response.state.buffer } };
+  if (transfer?.length) {
+    try { postMessage(message, transfer); }
+    catch { postMessage(message); }
+  } else {
+    postMessage(message);
+  }
   inHost = true;
   try {
     while (Atomics.load(response.state, 0) === 0) {
       if (Atomics.wait(response.state, 0, 0, 200) === 'timed-out') pause();
     }
-    return JSON.parse(decoder.decode(response.data.slice(0, Atomics.load(response.state, 1))));
+    return decodeChannelReply(response);
   } finally { inHost = false; }
 }
 const hostErrno = reply => { if (reply?.errno) throw new Errno(ERRNO[reply.errno] ?? EIO); return reply; };
@@ -4116,6 +4159,7 @@ async function start(data) {
   outputCredit = data.outputCredit ? new Int32Array(data.outputCredit) : null;
   control = data.control ? new Int32Array(data.control) : null;
   channel = data.channel ? replyChannel(data.channel) : null;
+  vfsBinary = Boolean(data.vfsBinary && channel);
   sockArena = data.sockArena ?? null;
   sockNotify = data.sockNotify ? new Int32Array(data.sockNotify) : null;
   const { stdin = {}, stdout = {}, stderr = {} } = data;
