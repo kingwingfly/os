@@ -11,6 +11,7 @@
   let noticeTimer = null;
   let lastNoticeText = '';
   let lastErrorText = '';
+  let lastFeedbackSeq = -1;
   let selectedOrgSlug = null;
   let selectedNsSlug = null;
   let selectedSrSlug = null;
@@ -555,11 +556,15 @@
       pane.hidden = pane.dataset.view !== section;
     }
 
+    const nextFeedbackSeq = Number.isFinite(Number(state.feedback_seq)) ? Number(state.feedback_seq) : -1;
+    const feedbackFresh = nextFeedbackSeq !== lastFeedbackSeq;
+    lastFeedbackSeq = nextFeedbackSeq;
+
     const errToast = root.querySelector('[data-error-toast]');
     const errEl = root.querySelector('[data-error]');
     const nextErr = state.error ? String(state.error) : '';
     if (nextErr) {
-      if (nextErr !== lastErrorText) {
+      if (nextErr !== lastErrorText || feedbackFresh) {
         lastErrorText = nextErr;
         errEl.textContent = nextErr;
         if (errToast) errToast.hidden = false;
@@ -574,13 +579,14 @@
     const noticeEl = root.querySelector('[data-notice]');
     const nextNotice = state.notice ? String(state.notice) : '';
     if (nextNotice) {
-      if (nextNotice !== lastNoticeText) {
+      if (nextNotice !== lastNoticeText || feedbackFresh) {
         lastNoticeText = nextNotice;
         noticeEl.textContent = nextNotice;
         if (noticeToast) noticeToast.hidden = false;
         if (noticeTimer) clearTimeout(noticeTimer);
         noticeTimer = setTimeout(() => {
           if (noticeToast) noticeToast.hidden = true;
+          lastNoticeText = '';
         }, 4200);
       }
     } else {
@@ -4164,6 +4170,32 @@
         }
 
         const mp = `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
+        const mountedMode = state?.mounted_sysroots && typeof state.mounted_sysroots === 'object'
+          ? state.mounted_sysroots[mp] || null
+          : null;
+        if (mountedMode) {
+          const mountedChip = el('span', 'chip chip-ok', `Mounted (${mountedMode})`);
+          mountedChip.tabIndex = 0;
+          setTooltip(mountedChip, `Currently mounted at ${mp}`);
+          metaChips.append(mountedChip);
+        }
+        const activeScope = state?.cloud?.scope || {};
+        if (sr.backing === 'cowfs' && !activeScope.volumes) {
+          const warnChip = el('span', 'chip chip-warn', 'Volumes scope off');
+          warnChip.tabIndex = 0;
+          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Volumes" checked to attach or bootstrap os-cowfs claims.');
+          metaChips.append(warnChip);
+        } else if (sr.backing === 'cloudfs' && !activeScope.cloud_fs) {
+          const warnChip = el('span', 'chip chip-warn', 'Cloud FS scope off');
+          warnChip.tabIndex = 0;
+          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Cloud filesystem (/mnt/cloud)" checked to attach or bootstrap cloudfs claims.');
+          metaChips.append(warnChip);
+        } else if (isSysrootForcedRo(sr, activeScope)) {
+          const roChip = el('span', 'chip chip-warn', 'Session read-only');
+          roChip.tabIndex = 0;
+          setTooltip(roChip, 'This Cloud session is pinned read-only for this claim. Sign out and sign back in with write access to modify or delete it.');
+          metaChips.append(roChip);
+        }
         const detailLines = [`ID: ${sr.id}`];
         if (sr.volume_id) detailLines.push(`Volume: ${sr.volume_id}`);
         if (sr.catalog_id) detailLines.push(`Catalog: ${sr.catalog_id}`);
@@ -4194,6 +4226,7 @@
 
     const canWrite = !membership || membership.role !== 'viewer';
     const attachBtn = root.querySelector('[data-sr-attach]');
+    const unmountBtn = root.querySelector('[data-sr-unmount]');
     const forkToggleBtn = root.querySelector('[data-sr-toggle-fork]');
     const deleteBtn = root.querySelector('[data-sr-delete]');
     const bootstrapBtn = root.querySelector('[data-sr-bootstrap]');
@@ -4203,8 +4236,18 @@
     const selectedIsOci = sel?.sr?.backing === 'oci';
     const selectedForcedRo = isSysrootForcedRo(sel?.sr, state?.cloud?.scope);
     const selectedCloudfsMissingGen = sel?.sr?.backing === 'cloudfs' && !(Number(sel.sr.claim_generation) >= 1);
+    const selectedMountpoint = sel?.sr
+      ? `/mnt/sysroots/${sel.sr.org_slug}/${sel.sr.namespace_slug}/${sel.sr.slug}`
+      : null;
+    const selectedMountedMode = selectedMountpoint && state?.mounted_sysroots && typeof state.mounted_sysroots === 'object'
+      ? state.mounted_sysroots[selectedMountpoint] || null
+      : null;
     if (attachBtn) {
       attachBtn.disabled = busy || !sel?.sr || selectedCloudfsMissingGen;
+    }
+    if (unmountBtn) {
+      unmountBtn.hidden = !selectedMountedMode;
+      unmountBtn.disabled = busy || !selectedMountedMode;
     }
     if (forkToggleBtn) {
       forkToggleBtn.hidden = !sel?.sr || !canWrite || (sel.sr.backing !== 'cowfs' && sel.sr.backing !== 'oci');
@@ -4327,9 +4370,11 @@
       if (which === 'error') {
         const el = root.querySelector('[data-error-toast]');
         if (el) el.hidden = true;
+        lastErrorText = '';
       } else if (which === 'notice') {
         const el = root.querySelector('[data-notice-toast]');
         if (el) el.hidden = true;
+        lastNoticeText = '';
         if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
       }
       return;
@@ -4483,6 +4528,17 @@
       });
       return;
     }
+    if (e.target.closest('[data-sr-unmount]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
+      if (!sel?.sr) return;
+      send({
+        t: 'unmount_sysroot',
+        org_slug: sel.sr.org_slug,
+        namespace_slug: sel.sr.namespace_slug,
+        slug: sel.sr.slug,
+      });
+      return;
+    }
     if (e.target.closest('[data-sr-bootstrap]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
@@ -4509,7 +4565,7 @@
       return;
     }
     if (e.target.closest('[data-sr-add-boot]') && state?.cloud?.context) {
-      const sel = getSelectedSysrootRecord(state.cloud.context);
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
       const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
       send({

@@ -556,8 +556,13 @@ self.cloudFactoryResetVolume = async reqJson => {
 };
 
 self.remoteVolumeFetch = async (method, path, headers, bytes) => {
+  const useKeepalive = method === 'POST'
+    && path === '/api/volumes/rpc'
+    && bytes instanceof Uint8Array
+    && bytes.byteLength <= 16_384;
   const response = await fetch(path, {
     method, headers, credentials: 'same-origin', redirect: 'error',
+    ...(useKeepalive ? { keepalive: true } : {}),
     body: method === 'POST' || method === 'PUT' ? bytes : undefined,
   });
   const length = response.headers.get('Content-Length');
@@ -1605,6 +1610,10 @@ let cloudEspEpoch = 0;
 let kernelCloudSignInSeq = 0;
 let lastKernelCloudSignInUid = null;
 let lastKernelCloudSignInScope = null;
+// Track whether the latest kernel Cloud sign-in was an automatic/narrow Stage 0 boot or
+// Cloud-ESP probe scope so falling back to a purely local OS boot never traps the user
+// in a locked-down read-only Stage 0 Cloud session.
+let stage0TransientBootSignInSeq = 0;
 function getCachedCloudEspEntries() {
   const out = [];
   for (const rec of stage0CloudEsps.values()) {
@@ -2022,6 +2031,7 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
     }
     try {
       kernelCloudSignInSeq += 1;
+      stage0TransientBootSignInSeq = kernelCloudSignInSeq;
       lastKernelCloudSignInUid = nextUid;
       lastKernelCloudSignInScope = scope;
       await kernel.cloud_sign_in(
@@ -2770,6 +2780,27 @@ function boot(bootOverride = null) {
                 replacedRoot ? null : effectiveOverride,
                 { cloudEspVolumeId },
               );
+          // If the user fell back from a failed Cloud boot/ESP attempt to a purely local OS
+          // entry, sign out any leftover narrow Stage 0 transient Cloud scope so the booted
+          // local desktop is not trapped in a read-only (`volumes_ro`/`sysroot_ro`) session.
+          if (
+            !overrideFailure
+            && !target.backing
+            && !cloudEspVolumeId
+            && stage0TransientBootSignInSeq !== 0
+            && stage0TransientBootSignInSeq === kernelCloudSignInSeq
+          ) {
+            stage0TransientBootSignInSeq = 0;
+            clearKernelVolumeKeyMaterial();
+            clearStage0CloudEsps();
+            try {
+              if (typeof kernel?.cloud_sign_out === 'function') {
+                await kernel.cloud_sign_out();
+              } else if (typeof kernel?.cloud_revoke_tokens_only === 'function') {
+                await kernel.cloud_revoke_tokens_only();
+              }
+            } catch {}
+          }
           const rawEspRoot = typeof effectiveOverride.cloudEspExpectedPublicRoot === 'string'
             ? effectiveOverride.cloudEspExpectedPublicRoot.trim().toLowerCase()
             : (cachedCloudEsp?.expectedPublicRoot ?? null);
@@ -8564,6 +8595,7 @@ async function handle(port, message) {
         clearStage0CloudEsps();
         const stage0Uid = Number(a.cloudUid ?? 0);
         kernelCloudSignInSeq += 1;
+        stage0TransientBootSignInSeq = kernelCloudSignInSeq;
         lastKernelCloudSignInUid = stage0Uid;
         lastKernelCloudSignInScope = scope;
         value = JSON.parse(await kernel.cloud_sign_in(
@@ -8716,7 +8748,13 @@ async function handle(port, message) {
               await rollbackStaleEspSignIn();
               throw Object.assign(new Error('Cloud session or ESP state changed while inspecting Cloud /boot ESP.'), { errno: 'ESTALE' });
             }
+            // Roll back any transient read-only sign-in performed solely for this failed probe
+            // so the kernel is not left trapped in a read-only Cloud session on local fallback.
+            await rollbackStaleEspSignIn();
             throw err;
+          }
+          if (didTransientSignIn && mySignInSeq !== 0) {
+            stage0TransientBootSignInSeq = mySignInSeq;
           }
           if (espFenceStale()) {
             await rollbackStaleEspSignIn();

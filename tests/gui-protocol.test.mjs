@@ -3868,3 +3868,38 @@ self.__r6Test = {
   assert.equal(stage0Events[0]?.failure?.errno, 'EINVAL');
   assert.equal(signInCalls.length, 0);
 });
+
+test('Settings sysroot feedback, unmount action, and Stage 0 RO scope rollback contracts', async () => {
+  const settingsHtml = await readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8');
+  const settingsJs = await readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8');
+  const clientJs = await readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8');
+
+  // 1. Settings exposes Unmount button, tracks mounted_sysroots + feedback_seq, resets toast dedup on dismiss,
+  //    warns when Volumes/Cloud FS scope is off, and uses effectiveCloudContext for Set as Boot Default.
+  assert.match(settingsHtml, /data-sr-unmount/);
+  assert.match(settingsJs, /lastFeedbackSeq/);
+  assert.match(settingsJs, /state\.feedback_seq/);
+  assert.match(settingsJs, /mounted_sysroots/);
+  assert.match(settingsJs, /Volumes scope off/);
+  assert.match(settingsJs, /Cloud FS scope off/);
+  assert.match(settingsJs, /Session read-only/);
+  assert.match(settingsJs, /t:\s*'unmount_sysroot'/);
+  assert.match(
+    settingsJs,
+    /\[data-sr-add-boot\][\s\S]{0,160}getSelectedSysrootRecord\(effectiveCloudContext\(state\.cloud\)\)/,
+  );
+  assert.match(
+    settingsJs,
+    /which === 'error'[\s\S]{0,140}lastErrorText = ''/,
+  );
+
+  // 2. client.js uses keepalive for small /api/volumes/rpc control calls (e.g. DetachRw on pagehide),
+  //    rolls back transient RO sign-in on failed stage0_inspect_cloud_esp, and clears transient Stage 0
+  //    narrow scope on purely local boot fallback.
+  assert.match(clientJs, /path === '\/api\/volumes\/rpc'[\s\S]{0,260}keepalive:\s*true/);
+  assert.match(clientJs, /stage0TransientBootSignInSeq/);
+  assert.match(
+    clientJs,
+    /stage0_inspect_cloud_esp\([\s\S]{0,700}await rollbackStaleEspSignIn\(\);\s*throw err;/,
+  );
+});
