@@ -622,7 +622,10 @@
 
     const signinForm = root.querySelector('[data-signin-form]');
     const connectedBox = root.querySelector('[data-connected-box]');
-    if (signinForm) signinForm.hidden = signedIn;
+    if (signinForm) {
+      signinForm.hidden = signedIn;
+      signinForm.dataset.authMode = isRegisterTab ? 'register' : 'signin';
+    }
     if (connectedBox) connectedBox.hidden = !signedIn;
 
     for (const tabBtn of root.querySelectorAll('[data-cloud-tab]')) {

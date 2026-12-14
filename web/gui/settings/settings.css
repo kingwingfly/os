@@ -441,6 +441,11 @@ code {
   margin-bottom: 12px;
 }
 
+[data-signin-form][data-auth-mode="register"] .cloud-auth-user-field,
+.cloud-auth-fields:has([data-register-confirm-wrap]:not([hidden])) > .cloud-auth-user-field {
+  grid-column: 1 / -1;
+}
+
 .field-grid label,
 .field-stack {
   display: flex;
