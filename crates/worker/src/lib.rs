@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod cloud_data;
 mod cloudfs;
+mod cloudfs_claims;
 mod cluster_do;
 mod cluster_gateway;
 mod commands;
@@ -9,6 +10,7 @@ pub use cluster_do::ClusterState;
 mod compiler;
 mod creds;
 mod db;
+mod dek_requests;
 mod dev;
 mod executor;
 mod fds;
@@ -71,26 +73,60 @@ fn strip_internal_headers(req: Request) -> Result<Request> {
     Ok(cleaned.into())
 }
 
-/// Ask the primary `AUTHORITY("filesystem")` DO to authorize a request targeting a
-/// `cloudfs` sysroot DO (`X-OS-Sysroot`). Returns `(AuthorizedSysroot, raw_json)` on success,
-/// or an error HTTP `Response` to return immediately to the caller.
+/// Ask the primary `AUTHORITY("filesystem")` DO to authorize a request targeting a named
+/// `cloudfs` sysroot DO (`X-OS-Sysroot`) and verify exact monotonic `X-OS-Sysroot-Generation`
+/// parity. Returns `(AuthorizedSysroot, raw_json, claim_generation)` on success, or an error
+/// HTTP `Response` (including `409 stale_claim_generation`) to return immediately to the caller.
 pub(crate) async fn authorize_sysroot_edge(
     env: &Env,
     req: &Request,
     sysroot_id: &str,
+    expected_generation: u64,
     credential: Option<&str>,
-) -> Result<std::result::Result<(tenancy::AuthorizedSysroot, String), Response>> {
-    let headers = Headers::new();
-    if let Some(cookie) = req.headers().get("Cookie")? {
-        headers.set("Cookie", &cookie)?;
+) -> Result<std::result::Result<(tenancy::AuthorizedSysroot, String, u64), Response>> {
+    let cookie = req.headers().get("Cookie")?;
+    let instance = req.headers().get("X-OS-Instance")?;
+    authorize_sysroot_edge_parts(
+        env,
+        cookie.as_deref(),
+        instance.as_deref(),
+        sysroot_id,
+        expected_generation,
+        credential,
+    )
+    .await
+}
+
+pub(crate) async fn authorize_sysroot_edge_parts(
+    env: &Env,
+    cookie: Option<&str>,
+    instance: Option<&str>,
+    sysroot_id: &str,
+    expected_generation: u64,
+    credential: Option<&str>,
+) -> Result<std::result::Result<(tenancy::AuthorizedSysroot, String, u64), Response>> {
+    if let Err(err) = cloudfs_claims::validate_explicit_sysroot(Some(sysroot_id)) {
+        return Ok(Err(cloudfs_claims::header_error_response(err)?));
     }
-    if let Some(instance) = req.headers().get("X-OS-Instance")? {
-        headers.set("X-OS-Instance", &instance)?;
+    if expected_generation == 0 || expected_generation > i64::MAX as u64 {
+        return Ok(Err(cloudfs_claims::header_error_response((
+            400,
+            "EINVAL",
+            "invalid_sysroot_generation_header",
+        ))?));
+    }
+    let headers = Headers::new();
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
+    }
+    if let Some(instance) = instance {
+        headers.set("X-OS-Instance", instance)?;
     }
     headers.set("Content-Type", "application/json")?;
     let body = serde_json::json!({
         "sysroot_id": sysroot_id,
         "credential": credential,
+        "expected_generation": expected_generation,
     })
     .to_string();
     let mut init = RequestInit::new();
@@ -107,29 +143,152 @@ pub(crate) async fn authorize_sysroot_edge(
     if resp.status_code() != 200 {
         return Ok(Err(resp));
     }
+    let verified_gen = match cloudfs_claims::parse_generation_header(
+        resp.headers()
+            .get(cloudfs_claims::HDR_INTERNAL_CLAIM_GEN)?
+            .as_deref(),
+    ) {
+        Ok(g) if g == expected_generation => g,
+        _ => {
+            return Ok(Err(Response::from_json(&serde_json::json!({
+                "errno": "ESTALE",
+                "error": "stale_claim_generation",
+                "expected": serde_json::Value::Null,
+                "received": expected_generation,
+            }))?
+            .with_status(409)));
+        }
+    };
     let raw = resp.text().await?;
     let auth: tenancy::AuthorizedSysroot = serde_json::from_str(&raw)
         .map_err(|e| Error::RustError(format!("invalid authorize-sysroot response: {e}")))?;
     if auth.sysroot_id != sysroot_id
+        || auth.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
         || auth.do_name != os_cloud_iam::tenancy::cloudfs_do_name(sysroot_id)
     {
         return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
     }
-    Ok(Ok((auth, raw)))
+    Ok(Ok((auth, raw, verified_gen)))
 }
 
-/// The default mount follows the same authorization path as named sysroots.
-fn canonical_sysroot(value: Option<&str>) -> &str {
-    value
-        .filter(|s| !s.is_empty())
-        .unwrap_or(abi::sysroot::DEFAULT_SYSROOT_ID)
+/// Ask primary `AUTHORITY("filesystem")` to re-validate live org/sysroot IAM and exact
+/// monotonic + hex generation for an active secondary `JobRunner` task (R4 H1).
+/// Returns the monotonically merged `AuthorizedSysroot` (`read_only` may only tighten).
+pub(crate) async fn authorize_sysroot_job_edge(
+    env: &Env,
+    ext: &tenancy::AuthorizedSysroot,
+    expected_generation: u64,
+    prior_read_only: bool,
+) -> Result<std::result::Result<tenancy::AuthorizedSysroot, Response>> {
+    if let Err(err) = cloudfs_claims::validate_explicit_sysroot(Some(&ext.sysroot_id)) {
+        return Ok(Err(cloudfs_claims::header_error_response(err)?));
+    }
+    if expected_generation == 0 || expected_generation > i64::MAX as u64 {
+        return Ok(Err(cloudfs_claims::header_error_response((
+            400,
+            "EINVAL",
+            "invalid_sysroot_generation_header",
+        ))?));
+    }
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let expected_sa_uid = ext.sa_principal.as_ref().map(|_| ext.uid);
+    let body = serde_json::json!({
+        "sysroot_id": ext.sysroot_id,
+        "expected_generation": expected_generation,
+        "expected_hex_gen": ext.generation,
+        "cloud_uid": ext.cloud_uid,
+        "sa_principal": ext.sa_principal,
+        "expected_sa_uid": expected_sa_uid,
+        "ns": ext.ns,
+        "read_only": ext.read_only || prior_read_only,
+    })
+    .to_string();
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body)));
+    let sub =
+        Request::new_with_init("https://authority/internal/cloud/authorize-sysroot-job", &init)?;
+    let mut resp = env
+        .durable_object("AUTHORITY")?
+        .id_from_name("filesystem")?
+        .get_stub()?
+        .fetch_with_request(sub)
+        .await?;
+    if resp.status_code() != 200 {
+        return Ok(Err(resp));
+    }
+    let verified_gen = match cloudfs_claims::parse_generation_header(
+        resp.headers()
+            .get(cloudfs_claims::HDR_INTERNAL_CLAIM_GEN)?
+            .as_deref(),
+    ) {
+        Ok(g) if g == expected_generation => g,
+        _ => {
+            return Ok(Err(api::errno_reply(&abi::Errno::ESTALE.into()).response()?));
+        }
+    };
+    #[derive(serde::Deserialize)]
+    struct JobAuthReply {
+        read_only: bool,
+        claim_generation: u64,
+        generation: String,
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+        root_squashed: bool,
+    }
+    let raw_reply = resp.text().await?;
+    let Ok(reply) = serde_json::from_str::<JobAuthReply>(&raw_reply) else {
+        return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
+    };
+    if reply.generation != ext.generation || reply.claim_generation != verified_gen {
+        return Ok(Err(api::errno_reply(&abi::Errno::ESTALE.into()).response()?));
+    }
+    if expected_sa_uid.is_some_and(|exp| reply.uid != exp) {
+        return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
+    }
+    let mut merged = ext.clone();
+    merged.read_only = ext.read_only || prior_read_only || reply.read_only;
+    merged.uid = reply.uid;
+    merged.gid = reply.gid;
+    merged.groups = reply.groups;
+    merged.root_squashed = reply.root_squashed;
+    merged.credential = None;
+    Ok(Ok(merged))
 }
-pub(crate) fn requested_sysroot(req: &Request) -> Result<String> {
-    Ok(canonical_sysroot(req.headers().get("X-OS-Sysroot")?.as_deref()).to_owned())
+
+/// Require an explicit, non-default `X-OS-Sysroot` header (`400` if missing, `403` if retired
+/// `sr:default:default:default`).
+pub(crate) fn requested_sysroot(req: &Request) -> Result<std::result::Result<String, Response>> {
+    let raw = req.headers().get("X-OS-Sysroot")?;
+    match cloudfs_claims::validate_explicit_sysroot(raw.as_deref()) {
+        Ok(id) => Ok(Ok(id.to_owned())),
+        Err(err) => Ok(Err(cloudfs_claims::header_error_response(err)?)),
+    }
+}
+
+/// Require a valid positive base-10 `X-OS-Sysroot-Generation` header (`400` if missing/invalid).
+pub(crate) fn requested_sysroot_generation(
+    req: &Request,
+) -> Result<std::result::Result<u64, Response>> {
+    let raw = req.headers().get(cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    match cloudfs_claims::parse_generation_header(raw.as_deref()) {
+        Ok(g) => Ok(Ok(g)),
+        Err(err) => Ok(Err(cloudfs_claims::header_error_response(err)?)),
+    }
 }
 
 async fn route_cloudfs(mut req: Request, env: &Env) -> Result<Response> {
-    let sysroot_id = requested_sysroot(&req)?;
+    let sysroot_id = match requested_sysroot(&req)? {
+        Ok(id) => id,
+        Err(resp) => return Ok(resp),
+    };
+    let expected_generation = match requested_sysroot_generation(&req)? {
+        Ok(g) => g,
+        Err(resp) => return Ok(resp),
+    };
     if req
         .headers()
         .get("Content-Length")?
@@ -157,10 +316,11 @@ async fn route_cloudfs(mut req: Request, env: &Env) -> Result<Response> {
     let cred = body_val
         .get("credential")
         .and_then(serde_json::Value::as_str);
-    let (auth, raw_auth) = match authorize_sysroot_edge(env, &req, &sysroot_id, cred).await? {
-        Ok(ok) => ok,
-        Err(resp) => return Ok(resp),
-    };
+    let (auth, raw_auth, claim_gen) =
+        match authorize_sysroot_edge(env, &req, &sysroot_id, expected_generation, cred).await? {
+            Ok(ok) => ok,
+            Err(resp) => return Ok(resp),
+        };
     let headers = Headers::new();
     headers.set("Content-Type", "application/json")?;
     headers.set("Content-Length", &body_text.len().to_string())?;
@@ -173,6 +333,10 @@ async fn route_cloudfs(mut req: Request, env: &Env) -> Result<Response> {
     headers.set(tenancy::HDR_INTERNAL_SYSROOT, &auth.sysroot_id)?;
     headers.set(tenancy::HDR_INTERNAL_CALLER, &raw_auth)?;
     headers.set(
+        cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+        &claim_gen.to_string(),
+    )?;
+    headers.set(
         tenancy::HDR_INTERNAL_RO,
         if auth.read_only { "1" } else { "0" },
     )?;
@@ -181,6 +345,118 @@ async fn route_cloudfs(mut req: Request, env: &Env) -> Result<Response> {
         .with_headers(headers)
         .with_body(Some(wasm_bindgen::JsValue::from_str(&body_text)));
     let fwd = Request::new_with_init("https://authority/api/fs", &init)?;
+    env.durable_object("AUTHORITY")?
+        .id_from_name(&auth.do_name)?
+        .get_stub()?
+        .fetch_with_request(fwd)
+        .await
+}
+
+/// Route `POST /api/sys`:
+/// - Neither `X-OS-Sysroot` nor `X-OS-Sysroot-Generation` -> primary `AUTHORITY("filesystem")`.
+/// - Partial, blank, or malformed claim headers -> HTTP `400` (never fall through to primary).
+/// - Retired `DEFAULT_SYSROOT_ID` (`sr:default:default:default`) -> HTTP `403`.
+/// - Valid `(sysroot_id, expected_generation)` pair -> authorize at primary via
+///   [`authorize_sysroot_edge`] (returning `409 stale_claim_generation` on mismatch) and forward
+///   to `AUTHORITY(auth.do_name)` with verified `X-OS-Internal-*` caller headers so named claims
+///   NEVER execute against primary `AUTHORITY("filesystem")`.
+async fn route_sys(mut req: Request, env: &Env) -> Result<Response> {
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    let Some((sysroot_id, expected_generation)) =
+        (match files::classify_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+            Ok(claim) => claim,
+            Err(err) => return cloudfs_claims::header_error_response(err),
+        })
+    else {
+        return env
+            .durable_object("AUTHORITY")?
+            .id_from_name("filesystem")?
+            .get_stub()?
+            .fetch_with_request(req)
+            .await;
+    };
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|len| len > abi::BATCH_BYTES)
+    {
+        return api::errno_reply(&abi::Errno::E2BIG.into()).response();
+    }
+    use futures_util::StreamExt;
+    let mut body = Vec::new();
+    let mut stream = req.stream()?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > abi::BATCH_BYTES as usize - body.len() {
+            return api::errno_reply(&abi::Errno::E2BIG.into()).response();
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(body_text) = String::from_utf8(body) else {
+        return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+    };
+    let Ok(body_val) = serde_json::from_str::<serde_json::Value>(&body_text) else {
+        return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+    };
+    let header_token = req
+        .headers()
+        .get("X-Process-Token")?
+        .filter(|t| !t.is_empty());
+    let batch_token = body_val
+        .get("proc")
+        .or_else(|| body_val.get("process"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    if let (Some(a), Some(b)) = (&header_token, &batch_token)
+        && a != b
+    {
+        return api::errno_reply(&abi::Error::because(
+            abi::Errno::EPERM,
+            "not this process's token",
+        ))
+        .response();
+    }
+    let cred = batch_token.as_deref().or(header_token.as_deref());
+    let (auth, raw_auth, claim_gen) =
+        match authorize_sysroot_edge(env, &req, &sysroot_id, expected_generation, cred).await? {
+            Ok(ok) => ok,
+            Err(resp) => return Ok(resp),
+        };
+    let headers = Headers::new();
+    for (name, value) in req.headers().entries() {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("x-os-internal-") || lower == "content-length" {
+            continue;
+        }
+        headers.append(&name, &value)?;
+    }
+    headers.set("Content-Type", "application/json")?;
+    headers.set("Content-Length", &body_text.len().to_string())?;
+    headers.set(tenancy::HDR_INTERNAL_SYSROOT, &auth.sysroot_id)?;
+    headers.set(tenancy::HDR_INTERNAL_CALLER, &raw_auth)?;
+    headers.set(
+        cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+        &claim_gen.to_string(),
+    )?;
+    headers.set(
+        tenancy::HDR_INTERNAL_RO,
+        if auth.read_only { "1" } else { "0" },
+    )?;
+    let url = req.url()?;
+    let target_url = match url.query() {
+        Some(q) if !q.is_empty() => format!("https://authority/api/sys?{q}"),
+        _ => "https://authority/api/sys".to_owned(),
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body_text)));
+    let fwd = Request::new_with_init(&target_url, &init)?;
     env.durable_object("AUTHORITY")?
         .id_from_name(&auth.do_name)?
         .get_stub()?
@@ -239,6 +515,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     if (cookieless_token
         && (path.starts_with("/api/volumes/")
             || (path == "/api/file" && matches!(req.method(), Method::Get | Method::Head))
+            || (path == "/api/srv" && req.method() == Method::Get)
             || path == "/api/cloud"
             || path.starts_with("/api/cloud/")
             || path == "/api/ws"
@@ -254,6 +531,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         let resp = match (req.method(), path.as_str()) {
             (_, p) if p.starts_with("/api/volumes/") => pack_gateway::gateway(req, &env).await?,
             (Method::Get | Method::Head, "/api/file") => files::read(req, &env).await?,
+            (Method::Get, "/api/srv") => files::srv_read(req, &env).await?,
             (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await?,
             (Method::Post, "/api/fs") => route_cloudfs(req, &env).await?,
             _ => {
@@ -333,6 +611,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 pack_gateway::gateway(req, &env).await
             }
             (Method::Get | Method::Head, "/api/file") => files::read(req, &env).await,
+            (Method::Get, "/api/srv") => files::srv_read(req, &env).await,
             (Method::Post, "/api/fs/data") => cloud_data::gateway(req, &env).await,
             (Method::Post, "/api/fs") => route_cloudfs(req, &env).await,
             (Method::Put, "/api/pwrite") => files::pwrite(req, &env).await,
@@ -344,6 +623,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 }))?
                 .with_status(403))
             }
+            (Method::Post, "/api/sys") => route_sys(req, &env).await,
             _ => {
                 env.durable_object("AUTHORITY")?
                     .id_from_name("filesystem")?

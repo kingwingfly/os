@@ -19,6 +19,90 @@ pub fn error_response(message: &str, status: u16) -> Result<Response> {
     Ok(Response::from_json(&json!({"error":message}))?.with_status(status))
 }
 
+#[derive(Clone)]
+struct SecondaryReadAuth {
+    do_name: String,
+    sysroot_id: String,
+    claim_generation: u64,
+    auth_raw: String,
+    read_only: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn secondary_authority_call(
+    env: &Env,
+    sec: &SecondaryReadAuth,
+    cookie: Option<&str>,
+    proc: Option<&str>,
+    instance: Option<&str>,
+    release: Option<&str>,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Value>,
+) -> Result<Response> {
+    let headers = Headers::new();
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
+    }
+    if let Some(proc) = proc {
+        headers.set("X-Process-Token", proc)?;
+    }
+    if let Some(instance) = instance {
+        headers.set("X-OS-Instance", instance)?;
+    }
+    if let Some(release) = release {
+        headers.set("X-OS-Release", release)?;
+    }
+    headers.set("X-OS-Sysroot", &sec.sysroot_id)?;
+    headers.set(crate::tenancy::HDR_INTERNAL_SYSROOT, &sec.sysroot_id)?;
+    headers.set(
+        crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+        &sec.claim_generation.to_string(),
+    )?;
+    headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &sec.auth_raw)?;
+    headers.set(
+        crate::tenancy::HDR_INTERNAL_RO,
+        if sec.read_only { "1" } else { "0" },
+    )?;
+    let mut init = RequestInit::new();
+    init.with_method(method);
+    if let Some(body) = body {
+        headers.set("Content-Type", "application/json")?;
+        init.with_body(Some(JsValue::from_str(&body.to_string())));
+    }
+    init.with_headers(headers);
+    let url = format!("https://authority{path_and_query}");
+    env.durable_object("AUTHORITY")?
+        .id_from_name(&sec.do_name)?
+        .get_stub()?
+        .fetch_with_request(Request::new_with_init(&url, &init)?)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn secondary_read_grant(
+    env: &Env,
+    sec: &SecondaryReadAuth,
+    cookie: Option<&str>,
+    proc: Option<&str>,
+    instance: Option<&str>,
+    release: Option<&str>,
+    path_and_query: &str,
+) -> Result<Response> {
+    secondary_authority_call(
+        env,
+        sec,
+        cookie,
+        proc,
+        instance,
+        release,
+        Method::Get,
+        path_and_query,
+        None,
+    )
+    .await
+}
+
 /// Ask the authority, as the client whose session cookie is `cookie`, for the process whose
 /// token is `proc`, if a process's request it is.
 #[allow(clippy::too_many_arguments)]
@@ -116,6 +200,8 @@ struct Grant {
     chunks: Vec<(u64, String)>,
     #[serde(default)]
     extents: Vec<crate::cloud_data::Extent>,
+    #[serde(default)]
+    digest_pending: bool,
 }
 
 thread_local! {
@@ -256,6 +342,127 @@ fn byte_device(req: &Request, name: &str) -> Result<Response> {
     Ok(response.with_status(206).with_headers(headers))
 }
 
+pub(crate) type ClaimHeaderErr = (u16, &'static str, &'static str);
+
+/// Validate optional `X-OS-Sysroot` / `X-OS-Sysroot-Generation` header pair on pathname reads.
+/// Returns `Ok(None)` strictly when neither header is present; rejects any partial, blank,
+/// malformed (`400`), or retired default (`403`) selector instead of falling through to
+/// `AUTHORITY("filesystem")`.
+pub(crate) fn classify_claim_headers(
+    raw_sysroot: Option<&str>,
+    raw_generation: Option<&str>,
+) -> std::result::Result<Option<(String, u64)>, ClaimHeaderErr> {
+    if raw_sysroot.is_none() && raw_generation.is_none() {
+        return Ok(None);
+    }
+    let sysroot_id = crate::cloudfs_claims::validate_explicit_sysroot(raw_sysroot)?;
+    let generation = crate::cloudfs_claims::parse_generation_header(raw_generation)?;
+    Ok(Some((sysroot_id.to_owned(), generation)))
+}
+
+/// Reject claim selector headers on primary-only endpoints (read tokens and legacy chunk writes).
+pub(crate) fn reject_claim_headers(
+    raw_sysroot: Option<&str>,
+    raw_generation: Option<&str>,
+) -> std::result::Result<(), ClaimHeaderErr> {
+    if raw_sysroot.is_some() || raw_generation.is_some() {
+        return Err((400, "EINVAL", "unsupported_sysroot_header"));
+    }
+    Ok(())
+}
+
+/// Consult primary `AUTHORITY("filesystem")` for channel-scoped read-only routing of
+/// `/srv/present/<room>[/deck.{pdf,slides.md}]` to a host's bound secondary `cloudfs` DO.
+async fn present_deck_secondary_auth(
+    env: &Env,
+    req: &Request,
+    req_path: &str,
+) -> Result<std::result::Result<Option<SecondaryReadAuth>, Response>> {
+    if crate::ws_channels::parse_present_deck_path(req_path).is_none() {
+        return Ok(Ok(None));
+    }
+    let mut resp = authority(
+        env,
+        req,
+        Method::Post,
+        "/internal/present/authorize-deck",
+        Some(json!({ "path": req_path })),
+    )
+    .await?;
+    if resp.status_code() >= 400 {
+        return Ok(Err(resp));
+    }
+    let val: Value = resp.json().await?;
+    if val.get("routed").and_then(Value::as_bool) != Some(true) {
+        return Ok(Ok(None));
+    }
+    let Some(auth_val) = val.get("auth") else {
+        return Ok(Err(error_response("Invalid present deck auth payload", 500)?));
+    };
+    let Some(claim_generation) = val
+        .get("claim_generation")
+        .and_then(Value::as_u64)
+        .filter(|&g| g >= 1)
+    else {
+        return Ok(Err(error_response("Invalid present deck claim generation", 500)?));
+    };
+    let auth: crate::tenancy::AuthorizedSysroot = serde_json::from_value(auth_val.clone())
+        .map_err(|e| Error::RustError(format!("decode present deck auth: {e}")))?;
+    let auth_raw = serde_json::to_string(&auth)
+        .map_err(|e| Error::RustError(format!("encode present deck auth: {e}")))?;
+    Ok(Ok(Some(SecondaryReadAuth {
+        do_name: auth.do_name,
+        sysroot_id: auth.sysroot_id,
+        claim_generation,
+        auth_raw,
+        read_only: true,
+    })))
+}
+
+/// Read-only `/api/srv` metadata endpoint for `/mnt/public`, routing active `kind == "present"`
+/// channel deck paths strictly read-only to the channel's server-bound secondary `cloudfs` DO.
+pub async fn srv_read(req: Request, env: &Env) -> Result<Response> {
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(crate::cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    if let Err(err) = reject_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+        return crate::cloudfs_claims::header_error_response(err);
+    }
+    let req_path = param(&req, "path")?;
+    let target_path = if req_path.is_empty() {
+        "/srv"
+    } else {
+        req_path.as_str()
+    };
+    if let Some(sec) = match present_deck_secondary_auth(env, &req, target_path).await? {
+        Ok(opt) => opt,
+        Err(refused) => return Ok(refused),
+    } {
+        let op = param(&req, "op")?;
+        let pq = if op.is_empty() {
+            format!("/api/srv?path={}", encode(target_path))
+        } else {
+            format!("/api/srv?op={}&path={}", encode(&op), encode(target_path))
+        };
+        return secondary_read_grant(
+            env,
+            &sec,
+            None,
+            None,
+            None,
+            req.headers().get("X-OS-Release")?.as_deref(),
+            &pq,
+        )
+        .await;
+    }
+    env.durable_object("AUTHORITY")?
+        .id_from_name("filesystem")?
+        .get_stub()?
+        .fetch_with_request(req)
+        .await
+}
+
 /// GET or HEAD a file, by its path or by a read descriptor's token: authorization precedes
 /// every HEAD, Range and conditional response, including 304; by a token, the kernel's word is
 /// taken for `TOKEN_FRESH` seconds. A file still uploading is read as it arrives: the response
@@ -269,21 +476,85 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
         return error_response("Unknown compiler version", 400);
     }
     let token = param(&req, "token")?;
-    let query = format!("path={}", encode(&param(&req, "path")?));
+    let req_path = param(&req, "path")?;
+    let query = format!("path={}", encode(&req_path));
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(crate::cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    let mut secondary_auth: Option<SecondaryReadAuth> = None;
     let grant: serde_json::Value = if token.is_empty() {
-        let mut grant = authority(
-            env,
-            &req,
-            Method::Get,
-            &format!("/internal/read?{query}"),
-            None,
-        )
-        .await?;
+        let claim = match classify_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+            Ok(c) => c,
+            Err(err) => return crate::cloudfs_claims::header_error_response(err),
+        };
+        let mut grant = if let Some((sysroot_id, expected_gen)) = claim {
+            let proc_tok = req.headers().get("X-Process-Token")?;
+            let (auth, auth_raw, verified_gen) = match crate::authorize_sysroot_edge(
+                env,
+                &req,
+                &sysroot_id,
+                expected_gen,
+                proc_tok.as_deref(),
+            )
+            .await?
+            {
+                Ok(ok) => ok,
+                Err(resp) => return Ok(resp),
+            };
+            let sec = SecondaryReadAuth {
+                do_name: auth.do_name,
+                sysroot_id: auth.sysroot_id,
+                claim_generation: verified_gen,
+                auth_raw,
+                read_only: auth.read_only,
+            };
+            let resp = secondary_read_grant(
+                env,
+                &sec,
+                req.headers().get("Cookie")?.as_deref(),
+                proc_tok.as_deref(),
+                req.headers().get("X-OS-Instance")?.as_deref(),
+                req.headers().get("X-OS-Release")?.as_deref(),
+                &format!("/internal/read?{query}"),
+            )
+            .await?;
+            secondary_auth = Some(sec);
+            resp
+        } else if let Some(sec) = match present_deck_secondary_auth(env, &req, &req_path).await? {
+            Ok(opt) => opt,
+            Err(refused) => return Ok(refused),
+        } {
+            let resp = secondary_read_grant(
+                env,
+                &sec,
+                None,
+                None,
+                None,
+                req.headers().get("X-OS-Release")?.as_deref(),
+                &format!("/internal/read?{query}"),
+            )
+            .await?;
+            secondary_auth = Some(sec);
+            resp
+        } else {
+            authority(
+                env,
+                &req,
+                Method::Get,
+                &format!("/internal/read?{query}"),
+                None,
+            )
+            .await?
+        };
         if grant.status_code() >= 400 {
             return Ok(grant);
         }
         grant.json().await?
     } else {
+        if let Err(err) = reject_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+            return crate::cloudfs_claims::header_error_response(err);
+        }
         match by_token(&req, env, &token).await? {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
@@ -367,6 +638,7 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
             complete: true,
             chunks: grant.chunks.iter().cloned().collect(),
             file: grant.file.clone(),
+            secondary: secondary_auth,
         };
         let bytes = Response::from_body(ResponseBody::Stream(if grant.chunk_size == 0 {
             crate::cloud_data::extent_stream(env, grant.extents, 0, grant.size)?
@@ -406,7 +678,15 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
     headers.set("Content-Length", &length.to_string())?;
-    if req.method() == Method::Head || length == 0 {
+    if req.method() == Method::Head {
+        return Ok(Response::empty()?.with_status(status).with_headers(headers));
+    }
+    // R5 M5: Fail fast with 409 EBUSY on GET of an unfinished digest-verified upload instead of
+    // returning 200/206 headers and stalling 60s waiting on withheld unverified prefix chunks.
+    if grant.state != "complete" && grant.digest_pending {
+        return crate::api::errno_reply(&abi::Errno::EBUSY.into()).response();
+    }
+    if length == 0 {
         return Ok(Response::empty()?.with_status(status).with_headers(headers));
     }
     let reader = Reader {
@@ -419,6 +699,7 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
         complete: grant.state == "complete",
         chunks: grant.chunks.iter().cloned().collect(),
         file: grant.file.clone(),
+        secondary: secondary_auth,
     };
     if let Err(e) = crate::resources::request_io(env, &req, false, length).await {
         return crate::resources::refused(e);
@@ -446,6 +727,7 @@ struct Reader {
     complete: bool,
     /// Committed chunks: index to R2 key.
     chunks: HashMap<u64, String>,
+    secondary: Option<SecondaryReadAuth>,
 }
 impl Reader {
     /// Bytes `start..=end`, read chunk by chunk as the client consumes them, as a stream of
@@ -513,17 +795,47 @@ impl Reader {
     }
     /// Ask the authority again which chunks are committed.
     async fn refresh(&mut self) -> Result<()> {
-        let mut grant = authority_as(
-            &self.env,
-            self.cookie.as_deref(),
-            self.proc.as_deref(),
-            self.instance.as_deref(),
-            None,
-            Method::Get,
-            &format!("/internal/read?{}", self.query),
-            None,
-        )
-        .await?;
+        let mut grant = if let Some(ref mut sec) = self.secondary {
+            let (fresh_auth, fresh_raw, fresh_gen) = match crate::authorize_sysroot_edge_parts(
+                &self.env,
+                self.cookie.as_deref(),
+                self.instance.as_deref(),
+                &sec.sysroot_id,
+                sec.claim_generation,
+                self.proc.as_deref(),
+            )
+            .await?
+            {
+                Ok(ok) => ok,
+                Err(_) => return Err(Error::RustError("File access revoked or stale".into())),
+            };
+            sec.do_name = fresh_auth.do_name;
+            sec.claim_generation = fresh_gen;
+            sec.auth_raw = fresh_raw;
+            sec.read_only = fresh_auth.read_only;
+            secondary_read_grant(
+                &self.env,
+                sec,
+                self.cookie.as_deref(),
+                self.proc.as_deref(),
+                self.instance.as_deref(),
+                None,
+                &format!("/internal/read?{}", self.query),
+            )
+            .await?
+        } else {
+            authority_as(
+                &self.env,
+                self.cookie.as_deref(),
+                self.proc.as_deref(),
+                self.instance.as_deref(),
+                None,
+                Method::Get,
+                &format!("/internal/read?{}", self.query),
+                None,
+            )
+            .await?
+        };
         if grant.status_code() >= 400 {
             return Err(Error::RustError(
                 "File was removed while it was read".into(),
@@ -589,23 +901,70 @@ pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
     } else {
         (None, None)
     };
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(crate::cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    let claim = match classify_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+        Ok(c) => c,
+        Err(err) => return crate::cloudfs_claims::header_error_response(err),
+    };
+    let cookie = req.headers().get("Cookie")?;
+    let proc_tok = req.headers().get("X-Process-Token")?;
+    let instance = req.headers().get("X-OS-Instance")?;
+    let release = req.headers().get("X-OS-Release")?;
+    let secondary_auth = if let Some((ref sysroot_id, expected_gen)) = claim {
+        let (auth, auth_raw, verified_gen) = match crate::authorize_sysroot_edge(
+            env,
+            &req,
+            sysroot_id,
+            expected_gen,
+            proc_tok.as_deref(),
+        )
+        .await?
+        {
+            Ok(ok) => ok,
+            Err(resp) => return Ok(resp),
+        };
+        if auth.read_only {
+            return crate::api::errno_reply(&abi::Errno::EROFS.into()).response();
+        }
+        Some(SecondaryReadAuth {
+            do_name: auth.do_name,
+            sysroot_id: auth.sysroot_id,
+            claim_generation: verified_gen,
+            auth_raw,
+            read_only: auth.read_only,
+        })
+    } else {
+        None
+    };
     let epoch = req.headers().get("X-Fd-Epoch")?;
     let epoch_query = epoch
         .as_ref()
         .map(|e| format!("&epoch={}", encode(e)))
         .unwrap_or_default();
-    let mut grant = authority(
-        env,
-        &req,
-        Method::Get,
-        &format!(
-            "/internal/pwrite?fd={}&index={}&length={length}{epoch_query}",
-            encode(&fd),
-            encode(&index)
-        ),
-        None,
-    )
-    .await?;
+    let pwrite_path = format!(
+        "/internal/pwrite?fd={}&index={}&length={length}{epoch_query}",
+        encode(&fd),
+        encode(&index)
+    );
+    let mut grant = if let Some(ref sec) = secondary_auth {
+        secondary_authority_call(
+            env,
+            sec,
+            cookie.as_deref(),
+            proc_tok.as_deref(),
+            instance.as_deref(),
+            release.as_deref(),
+            Method::Get,
+            &pwrite_path,
+            None,
+        )
+        .await?
+    } else {
+        authority(env, &req, Method::Get, &pwrite_path, None).await?
+    };
     if grant.status_code() >= 400 {
         return Ok(grant);
     }
@@ -633,15 +992,60 @@ pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
         }))?
         .with_status(400));
     }
+    let commit_body = json!({
+        "fd": fd.parse::<u32>().unwrap_or(u32::MAX), "index": index.parse::<u64>().unwrap_or(u64::MAX),
+        "key": key, "sha256": chunk_hash, "length": length, "epoch": epoch,
+    });
+    if let Some((sysroot_id, expected_gen)) = claim {
+        let (auth, auth_raw, verified_gen) = match crate::authorize_sysroot_edge(
+            env,
+            &req,
+            &sysroot_id,
+            expected_gen,
+            proc_tok.as_deref(),
+        )
+        .await?
+        {
+            Ok(ok) => ok,
+            Err(resp) => {
+                if !key.is_empty() {
+                    let _ = env.bucket("FILES")?.delete(key).await;
+                }
+                return Ok(resp);
+            }
+        };
+        if auth.read_only {
+            if !key.is_empty() {
+                let _ = env.bucket("FILES")?.delete(key).await;
+            }
+            return crate::api::errno_reply(&abi::Errno::EROFS.into()).response();
+        }
+        let sec = SecondaryReadAuth {
+            do_name: auth.do_name,
+            sysroot_id: auth.sysroot_id,
+            claim_generation: verified_gen,
+            auth_raw,
+            read_only: auth.read_only,
+        };
+        return secondary_authority_call(
+            env,
+            &sec,
+            cookie.as_deref(),
+            proc_tok.as_deref(),
+            instance.as_deref(),
+            release.as_deref(),
+            Method::Post,
+            "/internal/pwrite/commit",
+            Some(commit_body),
+        )
+        .await;
+    }
     authority(
         env,
         &req,
         Method::Post,
         "/internal/pwrite/commit",
-        Some(json!({
-            "fd": fd.parse::<u32>().unwrap_or(u32::MAX), "index": index.parse::<u64>().unwrap_or(u64::MAX),
-            "key": key, "sha256": chunk_hash, "length": length, "epoch": epoch,
-        })),
+        Some(commit_body),
     )
     .await
 }
@@ -654,4 +1058,86 @@ pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_headers_reject_partial_blank_default_and_primary_only_endpoints() {
+        // Neither header -> primary DO.
+        assert_eq!(classify_claim_headers(None, None), Ok(None));
+        // Partial / blank headers -> 400 (never fall through to `filesystem`!).
+        assert_eq!(classify_claim_headers(None, Some("1")).unwrap_err().0, 400);
+        assert_eq!(
+            classify_claim_headers(Some(""), Some("1")).unwrap_err().0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("   "), Some("1"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), None)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some(""))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some("0"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some("01"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        // Retired default sysroot -> 403.
+        assert_eq!(
+            classify_claim_headers(Some(abi::sysroot::DEFAULT_SYSROOT_ID), Some("1"))
+                .unwrap_err()
+                .0,
+            403
+        );
+        // Valid pair -> Ok(Some((id, gen))).
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some("7")),
+            Ok(Some(("sr:acme:prod:vol".into(), 7)))
+        );
+        // Malformed sysroot id -> 400 (never falls through to primary).
+        assert_eq!(
+            classify_claim_headers(Some("not-a-valid-sysroot"), Some("1"))
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // Primary-only endpoints (token reads, legacy pwrite) reject any claim header with 400.
+        assert_eq!(reject_claim_headers(None, None), Ok(()));
+        assert_eq!(
+            reject_claim_headers(Some("sr:acme:prod:vol"), None)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(reject_claim_headers(None, Some("1")).unwrap_err().0, 400);
+        assert_eq!(
+            reject_claim_headers(Some("sr:acme:prod:vol"), Some("1"))
+                .unwrap_err()
+                .0,
+            400
+        );
+    }
 }

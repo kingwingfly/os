@@ -51,14 +51,65 @@ async function faststartWarning(file) {
 
 const $ = id => document.getElementById(id);
 
+const MAX_CLOUD_API_PATH_BYTES = 1024;
+const MAX_CLOUD_API_REQ_BODY_BYTES = 256 * 1024;
+const MAX_CLOUD_API_RESP_BODY_BYTES = 512 * 1024;
+const CLOUD_API_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const SAFE_PATH_SEG_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+const PORTAL_UTF8_ENCODER = new TextEncoder();
+
+export function isValidCloudApiPortalPath(path) {
+  if (
+    typeof path !== 'string'
+    || !path.startsWith('/')
+    || PORTAL_UTF8_ENCODER.encode(path).length > MAX_CLOUD_API_PATH_BYTES
+  ) {
+    return false;
+  }
+  if (/[\x00-\x20\x7f\\#]/.test(path)) {
+    return false;
+  }
+  const qIdx = path.indexOf('?');
+  const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+  if (pathname.includes('..') || pathname.includes('//') || /%(2e|2f|5c|00)/i.test(pathname)) {
+    return false;
+  }
+  if (pathname === '/api/cloud' || pathname.startsWith('/api/cloud/')) {
+    return pathname.split('/').slice(1).every(seg => seg !== '.' && seg !== '..');
+  }
+  if (pathname === '/api/volumes/members-keys') {
+    return true;
+  }
+  if (pathname.startsWith('/api/volumes/')) {
+    const segs = pathname.slice('/api/volumes/'.length).split('/');
+    const validSeg = s => SAFE_PATH_SEG_RE.test(s) && s !== '.' && s !== '..';
+    if (segs.length === 2 && segs[1] === 'dek-requests') {
+      return validSeg(segs[0]);
+    }
+    if (segs.length === 3 && segs[1] === 'dek-requests') {
+      return validSeg(segs[0]) && validSeg(segs[2]);
+    }
+    if (segs.length === 4 && segs[1] === 'dek-requests' && (segs[3] === 'approve' || segs[3] === 'deny')) {
+      return validSeg(segs[0]) && validSeg(segs[2]);
+    }
+  }
+  return false;
+}
+
 export function installDesktopCompatBridge({
   onSessionEnded,
   onChanged,
   onCloudSignIn,
   onCloudRegister,
   onCloudSignOut,
+  onCloudSudo,
   onCreateSaKey,
   onFinalizeSaKey,
+  onGeneratePublisherKey,
+  onRewrapPublisherKey,
+  onApproveDekRequest,
+  onRotateVolumeDek,
   onVaultAction,
   onLoginChanged,
 } = {}) {
@@ -608,12 +659,17 @@ export function installDesktopCompatBridge({
     } catch { /* no saved settings yet */ }
   }
 
-  async function gatherAccountPortalState(cloudOverride = null) {
+  async function gatherAccountPortalState(cloudOverride = null, { cloudAccess = true, checkCloudAccess = null } = {}) {
     const [boot, cloudRaw, vaultRaw] = await Promise.all([
       kernelCall('boot_status').catch(() => null),
       cloudOverride ? Promise.resolve(cloudOverride) : kernelCall('cloud_status').catch(() => null),
       kernelCall('vault_status').catch(() => null),
     ]);
+    const isCloudLive = async () => {
+      if (!cloudAccess) return false;
+      if (typeof checkCloudAccess !== 'function') return true;
+      try { return Boolean(await checkCloudAccess()); } catch { return false; }
+    };
     const acct = boot?.account ?? {};
     const root = boot?.mounted_root ?? {};
     const local = {
@@ -633,53 +689,59 @@ export function installDesktopCompatBridge({
     let authStatus = null;
     let vaultStatusError = null;
     let vaultStatusCode = null;
-    if (signedIn) {
+    // H8 & R4 H9: Re-check live portal `cloudAccess` + cloud-session generation immediately before
+    // and after ambient-cookie cloud fetches so a mid-flight drop cannot fetch or leak remote data.
+    let liveCloudOk = await isCloudLive();
+    if (signedIn && liveCloudOk) {
       const [ctxRes, authRes] = await Promise.all([
         fetch('/api/cloud/context').catch(() => null),
         fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(err => ({ _networkError: err })),
       ]);
-      if (ctxRes?.ok) {
-        try {
-          const parsed = await ctxRes.json();
-          if (parsed && typeof parsed === 'object' && parsed.signed_in) {
-            context = parsed;
-          }
-        } catch { /* ignore */ }
-      }
-      // Codex L1: Propagate non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
-      // `vault_storage_integrity_error`) so Settings renders an explicit storage-integrity error
-      // banner instead of silently claiming "Unlocked in Kernel".
-      if (authRes && authRes._networkError) {
-        vaultStatusCode = 'vault_status_unreachable';
-        vaultStatusError = String(authRes._networkError?.message ?? authRes._networkError ?? 'Unable to reach /api/cloud-auth/status.');
-      } else if (authRes?.ok) {
-        try {
-          authStatus = await authRes.json();
-        } catch {
-          vaultStatusCode = 'vault_status_malformed';
-          vaultStatusError = 'Malformed JSON response from /api/cloud-auth/status.';
+      liveCloudOk = await isCloudLive();
+      if (liveCloudOk) {
+        if (ctxRes?.ok) {
+          try {
+            const parsed = await ctxRes.json();
+            if (parsed && typeof parsed === 'object' && parsed.signed_in) {
+              context = parsed;
+            }
+          } catch { /* ignore */ }
         }
-      } else if (authRes) {
-        let errBody = null;
-        try { errBody = await authRes.json(); } catch {}
-        vaultStatusCode = typeof errBody?.code === 'string' && errBody.code
-          ? errBody.code
-          : (authRes.status >= 500 ? 'vault_storage_integrity_error' : `http_${authRes.status}`);
-        vaultStatusError = typeof errBody?.error === 'string' && errBody.error
-          ? errBody.error
-          : `Cloud vault status check failed (HTTP ${authRes.status}).`;
+        // Codex L1: Propagate non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
+        // `vault_storage_integrity_error`) so Settings renders an explicit storage-integrity error
+        // banner instead of silently claiming "Unlocked in Kernel".
+        if (authRes && authRes._networkError) {
+          vaultStatusCode = 'vault_status_unreachable';
+          vaultStatusError = String(authRes._networkError?.message ?? authRes._networkError ?? 'Unable to reach /api/cloud-auth/status.');
+        } else if (authRes?.ok) {
+          try {
+            authStatus = await authRes.json();
+          } catch {
+            vaultStatusCode = 'vault_status_malformed';
+            vaultStatusError = 'Malformed JSON response from /api/cloud-auth/status.';
+          }
+        } else if (authRes) {
+          let errBody = null;
+          try { errBody = await authRes.json(); } catch {}
+          vaultStatusCode = typeof errBody?.code === 'string' && errBody.code
+            ? errBody.code
+            : (authRes.status >= 500 ? 'vault_storage_integrity_error' : `http_${authRes.status}`);
+          vaultStatusError = typeof errBody?.error === 'string' && errBody.error
+            ? errBody.error
+            : `Cloud vault status check failed (HTTP ${authRes.status}).`;
+        }
       }
     }
     let regStatus = null;
-    if (!signedIn && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    if (!signedIn && liveCloudOk && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       // Best-effort read of server-advertised `registration_mode` while signed out so
       // Settings → Accounts & Cloud reflects `open` / `invite` / `closed` accurately
       // (failing closed to `closed` offline or on non-2xx without polluting vault error
       // state or populating signed-in `authStatus` identity fields from ambient cookies).
-      const opts = { cache: 'no-store' };
+      const opts = { cache: 'no-store', credentials: 'omit' };
       if (typeof AbortSignal?.timeout === 'function') opts.signal = AbortSignal.timeout(3000);
       const pubRes = await fetch('/api/cloud-auth/status', opts).catch(() => null);
-      if (pubRes?.ok) {
+      if (pubRes?.ok && await isCloudLive()) {
         try {
           const parsed = await pubRes.json();
           if (parsed && typeof parsed === 'object') regStatus = parsed;
@@ -909,13 +971,31 @@ export function installDesktopCompatBridge({
 
     if (portalKind === 'account') {
       const sendOutcome = outcome => sendResponse({ portal: 'account', outcome });
+      // H8 & R4 H9: Fail closed to local-only when the kernel did not assert live `cloud_access: true`,
+      // and re-query live `binding.cloudAccess` + cloud session gen across async awaits.
+      const allowRemoteCloud = cmd.cloud_access === true;
+      const checkLiveCloudAccess = async (expectedSessionGen = null) => {
+        if (!allowRemoteCloud || sessionStale()) return false;
+        try {
+          const payload = Number.isInteger(expectedSessionGen)
+            ? { request_id, surface_id, expected_session_gen: expectedSessionGen }
+            : { request_id, surface_id };
+          const res = await port.request('gui_portal_cloud_access', payload);
+          return res?.alive === true && res?.cloud_access === true;
+        } catch {
+          return false;
+        }
+      };
       if (!action || typeof action.action !== 'string') {
         await sendOutcome({ status: 'error', errno: 'EINVAL', detail: 'Invalid account portal request.' });
         return;
       }
       if (action.action === 'status') {
         try {
-          const { local, cloud } = await gatherAccountPortalState();
+          const { local, cloud } = await gatherAccountPortalState(null, {
+            cloudAccess: allowRemoteCloud,
+            checkCloudAccess: checkLiveCloudAccess,
+          });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
@@ -937,7 +1017,7 @@ export function installDesktopCompatBridge({
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status);
+          const { local, cloud } = await gatherAccountPortalState(status, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,
@@ -964,7 +1044,7 @@ export function installDesktopCompatBridge({
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status);
+          const { local, cloud } = await gatherAccountPortalState(status, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,
@@ -986,17 +1066,230 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const status = await onCloudSignOut();
+          // H8 & R4 H9: When `!cloud_access` (initially or dropped mid-flight), wipe only local
+          // kernel/vault state without calling `DELETE /api/cloud-auth/unlock-share` or
+          // `POST /api/cloud-auth/logout`.
+          const status = await onCloudSignOut({
+            remoteLogout: allowRemoteCloud,
+            checkRemoteLogout: checkLiveCloudAccess,
+          });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status);
+          const { local, cloud } = await gatherAccountPortalState(status, {
+            cloudAccess: allowRemoteCloud && status?.local_only !== true,
+            checkCloudAccess: () => checkLiveCloudAccess(
+              Number.isInteger(status?.cloud_session_gen) ? status.cloud_session_gen : null,
+            ),
+          });
           await sendOutcome({
             status: 'state',
             local,
             cloud,
             notice: 'Signed out of Cloud; local processes unaffected.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'cloud_sudo') {
+        if (typeof onCloudSudo !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Cloud step-up sudo is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onCloudSudo(action);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Cloud step-up sudo active.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'cloud_api') {
+        const reqId = Number.isInteger(action.request_id) ? action.request_id >>> 0 : 0;
+        const sendApiResult = (httpStatus, bodyObjOrStr) => {
+          let bodyJson = typeof bodyObjOrStr === 'string'
+            ? bodyObjOrStr
+            : JSON.stringify(bodyObjOrStr ?? {});
+          if (bodyJson.includes('\0')) {
+            bodyJson = JSON.stringify({ error: 'Upstream response contained invalid NUL byte.' });
+            httpStatus = 502;
+          } else if (new TextEncoder().encode(bodyJson).length > MAX_CLOUD_API_RESP_BODY_BYTES) {
+            bodyJson = JSON.stringify({ error: 'Upstream response exceeded Cloud API portal limit.' });
+            httpStatus = 502;
+          }
+          return sendOutcome({
+            status: 'cloud_api_result',
+            request_id: reqId,
+            http_status: httpStatus,
+            body_json: bodyJson,
+          });
+        };
+        const method = typeof action.method === 'string' ? action.method : '';
+        const path = typeof action.path === 'string' ? action.path : '';
+        if (!CLOUD_API_METHODS.has(method) || !isValidCloudApiPortalPath(path)) {
+          await sendApiResult(400, { error: 'Invalid Cloud API method or path.' });
+          return;
+        }
+        const hasBody = action.body_json != null;
+        if (method === 'GET' && hasBody) {
+          await sendApiResult(400, { error: 'GET requests cannot carry a body.' });
+          return;
+        }
+        if (hasBody && (typeof action.body_json !== 'string' || action.body_json.includes('\0') || PORTAL_UTF8_ENCODER.encode(action.body_json).length > MAX_CLOUD_API_REQ_BODY_BYTES)) {
+          await sendApiResult(413, { error: 'Cloud API request body is invalid or exceeds limit.' });
+          return;
+        }
+        const expectedUid = action.expected_uid === undefined || action.expected_uid === null
+          ? null
+          : action.expected_uid;
+        if (expectedUid !== null && (!Number.isInteger(expectedUid) || expectedUid < 0 || expectedUid > 0xffffffff)) {
+          await sendApiResult(400, { error: 'Invalid expected_uid on Cloud API request.' });
+          return;
+        }
+        try {
+          if (sessionStale()) {
+            await sendApiResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          // B2 & B3: Dispatch strictly through the kernel Worker's `portal_cloud_api` bridge so
+          // the outgoing request carries the initiating Settings process's scoped `X-Process-Token`
+          // + `X-OS-Instance` and atomic `X-OS-Expected-Uid` header (no cookie-only dispatch and no
+          // split GET status probe TOCTOU; raw process tokens never enter page JS).
+          const res = await kernelCall('portal_cloud_api', {
+            portalRequest: request_id,
+            method,
+            path,
+            bodyJson: hasBody ? action.body_json : null,
+            expectedUid,
+          });
+          if (sessionStale()) {
+            await sendApiResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          const httpStatus = Number.isInteger(res?.http_status) ? res.http_status : 502;
+          const bodyJson = typeof res?.body_json === 'string' && res.body_json.trim()
+            ? res.body_json
+            : JSON.stringify({ error: 'Malformed kernel portal_cloud_api response.' });
+          await sendApiResult(httpStatus, bodyJson);
+        } catch (err) {
+          await sendApiResult(502, { error: String(err?.message ?? err ?? 'Cloud API request failed.') });
+        }
+        return;
+      }
+      if (action.action === 'generate_publisher_key') {
+        if (typeof onGeneratePublisherKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Publisher key generation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onGeneratePublisherKey(action, {
+            portalRequest: request_id,
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+          });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Publisher key created.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'rewrap_publisher_key') {
+        if (typeof onRewrapPublisherKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Publisher key rotation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onRewrapPublisherKey(action, {
+            portalRequest: request_id,
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+          });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Publisher key rotated.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'approve_dek_request') {
+        if (typeof onApproveDekRequest !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Volume DEK request approval is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onApproveDekRequest(action, { portalRequest: request_id, sessionStale });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'DEK access request approved.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'rotate_volume_dek') {
+        if (typeof onRotateVolumeDek !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Volume DEK rotation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onRotateVolumeDek(action, { portalRequest: request_id, sessionStale });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Volume DEK rotated to approved holders.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1089,7 +1382,7 @@ export function installDesktopCompatBridge({
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState();
+          const { local, cloud } = await gatherAccountPortalState(null, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,

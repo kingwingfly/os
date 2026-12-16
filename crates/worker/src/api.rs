@@ -22,6 +22,7 @@ pub const RECORDING_MAX: u64 = RECORDING_CHUNK * 960;
 /// completed with what arrived, in seconds.
 pub const RECORDING_IDLE: u64 = 10 * 60;
 
+#[derive(Debug)]
 pub struct Reply {
     pub status: u16,
     pub body: Value,
@@ -55,7 +56,7 @@ impl Reply {
         self
     }
     /// Keep the writes of an error reply, such as a cleanup.
-    fn keep(mut self) -> Self {
+    pub(crate) fn keep(mut self) -> Self {
         self.commit = true;
         self
     }
@@ -168,22 +169,183 @@ macro_rules! real {
     };
 }
 
+/// Maximum streaming request body size for `/api/cloud-auth/rotation-handoffs` and
+/// `/api/cloud-auth/rotate-identity` (matches `abi::BATCH_BYTES` and `MAX_PUBLISHER_KEY_REQ_BYTES`;
+/// client chunks at 768 KiB).
+pub(crate) const MAX_ROTATION_REQ_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum cumulative wrap entries verified across all handoffs in a single rotation request.
+pub(crate) const MAX_ROTATION_TOTAL_WRAPS: usize = 512;
+
+/// Derive descriptor session ID (`sid`) on a secondary `cloudfs` DO (which has no `sessions`
+/// table) from the primary-issued `AuthorizedSysroot` grant.
+pub(crate) fn external_auth_sid(ext: &crate::tenancy::AuthorizedSysroot) -> Option<String> {
+    if let Some(cred) = ext.credential.as_ref() {
+        return Some(cred.session());
+    }
+    if let Some(sk) = ext.ns.strip_prefix("session.") {
+        return (!sk.is_empty()).then(|| sk.to_owned());
+    }
+    (ext.ns != "anonymous" && !ext.ns.is_empty()).then(|| ext.ns.clone())
+}
+
+/// Resolve caller `(credential, identity, sid)` for `/internal/pwrite` and `/internal/pwrite/commit`
+/// on either a secondary DO (`ext_auth == Some`) or the primary DO (`ext_auth == None`).
+/// Rejects read-only secondary grants with `EROFS` and cross-DO / un-authorized secondary requests
+/// with `EACCES`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_pwrite_caller(
+    db: &mut Db,
+    ext_auth: Option<crate::tenancy::AuthorizedSysroot>,
+    claim_generation: Option<u64>,
+    proc_token: Option<&str>,
+    instance_id: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+    release: Option<&str>,
+) -> std::result::Result<(Option<crate::creds::Credential>, Identity, String), abi::Error> {
+    if let Some(ext) = ext_auth {
+        if ext.sysroot_id.is_empty()
+            || ext.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+            || db.meta("sysroot_id").as_deref() != Some(ext.sysroot_id.as_str())
+        {
+            return Err(abi::Errno::EACCES.into());
+        }
+        if ext.ns.starts_with(crate::ws_channels::PRESENT_DECK_NS_PREFIX) {
+            return Err(abi::Errno::EACCES.into());
+        }
+        crate::store::current_generation_with_claim(db, Some(&ext), claim_generation)?;
+        if ext.read_only {
+            return Err(abi::Errno::EROFS.into());
+        }
+        let (row, who) = match proc_token {
+            Some(tok) => {
+                if let Some(cred) = ext.credential.clone() {
+                    cred.check_instance(instance_id)?;
+                    let who = Identity {
+                        id: ext.uid,
+                        group: ext.gid,
+                        groups: ext.groups.iter().copied().collect(),
+                    };
+                    (Some(cred), who)
+                } else if let Some(job_cred) = db
+                    .credential(tok, crate::creds::JOBS)
+                    .filter(|c| c.job().is_some())
+                {
+                    job_cred.check_instance(instance_id)?;
+                    let who = crate::tenancy::constrain_job_identity(&job_cred.identity(), &ext)?;
+                    (Some(job_cred), who)
+                } else {
+                    return Err(abi::Error::because(
+                        abi::Errno::EPERM,
+                        "not this browser's process",
+                    ));
+                }
+            }
+            None => {
+                if ext.credential.is_some() {
+                    return Err(abi::Error::because(
+                        abi::Errno::EPERM,
+                        "not this browser's process",
+                    ));
+                }
+                let who = Identity {
+                    id: ext.uid,
+                    group: ext.gid,
+                    groups: ext.groups.iter().copied().collect(),
+                };
+                (None, who)
+            }
+        };
+        let selected = row
+            .as_ref()
+            .map_or(release, |c| c.generation.as_deref());
+        crate::system::select(db, selected)?;
+        let sid = row
+            .as_ref()
+            .map(crate::creds::Credential::session)
+            .or_else(|| external_auth_sid(&ext))
+            .unwrap_or_default();
+        return Ok((row, who, sid));
+    }
+    if db.meta("sysroot_id").is_some() {
+        return Err(abi::Errno::EACCES.into());
+    }
+    let row = process_caller(db, proc_token, instance_id, key, guest, release, None)?;
+    let who = row
+        .as_ref()
+        .map_or_else(|| auth::identity_of(db, key, guest), |r| r.identity());
+    let sid = crate::creds::sid_of(db, key, guest, row.as_ref()).unwrap_or_default();
+    Ok((row, who, sid))
+}
+
 fn in_srv(path: &str) -> bool {
     path == "/srv" || path.starts_with("/srv/")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn read_path(
     db: &mut Db,
     path: &str,
+    sysroot_id: Option<&str>,
     token: Option<&str>,
     instance: Option<&str>,
     key: Option<&str>,
     guest: Option<&str>,
     release: Option<&str>,
 ) -> Reply {
-    let public = in_srv(path);
-    let device = token.and_then(|_| crate::creds::Credential::remote_device_driver(path));
-    let (row, who) = if public || device.is_some() {
+    read_path_with_auth(
+        db,
+        path,
+        sysroot_id,
+        None,
+        None,
+        token,
+        instance,
+        key,
+        guest,
+        release,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_path_with_auth(
+    db: &mut Db,
+    path: &str,
+    sysroot_id: Option<&str>,
+    external_auth: Option<crate::tenancy::AuthorizedSysroot>,
+    claim_generation: Option<u64>,
+    token: Option<&str>,
+    instance: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+    release: Option<&str>,
+) -> Reply {
+    let is_external = external_auth.is_some();
+    let present_deck_room = external_auth.as_ref().and_then(|ext| {
+        ext.ns
+            .strip_prefix(crate::ws_channels::PRESENT_DECK_NS_PREFIX)
+            .map(str::to_owned)
+    });
+    if let Some(ref room) = present_deck_room {
+        let valid_ext = external_auth
+            .as_ref()
+            .is_some_and(|e| e.read_only && e.credential.is_none());
+        let matches_room = matches!(
+            crate::ws_channels::parse_present_deck_path(path),
+            Some((r, Some(_))) if r == room
+        );
+        if !valid_ext || !matches_room {
+            return errno_reply(&abi::Errno::EACCES.into());
+        }
+    }
+    let public = !is_external && in_srv(path);
+    let device = if is_external {
+        None
+    } else {
+        token.and_then(|_| crate::creds::Credential::remote_device_driver(path))
+    };
+    let (row, who, ext_sid) = if public || device.is_some() {
         let resolved = if let Some(raw) = token
             && key.is_none()
             && guest.is_none()
@@ -203,18 +365,39 @@ fn read_path(
         let who = row
             .as_ref()
             .map_or_else(|| auth::identity_of(db, key, guest), |c| c.identity());
-        (row, who)
+        (row, who, None)
     } else {
-        let grant = match crate::tenancy::authorize_sysroot(
-            db,
-            abi::sysroot::DEFAULT_SYSROOT_ID,
-            token,
-            instance,
-            key,
-            guest,
-        ) {
-            Ok(g) => g,
-            Err(e) => return errno_reply(&e.into()),
+        let Some(explicit_sr) = sysroot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != abi::sysroot::DEFAULT_SYSROOT_ID)
+        else {
+            return errno_reply(&abi::Errno::EACCES.into());
+        };
+        let (grant, derived_sid) = if let Some(ext) = external_auth {
+            if ext.sysroot_id != explicit_sr
+                || db.meta("sysroot_id").as_deref() != Some(explicit_sr)
+            {
+                return errno_reply(&abi::Errno::EACCES.into());
+            }
+            if let Err(e) =
+                crate::store::current_generation_with_claim(db, Some(&ext), claim_generation)
+            {
+                return errno_reply(&e.into());
+            }
+            let s = external_auth_sid(&ext);
+            (ext, s)
+        } else {
+            match crate::tenancy::authorize_sysroot(
+                db,
+                explicit_sr,
+                token,
+                instance,
+                key,
+                guest,
+            ) {
+                Ok(g) => (g, None),
+                Err(e) => return errno_reply(&e.into()),
+            }
         };
         let selected = grant
             .credential
@@ -228,11 +411,11 @@ fn read_path(
             group: grant.gid,
             groups: grant.groups.into_iter().collect(),
         };
-        (grant.credential, who)
+        (grant.credential, who, derived_sid)
     };
     // /proc's files are written as they are read; /proc/self/fd/N names what the
     // descriptor has open.
-    let sid = crate::creds::sid_of(db, key, guest, row.as_ref());
+    let sid = ext_sid.or_else(|| crate::creds::sid_of(db, key, guest, row.as_ref()));
     let path = match crate::procfs::follow(db, sid.as_deref(), path, true) {
         Ok(path) => path,
         Err(error) => return errno_reply(&error),
@@ -248,12 +431,20 @@ fn read_path(
             Err(error) => errno_reply(&error),
         };
     }
-    let guest_access = (public || device.is_some()) && is_guest_id(who.id);
+    let guest_access = (public || device.is_some() || present_deck_room.is_some()) && is_guest_id(who.id);
     let real = match db.physical(&who, &path, true) {
         Ok(real) => real,
         Err(message) => return access_error(&message, guest_access),
     };
     if public && !in_srv(&real) {
+        return errno_reply(&abi::Errno::EACCES.into());
+    }
+    if let Some(ref room) = present_deck_room
+        && !matches!(
+            crate::ws_channels::parse_present_deck_path(&real),
+            Some((r, Some(_))) if r == room
+        )
+    {
         return errno_reply(&abi::Errno::EACCES.into());
     }
     if device.is_some() && crate::creds::Credential::remote_device_driver(&real) != device {
@@ -272,7 +463,7 @@ fn read_path(
         Ok(node) => node,
         Err(message) => return access_error(&message, guest_access),
     };
-    if (public && (node.is_device() || node.link.is_some()))
+    if ((public || present_deck_room.is_some()) && (node.is_device() || node.link.is_some()))
         || (device.is_some() && !node.is_device())
     {
         return errno_reply(&abi::Errno::EACCES.into());
@@ -301,15 +492,24 @@ fn read_path(
     let Some(file) = db.file(&id) else {
         return Reply::error("File content does not exist", 404);
     };
-    let chunks: Vec<_> = db
-        .chunks(&id)
-        .into_iter()
-        .map(|c| json!([c.idx, c.key]))
-        .collect();
+    // R4 H6 & R5 M5: Never expose unchecked prefix chunks for digest-verified unfinished creates.
+    let digest_pending = !file.complete() && file.sha256.is_some();
+    if digest_pending && (file.growing() || file.recording()) {
+        return errno_reply(&abi::Errno::EBUSY.into());
+    }
+    let chunks: Vec<_> = if digest_pending {
+        Vec::new()
+    } else {
+        db.chunks(&id)
+            .into_iter()
+            .map(|c| json!([c.idx, c.key]))
+            .collect()
+    };
     Reply::ok(json!({
         "file": id, "size": file.size, "chunk_size": file.chunk_size,
         "state": file.state, "etag": file.etag(), "mime": mime(&real), "chunks": chunks,
         "readable": db.readable(&file), "extents": db.extents(&id),
+        "digest_pending": digest_pending,
     }))
 }
 
@@ -335,6 +535,15 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
     let url = req.url()?;
     let endpoint = url.path().to_string();
     let method = req.method();
+    let expected_uid = if endpoint == "/api/cloud-auth" || endpoint.starts_with("/api/cloud-auth/")
+    {
+        match auth::parse_expected_uid(req) {
+            Ok(v) => v,
+            Err(r) => return Ok(r),
+        }
+    } else {
+        None
+    };
     let key = auth::token_key(req);
     let release = req.headers().get("X-OS-Release")?;
     let raw_path = url
@@ -377,29 +586,92 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let guest = auth::guest_key(req);
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
+            let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
+            if let Some(ref mut ext) = ext_auth
+                && req
+                    .headers()
+                    .get(crate::tenancy::HDR_INTERNAL_RO)?
+                    .as_deref()
+                    == Some("1")
+            {
+                ext.read_only = true;
+            }
             run(state, move |db| {
                 use kernel::Fs;
-                let row = match process_caller(
-                    db,
-                    proc_token.as_deref(),
-                    instance_id.as_deref(),
-                    key.as_deref(),
-                    guest.as_deref(),
-                    release.as_deref(),
-                    None,
-                ) {
-                    Ok(row) => row,
-                    Err(error) => return errno_reply(&error).keep(),
+                let (who, present_room) = if let Some(ext) = ext_auth {
+                    let Some(room) = ext
+                        .ns
+                        .strip_prefix(crate::ws_channels::PRESENT_DECK_NS_PREFIX)
+                        .map(str::to_owned)
+                    else {
+                        return errno_reply(&abi::Errno::EACCES.into());
+                    };
+                    if !ext.read_only
+                        || ext.credential.is_some()
+                        || ext.sysroot_id.is_empty()
+                        || ext.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+                        || db.meta("sysroot_id").as_deref() != Some(ext.sysroot_id.as_str())
+                        || !matches!(
+                            crate::ws_channels::parse_present_deck_path(&req_path),
+                            Some((r, _)) if r == room
+                        )
+                    {
+                        return errno_reply(&abi::Errno::EACCES.into());
+                    }
+                    if let Err(e) = crate::store::current_generation_with_claim(
+                        db,
+                        Some(&ext),
+                        claim_generation,
+                    ) {
+                        return errno_reply(&e.into());
+                    }
+                    if let Err(e) = crate::system::select(db, release.as_deref()) {
+                        return errno_reply(&e);
+                    }
+                    (
+                        Identity {
+                            id: ext.uid,
+                            group: ext.gid,
+                            groups: ext.groups.into_iter().collect(),
+                        },
+                        Some(room),
+                    )
+                } else {
+                    if db.meta("sysroot_id").is_some() {
+                        return errno_reply(&abi::Errno::EACCES.into());
+                    }
+                    let row = match process_caller(
+                        db,
+                        proc_token.as_deref(),
+                        instance_id.as_deref(),
+                        key.as_deref(),
+                        guest.as_deref(),
+                        release.as_deref(),
+                        None,
+                    ) {
+                        Ok(row) => row,
+                        Err(error) => return errno_reply(&error).keep(),
+                    };
+                    if row.as_ref().and_then(|c| c.job()).is_some() {
+                        return errno_reply(&abi::Errno::EPERM.into());
+                    }
+                    let who = row.as_ref().map_or_else(
+                        || auth::identity_of(db, key.as_deref(), guest.as_deref()),
+                        |row| row.identity(),
+                    );
+                    (who, None)
                 };
-                if row.as_ref().and_then(|c| c.job()).is_some() {
-                    return errno_reply(&abi::Errno::EPERM.into());
-                }
-                let who = row.as_ref().map_or_else(
-                    || auth::identity_of(db, key.as_deref(), guest.as_deref()),
-                    |row| row.identity(),
-                );
                 let real = real!(db, &who, &req_path, true);
                 if real != "/srv" && !real.starts_with("/srv/") {
+                    return errno_reply(&abi::Errno::EACCES.into());
+                }
+                if let Some(ref room) = present_room
+                    && !matches!(
+                        crate::ws_channels::parse_present_deck_path(&real),
+                        Some((r, _)) if r == room
+                    )
+                {
                     return errno_reply(&abi::Errno::EACCES.into());
                 }
                 match op.as_str() {
@@ -441,6 +713,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                                 if name.is_empty() || name.contains('/') {
                                     return None;
                                 }
+                                if present_room.is_some()
+                                    && !matches!(name, "deck.pdf" | "deck.slides.md")
+                                {
+                                    return None;
+                                }
                                 Some(json!({
                                     "name": name,
                                     "ino": child.ino,
@@ -472,10 +749,26 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             };
             let fake_secret = auth::fake_salt_secret_from_env(env)?;
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_challenge_db(db, key.as_deref(), &origin, &fake_secret, body)
             })
         }
         (Method::Post, "/api/cloud-auth/login") => {
+            if expected_uid.is_some() {
+                let key_c = key.clone();
+                if let Err(r) = transact(state, move |db| {
+                    (
+                        auth::check_expected_uid_session(db, key_c.as_deref(), expected_uid, false),
+                        false,
+                    )
+                })? {
+                    return Ok(r);
+                }
+            }
             let https = url.scheme() == "https";
             let origin = match request_origin(req, &url)? {
                 Ok(o) => o,
@@ -489,6 +782,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         (Method::Post, "/api/cloud-auth/logout") => {
             let https = url.scheme() == "https";
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, true)
+                {
+                    return r;
+                }
                 if let Some(k) = key.as_deref() {
                     db.delete_session(k);
                 }
@@ -500,10 +798,26 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             let registration_mode = registration_mode_from_env(env);
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, true)
+                {
+                    return r;
+                }
                 cloud_auth_status_db(db, key.as_deref(), &session_secret, registration_mode)
             })
         }
         (Method::Post, "/api/cloud-auth/register") => {
+            if expected_uid.is_some() {
+                let key_c = key.clone();
+                if let Err(r) = transact(state, move |db| {
+                    (
+                        auth::check_expected_uid_session(db, key_c.as_deref(), expected_uid, false),
+                        false,
+                    )
+                })? {
+                    return Ok(r);
+                }
+            }
             if let Err(reply) = registration_mode_from_env(env).check_register() {
                 return Ok(reply);
             }
@@ -527,6 +841,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let admin_password = env.secret("ADMIN_PASSWORD")?.to_string();
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_bootstrap_root_db(
                     db,
                     key.as_deref(),
@@ -543,12 +862,22 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_enroll_vault_db(db, key.as_deref(), &session_secret, body)
             })
         }
         (Method::Get, "/api/cloud-auth/unlock-share") => {
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_unlock_share_get_db(db, key.as_deref(), &session_secret)
             })
         }
@@ -560,6 +889,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_unlock_share_post_opts_db(
                     db,
                     key.as_deref(),
@@ -581,6 +915,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 Err(r) => return Ok(r),
             };
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_unlock_share_delete_opts_db(
                     db,
                     key.as_deref(),
@@ -605,6 +944,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_recover_unlock_db(db, &origin, &session_secret, body)
             })
         }
@@ -624,6 +968,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_recover_commit_db(db, &origin, &session_secret, body)
             })
         }
@@ -644,6 +993,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_password_db(db, key.as_deref(), &origin, &session_secret, https, body)
             })
         }
@@ -659,15 +1013,27 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     None => return Ok(Reply::error("Invalid key_version parameter", 400)),
                 },
             };
+            let key_pre = key.clone();
             let query = transact(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key_pre.as_deref(), expected_uid, false)
+                {
+                    return (Err(r), false);
+                }
                 (
-                    prepare_rotation_volumes_query_for_version(db, key.as_deref(), prior_ver),
+                    prepare_rotation_volumes_query_for_version(db, key_pre.as_deref(), prior_ver),
                     false,
                 )
             })?;
             let (uid, personal_tenant, kem_kid_hex, tenants) = match query {
                 Err(reply) => return Ok(reply),
-                Ok(None) => return Ok(Reply::ok(json!({ "ok": true, "volumes": [] }))),
+                Ok(None) => {
+                    return Ok(Reply::ok(json!({
+                        "ok": true,
+                        "volumes": [],
+                        "publisher_keys": [],
+                    })));
+                }
                 Ok(Some(q)) => q,
             };
             let mut fetched = Vec::new();
@@ -703,9 +1069,29 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     }
                 }
             }
+            // Re-verify live session + expected UID after remote Storage/outbox awaits (H6, B3).
             let reply = transact(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return (r, false);
+                }
+                let Some(sess_key) = key.as_deref().filter(|k| auth::signed_in(db, Some(k))) else {
+                    return (Reply::error("Sign in to Cloud first", 401), false);
+                };
+                let live_who = auth::identity(db, Some(sess_key));
+                if is_guest_id(live_who.id) || live_who.id != uid {
+                    return (Reply::error("cloud_session_changed", 409), false);
+                }
                 (
-                    assemble_rotation_volumes_response(db, uid, &personal_tenant, fetched),
+                    assemble_rotation_volumes_response_with_session(
+                        db,
+                        uid,
+                        Some(sess_key),
+                        &personal_tenant,
+                        &kem_kid_hex,
+                        fetched,
+                    ),
                     false,
                 )
             })?;
@@ -714,6 +1100,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         (Method::Get, "/api/cloud-auth/prior-keys") => {
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             let reply = transact(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return (r, false);
+                }
                 (
                     cloud_auth_prior_keys_list_db(db, key.as_deref(), &session_secret),
                     false,
@@ -732,9 +1123,15 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let force = url
                 .query_pairs()
                 .any(|(k, v)| k == "force" && v == "1");
+            let key_pre = key.clone();
             let prepared = transact(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key_pre.as_deref(), expected_uid, false)
+                {
+                    return (Err(r), false);
+                }
                 (
-                    prepare_prior_key_delete_db(db, key.as_deref(), key_version),
+                    prepare_prior_key_delete_db(db, key_pre.as_deref(), key_version),
                     false,
                 )
             })?;
@@ -742,8 +1139,8 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 Ok(v) => v,
                 Err(reply) => return Ok(reply),
             };
+            let mut pending_volumes = Vec::new();
             if !force {
-                let mut pending_volumes = Vec::new();
                 for tenant in &tenants {
                     if let Err(err) =
                         crate::tenancy::drain_pending_volume_revocations(env, state, tenant, None)
@@ -785,38 +1182,100 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                         }
                     }
                 }
-                if !pending_volumes.is_empty() {
-                    return Ok(Reply {
-                        status: 409,
-                        body: json!({
-                            "ok": false,
-                            "error": "Prior key still has pending volume rotation handoffs; complete them via POST /api/cloud-auth/rotation-handoffs or pass ?force=1",
-                            "pending_volumes": pending_volumes,
-                        }),
-                        cookie: None,
-                        commit: false,
-                    });
-                }
             }
+            // Atomically re-verify live session, expected UID, and raw non-revoked publisher wrap
+            // dependencies (failing closed on malformed wrap JSON) inside the deletion tx (H5, B3).
             run(state, move |db| {
-                finalize_prior_key_delete_db(db, uid, key_version, force)
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
+                let Some(sess_key) = key.as_deref().filter(|k| auth::signed_in(db, Some(k))) else {
+                    return Reply::error("Sign in to Cloud first", 401);
+                };
+                let live_who = auth::identity(db, Some(sess_key));
+                if is_guest_id(live_who.id) || live_who.id != uid {
+                    return Reply::error("cloud_session_changed", 409);
+                }
+                finalize_prior_key_delete_with_pending_db(
+                    db,
+                    uid,
+                    key_version,
+                    force,
+                    pending_volumes,
+                )
             })
         }
         (Method::Post, "/api/cloud-auth/rotation-handoffs") => {
             if let Err(r) = request_origin(req, &url)? {
                 return Ok(r);
             }
-            let Ok(body) = req.json::<Value>().await else {
+            // Authenticate live session + expected UID BEFORE buffering/parsing body bytes (H7, B3).
+            let key_pre = key.clone();
+            let auth_check = transact(state, move |db| {
+                let res = auth::check_expected_uid_session(
+                    db,
+                    key_pre.as_deref(),
+                    expected_uid,
+                    false,
+                )
+                .and_then(|()| {
+                    let Some(sk) = key_pre.as_deref().filter(|k| auth::signed_in(db, Some(k)))
+                    else {
+                        return Err(Reply::error("Sign in to Cloud first", 401));
+                    };
+                    if is_guest_id(auth::identity(db, Some(sk)).id) {
+                        return Err(Reply::error("Sign in to Cloud first", 401));
+                    }
+                    Ok(())
+                });
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(reply);
+            }
+            let raw = match crate::tenancy::publisher_keys::read_bounded_body_bytes(
+                req,
+                MAX_ROTATION_REQ_BYTES,
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(reply) => return Ok(reply),
+            };
+            let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
                 return Ok(Reply::error("Invalid rotation handoffs request", 400));
             };
             let prepared = transact(state, move |db| {
-                (prepare_rotation_handoffs_db(db, key.as_deref(), body), false)
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return (Err(r), false);
+                }
+                match prepare_rotation_handoffs_db(db, key.as_deref(), body) {
+                    Ok(mut plan) => {
+                        let pub_rewrapped = if !plan.publisher_key_rewraps.is_empty() {
+                            let items = std::mem::take(&mut plan.publisher_key_rewraps);
+                            crate::tenancy::publisher_keys::apply_publisher_key_rewraps(
+                                db,
+                                plan.uid,
+                                &plan.caller_username,
+                                items,
+                            )
+                        } else {
+                            0
+                        };
+                        (Ok((plan, pub_rewrapped)), pub_rewrapped > 0)
+                    }
+                    Err(reply) => (Err(reply), false),
+                }
             })?;
-            let plan = match prepared {
+            let (plan, pub_rewrapped) = match prepared {
                 Ok(p) => p,
                 Err(reply) => return Ok(reply),
             };
-            if plan.commands.is_empty() {
+            if plan.commands.is_empty() && pub_rewrapped == 0 {
                 let retained = plan.had_prior_keys;
                 return Ok(Reply::ok(json!({
                     "ok": true,
@@ -826,6 +1285,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     "staged": [],
                     "staged_count": 0usize,
                     "skipped_handoffs": [],
+                    "publisher_keys_rewrapped": 0usize,
                     "prior_key_retained": retained,
                     "pruned_prior_key_versions": [],
                 })));
@@ -858,7 +1318,22 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                         503,
                     ));
                 }
-                match crate::storage_do::deliver_rotation_handoffs_cmd(env, cmd).await {
+                let tenant_for_iam = cmd.tenant.clone();
+                let vols_for_iam: Vec<String> =
+                    cmd.handoffs.iter().map(|h| h.volume_id.0.clone()).collect();
+                let iam_map = transact(state, move |db| {
+                    (
+                        crate::tenancy::volume_iam_allowed_kids_map(
+                            db,
+                            &tenant_for_iam,
+                            vols_for_iam,
+                        ),
+                        false,
+                    )
+                })?;
+                match crate::storage_do::deliver_rotation_handoffs_cmd(env, cmd, Some(&iam_map))
+                    .await
+                {
                     Ok(outcome) => {
                         applied += outcome.applied;
                         already_done += outcome.already_done;
@@ -940,6 +1415,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 "staged": staged_items,
                 "staged_count": staged_count,
                 "skipped_handoffs": skipped_handoffs,
+                "publisher_keys_rewrapped": pub_rewrapped,
                 "prior_key_retained": prior_key_retained,
                 "pruned_prior_key_versions": pruned_versions,
             })))
@@ -956,11 +1432,49 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 Ok(o) => o,
                 Err(r) => return Ok(r),
             };
-            let Ok(body) = req.json::<Value>().await else {
+            // Authenticate live session + expected UID BEFORE buffering/parsing body bytes (H7, B3).
+            let key_pre = key.clone();
+            let auth_check = transact(state, move |db| {
+                let res = auth::check_expected_uid_session(
+                    db,
+                    key_pre.as_deref(),
+                    expected_uid,
+                    false,
+                )
+                .and_then(|()| {
+                    let Some(sk) = key_pre.as_deref().filter(|k| auth::signed_in(db, Some(k)))
+                    else {
+                        return Err(Reply::error("Sign in to Cloud first", 401));
+                    };
+                    if is_guest_id(auth::identity(db, Some(sk)).id) {
+                        return Err(Reply::error("Sign in to Cloud first", 401));
+                    }
+                    Ok(())
+                });
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(reply);
+            }
+            let raw = match crate::tenancy::publisher_keys::read_bounded_body_bytes(
+                req,
+                MAX_ROTATION_REQ_BYTES,
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(reply) => return Ok(reply),
+            };
+            let Ok(body) = serde_json::from_slice::<Value>(&raw) else {
                 return Ok(Reply::error("Invalid identity rotation request", 400));
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
             let (mut reply, plan_opt) = transact(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return ((r, None), false);
+                }
                 let (reply, plan_opt) = cloud_auth_rotate_identity_db_with_outbox(
                     db,
                     key.as_deref(),
@@ -1060,6 +1574,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 return Ok(Reply::error("Invalid sudo request", 400));
             };
             run(state, move |db| {
+                if let Err(r) =
+                    auth::check_expected_uid_session(db, key.as_deref(), expected_uid, false)
+                {
+                    return r;
+                }
                 cloud_auth_sudo_db(db, key.as_deref(), &origin, body)
             })
         }
@@ -1067,7 +1586,13 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?;
             let auth_hdr = req.headers().get("Authorization")?;
             run(state, move |db| {
-                pat_list_reply(db, proc_token.as_deref(), auth_hdr.as_deref(), key.as_deref())
+                pat_list_reply_checked(
+                    db,
+                    proc_token.as_deref(),
+                    auth_hdr.as_deref(),
+                    key.as_deref(),
+                    expected_uid,
+                )
             })
         }
         (Method::Post, "/api/cloud-auth/pats") => {
@@ -1079,11 +1604,12 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 Err(r) => return Ok(r),
             };
             run(state, move |db| {
-                pat_create_reply(
+                pat_create_reply_checked(
                     db,
                     proc_token.as_deref(),
                     auth_hdr.as_deref(),
                     key.as_deref(),
+                    expected_uid,
                     req_body,
                 )
             })
@@ -1091,13 +1617,19 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
         (Method::Delete, ep) if ep.starts_with("/api/cloud-auth/pats/") => {
             let proc_token = req.headers().get("X-Process-Token")?;
             let auth_hdr = req.headers().get("Authorization")?;
-            let pat_id = ep["/api/cloud-auth/pats/".len()..].to_owned();
+            let pat_id = match crate::tenancy::decode_path_segment(
+                &ep["/api/cloud-auth/pats/".len()..],
+            ) {
+                Ok(id) => id,
+                Err(r) => return Ok(r),
+            };
             run(state, move |db| {
-                pat_revoke_reply(
+                pat_revoke_reply_checked(
                     db,
                     proc_token.as_deref(),
                     auth_hdr.as_deref(),
                     key.as_deref(),
+                    expected_uid,
                     &pat_id,
                 )
             })
@@ -1133,10 +1665,25 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let guest = auth::guest_key(req);
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
+            let sysroot_id = req.headers().get("X-OS-Sysroot")?;
+            let mut external_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
+            if let Some(ref mut ext) = external_auth
+                && req
+                    .headers()
+                    .get(crate::tenancy::HDR_INTERNAL_RO)?
+                    .as_deref()
+                    == Some("1")
+            {
+                ext.read_only = true;
+            }
             run(state, move |db| {
-                read_path(
+                read_path_with_auth(
                     db,
                     &path,
+                    sysroot_id.as_deref(),
+                    external_auth,
+                    claim_generation,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
@@ -1204,29 +1751,57 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let index = param("index").parse::<u64>().unwrap_or(u64::MAX);
             let length = param("length").parse::<u64>().unwrap_or(0);
             let guest = auth::guest_key(req);
-            let proc_token = req.headers().get("X-Process-Token")?;
-            let instance_id = req.headers().get("X-OS-Instance")?;
+            let proc_token = req.headers().get("X-Process-Token")?.filter(|s| !s.is_empty());
+            let instance_id = req.headers().get("X-OS-Instance")?.filter(|s| !s.is_empty());
+            let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
+            if let Some(ref mut ext) = ext_auth
+                && req
+                    .headers()
+                    .get(crate::tenancy::HDR_INTERNAL_RO)?
+                    .as_deref()
+                    == Some("1")
+            {
+                ext.read_only = true;
+            }
+            // R4 H1: Revalidate live primary IAM for secondary `JobRunner` binary writes.
+            if let Some(ref ext) = ext_auth
+                && proc_token.is_some()
+                && ext.credential.is_none()
+            {
+                let Some(cg) = claim_generation else {
+                    return Ok(errno_reply(&abi::Errno::ESTALE.into()));
+                };
+                match crate::authorize_sysroot_job_edge(env, ext, cg, ext.read_only).await? {
+                    Ok(fresh) => ext_auth = Some(fresh),
+                    Err(resp) => {
+                        let status = resp.status_code();
+                        let errno = match status {
+                            409 | 412 => abi::Errno::ESTALE,
+                            404 => abi::Errno::ENOENT,
+                            500..=599 => abi::Errno::EIO,
+                            _ => abi::Errno::EACCES,
+                        };
+                        return Ok(errno_reply(&errno.into()));
+                    }
+                }
+            }
             run(state, move |db| {
-                let row = match process_caller(
+                let (row, who, sid) = match resolve_pwrite_caller(
                     db,
+                    ext_auth,
+                    claim_generation,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
                     release.as_deref(),
-                    None,
                 ) {
-                    Ok(row) => row,
+                    Ok(v) => v,
                     Err(error) => return errno_reply(&error).keep(),
                 };
-                let who = row.as_ref().map_or_else(
-                    || auth::identity_of(db, key.as_deref(), guest.as_deref()),
-                    |row| row.identity(),
-                );
-                let sid = crate::creds::sid_of(db, key.as_deref(), guest.as_deref(), row.as_ref())
-                    .unwrap_or_default();
                 if let Some(epoch) = &epoch
-                    && let Err(error) = crate::fds::check_epoch(Some(&sid), epoch)
+                    && let Err(error) = crate::fds::check_epoch_for_db(db, Some(&sid), epoch)
                 {
                     return errno_reply(&error).keep();
                 }
@@ -1252,29 +1827,57 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 return Ok(Reply::error("Invalid write", 400));
             };
             let guest = auth::guest_key(req);
-            let proc_token = req.headers().get("X-Process-Token")?;
-            let instance_id = req.headers().get("X-OS-Instance")?;
+            let proc_token = req.headers().get("X-Process-Token")?.filter(|s| !s.is_empty());
+            let instance_id = req.headers().get("X-OS-Instance")?.filter(|s| !s.is_empty());
+            let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
+            if let Some(ref mut ext) = ext_auth
+                && req
+                    .headers()
+                    .get(crate::tenancy::HDR_INTERNAL_RO)?
+                    .as_deref()
+                    == Some("1")
+            {
+                ext.read_only = true;
+            }
+            // R4 H1: Revalidate live primary IAM post-R2-PUT before committing a secondary job chunk.
+            if let Some(ref ext) = ext_auth
+                && proc_token.is_some()
+                && ext.credential.is_none()
+            {
+                let Some(cg) = claim_generation else {
+                    return Ok(errno_reply(&abi::Errno::ESTALE.into()));
+                };
+                match crate::authorize_sysroot_job_edge(env, ext, cg, ext.read_only).await? {
+                    Ok(fresh) => ext_auth = Some(fresh),
+                    Err(resp) => {
+                        let status = resp.status_code();
+                        let errno = match status {
+                            409 | 412 => abi::Errno::ESTALE,
+                            404 => abi::Errno::ENOENT,
+                            500..=599 => abi::Errno::EIO,
+                            _ => abi::Errno::EACCES,
+                        };
+                        return Ok(errno_reply(&errno.into()));
+                    }
+                }
+            }
             run(state, move |db| {
-                let row = match process_caller(
+                let (row, who, sid) = match resolve_pwrite_caller(
                     db,
+                    ext_auth,
+                    claim_generation,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
                     release.as_deref(),
-                    None,
                 ) {
-                    Ok(row) => row,
+                    Ok(v) => v,
                     Err(error) => return errno_reply(&error).keep(),
                 };
-                let who = row.as_ref().map_or_else(
-                    || auth::identity_of(db, key.as_deref(), guest.as_deref()),
-                    |row| row.identity(),
-                );
-                let sid = crate::creds::sid_of(db, key.as_deref(), guest.as_deref(), row.as_ref())
-                    .unwrap_or_default();
                 if let Some(epoch) = &chunk.epoch
-                    && let Err(error) = crate::fds::check_epoch(Some(&sid), epoch)
+                    && let Err(error) = crate::fds::check_epoch_for_db(db, Some(&sid), epoch)
                 {
                     return errno_reply(&error).keep();
                 }
@@ -1436,11 +2039,17 @@ pub async fn kick(env: &Env, reply: &Value) -> bool {
     let woken = async {
         let mut init = RequestInit::new();
         init.with_method(Method::Post);
-        init.with_body(Some(
-            json!({"job": job, "token": reply["token"]})
-                .to_string()
-                .into(),
-        ));
+        let mut payload = json!({"job": job, "token": reply["token"]});
+        if let Some(obj) = payload.as_object_mut() {
+            for field in ["authority_do", "sysroot_id", "claim_generation", "internal_caller"] {
+                if let Some(val) = reply.get(field)
+                    && !val.is_null()
+                {
+                    obj.insert(field.into(), val.clone());
+                }
+            }
+        }
+        init.with_body(Some(payload.to_string().into()));
         env.durable_object("JOBS")?
             .id_from_name(job)?
             .get_stub()?
@@ -1483,7 +2092,8 @@ pub fn finish_recording(db: &mut Db, file: &File) {
         end_live(db, file, &path);
     }
     // A recording takes only its next chunk, so what arrived is all there, in order.
-    if file.size == 0 {
+    // R4 H6: Never silently publish an unverified digest-bound recording.
+    if file.size == 0 || file.sha256.is_some() {
         return cancel(db, file);
     }
     db.finish_file(&file.id);
@@ -2104,198 +2714,117 @@ pub(crate) fn cloud_auth_login_db(
         return consume_challenge_on_error(db, &body, Reply::error("Invalid login request", 400));
     };
     let now = auth::now();
-    let who = auth::identity(db, key);
-    let prev_sess = key.and_then(|k| db.session(k));
-    let mut consumed_sudo_challenge = false;
 
+    // Phase 2 (#133): cross-account `login.sudo` and `login.switch` are disabled. All cloud
+    // accounts are equal peers; switching to a different account requires a normal direct login
+    // (`switch: false`) verifying that target account's own single-use PQC ML-DSA-87 challenge.
     if login.sudo {
-        let has_ch = login.challenge_id.as_deref().is_some_and(|s| !s.is_empty());
-        let has_sig = login.signature_b64.as_deref().is_some_and(|s| !s.is_empty());
-        if has_ch || has_sig {
-            if !has_ch || !has_sig {
-                return consume_challenge_on_error(
-                    db,
-                    &body,
-                    Reply::error(
-                        "challenge_id and signature_b64 are required for sudo reauthentication",
-                        400,
-                    ),
-                );
-            }
-            let sudo_res = cloud_auth_sudo_db(
-                db,
-                key,
-                origin,
-                json!({
-                    "challenge_id": login.challenge_id.as_deref().unwrap_or_default(),
-                    "signature_b64": login.signature_b64.as_deref().unwrap_or_default(),
-                }),
-            );
-            if sudo_res.status != 200 {
-                return sudo_res;
-            }
-            consumed_sudo_challenge = true;
-        } else if let Err(message) = auth::elevated(db, key, true) {
-            return denied(&message, &who);
-        }
+        return consume_challenge_on_error(
+            db,
+            &body,
+            Reply::error(
+                "Cross-account sudo login is disabled; use POST /api/cloud-auth/sudo for self step-up reauthentication",
+                403,
+            ),
+        );
     }
-
-    let bypass_challenge = login.sudo || (login.switch && who.id == 0);
-    if !bypass_challenge {
-        let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
-            return Reply::error("challenge_id is required", 400);
-        };
-        let Some(sig_b64) = login.signature_b64.as_deref().filter(|s| !s.is_empty()) else {
+    if login.switch {
+        let same_account = key
+            .filter(|k| auth::signed_in(db, Some(k)))
+            .map(|k| auth::identity(db, Some(k)))
+            .filter(|who| !is_guest_id(who.id))
+            .is_some_and(|who| db.username(who.id) == login.username);
+        if !same_account {
             return consume_challenge_on_error(
                 db,
                 &body,
-                Reply::error("signature_b64 is required", 400),
+                Reply::error(
+                    "Cross-account switch login is disabled; sign in directly with switch: false",
+                    403,
+                ),
             );
-        };
-        // Atomically consume single-use challenge FIRST; always `.keep()` after consuming
-        // so failed signature / origin / lock checks cannot allow challenge replay.
-        // Normalize ALL unauthenticated verification failures to identical 401 message (M8).
-        let Some(ch) = db.consume_auth_challenge(ch_id, now) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if ch.expires_at <= now
-            || ch.username != login.username
-            || ch.purpose != "login"
-            || ch.origin != origin
-        {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
         }
-        let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(sig_b64) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
-        else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        let Some(user) = db.user(&login.username) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if user.locked {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        let Some(pqc) = db.user_pqc_keys(user.id) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if pqc.keyless || pqc.user_id != ch.user_id {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        let Some(auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        let Ok(auth_pk) =
-            auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
-        else {
-            // Never distinguish corrupt stored verification key before proof succeeds (M8).
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if !pqc_auth::verify_login_challenge(
-            &auth_pk,
-            origin,
-            &pqc.user_id,
-            &ch.challenge_id,
-            &nonce_bytes,
-            &sig_bytes,
-        ) {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        if user.id == 0 && crate::tenancy::break_glass_disabled(db) {
-            return Reply::error(
-                "Break-glass root cloud sign-in is disabled; sign in with an organization account",
-                403,
-            )
-            .keep();
-        }
-        let pw_wrapped_keys = match open_wrapped_slot(
-            session_secret,
-            &pqc.user_id,
-            pqc_auth::SLOT_PASSWORD,
-            pqc.pw_wrapped_at_rest.as_deref(),
-        ) {
-            Ok(w) => w,
-            Err(r) => return r.keep(),
-        };
-        let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
-            return storage_integrity_error("missing persisted recovery_salt_b64").keep();
-        };
-        // NEVER reuse an OIDC or unattributed legacy session cookie on PQC password login:
-        // always revoke it and mint a brand-new PQC session so OIDC bearers cannot be relabeled
-        // as PQC to survive provider revocation! Report `session_preserved` accurately.
-        let can_reuse_pqc = key.is_some_and(|k| db.session_is_pqc_reusable(k));
-        let (mut reply_body, token, session_preserved) = if can_reuse_pqc {
-            let (body, tok) = auth::renew_or_issue(db, existing_token, key, user.id);
-            let preserved = existing_token.is_some_and(|prev| prev == tok);
-            (body, tok, preserved)
-        } else {
-            let (body, tok) = auth::issue(db, key, user.id);
-            (body, tok, false)
-        };
-        record_pqc_session_meta(db, &token);
-        // Do NOT auto-mint a server unlock_share during login (H6).
-        if let Some(obj) = reply_body.as_object_mut() {
-            obj.insert("signed_in".into(), json!(true));
-            obj.insert("session_preserved".into(), json!(session_preserved));
-            obj.insert("cloud_user".into(), json!(login.username));
-            obj.insert("user_id".into(), json!(pqc.user_id));
-            obj.insert("key_version".into(), json!(pqc.key_version));
-            obj.insert("keyless".into(), json!(false));
-            obj.insert("ml_kem_1024_pk_b64".into(), json!(pqc.ml_kem_1024_pk_b64));
-            obj.insert("ml_dsa_87_pk_b64".into(), json!(pqc.ml_dsa_87_pk_b64));
-            obj.insert("pw_wrapped_keys".into(), json!(pw_wrapped_keys));
-            obj.insert("recovery_salt_b64".into(), json!(recovery_salt_b64));
-        }
-        return Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL));
     }
 
-    // Elevated sudo or privileged root switch path (M1): if a `challenge_id` was submitted
-    // on the root switch bypass path (and not already consumed by sudo above), ALWAYS burn it
-    // persistently so submitted signed challenges can never remain valid until expiry.
-    let mut consumed_bypass_challenge = consumed_sudo_challenge;
-    if !consumed_sudo_challenge
-        && let Some(ch_id) = login
-            .challenge_id
-            .as_deref()
-            .filter(|s| !s.is_empty() && s.len() <= 96)
-        && db.consume_auth_challenge(ch_id, now).is_some()
+    let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Reply::error("challenge_id is required", 400);
+    };
+    let Some(sig_b64) = login.signature_b64.as_deref().filter(|s| !s.is_empty()) else {
+        return consume_challenge_on_error(db, &body, Reply::error("signature_b64 is required", 400));
+    };
+    // Atomically consume single-use challenge FIRST; always `.keep()` after consuming
+    // so failed signature / origin / lock checks cannot allow challenge replay.
+    // Normalize ALL unauthenticated verification failures to identical 401 message (M8).
+    let Some(ch) = db.consume_auth_challenge(ch_id, now) else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    if ch.expires_at <= now
+        || ch.username != login.username
+        || ch.purpose != "login"
+        || ch.origin != origin
     {
-        consumed_bypass_challenge = true;
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     }
-
-    // If any challenge was consumed above, persist its consumption independently of switch
-    // failure while reverting any temporary sudo_until bump (M1).
-    let fail_switch = |db: &mut Db, msg: &str, status: u16| -> Reply {
-        if consumed_sudo_challenge {
-            if let (Some(k), Some(prev)) = (key, &prev_sess) {
-                db.set_session(k, prev);
-            }
-            Reply::error(msg, status).keep()
-        } else if consumed_bypass_challenge {
-            Reply::error(msg, status).keep()
-        } else {
-            Reply::error(msg, status)
-        }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(sig_b64) else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     };
     let Some(user) = db.user(&login.username) else {
-        return fail_switch(db, "Account does not exist", 404);
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     };
     if user.locked {
-        return fail_switch(
-            db,
-            "Account is locked; use usermod -U to unlock it first",
-            403,
-        );
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     }
-    if user.id == 0 && !login.sudo && crate::tenancy::break_glass_disabled(db) {
-        return fail_switch(
-            db,
+    let Some(pqc) = db.user_pqc_keys(user.id) else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    }
+    let Some(auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    let Ok(auth_pk) =
+        auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
+    else {
+        // Never distinguish corrupt stored verification key before proof succeeds (M8).
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    if !pqc_auth::verify_login_challenge(
+        &auth_pk,
+        origin,
+        &pqc.user_id,
+        &ch.challenge_id,
+        &nonce_bytes,
+        &sig_bytes,
+    ) {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    }
+    if user.id == 0 && crate::tenancy::break_glass_disabled(db) {
+        return Reply::error(
             "Break-glass root cloud sign-in is disabled; sign in with an organization account",
             403,
-        );
+        )
+        .keep();
     }
+    let pw_wrapped_keys = match open_wrapped_slot(
+        session_secret,
+        &pqc.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        pqc.pw_wrapped_at_rest.as_deref(),
+    ) {
+        Ok(w) => w,
+        Err(r) => return r.keep(),
+    };
+    let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
+        return storage_integrity_error("missing persisted recovery_salt_b64").keep();
+    };
+    // NEVER reuse an OIDC or unattributed legacy session cookie on PQC password login:
+    // always revoke it and mint a brand-new PQC session so OIDC bearers cannot be relabeled
+    // as PQC to survive provider revocation! Report `session_preserved` accurately.
     let can_reuse_pqc = key.is_some_and(|k| db.session_is_pqc_reusable(k));
     let (mut reply_body, token, session_preserved) = if can_reuse_pqc {
         let (body, tok) = auth::renew_or_issue(db, existing_token, key, user.id);
@@ -2306,21 +2835,18 @@ pub(crate) fn cloud_auth_login_db(
         (body, tok, false)
     };
     record_pqc_session_meta(db, &token);
-    // Do NOT auto-mint a server unlock_share during login/switch (H6).
-    let pqc = (!is_guest_id(user.id)).then(|| ensure_user_pqc_row(db, user.id));
+    // Do NOT auto-mint a server unlock_share during login (H6).
     if let Some(obj) = reply_body.as_object_mut() {
         obj.insert("signed_in".into(), json!(true));
         obj.insert("session_preserved".into(), json!(session_preserved));
         obj.insert("cloud_user".into(), json!(login.username));
-        if let Some(k) = pqc {
-            let rec_salt = effective_recovery_salt_b64(&k);
-            obj.insert("user_id".into(), json!(k.user_id));
-            obj.insert("key_version".into(), json!(k.key_version));
-            obj.insert("keyless".into(), json!(k.keyless));
-            obj.insert("ml_kem_1024_pk_b64".into(), json!(k.ml_kem_1024_pk_b64));
-            obj.insert("ml_dsa_87_pk_b64".into(), json!(k.ml_dsa_87_pk_b64));
-            obj.insert("recovery_salt_b64".into(), json!(rec_salt));
-        }
+        obj.insert("user_id".into(), json!(pqc.user_id));
+        obj.insert("key_version".into(), json!(pqc.key_version));
+        obj.insert("keyless".into(), json!(false));
+        obj.insert("ml_kem_1024_pk_b64".into(), json!(pqc.ml_kem_1024_pk_b64));
+        obj.insert("ml_dsa_87_pk_b64".into(), json!(pqc.ml_dsa_87_pk_b64));
+        obj.insert("pw_wrapped_keys".into(), json!(pw_wrapped_keys));
+        obj.insert("recovery_salt_b64".into(), json!(recovery_salt_b64));
     }
     Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL))
 }
@@ -3511,16 +4037,25 @@ pub(crate) fn cloud_auth_rotate_identity_db(
         volume_handoffs: Vec<RotateVolumeHandoffReq>,
         #[serde(default)]
         staged_handoff_digests: Vec<auth::StagedHandoffDigest>,
+        #[serde(default)]
+        publisher_key_rewraps: Vec<crate::tenancy::publisher_keys::PublisherKeyRewrapItem>,
     }
-    let Ok(req) = serde_json::from_value::<RotateIdentityReq>(body.clone()) else {
-        return consume_challenge_on_error(
-            db,
-            &body,
-            Reply::error(
-                "Invalid identity rotation request (recovery_sig_b64 is required)",
-                400,
-            ),
+    let raw_challenge_id = body
+        .get("challenge_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
+        .map(str::to_owned);
+    let Ok(req) = serde_json::from_value::<RotateIdentityReq>(body) else {
+        let err = Reply::error(
+            "Invalid identity rotation request (recovery_sig_b64 is required)",
+            400,
         );
+        if let Some(ch_id) = raw_challenge_id.as_deref()
+            && db.consume_auth_challenge(ch_id, auth::now()).is_some()
+        {
+            return err.keep();
+        }
+        return err;
     };
     // Consume single-use challenge FIRST before payload validation (M1).
     let now = auth::now();
@@ -3538,6 +4073,21 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     }
     if req.volume_handoffs.len() > 256 {
         return Reply::error("Too many volume_handoffs in identity rotation request", 400).keep();
+    }
+    if req
+        .volume_handoffs
+        .iter()
+        .try_fold(0usize, |acc, h| {
+            acc.checked_add(h.update.wraps.len())
+                .filter(|&sum| sum <= MAX_ROTATION_TOTAL_WRAPS)
+        })
+        .is_none()
+    {
+        return Reply::error(
+            "Too many total wraps across volume_handoffs (maximum 512 per request)",
+            400,
+        )
+        .keep();
     }
     let personal_tenant = format!("u{}", who.id);
     let mut resolved_handoff_tenants = Vec::with_capacity(req.volume_handoffs.len());
@@ -3854,6 +4404,47 @@ pub(crate) fn cloud_auth_rotate_identity_db(
             .push(d.clone());
     }
 
+    // Validate optional `publisher_key_rewraps` targeting the replacement `ml_kem_1024_pk`
+    // BEFORE mutating `user_pqc_keys` so invalid/incomplete wraps fail closed cleanly.
+    // Note: `PublisherKeyWrapV1.granter_dsa_kid_hex` uses `pqc_verify::key_id_hex("ml-dsa-87", vk)`
+    // (accepting either caller's outgoing or incoming ML-DSA-87 key, uniform within each item).
+    let prepared_pub_rewraps = if req.publisher_key_rewraps.is_empty() {
+        Vec::new()
+    } else {
+        let mut pub_granter_vks = vec![(
+            pqc_verify::key_id_hex("ml-dsa-87", &new_dsa_pk),
+            new_dsa_pk,
+        )];
+        if let Some((_, _, ref old_dsa_b64)) = old_key_pair
+            && let Ok(old_dsa_pk) =
+                auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                    old_dsa_b64,
+                    "old_ml_dsa_87_pk",
+                )
+        {
+            let old_pub_kid = pqc_verify::key_id_hex("ml-dsa-87", &old_dsa_pk);
+            if !pub_granter_vks.iter().any(|(k, _)| k == &old_pub_kid) {
+                pub_granter_vks.push((old_pub_kid, old_dsa_pk));
+            }
+        }
+        let old_kem_kids: Vec<String> = old_key_pair
+            .as_ref()
+            .map(|(ok, _, _)| vec![ok.clone()])
+            .unwrap_or_default();
+        match crate::tenancy::publisher_keys::validate_publisher_key_rewraps(
+            db,
+            who.id,
+            Some(sess_key),
+            &old_kem_kids,
+            &new_kem_kid,
+            &pub_granter_vks,
+            &req.publisher_key_rewraps,
+        ) {
+            Ok(p) => p,
+            Err(r) => return r.keep(),
+        }
+    };
+
     let mut tenants_set = std::collections::BTreeSet::new();
     tenants_set.insert(personal_tenant.clone());
     tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
@@ -3955,6 +4546,18 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     pqc.recovery_wrapped_at_rest = Some(rec_sealed);
     pqc.updated_at = now;
     db.set_user_pqc_keys(&pqc);
+    // Atomically install validated publisher-key re-wraps in this exact same transaction without
+    // clearing `rotation_required` if already flagged.
+    let publisher_keys_rewrapped = if prepared_pub_rewraps.is_empty() {
+        0
+    } else {
+        crate::tenancy::publisher_keys::apply_publisher_key_rewraps(
+            db,
+            who.id,
+            &caller_name,
+            prepared_pub_rewraps,
+        )
+    };
     // Persist durable `<= 1 MiB` `pending_volume_revocations` outbox rows inside this exact same
     // transaction using `reason = identity_rotation` so sole-owner/sole-writer populated volumes
     // never drop their last writer wrap before a replacement wrap for `new_kem_kid` is stored!
@@ -3975,6 +4578,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
         "recovery_salt_b64": recovery_salt_b64,
         "prior_key_retained": prior_key_archived,
         "skipped_handoffs": [],
+        "publisher_keys_rewrapped": publisher_keys_rewrapped,
     }))
     .cookie(auth::cookie(https, &token, auth::TTL))
 }
@@ -4044,10 +4648,30 @@ fn prepare_rotation_volumes_query_for_version(
     )))
 }
 
+#[cfg(test)]
 fn assemble_rotation_volumes_response(
     db: &Db,
     uid: u32,
     personal_tenant: &str,
+    kem_kid_hex: &str,
+    fetched: Vec<(String, Vec<crate::storage_do::RotationVolumeDoInfo>)>,
+) -> Reply {
+    assemble_rotation_volumes_response_with_session(
+        db,
+        uid,
+        None,
+        personal_tenant,
+        kem_kid_hex,
+        fetched,
+    )
+}
+
+fn assemble_rotation_volumes_response_with_session(
+    db: &Db,
+    uid: u32,
+    session_key: Option<&str>,
+    personal_tenant: &str,
+    kem_kid_hex: &str,
     fetched: Vec<(String, Vec<crate::storage_do::RotationVolumeDoInfo>)>,
 ) -> Reply {
     use std::collections::HashSet;
@@ -4066,14 +4690,35 @@ fn assemble_rotation_volumes_response(
             };
             // Reuse canonical member/granter filtering helper so revoked granters are NEVER
             // labeled `active: true`.
-            let filtered =
+            let mut filtered =
                 crate::pack_gateway::filter_revoked_member_keys(dir, &vol.revoked_kids);
+            let revoked_set: HashSet<&str> =
+                vol.revoked_kids.iter().map(String::as_str).collect();
+            let other_wrap_kids: HashSet<&str> = vol
+                .other_active_wrap_kids
+                .iter()
+                .map(String::as_str)
+                .filter(|k| !revoked_set.contains(*k))
+                .collect();
+            // Phase 2 (#133): approved-only rotation recipients. Never emit IAM-allowed org
+            // members who do not already hold a current-epoch active non-revoked wrap.
+            filtered.members.retain(|m| {
+                (m.principal_kind == "user" && m.uid == uid)
+                    || other_wrap_kids.contains(m.kem_kid_hex.as_str())
+            });
+            let approved_other_wrap_kids: Vec<String> = vol
+                .other_active_wrap_kids
+                .iter()
+                .filter(|kid| {
+                    !revoked_set.contains(kid.as_str())
+                        && filtered.members.iter().any(|m| {
+                            !(m.principal_kind == "user" && m.uid == uid)
+                                && m.kem_kid_hex == **kid
+                        })
+                })
+                .cloned()
+                .collect();
             if !is_personal && !vol.sole_owner {
-                let other_wrap_kids: HashSet<&str> = vol
-                    .other_active_wrap_kids
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
                 let has_other_active_writer = filtered.members.iter().any(|m| {
                     let is_self = m.principal_kind == "user" && m.uid == uid;
                     if is_self || !other_wrap_kids.contains(m.kem_kid_hex.as_str()) {
@@ -4102,12 +4747,23 @@ fn assemble_rotation_volumes_response(
                 "meta": vol.meta,
                 "wraps": vol.wraps,
                 "sealed_keyring_b64": vol.sealed_keyring_b64,
+                "other_active_wrap_kids": approved_other_wrap_kids,
                 "members": filtered.members,
                 "granters": filtered.granters,
             }));
         }
     }
-    Reply::ok(json!({ "ok": true, "volumes": out }))
+    let publisher_keys = crate::tenancy::publisher_keys::list_rotation_publisher_keys(
+        db,
+        uid,
+        kem_kid_hex,
+        session_key,
+    );
+    Reply::ok(json!({
+        "ok": true,
+        "volumes": out,
+        "publisher_keys": publisher_keys,
+    }))
 }
 
 struct RotateIdentityOutboxPlan {
@@ -4132,10 +4788,19 @@ fn reconcile_prior_key_retention_db(
     let any_outbox_remaining = tenants
         .iter()
         .any(|t| !crate::tenancy::list_pending_volume_revocations(db, t, None).is_empty());
+    let any_pending_pub_wraps = crate::store::get_user_pqc_prior_key(db, uid, key_version)
+        .is_some_and(|pk| {
+            crate::tenancy::publisher_keys::has_pending_publisher_key_wraps(
+                db,
+                uid,
+                &pk.kem_kid_hex,
+            )
+        });
     if all_delivered_cleanly
         && no_skipped_handoffs
         && !any_pending_handoffs
         && !any_outbox_remaining
+        && !any_pending_pub_wraps
     {
         crate::store::delete_user_pqc_prior_key(db, uid, key_version);
         false
@@ -4218,7 +4883,42 @@ fn prepare_prior_key_delete_db(
     ))
 }
 
+#[cfg(test)]
 fn finalize_prior_key_delete_db(db: &mut Db, uid: u32, key_version: u32, force: bool) -> Reply {
+    finalize_prior_key_delete_with_pending_db(db, uid, key_version, force, Vec::new())
+}
+
+fn finalize_prior_key_delete_with_pending_db(
+    db: &mut Db,
+    uid: u32,
+    key_version: u32,
+    force: bool,
+    pending_volumes: Vec<Value>,
+) -> Reply {
+    let Some(prior) = crate::store::get_user_pqc_prior_key(db, uid, key_version) else {
+        return Reply::error("Prior key version not found", 404);
+    };
+    if !force {
+        let pending_pub_keys =
+            crate::tenancy::publisher_keys::list_pending_publisher_key_wrap_ids(
+                db,
+                uid,
+                &prior.kem_kid_hex,
+            );
+        if !pending_volumes.is_empty() || !pending_pub_keys.is_empty() {
+            return Reply {
+                status: 409,
+                body: json!({
+                    "ok": false,
+                    "error": "Prior key still has pending rotation handoffs; complete them via POST /api/cloud-auth/rotation-handoffs or pass ?force=1",
+                    "pending_volumes": pending_volumes,
+                    "pending_publisher_keys": pending_pub_keys,
+                }),
+                cookie: None,
+                commit: false,
+            };
+        }
+    }
     if !crate::store::delete_user_pqc_prior_key(db, uid, key_version) {
         return Reply::error("Prior key version not found", 404);
     }
@@ -4232,8 +4932,10 @@ fn finalize_prior_key_delete_db(db: &mut Db, uid: u32, key_version: u32, force: 
 
 struct PreparedRotationHandoffs {
     uid: u32,
+    caller_username: String,
     mode: crate::storage_do::RotationHandoffsMode,
     commands: Vec<crate::storage_do::RotationHandoffsCmd>,
+    publisher_key_rewraps: Vec<crate::tenancy::publisher_keys::PreparedPublisherKeyRewrap>,
     all_user_tenants: Vec<String>,
     prior_keys_to_check: Vec<(u32, String)>,
     had_prior_keys: bool,
@@ -4251,12 +4953,16 @@ fn prepare_rotation_handoffs_db(
     if is_guest_id(who.id) {
         return Err(Reply::error("Sign in to Cloud first", 401));
     }
+    let caller_username = db.username(who.id);
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RotationHandoffsReq {
+        #[serde(default)]
         handoffs: Vec<RotateVolumeHandoffReq>,
         #[serde(default)]
         prior_key_version: Option<u32>,
+        #[serde(default)]
+        publisher_key_rewraps: Vec<crate::tenancy::publisher_keys::PublisherKeyRewrapItem>,
     }
     let Ok(req) = serde_json::from_value::<RotationHandoffsReq>(body) else {
         return Err(Reply::error("Invalid rotation handoffs request", 400));
@@ -4264,6 +4970,20 @@ fn prepare_rotation_handoffs_db(
     if req.handoffs.len() > 256 {
         return Err(Reply::error(
             "Too many handoffs in batch (maximum 256 per request)",
+            400,
+        ));
+    }
+    if req
+        .handoffs
+        .iter()
+        .try_fold(0usize, |acc, h| {
+            acc.checked_add(h.update.wraps.len())
+                .filter(|&sum| sum <= MAX_ROTATION_TOTAL_WRAPS)
+        })
+        .is_none()
+    {
+        return Err(Reply::error(
+            "Too many total wraps across handoffs (maximum 512 per request)",
             400,
         ));
     }
@@ -4297,13 +5017,83 @@ fn prepare_rotation_handoffs_db(
         return Err(Reply::error("Prior key version not found", 404));
     }
     let personal_tenant = format!("u{}", who.id);
+    let prepared_pub_rewraps = if req.publisher_key_rewraps.is_empty() {
+        Vec::new()
+    } else {
+        if prior_keys.is_empty() {
+            return Err(Reply::error(
+                "No archived prior PQC key available for publisher key rotation recovery",
+                409,
+            ));
+        }
+        let mut pub_old_kems = Vec::new();
+        let mut pub_granter_vks = vec![(
+            pqc_verify::key_id_hex("ml-dsa-87", &current_dsa_pk),
+            current_dsa_pk,
+        )];
+        for pk_row in &prior_keys {
+            if let Some(want_ver) = req.prior_key_version
+                && pk_row.key_version != want_ver
+            {
+                continue;
+            }
+            if pk_row.kem_kid_hex != current_kem_kid
+                && !pub_old_kems.contains(&pk_row.kem_kid_hex)
+            {
+                pub_old_kems.push(pk_row.kem_kid_hex.clone());
+            }
+            if let Ok(vk) = auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                &pk_row.ml_dsa_87_pk_b64,
+                "prior_ml_dsa_87_pk",
+            ) {
+                let pub_kid = pqc_verify::key_id_hex("ml-dsa-87", &vk);
+                if !pub_granter_vks.iter().any(|(k, _)| k == &pub_kid) {
+                    pub_granter_vks.push((pub_kid, vk));
+                }
+            }
+        }
+        if pub_old_kems.is_empty() {
+            return Err(Reply::error(
+                "No archived prior PQC key available for publisher key rotation recovery",
+                409,
+            ));
+        }
+        crate::tenancy::publisher_keys::validate_publisher_key_rewraps(
+            db,
+            who.id,
+            Some(sess_key),
+            &pub_old_kems,
+            &current_kem_kid,
+            &pub_granter_vks,
+            &req.publisher_key_rewraps,
+        )?
+    };
     if req.handoffs.is_empty() {
+        let mut all_tenants_set = std::collections::BTreeSet::new();
+        all_tenants_set.insert(personal_tenant);
+        all_tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
+        let prior_keys_to_check = if prepared_pub_rewraps.is_empty() {
+            Vec::new()
+        } else {
+            prior_keys
+                .iter()
+                .filter(|r| {
+                    r.kem_kid_hex != current_kem_kid
+                        && req
+                            .prior_key_version
+                            .is_none_or(|want| r.key_version == want)
+                })
+                .map(|r| (r.key_version, r.kem_kid_hex.clone()))
+                .collect()
+        };
         return Ok(PreparedRotationHandoffs {
             uid: who.id,
+            caller_username,
             mode: crate::storage_do::RotationHandoffsMode::Apply,
             commands: Vec::new(),
-            all_user_tenants: vec![personal_tenant],
-            prior_keys_to_check: Vec::new(),
+            publisher_key_rewraps: prepared_pub_rewraps,
+            all_user_tenants: all_tenants_set.into_iter().collect(),
+            prior_keys_to_check,
             had_prior_keys: !prior_keys.is_empty(),
         });
     }
@@ -4452,6 +5242,12 @@ fn prepare_rotation_handoffs_db(
             });
     }
     let mode = inferred_mode.unwrap_or(crate::storage_do::RotationHandoffsMode::Apply);
+    if mode == crate::storage_do::RotationHandoffsMode::Stage && !prepared_pub_rewraps.is_empty() {
+        return Err(Reply::error(
+            "Cannot combine pre-rotation staged volume handoffs with post-rotation publisher_key_rewraps; submit publisher_key_rewraps inline with POST /api/cloud-auth/rotate-identity",
+            400,
+        ));
+    }
     let (old_recipient_kids, replacement_recipient_kid, prior_keys_to_check) = match mode {
         crate::storage_do::RotationHandoffsMode::Stage => {
             if req.prior_key_version.is_some() {
@@ -4538,8 +5334,10 @@ fn prepare_rotation_handoffs_db(
         .collect();
     Ok(PreparedRotationHandoffs {
         uid: who.id,
+        caller_username,
         mode,
         commands,
+        publisher_key_rewraps: prepared_pub_rewraps,
         all_user_tenants: all_tenants_set.into_iter().collect(),
         prior_keys_to_check,
         had_prior_keys: !prior_keys.is_empty(),
@@ -4618,11 +5416,13 @@ pub(crate) fn cloud_auth_sudo_db(
     if let Err(r) = reject_raw_password_field(&body) {
         return consume_challenge_on_error(db, &body, r);
     }
-    if !db.can_sudo(&who) {
+    // Phase 2 (#133): `pqcSudo` is self step-up reauthentication for ANY authenticated,
+    // unlocked, non-guest PQC cloud user (sets own `sessions.sudo_until`; no wheel/root elevation).
+    if db.user_by_id(who.id).is_none_or(|(_, u)| u.locked) {
         return consume_challenge_on_error(
             db,
             &body,
-            Reply::error("Current account is not in the wheel group", 403),
+            Reply::error("Account is locked or unavailable", 403),
         );
     }
     #[derive(Deserialize)]
@@ -4719,18 +5519,32 @@ pub(crate) fn interactive_pat_uid(
     Ok(who.id)
 }
 
+#[cfg(test)]
 pub(crate) fn pat_list_reply(
     db: &Db,
     proc_token: Option<&str>,
     auth_header: Option<&str>,
     session_key: Option<&str>,
 ) -> Reply {
-    match interactive_pat_uid(db, proc_token, auth_header, session_key) {
+    pat_list_reply_checked(db, proc_token, auth_header, session_key, None)
+}
+
+pub(crate) fn pat_list_reply_checked(
+    db: &Db,
+    proc_token: Option<&str>,
+    auth_header: Option<&str>,
+    session_key: Option<&str>,
+    expected_uid: Option<u32>,
+) -> Reply {
+    match interactive_pat_uid(db, proc_token, auth_header, session_key)
+        .and_then(|uid| auth::check_expected_uid_value(expected_uid, uid).map(|()| uid))
+    {
         Ok(uid) => list_pats_db(db, uid),
         Err(r) => r,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn pat_create_reply(
     db: &mut Db,
     proc_token: Option<&str>,
@@ -4738,12 +5552,26 @@ pub(crate) fn pat_create_reply(
     session_key: Option<&str>,
     req: os_cloud_iam::identity::CreatePatReq,
 ) -> Reply {
-    match interactive_pat_uid(db, proc_token, auth_header, session_key) {
+    pat_create_reply_checked(db, proc_token, auth_header, session_key, None, req)
+}
+
+pub(crate) fn pat_create_reply_checked(
+    db: &mut Db,
+    proc_token: Option<&str>,
+    auth_header: Option<&str>,
+    session_key: Option<&str>,
+    expected_uid: Option<u32>,
+    req: os_cloud_iam::identity::CreatePatReq,
+) -> Reply {
+    match interactive_pat_uid(db, proc_token, auth_header, session_key)
+        .and_then(|uid| auth::check_expected_uid_value(expected_uid, uid).map(|()| uid))
+    {
         Ok(uid) => create_pat_db(db, uid, req),
         Err(r) => r,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn pat_revoke_reply(
     db: &mut Db,
     proc_token: Option<&str>,
@@ -4751,7 +5579,20 @@ pub(crate) fn pat_revoke_reply(
     session_key: Option<&str>,
     pat_id: &str,
 ) -> Reply {
-    match interactive_pat_uid(db, proc_token, auth_header, session_key) {
+    pat_revoke_reply_checked(db, proc_token, auth_header, session_key, None, pat_id)
+}
+
+pub(crate) fn pat_revoke_reply_checked(
+    db: &mut Db,
+    proc_token: Option<&str>,
+    auth_header: Option<&str>,
+    session_key: Option<&str>,
+    expected_uid: Option<u32>,
+    pat_id: &str,
+) -> Reply {
+    match interactive_pat_uid(db, proc_token, auth_header, session_key)
+        .and_then(|uid| auth::check_expected_uid_value(expected_uid, uid).map(|()| uid))
+    {
         Ok(uid) => revoke_pat_db(db, uid, pat_id),
         Err(r) => r,
     }
@@ -4860,18 +5701,72 @@ mod path_read_tests {
     use abi::sysroot::{DEFAULT_ORG_ID, DEFAULT_SYSROOT_ID};
 
     #[test]
-    fn private_download_applies_default_mount_iam_sso_pins_and_posix_access() {
+    fn private_download_applies_explicit_mount_iam_sso_pins_and_posix_access() {
         let mut db = Db::test_authority();
         test_sql::user(&mut db, 0, "root");
+        let org_id = "org:acme";
+        let ns_id = "ns:acme:default";
+        let sr_id = "sr:acme:default:shared";
+        db.run(
+            "INSERT INTO orgs(id,slug,display_name,created_at,is_personal,owner_uid,discoverable) VALUES(?,'acme','Acme',0,0,0,0)",
+            vec![text(org_id)],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id,uid,role,joined_at) VALUES(?,0,'owner',0)",
+            vec![text(org_id)],
+        );
+        db.run(
+            "INSERT INTO namespaces(id,org_id,slug,display_name,created_at) VALUES(?,?,'default','default',0)",
+            vec![text(ns_id), text(org_id)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,created_by,created_at) VALUES(?,?,?,'shared','Shared','cloudfs',?,0,0)",
+            vec![
+                text(sr_id),
+                text(org_id),
+                text(ns_id),
+                text(&os_cloud_iam::tenancy::cloudfs_do_name(sr_id)),
+            ],
+        );
         let mut scope = abi::auth_v2::RemoteScope::full();
         test_sql::browser(&mut db, 0, &scope);
         db.set_node("/", &Node::directory(0, 0, 0o755));
         let file = db.create_file(1, 1, None, 0, "/private", None, auth::now());
         db.set_node("/private", &Node::file(0, 0, 0o600, file.clone(), 1));
+        // Missing sysroot header and retired DEFAULT_SYSROOT_ID must both fail closed (403).
+        assert_eq!(
+            read_path(
+                &mut db,
+                "/private",
+                None,
+                Some("secret"),
+                Some("inst"),
+                Some("sid"),
+                None,
+                None,
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            read_path(
+                &mut db,
+                "/private",
+                Some(DEFAULT_SYSROOT_ID),
+                Some("secret"),
+                Some("inst"),
+                Some("sid"),
+                None,
+                None,
+            )
+            .status,
+            403
+        );
         let read = |db: &mut Db| {
             read_path(
                 db,
                 "/private",
+                Some(sr_id),
                 Some("secret"),
                 Some("inst"),
                 Some("sid"),
@@ -4884,10 +5779,10 @@ mod path_read_tests {
         crate::tenancy::set_break_glass_disabled(&mut db, true);
         assert_eq!(read(&mut db), 403);
         crate::tenancy::set_break_glass_disabled(&mut db, false);
-        scope.org_id = Some(DEFAULT_ORG_ID.into());
+        scope.org_id = Some(org_id.into());
         crate::iam::stamp_epoch(&db, &mut scope).unwrap();
         test_sql::browser(&mut db, 0, &scope);
-        crate::iam::bump_policy_epoch(&mut db, DEFAULT_ORG_ID);
+        crate::iam::bump_policy_epoch(&mut db, org_id);
         assert_eq!(read(&mut db), 403);
         crate::iam::stamp_epoch(&db, &mut scope).unwrap();
         test_sql::browser(&mut db, 0, &scope);
@@ -4896,11 +5791,7 @@ mod path_read_tests {
                 json!([{"denied_principals":["allUsers"],"denied_permissions":permissions}]);
             db.run(
                 "INSERT OR REPLACE INTO iam_deny_policies VALUES('deny',?,?,'deny',?,0,0)",
-                vec![
-                    text(DEFAULT_ORG_ID),
-                    text(DEFAULT_SYSROOT_ID),
-                    text(&rules.to_string()),
-                ],
+                vec![text(org_id), text(sr_id), text(&rules.to_string())],
             );
         };
         deny(
@@ -4911,7 +5802,7 @@ mod path_read_tests {
         deny(&mut db, &["sysroot.roots.posix_root"]);
         assert_eq!(read(&mut db), 403);
         db.run("DELETE FROM iam_deny_policies", vec![]);
-        scope.sysroot_id = Some("sr:default:default:elsewhere".into());
+        scope.sysroot_id = Some("sr:acme:default:elsewhere".into());
         test_sql::browser(&mut db, 0, &scope);
         assert_eq!(read(&mut db), 403);
         scope.sysroot_id = None;
@@ -4919,12 +5810,17 @@ mod path_read_tests {
         db.run("UPDATE credentials SET cloud_access=0", vec![]);
         assert_eq!(read(&mut db), 403);
         test_sql::user(&mut db, 7, "reader");
+        db.run(
+            "INSERT INTO org_members(org_id,uid,role,joined_at) VALUES(?,7,'member',0)",
+            vec![text(org_id)],
+        );
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
         test_sql::browser(&mut db, 7, &scope);
         db.set_node("/private", &Node::file(100007, 100007, 0o600, file, 1));
         assert_eq!(read(&mut db), 200);
         db.run(
             "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES(?,1,0)",
-            vec![text(DEFAULT_ORG_ID)],
+            vec![text(org_id)],
         );
         assert_eq!(read(&mut db), 403);
     }
@@ -4941,7 +5837,7 @@ mod path_read_tests {
         test_sql::browser(&mut db, 7, &scope);
         for cookie in [None, Some("sid")] {
             let read = |db: &mut Db, path| {
-                read_path(db, path, Some("secret"), Some("inst"), cookie, None, None).status
+                read_path(db, path, None, Some("secret"), Some("inst"), cookie, None, None).status
             };
             assert_eq!(read(&mut db, abi::accelerator::ARCHIVE), 200);
             assert_eq!(read(&mut db, abi::accelerator::MEDIA), 403);
@@ -4969,12 +5865,12 @@ mod path_read_tests {
         );
         for cookie in [None, Some("sid")] {
             assert_eq!(
-                read_path(&mut db, "/srv/slides", None, None, cookie, None, None).status,
+                read_path(&mut db, "/srv/slides", None, None, None, cookie, None, None).status,
                 200
             );
             for denied in ["/srv/out", "/srv/device", "/private"] {
                 assert_eq!(
-                    read_path(&mut db, denied, None, None, cookie, None, None).status,
+                    read_path(&mut db, denied, None, None, None, cookie, None, None).status,
                     403
                 );
             }
@@ -6412,9 +7308,9 @@ mod cloud_auth_pqc_tests {
 
         let pw1 = pqc_auth::derive_password_keys("m1-pw-1", &user_id, &enroll.kdf_params).unwrap();
 
-        // 1. M1: Valid sudo switch to missing or locked target MUST keep challenge consumed (`commit=true`)
-        //    and NOT leave `sudo_until` elevated on the caller's session!
-        for (target, expected_status) in [("no-such-user", 404u16), ("lockedtarget", 403u16)] {
+        // 1. Phase 2 (#133) + M1: cross-account `login.sudo` is disabled (403 for all targets)
+        //    and MUST keep any submitted challenge consumed (`commit=true`) without bumping `sudo_until`!
+        for target in ["no-such-user", "lockedtarget", "wheeluser"] {
             let ch = cloud_auth_challenge_db(
                 &mut db,
                 Some(&sess_key),
@@ -6449,7 +7345,7 @@ mod cloud_auth_pqc_tests {
                     "signature_b64": sig_b64,
                 }),
             );
-            assert_eq!(fail.status, expected_status);
+            assert_eq!(fail.status, 403);
             assert!(fail.commit, "consumed sudo challenge must be persisted on {target}");
             assert_eq!(db.session(&sess_key).unwrap().sudo_until, 0);
 
@@ -7032,7 +7928,9 @@ mod cloud_auth_pqc_tests {
         )
         .unwrap();
         let ch_ok_sig_b64 = URL_SAFE_NO_PAD.encode(&ch_ok_sig);
-        let sw_ok = cloud_auth_login_db(
+        // Phase 2 (#133, RC-3): cross-account `switch: true` MUST be rejected with 403 even when
+        // valid target PQC credentials are attached, burning the submitted challenge!
+        let sw_rejected = cloud_auth_login_db(
             &mut db,
             Some(&root_sess),
             None,
@@ -7046,9 +7944,9 @@ mod cloud_auth_pqc_tests {
                 "signature_b64": ch_ok_sig_b64,
             }),
         );
-        assert_eq!(sw_ok.status, 200);
-        assert!(sw_ok.commit);
-        // Replaying the submitted login challenge after root switch MUST fail 401!
+        assert_eq!(sw_rejected.status, 403);
+        assert!(sw_rejected.commit, "burned challenge on rejected cross-account switch must commit");
+        // Replaying the burned challenge after rejected switch MUST fail 401!
         let replay_after_sw = cloud_auth_login_db(
             &mut db,
             None,
@@ -7063,8 +7961,61 @@ mod cloud_auth_pqc_tests {
             }),
         );
         assert_eq!(replay_after_sw.status, 401);
+        // Normal direct sign-in (`switch: false`) with fresh valid PQC proof MUST succeed (200)!
+        let ch_direct = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "aliceh2" }),
+        );
+        let ch_direct_id = ch_direct.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch_direct_nonce = URL_SAFE_NO_PAD
+            .decode(ch_direct.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let ch_direct_sig = pqc_auth::sign_login_challenge(
+            &alice_pw.auth_sign_seed,
+            ORIGIN,
+            &alice_uid,
+            &ch_direct_id,
+            &ch_direct_nonce,
+        )
+        .unwrap();
+        let ch_direct_sig_b64 = URL_SAFE_NO_PAD.encode(&ch_direct_sig);
+        let direct_ok = cloud_auth_login_db(
+            &mut db,
+            Some(&root_sess),
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "switch": false,
+                "challenge_id": ch_direct_id,
+                "signature_b64": ch_direct_sig_b64,
+            }),
+        );
+        assert_eq!(direct_ok.status, 200);
+        assert!(direct_ok.commit);
+        // Replaying the submitted login challenge after normal sign-in MUST fail 401!
+        let replay_after_direct = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "challenge_id": ch_direct_id,
+                "signature_b64": ch_direct_sig_b64,
+            }),
+        );
+        assert_eq!(replay_after_direct.status, 401);
 
-        // Failed privileged root switch (missing target) with submitted `challenge_id` ALSO burns persistently!
+        // Failed root switch (without target's PQC signature) is rejected with 403 (Phase 2:
+        // no `uid == 0` impersonation bypass) and STILL burns any submitted `challenge_id` persistently!
         let (_, fresh_root_tok) = auth::issue(&mut db, None, 0);
         let fresh_root_sess = auth::token_hash(&fresh_root_tok);
         let ch_fail = cloud_auth_challenge_db(
@@ -7083,14 +8034,25 @@ mod cloud_auth_pqc_tests {
             SESSION_SECRET,
             true,
             json!({
-                "username": "missing-target-user",
+                "username": "aliceh2",
                 "switch": true,
                 "challenge_id": ch_fail_id,
             }),
         );
-        assert_eq!(sw_fail.status, 404);
+        assert_eq!(sw_fail.status, 403);
         assert!(sw_fail.commit, "burned challenge on failed root switch must commit");
         assert!(db.consume_auth_challenge(&ch_fail_id, auth::now()).is_none());
+        // Root switch with neither challenge_id nor signature_b64 is also 403.
+        let sw_no_ch = cloud_auth_login_db(
+            &mut db,
+            Some(&fresh_root_sess),
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "aliceh2", "switch": true }),
+        );
+        assert_eq!(sw_no_ch.status, 403);
 
         // 4. M8: Synthetic login vs recovery challenges use distinct salts, and corrupt stored
         //    `auth_pk_b64` / `recovery_pk_b64` returns uniform 401 (NEVER 500) pre-proof!
@@ -7698,7 +8660,15 @@ mod cloud_auth_pqc_tests {
             });
         }
         db.run(
-            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:default', 10, 'owner', ?), ('org:default', 11, 'editor', ?), ('org:default', 12, 'viewer', ?)",
+            "INSERT INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) VALUES('org:acme', 'acme', 'Acme', ?, 0, 10, 0)",
+            vec![crate::db::int(now)],
+        );
+        db.run(
+            "INSERT INTO namespaces(id, org_id, slug, display_name, created_at) VALUES('ns:acme:default', 'org:acme', 'default', 'default', ?)",
+            vec![crate::db::int(now)],
+        );
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 10, 'owner', ?), ('org:acme', 11, 'editor', ?), ('org:acme', 12, 'viewer', ?)",
             vec![crate::db::int(now), crate::db::int(now), crate::db::int(now)],
         );
         let Ok(Some((uid, personal, kem_kid, tenants))) =
@@ -7709,7 +8679,9 @@ mod cloud_auth_pqc_tests {
         assert_eq!(uid, 10);
         assert_eq!(personal, "u10");
         assert!(tenants.contains(&"u10".to_string()));
-        assert!(tenants.contains(&"org-default".to_string()));
+        assert!(tenants.contains(&"org-personal-10".to_string()));
+        assert!(tenants.contains(&"org-acme".to_string()));
+        assert!(!tenants.contains(&"org-default".to_string()));
         assert!(!kem_kid.is_empty());
 
         let bob_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
@@ -7752,10 +8724,11 @@ mod cloud_auth_pqc_tests {
             &db,
             10,
             "u10",
+            &kem_kid,
             vec![
                 ("u10".into(), vec![mk_info("home", true, vec![], vec![])]),
                 (
-                    "org-default".into(),
+                    "org-acme".into(),
                     vec![
                         mk_info("org-solo", true, vec![bob_kid.clone()], vec![]),
                         // Shared with active editor Bob -> omitted (Bob can recover).
@@ -7777,15 +8750,15 @@ mod cloud_auth_pqc_tests {
         assert_eq!(vols[0]["tenant"], json!("u10"));
         assert_eq!(vols[0]["volume_id"], json!("home"));
         assert_eq!(vols[0]["sealed_keyring_b64"], json!("Q09XSw"));
-        assert_eq!(vols[1]["tenant"], json!("org-default"));
+        assert_eq!(vols[1]["tenant"], json!("org-acme"));
         assert_eq!(vols[1]["volume_id"], json!("org-solo"));
         let org_members = vols[1]["members"].as_array().unwrap();
-        assert!(
-            !org_members
-                .iter()
-                .any(|m| m["kem_kid_hex"].as_str() == Some(bob_kid.as_str())),
-            "revoked member Bob must be filtered out of rotation-volumes members"
+        assert_eq!(
+            org_members.len(),
+            1,
+            "approved-only filter must exclude both revoked Bob and unapproved org member Carol"
         );
+        assert_eq!(org_members[0]["uid"], json!(10));
         let org_granters = vols[1]["granters"].as_array().unwrap();
         let bob_granter = org_granters
             .iter()
@@ -7796,20 +8769,65 @@ mod cloud_auth_pqc_tests {
             json!(false),
             "revoked granter Bob must NEVER be labeled active: true"
         );
-        assert_eq!(vols[2]["tenant"], json!("org-default"));
+        assert_eq!(vols[2]["tenant"], json!("org-acme"));
         assert_eq!(vols[2]["volume_id"], json!("org-viewer-only"));
+        let vo_members = vols[2]["members"].as_array().unwrap();
+        let vo_uids: Vec<u64> = vo_members
+            .iter()
+            .filter_map(|m| m["uid"].as_u64())
+            .collect();
+        assert_eq!(
+            vo_uids,
+            vec![10, 12],
+            "approved-only rotation MUST include self (Alice) + approved holder Carol, never unapproved editor Bob"
+        );
+        assert_eq!(vols[2]["other_active_wrap_kids"], json!([carol_kid]));
 
         // Viewer Carol cannot write org volumes, so org-viewer-only is excluded for Carol.
         let carol_reply = assemble_rotation_volumes_response(
             &db,
             12,
             "u12",
+            &carol_kid,
             vec![(
-                "org-default".into(),
+                "org-acme".into(),
                 vec![mk_info("org-viewer-only", true, vec![], vec![])],
             )],
         );
         assert!(carol_reply.body["volumes"].as_array().unwrap().is_empty());
+
+        // `api.rs:4053`: `assemble_rotation_volumes_response` MUST NOT re-admit a non-caller
+        // member present only in `vol.wraps`, and MUST strip revoked/non-IAM kids from emitted
+        // `other_active_wrap_kids`.
+        let mut stale_vol = mk_info(
+            "org-stale-filter",
+            false,
+            vec![bob_kid.clone()],
+            vec![bob_kid.clone(), carol_kid.clone(), "f".repeat(96)],
+        );
+        stale_vol.wraps.push(abi::remote_volume::StoredDekWrap {
+            recipient_kid_hex: bob_kid.clone(),
+            granter_kid_hex: bob_dsa_kid.clone(),
+            origin_lineage_id: lin,
+            key_epoch: 1,
+            wrap_json: "{}".into(),
+        });
+        let filtered_reply = assemble_rotation_volumes_response(
+            &db,
+            10,
+            "u10",
+            &kem_kid,
+            vec![("org-acme".into(), vec![stale_vol])],
+        );
+        let fv = &filtered_reply.body["volumes"][0];
+        let fv_uids: Vec<u64> = fv["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["uid"].as_u64())
+            .collect();
+        assert_eq!(fv_uids, vec![10, 12]);
+        assert_eq!(fv["other_active_wrap_kids"], json!([carol_kid]));
     }
 
     #[test]
@@ -8988,5 +10006,744 @@ mod cloud_auth_pqc_tests {
             assert_eq!(r.body["cloud_user"], json!(allowed));
             assert!(db.user(allowed).is_some());
         }
+    }
+
+    #[test]
+    fn non_wheel_user_self_registration_personal_workspace_and_pqc_sudo_step_up() {
+        let mut db = setup_db();
+        let uid_str = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &uid_str,
+            "peer-password-1",
+            test_kdf([0xE1; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            json!({
+                "username": "peeruser",
+                "user_id": uid_str,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let user = db.user("peeruser").unwrap();
+        // Zero org:default membership; isolated personal workspace only.
+        assert!(crate::tenancy::member_role(&db, abi::sysroot::DEFAULT_ORG_ID, user.id).is_none());
+        let personal_id = os_cloud_iam::tenancy::personal_org_id(user.id);
+        assert_eq!(
+            crate::tenancy::member_role(&db, &personal_id, user.id),
+            Some(abi::sysroot::OrgRole::Owner)
+        );
+        let (_, tok) = auth::issue(&mut db, None, user.id);
+        let sess_key = auth::token_hash(&tok);
+        let fake_secret = [0x55u8; 32];
+        let ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "sudo" }),
+        );
+        assert_eq!(ch.status, 200);
+        let ch_id = ch.body["challenge_id"].as_str().unwrap().to_owned();
+        let nonce = URL_SAFE_NO_PAD
+            .decode(ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let pw = pqc_auth::derive_password_keys("peer-password-1", &uid_str, &enroll.kdf_params)
+            .unwrap();
+        let sig = pqc_auth::sign_reauth_challenge(
+            &pw.auth_sign_seed,
+            ORIGIN,
+            &uid_str,
+            "sudo",
+            &ch_id,
+            &nonce,
+            &pqc_auth::sha384(b""),
+        )
+        .unwrap();
+        let sudo = cloud_auth_sudo_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            json!({
+                "challenge_id": ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(sig),
+            }),
+        );
+        assert_eq!(sudo.status, 200, "any non-wheel PQC user may step-up reauth");
+        assert_eq!(sudo.body["sudo_active"], json!(true));
+        let elevated_id = auth::elevated(&db, Some(&sess_key), true).unwrap();
+        assert_eq!(
+            elevated_id.id, user.id,
+            "self step-up reauth must NOT escalate to root (uid 0)"
+        );
+    }
+
+    #[test]
+    fn phase2_sole_owner_identity_rotation_publisher_key_handoff_and_approved_kids() {
+        let mut db = setup_db();
+        let fake_secret = [0x66u8; 32];
+        let uid_str = auth::new_user_id();
+        let (enroll, old_bundle) = pqc_auth::generate_enrollment_with_params_and_bundle(
+            &uid_str,
+            "pw-initial-1",
+            test_kdf([0xE2; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            json!({
+                "username": "pubowner",
+                "user_id": uid_str,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let user = db.user("pubowner").unwrap();
+        let pw_keys =
+            pqc_auth::derive_password_keys("pw-initial-1", &uid_str, &enroll.kdf_params).unwrap();
+        let rec_key = pqc_auth::parse_recovery_key(&enroll.recovery_key_display).unwrap();
+        let rec_salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&enroll.recovery_salt_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (_, sess_tok) = auth::issue(&mut db, None, user.id);
+        let sess_key = auth::token_hash(&sess_tok);
+
+        let old_kem_pk = old_bundle.ml_kem_1024_public_key();
+        let old_kem_kid = pqc_auth::volume_key_id_hex(&old_kem_pk);
+        let caller = crate::tenancy::ApiCaller {
+            uid: user.id,
+            username: "pubowner".into(),
+            sa_principal: None,
+            session_key: Some(sess_key.clone()),
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            crate::tenancy::create_org_db(
+                &mut db,
+                &caller,
+                os_cloud_iam::tenancy::CreateOrgReq {
+                    slug: "solopub".into(),
+                    display_name: "Solo Pub".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+
+        let pub_bundle = pqc_auth::publisher_key::PublisherKeyBundle {
+            ml_dsa_87_seed: [0x61; 32],
+            slh_dsa_sk_seed: [0x62; 32],
+            slh_dsa_sk_prf: [0x63; 32],
+            slh_dsa_pk_seed: [0x64; 32],
+        };
+        let pub_pks = pub_bundle.public_keys();
+        let pk_id = "pk:solopub:rel";
+        let w1_raw = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            pk_id,
+            "org:solopub",
+            1,
+            &pub_bundle,
+            &old_kem_pk,
+            &old_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let w1: crate::tenancy::publisher_keys::PublisherKeyWrapV1 =
+            serde_json::from_str(&serde_json::to_string(&w1_raw).unwrap()).unwrap();
+        assert_eq!(
+            crate::tenancy::publisher_keys::create_publisher_key_db(
+                &mut db,
+                &caller,
+                "solopub",
+                crate::tenancy::publisher_keys::CreatePublisherKeyReq {
+                    publisher_key_id: Some(pk_id.into()),
+                    slug: "rel".into(),
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(&pub_pks.ml_dsa_87_pk),
+                    slh_dsa_sha2_256s_pk_b64: URL_SAFE_NO_PAD.encode(&pub_pks.slh_dsa_sha2_256s_pk),
+                    dsa_kid_hex: Some(pub_pks.dsa_kid_hex.clone()),
+                    slh_kid_hex: Some(pub_pks.slh_kid_hex.clone()),
+                    key_version: Some(1),
+                    wraps: vec![w1],
+                },
+            )
+            .status,
+            201
+        );
+        // Simulate prior owner departure flagging `rotation_required = 1`!
+        crate::tenancy::publisher_keys::flag_org_wrapped_keys_rotation_required(
+            &mut db,
+            "org:solopub",
+        );
+
+        // `assemble_rotation_volumes_response` includes `publisher_keys[]` with `my_wrap`, `owners`, `granters`.
+        let rot_inv = assemble_rotation_volumes_response(
+            &db,
+            user.id,
+            &format!("u{}", user.id),
+            &old_kem_kid,
+            vec![],
+        );
+        assert_eq!(rot_inv.status, 200);
+        let pks = rot_inv.body["publisher_keys"].as_array().unwrap();
+        assert_eq!(pks.len(), 1);
+        assert_eq!(pks[0]["id"], json!(pk_id));
+        assert_eq!(pks[0]["owner_id"], json!("org:solopub"));
+        assert_eq!(pks[0]["key_version"], json!(1));
+        assert_eq!(pks[0]["rotation_required"], json!(true));
+        assert!(pks[0]["my_wrap"].is_object());
+        assert_eq!(pks[0]["owners"].as_array().unwrap().len(), 1);
+        assert!(!pks[0]["granters"].as_array().unwrap().is_empty());
+
+        // Rotate sole owner's identity v1 -> v2 with inline `publisher_key_rewraps` signed by outgoing key.
+        let new_bundle = pqc_auth::UserSecretBundle {
+            ml_kem_1024_seed: [0x71; 64],
+            ml_dsa_87_seed: [0x72; 32],
+        };
+        let new_kem_pk = new_bundle.ml_kem_1024_public_key();
+        let new_dsa_pk = new_bundle.ml_dsa_87_public_key();
+        let new_kem_kid = pqc_auth::volume_key_id_hex(&new_kem_pk);
+        let pw_slot = pqc_auth::wrap_user_bundle(
+            &pw_keys.key_wrap_key,
+            &uid_str,
+            pqc_auth::SLOT_PASSWORD,
+            2,
+            &new_bundle,
+        )
+        .unwrap();
+        let (_, rec_slot) =
+            pqc_auth::rewrap_recovery_slot(&rec_key, &uid_str, &rec_salt, 2, &new_bundle).unwrap();
+        let base_h = auth::rotate_identity_payload_sha384(
+            2,
+            &new_kem_pk,
+            &new_dsa_pk,
+            &pw_slot,
+            &rec_slot,
+        )
+        .unwrap();
+        let empty_h = auth::rotate_identity_handoffs_sha384(&[]).unwrap();
+        let empty_s = auth::rotate_identity_staged_digests_sha384(&[]).unwrap();
+        let bound_h = auth::bind_rotate_identity_payload_sha384(&base_h, &empty_h, &empty_s);
+
+        let ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "rotate_identity" }),
+        );
+        let ch_id = ch.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch_nonce = URL_SAFE_NO_PAD
+            .decode(ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let reauth_sig = pqc_auth::sign_reauth_challenge(
+            &pw_keys.auth_sign_seed,
+            ORIGIN,
+            &uid_str,
+            "rotate_identity",
+            &ch_id,
+            &ch_nonce,
+            &bound_h,
+        )
+        .unwrap();
+        let rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
+            &enroll.recovery_key_display,
+            &uid_str,
+            &enroll.recovery_salt_b64,
+            ORIGIN,
+            &ch_id,
+            &ch_nonce,
+            &bound_h,
+        )
+        .unwrap();
+        let w2_raw = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            pk_id,
+            "org:solopub",
+            2,
+            &pub_bundle,
+            &new_kem_pk,
+            &old_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let rot_reply = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(reauth_sig),
+                "recovery_sig_b64": URL_SAFE_NO_PAD.encode(rec_sig),
+                "new_key_version": 2,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&new_kem_pk),
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&new_dsa_pk),
+                "pw_wrapped_keys": pw_slot,
+                "recovery_wrapped_keys": rec_slot,
+                "publisher_key_rewraps": [{
+                    "publisher_key_id": pk_id,
+                    "key_version": 1,
+                    "new_key_version": 2,
+                    "wraps": [w2_raw],
+                }],
+            }),
+        );
+        assert_eq!(rot_reply.status, 200, "rotate failed: {:?}", rot_reply.body);
+        assert_eq!(rot_reply.body["publisher_keys_rewrapped"], json!(1));
+
+        // Publisher key bumped to v2 with new-KEM wrap AND preserved `rotation_required == true`!
+        let listed = crate::tenancy::publisher_keys::list_publisher_keys_db(&db, &caller, "solopub");
+        let pk_after = &listed.body["publisher_keys"][0];
+        assert_eq!(pk_after["key_version"], json!(2));
+        assert_eq!(
+            pk_after["rotation_required"],
+            json!(true),
+            "identity-rotation rewrap must NEVER clear rotation_required"
+        );
+        assert_eq!(
+            pk_after["my_wrap"]["recipient_kem_kid_hex"],
+            json!(new_kem_kid)
+        );
+        assert!(pk_after.get("my_wrap_stale").is_none());
+
+        // Now rotate v2 -> v3 WITHOUT inline rewrap: old wrap is stale (`my_wrap` omitted,
+        // `my_wrap_stale: true`), archived prior key v2 is retained, and `rotation-handoffs` recovers it!
+        let (_, sess2_tok) = auth::issue(&mut db, None, user.id);
+        let sess2_key = auth::token_hash(&sess2_tok);
+        let v3_bundle = pqc_auth::UserSecretBundle {
+            ml_kem_1024_seed: [0x81; 64],
+            ml_dsa_87_seed: [0x82; 32],
+        };
+        let v3_kem_pk = v3_bundle.ml_kem_1024_public_key();
+        let v3_dsa_pk = v3_bundle.ml_dsa_87_public_key();
+        let v3_kem_kid = pqc_auth::volume_key_id_hex(&v3_kem_pk);
+        let pw_slot3 = pqc_auth::wrap_user_bundle(
+            &pw_keys.key_wrap_key,
+            &uid_str,
+            pqc_auth::SLOT_PASSWORD,
+            3,
+            &v3_bundle,
+        )
+        .unwrap();
+        let (_, rec_slot3) =
+            pqc_auth::rewrap_recovery_slot(&rec_key, &uid_str, &rec_salt, 3, &v3_bundle).unwrap();
+        let base_h3 = auth::rotate_identity_payload_sha384(
+            3,
+            &v3_kem_pk,
+            &v3_dsa_pk,
+            &pw_slot3,
+            &rec_slot3,
+        )
+        .unwrap();
+        let bound_h3 = auth::bind_rotate_identity_payload_sha384(&base_h3, &empty_h, &empty_s);
+        let ch3 = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess2_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "rotate_identity" }),
+        );
+        let ch3_id = ch3.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch3_nonce = URL_SAFE_NO_PAD
+            .decode(ch3.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let reauth_sig3 = pqc_auth::sign_reauth_challenge(
+            &pw_keys.auth_sign_seed,
+            ORIGIN,
+            &uid_str,
+            "rotate_identity",
+            &ch3_id,
+            &ch3_nonce,
+            &bound_h3,
+        )
+        .unwrap();
+        let rec_sig3 = pqc_auth::sign_rotate_identity_recovery_proof(
+            &enroll.recovery_key_display,
+            &uid_str,
+            &enroll.recovery_salt_b64,
+            ORIGIN,
+            &ch3_id,
+            &ch3_nonce,
+            &bound_h3,
+        )
+        .unwrap();
+        assert_eq!(
+            cloud_auth_rotate_identity_db(
+                &mut db,
+                Some(&sess2_key),
+                ORIGIN,
+                SESSION_SECRET,
+                true,
+                json!({
+                    "challenge_id": ch3_id,
+                    "signature_b64": URL_SAFE_NO_PAD.encode(reauth_sig3),
+                    "recovery_sig_b64": URL_SAFE_NO_PAD.encode(rec_sig3),
+                    "new_key_version": 3,
+                    "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&v3_kem_pk),
+                    "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&v3_dsa_pk),
+                    "pw_wrapped_keys": pw_slot3,
+                    "recovery_wrapped_keys": rec_slot3,
+                }),
+            )
+            .status,
+            200
+        );
+        let listed_stale =
+            crate::tenancy::publisher_keys::list_publisher_keys_db(&db, &caller, "solopub");
+        let pk_stale = &listed_stale.body["publisher_keys"][0];
+        assert!(pk_stale.get("my_wrap").is_none());
+        assert_eq!(pk_stale["my_wrap_stale"], json!(true));
+        // Prior key v2 MUST stay retained while active publisher key wrap targets v2 KEM!
+        assert!(reconcile_prior_key_retention_db(
+            &mut db,
+            user.id,
+            2,
+            &[],
+            true,
+            true,
+            false
+        ));
+        // Recover via `prepare_rotation_handoffs_db` signed with incoming v3 ML-DSA-87 key.
+        let (_, sess3_tok) = auth::issue(&mut db, None, user.id);
+        let sess3_key = auth::token_hash(&sess3_tok);
+        let w3_raw = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            pk_id,
+            "org:solopub",
+            3,
+            &pub_bundle,
+            &v3_kem_pk,
+            &v3_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let Ok(prep) = prepare_rotation_handoffs_db(
+            &db,
+            Some(&sess3_key),
+            json!({
+                "prior_key_version": 2,
+                "publisher_key_rewraps": [{
+                    "publisher_key_id": pk_id,
+                    "key_version": 2,
+                    "new_key_version": 3,
+                    "wraps": [w3_raw],
+                }],
+            }),
+        ) else {
+            panic!("recovery handoff must validate");
+        };
+        assert_eq!(
+            crate::tenancy::publisher_keys::apply_publisher_key_rewraps(
+                &mut db,
+                prep.uid,
+                &prep.caller_username,
+                prep.publisher_key_rewraps,
+            ),
+            1
+        );
+        let listed_rec =
+            crate::tenancy::publisher_keys::list_publisher_keys_db(&db, &caller, "solopub");
+        assert_eq!(
+            listed_rec.body["publisher_keys"][0]["my_wrap"]["recipient_kem_kid_hex"],
+            json!(v3_kem_kid)
+        );
+        assert_eq!(
+            listed_rec.body["publisher_keys"][0]["rotation_required"],
+            json!(true)
+        );
+        // Once rewrapped, prior key v2 can be cleanly pruned!
+        assert!(!reconcile_prior_key_retention_db(
+            &mut db,
+            user.id,
+            2,
+            &[],
+            true,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn r3_h5_manual_prior_key_delete_fails_closed_on_malformed_wrap_and_secondary_pwrite_caller() {
+        let mut db = Db::test_authority();
+        let uid = 2901u32;
+        crate::test_sql::user(&mut db, uid, "r3_user");
+        let now = auth::now();
+        let old_kem_kid = "a".repeat(96);
+        crate::store::archive_user_pqc_prior_key(
+            &mut db,
+            &crate::store::UserPqcPriorKey {
+                uid,
+                key_version: 1,
+                ml_kem_1024_pk_b64: "kem".into(),
+                ml_dsa_87_pk_b64: "dsa".into(),
+                pw_wrapped_at_rest: None,
+                recovery_wrapped_at_rest: None,
+                kem_kid_hex: old_kem_kid.clone(),
+                dsa_kid_hex: "b".repeat(96),
+                rotated_at: now,
+            },
+        );
+        db.run(
+            "INSERT INTO publisher_keys(id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, created_by, created_at) \
+             VALUES('pk:r3org:rel', 'org', 'org:r3org', 'rel', 'wrapped', 'd', ?, 's', ?, 1, 'active', 0, ?, ?)",
+            vec![
+                crate::db::text(&"c".repeat(96)),
+                crate::db::text(&"d".repeat(96)),
+                crate::db::int(uid),
+                crate::db::int(now),
+            ],
+        );
+        db.run(
+            "INSERT INTO publisher_key_wraps(owner_id, publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, granter_dsa_kid_hex, wrap_json, created_at) \
+             VALUES('org:r3org', 'pk:r3org:rel', 1, ?, ?, ?, '{malformed-json', ?)",
+            vec![
+                crate::db::int(uid),
+                crate::db::text(&old_kem_kid),
+                crate::db::text(&"e".repeat(96)),
+                crate::db::int(now),
+            ],
+        );
+        // H5: Manual non-force delete MUST fail closed with 409 and keep the prior key on malformed wrap JSON.
+        let blocked = finalize_prior_key_delete_db(&mut db, uid, 1, false);
+        assert_eq!(blocked.status, 409);
+        assert_eq!(blocked.body["pending_publisher_keys"], json!(["pk:r3org:rel"]));
+        assert!(crate::store::get_user_pqc_prior_key(&db, uid, 1).is_some());
+        // Explicit ?force=1 still allows operator override.
+        assert_eq!(finalize_prior_key_delete_db(&mut db, uid, 1, true).status, 200);
+        assert!(crate::store::get_user_pqc_prior_key(&db, uid, 1).is_none());
+
+        // B3: PAT checked helper rejects mismatched expected_uid with 409 cloud_session_changed
+        // while keeping 403 precedence for X-Process-Token.
+        let (_, tok) = auth::issue(&mut db, None, uid);
+        let sk = auth::token_hash(&tok);
+        let pat_mismatch = pat_list_reply_checked(&db, None, None, Some(&sk), Some(uid + 1));
+        assert_eq!(pat_mismatch.status, 409);
+        assert_eq!(pat_mismatch.body, json!({ "error": "cloud_session_changed" }));
+        assert_eq!(
+            pat_list_reply_checked(&db, Some("proc-tok"), None, Some(&sk), Some(uid + 1)).status,
+            403
+        );
+        assert_eq!(
+            pat_list_reply_checked(&db, None, None, Some(&sk), Some(uid)).status,
+            200
+        );
+
+        // H7: Malformed rotate-identity consumes challenge_id cleanly without cloning body.
+        db.run(
+            "INSERT INTO auth_challenges(challenge_id, username, user_id, purpose, action, origin, nonce_b64, expires_at) \
+             VALUES('ch-r3-1', 'r3_user', 'u-r3', 'reauth', 'rotate_identity', 'https://os.test', 'nonce', ?)",
+            vec![crate::db::int(now + 120)],
+        );
+        let bad_rot = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&sk),
+            "https://os.test",
+            "secret",
+            true,
+            json!({ "challenge_id": "ch-r3-1", "invalid": true }),
+        );
+        assert_eq!(bad_rot.status, 400);
+        assert!(bad_rot.commit, "consumed challenge must commit");
+        assert!(db.consume_auth_challenge("ch-r3-1", now).is_none());
+
+        // R2-2 / H1: resolve_pwrite_caller works on secondary DO, rejects RO with EROFS,
+        // rejects cross-DO / un-authorized secondary calls with EACCES, rejects stale
+        // `sysroot_generation` / `sysroot_claim_generation` with ESTALE, and accepts local JOBS token.
+        let mut sec_db = Db::test_authority();
+        let sr_id = "sr:personal-2901:default:uploads";
+        let sec_gen = "0123456789abcdef0123456789abcdef";
+        sec_db.set_meta("sysroot_id", sr_id);
+        sec_db.set_meta("sysroot_generation", sec_gen);
+        sec_db.set_meta("sysroot_claim_generation", "1");
+        let rw_grant = crate::tenancy::AuthorizedSysroot {
+            sysroot_id: sr_id.into(),
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+            generation: sec_gen.into(),
+            read_only: false,
+            root_squashed: false,
+            credential: None,
+            uid: 102_901,
+            gid: 102_901,
+            groups: vec![102_901],
+            ns: format!("session.{sk}"),
+            cloud_uid: Some(2901),
+            sa_principal: None,
+        };
+        assert_eq!(
+            resolve_pwrite_caller(&mut sec_db, None, None, None, None, Some(&sk), None, None)
+                .err()
+                .map(|e| e.errno),
+            Some(abi::Errno::EACCES)
+        );
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut db,
+                Some(rw_grant.clone()),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::EACCES)
+        );
+        // Stale or missing claim_generation / sysroot_generation must return ESTALE.
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(rw_grant.clone()),
+                None,
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(rw_grant.clone()),
+                Some(2),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        let mut stale_gen_grant = rw_grant.clone();
+        stale_gen_grant.generation = "fedcba9876543210fedcba9876543210".into();
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(stale_gen_grant),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        let mut ro_grant = rw_grant.clone();
+        ro_grant.read_only = true;
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(ro_grant),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::EROFS)
+        );
+        let (_, who, sid) = resolve_pwrite_caller(
+            &mut sec_db,
+            Some(rw_grant.clone()),
+            Some(1),
+            None,
+            None,
+            Some(&sk),
+            None,
+            None,
+        )
+        .expect("secondary rw cookie caller");
+        assert_eq!(who.id, 102_901);
+        assert_eq!(sid, sk);
+        let job_tok = "r3-job-token";
+        sec_db.job_credential(
+            "job-r3",
+            &auth::token_hash(job_tok),
+            &who,
+            0o022,
+            now,
+        );
+        let (job_row, _, _) = resolve_pwrite_caller(
+            &mut sec_db,
+            Some(rw_grant.clone()),
+            Some(1),
+            Some(job_tok),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("secondary job caller");
+        assert_eq!(job_row.and_then(|c| c.job()).as_deref(), Some("job-r3"));
+        // Post-await claim recreation bumps `sysroot_claim_generation` -> ESTALE.
+        sec_db.set_meta("sysroot_claim_generation", "2");
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(rw_grant.clone()),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        // `read_path_with_auth` also rejects stale claim_generation on secondary DO.
+        let stale_read = read_path_with_auth(
+            &mut sec_db,
+            "/file.txt",
+            Some(sr_id),
+            Some(rw_grant),
+            Some(1),
+            None,
+            None,
+            Some(&sk),
+            None,
+            None,
+        );
+        assert_eq!(stale_read.body["errno"], "ESTALE");
     }
 }

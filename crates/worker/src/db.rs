@@ -264,6 +264,10 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::cloudfs::schema(sql)?;
     crate::system::schema(sql)?;
     crate::tenancy::schema(sql)?;
+    crate::tenancy::org_invites::schema(sql)?;
+    crate::tenancy::publisher_keys::schema(sql)?;
+    crate::cloudfs_claims::schema(sql)?;
+    crate::dek_requests::schema(sql)?;
     crate::iam::schema(sql)?;
     crate::identity::schema(sql)?;
     crate::ws_channels::schema(sql)?;
@@ -654,6 +658,10 @@ impl Db {
             SCHEMA,
             crate::cloudfs::SCHEMA,
             crate::tenancy::SCHEMA,
+            crate::tenancy::org_invites::SCHEMA,
+            crate::tenancy::publisher_keys::SCHEMA,
+            crate::cloudfs_claims::SCHEMA,
+            crate::dek_requests::SCHEMA,
             crate::iam::SCHEMA,
             crate::identity::SCHEMA,
         ]);
@@ -825,6 +833,10 @@ impl Db {
     pub fn readable(&self, file: &File) -> u64 {
         if file.complete() {
             return file.size;
+        }
+        // R4 H6: Never expose unchecked prefix bytes of a digest-verified file before `close`.
+        if file.sha256.is_some() {
+            return 0;
         }
         let mut next = 0;
         for chunk in self.chunks(&file.id) {
@@ -2037,10 +2049,6 @@ impl Store for Db {
             .collect()
     }
     fn set_user(&mut self, name: &str, user: &User) {
-        let new_account = !os_core::permissions::is_guest_id(user.id)
-            && self
-                .rows::<serde_json::Value>("SELECT 1 FROM users WHERE id = ?", vec![int(user.id)])
-                .is_empty();
         let groups: BTreeSet<u32> = user.groups.clone();
         self.run(
             "INSERT INTO users(id, name, gid, groups, home, locked, salt, hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, gid = excluded.gid, groups = excluded.groups, home = excluded.home, locked = excluded.locked, salt = excluded.salt, hash = excluded.hash",
@@ -2055,8 +2063,8 @@ impl Store for Db {
                 text(&user.hash),
             ],
         );
-        if new_account {
-            crate::tenancy::add_default_org_member(self, user.id);
+        if !os_core::permissions::is_guest_id(user.id) {
+            let _ = crate::tenancy::provision_personal_workspace(self, user.id, name);
         }
     }
     fn delete_user(&mut self, name: &str) {

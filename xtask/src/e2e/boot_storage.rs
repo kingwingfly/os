@@ -15,8 +15,9 @@
 //!   invariants.
 
 use super::common::{
-    ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_login,
-    api_register_user, browser_cloud_login, build_signed_release_v2_with_options,
+    ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_cloudfs_put,
+    api_create_personal_cloudfs_claim, api_delete_cloudfs_claim, api_login, api_register_user,
+    attach_cloudfs_claim, browser_cloud_login, build_signed_release_v2_with_options,
     build_valid_wasi_exit1_wasm, cloud_sign_in, exec_cmd, exec_cmd_ok, files_frame, no_exceptions,
     page_call, page_put, settings_frame, terminal_frame, unique_suffix, wait_for_desktop_ready,
     wait_visible,
@@ -3105,6 +3106,31 @@ fn file_url(path: &str) -> String {
     format!("/api/file?path={}", url_encode_path(path))
 }
 
+fn open_read_token_url(client: &mut HttpClient, path: &str) -> Result<(u64, String)> {
+    let opened = http_call(client, json!({"open": {"path": path, "flags": 0}}))?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| fail(format!("missing read fd for {path}: {opened}")))?;
+    let tok = opened["token"]
+        .as_str()
+        .ok_or_else(|| fail(format!("missing read token for {path}: {opened}")))?;
+    Ok((fd, format!("/api/file?token={tok}")))
+}
+
+fn token_get(client: &mut HttpClient, path: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+    let (fd, url) = open_read_token_url(client, path)?;
+    let resp = client.get(&url, headers);
+    let _ = http_call(client, json!({"close": {"fd": fd}}));
+    resp
+}
+
+fn token_head(client: &mut HttpClient, path: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
+    let (fd, url) = open_read_token_url(client, path)?;
+    let resp = client.head(&url, headers);
+    let _ = http_call(client, json!({"close": {"fd": fd}}));
+    resp
+}
+
 fn http_root_client(ctx: &SuiteContext<'_>, _password: &str) -> Result<HttpClient> {
     let mut client = ctx.http_client()?;
     let login = ctx.login_root(&mut client)?;
@@ -3340,8 +3366,8 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut admin = http_root_client(ctx, &root_pw)?;
         let mut reader = http_root_client(ctx, &root_pw)?;
         let mut other = http_root_client(ctx, &root_pw)?;
-        let storage_base = format!("/storage-{tag}");
-        let uploads_base = format!("/uploads-{tag}");
+        let storage_base = format!("/srv/storage-{tag}");
+        let uploads_base = format!("/srv/uploads-{tag}");
 
         let part_a = (|| -> Result<()> {
             // A1. Slow streaming write does not block listings/reads; download follows writer to completion.
@@ -3364,7 +3390,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 .cookie_header()
                 .ok_or_else(|| fail("missing admin session cookie"))?;
             let base_url = ctx.base_url.to_owned();
-            let slow_path_url = file_url(&format!("{storage_base}/slow.bin"));
+            let slow_path = format!("{storage_base}/slow.bin");
             let other_cookie = other
                 .cookie_header()
                 .ok_or_else(|| fail("missing other session cookie"))?;
@@ -3398,21 +3424,31 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                             && names.contains(&"slow.bin".to_owned()),
                         format!("slow write blocked or hid listing: {names:?}"),
                     )?;
-                    let ready = other.get(&file_url(&format!("{storage_base}/ready.txt")), &[])?;
+                    let ready = token_get(&mut other, &format!("{storage_base}/ready.txt"), &[])?;
                     let read_at = Instant::now();
                     check(ready.text() == "already here", "ready.txt mismatch")?;
+                    let slow_path_url = file_url(&slow_path);
                     let head_slow = other.head(&slow_path_url, &[])?;
                     check(
-                        head_slow.header("x-upload-state") == Some("uploading"),
-                        format!("expected uploading state on slow.bin: {:?}", head_slow.headers),
+                        head_slow.status == 200
+                            && head_slow.header("x-upload-state") == Some("uploading"),
+                        format!(
+                            "expected uploading state on slow.bin ({}): {:?}",
+                            head_slow.status, head_slow.headers
+                        ),
                     )?;
 
-                    let follow_handle = scope.spawn(|| -> Result<(u16, usize, Instant)> {
-                        let mut c = HttpClient::new(&base_url)?
-                            .with_default_header("Origin", &base_url)
-                            .with_default_header("Cookie", &other_cookie)
+                    // `fds::open` intentionally omits a read token while `!File::complete`, so
+                    // mid-upload streaming reads follow the `/srv/...` path directly.
+                    let follow_base = base_url.clone();
+                    let follow_cookie = other_cookie.clone();
+                    let follow_url = slow_path_url.clone();
+                    let follow_handle = scope.spawn(move || -> Result<(u16, usize, Instant)> {
+                        let mut c = HttpClient::new(&follow_base)?
+                            .with_default_header("Origin", &follow_base)
+                            .with_default_header("Cookie", &follow_cookie)
                             .with_timeout(Duration::from_secs(60));
-                        let r = c.get(&slow_path_url, &[("Accept-Encoding", "identity")])?;
+                        let r = c.get(&follow_url, &[("Accept-Encoding", "identity")])?;
                         Ok((r.status, r.body.len(), Instant::now()))
                     });
 
@@ -3442,7 +3478,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                     "slow streaming assertions failed: status={done_status} follow={follow_status} len={follow_len}"
                 ),
             )?;
-            let head_done = other.head(&slow_path_url, &[])?;
+            let head_done = token_head(&mut other, &slow_path, &[])?;
             check(
                 head_done.header("content-length") == Some(&slow_total.to_string()),
                 format!("unexpected Content-Length after slow upload: {:?}", head_done.headers),
@@ -3494,8 +3530,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                     == Some("EEXIST"),
                 "O_EXCL must fail EEXIST",
             )?;
-            let etag = other
-                .head(&file_url(&a_path), &[])?
+            let etag = token_head(&mut other, &a_path, &[])?
                 .header("etag")
                 .ok_or_else(|| fail("missing ETag on a.txt"))?
                 .to_owned();
@@ -3508,7 +3543,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             let rep_resp = admin.put_bytes(&format!("/api/pwrite?fd={rep_fd}&index=0"), &[], b"new!!!")?;
             check(rep_resp.status == 200, "replace pwrite failed")?;
             check(
-                other.get(&file_url(&a_path), &[])?.text() == "old",
+                token_get(&mut other, &a_path, &[])?.text() == "old",
                 "replaced file must show old content before close",
             )?;
             let rep_closed = http_call(&mut admin, json!({"close": {"fd": rep_fd}}))?;
@@ -3517,7 +3552,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 format!("unexpected replace close: {rep_closed}"),
             )?;
             check(
-                other.get(&file_url(&a_path), &[])?.text() == "new!!!",
+                token_get(&mut other, &a_path, &[])?.text() == "new!!!",
                 "replaced file must show new content after close",
             )?;
             check(
@@ -3585,16 +3620,28 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 format!("unexpected /proc/self/fdinfo: {fds:?}"),
             )?;
 
-            let head_up = reader.head(&file_url(&data_path), &[])?;
+            // Incomplete chunked uploads have no read token (`!File::complete`), so mid-upload
+            // HEAD/Range reads use `/api/file?path=/srv/...`.
+            let data_path_url = file_url(&data_path);
+            let head_up = reader.head(&data_path_url, &[])?;
             check(
-                head_up.header("x-upload-state") == Some("uploading")
+                head_up.status == 200
+                    && head_up.header("x-upload-state") == Some("uploading")
                     && head_up.header("content-length") == Some(&bytes.len().to_string()),
-                "unexpected HEAD during chunked upload",
+                format!(
+                    "unexpected HEAD during chunked upload ({}): {:?}",
+                    head_up.status, head_up.headers
+                ),
             )?;
-            let range0 = reader.get(&file_url(&data_path), &[("Range", "bytes=0-15")])?;
+            // R4 H6 / R5 M5: Unverified prefix bytes of a digest-bound upload stay withheld until
+            // close verifies the whole-file SHA-384 (HEAD reports 200 uploading; GET fails fast with 409 EBUSY).
+            let range0 = reader.get(&data_path_url, &[("Range", "bytes=0-15")])?;
             check(
-                range0.status == 206 && range0.body == bytes[..16],
-                "Range on committed chunk 0 mismatch",
+                range0.status == 409 && range0.json()?["errno"] == "EBUSY",
+                format!(
+                    "mid-upload Range GET on digest-bound file must return 409 EBUSY, got {}",
+                    range0.status
+                ),
             )?;
 
             // Concurrent writer refused EBUSY while admin session is active.
@@ -3656,13 +3703,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 pwrite_chunk(&mut other, fd3, 1, parts[0], &shas[0])?.status == 409,
                 "late chunk after close must return 409",
             )?;
-            let downloaded = reader.get(&file_url(&data_path), &[("Accept-Encoding", "identity")])?;
+            let downloaded = token_get(&mut reader, &data_path, &[("Accept-Encoding", "identity")])?;
             check(
                 downloaded.status == 200 && downloaded.body == bytes,
                 "downloaded chunked file content mismatch",
             )?;
             check(
-                reader.head(&file_url(&data_path), &[])?.header("x-upload-state").is_none(),
+                token_head(&mut reader, &data_path, &[])?.header("x-upload-state").is_none(),
                 "x-upload-state must clear after close",
             )?;
 
@@ -3706,12 +3753,17 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
         let aac_file = fixture_dir.path().join("tone.aac");
         fs::write(&aac_file, [0xFFu8, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC])?;
 
+        let claim_slug = format!("up-{}", &tag[..tag.len().min(16)]);
+        let up_claim = api_create_personal_cloudfs_claim(&mut admin, &claim_slug)?;
+        let up_gen = up_claim.gen_string();
+
         let part_b = (|| -> Result<()> {
             let page = ctx.page;
             page.set_viewport(1280, 800, false, 1.0)?;
             page.navigate(&format!("{}/", ctx.base_url))?;
             wait_for_desktop_ready(page)?;
             cloud_sign_in(page, "root", &root_pw, None)?;
+            attach_cloudfs_claim(page, &up_claim, Some("/mnt/cloud"))?;
 
             let focus_surface = |app_id: &str| -> Result<()> {
                 let titlebar = format!(r#".surface[data-app-id="{app_id}"] > .titlebar"#);
@@ -3887,7 +3939,11 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
 
                 let stored = admin.get(
                     &file_url(&format!("{folder}/data.log")),
-                    &[("Accept-Encoding", "identity")],
+                    &[
+                        ("Accept-Encoding", "identity"),
+                        ("X-OS-Sysroot", &up_claim.sysroot_id),
+                        ("X-OS-Sysroot-Generation", &up_gen),
+                    ],
                 )?;
                 check(
                     stored.status == 200 && stored.body == data_bytes,
@@ -3927,9 +3983,12 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             // Wait for partial file to be removed from directory listing.
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                let names: Vec<String> = http_listing(&mut admin, &folder)?
-                    .into_iter()
-                    .map(|(n, _)| n)
+                let names_out = exec_cmd_ok(page, &["/usr/bin/ls", "-1", &cloud_folder], ExecOpts::default())?;
+                let names: Vec<String> = names_out
+                    .stdout
+                    .lines()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
                     .collect();
                 if names == vec!["data.log".to_owned()] {
                     break;
@@ -3945,7 +4004,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             // 3. Upload audio/aac file -> served with exact Content-Type.
             choose_file(&aac_file)?;
             wait_frame_contains(&fframe, ".file-progress pre", "✓ tone.aac")?;
-            let aac_head = admin.head(&file_url(&format!("{folder}/tone.aac")), &[])?;
+            let aac_head = admin.head(
+                &file_url(&format!("{folder}/tone.aac")),
+                &[
+                    ("X-OS-Sysroot", &up_claim.sysroot_id),
+                    ("X-OS-Sysroot-Generation", &up_gen),
+                ],
+            )?;
             check(
                 aac_head.header("content-type") == Some("audio/aac"),
                 format!("expected audio/aac Content-Type, got {:?}", aac_head.headers),
@@ -3973,6 +4038,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             Ok(())
         })();
 
+        let _ = api_delete_cloudfs_claim(&mut admin, &up_claim);
         let _ = http_rmrf(&mut admin, &folder);
         part_b?;
     }
@@ -3980,11 +4046,15 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
     // --- Part C: Live /api/fs/data + /api/file Range io.max pacing (rbps/wbps) ---
     {
         let mut admin = http_root_client(ctx, &root_pw)?;
-        let io_file = format!("/guest/io-{tag}");
+        let io_slug = format!("io-{}", &tag[..tag.len().min(16)]);
+        let io_claim = api_create_personal_cloudfs_claim(&mut admin, &io_slug)?;
+        let io_sr_id = io_claim.sysroot_id.clone();
+        let io_gen_str = io_claim.gen_string();
+        let io_file = format!("/tmp/io-{tag}");
         let io_out = format!("{io_file}-out");
 
         let part_c = (|| -> Result<()> {
-            http_put_file(&mut admin, &io_file, &vec![b'x'; 1000], true)?;
+            api_cloudfs_put(&mut admin, &io_claim, &io_file, &vec![b'x'; 1000], 0o644)?;
 
             let io_ctx = ctx.browser.new_context()?;
             let io_page = io_ctx.new_page()?;
@@ -3998,6 +4068,9 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 &format!(
                     r#"(async () => {{
                     const origin = location.origin;
+                    const srId = {io_sr_id};
+                    const srGen = {io_gen_str};
+                    const claimHdrs = {{ 'X-OS-Sysroot': srId, 'X-OS-Sysroot-Generation': srGen }};
 
                     const worker = new Worker('/client-kernel.js?io-e2e-' + Date.now());
                     const pending = new Map();
@@ -4021,7 +4094,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                     const fsRpc = async (cred, session, fsCall, instId) => {{
                         const r = await fetch('/api/fs', {{
                             method: 'POST',
-                            headers: {{ 'Content-Type': 'application/json', Origin: origin, 'X-OS-Instance': instId }},
+                            headers: {{ 'Content-Type': 'application/json', Origin: origin, 'X-OS-Instance': instId, ...claimHdrs }},
                             body: JSON.stringify({{ version: 2, credential: cred, session, call: fsCall }}),
                         }});
                         return {{ ok: r.ok, status: r.status, body: await r.json() }};
@@ -4047,7 +4120,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         const conn = await fsRpc(p.token, null, 'connect', instId);
                         if (!conn.ok) throw new Error('fs connect: ' + JSON.stringify(conn));
                         fsSession = conn.body.session;
-                        const walked = await fsRpc(p.token, fsSession, {{ walk: {{ dir: conn.body.root, names: ['guest', {file_name}] }} }}, instId);
+                        const walked = await fsRpc(p.token, fsSession, {{ walk: {{ dir: conn.body.root, names: ['tmp', {file_name}] }} }}, instId);
                         if (!walked.ok) throw new Error('fs walk: ' + JSON.stringify(walked));
                         const guestHandle = walked.body.entries[0].handle;
                         const fileHandle = walked.body.entries[1].handle;
@@ -4067,6 +4140,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                             headers: {{
                                 Origin: origin,
                                 'X-OS-Instance': instId,
+                                ...claimHdrs,
                                 'X-OS-Filesystem': JSON.stringify({{
                                     version: 2, credential: p.token, pid: p.pid, session: fsSession,
                                     open: readOpen, operation: {{ read: {{ offset: 0, length: 100 }} }},
@@ -4075,7 +4149,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         }});
                         const dataReadLen = (await dataRead.arrayBuffer()).byteLength;
 
-                        const rangeHeaders = {{ 'X-Process-Token': p.token, 'X-OS-Instance': instId, Range: 'bytes=0-199' }};
+                        const rangeHeaders = {{ 'X-Process-Token': p.token, 'X-OS-Instance': instId, Range: 'bytes=0-199', ...claimHdrs }};
                         const ranged = await Promise.all([0, 1, 2].map(async () => {{
                             const r = await fetch('/api/file?path=' + encodeURIComponent({io_file}), {{ headers: rangeHeaders }});
                             return {{ status: r.status, len: (await r.arrayBuffer()).byteLength }};
@@ -4083,7 +4157,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         const elapsedMs = Date.now() - started;
 
                         const missingInst = await fetch('/api/file?path=' + encodeURIComponent({io_file}), {{
-                            headers: {{ 'X-Process-Token': p.token, Range: 'bytes=0-1' }},
+                            headers: {{ 'X-Process-Token': p.token, Range: 'bytes=0-1', ...claimHdrs }},
                         }});
 
                         const created = await fsRpc(p.token, fsSession, {{
@@ -4104,6 +4178,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                             headers: {{
                                 Origin: origin,
                                 'X-OS-Instance': instId,
+                                ...claimHdrs,
                                 'X-OS-Filesystem': JSON.stringify({{
                                     version: 2, credential: p.token, pid: p.pid, session: fsSession,
                                     open: writeOpen, operation: {{ write: {{ at: {{ offset: 0 }}, length: 1 }} }},
@@ -4112,13 +4187,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                             body: 'x',
                         }});
                         const deniedStatus = (await doWrite()).status;
-                        const deniedSize = (await (await fetch('/api/file?path=' + encodeURIComponent({io_out}))).arrayBuffer()).byteLength;
+                        const deniedSize = (await (await fetch('/api/file?path=' + encodeURIComponent({io_out}), {{ headers: claimHdrs }})).arrayBuffer()).byteLength;
 
                         await val('cgroup_set', {{ path: cgPath, key: 'io.max', value: 'rbps=max wbps=1000' }});
                         const okWriteStatus = (await doWrite()).status;
                         await fsRpc(p.token, fsSession, {{ release: {{ open: writeOpen }} }}, instId);
                         writeOpen = null;
-                        const committedText = await (await fetch('/api/file?path=' + encodeURIComponent({io_out}))).text();
+                        const committedText = await (await fetch('/api/file?path=' + encodeURIComponent({io_out}), {{ headers: claimHdrs }})).text();
 
                         const badErrnos = [];
                         for (const bad of ['garbage', 'rbps=-1', 'rbps=1 rbps=2', 'riops=1']) {{
@@ -4127,7 +4202,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         }}
                         await val('cgroup_set', {{ path: cgPath, key: 'io.max', value: 'max' }});
                         const unlimited = await fetch('/api/file?path=' + encodeURIComponent({io_file}), {{
-                            headers: {{ 'X-Process-Token': p.token, 'X-OS-Instance': instId, Range: 'bytes=0-1' }},
+                            headers: {{ 'X-Process-Token': p.token, 'X-OS-Instance': instId, Range: 'bytes=0-1', ...claimHdrs }},
                         }});
                         const unlimitedLen = (await unlimited.arrayBuffer()).byteLength;
 
@@ -4159,6 +4234,8 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                     }}
                 }})()"#,
                 tag = json!(tag),
+                io_sr_id = json!(io_sr_id),
+                io_gen_str = json!(io_gen_str),
                 io_file = json!(io_file),
                 io_out = json!(io_out),
                 file_name = json!(format!("io-{tag}")),
@@ -4190,8 +4267,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             Ok(())
         })();
 
-        let _ = http_rmrf(&mut admin, &io_file);
-        let _ = http_rmrf(&mut admin, &io_out);
+        let _ = api_delete_cloudfs_claim(&mut admin, &io_claim);
         part_c?;
     }
 
@@ -4248,7 +4324,8 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             check(bad_call.status == 400, format!("unknown call must return 400, got {}", bad_call.status))?;
 
-            // D3. Register non-wheel user `ann`: sudo denied (EPERM), retired /api/sys sudo call -> ENOSYS.
+            // D3. Register non-wheel user `ann`: un-reauthenticated sudo denied (EACCES,
+            // Phase 2 self step-up `pqcSudo`), retired /api/sys sudo call -> ENOSYS.
             let mut ann = ctx.http_client()?;
             let reg = api_register_user(&mut ann, &ann_user, &ann_pw, true)?;
             check(
@@ -4260,9 +4337,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 check(lg.status == 200, format!("login {ann_user} failed: {}", lg.status))?;
             }
             let sudo_refused = http_sys(&mut ann, json!([{"stat": {"path": "/"}}]), Some(json!({"sudo": true})))?;
+            let sudo_detail = sudo_refused[0]["err"]["detail"].as_str().unwrap_or("");
             check(
-                sudo_refused[0]["err"]["errno"] == "EPERM",
-                format!("non-wheel sudo must fail EPERM: {sudo_refused:?}"),
+                sudo_refused[0]["err"]["errno"] == "EACCES"
+                    && sudo_detail.contains("reauthentication"),
+                format!(
+                    "un-reauthenticated sudo must fail EACCES with reauthentication detail: {sudo_refused:?}"
+                ),
             )?;
             let retired_sudo = http_sys_one(
                 &mut ann,
@@ -4314,8 +4395,8 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             http_call(&mut g2, json!({"close": {"fd": 3}}))?;
             check(
-                root.get(&file_url(&format!("{fds_dir}/one.txt")), &[])?.text() == "one"
-                    && root.get(&file_url(&format!("{fds_dir}/two.txt")), &[])?.text() == "two",
+                token_get(&mut root, &format!("{fds_dir}/one.txt"), &[])?.text() == "one"
+                    && token_get(&mut root, &format!("{fds_dir}/two.txt"), &[])?.text() == "two",
                 "guest isolated writes content mismatch",
             )?;
 

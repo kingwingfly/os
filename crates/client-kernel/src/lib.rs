@@ -558,6 +558,14 @@ pub(crate) async fn mint_for_service(
         && proc_uid == 0
         && proc_epoch == Some(cs.login_generation)
         && (cloud_allowed || explicit_overlay_cap);
+    // `/dev/cloud-ctl` is `0600` local root; local `sudo iamctl` / `sudo sysrootctl` (`uid 0`)
+    // invoking `ServiceMintKind::CloudControl` is permitted ONLY when spawned within the active
+    // signed-in session's login generation and carrying live cloud access (`sudo: false`,
+    // non-elevated, bound to the signed-in Cloud owner `cs.cloud_uid`).
+    let cloud_ctl_local_root_ok = matches!(kind, ServiceMintKind::CloudControl)
+        && proc_uid == 0
+        && proc_epoch == Some(cs.login_generation)
+        && cloud_allowed;
     // On a `cloudfs` `/` root, PID 1 (`init`) and system daemons running as local `uid 0` must
     // traverse `/` (`CloudFs`) to reach `/usr`, `/etc`, `/run`, etc. They ALWAYS mint a
     // non-elevated (`sudo: false`) token strictly bound to the signed-in Cloud user (`cs.cloud_uid`).
@@ -567,7 +575,10 @@ pub(crate) async fn mint_for_service(
         && cloud_allowed
         && (pid == INIT || proc_epoch == Some(cs.login_generation));
     if proc_uid == os_core::permissions::GUEST
-        || (proc_uid != cs.local_uid && !overlay_local_root_ok && !cloud_root_system_ok)
+        || (proc_uid != cs.local_uid
+            && !overlay_local_root_ok
+            && !cloud_ctl_local_root_ok
+            && !cloud_root_system_ok)
     {
         return Err(Error::because(
             Errno::EACCES,
@@ -725,8 +736,10 @@ pub(crate) async fn mint_for_service(
                     if !allowed_now
                         || cur_id.id != proc_uid
                         || (cur_id.id != cs.local_uid
-                            && !(matches!(kind, ServiceMintKind::Overlay)
-                                && cur_id.id == 0
+                            && !(matches!(
+                                kind,
+                                ServiceMintKind::Overlay | ServiceMintKind::CloudControl
+                            ) && cur_id.id == 0
                                 && cur_epoch == Some(cs.login_generation))
                             && !(matches!(kind, ServiceMintKind::CloudFs)
                                 && s.cloud_root_active
@@ -735,8 +748,8 @@ pub(crate) async fn mint_for_service(
                 {
                     Err(Errno::EACCES)
                 }
-                Some((host, _, cur_id, cur_cg, _)) => {
-                    match s.table.set_cred(&host, pid, cur_id, Some(rem.clone())) {
+                Some((host, _, _, cur_cg, _)) => {
+                    match s.table.bind_minted_remote(&host, pid, rem.clone()) {
                         Ok(displaced) => Ok((
                             displaced,
                             cur_cg.clone(),

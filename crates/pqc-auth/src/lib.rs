@@ -44,6 +44,28 @@ pub use dek_wrap::{
     wasm_unwrap_volume_dek_v2, wasm_verify_volume_dek_wrap_v2_signature, wasm_wrap_volume_dek_v2,
 };
 
+pub mod publisher_key;
+pub use publisher_key::{
+    GeneratedPublisherKeyOffline, GeneratedPublisherKeyWrapped, MAX_PUBLISHER_ID_LEN,
+    MAX_PUBLISHER_WRAP_RECIPIENTS, PUBLISHER_BUNDLE_PLAINTEXT_LEN,
+    PUBLISHER_DUAL_SIG_DEFAULT_DOMAIN, PUBLISHER_KEY_COMMIT_INFO, PUBLISHER_KEY_DSA_KID_ALG,
+    PUBLISHER_KEY_SLH_KID_ALG, PUBLISHER_KEY_WRAP_ALG, PUBLISHER_KEY_WRAP_INFO,
+    PUBLISHER_KEY_WRAP_SIG_ALG, PUBLISHER_KEY_WRAP_SIG_DOMAIN, PUBLISHER_KEY_WRAP_V1_VERSION,
+    PublisherKeyBundle, PublisherKeyWrapV1, PublisherPublicKeys, PublisherWrapRecipient,
+    SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN, SLH_DSA_SHA2_256S_SEED_LEN, SLH_DSA_SHA2_256S_SIGNATURE_LEN,
+    WRAPPED_PUBLISHER_BUNDLE_LEN, compute_publisher_bundle_commit_v1,
+    generate_publisher_key_offline, generate_publisher_key_wrapped, publisher_dsa_kid_hex,
+    publisher_key_wrap_v1_aad, publisher_key_wrap_v1_signing_input, publisher_slh_kid_hex,
+    sign_dual_with_publisher_bundle, sign_dual_with_publisher_bundle_ctx, unwrap_publisher_key_v1,
+    verify_dual_with_publisher_keys, verify_dual_with_publisher_keys_ctx,
+    verify_publisher_key_wrap_v1, wrap_publisher_key_batch, wrap_publisher_key_v1,
+};
+#[cfg(feature = "wasm")]
+pub use publisher_key::{
+    wasm_generate_publisher_key_offline, wasm_generate_publisher_key_wrapped,
+    wasm_rewrap_publisher_key, wasm_sign_publisher_dual, wasm_verify_publisher_key_wrap,
+};
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------

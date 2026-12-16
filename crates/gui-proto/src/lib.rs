@@ -1413,6 +1413,184 @@ mod tests {
             )
             .is_err()
         );
+
+        // Phase 2 (#133): CloudApi + vault-brokered AccountPortalAction/Outcome round-trips & strict deny_unknown_fields.
+        let cloud_get: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"cloud_api","request_id":7,"method":"GET","path":"/api/cloud/invites"}"#,
+        )
+        .unwrap();
+        assert!(
+            !PortalRequest::Account {
+                action: cloud_get.clone(),
+            }
+            .is_mutating()
+        );
+        assert_eq!(
+            serde_json::from_str::<AccountPortalAction>(&serde_json::to_string(&cloud_get).unwrap())
+                .unwrap(),
+            cloud_get
+        );
+        assert!(
+            serde_json::from_str::<AccountPortalAction>(
+                r#"{"action":"cloud_api","request_id":7,"method":"GET","path":"/api/cloud","extra":1}"#
+            )
+            .is_err()
+        );
+
+        let cloud_post: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"cloud_api","request_id":8,"method":"POST","path":"/api/volumes/vol-1/dek-requests","body_json":"{\"requested_role\":\"writer\"}"}"#,
+        )
+        .unwrap();
+        assert!(
+            PortalRequest::Account {
+                action: cloud_post.clone(),
+            }
+            .is_mutating()
+        );
+        let cloud_res: AccountPortalOutcome = serde_json::from_str(
+            r#"{"status":"cloud_api_result","request_id":8,"http_status":201,"body_json":"{\"ok\":true}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cloud_res,
+            AccountPortalOutcome::CloudApiResult {
+                request_id: 8,
+                http_status: 201,
+                body_json: r#"{"ok":true}"#.into(),
+            }
+        );
+        assert_eq!(
+            take_frame::<ClientEvent>(
+                &mut frame(&ClientEvent::PortalResult {
+                    surface_id: 8,
+                    response: PortalResponse::Account {
+                        outcome: cloud_res.clone(),
+                    },
+                })
+                .unwrap()
+            )
+            .unwrap(),
+            Some(ClientEvent::PortalResult {
+                surface_id: 8,
+                response: PortalResponse::Account { outcome: cloud_res },
+            })
+        );
+        assert!(
+            serde_json::from_str::<AccountPortalOutcome>(
+                r#"{"status":"cloud_api_result","request_id":8,"http_status":200,"body_json":"{}","extra":true}"#
+            )
+            .is_err()
+        );
+
+        for (raw, expected) in [
+            (
+                r#"{"action":"cloud_sudo","password":"pw"}"#,
+                AccountPortalAction::CloudSudo {
+                    password: "pw".into(),
+                },
+            ),
+            (
+                r#"{"action":"generate_publisher_key","org_slug":"acme","label":"release","custody_mode":"wrapped"}"#,
+                AccountPortalAction::GeneratePublisherKey {
+                    org_slug: "acme".into(),
+                    label: Some("release".into()),
+                    custody_mode: "wrapped".into(),
+                },
+            ),
+            (
+                r#"{"action":"rewrap_publisher_key","org_slug":"acme","publisher_key_id":"pk-1"}"#,
+                AccountPortalAction::RewrapPublisherKey {
+                    org_slug: "acme".into(),
+                    publisher_key_id: "pk-1".into(),
+                },
+            ),
+            (
+                r#"{"action":"approve_dek_request","volume_id":"vol-1","request_id":"req-9","tenant":"org-acme","requester_kem_kid_hex":"aa","requester_kem_pk_b64":"BB"}"#,
+                AccountPortalAction::ApproveDekRequest {
+                    volume_id: "vol-1".into(),
+                    request_id: "req-9".into(),
+                    tenant: Some("org-acme".into()),
+                    requester_kem_kid_hex: "aa".into(),
+                    requester_kem_pk_b64: "BB".into(),
+                },
+            ),
+            (
+                r#"{"action":"rotate_volume_dek","volume_id":"vol-1"}"#,
+                AccountPortalAction::RotateVolumeDek {
+                    volume_id: "vol-1".into(),
+                    tenant: None,
+                },
+            ),
+        ] {
+            let parsed: AccountPortalAction = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert!(
+                PortalRequest::Account {
+                    action: parsed.clone(),
+                }
+                .is_mutating()
+            );
+            let round = serde_json::to_string(&parsed).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AccountPortalAction>(&round).unwrap(),
+                expected
+            );
+        }
+        assert!(
+            serde_json::from_str::<AccountPortalAction>(
+                r#"{"action":"cloud_sudo","password":"pw","rogue":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<AccountPortalAction>(
+                r#"{"action":"rotate_volume_dek","volume_id":"vol-1","rogue":1}"#
+            )
+            .is_err()
+        );
+
+        // CloudApi path & method allowlist checks.
+        for m in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            assert!(valid_cloud_api_method(m));
+        }
+        for m in ["HEAD", "OPTIONS", "get", "post", ""] {
+            assert!(!valid_cloud_api_method(m));
+        }
+        for ok in [
+            "/api/cloud",
+            "/api/cloud/context",
+            "/api/cloud/orgs/acme/invites",
+            "/api/cloud/orgs/acme/audit?limit=40",
+            "/api/cloud/orgs/acme/audit?range=a..b",
+            "/api/cloud/trust/publisher-pins",
+            "/api/volumes/members-keys?volume=vol-1",
+            "/api/volumes/vol-1/dek-requests",
+            "/api/volumes/vol-1/dek-requests?tenant=org-acme",
+            "/api/volumes/vol-1/dek-requests/dr-42/approve",
+            "/api/volumes/vol-1/dek-requests/dr-42/deny",
+        ] {
+            assert!(valid_cloud_api_path(ok), "expected allowed path: {ok}");
+        }
+        for bad in [
+            "",
+            "https://evil.example/api/cloud",
+            "//evil.example/api/cloud",
+            "/api/cloud-auth/status",
+            "/api/fs",
+            "/api/cloud/../fs",
+            "/api/cloud/%2e%2e/fs",
+            "/api/cloud/orgs/a//b",
+            "/api/cloud/orgs/a\0b",
+            "/api/cloud/orgs/a#frag",
+            "/api/cloud/orgs/a\\b",
+            "/api/volumes/rpc",
+            "/api/volumes/packs/abc",
+            "/api/volumes/vol-1/dek-requests/dr-42/other",
+            "/api/volumes/../dek-requests",
+            "/api/volumes/vol-1/other",
+        ] {
+            assert!(!valid_cloud_api_path(bad), "expected rejected path: {bad}");
+        }
     }
 
     #[test]

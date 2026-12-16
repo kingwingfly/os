@@ -1278,7 +1278,8 @@ test('Contract 4 serviceGrant (system/isolated/session), streamed vfs_open_read,
   assert.ok('ok' in write, JSON.stringify(write));
   const [failedClose] = await pageSys({ close: { fd: existing.ok.fd } });
   assert.equal(failedClose.err.errno, 'EIO');
-  assert.equal(await h.readText(supPid, saved), 'x');
+  // Verified O_TRUNC overwrites stage/roll back so a checksum failure preserves prior bytes.
+  assert.equal(await h.readText(supPid, saved), 'old');
   const created = '/mnt/local/proj/created.txt';
   const [fresh] = await pageSys(badUpload(created));
   await pageSys({ discard: { fd: fresh.ok.fd } });

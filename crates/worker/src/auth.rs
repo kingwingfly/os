@@ -12,6 +12,8 @@ use worker::*;
 pub const COOKIE: &str = "os_session";
 /// A browser signed out, each its own session, all acting as guest: what keeps its descriptors.
 pub const GUEST_COOKIE: &str = "os_guest";
+/// Optional request header binding a cloud API/auth call atomically to an expected canonical UID.
+pub const HDR_EXPECTED_UID: &str = "X-OS-Expected-Uid";
 pub const TTL: u64 = 8 * 60 * 60;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(inline_js = "
@@ -402,6 +404,78 @@ pub fn token_hash(token: &str) -> String {
 pub fn guest_key(req: &Request) -> Option<String> {
     cookie_token(req, GUEST_COOKIE).map(|token| format!("guest.{}", token_hash(&token)))
 }
+/// Parse a canonical base-10 `u32` UID (ASCII digits only, no sign/whitespace, no leading zeros
+/// except `"0"` itself).
+pub(crate) fn parse_canonical_uid(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u32>().ok()
+}
+/// Parse the optional `X-OS-Expected-Uid` request header. Present malformed/empty values fail
+/// closed with HTTP `400`.
+pub(crate) fn parse_expected_uid(req: &Request) -> std::result::Result<Option<u32>, crate::api::Reply> {
+    let raw = req
+        .headers()
+        .get(HDR_EXPECTED_UID)
+        .map_err(|_| crate::api::Reply::error("Invalid X-OS-Expected-Uid header", 400))?;
+    match raw {
+        None => Ok(None),
+        Some(value) => parse_canonical_uid(&value)
+            .map(Some)
+            .ok_or_else(|| crate::api::Reply::error("Invalid X-OS-Expected-Uid header", 400)),
+    }
+}
+/// Reject with HTTP `409 {"error":"cloud_session_changed"}` when `expected` is set and does not
+/// match `caller_uid`.
+pub(crate) fn check_expected_uid_value(
+    expected: Option<u32>,
+    caller_uid: u32,
+) -> std::result::Result<(), crate::api::Reply> {
+    if let Some(want) = expected
+        && caller_uid != want
+    {
+        return Err(crate::api::Reply::error("cloud_session_changed", 409));
+    }
+    Ok(())
+}
+/// Atomically verify the optional `X-OS-Expected-Uid` header on `req` against `caller_uid`.
+#[allow(dead_code)]
+pub(crate) fn check_expected_uid(
+    req: &Request,
+    caller_uid: u32,
+) -> std::result::Result<(), crate::api::Reply> {
+    let expected = parse_expected_uid(req)?;
+    check_expected_uid_value(expected, caller_uid)
+}
+/// Check optional `expected` UID against the live browser session in `c`.
+/// When signed in as a different user (or guest), returns `409 {"error":"cloud_session_changed"}`.
+/// When signed out, returns `409` if `require_signed_in_if_expected` is `true`, otherwise `Ok(())`
+/// so callers enforcing authentication continue returning `401`.
+pub(crate) fn check_expected_uid_session(
+    c: &impl Store,
+    key: Option<&str>,
+    expected: Option<u32>,
+    require_signed_in_if_expected: bool,
+) -> std::result::Result<(), crate::api::Reply> {
+    let Some(want) = expected else {
+        return Ok(());
+    };
+    if signed_in(c, key) {
+        let who = identity(c, key);
+        if is_guest_id(who.id) || who.id != want {
+            return Err(crate::api::Reply::error("cloud_session_changed", 409));
+        }
+        return Ok(());
+    }
+    if require_signed_in_if_expected {
+        return Err(crate::api::Reply::error("cloud_session_changed", 409));
+    }
+    Ok(())
+}
 /// The session a request is of, as its descriptors are kept: the signed-in one, `key`, or,
 /// signed out, the browser's own, `guest`.
 pub fn sid(c: &impl Store, key: Option<&str>, guest: Option<&str>) -> Option<String> {
@@ -462,22 +536,29 @@ pub fn elevated_of(
 pub fn signed_in(c: &impl Store, key: Option<&str>) -> bool {
     live_session(c, key).is_some()
 }
+/// Whether the request's session has an active step-up reauthentication (`pqcSudo`) window.
+/// Never short-circuits on `uid == 0`.
+pub fn sudo_active(c: &impl Store, key: Option<&str>) -> bool {
+    live_session(c, key).is_some_and(|s| s.sudo_until > now())
+}
+/// Verify step-up reauthentication (`pqcSudo`) when `requested`.
+/// Never short-circuits on `uid == 0` and never escalates `wheel` to `Identity::root()` across tenants.
 pub fn elevated(
     c: &impl Store,
     key: Option<&str>,
     requested: bool,
 ) -> std::result::Result<Identity, String> {
     let who = identity(c, key);
-    if !requested || who.id == 0 {
+    if !requested {
         return Ok(who);
     }
-    if !c.can_sudo(&who) {
-        return Err("Current account is not in the wheel group".into());
+    if is_guest_id(who.id) || !signed_in(c, key) {
+        return Err("Sign in to Cloud first".into());
     }
-    if !live_session(c, key).is_some_and(|s| s.sudo_until > now()) {
+    if !sudo_active(c, key) {
         return Err("sudo requires reauthentication with your own password".into());
     }
-    Ok(Identity::root())
+    Ok(who)
 }
 pub fn cookie(https: bool, token: &str, age: u64) -> String {
     format!(
@@ -491,7 +572,7 @@ pub fn session_view(c: &impl Store, key: Option<&str>) -> Value {
         .user_by_id(who.id)
         .map(|(_, u)| u.home)
         .unwrap_or_else(|| "/".into());
-    json!({"writable":signed_in(c,key),"authenticated":signed_in(c,key),"username":c.username(who.id),"uid":who.id,"group":c.groupname(who.group),"groups":who.groups.iter().map(|g|c.groupname(*g)).collect::<Vec<_>>(),"home":home,"can_sudo":c.can_sudo(&who),"sudo_active":who.id==0||live_session(c,key).is_some_and(|s|s.sudo_until>now())})
+    json!({"writable":signed_in(c,key),"authenticated":signed_in(c,key),"username":c.username(who.id),"uid":who.id,"group":c.groupname(who.group),"groups":who.groups.iter().map(|g|c.groupname(*g)).collect::<Vec<_>>(),"home":home,"can_sudo":c.can_sudo(&who),"sudo_active":sudo_active(c,key)})
 }
 fn session_reply_body(c: &impl Store, uid: u32) -> Value {
     let (who, home) = match c.user_by_id(uid) {
@@ -1058,6 +1139,138 @@ mod tests {
             "extra": true,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn elevated_and_session_view_have_no_root_shortcut_or_wheel_escalation() {
+        let mut store = MockStore::default();
+        store.set_group("root", 0);
+        store.set_group("wheel", 10);
+        store.set_group("alice", 1001);
+        store.set_user(
+            "root",
+            &User {
+                id: 0,
+                group: 0,
+                groups: BTreeSet::from([0]),
+                home: "/root".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        store.set_user(
+            "alice",
+            &User {
+                id: 1001,
+                group: 1001,
+                groups: BTreeSet::from([10, 1001]),
+                home: "/home/alice".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        store.set_session(
+            "root-sess",
+            &Session {
+                user: 0,
+                expires: now() + 3600,
+                sudo_until: 0,
+            },
+        );
+        store.set_session(
+            "alice-sess",
+            &Session {
+                user: 1001,
+                expires: now() + 3600,
+                sudo_until: 0,
+            },
+        );
+        // Root without active sudo_until must NOT bypass step-up reauth.
+        assert_eq!(
+            session_view(&store, Some("root-sess"))["sudo_active"],
+            json!(false)
+        );
+        assert!(elevated(&store, Some("root-sess"), true).is_err());
+        // With fresh sudo_until, root receives its own identity.
+        store.set_session(
+            "root-sess",
+            &Session {
+                user: 0,
+                expires: now() + 3600,
+                sudo_until: now() + 300,
+            },
+        );
+        assert_eq!(
+            session_view(&store, Some("root-sess"))["sudo_active"],
+            json!(true)
+        );
+        assert_eq!(elevated(&store, Some("root-sess"), true).unwrap().id, 0);
+
+        // Wheel member Alice with fresh sudo_until MUST stay uid 1001 (never Identity::root()!).
+        assert!(elevated(&store, Some("alice-sess"), true).is_err());
+        store.set_session(
+            "alice-sess",
+            &Session {
+                user: 1001,
+                expires: now() + 3600,
+                sudo_until: now() + 300,
+            },
+        );
+        let id = elevated(&store, Some("alice-sess"), true).unwrap();
+        assert_eq!(id.id, 1001, "pqcSudo must NEVER escalate wheel to uid 0");
+        assert!(store.can_sudo(&id));
+        assert!(!store.can_sudo(&Identity::guest()));
+    }
+
+    #[test]
+    fn expected_uid_parsing_and_session_binding() {
+        assert_eq!(parse_canonical_uid("0"), Some(0));
+        assert_eq!(parse_canonical_uid("1001"), Some(1001));
+        assert_eq!(parse_canonical_uid("4294967295"), Some(u32::MAX));
+        for bad in ["", " ", " 1001", "1001 ", "+1", "-1", "00", "01", "abc", "4294967296", "1001\n"] {
+            assert_eq!(parse_canonical_uid(bad), None, "expected {bad:?} rejected");
+        }
+
+        assert!(check_expected_uid_value(None, 1001).is_ok());
+        assert!(check_expected_uid_value(Some(1001), 1001).is_ok());
+        let err = check_expected_uid_value(Some(1001), 1002).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.body, json!({ "error": "cloud_session_changed" }));
+        assert!(!err.commit);
+
+        let mut store = MockStore::default();
+        store.set_group("alice", 1001);
+        store.set_user(
+            "alice",
+            &User {
+                id: 1001,
+                group: 1001,
+                groups: BTreeSet::from([1001]),
+                home: "/home/alice".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        store.set_session(
+            "alice-sess",
+            &Session {
+                user: 1001,
+                expires: now() + 3600,
+                sudo_until: 0,
+            },
+        );
+        assert!(check_expected_uid_session(&store, Some("alice-sess"), Some(1001), true).is_ok());
+        let mismatch = check_expected_uid_session(&store, Some("alice-sess"), Some(1002), false)
+            .unwrap_err();
+        assert_eq!(mismatch.status, 409);
+        assert_eq!(mismatch.body, json!({ "error": "cloud_session_changed" }));
+        assert!(check_expected_uid_session(&store, None, Some(1001), false).is_ok());
+        let signed_out = check_expected_uid_session(&store, None, Some(1001), true).unwrap_err();
+        assert_eq!(signed_out.status, 409);
+        assert_eq!(signed_out.body, json!({ "error": "cloud_session_changed" }));
     }
 }
 

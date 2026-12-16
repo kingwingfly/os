@@ -50,9 +50,14 @@ const desktopBridge = installDesktopCompatBridge({
   onChanged: () => changed(),
   onCloudSignIn: (username, password, scope) => cloudSignIn(username, password, scope),
   onCloudRegister: (username, password, scope) => cloudRegister(username, password, scope),
-  onCloudSignOut: () => cloudSignOut(),
+  onCloudSignOut: opts => cloudSignOut(opts),
+  onCloudSudo: action => handleCloudSudo(action),
   onCreateSaKey: (action, ctx) => handleCreateSaKey(action, ctx),
   onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
+  onGeneratePublisherKey: (action, ctx) => handleGeneratePublisherKey(action, ctx),
+  onRewrapPublisherKey: (action, ctx) => handleRewrapPublisherKey(action, ctx),
+  onApproveDekRequest: (action, ctx) => handleApproveDekRequest(action, ctx),
+  onRotateVolumeDek: (action, ctx) => handleRotateVolumeDek(action, ctx),
   onVaultAction: action => handleVaultAction(action),
   onLoginChanged: () => {
     purgeAllPendingSaKeys();
@@ -113,6 +118,7 @@ async function api(url, options) {
 // and connects `/api/events` WebSocket via `mediaBroker`. NEVER mutates local `/etc/passwd`!
 let cloudSignedIn = false;
 let pendingCloudLogout = false;
+let pendingCloudLogoutUid = null;
 
 async function flushPendingCloudSignOut() {
   let revStatus = null;
@@ -120,10 +126,21 @@ async function flushPendingCloudSignOut() {
     revStatus = await kernelCall('flush_pending_cloud_revocations');
   } catch { /* retry later when online */ }
   if (pendingCloudLogout) {
-    try {
-      const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
-      if (res.ok) pendingCloudLogout = false;
-    } catch { /* stay pending until acknowledged */ }
+    if (!Number.isInteger(pendingCloudLogoutUid) || pendingCloudLogoutUid < 0) {
+      pendingCloudLogout = false;
+      pendingCloudLogoutUid = null;
+    } else {
+      try {
+        const res = await fetch('/api/cloud-auth/logout', {
+          method: 'POST',
+          headers: { 'X-OS-Expected-Uid': String(pendingCloudLogoutUid) },
+        });
+        if (res.ok || res.status === 409) {
+          pendingCloudLogout = false;
+          pendingCloudLogoutUid = null;
+        }
+      } catch { /* stay pending until acknowledged */ }
+    }
   }
   return {
     ...(revStatus ?? {}),
@@ -179,9 +196,9 @@ function purgeAllPendingSaKeys({ closeDisplayedSecrets = true } = {}) {
   }
   pendingSaKeys.clear();
   if (closeDisplayedSecrets) {
-    // Codex H1: Never let a displayed one-time SA private key dialog survive account switch,
-    // lock, logout, or poweroff (also revokes any pending download blob URLs & clears DOM text).
-    dismissOneTimeSecretDialogs({ kinds: ['sa-key'] });
+    // Codex H1: Never let a displayed one-time SA or offline CI publisher key dialog survive
+    // account switch, lock, logout, or poweroff (revokes pending blob URLs & clears DOM text).
+    dismissOneTimeSecretDialogs({ kinds: ['sa-key', 'publisher-key'] });
   }
 }
 
@@ -428,6 +445,291 @@ async function handleSessionRotated({ detachOnly = false, expectedUserId = null,
     changed();
     throw err;
   }
+}
+
+async function handleCloudSudo(action) {
+  const password = String(action?.password || '');
+  if (!password) throw new Error('Enter your Cloud password for step-up re-authentication.');
+  const res = await pqcSudo(password, { origin: location.origin, kernelPort: kernelPort() });
+  const until = typeof res?.sudo_until === 'number'
+    ? ` until ${new Date(res.sudo_until * 1000).toLocaleTimeString()}`
+    : '';
+  return { notice: `Cloud step-up sudo verified${until}.` };
+}
+
+function normalizePublisherKeySlug(rawLabel) {
+  const base = String(rawLabel || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/, '');
+  if (base) return base;
+  const rand = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}`).replace(/[^a-z0-9]/g, '').slice(0, 8);
+  return `pub-${rand || 'key'}`;
+}
+
+function makePublisherKeyId() {
+  const raw = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`)
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 24);
+  return `pk-${raw}`;
+}
+
+async function fetchSameOriginJson(path, options = {}) {
+  const resp = await fetch(path, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    ...options,
+    headers: {
+      Accept: 'application/json',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  let body = {};
+  try { body = await resp.json(); } catch { body = {}; }
+  if (!resp.ok) {
+    const err = new Error(body?.error || `Request failed (HTTP ${resp.status})`);
+    err.status = resp.status;
+    err.errno = resp.status === 401 || resp.status === 403 ? 'EACCES'
+      : resp.status === 404 ? 'ENOENT'
+      : resp.status === 409 || resp.status === 412 ? 'ESTALE'
+      : 'EIO';
+    throw err;
+  }
+  return body;
+}
+
+function portalVaultReq(type, args, ctx = {}) {
+  const reqArgs = Number.isInteger(ctx?.portalRequest)
+    ? { ...args, __portalRequest: ctx.portalRequest }
+    : args;
+  return kernelPort().request(type, reqArgs);
+}
+
+async function handleGeneratePublisherKey(action, ctx = {}) {
+  const startPurgeEpoch = saKeyPurgeEpoch;
+  const orgSlug = String(action?.org_slug || '').trim();
+  const custodyMode = action?.custody_mode === 'offline_ci' ? 'offline_ci' : 'wrapped';
+  const slug = normalizePublisherKeySlug(action?.label);
+  if (!orgSlug) throw new Error('Organization slug is required.');
+
+  const vaultPurged = () => saKeyPurgeEpoch !== startPurgeEpoch;
+  if (ctx.sessionStale?.() || vaultPurged()) {
+    throw Object.assign(new Error('Session or vault lock state changed while preparing publisher key.'), { errno: 'ECANCELED' });
+  }
+
+  // B1 invariant: wrapped AND offline_ci publisher keys are generated AND registered strictly
+  // inside the isolated vault Worker using authoritative org owner keys (NEVER page-supplied
+  // recipients, and NEVER returning raw signed envelopes to page JS). When dispatched via an
+  // AccountPortal request, omit page-generated `slug`/`publisherKeyId` so the Worker derives
+  // both canonically from its stored single-use portal authorization grant.
+  const viaPortal = Number.isInteger(ctx?.portalRequest);
+  const publisherKeyId = viaPortal ? '' : makePublisherKeyId();
+  const rpcRes = await portalVaultReq('vault_generate_publisher_key', viaPortal
+    ? { orgSlug, custodyMode }
+    : { orgSlug, slug, publisherKeyId, custodyMode }, ctx);
+  let offlineBundleB64 = custodyMode === 'offline_ci' ? String(rpcRes?.offline_bundle_b64 || '') : '';
+  if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
+  try {
+    const createdKey = rpcRes?.publisher_key || {};
+    const finalId = String(createdKey.id || publisherKeyId);
+    const finalSlug = String(createdKey.slug || slug);
+    const ownerId = String(createdKey.owner_id || `org:${orgSlug}`);
+    const dsaKid = String(createdKey.dsa_kid_hex || rpcRes.dsa_kid_hex || '');
+    const slhKid = String(createdKey.slh_kid_hex || rpcRes.slh_kid_hex || '');
+    const recipientCount = Number(rpcRes?.recipient_count) || 0;
+
+    const canRevealSecret = custodyMode === 'offline_ci'
+      && Boolean(offlineBundleB64)
+      && !rpcRes?.bundle_suppressed
+      && !ctx.sessionStale?.()
+      && !vaultPurged();
+    if (canRevealSecret) {
+      const secretDoc = JSON.stringify({
+        version: 1,
+        custody_mode: 'offline_ci',
+        publisher_key_id: finalId,
+        org_slug: orgSlug,
+        owner_id: ownerId,
+        slug: finalSlug,
+        key_version: 1,
+        ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
+        dsa_kid_hex: dsaKid,
+        slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
+        slh_kid_hex: slhKid,
+        offline_bundle_b64: offlineBundleB64,
+      }, null, 2);
+      void showOneTimeSecretDialog({
+        kind: 'publisher-key',
+        title: `Offline CI Publisher Key (${orgSlug}/${finalSlug})`,
+        subtitle: 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle generated inside the isolated vault Worker. Only public keys were uploaded to Cloud. Download this bundle now — it will not be shown again.',
+        secretText: secretDoc,
+        filename: `${orgSlug}-${finalSlug}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
+        requireAck: false,
+      });
+    }
+    return {
+      notice: custodyMode === 'offline_ci'
+        ? (canRevealSecret
+            ? `Registered Offline CI publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) — save private bundle from dialog.`
+            : `Registered Offline CI publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…), but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`)
+        : `Created ZK-wrapped publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) for ${recipientCount} owner(s).`,
+    };
+  } finally {
+    offlineBundleB64 = '';
+  }
+}
+
+async function handleRewrapPublisherKey(action, ctx = {}) {
+  const startPurgeEpoch = saKeyPurgeEpoch;
+  const vaultPurged = () => saKeyPurgeEpoch !== startPurgeEpoch;
+  const orgSlug = String(action?.org_slug || '').trim();
+  const publisherKeyId = String(action?.publisher_key_id || '').trim();
+  if (!orgSlug || !publisherKeyId) throw new Error('Organization and publisher key ID are required.');
+
+  const listData = Number.isInteger(ctx?.portalRequest)
+    ? await (async () => {
+        const res = await kernelPort().request('portal_cloud_api', {
+          portalRequest: ctx.portalRequest,
+          method: 'GET',
+          path: `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`,
+        });
+        let parsed = {};
+        try { parsed = JSON.parse(res?.body_json || '{}'); } catch { parsed = {}; }
+        if (!res || res.http_status < 200 || res.http_status >= 300) {
+          const err = new Error(parsed?.error || `Request failed (HTTP ${res?.http_status ?? 502})`);
+          err.status = res?.http_status ?? 502;
+          err.errno = res?.http_status === 401 || res?.http_status === 403 ? 'EACCES'
+            : res?.http_status === 404 ? 'ENOENT'
+            : res?.http_status === 409 || res?.http_status === 412 ? 'ESTALE'
+            : 'EIO';
+          throw err;
+        }
+        return parsed;
+      })()
+    : await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
+  const keys = Array.isArray(listData?.publisher_keys) ? listData.publisher_keys : [];
+  const target = keys.find(k => k?.id === publisherKeyId);
+  if (!target) throw new Error('Publisher key not found in this organization.');
+  if (target.status === 'revoked' || target.revoked_at) {
+    throw new Error('Cannot rotate a revoked publisher key.');
+  }
+  const ownerId = String(target.owner_id || `org:${orgSlug}`);
+  const newKeyVersion = (Number(target.key_version) || 1) + 1;
+
+  if (target.custody_mode === 'offline_ci') {
+    if (ctx.sessionStale?.() || vaultPurged()) {
+      throw Object.assign(new Error('Session or vault lock state changed while rotating publisher key.'), { errno: 'ECANCELED' });
+    }
+    const rpcRes = await portalVaultReq('vault_generate_publisher_key', {
+      orgSlug,
+      publisherKeyId: target.id,
+      custodyMode: 'offline_ci',
+      rotate: true,
+    }, ctx);
+    let offlineBundleB64 = String(rpcRes?.offline_bundle_b64 || '');
+    if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
+    try {
+      const committedVer = Number(rpcRes?.key_version) || newKeyVersion;
+      const canRevealSecret = Boolean(offlineBundleB64)
+        && !rpcRes?.bundle_suppressed
+        && !ctx.sessionStale?.()
+        && !vaultPurged();
+      if (canRevealSecret) {
+        const dsaKid = String(rpcRes.dsa_kid_hex || '');
+        const secretDoc = JSON.stringify({
+          version: 1,
+          custody_mode: 'offline_ci',
+          publisher_key_id: target.id,
+          org_slug: orgSlug,
+          owner_id: String(rpcRes?.publisher_key?.owner_id || ownerId),
+          slug: rpcRes?.publisher_key?.slug || target.slug || target.id,
+          key_version: committedVer,
+          ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
+          dsa_kid_hex: dsaKid,
+          slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
+          slh_kid_hex: rpcRes.slh_kid_hex,
+          offline_bundle_b64: offlineBundleB64,
+        }, null, 2);
+        void showOneTimeSecretDialog({
+          kind: 'publisher-key',
+          title: `Rotated Offline CI Publisher Key (${orgSlug}/${target.slug || target.id} v${committedVer})`,
+          subtitle: 'New dual ML-DSA-87 + SLH-DSA-SHA2-256s seed bundle. Replace the previous exported CI key — this bundle is shown only once.',
+          secretText: secretDoc,
+          filename: `${orgSlug}-${target.slug || target.id}-v${committedVer}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
+          requireAck: false,
+        });
+      }
+      return {
+        notice: canRevealSecret
+          ? `Rotated Offline CI publisher key "${target.slug || target.id}" to v${committedVer} — save new bundle from dialog.`
+          : `Rotated Offline CI publisher key "${target.slug || target.id}" to v${committedVer}, but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`,
+      };
+    } finally {
+      offlineBundleB64 = '';
+    }
+  }
+
+  // Wrapped custody: vault Worker fetches authoritative publisher key, active owners, and granter
+  // keys directly, generates fresh dual keys when `rotation_required` is set, and commits `/rotate`
+  // inside the Worker without ever returning wrapped envelopes to page JS.
+  const rpcRes = await portalVaultReq('vault_rewrap_publisher_key', {
+    orgSlug,
+    publisherKeyId: target.id,
+  }, ctx);
+  const count = Number(rpcRes?.recipient_count) || 0;
+  const ver = Number(rpcRes?.key_version) || newKeyVersion;
+  const label = rpcRes?.slug || target.slug || target.id;
+  return {
+    notice: rpcRes?.replaced_pubkeys
+      ? `Rotated publisher key "${label}" to fresh dual keys (v${ver}) for ${count} owner(s).`
+      : `Re-wrapped publisher key "${label}" to v${ver} for ${count} owner(s).`,
+  };
+}
+
+async function handleApproveDekRequest(action, ctx = {}) {
+  const volumeId = String(action?.volume_id || '').trim();
+  const requestId = String(action?.request_id || '').trim();
+  const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
+  const expectedKid = typeof action?.requester_kem_kid_hex === 'string' && action.requester_kem_kid_hex.trim()
+    ? action.requester_kem_kid_hex.trim().toLowerCase()
+    : null;
+  if (!volumeId || !requestId) throw new Error('Volume ID and request ID are required.');
+
+  // Authoritative pending request fetch, wrap generation, and `/approve` commit happen strictly
+  // inside the isolated vault Worker (no raw `DekWrapV2` ever enters page JS).
+  const rpcRes = await portalVaultReq('vault_approve_dek_request', {
+    ...(reqTenant ? { tenant: reqTenant } : {}),
+    volumeId,
+    requestId,
+    ...(expectedKid ? { expectedRequesterKemKidHex: expectedKid } : {}),
+  }, ctx);
+  const who = rpcRes?.requester_username ? ` for ${rpcRes.requester_username}` : '';
+  return {
+    notice: `Approved DEK request${who} on ${volumeId} (epoch ${rpcRes?.key_epoch ?? '?'}).`,
+  };
+}
+
+async function handleRotateVolumeDek(action, ctx = {}) {
+  const volumeId = String(action?.volume_id || '').trim();
+  const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
+  if (!volumeId) throw new Error('Volume ID is required.');
+
+  // Authoritative members-keys fetch, strict historical `get_dek_wraps` keyring read, DEK
+  // rotation, and `attach_rw` / `rotate_key_epoch` / `detach_rw` commit happen strictly inside
+  // the isolated vault Worker (no raw wrapped keys or `COWK` v2 keyring ever enter page JS).
+  const rpcRes = await portalVaultReq('vault_rotate_volume_dek', {
+    ...(reqTenant ? { tenant: reqTenant } : {}),
+    volumeId,
+  }, ctx);
+  const count = Number(rpcRes?.recipient_count) || 0;
+  const newKeyEpoch = rpcRes?.new_key_epoch ?? rpcRes?.newKeyEpoch ?? '?';
+  return {
+    notice: `Rotated DEK for ${volumeId} to epoch ${newKeyEpoch} (${count} approved holder${count === 1 ? '' : 's'} only).`,
+  };
 }
 
 async function handleVaultAction(action) {
@@ -710,6 +1012,7 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
     scope: checkedScope,
   });
   pendingCloudLogout = false;
+  pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
   desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
@@ -817,6 +1120,7 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
     scope: checkedScope,
   });
   pendingCloudLogout = false;
+  pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
   desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
@@ -824,26 +1128,66 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
   return status;
 }
 
-async function cloudSignOut() {
+async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = {}) {
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
   dismissMountSasDialogs();
+  // R4 H8 & H9 / R5 H6: Re-check live portal `cloudAccess` + cloud-session generation immediately
+  // before every ambient-cookie mutation (`DELETE /api/cloud-auth/unlock-share` and
+  // `POST /api/cloud-auth/logout`), and bind both immediate calls and `pendingCloudLogout` retries
+  // to the initiating session's `cloud_uid` via `X-OS-Expected-Uid`.
+  const canRunRemote = async (expectedSessionGen = null) => {
+    if (!remoteLogout) return false;
+    if (typeof checkRemoteLogout !== 'function') return true;
+    try { return Boolean(await checkRemoteLogout(expectedSessionGen)); } catch { return false; }
+  };
+  const beforeStatus = await cloudStatus().catch(() => null);
+  const expectedUid = (beforeStatus?.signed_in && Number.isInteger(beforeStatus?.cloud_uid) && beforeStatus.cloud_uid >= 0)
+    ? beforeStatus.cloud_uid
+    : null;
+  // R6 M4: Require a captured `expectedUid` before issuing or queuing ambient-cookie remote
+  // logout / unlock-share deletion so a detached kernel or failed status lookup can never clear
+  // another account's browser session.
+  let allowRemote = expectedUid !== null && await canRunRemote();
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
-  const lockRes = await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(err => ({
+  const lockRes = await pqcWipeVaultOnLogout({
+    origin: location.origin,
+    kernelPort: kernelPort(),
+    clearServerShare: allowRemote,
+    shouldClearServerShare: () => (expectedUid !== null ? canRunRemote() : false),
+    expectedUid,
+  }).catch(err => ({
     workerErased: false,
     workerError: String(err?.message ?? err),
   }));
+  // Re-check live portal cloudAccess right before ending the local kernel session, then re-verify
+  // post-teardown against the exact `cloud_session_gen` stamped by this sign-out call right before
+  // `POST /api/cloud-auth/logout`.
+  allowRemote = allowRemote && await canRunRemote();
   const status = await cloudSignOutKernel();
-  pendingCloudLogout = true;
-  try {
-    const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
-    if (res.ok) pendingCloudLogout = false;
-  } catch { /* remain pending until retried online */ }
+  allowRemote = allowRemote
+    && Number.isInteger(status?.cloud_session_gen)
+    && await canRunRemote(status.cloud_session_gen);
+  if (allowRemote && expectedUid !== null) {
+    pendingCloudLogout = true;
+    pendingCloudLogoutUid = expectedUid;
+    try {
+      const res = await fetch('/api/cloud-auth/logout', {
+        method: 'POST',
+        headers: { 'X-OS-Expected-Uid': String(expectedUid) },
+      });
+      if (res.ok || res.status === 409) {
+        pendingCloudLogout = false;
+        pendingCloudLogoutUid = null;
+      }
+    } catch { /* remain pending until retried online */ }
+  }
   const combined = {
     ...status,
-    remote_signed_out: !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
+    remote_signed_out: allowRemote && !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
     pending_logout: pendingCloudLogout,
+    ...(!allowRemote ? { local_only: true } : {}),
     vault_worker_erased: Boolean(lockRes?.workerErased),
   };
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: combined }));
@@ -880,6 +1224,7 @@ async function attachPendingCloudFromGreeter() {
     scope: checkedScope,
   });
   pendingCloudLogout = false;
+  pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
   desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
@@ -1272,6 +1617,10 @@ window.os = {
   pqcRotateIdentity: (u, pw, rk, opts = {}) => pqcRotateIdentity(u, pw, rk, { origin: location.origin, kernelPort: kernelPort(), onSessionRotated: handleSessionRotated, ...opts }),
   pqcGenerateSaKeypair,
   pqcSignSaJwt,
+  vaultGeneratePublisherKey: args => kernelPort().request('vault_generate_publisher_key', args),
+  vaultRewrapPublisherKey: args => kernelPort().request('vault_rewrap_publisher_key', args),
+  vaultApproveDekRequest: args => kernelPort().request('vault_approve_dek_request', args),
+  vaultRotateVolumeDek: args => kernelPort().request('vault_rotate_volume_dek', args),
   restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
   setStrictVolatileMode: (enabled, opts = {}) => setStrictVolatileMode(enabled, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
   isStrictVolatileMode,

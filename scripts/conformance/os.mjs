@@ -108,6 +108,7 @@ async function probe(page, mode, root, alias, cross, creds, extra = []) {
 }
 
 // Register a Cloud/Cluster account via PQC enrollment `/api/cloud-auth/register` (zero raw passwords sent).
+// Phase 2 (#133): self-registration lands users solely in their personal workspace `org:personal-<uid>` (zero `org:default`).
 async function registerCloudAccount(url, name, password) {
   const body = await pqcCloudRegister(name, password, {
     origin: url,
@@ -119,12 +120,72 @@ async function registerCloudAccount(url, name, password) {
   const gid = Number(body.gid ?? body.uid);
   const groups = Array.isArray(body.groups) && body.groups.length ? body.groups : [gid, 65534];
   const home = body.home || ('/guest/' + name);
-  return { username: name, uid, gid, groups, home };
+  return { username: name, uid, gid, groups, home, personalOrg: `org:personal-${uid}` };
+}
+
+// Create an explicit shared org + named `cloudfs` claim (`sr:<org>:default:shared`) owned by
+// `conformance-a` with `conformance-b` added via consent-based membership (no `org:default`,
+// no `root` cross-tenant bypass).
+async function provisionSharedCloudfsClaim(page, orgSlug, memberUsername) {
+  const execSudo = async (args) => {
+    return page.evaluate(async ({ args }) => {
+      let err = '';
+      const r = await window.os.exec([{ path: '/usr/bin/sysrootctl', argv: ['sysrootctl', ...args] }], {
+        cwd: '/',
+        stdin: '',
+        sudo: true,
+        onOutput: (fd, text) => { if (fd === 2) err += text; },
+      });
+      if (r.status !== 0) throw new Error(`sudo sysrootctl ${args.join(' ')}: status ${r.status}: ${err}`);
+      return JSON.parse(r.stdout);
+    }, { args });
+  };
+  const ctx = await execSudo(['context', '--json']);
+  assert.equal(ctx.default_sysroot_id, '', 'Phase 2 default_sysroot_id must be empty');
+  assert.ok(!ctx.orgs.some(o => o.id === 'org:default'), 'org:default must be retired');
+  await execSudo(['org', 'create', orgSlug, '--name', 'Conformance Shared', '--json']);
+  const created = await execSudo(['create', orgSlug, 'default', 'shared', '--backing', 'cloudfs', '--json']);
+  const generation = Number(created.sysroot?.claim_generation || 1);
+  assert.ok(generation >= 1, `expected claim_generation >= 1, got ${JSON.stringify(created)}`);
+  await execSudo(['member', 'set', orgSlug, memberUsername, 'member', '--json']);
+  return {
+    orgSlug,
+    nsSlug: 'default',
+    slug: 'shared',
+    sysrootId: `sr:${orgSlug}:default:shared`,
+    generation,
+  };
+}
+
+async function attachCloudfsClaim(page, claim, mountpoint = '/mnt/cloud') {
+  return page.evaluate(async ({ claim, mountpoint }) => {
+    let err = '';
+    const r = await window.os.exec(
+      [{
+        path: '/usr/bin/sysrootctl',
+        argv: [
+          'sysrootctl', 'attach', claim.orgSlug, claim.nsSlug, claim.slug,
+          '--mountpoint', mountpoint,
+          '--generation', String(claim.generation),
+          '--json',
+        ],
+      }],
+      {
+        cwd: '/',
+        stdin: '',
+        sudo: true,
+        onOutput: (fd, text) => { if (fd === 2) err += text; },
+      },
+    );
+    if (r.status !== 0) throw new Error(`sysrootctl attach failed (${r.status}): ${err}`);
+    return JSON.parse(r.stdout);
+  }, { claim, mountpoint });
 }
 
 // Provision local OS accounts in local `os-cowfs` `/etc/{passwd,group,shadow}` and sign in to Cloud
-// via `window.os.cloudSignIn(...)` so `/mnt/cloud` and relay `ServiceAuth v2` are mounted when needed.
-async function account(browser, url, name, password, bytes, existingContext = null, cloudMeta = null) {
+// via `window.os.cloudSignIn(...)`; attach an explicit named `cloudfs` claim onto `/mnt/cloud` when
+// `cloudClaim` is provided (never relying on retired implicit `sr:default:default:default`).
+async function account(browser, url, name, password, bytes, existingContext = null, cloudMeta = null, cloudClaim = null) {
   const cfIp = `conformance-${name}-${++loginSeq}`;
   const context = existingContext || await browser.newContext({
     viewport: { width: 1440, height: 1000 },
@@ -155,15 +216,18 @@ async function account(browser, url, name, password, bytes, existingContext = nu
       ([u, p]) => window.os.cloudSignIn(u, p, { cloud_fs: true, devices: ['archive', 'media', 'present', 'snd'], containers: true, relay: true }),
       [name, password],
     );
+    if (cloudClaim) {
+      await attachCloudfsClaim(page, cloudClaim, '/mnt/cloud');
+    }
   }
   await uploadTool(page, bytes);
   const [localCreds] = await checked(page, ['getcreds']);
   const cloudCreds = cloudMeta
     ? {
-        uid: cloudMeta.uid,
-        gid: cloudMeta.gid,
-        groups: cloudMeta.groups,
-        home: '/mnt/cloud' + cloudMeta.home,
+        uid: 100_000 + cloudMeta.uid,
+        gid: 100_000 + cloudMeta.uid,
+        groups: [100_000 + cloudMeta.uid, 65534],
+        home: '/mnt/cloud/home-' + cloudMeta.username,
       }
     : null;
   return { context, page, creds: localCreds, cloudCreds };
@@ -323,13 +387,19 @@ export async function os() {
       'conformance-a': await registerCloudAccount(url, 'conformance-a', password),
       'conformance-b': await registerCloudAccount(url, 'conformance-b', password),
     };
+    const claimOrgSlug = 'conf-' + randomBytes(4).toString('hex');
+    const setupAccount = await account(browser, url, 'conformance-a', password, bytes, null, cloudAccounts['conformance-a']);
+    const sharedClaim = await provisionSharedCloudfsClaim(setupAccount.page, claimOrgSlug, 'conformance-b');
+    await attachCloudfsClaim(setupAccount.page, sharedClaim, '/mnt/cloud');
+    await batch(setupAccount.page, [{ mkdir: { path: '/mnt/cloud/home-conformance-a', mode: 0o700 } }]);
+    await setupAccount.context.close();
     const observations = {}, latencies = {}, diagnostics = [];
     for (const filesystem of filesystems) {
       console.log('Measuring ' + filesystem);
       const persist = rows => writeFile(join(state, filesystem + '-observations.json'), JSON.stringify(rows, null, 2));
       const [a, b] = await Promise.all([
-        account(browser, url, 'conformance-a', password, bytes, filesystem === 'directory-handle' ? persistent : null, cloudAccounts['conformance-a']),
-        account(browser, url, 'conformance-b', password, bytes, null, cloudAccounts['conformance-b']),
+        account(browser, url, 'conformance-a', password, bytes, filesystem === 'directory-handle' ? persistent : null, cloudAccounts['conformance-a'], sharedClaim),
+        account(browser, url, 'conformance-b', password, bytes, null, cloudAccounts['conformance-b'], sharedClaim),
       ]);
       const { page, context } = a;
       const creds = filesystem === 'cloud' ? a.cloudCreds : a.creds;
@@ -355,7 +425,7 @@ export async function os() {
         connection = await helperConnection(helper);
       }
       if (filesystem === 'relay') {
-        owner = await account(browser, url, 'conformance-a', password, bytes, null, cloudAccounts['conformance-a']);
+        owner = await account(browser, url, 'conformance-a', password, bytes, null, cloudAccounts['conformance-a'], sharedClaim);
         await owner.page.evaluate(() => window.os.mountLocal({ name: 'source', storage: true, writable: true, cloud: true }));
         await checked(owner.page, [{ chmod: { path: '/mnt/local/source', mode: 0o777 } }]);
         grant = await owner.page.evaluate(() => window.os.shareMount({ path: '/mnt/local/source', name: 'conformance', seconds: 3600 }, { p2p: false }));

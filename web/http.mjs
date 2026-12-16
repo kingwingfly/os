@@ -36,15 +36,42 @@ export function answered(answer) {
 // value, or an error with its errno.
 export async function call(name, args, options) { return answered((await sys([args === undefined ? name : { [name]: args }], options))[0]); }
 // Close the descriptors `fds` as the page goes, when no request may wait for an answer.
-export function closeOnLeaving(fds, fdEpoch) {
+// R4 H7: Secondary `cloudfs` claims MUST route with explicit `X-OS-Sysroot` +
+// `X-OS-Sysroot-Generation` headers (`keepalive` fetch) rather than a headerless `sendBeacon`
+// that would land on primary `AUTHORITY("filesystem")` and risk closing a primary descriptor.
+export function closeOnLeaving(fds, fdEpoch, sysroot = null) {
+  if (!fds.length) return;
+  const payload = JSON.stringify({ calls: fds.map(fd => ({ close: { fd } })) });
+  if (sysroot?.sysrootId && sysroot?.claimGeneration) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-OS-Sysroot': String(sysroot.sysrootId),
+      'X-OS-Sysroot-Generation': String(sysroot.claimGeneration),
+    };
+    if (fdEpoch) headers['X-Fd-Epoch'] = String(fdEpoch);
+    try {
+      void fetch('/api/sys', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers,
+        body: payload,
+      }).catch(() => {});
+    } catch {}
+    return;
+  }
   const url = fdEpoch ? '/api/sys?fd_epoch=' + encodeURIComponent(fdEpoch) : '/api/sys';
-  if (fds.length) navigator.sendBeacon(url, new Blob([JSON.stringify({ calls: fds.map(fd => ({ close: { fd } })) })], { type: 'application/json' }));
+  navigator.sendBeacon(url, new Blob([payload], { type: 'application/json' }));
 }
 // pwrite(2) of chunk `index` through the descriptor `fd`, which R2 checks against `sha384` if
 // given: the Worker's answer, or an error with its errno and HTTP status.
-export async function pwrite(fd, index, body, sha384, fdEpoch) {
+export async function pwrite(fd, index, body, sha384, fdEpoch, sysroot = null) {
   const headers = sha384 ? { 'X-Chunk-SHA384': sha384 } : {};
   if (fdEpoch) headers['X-Fd-Epoch'] = fdEpoch;
+  if (sysroot?.sysrootId && sysroot?.claimGeneration) {
+    headers['X-OS-Sysroot'] = String(sysroot.sysrootId);
+    headers['X-OS-Sysroot-Generation'] = String(sysroot.claimGeneration);
+  }
   const response = await fetch(`/api/pwrite?fd=${fd}&index=${index}`, { method: 'PUT', headers, body });
   let reply = {}; try { reply = await response.json(); } catch {}
   if (!response.ok) { const error = new Error(reply.error || `Write failed (${response.status})`); error.status = response.status; error.errno = reply.errno; throw error; }
@@ -57,16 +84,28 @@ export async function pwrite(fd, index, body, sha384, fdEpoch) {
 // cancel in another tab). `hold` gives what lets go of it.
 const HEARTBEAT = 8000;
 const held = new Map();
+let nextHoldToken = 1;
 let beating = null;
 export function hold(fd, gone = () => {}) {
-  held.set(fd, gone);
+  const token = nextHoldToken++;
+  held.set(token, { fd, gone });
   beating ??= setInterval(async () => {
-    const fds = [...held.keys()];
+    const snapshot = [...held.entries()];
+    const fds = [...new Set(snapshot.map(([, entry]) => entry.fd))];
+    if (!fds.length) return;
     const results = await sys(fds.map(fd => ({ readlink: { path: `/proc/self/fd/${fd}` } }))).catch(() => null);
-    results?.forEach((result, i) => { if (result.err?.errno === 'ENOENT') held.get(fds[i])?.(); });
+    if (!results) return;
+    const goneFds = new Set();
+    results.forEach((result, i) => { if (result?.err?.errno === 'ENOENT') goneFds.add(fds[i]); });
+    if (!goneFds.size) return;
+    for (const [entryToken, entry] of snapshot) {
+      if (goneFds.has(entry.fd) && held.get(entryToken) === entry) {
+        entry.gone?.();
+      }
+    }
   }, HEARTBEAT);
   return () => {
-    held.delete(fd);
+    held.delete(token);
     if (!held.size) { clearInterval(beating); beating = null; }
   };
 }

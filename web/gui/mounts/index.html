@@ -42,6 +42,12 @@
         </div>
       </div>
 
+      <div class="mount-pills" data-storage-class-legend aria-label="Storage classes" style="margin:0 0 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+        <span class="pill pill-rw" title="Client-side zero-knowledge encrypted os-cowfs volumes (RWO/ROX)">os-cowfs · ZK Encrypted RWO/ROX</span>
+        <span class="pill pill-warn" title="Non-ZK server-mediated concurrent multi-writer Filestore / NFS claims bound to monotonic generation (gen #N)">cloudfs · Non-ZK RWX Filestore/NFS (gen #N)</span>
+        <span class="pill pill-accent" title="Live-host peer-to-peer end-to-end encrypted folder sharing (osfs:)">ShareFs (osfs:) · P2P E2EE RWX</span>
+      </div>
+
       <div data-subpane="user">
         <div class="mount-cards" data-user-mounts></div>
         <div class="mount-empty" data-empty>
@@ -154,6 +160,7 @@
       </form>
 
       <form class="mount-form" data-shared-form hidden>
+        <p class="mount-hint" style="margin:0 0 8px;"><strong>ShareFs (<code>osfs:</code>)</strong> — P2P E2EE live-host RWX shared folder. For Cloud storage claims (ZK <code>os-cowfs</code> RWO/ROX or non-ZK server-mediated <code>cloudfs</code> RWX Filestore/NFS), manage claims in <strong>Settings &rarr; Accounts &amp; Cloud</strong>.</p>
         <div class="mount-fields">
           <label class="mount-field-wide">Export address
             <input name="address" placeholder="osfs:…" required autocomplete="off" spellcheck="false">
@@ -194,6 +201,7 @@
       </div>
       <section class="mount-sharing-section">
         <h3>Published by you</h3>
+        <p class="mount-hint" style="margin:0 0 8px;">Exports use <strong>ShareFs (<code>osfs:</code>)</strong> P2P E2EE live-host RWX sharing.</p>
         <ul class="mount-share-list" data-shares></ul>
       </section>
       <form class="mount-form mount-export" data-export-form>

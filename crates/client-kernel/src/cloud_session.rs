@@ -1024,6 +1024,109 @@ fn verify_cloud_ctl_account_binding(
     Ok(st.cloud_session_gen)
 }
 
+fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty() || matches!(seg, "." | "..") {
+        return false;
+    }
+    let lower = seg.to_ascii_lowercase();
+    !(lower == "%2e"
+        || lower == "%2e%2e"
+        || lower == ".%2e"
+        || lower == "%2e."
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00"))
+}
+
+pub(crate) fn is_allowed_cloud_ctl_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 512
+        || path.contains('\0')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('#')
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%00") || lower.contains("%5c") {
+        return false;
+    }
+    let (route, _query) = match path.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (path, None),
+    };
+    if !route.starts_with('/') || route.contains("//") {
+        return false;
+    }
+    if route == "/api/cloud" {
+        return true;
+    }
+    if let Some(rest) = route.strip_prefix("/api/cloud/") {
+        let rest_trimmed = rest.trim_end_matches('/');
+        if rest_trimmed.is_empty() {
+            return true;
+        }
+        return rest_trimmed.split('/').all(is_safe_path_segment);
+    }
+    if route == "/api/volumes/members-keys" {
+        return true;
+    }
+    if let Some(rest) = route.strip_prefix("/api/volumes/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if !parts.iter().all(|s| is_safe_path_segment(s)) {
+            return false;
+        }
+        return matches!(
+            parts.as_slice(),
+            [_, "dek-requests"]
+                | [_, "dek-requests", _]
+                | [_, "dek-requests", _, "approve" | "deny"]
+        );
+    }
+    false
+}
+
+fn parse_claim_generation_from_cmdline(cmdline: &str) -> std::result::Result<Option<u64>, String> {
+    let mut found: Option<u64> = None;
+    let mut record = |raw: &str| -> std::result::Result<(), String> {
+        let g = raw
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| format!("invalid claim_generation pin '{raw}' (must be integer >= 1)"))?;
+        if let Some(prev) = found
+            && prev != g
+        {
+            return Err(format!(
+                "conflicting claim_generation pins in cmdline ({prev} vs {g})"
+            ));
+        }
+        found = Some(g);
+        Ok(())
+    };
+    for token in cmdline.split_whitespace() {
+        if let Some(v) = token
+            .strip_prefix("os.claim_generation=")
+            .or_else(|| token.strip_prefix("claim_generation="))
+        {
+            record(v)?;
+        }
+        if let Some(flags) = token.strip_prefix("rootflags=") {
+            for item in flags.split(',') {
+                if let Some(v) = item
+                    .strip_prefix("claim_generation=")
+                    .or_else(|| item.strip_prefix("generation="))
+                {
+                    record(v)?;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 async fn execute_cloud_ctl_request<F, Fut>(
     state: &Rc<RefCell<crate::State>>,
     pid: u32,
@@ -1039,14 +1142,10 @@ where
     if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT" | "PATCH") {
         return Err(Error::because(Errno::EINVAL, "invalid HTTP method"));
     }
-    if !(req.path == "/api/cloud" || req.path.starts_with("/api/cloud/"))
-        || req.path.len() > 512
-        || req.path.contains("..")
-        || req.path.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if !is_allowed_cloud_ctl_path(&req.path) {
         return Err(Error::because(
             Errno::EINVAL,
-            "cloud-ctl path must stay under /api/cloud/",
+            "cloud-ctl path must stay under /api/cloud/, /api/volumes/members-keys, or /api/volumes/<vol>/dek-requests",
         ));
     }
     // Pre-mint atomic check: abort with 409 immediately if the cloud account is already signed out
@@ -1497,6 +1596,16 @@ impl Kernel {
             let rt = self.vfs_rt.borrow();
             (rt.vfs.clone(), Rc::clone(&rt.cloud_mount))
         };
+        // Phase 2 (#133): implicit default `cloudfs` (`sr:default:default:default` / un-bound
+        // `/mnt/cloud`) is retired — require an explicit sysroot claim + generation >= 1.
+        if cloud_mount
+            .connector()
+            .sysroot_id()
+            .is_none_or(|s| s == abi::sysroot::DEFAULT_SYSROOT_ID)
+            || cloud_mount.connector().claim_generation().is_none_or(|g| g == 0)
+        {
+            return Err(Errno::EINVAL);
+        }
         self.with_page_scope(false, ensure_dir_vfs(&vfs, "/mnt/cloud", 0o755))
             .await?;
         if !allowed() {
@@ -1659,21 +1768,11 @@ impl Kernel {
             .filter(|cs| !cs.revoked)
             .ok_or_else(|| Error::because(Errno::ENOTCONN, "sign in to Cloud first"))?;
 
-        // Default sysroot maps cleanly to `/mnt/cloud` unless an explicit target is given.
-        if req.sysroot_id == DEFAULT_SYSROOT_ID && req.mountpoint.is_none() {
-            if !cs.scope.cloud_fs {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    "cloud session scope does not include cloud_fs",
-                ));
-            }
-            self.mount_cloud_fs_internal().await?;
-            return Ok(CloudAttachSysrootResp {
-                sysroot_id: req.sysroot_id,
-                mountpoint: "/mnt/cloud".into(),
-                backing: SysrootBacking::Cloudfs,
-                read_only: req.read_only || cs.scope.sysroot_ro,
-            });
+        if req.sysroot_id == DEFAULT_SYSROOT_ID {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "implicit default sysroot sr:default:default:default is retired; attach an explicit storage claim",
+            ));
         }
 
         let target = if let Some(mp) = req.mountpoint.as_deref() {
@@ -1707,7 +1806,7 @@ impl Kernel {
             let _ = ensure_dir_vfs(&vfs, &prefix, 0o755).await;
         }
 
-        let effective_ro = req.read_only || cs.scope.sysroot_ro;
+        let base_ro = req.read_only || cs.scope.sysroot_ro;
         let (backing, fstype, source_label, mounted_ro) = match req.backing {
             SysrootBacking::Cloudfs => {
                 if !cs.scope.cloud_fs {
@@ -1716,40 +1815,127 @@ impl Kernel {
                         "cloud session scope does not include cloud_fs",
                     ));
                 }
+                if req.claim_generation == 0 {
+                    return Err(Error::because(
+                        Errno::EINVAL,
+                        "cloudfs attach requires explicit claim_generation >= 1",
+                    ));
+                }
+                // H20: Keep and enforce the caller's minted `CloudControl` credential (its
+                // intersected scope, boundary pins, and `sysroot_ro`), and probe under the
+                // caller's own process scope instead of discarding it and probing as root/page!
+                let mut effective_ro = base_ro;
                 if let Some(pid) = caller_pid {
-                    let _ = crate::mint_for_service(
+                    let rem = crate::mint_for_service(
                         &self.state,
                         pid,
                         crate::ServiceMintKind::CloudControl,
                     )
                     .await?;
-                }
-                let driver = if req.sysroot_id == DEFAULT_SYSROOT_ID {
-                    Rc::clone(&self.vfs_rt.borrow().cloud_mount)
-                } else {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    let base = Rc::clone(&rt.cloud_mount);
-                    rt.extra_cloud_mounts
-                        .entry(req.sysroot_id.clone())
-                        .or_insert_with(|| base.spawn_sysroot_driver(req.sysroot_id.clone()))
-                        .clone()
-                };
-                // Verify authorization against the remote sysroot DO before mounting!
-                let probe_res = self
-                    .with_page_scope(false, driver.statfs(&Cred::root()))
-                    .await;
-                if let Err(errno) = probe_res {
-                    if req.sysroot_id != DEFAULT_SYSROOT_ID {
-                        self.vfs_rt
-                            .borrow_mut()
-                            .extra_cloud_mounts
-                            .remove(&req.sysroot_id);
+                    if !rem.scope.cloud_fs || !rem.cloud_access {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "caller credential scope does not include cloud_fs",
+                        ));
                     }
+                    let want_org = format!("org:{}", req.org_slug);
+                    if rem
+                        .scope
+                        .org_id
+                        .as_deref()
+                        .is_some_and(|o| o != want_org)
+                    {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "caller credential org scope does not match target sysroot",
+                        ));
+                    }
+                    let want_ns = format!("ns:{}:{}", req.org_slug, req.namespace_slug);
+                    if rem
+                        .scope
+                        .namespace_id
+                        .as_deref()
+                        .is_some_and(|n| n != want_ns)
+                    {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "caller credential namespace scope does not match target sysroot",
+                        ));
+                    }
+                    if rem
+                        .scope
+                        .sysroot_id
+                        .as_deref()
+                        .is_some_and(|sr| sr != req.sysroot_id)
+                    {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "caller credential sysroot pin does not match target sysroot",
+                        ));
+                    }
+                    effective_ro |= rem.scope.sysroot_ro;
+                    self.sync_vfs_proc_creds(pid);
+                } else {
+                    let want_org = format!("org:{}", req.org_slug);
+                    let want_ns = format!("ns:{}:{}", req.org_slug, req.namespace_slug);
+                    if cs.scope.org_id.as_deref().is_some_and(|o| o != want_org)
+                        || cs
+                            .scope
+                            .namespace_id
+                            .as_deref()
+                            .is_some_and(|n| n != want_ns)
+                        || cs
+                            .scope
+                            .sysroot_id
+                            .as_deref()
+                            .is_some_and(|sr| sr != req.sysroot_id)
+                    {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "cloud session scope does not permit attaching target sysroot",
+                        ));
+                    }
+                }
+                let mount_key = format!("{}@{}", req.sysroot_id, req.claim_generation);
+                let (driver, was_cached) = {
+                    let rt = self.vfs_rt.borrow();
+                    if let Some(existing) = rt.extra_cloud_mounts.get(&mount_key) {
+                        (Rc::clone(existing), true)
+                    } else {
+                        (
+                            rt.cloud_mount
+                                .spawn_sysroot_driver(req.sysroot_id.clone(), req.claim_generation),
+                            false,
+                        )
+                    }
+                };
+                // Verify authorization and generation binding against the remote sysroot DO using
+                // the caller's own scoped credential before caching or mounting. Never evict an
+                // already-cached driver on a transient probe error so lease renewal continues for
+                // existing open descriptors.
+                let probe_res = if let Some(pid) = caller_pid {
+                    let caller_cred = vfs.process_cred(pid).map_err(Error::from)?;
+                    self.with_proc_scope(pid, driver.statfs(&caller_cred)).await
+                } else {
+                    self.with_page_scope(false, driver.statfs(&Cred::root()))
+                        .await
+                };
+                if let Err(errno) = probe_res {
                     return Err(Error::because(
                         errno,
                         format!("cannot attach cloud sysroot '{}'", req.sysroot_id),
                     ));
                 }
+                let driver = if was_cached {
+                    driver
+                } else {
+                    self.vfs_rt
+                        .borrow_mut()
+                        .extra_cloud_mounts
+                        .entry(mount_key.clone())
+                        .or_insert(driver)
+                        .clone()
+                };
                 let backing = Rc::new(MountBacking::new(
                     driver as Rc<dyn Filesystem>,
                     FsType::Cloud,
@@ -1762,16 +1948,10 @@ impl Kernel {
                 )
             }
             SysrootBacking::Oci => {
-                let (mounted, source) = self
-                    .mount_verified_oci_sysroot(
-                        &req.sysroot_id,
-                        "@",
-                        req.read_only,
-                        &cs,
-                        caller_pid,
-                    )
-                    .await?;
-                (mounted.backing, FsType::Cowfs, source, true)
+                return Err(Error::because(
+                    Errno::EOPNOTSUPP,
+                    "OCI image-backed sysroot attach is deferred to Phase 3; attach an os-cowfs or cloudfs storage claim instead",
+                ));
             }
             SysrootBacking::Cowfs => {
                 if !cs.scope.volumes {
@@ -1789,9 +1969,19 @@ impl Kernel {
                 )
                 .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
                 let token = if let Some(pid) = caller_pid {
-                    crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::Volumes)
-                        .await?
-                        .token
+                    let rem = crate::mint_for_service(
+                        &self.state,
+                        pid,
+                        crate::ServiceMintKind::CloudControl,
+                    )
+                    .await?;
+                    if !rem.scope.volumes {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "service scope does not permit remote volumes",
+                        ));
+                    }
+                    rem.token
                 } else {
                     cs.page_token.clone()
                 };
@@ -1802,7 +1992,7 @@ impl Kernel {
                 cred.token = Some(token);
                 let opts = vfs::vblk::CowfsMountOptions {
                     subvol: "@".into(),
-                    ro: effective_ro || cs.scope.volumes_ro,
+                    ro: base_ro || cs.scope.volumes_ro,
                     excl: false,
                     refresh: false,
                     remote: true,
@@ -1901,61 +2091,407 @@ impl Kernel {
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
 
+        // H21: Always include the caller's own mount namespace (even when unshared/private),
+        // deduplicated by `NamespaceId`.
         let nss: Vec<Rc<RefCell<vfs::MountNamespace>>> = {
+            let mut seen = std::collections::HashSet::new();
+            let mut list = Vec::new();
+            let mut push_ns = |ns: Rc<RefCell<vfs::MountNamespace>>| {
+                if seen.insert(ns.borrow().id()) {
+                    list.push(ns);
+                }
+            };
+            if let Some(pid) = caller_pid {
+                push_ns(vfs.process_namespace(pid).map_err(Error::from)?);
+            }
             let rt = self.vfs_rt.borrow();
-            let mut list = vec![rt.vfs.system_namespace()];
+            push_ns(rt.vfs.system_namespace());
             for sess in rt.sessions.values() {
-                list.push(Rc::clone(&sess.mnt_ns));
+                push_ns(Rc::clone(&sess.mnt_ns));
             }
             if let Some(guest) = &rt.guest_page {
-                list.push(Rc::clone(&guest.mnt_ns));
+                push_ns(Rc::clone(&guest.mnt_ns));
             }
             list
         };
-        let mut mounted_any = false;
-        let mut last_err = None;
-        for ns in nss {
-            let already = ns
-                .borrow()
-                .mounts()
-                .values()
-                .any(|m| m.source == source_label);
-            if already {
-                mounted_any = true;
-                continue;
-            }
-            let ns_id = ns.borrow().id();
-            match self
-                .with_page_scope(
-                    false,
-                    vfs.mount_on_namespace(
-                        &ns,
-                        &root_cred,
-                        Rc::clone(&backing),
-                        None,
-                        &source_label,
-                        &target,
-                        mflags,
-                        raw_flags,
-                        None,
-                    ),
-                )
+        // Pre-validate that the replacement root inode is a reachable directory BEFORE mutating
+        // any mount namespace (prevents detaching an existing mount only to fail on the new root).
+        let new_root_meta = if let Some(pid) = caller_pid {
+            let caller_cred = vfs.process_cred(pid).map_err(Error::from)?;
+            self.with_proc_scope(pid, backing.fs.metadata(&caller_cred, &backing.fs.root()))
                 .await
-            {
-                Ok(id) => {
-                    if target == "/mnt/cloud" && fstype == FsType::Cloud {
-                        self.track_optional_cloud_mount(&ns.borrow(), id);
+        } else {
+            self.with_page_scope(false, backing.fs.metadata(&root_cred, &backing.fs.root()))
+                .await
+        }
+        .map_err(Error::from)?;
+        if !new_root_meta.is_dir() {
+            return Err(Error::from(Errno::ENOTDIR));
+        }
+
+        let target_fs_id = backing.fs.id().clone();
+        struct NsUndo {
+            ns: Rc<RefCell<vfs::MountNamespace>>,
+            installed_id: Option<vfs::MountId>,
+            restored_ordinary: Vec<(vfs::MountEntry, Option<vfs::mount::MountAttachment>)>,
+            prev_flags: Option<(vfs::MountId, MountFlags)>,
+        }
+        let clone_att = |a: &vfs::mount::MountAttachment| vfs::mount::MountAttachment {
+            parent_pin: a.parent_pin.clone(),
+            mountpoint: a.mountpoint.clone(),
+            mountpoint_open: a.mountpoint_open.clone(),
+            mp_parent_node: a.mp_parent_node,
+            mp_name: a.mp_name.clone(),
+        };
+        let mut undos: Vec<NsUndo> = Vec::new();
+        let mut deferred_busy_elsewhere: Vec<(Rc<RefCell<vfs::MountNamespace>>, vfs::MountId)> =
+            Vec::new();
+        let mut first_err: Option<Errno> = None;
+
+        for ns in &nss {
+            let ns_id = ns.borrow().id();
+            // Resolve the underlying target directory handle on the namespace's root filesystem
+            // so deduplication checks exact mountpoint, driver generation (`fs.id()`), AND `rdonly`.
+            let underlying_target = {
+                let (root_fs, mut cur) = {
+                    let guard = ns.borrow();
+                    let root = guard.root_entry();
+                    (Rc::clone(&root.slot.backing.fs), root.root.clone())
+                };
+                let mut ok = true;
+                for seg in target.split('/').filter(|s| !s.is_empty()) {
+                    match root_fs.lookup(&root_cred, &cur, seg).await {
+                        Ok(ent) if ent.metadata.is_dir() => cur = ent.handle,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
                     }
-                    mounted_any = true;
-                    self.notify_ns_changed(ns_id);
                 }
-                Err(e) => {
-                    last_err = Some(e);
+                ok.then_some(cur)
+            };
+
+            // Check for an existing mount of the exact same `(source, fs_id, mountpoint)`.
+            // NEVER fall back to matching a different mountpoint when `underlying_target` is `None`.
+            let exact_match: Option<(vfs::MountId, bool, MountFlags)> =
+                underlying_target.as_ref().and_then(|tgt| {
+                    ns.borrow().mounts().iter().find_map(|(&id, m)| {
+                        let same_mp = m.parent.as_ref().is_some_and(|att| att.mountpoint == *tgt);
+                        let same_fs =
+                            fstype != FsType::Cloud || m.slot.backing.fs.id() == &target_fs_id;
+                        if m.source == source_label && same_fs && same_mp {
+                            Some((id, m.slot.effective_flags().rdonly, m.slot.flags()))
+                        } else {
+                            None
+                        }
+                    })
+                });
+            let mut ns_undo = NsUndo {
+                ns: Rc::clone(ns),
+                installed_id: None,
+                restored_ordinary: Vec::new(),
+                prev_flags: None,
+            };
+            let mut need_mount = true;
+            if let Some((mid, existing_ro, old_flags)) = exact_match {
+                if existing_ro == mounted_ro {
+                    need_mount = false;
+                } else {
+                    let mut updated = old_flags;
+                    updated.rdonly = mounted_ro;
+                    let actual_ro = {
+                        let guard = ns.borrow();
+                        let Some(entry) = guard.entry(mid) else {
+                            first_err = Some(Errno::ENOENT);
+                            break;
+                        };
+                        entry.slot.set_flags(updated);
+                        entry.slot.effective_flags().rdonly
+                    };
+                    if actual_ro != mounted_ro {
+                        if let Some(entry) = ns.borrow().entry(mid) {
+                            entry.slot.set_flags(old_flags);
+                        }
+                        first_err = Some(Errno::EROFS);
+                        break;
+                    }
+                    ns_undo.prev_flags = Some((mid, old_flags));
+                    self.notify_ns_changed(ns_id);
+                    need_mount = false;
+                }
+            }
+
+            // Collect stale-generation mounts for the same `cloud:<id>` claim:
+            // - Those at `target` must be cleared before `mount_on_namespace` (preferring
+            //   reversible `unmount_ordinary`, and refusing `EBUSY` if child mounts exist so
+            //   descendant mounts are NEVER silently dropped).
+            // - Those at OTHER paths are detached only AFTER the replacement at `target` succeeds.
+            let mut stale_at_target: Vec<vfs::MountId> = Vec::new();
+            let mut stale_elsewhere: Vec<vfs::MountId> = Vec::new();
+            if fstype == FsType::Cloud {
+                let guard = ns.borrow();
+                let root_id = guard.root_mount_id();
+                for (&id, m) in guard.mounts() {
+                    if m.source == source_label && m.slot.backing.fs.id() != &target_fs_id {
+                        if id == root_id {
+                            first_err = Some(Errno::EBUSY);
+                            break;
+                        }
+                        if !guard.direct_children_of(id).is_empty() {
+                            first_err = Some(Errno::EBUSY);
+                            break;
+                        }
+                        let at_tgt = underlying_target
+                            .as_ref()
+                            .is_some_and(|tgt| m.parent.as_ref().is_some_and(|a| a.mountpoint == *tgt));
+                        if at_tgt {
+                            stale_at_target.push(id);
+                        } else {
+                            stale_elsewhere.push(id);
+                        }
+                    }
+                }
+                if first_err.is_some() {
+                    undos.push(ns_undo);
+                    break;
+                }
+            }
+
+            if need_mount {
+                if !stale_at_target.is_empty() && underlying_target.is_none() {
+                    first_err = Some(Errno::ENOENT);
+                    undos.push(ns_undo);
+                    break;
+                }
+                // H14: Never call irreversible lazy `detach_subtree` on a busy working mount
+                // before the replacement mount succeeds across all visited namespaces. Only
+                // reversible `unmount_ordinary` runs pre-mount; busy mounts fail with `EBUSY`.
+                for id in stale_at_target {
+                    let (still_stale, has_children, saved_att) = {
+                        let guard = ns.borrow();
+                        let root_id = guard.root_mount_id();
+                        match guard.entry(id) {
+                            Some(e)
+                                if e.source == source_label
+                                    && e.slot.backing.fs.id() != &target_fs_id =>
+                            {
+                                let blocked =
+                                    id == root_id || !guard.direct_children_of(id).is_empty();
+                                (true, blocked, e.parent.as_ref().map(&clone_att))
+                            }
+                            _ => (false, false, None),
+                        }
+                    };
+                    if !still_stale {
+                        continue;
+                    }
+                    if has_children {
+                        first_err = Some(Errno::EBUSY);
+                        break;
+                    }
+                    let ord = ns.borrow_mut().unmount_ordinary(id);
+                    match ord {
+                        Ok(old_entry) => {
+                            ns_undo.restored_ordinary.push((old_entry, saved_att));
+                        }
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if first_err.is_some() {
+                    undos.push(ns_undo);
+                    break;
+                }
+                let mount_fut = vfs.mount_on_namespace(
+                    ns,
+                    &root_cred,
+                    Rc::clone(&backing),
+                    None,
+                    &source_label,
+                    &target,
+                    mflags,
+                    raw_flags,
+                    None,
+                );
+                let mount_res = if let Some(pid) = caller_pid {
+                    self.with_proc_scope(pid, mount_fut).await
+                } else {
+                    self.with_page_scope(false, mount_fut).await
+                };
+                match mount_res {
+                    Ok(id) => {
+                        if target == "/mnt/cloud" && fstype == FsType::Cloud {
+                            self.track_optional_cloud_mount(&ns.borrow(), id);
+                        }
+                        ns_undo.installed_id = Some(id);
+                        self.notify_ns_changed(ns_id);
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                        undos.push(ns_undo);
+                        break;
+                    }
+                }
+            }
+
+            // Remove any remaining stale-generation mounts at OTHER mountpoints using reversible
+            // `unmount_ordinary` here; defer any busy lazy detach until ALL namespaces succeed
+            // so rollback can restore every prior mount cleanly (H13 + H14).
+            for id in stale_elsewhere {
+                let (still_stale, has_children, saved_att) = {
+                    let guard = ns.borrow();
+                    let root_id = guard.root_mount_id();
+                    match guard.entry(id) {
+                        Some(e)
+                            if e.source == source_label
+                                && e.slot.backing.fs.id() != &target_fs_id =>
+                        {
+                            let blocked =
+                                id == root_id || !guard.direct_children_of(id).is_empty();
+                            (true, blocked, e.parent.as_ref().map(&clone_att))
+                        }
+                        _ => (false, false, None),
+                    }
+                };
+                if !still_stale {
+                    continue;
+                }
+                if has_children {
+                    first_err = Some(Errno::EBUSY);
+                    break;
+                }
+                // H13: Bind `unmount_ordinary` result to drop `RefMut` before matching or notifying.
+                let ord = ns.borrow_mut().unmount_ordinary(id);
+                match ord {
+                    Ok(old_entry) => {
+                        ns_undo.restored_ordinary.push((old_entry, saved_att));
+                        self.notify_ns_changed(ns_id);
+                    }
+                    Err(Errno::EBUSY) => {
+                        deferred_busy_elsewhere.push((Rc::clone(ns), id));
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            undos.push(ns_undo);
+            if first_err.is_some() {
+                break;
+            }
+        }
+
+        // H14: Synchronous zero-await commit check for busy stale-elsewhere mounts AFTER every
+        // namespace's replacement mount succeeded. Re-verify mount identity & zero children first
+        // so any newly mounted descendant aborts cleanly into full rollback before detaching anything.
+        if first_err.is_none() && !deferred_busy_elsewhere.is_empty() {
+            for (ns, id) in &deferred_busy_elsewhere {
+                let guard = ns.borrow();
+                let root_id = guard.root_mount_id();
+                if let Some(e) = guard.entry(*id)
+                    && e.source == source_label
+                    && e.slot.backing.fs.id() != &target_fs_id
+                    && (*id == root_id || !guard.direct_children_of(*id).is_empty())
+                {
+                    first_err = Some(Errno::EBUSY);
+                    break;
+                }
+            }
+            if first_err.is_none() {
+                for (ns, id) in deferred_busy_elsewhere {
+                    let (ns_id, still_stale) = {
+                        let guard = ns.borrow();
+                        let stale = guard.entry(id).is_some_and(|e| {
+                            e.source == source_label && e.slot.backing.fs.id() != &target_fs_id
+                        });
+                        (guard.id(), stale)
+                    };
+                    if !still_stale {
+                        continue;
+                    }
+                    let ord = ns.borrow_mut().unmount_ordinary(id);
+                    let detached_ok = match ord {
+                        Ok(_) => true,
+                        Err(Errno::EBUSY) => ns.borrow_mut().detach_subtree(id).is_ok(),
+                        Err(_) => false,
+                    };
+                    if detached_ok {
+                        self.notify_ns_changed(ns_id);
+                    }
                 }
             }
         }
-        if !mounted_any {
-            return Err(Error::from(last_err.unwrap_or(Errno::EIO)));
+
+        // H21 / H14: Fail the operation if ANY visited namespace failed, restoring saved prior mounts
+        // and removing newly installed replacement mounts only after re-checking identity & children.
+        if let Some(err) = first_err {
+            for undo in undos.into_iter().rev() {
+                let ns_id = undo.ns.borrow().id();
+                let mut changed = false;
+                if let Some(new_id) = undo.installed_id {
+                    let same_mount = undo
+                        .ns
+                        .borrow()
+                        .entry(new_id)
+                        .is_some_and(|e| e.slot.backing.fs.id() == &target_fs_id);
+                    if same_mount {
+                        let ord = undo.ns.borrow_mut().unmount_ordinary(new_id);
+                        match ord {
+                            Ok(_) => changed = true,
+                            Err(Errno::EBUSY) => {
+                                let no_children =
+                                    undo.ns.borrow().direct_children_of(new_id).is_empty();
+                                if no_children
+                                    && undo.ns.borrow_mut().detach_subtree(new_id).is_ok()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if let Some((mid, old_flags)) = undo.prev_flags {
+                    let guard = undo.ns.borrow();
+                    if let Some(entry) = guard.entry(mid)
+                        && (fstype != FsType::Cloud || entry.slot.backing.fs.id() == &target_fs_id)
+                    {
+                        entry.slot.set_flags(old_flags);
+                        changed = true;
+                    }
+                }
+                for (mut old_entry, saved_att) in undo.restored_ordinary.into_iter().rev() {
+                    old_entry.slot.detached.set(false);
+                    old_entry.parent = saved_att;
+                    let _ = undo.ns.borrow_mut().try_attach(old_entry);
+                    changed = true;
+                }
+                if changed {
+                    self.notify_ns_changed(ns_id);
+                }
+            }
+            return Err(Error::from(err));
+        }
+
+        if fstype == FsType::Cloud {
+            let prefix = format!("{}@", req.sysroot_id);
+            let active_key = format!("{}@{}", req.sysroot_id, req.claim_generation);
+            let mut rt = self.vfs_rt.borrow_mut();
+            rt.extra_cloud_mounts.retain(|k, drv| {
+                if !k.starts_with(&prefix) || k == &active_key {
+                    return true;
+                }
+                let stale_fs_id = drv.id();
+                nss.iter().any(|ns| {
+                    ns.borrow()
+                        .mounts()
+                        .values()
+                        .any(|m| m.slot.backing.fs.id() == stale_fs_id)
+                })
+            });
         }
         Ok(CloudAttachSysrootResp {
             sysroot_id: req.sysroot_id,
@@ -1974,6 +2510,10 @@ impl Kernel {
         request: u32,
         arg: Value,
     ) -> std::result::Result<Value, Error> {
+        let file = vfs.process_fds(pid)?.borrow().get(raw_fd)?;
+        if file.access() == vfs::Access::Path {
+            return Err(Error::from(Errno::EBADF));
+        }
         let meta = vfs.fstat(pid, raw_fd).await?;
         if (meta.mode & abi::S_IFMT) != abi::S_IFCHR || meta.rdev.as_deref() != Some("cloud-ctl") {
             return Err(Error::from(Errno::ENOTTY));
@@ -2610,15 +3150,66 @@ impl Kernel {
                         chosen_bls_entry.id.clone(),
                     ));
                 }
-                let driver = if sr_id == abi::sysroot::DEFAULT_SYSROOT_ID {
-                    Rc::clone(&self.vfs_rt.borrow().cloud_mount)
-                } else {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    let base = Rc::clone(&rt.cloud_mount);
-                    rt.extra_cloud_mounts
-                        .entry(sr_id.clone())
-                        .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone()))
-                        .clone()
+                if sr_id == abi::sysroot::DEFAULT_SYSROOT_ID {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        "Implicit default CloudFS sysroot sr:default:default:default has been retired; select an explicit storage claim.".into(),
+                        Some("default_sysroot_retired".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+                let claim_gen = match parse_claim_generation_from_cmdline(&effective_cmdline) {
+                    Ok(Some(g)) => g,
+                    Err(reason) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            format!(
+                                "Invalid claim_generation pin for CloudFS sysroot {org_slug}/{namespace_slug}/{slug}: {reason}."
+                            ),
+                            Some(reason),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                    Ok(None) => {
+                        let inst_id = self.state.borrow().instance_id.clone();
+                        match cloud_api(&inst_id, &cs.page_token, "GET", "/api/cloud/context", None).await {
+                            Ok(reply) if (200..300).contains(&reply.status) => reply.body["sysroots"]
+                                .as_array()
+                                .and_then(|arr| {
+                                    arr.iter().find(|item| item["id"].as_str() == Some(sr_id.as_str()))
+                                })
+                                .and_then(|item| item["claim_generation"].as_u64())
+                                .filter(|&g| g >= 1)
+                                .unwrap_or(0),
+                            _ => 0,
+                        }
+                    }
+                };
+                if claim_gen == 0 {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudOffline,
+                        format!(
+                            "Cannot resolve active claim_generation for CloudFS sysroot {org_slug}/{namespace_slug}/{slug}."
+                        ),
+                        Some("missing claim_generation >= 1".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+                let mount_key = format!("{sr_id}@{claim_gen}");
+                let (driver, was_cached) = {
+                    let rt = self.vfs_rt.borrow();
+                    if let Some(existing) = rt.extra_cloud_mounts.get(&mount_key) {
+                        (Rc::clone(existing), true)
+                    } else {
+                        (
+                            rt.cloud_mount
+                                .spawn_sysroot_driver(sr_id.clone(), claim_gen),
+                            false,
+                        )
+                    }
                 };
                 match self
                     .with_page_scope(false, driver.statfs(&Cred::root()))
@@ -2626,10 +3217,6 @@ impl Kernel {
                 {
                     Ok(_) => {}
                     Err(errno) => {
-                        if sr_id != abi::sysroot::DEFAULT_SYSROOT_ID {
-                            self.vfs_rt.borrow_mut().extra_cloud_mounts.remove(&sr_id);
-                        }
-
                         let kind = match errno {
                             Errno::EACCES | Errno::EPERM => {
                                 abi::boot::Stage1FailureKind::CloudAccessDenied
@@ -2647,6 +3234,16 @@ impl Kernel {
                         ));
                     }
                 }
+                let driver = if was_cached {
+                    driver
+                } else {
+                    self.vfs_rt
+                        .borrow_mut()
+                        .extra_cloud_mounts
+                        .entry(mount_key.clone())
+                        .or_insert(driver)
+                        .clone()
+                };
                 mounted_root_fs = Some(driver as Rc<dyn Filesystem>);
                 mounted_root_fstype = FsType::Cloud;
                 mounted_root_rdonly = *read_only || cs.scope.sysroot_ro;
@@ -5176,6 +5773,307 @@ impl Kernel {
     pub async fn flush_pending_cloud_revocations(&self) -> Result<String, JsValue> {
         let _ = self.flush_pending_cloud_revocations_internal().await;
         Ok(self.cloud_status_json().to_string())
+    }
+
+    /// Worker-internal credential bridge for `AccountPortal` (`B2`/`B3`) and `vault_rotate_volume_dek`
+    /// (`H13`). Raw tokens MUST remain strictly inside the dedicated kernel Worker (`client.js` /
+    /// `vault-host.js`) and MUST NEVER be returned to page JS.
+    pub async fn cloud_mint_portal_auth(
+        &self,
+        kind: String,
+        pid: Option<u32>,
+        expected_uid: Option<u32>,
+        volume_id: Option<String>,
+        force_refresh: bool,
+    ) -> Result<String, JsValue> {
+        let is_volumes = match kind.as_str() {
+            "cloud_control" => false,
+            "volumes" => true,
+            _ => {
+                return Ok(json!({
+                    "ok": false,
+                    "status": 400,
+                    "errno": "EINVAL",
+                    "error": "invalid portal auth kind",
+                })
+                .to_string());
+            }
+        };
+        let (gen_before, account_epoch, cs) = {
+            let st = self.state.borrow();
+            let Some(cs) = st.cloud_session.clone() else {
+                let status = if expected_uid.is_some() { 409 } else { 401 };
+                let err = if expected_uid.is_some() {
+                    "cloud_session_changed"
+                } else {
+                    "not signed into Cloud"
+                };
+                return Ok(json!({ "ok": false, "status": status, "error": err }).to_string());
+            };
+            if cs.revoked || st.pending_detach {
+                return Ok(json!({
+                    "ok": false,
+                    "status": if expected_uid.is_some() { 409 } else { 401 },
+                    "error": if expected_uid.is_some() { "cloud_session_changed" } else { "cloud session revoked" },
+                })
+                .to_string());
+            }
+            if expected_uid.is_some_and(|want| want != cs.cloud_uid) {
+                return Ok(json!({
+                    "ok": false,
+                    "status": 409,
+                    "error": "cloud_session_changed",
+                })
+                .to_string());
+            }
+            (st.cloud_session_gen, st.account_epoch, cs)
+        };
+
+        if let Some(pid) = pid {
+            if force_refresh {
+                {
+                    let mut st = self.state.borrow_mut();
+                    let prev_tok = st
+                        .table
+                        .proc(pid)
+                        .and_then(|p| p.cred.remote.as_ref().map(|r| r.token.clone()));
+                    if let Some(tok) = prev_tok {
+                        let _ = st.table.clear_remote_for_refresh(pid, &tok);
+                        if !st.pending_revocations.contains(&tok) {
+                            st.pending_revocations.push(tok);
+                        }
+                    }
+                }
+                self.sync_vfs_proc_creds(pid);
+            }
+            let mint_kind = if is_volumes {
+                crate::ServiceMintKind::Volumes
+            } else {
+                crate::ServiceMintKind::CloudControl
+            };
+            let rem = match crate::mint_for_service(&self.state, pid, mint_kind).await {
+                Ok(r) => r,
+                Err(err) => {
+                    let st = self.state.borrow();
+                    let changed = st.cloud_session_gen != gen_before
+                        || st.cloud_session.as_ref().is_none_or(|c| {
+                            c.revoked || expected_uid.is_some_and(|want| want != c.cloud_uid)
+                        });
+                    if changed && expected_uid.is_some() {
+                        return Ok(json!({
+                            "ok": false,
+                            "status": 409,
+                            "error": "cloud_session_changed",
+                        })
+                        .to_string());
+                    }
+                    let status = match err.errno {
+                        Errno::ENOTCONN => 401,
+                        Errno::EACCES | Errno::EPERM => 403,
+                        Errno::ESTALE => 409,
+                        _ => 502,
+                    };
+                    return Ok(json!({
+                        "ok": false,
+                        "status": status,
+                        "errno": format!("{:?}", err.errno),
+                        "error": err.detail.unwrap_or_else(|| "Permission denied.".into()),
+                    })
+                    .to_string());
+                }
+            };
+            self.sync_vfs_proc_creds(pid);
+            if is_volumes {
+                if !rem.scope.volumes {
+                    return Ok(json!({
+                        "ok": false,
+                        "status": 403,
+                        "errno": "EACCES",
+                        "error": "process scope does not include volumes",
+                    })
+                    .to_string());
+                }
+                if let Some(ref vol) = volume_id
+                    && !rem.scope.volume_ids.is_empty()
+                    && !rem.scope.volume_ids.iter().any(|v| v == vol)
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "status": 403,
+                        "errno": "EACCES",
+                        "error": "process scope does not include target volume",
+                    })
+                    .to_string());
+                }
+            }
+            let (valid, inst_id) = {
+                let st = self.state.borrow();
+                let ok = st.cloud_session_gen == gen_before
+                    && st.account_epoch == account_epoch
+                    && !st.pending_detach
+                    && st.cloud_session.as_ref().is_some_and(|cur| {
+                        !cur.revoked
+                            && cur.cloud_uid == cs.cloud_uid
+                            && cur.cloud_uid == rem.uid
+                            && expected_uid.is_none_or(|want| want == rem.uid)
+                    });
+                (ok, st.instance_id.clone())
+            };
+            if !valid || inst_id.is_empty() {
+                return Ok(json!({
+                    "ok": false,
+                    "status": 409,
+                    "error": "cloud_session_changed",
+                })
+                .to_string());
+            }
+            return Ok(json!({
+                "ok": true,
+                "token": rem.token,
+                "instance_id": inst_id,
+                "uid": rem.uid,
+                "cloud_session_gen": gen_before,
+                "ephemeral": false,
+            })
+            .to_string());
+        }
+
+        // Unscoped page call (no initiating surface PID): allowed ONLY for direct vault volume
+        // rotation calls (`kind == "volumes"`), deriving a narrowly scoped volume credential bound
+        // to the active CloudSession instance.
+        if !is_volumes {
+            return Ok(json!({
+                "ok": false,
+                "status": 403,
+                "errno": "EACCES",
+                "error": "cloud_control portal auth requires an initiating process PID",
+            })
+            .to_string());
+        }
+        if !cs.scope.volumes {
+            return Ok(json!({
+                "ok": false,
+                "status": 403,
+                "errno": "EACCES",
+                "error": "cloud session scope does not include volumes",
+            })
+            .to_string());
+        }
+        if let Some(ref vol) = volume_id
+            && !cs.scope.volume_ids.is_empty()
+            && !cs.scope.volume_ids.iter().any(|v| v == vol)
+        {
+            return Ok(json!({
+                "ok": false,
+                "status": 403,
+                "errno": "EACCES",
+                "error": "cloud session scope does not include target volume",
+            })
+            .to_string());
+        }
+        let (instance_id, host_proof) = match crate::ensure_remote_attached_state(&self.state).await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Ok(json!({
+                    "ok": false,
+                    "status": if err.errno == Errno::ENOTCONN { 401 } else { 403 },
+                    "errno": format!("{:?}", err.errno),
+                    "error": err.detail.unwrap_or_else(|| "cannot attach remote instance".into()),
+                })
+                .to_string());
+            }
+        };
+        let requested_scope = auth_v2::RemoteScope {
+            volumes: true,
+            volume_ids: volume_id.into_iter().collect(),
+            volumes_ro: cs.scope.volumes_ro,
+            org_id: cs.scope.org_id.clone(),
+            namespace_id: cs.scope.namespace_id.clone(),
+            sysroot_id: cs.scope.sysroot_id.clone(),
+            sysroot_ro: cs.scope.sysroot_ro,
+            ..Default::default()
+        };
+        let mint_req = auth_v2::Request::MintServiceCred(auth_v2::MintServiceCred {
+            instance_id: instance_id.clone(),
+            host_proof,
+            scope: requested_scope,
+            cloud_access: false,
+            umask: 0o022,
+            cgroup: None,
+            generation: None,
+            sudo: false,
+            rbps: None,
+            wbps: None,
+        });
+        let issued = match service_auth_request(&mint_req).await {
+            Ok(auth_v2::Response::Cred(c)) => c,
+            Ok(_) => {
+                return Ok(json!({
+                    "ok": false,
+                    "status": 502,
+                    "errno": "EIO",
+                    "error": "unexpected service-auth response",
+                })
+                .to_string());
+            }
+            Err(err) => {
+                return Ok(json!({
+                    "ok": false,
+                    "status": if err.errno == Errno::ENOTCONN { 401 } else { 403 },
+                    "errno": format!("{:?}", err.errno),
+                    "error": err.detail.unwrap_or_else(|| "failed minting volume credential".into()),
+                })
+                .to_string());
+            }
+        };
+        let valid = {
+            let mut st = self.state.borrow_mut();
+            let ok = st.remote_attached
+                && st.cloud_session_gen == gen_before
+                && st.account_epoch == account_epoch
+                && !st.pending_detach
+                && st.cloud_session.as_ref().is_some_and(|cur| {
+                    !cur.revoked
+                        && cur.cloud_uid == cs.cloud_uid
+                        && cur.cloud_uid == issued.uid
+                        && expected_uid.is_none_or(|want| want == issued.uid)
+                });
+            if ok {
+                st.volume_tokens.insert(issued.token.clone());
+            }
+            ok
+        };
+        if !valid {
+            crate::revoke_remote_tokens_state(&self.state, vec![issued.token]).await;
+            return Ok(json!({
+                "ok": false,
+                "status": 409,
+                "error": "cloud_session_changed",
+            })
+            .to_string());
+        }
+        Ok(json!({
+            "ok": true,
+            "token": issued.token,
+            "instance_id": instance_id,
+            "uid": issued.uid,
+            "cloud_session_gen": gen_before,
+            "ephemeral": true,
+        })
+        .to_string())
+    }
+
+    /// Release and revoke an ephemeral volume credential created by `cloud_mint_portal_auth`.
+    pub async fn cloud_release_portal_token(&self, token: String) -> Result<(), JsValue> {
+        if token.is_empty() {
+            return Ok(());
+        }
+        let removed = self.state.borrow_mut().volume_tokens.remove(&token);
+        if removed {
+            crate::revoke_remote_tokens_state(&self.state, vec![token]).await;
+        }
+        Ok(())
     }
 
     /// Explicitly attach a multi-sysroot Cloud target (`cloudfs`, `cowfs`, or `oci`) into the
@@ -8173,6 +9071,32 @@ mod stage1_validation_tests {
     }
 
     #[test]
+    fn cloud_ctl_path_gate_allows_cloud_and_volume_dek_routes_only() {
+        assert!(is_allowed_cloud_ctl_path("/api/cloud"));
+        assert!(is_allowed_cloud_ctl_path("/api/cloud/context"));
+        assert!(is_allowed_cloud_ctl_path("/api/cloud/orgs/acme/invites?status=pending"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/members-keys"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/members-keys?volume=vol-1&tenant=org-acme"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests?tenant=org-acme&status=pending"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests/req-1/approve"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests/req-1/deny"));
+
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud-auth/sudo"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/../volumes/vol-1/head"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/%2e%2e/fs"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/foo\0bar"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/foo%00bar"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/vol-1/head"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/members-keys-evil"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/members-keys/extra"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes//dek-requests"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/a%2Fb/dek-requests"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests/req-1/other"));
+        assert!(!is_allowed_cloud_ctl_path("/api/fs"));
+    }
+
+    #[test]
     fn b3_public_unencrypted_sysroot_requires_verified_pinned_root_digest() {
         let digest_a = cowtree::CasDigest([0x1au8; 48]);
         let digest_b = cowtree::CasDigest([0x2bu8; 48]);
@@ -8328,5 +9252,105 @@ mod stage1_validation_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn h13_h14_mount_namespace_busy_stale_unmount_never_double_borrows_or_drops_working_mount() {
+        use vfs::{Cred, DefaultFilesystemFactory, Filesystem, FsId, FsType, MountBacking, MountFlags, Vfs};
+        use vfs::fs::memfs::MemFs;
+        let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+        let mk_mem = |id: &str| {
+            Rc::new(MemFs::new(
+                FsId(id.to_string()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ))
+        };
+        let root_fs = mk_mem("tmpfs:h13-root");
+        let root_handle = root_fs.root();
+        let cred = Cred::root();
+        block_on(root_fs.mkdir(&cred, &root_handle, "mnt_a", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &root_handle, "mnt_b", 0o755)).unwrap();
+        let root_backing = Rc::new(MountBacking::new(root_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let factory = Rc::new(DefaultFilesystemFactory::new(clock));
+        let vfs = block_on(Vfs::boot("test-h13-h14", root_backing, "tmpfs", factory)).unwrap();
+        let ns = vfs.system_namespace();
+
+        let stale_fs = mk_mem("cloud:sr1@1");
+        let stale_backing = Rc::new(MountBacking::new(stale_fs as Rc<dyn Filesystem>, FsType::Cloud));
+        let stale_id = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            stale_backing,
+            None,
+            "cloud:sr1",
+            "/mnt_a",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        // Hold an active pin so `stale_id` is busy (`EBUSY` on `unmount_ordinary`).
+        let busy_pin = ns.borrow().entry(stale_id).unwrap().slot.pin();
+
+        // H14: Pre-mount `stale_at_target` MUST refuse `EBUSY` without calling `detach_subtree`,
+        // leaving the working busy mount intact and attached!
+        let ord_target = ns.borrow_mut().unmount_ordinary(stale_id);
+        assert_eq!(ord_target.err(), Some(Errno::EBUSY));
+        assert!(
+            ns.borrow().entry(stale_id).is_some(),
+            "busy working mount must stay attached on EBUSY"
+        );
+
+        // Install replacement mount at `/mnt_b` and attach a child mount under `/mnt_b/sub`.
+        let new_fs = mk_mem("cloud:sr1@2");
+        let new_root = new_fs.root();
+        block_on(new_fs.mkdir(&cred, &new_root, "sub", 0o755)).unwrap();
+        let new_backing = Rc::new(MountBacking::new(new_fs as Rc<dyn Filesystem>, FsType::Cloud));
+        let new_id = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            new_backing,
+            None,
+            "cloud:sr1",
+            "/mnt_b",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        let child_fs = mk_mem("tmpfs:child");
+        let child_backing = Rc::new(MountBacking::new(child_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let child_id = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            child_backing,
+            None,
+            "child",
+            "/mnt_b/sub",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        assert!(!ns.borrow().direct_children_of(new_id).is_empty());
+
+        // H13: Binding `let ord = ns.borrow_mut().unmount_ordinary(id);` drops `RefMut` before
+        // matching `Err(Errno::EBUSY)` and calling `ns.borrow_mut().detach_subtree(id)` (no panic!).
+        let ord_elsewhere = ns.borrow_mut().unmount_ordinary(stale_id);
+        match ord_elsewhere {
+            Err(Errno::EBUSY) => {
+                assert!(ns.borrow().direct_children_of(stale_id).is_empty());
+                assert!(ns.borrow_mut().detach_subtree(stale_id).is_ok());
+            }
+            Err(e) => panic!("expected EBUSY, got Err({e:?})"),
+            Ok(_) => panic!("expected EBUSY, got Ok"),
+        }
+        assert!(ns.borrow().entry(stale_id).is_none());
+        assert!(ns.borrow().entry(child_id).is_some());
+        drop(busy_pin);
     }
 }

@@ -3,11 +3,18 @@
 //!
 //! Communicates with the kernel-mediated `/dev/cloud-ctl` device (`CLOUD_CTL_IOCTL`),
 //! inheriting the calling process's real `ServiceAuth v2` credential.
-use crate::sysrootctl::{cloud_path, url_encode_param};
-use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
+use crate::sysrootctl::{
+    OCI_PHASE3_MSG, cloud_path, format_cloud_ctl_open_error, storage_class_label, url_encode_param,
+    validate_segment,
+};
+use abi::sysroot::{
+    CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp, SysrootBacking,
+};
 use abi::{Call, Errno};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use os_cloud_iam::iam::{IamExplainResult, OsLoginNssResp};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const USAGE: &str = "\
 Usage:
@@ -44,6 +51,40 @@ Usage:
   iamctl oidc list|create|delete <ORG> [...] [--allow-classical-rsa <true|false>] [--json]
   iamctl secpolicy get|set <ORG> [--disable-sa-keys <true|false>] [--sso-only <true|false>] [--json]
   iamctl audit <ORG> [--limit <N>] [--action <ACTION>] [--json]
+  iamctl org list|discoverable [--json]
+  iamctl org create <SLUG> [--name <DISPLAY>] [--json]
+  iamctl org delete|leave <ORG> [--json]
+  iamctl org transfer-owner <ORG> <TARGET_UID> [--json]
+  iamctl org set-discoverable <ORG> <true|false> [--name <DISPLAY>] [--json]
+  iamctl invite send <ORG> <USERNAME> [--role <owner|admin|member|viewer>] [--ttl <SECS>] [--json]
+  iamctl invite list <ORG> [--json]
+  iamctl invite inbox [--json]
+  iamctl invite accept|decline <INVITE_ID> [--json]
+  iamctl invite revoke <ORG> <INVITE_ID> [--json]
+  iamctl invite-link create <ORG> [--role <admin|member|viewer>] [--ttl <SECS>] [--max-uses <N>] [--json]
+  iamctl invite-link list <ORG> [--json]
+  iamctl invite-link revoke <ORG> <LINK_ID> [--json]
+  iamctl invite-link redeem <TOKEN> [--json]
+  iamctl join-request create <ORG> [--role <admin|member|viewer>] [--note <TEXT>] [--json]
+  iamctl join-request list <ORG> [--json]
+  iamctl join-request approve <ORG> <REQ_ID> [--role <ROLE>] [--json]
+  iamctl join-request deny <ORG> <REQ_ID> [--json]
+  iamctl claim list [<ORG> <NS>] [--json]
+  iamctl claim create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs> [--name <DISPLAY>] [--label K=V]... [--json]
+  iamctl claim clone <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>] [--json]
+  iamctl claim delete <ORG> <NS> <SLUG> [--json]
+  iamctl publisher-key list <ORG> [--json]
+  iamctl publisher-key generate-offline <ORG> <SLUG> --out <PATH> [--id <KEY_ID>] [--json]
+  iamctl publisher-key register-offline <ORG> <SLUG> --dsa-pk <B64|PATH> --slh-pk <B64|PATH> [--id <KEY_ID>] [--version <N>] [--json]
+  iamctl publisher-key rotate <ORG> <KEY_ID> [--version <N>] [--dsa-pk <B64|PATH>] [--slh-pk <B64|PATH>] [--wraps-file <PATH>] [--json]
+  iamctl publisher-key revoke <ORG> <KEY_ID> [--json]
+  iamctl publisher-key pins [--scope-org <ORG>] [--include-revoked] [--json]
+  iamctl publisher-key pin <SUBJECT_ORG_ID> <KEY_ID> --dsa-pk <B64|PATH> --slh-pk <B64|PATH> [--scope-org <ORG>] [--label <LABEL>] [--json]
+  iamctl publisher-key unpin <PIN_ID> [--json]
+  iamctl dek request <VOLUME> [--tenant <TENANT>] [--role <reader|writer|admin>] [--json]
+  iamctl dek requests <VOLUME> [--tenant <TENANT>] [--status <pending|approved|denied|all>] [--json]
+  iamctl dek approve <VOLUME> <REQ_ID> --wrap-file <PATH> [--tenant <TENANT>] [--json]
+  iamctl dek deny <VOLUME> <REQ_ID> [--tenant <TENANT>] [--json]
 ";
 
 fn batch_call(call: Call) -> Result<Value, abi::Error> {
@@ -66,7 +107,7 @@ fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, Stri
         sha256: None,
         version: None,
     })
-    .map_err(|e| format!("cannot open {CLOUD_CTL_DEVICE}: {e}"))?;
+    .map_err(format_cloud_ctl_open_error)?;
     let fd = opened["fd"]
         .as_u64()
         .ok_or_else(|| "cloud-ctl returned no file descriptor".to_owned())? as u32;
@@ -159,6 +200,13 @@ fn dispatch(args: &[String], as_json: bool) -> Result<(), String> {
         "oidc" => cmd_oidc(&args[1..], as_json),
         "secpolicy" => cmd_secpolicy(&args[1..], as_json),
         "audit" => cmd_audit(&args[1..], as_json),
+        "org" => cmd_org(&args[1..], as_json),
+        "invite" => cmd_invite(&args[1..], as_json),
+        "invite-link" => cmd_invite_link(&args[1..], as_json),
+        "join-request" => cmd_join_request(&args[1..], as_json),
+        "claim" => cmd_claim(&args[1..], as_json),
+        "publisher-key" => cmd_publisher_key(&args[1..], as_json),
+        "dek" => cmd_dek(&args[1..], as_json),
         other => Err(format!("unknown subcommand '{other}'\n{USAGE}")),
     }
 }
@@ -2032,6 +2080,1469 @@ fn cmd_audit(args: &[String], as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2 (#133): Orgs, Invites, Invite Links, Join Requests, Claims,
+// Dual Publisher Keys & Pins, and Volume DEK Requests
+// ---------------------------------------------------------------------------
+
+const MAX_CLI_INPUT_FILE_BYTES: u64 = 256 * 1024;
+
+fn read_bounded_text(path: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat '{path}': {e}"))?;
+    if meta.len() > MAX_CLI_INPUT_FILE_BYTES {
+        return Err(format!(
+            "file '{path}' exceeds maximum allowed size ({MAX_CLI_INPUT_FILE_BYTES} bytes)"
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))
+}
+
+fn load_b64url_pubkey(raw_or_path: &str, expected_len: usize, label: &str) -> Result<(String, Vec<u8>), String> {
+    let trimmed = raw_or_path.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    let candidate = if std::path::Path::new(trimmed).is_file() {
+        read_bounded_text(trimmed)?.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let bytes = URL_SAFE_NO_PAD
+        .decode(&candidate)
+        .map_err(|_| format!("{label} must be canonical unpadded base64url"))?;
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "invalid {label} length: expected {expected_len} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok((candidate, bytes))
+}
+
+fn volume_dek_path(volume: &str, extra: &[&str]) -> Result<String, String> {
+    validate_segment(volume)?;
+    let mut path = format!("/api/volumes/{}/dek-requests", url_encode_param(volume));
+    for seg in extra {
+        validate_segment(seg)?;
+        path.push('/');
+        path.push_str(&url_encode_param(seg));
+    }
+    Ok(path)
+}
+
+fn cmd_org(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let body = check_status(cloud_api("GET", &cloud_path(&["context"])?, None)?)?;
+            if as_json {
+                return print_json(&json!({ "orgs": body["orgs"] }));
+            }
+            for o in body["orgs"].as_array().into_iter().flatten() {
+                let kind = if o["is_personal"].as_bool().unwrap_or(false) {
+                    "personal"
+                } else {
+                    "org"
+                };
+                let disc = if o["discoverable"].as_bool().unwrap_or(false) {
+                    "discoverable"
+                } else {
+                    "private"
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    o["slug"].as_str().unwrap_or(""),
+                    o["id"].as_str().unwrap_or(""),
+                    kind,
+                    disc,
+                    o["display_name"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let slug = args
+                .get(1)
+                .ok_or("usage: iamctl org create <SLUG> [--name <DISPLAY>]")?;
+            let mut display_name = String::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        display_name = args.get(i + 1).ok_or("--name requires a value")?.clone();
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs"])?,
+                Some(json!({ "slug": slug, "display_name": display_name })),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "created org {} ({})",
+                    body["org"]["slug"].as_str().unwrap_or(slug),
+                    body["org"]["id"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        Some("delete") => {
+            let org = args.get(1).ok_or("usage: iamctl org delete <ORG>")?;
+            let body = check_status(cloud_api("DELETE", &cloud_path(&["orgs", org])?, None)?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("deleted org {org}");
+                Ok(())
+            }
+        }
+        Some("leave") => {
+            let org = args.get(1).ok_or("usage: iamctl org leave <ORG>")?;
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "leave"])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("left org {org}");
+                Ok(())
+            }
+        }
+        Some("transfer-owner") => {
+            let (Some(org), Some(raw_uid)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl org transfer-owner <ORG> <TARGET_UID>".into());
+            };
+            let target_uid: u32 = raw_uid
+                .parse()
+                .map_err(|_| format!("invalid TARGET_UID '{raw_uid}' (expected integer uid)"))?;
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "transfer-owner"])?,
+                Some(json!({ "target_uid": target_uid })),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("transferred ownership of org {org} to uid {target_uid}");
+                Ok(())
+            }
+        }
+        Some("set-discoverable") => {
+            let (Some(org), Some(raw_flag)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl org set-discoverable <ORG> <true|false> [--name <DISPLAY>]"
+                        .into(),
+                );
+            };
+            let discoverable = parse_bool_flag(raw_flag, "discoverable")?;
+            let mut display_name: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        display_name = Some(args.get(i + 1).ok_or("--name requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({ "discoverable": discoverable });
+            if let Some(name) = display_name {
+                payload["display_name"] = json!(name);
+            }
+            let body = check_status(cloud_api(
+                "PATCH",
+                &cloud_path(&["orgs", org])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("updated org {org}: discoverable={discoverable}");
+                Ok(())
+            }
+        }
+        Some("discoverable") => {
+            let body = check_status(cloud_api(
+                "GET",
+                &cloud_path(&["orgs", "discoverable"])?,
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for o in body["orgs"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\t{}\tmember={}\tpending={}\t{}",
+                    o["slug"].as_str().unwrap_or(""),
+                    o["id"].as_str().unwrap_or(""),
+                    o["is_member"].as_bool().unwrap_or(false),
+                    o["pending_join_request"].as_bool().unwrap_or(false),
+                    o["display_name"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        _ => Err(
+            "usage: iamctl org <list|create|delete|leave|transfer-owner|set-discoverable|discoverable> ..."
+                .into(),
+        ),
+    }
+}
+
+fn cmd_invite(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("send") => {
+            let (Some(org), Some(username)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl invite send <ORG> <USERNAME> [--role <ROLE>] [--ttl <SECS>]"
+                        .into(),
+                );
+            };
+            let mut role: Option<String> = None;
+            let mut ttl_secs: Option<u64> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        role = Some(args.get(i + 1).ok_or("--role requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--ttl" => {
+                        let raw = args.get(i + 1).ok_or("--ttl requires seconds")?;
+                        ttl_secs = Some(raw.parse().map_err(|_| format!("invalid --ttl '{raw}'"))?);
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({ "username": username });
+            if let Some(r) = role {
+                payload["role"] = json!(r);
+            }
+            if let Some(t) = ttl_secs {
+                payload["ttl_secs"] = json!(t);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "invites"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "sent invite id={} to {} for org {} (zero volume DEKs exchanged)",
+                    body["invite"]["id"].as_str().unwrap_or(""),
+                    username,
+                    org
+                );
+                Ok(())
+            }
+        }
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: iamctl invite list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &cloud_path(&["orgs", org, "invites"])?,
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for inv in body["invites"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    inv["id"].as_str().unwrap_or(""),
+                    inv["invitee_username"].as_str().unwrap_or(""),
+                    inv["role"].as_str().unwrap_or(""),
+                    inv["status"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("inbox") => {
+            let body = check_status(cloud_api("GET", &cloud_path(&["invites"])?, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for inv in body["invites"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\t{}\t{}\t{}\tfrom={}",
+                    inv["id"].as_str().unwrap_or(""),
+                    inv["org_slug"].as_str().unwrap_or(""),
+                    inv["role"].as_str().unwrap_or(""),
+                    inv["status"].as_str().unwrap_or(""),
+                    inv["invited_by_username"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("accept") => {
+            let id = args.get(1).ok_or("usage: iamctl invite accept <INVITE_ID>")?;
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["invites", id, "accept"])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "accepted invite {} (org={}, role={}, zero volume DEKs exchanged)",
+                    id,
+                    body["org_slug"].as_str().unwrap_or(""),
+                    body["role"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        Some("decline") => {
+            let id = args.get(1).ok_or("usage: iamctl invite decline <INVITE_ID>")?;
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["invites", id, "decline"])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("declined invite {id}");
+                Ok(())
+            }
+        }
+        Some("revoke") => {
+            let (Some(org), Some(id)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl invite revoke <ORG> <INVITE_ID>".into());
+            };
+            let body = check_status(cloud_api(
+                "DELETE",
+                &cloud_path(&["orgs", org, "invites", id])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("revoked invite {id} in org {org}");
+                Ok(())
+            }
+        }
+        _ => Err("usage: iamctl invite <send|list|inbox|accept|decline|revoke> ...".into()),
+    }
+}
+
+fn cmd_invite_link(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let org = args.get(1).ok_or(
+                "usage: iamctl invite-link create <ORG> [--role <ROLE>] [--ttl <SECS>] [--max-uses <N>]",
+            )?;
+            let mut role: Option<String> = None;
+            let mut ttl_secs: Option<u64> = None;
+            let mut max_uses: Option<u64> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        role = Some(args.get(i + 1).ok_or("--role requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--ttl" => {
+                        let raw = args.get(i + 1).ok_or("--ttl requires seconds")?;
+                        ttl_secs = Some(raw.parse().map_err(|_| format!("invalid --ttl '{raw}'"))?);
+                        i += 2;
+                    }
+                    "--max-uses" => {
+                        let raw = args.get(i + 1).ok_or("--max-uses requires an integer")?;
+                        max_uses =
+                            Some(raw.parse().map_err(|_| format!("invalid --max-uses '{raw}'"))?);
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({});
+            if let Some(r) = role {
+                payload["role"] = json!(r);
+            }
+            if let Some(t) = ttl_secs {
+                payload["ttl_secs"] = json!(t);
+            }
+            if let Some(m) = max_uses {
+                payload["max_uses"] = json!(m);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "invite-links"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "created invite-link id={} token={} (shown once; zero DEKs exchanged on redeem)",
+                    body["invite_link"]["id"].as_str().unwrap_or(""),
+                    body["token"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: iamctl invite-link list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &cloud_path(&["orgs", org, "invite-links"])?,
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for link in body["invite_links"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\trole={}\tuses={}/{}\trevoked={}\texpired={}",
+                    link["id"].as_str().unwrap_or(""),
+                    link["role"].as_str().unwrap_or(""),
+                    link["uses_count"].as_u64().unwrap_or(0),
+                    link["max_uses"].as_u64().unwrap_or(0),
+                    link["revoked"].as_bool().unwrap_or(false),
+                    link["expired"].as_bool().unwrap_or(false)
+                );
+            }
+            Ok(())
+        }
+        Some("revoke") => {
+            let (Some(org), Some(id)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl invite-link revoke <ORG> <LINK_ID>".into());
+            };
+            let body = check_status(cloud_api(
+                "DELETE",
+                &cloud_path(&["orgs", org, "invite-links", id])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("revoked invite-link {id} in org {org}");
+                Ok(())
+            }
+        }
+        Some("redeem") => {
+            let token = args
+                .get(1)
+                .ok_or("usage: iamctl invite-link redeem <TOKEN>")?;
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["invites", "redeem"])?,
+                Some(json!({ "token": token })),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "redeemed invite token for org={} role={} (zero volume DEKs exchanged)",
+                    body["org_slug"].as_str().unwrap_or(""),
+                    body["role"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        _ => Err("usage: iamctl invite-link <create|list|revoke|redeem> ...".into()),
+    }
+}
+
+fn cmd_join_request(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let org = args.get(1).ok_or(
+                "usage: iamctl join-request create <ORG> [--role <ROLE>] [--note <TEXT>]",
+            )?;
+            let mut role: Option<String> = None;
+            let mut note: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        role = Some(args.get(i + 1).ok_or("--role requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--note" => {
+                        note = Some(args.get(i + 1).ok_or("--note requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({});
+            if let Some(r) = role {
+                payload["requested_role"] = json!(r);
+            }
+            if let Some(n) = note {
+                payload["note"] = json!(n);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "join-requests"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "submitted join-request id={} for org {}",
+                    body["join_request"]["id"].as_str().unwrap_or(""),
+                    org
+                );
+                Ok(())
+            }
+        }
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: iamctl join-request list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &cloud_path(&["orgs", org, "join-requests"])?,
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for r in body["join_requests"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    r["id"].as_str().unwrap_or(""),
+                    r["requester_username"].as_str().unwrap_or(""),
+                    r["requested_role"].as_str().unwrap_or(""),
+                    r["status"].as_str().unwrap_or(""),
+                    r["note"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("approve") => {
+            let (Some(org), Some(id)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl join-request approve <ORG> <REQ_ID> [--role <ROLE>]".into());
+            };
+            let mut role: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        role = Some(args.get(i + 1).ok_or("--role requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let payload = role.map(|r| json!({ "role": r }));
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "join-requests", id, "approve"])?,
+                payload,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "approved join-request {} in org {} (role={}, zero volume DEKs exchanged)",
+                    id,
+                    org,
+                    body["role"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        Some("deny") => {
+            let (Some(org), Some(id)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl join-request deny <ORG> <REQ_ID>".into());
+            };
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "join-requests", id, "deny"])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("denied join-request {id} in org {org}");
+                Ok(())
+            }
+        }
+        _ => Err("usage: iamctl join-request <create|list|approve|deny> ...".into()),
+    }
+}
+
+fn cmd_claim(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let body = if args.len() == 1 {
+                let ctx = check_status(cloud_api("GET", &cloud_path(&["context"])?, None)?)?;
+                json!({ "sysroots": ctx["sysroots"] })
+            } else if args.len() == 3 {
+                check_status(cloud_api(
+                    "GET",
+                    &cloud_path(&["orgs", &args[1], "namespaces", &args[2], "sysroots"])?,
+                    None,
+                )?)?
+            } else {
+                return Err("usage: iamctl claim list [<ORG> <NS>]".into());
+            };
+            if as_json {
+                return print_json(&body);
+            }
+            for s in body["sysroots"].as_array().into_iter().flatten() {
+                let backing = s["backing"].as_str().unwrap_or("");
+                let sc = storage_class_label(backing, s["storage_class"].as_str());
+                let claim_gen = s["claim_generation"].as_u64().unwrap_or(0);
+                println!(
+                    "{}/{}/{}\t{}\tgen={}\t{}",
+                    s["org_slug"].as_str().unwrap_or(""),
+                    s["namespace_slug"].as_str().unwrap_or(""),
+                    s["slug"].as_str().unwrap_or(""),
+                    sc,
+                    claim_gen,
+                    s["id"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let (Some(org), Some(ns), Some(slug)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(
+                    "usage: iamctl claim create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs> [--name <DISPLAY>] [--label K=V]..."
+                        .into(),
+                );
+            };
+            validate_segment(slug)?;
+            let mut backing: Option<SysrootBacking> = None;
+            let mut display_name = String::new();
+            let mut labels: BTreeMap<String, String> = BTreeMap::new();
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--backing" => {
+                        let raw = args.get(i + 1).ok_or("--backing requires cowfs or cloudfs")?;
+                        backing = Some(
+                            SysrootBacking::parse(raw)
+                                .ok_or_else(|| format!("invalid --backing '{raw}' (expected cowfs|cloudfs)"))?,
+                        );
+                        i += 2;
+                    }
+                    "--name" => {
+                        display_name = args.get(i + 1).ok_or("--name requires a value")?.clone();
+                        i += 2;
+                    }
+                    "--label" => {
+                        let pair = args.get(i + 1).ok_or("--label requires KEY=VALUE")?;
+                        let (k, v) = pair
+                            .split_once('=')
+                            .ok_or("--label must be formatted as KEY=VALUE")?;
+                        labels.insert(k.to_owned(), v.to_owned());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let backing = backing.ok_or("missing required --backing <cowfs|cloudfs>")?;
+            if backing == SysrootBacking::Oci {
+                return Err(OCI_PHASE3_MSG.into());
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
+                Some(json!({
+                    "slug": slug,
+                    "display_name": display_name,
+                    "backing": backing,
+                    "labels": labels,
+                    "bootable": false,
+                })),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                let sc = storage_class_label(
+                    backing.as_str(),
+                    body["sysroot"]["storage_class"].as_str(),
+                );
+                let claim_gen = body["sysroot"]["claim_generation"].as_u64().unwrap_or(0);
+                println!(
+                    "created claim {org}/{ns}/{slug} ({}, gen={}) id={}",
+                    sc,
+                    claim_gen,
+                    body["sysroot"]["id"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        Some("clone") => {
+            let (Some(org), Some(ns), Some(slug), Some(target_slug)) =
+                (args.get(1), args.get(2), args.get(3), args.get(4))
+            else {
+                return Err(
+                    "usage: iamctl claim clone <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>]"
+                        .into(),
+                );
+            };
+            let mut target_ns: Option<String> = None;
+            let mut source_snapshot: Option<String> = None;
+            let mut display_name = String::new();
+            let mut i = 5;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--target-ns" => {
+                        target_ns =
+                            Some(args.get(i + 1).ok_or("--target-ns requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--snapshot" => {
+                        let snap = args.get(i + 1).ok_or("--snapshot requires a value")?.trim();
+                        if snap.is_empty() {
+                            return Err("--snapshot must not be empty".into());
+                        }
+                        source_snapshot = Some(snap.to_owned());
+                        i += 2;
+                    }
+                    "--name" => {
+                        display_name = args.get(i + 1).ok_or("--name requires a value")?.clone();
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({
+                "target_slug": target_slug,
+                "display_name": display_name,
+            });
+            if let Some(tns) = target_ns {
+                payload["target_namespace"] = json!(tns);
+            }
+            if let Some(snap) = source_snapshot {
+                payload["source_snapshot"] = json!(snap);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "namespaces", ns, "sysroots", slug, "fork"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "cloned claim {org}/{ns}/{slug} -> {}",
+                    body["sysroot"]["id"].as_str().unwrap_or(target_slug)
+                );
+                Ok(())
+            }
+        }
+        Some("delete") => {
+            let (Some(org), Some(ns), Some(slug)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err("usage: iamctl claim delete <ORG> <NS> <SLUG>".into());
+            };
+            let body = check_status(cloud_api(
+                "DELETE",
+                &cloud_path(&["orgs", org, "namespaces", ns, "sysroots", slug])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("deleted claim {org}/{ns}/{slug}");
+                Ok(())
+            }
+        }
+        _ => Err("usage: iamctl claim <list|create|clone|delete> ...".into()),
+    }
+}
+
+fn cmd_publisher_key(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let org = args.get(1).ok_or("usage: iamctl publisher-key list <ORG>")?;
+            let body = check_status(cloud_api(
+                "GET",
+                &cloud_path(&["orgs", org, "publisher-keys"])?,
+                None,
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for k in body["publisher_keys"].as_array().into_iter().flatten() {
+                let rot = if k["rotation_required"].as_bool().unwrap_or(false) {
+                    "rotation_required"
+                } else {
+                    "ok"
+                };
+                println!(
+                    "{}\t{}\t{}\tv{}\t{}\t{}\tdsa={}\tslh={}",
+                    k["id"].as_str().unwrap_or(""),
+                    k["slug"].as_str().unwrap_or(""),
+                    k["custody_mode"].as_str().unwrap_or(""),
+                    k["key_version"].as_u64().unwrap_or(1),
+                    k["status"].as_str().unwrap_or(""),
+                    rot,
+                    k["dsa_kid_hex"].as_str().unwrap_or(""),
+                    k["slh_kid_hex"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("generate-offline") => {
+            let (Some(org), Some(slug)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl publisher-key generate-offline <ORG> <SLUG> --out <PATH> [--id <KEY_ID>]"
+                        .into(),
+                );
+            };
+            validate_segment(slug)?;
+            let mut out_path: Option<String> = None;
+            let mut key_id: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" => {
+                        out_path = Some(args.get(i + 1).ok_or("--out requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--id" => {
+                        key_id = Some(args.get(i + 1).ok_or("--id requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let out_path = out_path.ok_or("--out <PATH> is required for generate-offline")?;
+            let api_path = cloud_path(&["orgs", org, "publisher-keys"])?;
+            // Exclusively create the `0600` secret file BEFORE generating or registering remotely.
+            let mut file = create_new_private_key_file(&out_path)?;
+            let generated = match pqc_auth::generate_publisher_key_offline() {
+                Ok(g) => g,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(e);
+                }
+            };
+            let local_bundle = json!({
+                "format": "os.publisher-key-offline.v1",
+                "org": org,
+                "slug": slug,
+                "custody_mode": "offline_ci",
+                "ml_dsa_87_pk_b64": generated.ml_dsa_87_pk_b64,
+                "dsa_kid_hex": generated.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": generated.slh_dsa_sha2_256s_pk_b64,
+                "slh_kid_hex": generated.slh_kid_hex,
+                "offline_bundle_b64": generated.offline_bundle_b64,
+            });
+            if let Err(e) = write_and_sync_sa_key_file(&mut file, &out_path, &local_bundle, false) {
+                drop(file);
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+            drop(file);
+
+            // Upload PUBLIC keys only (`offline_bundle_b64` NEVER leaves local `0600` file!).
+            let mut payload = json!({
+                "slug": slug,
+                "custody_mode": "offline_ci",
+                "ml_dsa_87_pk_b64": generated.ml_dsa_87_pk_b64,
+                "dsa_kid_hex": generated.dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": generated.slh_dsa_sha2_256s_pk_b64,
+                "slh_kid_hex": generated.slh_kid_hex,
+                "key_version": 1,
+                "wraps": [],
+            });
+            if let Some(id) = key_id {
+                payload["publisher_key_id"] = json!(id);
+            }
+            let body = match cloud_api("POST", &api_path, Some(payload)) {
+                Ok(raw_resp) if (200..300).contains(&raw_resp.status) => raw_resp.body,
+                Ok(raw_resp)
+                    if (400..500).contains(&raw_resp.status) && raw_resp.status != 408 =>
+                {
+                    // Explicit pre-commit 4xx HTTP rejection proves the server did NOT register
+                    // the public key, so removing the prewritten `0600` bundle file is safe.
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(check_status(raw_resp).unwrap_err());
+                }
+                Ok(raw_resp) => {
+                    // Ambiguous HTTP 408/5xx failure: server may have committed the public key
+                    // before returning the error. KEEP the sole `0600` offline-CI bundle file
+                    // intact on disk (matching `sa key create`).
+                    let err = check_status(raw_resp).unwrap_err();
+                    eprintln!(
+                        "iamctl: ambiguous offline publisher key registration failure ({err}); kept prewritten 0600 bundle at '{out_path}' (dsa={}, slh={})",
+                        generated.dsa_kid_hex, generated.slh_kid_hex
+                    );
+                    return Err(format!(
+                        "{err} (registration status is ambiguous; kept private bundle file at '{out_path}' — inspect server publisher keys before deleting manually)"
+                    ));
+                }
+                Err(transport_err) => {
+                    // Ambiguous network/timeout failure: response may have been lost after commit.
+                    // KEEP the sole `0600` offline-CI bundle file intact on disk.
+                    eprintln!(
+                        "iamctl: ambiguous offline publisher key registration failure ({transport_err}); kept prewritten 0600 bundle at '{out_path}' (dsa={}, slh={})",
+                        generated.dsa_kid_hex, generated.slh_kid_hex
+                    );
+                    return Err(format!(
+                        "{transport_err} (registration status is ambiguous; kept private bundle file at '{out_path}' — inspect server publisher keys before deleting manually)"
+                    ));
+                }
+            };
+            if as_json {
+                print_json(&json!({
+                    "publisher_key": body["publisher_key"],
+                    "bundle_path": out_path,
+                    "dsa_kid_hex": generated.dsa_kid_hex,
+                    "slh_kid_hex": generated.slh_kid_hex,
+                }))
+            } else {
+                println!(
+                    "generated offline CI publisher key {} (dsa={}, slh={}); private bundle written to {} (0600)",
+                    slug, generated.dsa_kid_hex, generated.slh_kid_hex, out_path
+                );
+                Ok(())
+            }
+        }
+        Some("register-offline") => {
+            let (Some(org), Some(slug)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl publisher-key register-offline <ORG> <SLUG> --dsa-pk <B64|PATH> --slh-pk <B64|PATH> [--id <KEY_ID>] [--version <N>]"
+                        .into(),
+                );
+            };
+            validate_segment(slug)?;
+            let mut dsa_pk_arg: Option<String> = None;
+            let mut slh_pk_arg: Option<String> = None;
+            let mut key_id: Option<String> = None;
+            let mut key_version: u32 = 1;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dsa-pk" => {
+                        dsa_pk_arg = Some(args.get(i + 1).ok_or("--dsa-pk requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--slh-pk" => {
+                        slh_pk_arg = Some(args.get(i + 1).ok_or("--slh-pk requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--id" => {
+                        key_id = Some(args.get(i + 1).ok_or("--id requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--version" => {
+                        let raw = args.get(i + 1).ok_or("--version requires a u32")?;
+                        key_version = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --version '{raw}'"))?;
+                        if key_version == 0 {
+                            return Err("--version must be >= 1".into());
+                        }
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let (dsa_b64, dsa_bytes) = load_b64url_pubkey(
+                dsa_pk_arg.as_deref().ok_or("--dsa-pk is required")?,
+                pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN,
+                "ml_dsa_87_pk_b64",
+            )?;
+            let (slh_b64, slh_bytes) = load_b64url_pubkey(
+                slh_pk_arg.as_deref().ok_or("--slh-pk is required")?,
+                pqc_auth::SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+                "slh_dsa_sha2_256s_pk_b64",
+            )?;
+            let dsa_kid_hex = pqc_auth::publisher_dsa_kid_hex(&dsa_bytes);
+            let slh_kid_hex = pqc_auth::publisher_slh_kid_hex(&slh_bytes);
+            let mut payload = json!({
+                "slug": slug,
+                "custody_mode": "offline_ci",
+                "ml_dsa_87_pk_b64": dsa_b64,
+                "dsa_kid_hex": dsa_kid_hex,
+                "slh_dsa_sha2_256s_pk_b64": slh_b64,
+                "slh_kid_hex": slh_kid_hex,
+                "key_version": key_version,
+                "wraps": [],
+            });
+            if let Some(id) = key_id {
+                payload["publisher_key_id"] = json!(id);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "publisher-keys"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "registered offline publisher key {} in org {} (dsa={}, slh={})",
+                    slug, org, dsa_kid_hex, slh_kid_hex
+                );
+                Ok(())
+            }
+        }
+        Some("rotate") => {
+            let (Some(org), Some(key_id)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl publisher-key rotate <ORG> <KEY_ID> [--version <N>] [--dsa-pk <B64|PATH>] [--slh-pk <B64|PATH>] [--wraps-file <PATH>]"
+                        .into(),
+                );
+            };
+            let mut key_version: Option<u32> = None;
+            let mut dsa_pk_arg: Option<String> = None;
+            let mut slh_pk_arg: Option<String> = None;
+            let mut wraps_file: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--version" => {
+                        let raw = args.get(i + 1).ok_or("--version requires a u32")?;
+                        let v: u32 = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --version '{raw}'"))?;
+                        if v == 0 {
+                            return Err("--version must be >= 1".into());
+                        }
+                        key_version = Some(v);
+                        i += 2;
+                    }
+                    "--dsa-pk" => {
+                        dsa_pk_arg = Some(args.get(i + 1).ok_or("--dsa-pk requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--slh-pk" => {
+                        slh_pk_arg = Some(args.get(i + 1).ok_or("--slh-pk requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--wraps-file" => {
+                        wraps_file =
+                            Some(args.get(i + 1).ok_or("--wraps-file requires a path")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({});
+            if let Some(v) = key_version {
+                payload["key_version"] = json!(v);
+            }
+            if let Some(dsa_raw) = dsa_pk_arg.as_deref() {
+                let (b64, bytes) = load_b64url_pubkey(
+                    dsa_raw,
+                    pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN,
+                    "ml_dsa_87_pk_b64",
+                )?;
+                payload["ml_dsa_87_pk_b64"] = json!(b64);
+                payload["dsa_kid_hex"] = json!(pqc_auth::publisher_dsa_kid_hex(&bytes));
+            }
+            if let Some(slh_raw) = slh_pk_arg.as_deref() {
+                let (b64, bytes) = load_b64url_pubkey(
+                    slh_raw,
+                    pqc_auth::SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+                    "slh_dsa_sha2_256s_pk_b64",
+                )?;
+                payload["slh_dsa_sha2_256s_pk_b64"] = json!(b64);
+                payload["slh_kid_hex"] = json!(pqc_auth::publisher_slh_kid_hex(&bytes));
+            }
+            if let Some(path) = wraps_file.as_deref() {
+                let text = read_bounded_text(path)?;
+                let raw_val: Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("invalid JSON in '{path}': {e}"))?;
+                let wraps_val = if raw_val.is_array() {
+                    raw_val
+                } else if raw_val.get("wraps").is_some_and(Value::is_array) {
+                    raw_val["wraps"].clone()
+                } else {
+                    return Err(format!(
+                        "'{path}' must be a JSON array of PublisherKeyWrapV1 or {{\"wraps\": [...]}}"
+                    ));
+                };
+                let parsed: Vec<pqc_auth::PublisherKeyWrapV1> = serde_json::from_value(wraps_val)
+                    .map_err(|e| format!("invalid PublisherKeyWrapV1 in '{path}': {e}"))?;
+                payload["wraps"] = serde_json::to_value(parsed).map_err(|e| e.to_string())?;
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["orgs", org, "publisher-keys", key_id, "rotate"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "rotated publisher key {} in org {} (v{})",
+                    key_id,
+                    org,
+                    body["publisher_key"]["key_version"].as_u64().unwrap_or(0)
+                );
+                Ok(())
+            }
+        }
+        Some("revoke") => {
+            let (Some(org), Some(key_id)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl publisher-key revoke <ORG> <KEY_ID>".into());
+            };
+            let body = check_status(cloud_api(
+                "DELETE",
+                &cloud_path(&["orgs", org, "publisher-keys", key_id])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("revoked publisher key {key_id} in org {org}");
+                Ok(())
+            }
+        }
+        Some("pins") => {
+            let mut scope_org: Option<String> = None;
+            let mut include_revoked = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--scope-org" => {
+                        scope_org =
+                            Some(args.get(i + 1).ok_or("--scope-org requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--include-revoked" => {
+                        include_revoked = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut q = Vec::new();
+            if let Some(ref s) = scope_org {
+                q.push(format!("scope_org={}", url_encode_param(s)));
+            }
+            if include_revoked {
+                q.push("include_revoked=1".to_owned());
+            }
+            let base = cloud_path(&["trust", "publisher-pins"])?;
+            let path = if q.is_empty() {
+                base
+            } else {
+                format!("{base}?{}", q.join("&"))
+            };
+            let body = check_status(cloud_api("GET", &path, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for p in body["pins"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\tsubject={}\tkey={}\tdsa={}\tslh={}\t{}",
+                    p["id"].as_str().unwrap_or(""),
+                    p["subject_org_id"].as_str().unwrap_or(""),
+                    p["publisher_key_id"].as_str().unwrap_or(""),
+                    p["dsa_kid_hex"].as_str().unwrap_or(""),
+                    p["slh_kid_hex"].as_str().unwrap_or(""),
+                    p["label"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("pin") => {
+            let (Some(subject_org_id), Some(publisher_key_id)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl publisher-key pin <SUBJECT_ORG_ID> <KEY_ID> --dsa-pk <B64|PATH> --slh-pk <B64|PATH> [--scope-org <ORG>] [--label <LABEL>]"
+                        .into(),
+                );
+            };
+            let mut dsa_pk_arg: Option<String> = None;
+            let mut slh_pk_arg: Option<String> = None;
+            let mut scope_org: Option<String> = None;
+            let mut label: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dsa-pk" => {
+                        dsa_pk_arg = Some(args.get(i + 1).ok_or("--dsa-pk requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--slh-pk" => {
+                        slh_pk_arg = Some(args.get(i + 1).ok_or("--slh-pk requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--scope-org" => {
+                        scope_org =
+                            Some(args.get(i + 1).ok_or("--scope-org requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--label" => {
+                        label = Some(args.get(i + 1).ok_or("--label requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let (dsa_b64, dsa_bytes) = load_b64url_pubkey(
+                dsa_pk_arg.as_deref().ok_or("--dsa-pk is required")?,
+                pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN,
+                "ml_dsa_87_pk_b64",
+            )?;
+            let (slh_b64, slh_bytes) = load_b64url_pubkey(
+                slh_pk_arg.as_deref().ok_or("--slh-pk is required")?,
+                pqc_auth::SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+                "slh_dsa_sha2_256s_pk_b64",
+            )?;
+            let mut payload = json!({
+                "subject_org_id": subject_org_id,
+                "publisher_key_id": publisher_key_id,
+                "ml_dsa_87_pk_b64": dsa_b64,
+                "dsa_kid_hex": pqc_auth::publisher_dsa_kid_hex(&dsa_bytes),
+                "slh_dsa_sha2_256s_pk_b64": slh_b64,
+                "slh_kid_hex": pqc_auth::publisher_slh_kid_hex(&slh_bytes),
+            });
+            if let Some(s) = scope_org {
+                payload["scope_org"] = json!(s);
+            }
+            if let Some(l) = label {
+                payload["label"] = json!(l);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["trust", "publisher-pins"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "pinned publisher key {} for {} (id={}, independent trust store)",
+                    publisher_key_id,
+                    subject_org_id,
+                    body["pin"]["id"].as_str().unwrap_or("")
+                );
+                Ok(())
+            }
+        }
+        Some("unpin") => {
+            let id = args
+                .get(1)
+                .ok_or("usage: iamctl publisher-key unpin <PIN_ID>")?;
+            let body = check_status(cloud_api(
+                "DELETE",
+                &cloud_path(&["trust", "publisher-pins", id])?,
+                None,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("removed publisher key pin {id}");
+                Ok(())
+            }
+        }
+        _ => Err(
+            "usage: iamctl publisher-key <list|generate-offline|register-offline|rotate|revoke|pins|pin|unpin> ..."
+                .into(),
+        ),
+    }
+}
+
+fn cmd_dek(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("request") => {
+            let volume = args.get(1).ok_or(
+                "usage: iamctl dek request <VOLUME> [--tenant <TENANT>] [--role <reader|writer|admin>]",
+            )?;
+            let mut tenant: Option<String> = None;
+            let mut role: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tenant" => {
+                        tenant = Some(args.get(i + 1).ok_or("--tenant requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--role" => {
+                        let r = args.get(i + 1).ok_or("--role requires reader|writer|admin")?;
+                        if !matches!(r.as_str(), "reader" | "writer" | "admin") {
+                            return Err(format!("invalid --role '{r}' (expected reader|writer|admin)"));
+                        }
+                        role = Some(r.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut payload = json!({});
+            if let Some(t) = tenant {
+                payload["tenant"] = json!(t);
+            }
+            if let Some(r) = role {
+                payload["requested_role"] = json!(r);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &volume_dek_path(volume, &[])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!(
+                    "submitted DEK access request id={} for volume {}",
+                    body["request"]["id"].as_str().unwrap_or(""),
+                    volume
+                );
+                Ok(())
+            }
+        }
+        Some("requests") => {
+            let volume = args.get(1).ok_or(
+                "usage: iamctl dek requests <VOLUME> [--tenant <TENANT>] [--status <pending|approved|denied|all>]",
+            )?;
+            let mut tenant: Option<String> = None;
+            let mut status: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tenant" => {
+                        tenant = Some(args.get(i + 1).ok_or("--tenant requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--status" => {
+                        let s = args.get(i + 1).ok_or("--status requires pending|approved|denied|all")?;
+                        if !matches!(s.as_str(), "pending" | "approved" | "denied" | "all") {
+                            return Err(format!(
+                                "invalid --status '{s}' (expected pending|approved|denied|all)"
+                            ));
+                        }
+                        status = Some(s.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut q = Vec::new();
+            if let Some(ref t) = tenant {
+                q.push(format!("tenant={}", url_encode_param(t)));
+            }
+            if let Some(ref s) = status {
+                q.push(format!("status={}", url_encode_param(s)));
+            }
+            let base = volume_dek_path(volume, &[])?;
+            let path = if q.is_empty() {
+                base
+            } else {
+                format!("{base}?{}", q.join("&"))
+            };
+            let body = check_status(cloud_api("GET", &path, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            for r in body["requests"].as_array().into_iter().flatten() {
+                println!(
+                    "{}\t{}\t{}\t{}\tkid={}{}",
+                    r["id"].as_str().unwrap_or(""),
+                    r["username"].as_str().unwrap_or(""),
+                    r["requested_role"].as_str().unwrap_or(""),
+                    r["status"].as_str().unwrap_or(""),
+                    r["requester_kem_kid_hex"].as_str().unwrap_or(""),
+                    if r["key_stale"].as_bool().unwrap_or(false) {
+                        "\t[key_stale]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(())
+        }
+        Some("approve") => {
+            let (Some(volume), Some(req_id)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: iamctl dek approve <VOLUME> <REQ_ID> --wrap-file <PATH> [--tenant <TENANT>]"
+                        .into(),
+                );
+            };
+            let mut wrap_file: Option<String> = None;
+            let mut tenant: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--wrap-file" => {
+                        wrap_file =
+                            Some(args.get(i + 1).ok_or("--wrap-file requires a path")?.clone());
+                        i += 2;
+                    }
+                    "--tenant" => {
+                        tenant = Some(args.get(i + 1).ok_or("--tenant requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let path = wrap_file.ok_or("--wrap-file <PATH> (JSON DekWrapV2) is required")?;
+            let text = read_bounded_text(&path)?;
+            let raw_val: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("invalid JSON in '{path}': {e}"))?;
+            let wrap: pqc_auth::DekWrapV2 = if let Some(inner) = raw_val.get("wrap") {
+                serde_json::from_value(inner.clone())
+            } else if let Some(wj) = raw_val.get("wrap_json").and_then(Value::as_str) {
+                serde_json::from_str(wj)
+            } else {
+                serde_json::from_value(raw_val)
+            }
+            .map_err(|e| format!("invalid DekWrapV2 JSON in '{path}': {e}"))?;
+            let mut payload = json!({
+                "wrap": serde_json::to_value(wrap).map_err(|e| e.to_string())?,
+            });
+            if let Some(t) = tenant {
+                payload["tenant"] = json!(t);
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &volume_dek_path(volume, &[req_id, "approve"])?,
+                Some(payload),
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("approved DEK request {req_id} for volume {volume}");
+                Ok(())
+            }
+        }
+        Some("deny") => {
+            let (Some(volume), Some(req_id)) = (args.get(1), args.get(2)) else {
+                return Err("usage: iamctl dek deny <VOLUME> <REQ_ID> [--tenant <TENANT>]".into());
+            };
+            let mut tenant: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tenant" => {
+                        tenant = Some(args.get(i + 1).ok_or("--tenant requires a value")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let payload = tenant.map(|t| json!({ "tenant": t }));
+            let body = check_status(cloud_api(
+                "POST",
+                &volume_dek_path(volume, &[req_id, "deny"])?,
+                payload,
+            )?)?;
+            if as_json {
+                print_json(&body)
+            } else {
+                println!("denied DEK request {req_id} for volume {volume}");
+                Ok(())
+            }
+        }
+        _ => Err("usage: iamctl dek <request|requests|approve|deny> ...".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2884,5 +4395,202 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn phase2_org_invite_link_join_request_and_claim_routes() {
+        let reqs = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "orgs": [] }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "org": { "slug": "acme", "id": "org:acme" } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "org": { "discoverable": true } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "orgs": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "ok": true }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "left": true }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "deleted": true }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "invite": { "id": "inv-1" }, "dek_exchanged": false }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "invites": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "invites": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "accepted": true, "org_slug": "acme", "role": "member" }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "declined": true }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "revoked": true }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "invite_link": { "id": "lnk-1" }, "token": "tok-once" }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "invite_links": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "redeemed": true, "org_slug": "acme", "role": "viewer" }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "revoked": true }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "join_request": { "id": "jr-1" } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "join_requests": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "approved": true, "role": "member" }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "denied": true }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "sysroot": { "id": "sr:acme:prod:nfs", "storage_class": "cloudfs-rwx-non-zk", "claim_generation": 1 } }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "sysroot": { "id": "sr:acme:prod:clone" } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "sysroots": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "deleted": true }) }),
+            ],
+            || {
+                assert_eq!(run(&s(&["org", "list"])), 0);
+                assert_eq!(run(&s(&["org", "create", "acme", "--name", "Acme"])), 0);
+                assert_eq!(run(&s(&["org", "set-discoverable", "acme", "true"])), 0);
+                assert_eq!(run(&s(&["org", "discoverable"])), 0);
+                assert_eq!(run(&s(&["org", "transfer-owner", "acme", "1001"])), 0);
+                assert_eq!(run(&s(&["org", "leave", "acme"])), 0);
+                assert_eq!(run(&s(&["org", "delete", "acme"])), 0);
+
+                assert_eq!(run(&s(&["invite", "send", "acme", "bob", "--role", "member", "--ttl", "3600"])), 0);
+                assert_eq!(run(&s(&["invite", "list", "acme"])), 0);
+                assert_eq!(run(&s(&["invite", "inbox"])), 0);
+                assert_eq!(run(&s(&["invite", "accept", "inv-1"])), 0);
+                assert_eq!(run(&s(&["invite", "decline", "inv-2"])), 0);
+                assert_eq!(run(&s(&["invite", "revoke", "acme", "inv-1"])), 0);
+
+                assert_eq!(run(&s(&["invite-link", "create", "acme", "--role", "viewer", "--ttl", "600", "--max-uses", "5"])), 0);
+                assert_eq!(run(&s(&["invite-link", "list", "acme"])), 0);
+                assert_eq!(run(&s(&["invite-link", "redeem", "tok-once"])), 0);
+                assert_eq!(run(&s(&["invite-link", "revoke", "acme", "lnk-1"])), 0);
+
+                assert_eq!(run(&s(&["join-request", "create", "acme", "--role", "member", "--note", "hi"])), 0);
+                assert_eq!(run(&s(&["join-request", "list", "acme"])), 0);
+                assert_eq!(run(&s(&["join-request", "approve", "acme", "jr-1", "--role", "member"])), 0);
+                assert_eq!(run(&s(&["join-request", "deny", "acme", "jr-2"])), 0);
+
+                // Reject `oci` claim before issuing any HTTP request.
+                let err = dispatch(&s(&["claim", "create", "acme", "prod", "img", "--backing", "oci"]), false).unwrap_err();
+                assert!(err.contains("Phase 3"));
+
+                assert_eq!(run(&s(&["claim", "create", "acme", "prod", "nfs", "--backing", "cloudfs"])), 0);
+                assert_eq!(run(&s(&["claim", "clone", "acme", "prod", "vol", "clone", "--snapshot", "s1"])), 0);
+                assert_eq!(run(&s(&["claim", "list", "acme", "prod"])), 0);
+                assert_eq!(run(&s(&["claim", "delete", "acme", "prod", "clone"])), 0);
+            },
+        );
+        assert_eq!(reqs.len(), 25);
+        assert_eq!((reqs[2].method.as_str(), reqs[2].path.as_str()), ("PATCH", "/api/cloud/orgs/acme"));
+        assert_eq!(reqs[2].body, Some(json!({ "discoverable": true })));
+        assert_eq!(reqs[4].path, "/api/cloud/orgs/acme/transfer-owner");
+        assert_eq!(reqs[4].body, Some(json!({ "target_uid": 1001 })));
+        assert_eq!(reqs[15].path, "/api/cloud/invites/redeem");
+        assert_eq!(reqs[22].path, "/api/cloud/orgs/acme/namespaces/prod/sysroots/vol/fork");
+        assert_eq!(reqs[22].body.as_ref().unwrap()["source_snapshot"], json!("s1"));
+    }
+
+    #[test]
+    fn phase2_publisher_key_offline_and_dek_approve_commands() {
+        let dir = std::env::temp_dir().join(format!("iamctl-p2-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let offline_out = dir.join("pub-offline.json");
+        let wrap_in = dir.join("dek-wrap.json");
+        let _ = std::fs::remove_file(&offline_out);
+        let _ = std::fs::remove_file(&wrap_in);
+
+        // Produce a real signed DekWrapV2 for `--wrap-file`.
+        let recipient_ek = pqc_auth::ml_kem_1024_public_from_seed(&[0x12u8; 64]);
+        let granter_dsa_seed = [0x34u8; 32];
+        let lineage = [0x56u8; 16];
+        let dek = [0x78u8; 32];
+        let wrap = pqc_auth::wrap_volume_dek_v2(&lineage, 1, &dek, &recipient_ek, &granter_dsa_seed)
+            .expect("wrap dek");
+        std::fs::write(&wrap_in, serde_json::to_string(&wrap).unwrap()).unwrap();
+
+        let offline_str = offline_out.to_string_lossy().into_owned();
+        let wrap_str = wrap_in.to_string_lossy().into_owned();
+        let reqs = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "publisher_key": { "id": "pk-1", "slug": "ci-key" } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "publisher_keys": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "revoked": true }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "pins": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "deleted": true }) }),
+                Ok(CloudApiIoctlResp { status: 201, body: json!({ "request": { "id": "dr-1" } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "requests": [] }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "request": { "id": "dr-1", "status": "approved" } }) }),
+                Ok(CloudApiIoctlResp { status: 200, body: json!({ "request": { "id": "dr-2", "status": "denied" } }) }),
+            ],
+            || {
+                assert_eq!(run(&s(&["publisher-key", "generate-offline", "acme", "ci-key", "--out", &offline_str])), 0);
+                assert_eq!(run(&s(&["publisher-key", "list", "acme"])), 0);
+                assert_eq!(run(&s(&["publisher-key", "revoke", "acme", "pk-1"])), 0);
+                assert_eq!(run(&s(&["publisher-key", "pins", "--scope-org", "acme"])), 0);
+                assert_eq!(run(&s(&["publisher-key", "unpin", "pin-1"])), 0);
+
+                assert_eq!(run(&s(&["dek", "request", "vol-1", "--tenant", "org-acme", "--role", "writer"])), 0);
+                assert_eq!(run(&s(&["dek", "requests", "vol-1", "--tenant", "org-acme", "--status", "pending"])), 0);
+                assert_eq!(run(&s(&["dek", "approve", "vol-1", "dr-1", "--wrap-file", &wrap_str, "--tenant", "org-acme"])), 0);
+                assert_eq!(run(&s(&["dek", "deny", "vol-1", "dr-2", "--tenant", "org-acme"])), 0);
+            },
+        );
+        assert_eq!(reqs.len(), 9);
+        // Server upload MUST contain pubkeys only and NEVER `offline_bundle_b64`!
+        let pub_upload = reqs[0].body.as_ref().unwrap();
+        assert_eq!(pub_upload["custody_mode"], json!("offline_ci"));
+        assert!(pub_upload.get("offline_bundle_b64").is_none());
+        assert_eq!(pub_upload["wraps"], json!([]));
+
+        // Local file contains `offline_bundle_b64` and is mode 0600 on Unix.
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&offline_out).unwrap()).unwrap();
+        assert!(saved["offline_bundle_b64"].as_str().is_some_and(|s| !s.is_empty()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&offline_out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // DEK routes & parsed wrap.
+        assert_eq!(reqs[5].path, "/api/volumes/vol-1/dek-requests");
+        assert_eq!(reqs[6].path, "/api/volumes/vol-1/dek-requests?tenant=org-acme&status=pending");
+        assert_eq!(reqs[7].path, "/api/volumes/vol-1/dek-requests/dr-1/approve");
+        assert_eq!(reqs[7].body.as_ref().unwrap()["wrap"]["version"], json!(2));
+        assert_eq!(reqs[8].path, "/api/volumes/vol-1/dek-requests/dr-2/deny");
+
+        let _ = std::fs::remove_file(&offline_out);
+        let _ = std::fs::remove_file(&wrap_in);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn phase2_offline_publisher_key_kept_on_ambiguous_failure_and_unlinked_on_4xx() {
+        let dir = std::env::temp_dir().join(format!("iamctl-p2-ambig-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let keep_502 = dir.join("keep-502.json");
+        let keep_408 = dir.join("keep-408.json");
+        let keep_net = dir.join("keep-net.json");
+        let drop_409 = dir.join("drop-409.json");
+        for p in [&keep_502, &keep_408, &keep_net, &drop_409] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp { status: 502, body: json!({ "error": "gateway timeout" }) }),
+                Ok(CloudApiIoctlResp { status: 408, body: json!({ "error": "request timeout" }) }),
+                Err("connection reset by peer".into()),
+                Ok(CloudApiIoctlResp { status: 409, body: json!({ "error": "slug already exists" }) }),
+            ],
+            || {
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "k502", "--out", &keep_502.to_string_lossy()])),
+                    0
+                );
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "k408", "--out", &keep_408.to_string_lossy()])),
+                    0
+                );
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "knet", "--out", &keep_net.to_string_lossy()])),
+                    0
+                );
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "k409", "--out", &drop_409.to_string_lossy()])),
+                    0
+                );
+            },
+        );
+        assert!(keep_502.exists(), "502 ambiguous error must preserve 0600 offline bundle");
+        assert!(keep_408.exists(), "408 ambiguous error must preserve 0600 offline bundle");
+        assert!(keep_net.exists(), "transport error must preserve 0600 offline bundle");
+        assert!(!drop_409.exists(), "explicit 409 pre-commit rejection should unlink unaccepted bundle");
+        for p in [&keep_502, &keep_408, &keep_net, &drop_409] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 }

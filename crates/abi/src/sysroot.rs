@@ -12,6 +12,9 @@ pub const DEFAULT_NS_SLUG: &str = "default";
 pub const DEFAULT_NS_ID: &str = "ns:default:default";
 pub const DEFAULT_SYSROOT_SLUG: &str = "default";
 pub const DEFAULT_SYSROOT_ID: &str = "sr:default:default:default";
+/// Required HTTP header carrying the monotonic positive `cloudfs` claim generation (`>= 1`)
+/// on every `POST /api/fs` and `POST /api/fs/data` request (Phase 2 `#133`, `#994` §2).
+pub const SYSROOT_GENERATION_HEADER: &str = "X-OS-Sysroot-Generation";
 
 pub const MAX_SLUG_LEN: usize = 32;
 
@@ -60,6 +63,8 @@ pub struct CloudAttachSysrootReq {
     pub read_only: bool,
     #[serde(default)]
     pub mountpoint: Option<String>,
+    #[serde(default)]
+    pub claim_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

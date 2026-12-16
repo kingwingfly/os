@@ -330,11 +330,11 @@
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS(SVG_NS, 'path');
-    if (kind === 'sharefs' || kind === 'shared') {
+    if (kind === 'sharefs' || kind === 'shared' || kind === 'osfs') {
       path.setAttribute('d', 'M18 5a2.5 2.5 0 1 0 0 .01M6 12a2.5 2.5 0 1 0 0 .01M18 19a2.5 2.5 0 1 0 0 .01M8.3 10.9l7.4-4.8M8.3 13.1l7.4 4.8');
-    } else if (kind === 'cloud') {
+    } else if (kind === 'cloud' || kind === 'cloudfs') {
       path.setAttribute('d', 'M6.5 18.5h10.8a4.2 4.2 0 0 0 .8-8.3A5.8 5.8 0 0 0 6.9 8.4a3.8 3.8 0 0 0-.4 10.1Z');
-    } else if (kind === 'opfs' || kind === 'browser-storage') {
+    } else if (kind === 'opfs' || kind === 'browser-storage' || kind === 'cowfs' || kind === 'os-cowfs') {
       path.setAttribute('d', 'M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Zm0 5c0 1.7 3.6 3 8 3s8-1.3 8-3M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7');
     } else {
       path.setAttribute('d', 'M3 7V5h6l2 2h10v12H3Z');
@@ -555,10 +555,58 @@
     return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
   }
 
+  function extractClaimGeneration(m) {
+    const direct = Number(m?.claim_generation ?? m?.generation ?? 0);
+    if (Number.isInteger(direct) && direct > 0) return direct;
+    const opts = Array.isArray(m?.options) ? m.options : [];
+    for (const opt of opts) {
+      const match = String(opt || '').match(/^(?:claim_generation|generation|gen)=(\d+)$/i);
+      if (match) {
+        const n = Number(match[1]);
+        if (Number.isInteger(n) && n > 0) return n;
+      }
+    }
+    return 0;
+  }
+
+  function classifyStorageClass(fstype, m = null) {
+    const t = String(fstype || '').toLowerCase();
+    if (t === 'cowfs' || t === 'os-cowfs') {
+      return {
+        label: 'os-cowfs · ZK RWO/ROX',
+        cls: 'pill-rw',
+        gen: 0,
+        title: 'Client-side zero-knowledge encrypted os-cowfs volume (RWO/ROX)',
+      };
+    }
+    if (t === 'cloudfs' || t === 'cloud') {
+      return {
+        label: 'cloudfs · Non-ZK RWX',
+        cls: 'pill-warn',
+        gen: extractClaimGeneration(m),
+        title: 'Non-ZK server-mediated concurrent RWX Filestore / NFS claim',
+      };
+    }
+    if (t === 'sharefs' || t === 'shared' || t === 'osfs') {
+      return {
+        label: 'ShareFs (osfs:) · P2P E2EE RWX',
+        cls: 'pill-accent',
+        gen: 0,
+        title: 'Live-host peer-to-peer E2EE RWX ShareFs mount',
+      };
+    }
+    return null;
+  }
+
   function renderMounted() {
     const attachments = Array.isArray(state.attachments) ? state.attachments : [];
     const sources = Array.isArray(state.sources) ? state.sources : [];
-    const userMounts = attachments.filter(m => m.user_mount || m.target === '/mnt/cloud' || m.target.startsWith('/mnt/cloud/'));
+    const userMounts = attachments.filter(
+      m => m.user_mount
+        || m.target === '/mnt/cloud'
+        || m.target.startsWith('/mnt/cloud/')
+        || m.target.startsWith('/mnt/sysroots/'),
+    );
 
     query('[data-count-user]').textContent = String(userMounts.length);
     query('[data-count-system]').textContent = String(attachments.length);
@@ -603,6 +651,13 @@
 
       const pills = document.createElement('div');
       pills.className = 'mount-pills';
+      const storageClass = classifyStorageClass(m.fstype, m);
+      if (storageClass) {
+        pills.append(makePill(storageClass.label, storageClass.cls, storageClass.title));
+        if (storageClass.gen > 0) {
+          pills.append(makePill(`gen #${storageClass.gen}`, 'pill-mono', `Monotonic cloudfs claim generation #${storageClass.gen}`));
+        }
+      }
       pills.append(makePill(m.read_only ? 'RO' : 'RW', m.read_only ? 'pill-ro' : 'pill-rw'));
       if (m.allow_other) pills.append(makePill('allow_other', 'pill-accent'));
       if (m.noexec) pills.append(makePill('noexec'));
@@ -695,7 +750,15 @@
       row.dataset.path = m.target;
       row.classList.toggle('selected', m.target === state.selected);
       row.insertCell().append(makeButton(m.target, () => send({ t: 'select_mount', target: m.target })));
-      row.insertCell().textContent = m.kind_label || m.fstype;
+      const srcCell = row.insertCell();
+      srcCell.append(document.createTextNode(m.kind_label || m.fstype));
+      const rowClass = classifyStorageClass(m.fstype, m);
+      if (rowClass) {
+        srcCell.append(document.createTextNode(' '), makePill(rowClass.label, rowClass.cls, rowClass.title));
+        if (rowClass.gen > 0) {
+          srcCell.append(document.createTextNode(' '), makePill(`gen #${rowClass.gen}`, 'pill-mono', `Monotonic cloudfs claim generation #${rowClass.gen}`));
+        }
+      }
       row.insertCell().textContent = (m.options || []).join(',');
       row.insertCell().textContent = m.mode_str || '—';
       const busyCell = row.insertCell();
@@ -713,7 +776,11 @@
       const strong = document.createElement('strong');
       strong.textContent = f.label || f.fstype;
       const sub = document.createElement('small');
-      sub.textContent = `${f.fstype} · ${f.bfree} of ${f.blocks} blocks free`;
+      const fsClass = classifyStorageClass(f.fstype, f);
+      const classNote = fsClass
+        ? ` · ${fsClass.label}${fsClass.gen > 0 ? ` · gen #${fsClass.gen}` : ''}`
+        : '';
+      sub.textContent = `${f.fstype}${classNote} · ${f.bfree} of ${f.blocks} blocks free`;
       meta.append(strong, sub);
 
       const barWrap = document.createElement('div');

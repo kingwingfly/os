@@ -1705,11 +1705,12 @@ pub fn checked_oslogin_group_gid(seq: u64) -> Option<u32> {
 
 /// Resolve the effective POSIX `(uid, gid, groups)` for a verified caller accessing a secondary
 /// `cloudfs` sysroot under GCP OS Login + `root_squash` rules:
-/// - If caller presents `cloud_uid == 0` (cloud root or elevated sudo credential):
-///   - When `has_posix_root` is true (IAM granted `sysroot.roots.posix_root` and no Deny blocked it)
-///     OR `root_squash` is explicitly disabled on the sysroot: keep `uid = 0, gid = 0`.
-///   - Otherwise (**`root_squash` active**): squash to `65534:65534` (`nobody`) so root cannot
-///     bypass POSIX ACLs/owners on other users' files!
+/// - If caller presents `cloud_uid == 0`:
+///   - POSIX `0:0` is granted **strictly** when `has_posix_root` is true (IAM explicitly granted
+///     `sysroot.roots.posix_root` and no Deny blocked it). `root_squash = false` does NOT bypass
+///     the explicit IAM requirement.
+///   - Otherwise: squash to `65534:65534` (`nobody`) so `uid 0` cannot bypass POSIX ACLs/owners
+///     on other users' files.
 /// - For non-root users: always map to their immutable OS Login POSIX UID/GID (`100_000+`),
 ///   plus their org group GIDs and (when writable) `fs_group` (defaulting to `ORG_WRITER_GID = 2000`).
 #[allow(clippy::too_many_arguments)]
@@ -1723,10 +1724,11 @@ pub fn resolve_posix_identity(
     root_squash: bool,
     fs_group: Option<u32>,
 ) -> ResolvedPosixIdentity {
+    let _ = root_squash;
     let mut groups = BTreeSet::new();
     let writer_gid = fs_group.unwrap_or(OSLOGIN_DEFAULT_WRITER_GID);
     if cloud_uid == 0 {
-        if has_posix_root || !root_squash {
+        if has_posix_root {
             groups.insert(0);
             if !read_only {
                 groups.insert(writer_gid);
@@ -1742,7 +1744,7 @@ pub fn resolve_posix_identity(
                 root_squashed: false,
             };
         }
-        // root_squash active! Demote uid 0 -> 65534 (nobody).
+        // Without explicit `sysroot.roots.posix_root`, squash uid 0 -> 65534 (nobody).
         groups.insert(OSLOGIN_NOBODY_GID);
         if !read_only {
             groups.insert(writer_gid);
@@ -2442,13 +2444,25 @@ mod tests {
         // Non-matching permission on same resource still allowed.
         assert!(eval("sr:acme:prod:app", "registry.pull", &ns_deny).allowed);
 
-        // Also check root_squash=false and read_only group stripping on resolve_posix_identity.
-        let no_squash_ro = resolve_posix_identity(0, 100_000, 100_000, &[150_001], true, false, false, Some(2500));
-        assert_eq!(no_squash_ro.uid, 0);
-        assert!(!no_squash_ro.root_squashed);
+        // Phase 2 (#133): `root_squash=false` must NOT grant POSIX `0:0` without explicit
+        // `has_posix_root`; `uid == 0` is squashed to `nobody` (65534) unless IAM grants it.
+        let no_squash_ro =
+            resolve_posix_identity(0, 100_000, 100_000, &[150_001], true, false, false, Some(2500));
+        assert_eq!(no_squash_ro.uid, OSLOGIN_NOBODY_UID);
+        assert_eq!(no_squash_ro.gid, OSLOGIN_NOBODY_GID);
+        assert!(no_squash_ro.root_squashed);
         assert!(!no_squash_ro.groups.contains(&2500));
         assert!(!no_squash_ro.groups.contains(&OSLOGIN_DEFAULT_WRITER_GID));
-        assert!(no_squash_ro.groups.contains(&150_001));
+
+        // Explicit `has_posix_root=true` grants POSIX `0:0` while still stripping writer GIDs on RO.
+        let explicit_root_ro =
+            resolve_posix_identity(0, 100_000, 100_000, &[150_001], true, true, true, Some(2500));
+        assert_eq!(explicit_root_ro.uid, 0);
+        assert_eq!(explicit_root_ro.gid, 0);
+        assert!(!explicit_root_ro.root_squashed);
+        assert!(!explicit_root_ro.groups.contains(&2500));
+        assert!(!explicit_root_ro.groups.contains(&OSLOGIN_DEFAULT_WRITER_GID));
+        assert!(explicit_root_ro.groups.contains(&150_001));
 
         let user_ro = resolve_posix_identity(1001, 101_001, 101_001, &[150_002], true, false, true, Some(2500));
         assert!(!user_ro.groups.contains(&2500));

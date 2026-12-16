@@ -89,6 +89,7 @@ pub(crate) struct BrowserHost {
     pub(crate) state: Rc<RefCell<State>>,
     pub(crate) current: Rc<RefCell<Actor>>,
     pub(crate) sysroot_id: Option<String>,
+    pub(crate) claim_generation: Option<u64>,
 }
 
 impl Host for BrowserHost {
@@ -116,9 +117,34 @@ impl Host for BrowserHost {
                         .map_err(|_| Errno::EIO)?;
                 }
             }
-            if let Some(sr_id) = self.sysroot_id.as_deref() {
+            let is_cloudfs_route =
+                path == vfs::cloud_http::CONTROL_PATH || path == vfs::cloud_http::DATA_PATH;
+            if is_cloudfs_route {
+                let sr_id = self
+                    .sysroot_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != abi::sysroot::DEFAULT_SYSROOT_ID)
+                    .ok_or(Errno::EINVAL)?;
+                let claim_gen = self.claim_generation.filter(|&g| g >= 1).ok_or(Errno::EINVAL)?;
                 js_sys::Reflect::set(&fields, &"X-OS-Sysroot".into(), &sr_id.into())
                     .map_err(|_| Errno::EIO)?;
+                js_sys::Reflect::set(
+                    &fields,
+                    &abi::sysroot::SYSROOT_GENERATION_HEADER.into(),
+                    &claim_gen.to_string().into(),
+                )
+                .map_err(|_| Errno::EIO)?;
+            } else if let Some(sr_id) = self.sysroot_id.as_deref() {
+                js_sys::Reflect::set(&fields, &"X-OS-Sysroot".into(), &sr_id.into())
+                    .map_err(|_| Errno::EIO)?;
+                if let Some(claim_gen) = self.claim_generation.filter(|&g| g >= 1) {
+                    js_sys::Reflect::set(
+                        &fields,
+                        &abi::sysroot::SYSROOT_GENERATION_HEADER.into(),
+                        &claim_gen.to_string().into(),
+                    )
+                    .map_err(|_| Errno::EIO)?;
+                }
             }
             let body = js_sys::Uint8Array::from(body.as_slice());
             let answer = post
@@ -133,14 +159,23 @@ impl Host for BrowserHost {
             let bytes = js_sys::Uint8Array::new(&body).to_vec();
             if status != 200
                 && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(code) = val["errno"].as_str()
-                && let Ok(parsed) = serde_json::from_value::<Errno>(Value::String(code.to_string()))
             {
-                let detail = val["detail"]
+                let parsed = val["errno"]
                     .as_str()
-                    .or_else(|| val["error"].as_str())
-                    .filter(|s| !s.is_empty());
-                record_last_page_error(parsed, detail);
+                    .and_then(|code| {
+                        serde_json::from_value::<Errno>(Value::String(code.to_string())).ok()
+                    })
+                    .or_else(|| {
+                        (status == 409 && val["error"].as_str() == Some("stale_claim_generation"))
+                            .then_some(Errno::ESTALE)
+                    });
+                if let Some(parsed) = parsed {
+                    let detail = val["detail"]
+                        .as_str()
+                        .or_else(|| val["error"].as_str())
+                        .filter(|s| !s.is_empty());
+                    record_last_page_error(parsed, detail);
+                }
             }
             Ok(Reply {
                 status,
@@ -208,17 +243,27 @@ pub(crate) struct ConnectorInner {
     busy: Cell<bool>,
     waiters: RefCell<Vec<Waker>>,
     sysroot_id: Option<String>,
+    claim_generation: Option<u64>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Connector(Rc<ConnectorInner>);
 
 impl Connector {
-    pub(crate) fn for_sysroot(sysroot_id: String) -> Self {
+    pub(crate) fn for_sysroot(sysroot_id: String, claim_generation: u64) -> Self {
         Self(Rc::new(ConnectorInner {
             sysroot_id: Some(sysroot_id),
+            claim_generation: (claim_generation >= 1).then_some(claim_generation),
             ..ConnectorInner::default()
         }))
+    }
+
+    pub(crate) fn sysroot_id(&self) -> Option<&str> {
+        self.0.sysroot_id.as_deref()
+    }
+
+    pub(crate) fn claim_generation(&self) -> Option<u64> {
+        self.0.claim_generation
     }
 }
 
@@ -301,6 +346,7 @@ impl Connector {
             state: state.clone(),
             current: current.clone(),
             sysroot_id: self.0.sysroot_id.clone(),
+            claim_generation: self.0.claim_generation,
         };
         let fs = Rc::new(CloudFs::connect(HttpTransport(host), token.to_string()).await?);
         if self.0.generation.get() != generation {
@@ -408,7 +454,7 @@ pub(crate) async fn page_sys_batch_with_session(
     batch: Batch,
     fs_session: Option<(&str, &str)>,
 ) -> vfs::Result<Vec<Return>> {
-    page_batch_target(batch, fs_session, None, None).await
+    page_batch_target(batch, fs_session, None, None, None).await
 }
 
 pub(crate) async fn page_batch_target(
@@ -416,6 +462,7 @@ pub(crate) async fn page_batch_target(
     fs_session: Option<(&str, &str)>,
     target: Option<PageTarget>,
     fd_epoch: Option<&str>,
+    sysroot: Option<(&str, u64)>,
 ) -> vfs::Result<Vec<Return>> {
     let (global, post) = installed("pageSysPost")?;
     let body = serde_json::to_string(&batch).map_err(|_| Errno::EIO)?;
@@ -428,6 +475,19 @@ pub(crate) async fn page_batch_target(
     if let Some(epoch) = fd_epoch {
         js_sys::Reflect::set(&headers, &"X-Fd-Epoch".into(), &epoch.into())
             .map_err(|_| Errno::EIO)?;
+    }
+    if let Some((sr_id, claim_gen)) = sysroot {
+        if claim_gen == 0 {
+            return Err(Errno::EINVAL);
+        }
+        js_sys::Reflect::set(&headers, &"X-OS-Sysroot".into(), &sr_id.into())
+            .map_err(|_| Errno::EIO)?;
+        js_sys::Reflect::set(
+            &headers,
+            &"X-OS-Sysroot-Generation".into(),
+            &claim_gen.to_string().into(),
+        )
+        .map_err(|_| Errno::EIO)?;
     }
     let answer = post
         .call2(&global, &body.into(), &headers)
@@ -443,6 +503,8 @@ pub(crate) async fn page_batch_target(
 pub(crate) struct AuthorityPageFd {
     pub(crate) fd: u32,
     pub(crate) fd_epoch: String,
+    #[serde(skip)]
+    pub(crate) sysroot: Option<(String, u64)>,
 }
 
 impl AuthorityPageFd {
@@ -458,6 +520,7 @@ impl AuthorityPageFd {
             None,
             None,
             Some(&self.fd_epoch),
+            self.sysroot.as_ref().map(|(s, g)| (s.as_str(), *g)),
         )
         .await?
         .pop()
@@ -514,11 +577,12 @@ impl CloudMountDriver {
         active_pid: Rc<Cell<Option<u32>>>,
         page_sudo: Rc<Cell<bool>>,
     ) -> Self {
+        let root_gen = connector.claim_generation().unwrap_or(1).max(1);
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
                 ino: 1,
-                generation: 1,
+                generation: root_gen,
             },
             "/".to_string(),
         );
@@ -537,20 +601,25 @@ impl CloudMountDriver {
         }
     }
 
-    pub(crate) fn spawn_sysroot_driver(&self, sysroot_id: String) -> Rc<Self> {
+    pub(crate) fn spawn_sysroot_driver(
+        &self,
+        sysroot_id: String,
+        claim_generation: u64,
+    ) -> Rc<Self> {
+        let root_gen = claim_generation.max(1);
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
                 ino: 1,
-                generation: 1,
+                generation: root_gen,
             },
             "/".to_string(),
         );
         Rc::new(Self {
-            fs_id: FsId(format!("cloud:{sysroot_id}")),
+            fs_id: FsId(format!("cloud:{sysroot_id}@{claim_generation}")),
             state: Rc::clone(&self.state),
             current: Rc::clone(&self.current),
-            connector: Connector::for_sysroot(sysroot_id),
+            connector: Connector::for_sysroot(sysroot_id, claim_generation),
             active_pid: Rc::clone(&self.active_pid),
             page_sudo: Rc::clone(&self.page_sudo),
             denied_pids: Rc::clone(&self.denied_pids),
@@ -614,12 +683,13 @@ impl CloudMountDriver {
 
     pub(crate) fn clear_cached_state(&self) {
         self.opens.borrow_mut().clear();
+        let root_gen = self.connector.claim_generation().unwrap_or(1).max(1);
         let mut paths = self.paths.borrow_mut();
         paths.clear();
         paths.insert(
             NodeId {
                 ino: 1,
-                generation: 1,
+                generation: root_gen,
             },
             "/".to_string(),
         );
@@ -1021,7 +1091,7 @@ impl Filesystem for CloudMountDriver {
             fs: self.fs_id.clone(),
             node: NodeId {
                 ino: 1,
-                generation: 1,
+                generation: self.connector.claim_generation().unwrap_or(1).max(1),
             },
             proof: String::new(),
         }
@@ -1466,10 +1536,23 @@ impl Filesystem for CloudMountDriver {
 }
 
 impl Kernel {
+    fn all_cloud_connectors(&self) -> Vec<Connector> {
+        let mut list = vec![self.cloud.clone()];
+        let rt = self.vfs_rt.borrow();
+        for driver in rt.extra_cloud_mounts.values() {
+            list.push(driver.connector().clone());
+        }
+        list
+    }
+
     /// Close `pid`'s VFS descriptors and drain deferred `CloudFs` releases upon process exit.
     pub(crate) async fn cloud_exited(&self, pid: u32, token: Option<String>) {
         self.vfs_process_exit_cleanup(pid, token.clone()).await;
-        let clouds = self.cloud.all();
+        let clouds: Vec<Rc<Cloud>> = self
+            .all_cloud_connectors()
+            .into_iter()
+            .flat_map(|conn| conn.all())
+            .collect();
         if clouds.is_empty() {
             return;
         }
@@ -1495,7 +1578,15 @@ impl Kernel {
         if self.state.borrow().remote_attached {
             let _ = self.renew_instance().await;
         }
-        let clouds = self.cloud.all();
+        let clouds: Vec<(Connector, Rc<Cloud>)> = self
+            .all_cloud_connectors()
+            .into_iter()
+            .flat_map(|conn| {
+                conn.all()
+                    .into_iter()
+                    .map(move |cloud| (conn.clone(), cloud))
+            })
+            .collect();
         if clouds.is_empty() {
             return Ok(());
         }
@@ -1511,7 +1602,7 @@ impl Kernel {
             actor: Actor::None,
             future: async {
                 let mut final_res: vfs::Result<()> = Ok(());
-                for cloud in clouds {
+                for (conn, cloud) in clouds {
                     let mut result = Err(Errno::EACCES);
                     for token in &tokens {
                         let cred = Cred {
@@ -1526,11 +1617,11 @@ impl Kernel {
                     }
                     if let Err(err) = result {
                         if err == Errno::ENOTCONN {
-                            self.cloud.drop_if_same(&cloud);
+                            conn.drop_if_same(&cloud);
                         } else if cloud.live_opens.get() == 0
                             && cloud.fs.pending_cancellations() == 0
                         {
-                            self.cloud.drop_if_same(&cloud);
+                            conn.drop_if_same(&cloud);
                             continue;
                         }
                         final_res = Err(err);
@@ -1801,7 +1892,8 @@ mod tests {
         let (_state, driver) = make_test_state_and_driver("inst-cloud-sysroot");
         // Simulate PID 1 starting cloud-denied before Stage 1 spawns a custom CloudFS sysroot driver.
         driver.set_cloud_access(1, false);
-        let child = driver.spawn_sysroot_driver("sr:default:default:custom".into());
+        let child = driver.spawn_sysroot_driver("sr:acme:prod:custom".into(), 3);
+        assert_eq!(child.connector().claim_generation(), Some(3));
         assert!(child.is_pid_cloud_denied(1));
 
         // Enabling cloud access on PID 1 after Stage 1 MUST unblock the spawned sysroot driver too.

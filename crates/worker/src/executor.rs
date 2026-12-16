@@ -34,7 +34,12 @@ impl WriteGrant {
 
 /// Validate both lexical and physically resolved names before the same transaction performs
 /// a call. Existing symlinks cannot expand a directory grant beyond its authorized subtree.
-pub fn authorize(db: &Db, credential: &crate::creds::Credential, call: &Call) -> Result<(), Error> {
+pub fn authorize(
+    db: &Db,
+    credential: &crate::creds::Credential,
+    acting_cred: &os_core::permissions::Identity,
+    call: &Call,
+) -> Result<(), Error> {
     let Some(id) = credential.job() else {
         return Ok(());
     };
@@ -47,7 +52,7 @@ pub fn authorize(db: &Db, credential: &crate::creds::Credential, call: &Call) ->
     let task = db.device_task(&id).ok_or(Errno::EPERM)?;
     let grants: Vec<WriteGrant> = serde_json::from_str(&task.grants).map_err(|_| Errno::EIO)?;
     let check = |path: &str, follow: bool| -> Result<(), Error> {
-        let real = kernel::namei(db, &credential.identity(), path, follow)?.path;
+        let real = kernel::namei(db, acting_cred, path, follow)?.path;
         if !grants
             .iter()
             .any(|grant| grant.contains(db, path) && grant.contains(db, &real))
@@ -135,10 +140,11 @@ pub fn call(
 ) -> std::result::Result<Value, abi::Error> {
     use crate::db::JobColumn;
     use abi::{Call, Errno, Error};
-    // Its owner's, or root's, to see and signal.
+    let _ = process;
+    // Strictly owner-only: no `uid == 0` cross-tenant bypass.
     let theirs = |db: &Db, pid: &str| -> std::result::Result<Job, Error> {
         let job = db.job(pid).ok_or(Errno::ESRCH)?;
-        if job.owner != owner && process.cred.id != 0 {
+        if job.owner != owner {
             return Err(Errno::EPERM.into());
         }
         Ok(job)

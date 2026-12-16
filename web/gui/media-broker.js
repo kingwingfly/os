@@ -422,6 +422,8 @@ async function recordToCloudFile(destination, microphone, { acl = null, progress
     throw error.errno === 'EEXIST' ? new Error('File already exists; rename it before recording') : error;
   }
   const fd = begun.fd;
+  const remoteFd = begun.remote_fd ?? fd;
+  const remoteFdEpoch = begun.remote_fd_epoch ?? begun.fd_epoch;
   const chunkSize = begun.chunk_size;
   if (acl) {
     const why = await runSetfacl(destination, acl);
@@ -430,7 +432,10 @@ async function recordToCloudFile(destination, microphone, { acl = null, progress
       throw new Error(why.replace(/^setfacl:/, 'stream -m:'));
     }
   }
-  const leaving = () => closeOnLeaving([fd], begun.fd_epoch);
+  const claimSysroot = begun.sysroot_id && begun.claim_generation
+    ? { sysrootId: begun.sysroot_id, claimGeneration: begun.claim_generation }
+    : null;
+  const leaving = () => closeOnLeaving([remoteFd], remoteFdEpoch, claimSysroot);
   addEventListener('pagehide', leaving);
   onBegun(begun);
   let failure = null;
@@ -445,7 +450,16 @@ async function recordToCloudFile(destination, microphone, { acl = null, progress
       for (let attempt = 0; ; attempt++) {
         if (failure || full) return;
         try {
-          await pwrite(fd, at, bytes, rust.sha384(bytes), begun.fd_epoch);
+          await pwrite(
+            remoteFd,
+            at,
+            bytes,
+            rust.sha384(bytes),
+            remoteFdEpoch,
+            begun.sysroot_id && begun.claim_generation
+              ? { sysrootId: begun.sysroot_id, claimGeneration: begun.claim_generation }
+              : null,
+          );
           sent += bytes.length;
           return;
         } catch (error) {
