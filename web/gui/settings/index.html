@@ -23,6 +23,14 @@
         </svg>
         <span>Cloud IAM</span>
       </button>
+      <button type="button" role="tab" id="settings-tab-catalog" aria-controls="settings-pane-catalog" data-section="catalog" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l8 4.5-8 4.5-8-4.5L12 3Z"/>
+          <path d="M4 12l8 4.5 8-4.5"/>
+          <path d="M4 16.5L12 21l8-4.5"/>
+        </svg>
+        <span>Image Catalog</span>
+      </button>
       <button type="button" role="tab" id="settings-tab-system" aria-controls="settings-pane-system" data-section="system" aria-selected="false" tabindex="-1">
         <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="8.5" r="3.6"/>
@@ -230,22 +238,34 @@
               <select id="cloud-sr-new-backing" name="sr_backing">
                 <option value="cowfs" selected>os-cowfs Volume (ZK Encrypted · RWO/ROX, empty)</option>
                 <option value="cloudfs">cloudfs Filestore / NFS (Non-ZK Server-Mediated · RWX)</option>
-                <option value="oci" disabled>Image-backed (coming in Phase 3 after dual-signature verification)</option>
+                <option value="oci">Image-backed DDI (os-cowfs · Dual-Sig Verified)</option>
               </select>
             </label>
           </div>
           <div class="iam-warn-banner" data-sr-cloudfs-warn hidden>
             <strong>Non-ZK server-mediated concurrent RWX:</strong> <code>cloudfs</code> Filestore / NFS claims are server-mediated (not zero-knowledge encrypted) and bound to a monotonic claim generation (<code>gen #N</code>).
           </div>
-          <p class="card-sub" style="margin:0;">Empty <code>os-cowfs</code> volumes are ZK-encrypted (use <strong>Clone / Fork</strong> on an existing volume to clone from a snapshot). Image-backed (coming in Phase 3 after dual-signature verification).</p>
+          <p class="card-sub" style="margin:0;">Empty <code>os-cowfs</code> volumes are ZK-encrypted (use <strong>Clone / Fork</strong> to clone from a snapshot). Image-backed DDIs require a v4 dual-signed (<code>ML-DSA-87 + SLH-DSA-SHA2-256s</code>) catalog entry verified against independent pins or cold-root delegation.</p>
           <label class="check-row" for="cloud-sr-new-bootable">
             <input type="checkbox" id="cloud-sr-new-bootable" name="sr_bootable" data-sr-new-bootable>
-            <span>Initialize as bootable OS (<code>os-strap</code> + immutable <code>/usr</code> DDI; unchecked = plain Data Volume)</span>
+            <span>Initialize as bootable OS (<code>os-strap</code> for writable claims, or mark verified <code>rootfs</code> DDI bootable; unchecked = Data Volume)</span>
           </label>
-          <label class="field-stack" for="cloud-sr-new-image" data-sr-image-wrap hidden>
-            <span>Image reference (disabled until Phase 3)</span>
-            <input id="cloud-sr-new-image" name="sr_image_ref" placeholder="Image-backed (coming in Phase 3 after dual-signature verification)" maxlength="256" autocomplete="off" disabled>
-          </label>
+          <div class="field-stack" data-sr-image-wrap hidden>
+            <label class="field-stack" for="cloud-sr-new-catalog">
+              <span>Verified catalog DDI (<code>catalog_id</code>)</span>
+              <select id="cloud-sr-new-catalog" name="sr_catalog_id" data-sr-catalog-select>
+                <option value="">Select a verified dual-signed DDI or enter manually below…</option>
+              </select>
+            </label>
+            <label class="field-stack" for="cloud-sr-new-catalog-manual">
+              <span>Catalog ID (<code>ddi:&lt;org|official_public&gt;:&lt;slug&gt;:&lt;version&gt;</code>)</span>
+              <input id="cloud-sr-new-catalog-manual" name="sr_catalog_manual" placeholder="ddi:official_public:os-base:3.0.0" maxlength="256" autocomplete="off" data-sr-catalog-manual>
+            </label>
+            <label class="field-stack" for="cloud-sr-new-image">
+              <span>OCI image reference (optional if <code>catalog_id</code> is set)</span>
+              <input id="cloud-sr-new-image" name="sr_image_ref" placeholder="oci://registry.local/org/app:1.0.0" maxlength="256" autocomplete="off">
+            </label>
+          </div>
           <div class="card-actions">
             <button type="button" class="btn-primary" data-sr-create-btn>Create Claim</button>
             <button type="button" class="btn-secondary" data-sr-cancel-create>Cancel</button>
@@ -970,6 +990,180 @@
       </div>
     </section>
 
+    <section role="tabpanel" id="settings-pane-catalog" aria-labelledby="settings-tab-catalog" data-view="catalog" hidden>
+      <div class="pane-head">
+        <div>
+          <h1>Image &amp; DDI Catalog</h1>
+          <p class="card-sub">v4 dual-signed (<code>ML-DSA-87</code> + <code>SLH-DSA-SHA2-256s</code>) Discoverable Disk Images verified independently client-side via <code>pqc_verify_bg.wasm</code>.</p>
+        </div>
+        <div class="pane-head-actions">
+          <button type="button" class="btn-primary" data-catalog-toggle-publish hidden>Import &amp; Publish DDI</button>
+          <button type="button" class="btn-secondary" data-catalog-refresh>Refresh &amp; Verify</button>
+        </div>
+      </div>
+
+      <div class="catalog-policy-note" role="note" data-catalog-policy-note>
+        Only Official (<code>root</code> with cold-root delegation) and Private / Org ZK-encrypted DDIs are allowed; 3rd-party public community images are disabled.
+      </div>
+
+      <article class="card" data-catalog-signedout>
+        <h2>Sign in to Cloud to browse the DDI Catalog</h2>
+        <p class="card-sub">Connect your Cloud account in <strong>Accounts &amp; Cloud</strong> to browse, independently verify, claim, pull, or dual-sign publish v4 DDIs.</p>
+        <div class="card-actions">
+          <button type="button" class="btn-primary" data-action="go-accounts">Go to Accounts &amp; Cloud</button>
+        </div>
+      </article>
+
+      <div data-catalog-signedin hidden>
+        <article class="card catalog-publish-card" data-catalog-publish-drawer hidden>
+          <header class="card-head">
+            <div>
+              <h2>Import <code>.tar</code> / <code>.tar.gz</code> &amp; Dual-Sign Publish (v4)</h2>
+              <p class="card-sub">Preserves ELF binaries &amp; arbitrary files; enforces archive safety &amp; quotas only. Dual-signs strictly inside the isolated vault Worker (<code>vault_sign_publisher_dual</code>).</p>
+            </div>
+            <button type="button" class="btn-secondary" data-catalog-close-publish>Close</button>
+          </header>
+
+          <form class="catalog-publish-form" data-catalog-publish-form>
+            <div class="catalog-upload-box">
+              <label class="field-stack" for="catalog-tar-file">
+                <span>Source archive (optional <code>.tar</code> / <code>.tar.gz</code> / <code>.tgz</code> — or enter snapshot SHA-384 below)</span>
+                <input id="catalog-tar-file" type="file" accept=".tar,.tar.gz,.tgz,application/x-tar,application/gzip" data-catalog-tar-input>
+              </label>
+              <div class="catalog-tar-status card-sub" data-catalog-tar-status role="status">No archive selected. Preserves ELF binaries &amp; arbitrary files; enforces archive safety (no <code>..</code> traversal, NUL bytes, or truncated headers) &amp; quotas only.</div>
+            </div>
+
+            <div class="iam-form-grid-3">
+              <label class="field-stack" for="catalog-pub-scope">
+                <span>Scope</span>
+                <select id="catalog-pub-scope" data-catalog-pub-scope>
+                  <option value="private">Private (My Workspace · ZK Encrypted)</option>
+                  <option value="org">Organization (ZK Encrypted)</option>
+                  <option value="official_public" data-catalog-opt-official hidden>Official Public (root + Cold-Root Delegation)</option>
+                </select>
+              </label>
+              <label class="field-stack" for="catalog-pub-kind">
+                <span>DDI kind</span>
+                <select id="catalog-pub-kind" data-catalog-pub-kind>
+                  <option value="rootfs">rootfs</option>
+                  <option value="boot">boot</option>
+                  <option value="sysext">sysext</option>
+                  <option value="confext">confext</option>
+                  <option value="home">home</option>
+                </select>
+              </label>
+              <label class="field-stack" for="catalog-pub-org">
+                <span>Signing workspace / org</span>
+                <select id="catalog-pub-org" data-catalog-pub-org></select>
+              </label>
+            </div>
+
+            <div class="iam-form-grid-3">
+              <label class="field-stack" for="catalog-pub-slug">
+                <span>DDI slug</span>
+                <input id="catalog-pub-slug" data-catalog-pub-slug placeholder="my-rootfs" maxlength="64" autocomplete="off" required>
+              </label>
+              <label class="field-stack" for="catalog-pub-version">
+                <span>Version</span>
+                <input id="catalog-pub-version" data-catalog-pub-version placeholder="1.0.0" maxlength="128" autocomplete="off" required>
+              </label>
+              <label class="field-stack" for="catalog-pub-key">
+                <span>Wrapped publisher key ID</span>
+                <select id="catalog-pub-key" data-catalog-pub-key>
+                  <option value="">Loading publisher keys…</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field-stack" for="catalog-pub-digest">
+              <span>Root digest SHA-384 (96 lowercase hex chars)</span>
+              <input id="catalog-pub-digest" data-catalog-pub-digest placeholder="96-character lowercase SHA-384 hex (auto-filled from .tar/.tar.gz or snapshot)" maxlength="96" autocomplete="off" required>
+            </label>
+
+            <div class="iam-form-grid-3">
+              <label class="field-stack" for="catalog-pub-tenant">
+                <span>Tenant (optional, paired with volume)</span>
+                <input id="catalog-pub-tenant" data-catalog-pub-tenant placeholder="org-acme" maxlength="64" autocomplete="off">
+              </label>
+              <label class="field-stack" for="catalog-pub-vol">
+                <span>Volume ID (optional, paired with tenant)</span>
+                <input id="catalog-pub-vol" data-catalog-pub-vol placeholder="vol-..." maxlength="128" autocomplete="off">
+              </label>
+              <label class="field-stack" for="catalog-pub-oci">
+                <span>OCI ref (optional)</span>
+                <input id="catalog-pub-oci" data-catalog-pub-oci placeholder="oci://registry.local/acme/my-rootfs:1.0.0" maxlength="256" autocomplete="off">
+              </label>
+            </div>
+
+            <div class="iam-form-grid-3">
+              <label class="field-stack" for="catalog-pub-delegation" data-catalog-pub-delegation-wrap hidden>
+                <span>Cold-root delegation ID (official_public)</span>
+                <input id="catalog-pub-delegation" data-catalog-pub-delegation placeholder="del-root-2026" maxlength="128" autocomplete="off">
+              </label>
+              <label class="field-stack" for="catalog-pub-arch">
+                <span>Architecture (optional)</span>
+                <input id="catalog-pub-arch" data-catalog-pub-arch value="wasm32" maxlength="64" autocomplete="off">
+              </label>
+              <label class="field-stack" for="catalog-pub-desc">
+                <span>Description (optional)</span>
+                <input id="catalog-pub-desc" data-catalog-pub-desc placeholder="Signed OS DDI artifact" maxlength="512" autocomplete="off">
+              </label>
+            </div>
+
+            <div class="card-sub" data-catalog-pub-vault-note hidden></div>
+            <div class="card-actions">
+              <button type="button" class="btn-primary" data-catalog-pub-submit>Dual-Sign &amp; Publish v4 DDI</button>
+              <button type="button" class="btn-secondary" data-catalog-pub-reset>Reset</button>
+            </div>
+          </form>
+        </article>
+
+        <article class="card">
+          <header class="card-head">
+            <div>
+              <h2>Catalog Filter &amp; Trust Summary</h2>
+              <p class="card-sub" data-catalog-trust-summary>Signatures are checked independently against <code>/api/cloud/trust/publisher-pins</code> (Private / Org) or pinned <code>OS_IMAGE_TRUST_SHA384</code> + <code>ColdRootDelegationV4</code> (Official) — never trusting raw metadata keys.</p>
+            </div>
+            <span class="badge" data-catalog-count-badge>0 DDIs</span>
+          </header>
+
+          <div class="catalog-filter-group">
+            <span class="iam-quick-label">Scope</span>
+            <div class="iam-pills" role="group" aria-label="Catalog scope filter">
+              <button type="button" class="iam-pill active" data-catalog-scope="">All</button>
+              <button type="button" class="iam-pill" data-catalog-scope="official_public">Official</button>
+              <button type="button" class="iam-pill" data-catalog-scope="private">My Workspace</button>
+              <button type="button" class="iam-pill" data-catalog-scope="org">My Orgs</button>
+            </div>
+          </div>
+
+          <div class="catalog-filter-group">
+            <span class="iam-quick-label">Kind</span>
+            <div class="iam-pills" role="group" aria-label="DDI kind filter">
+              <button type="button" class="iam-pill active" data-catalog-kind="">All</button>
+              <button type="button" class="iam-pill" data-catalog-kind="rootfs">rootfs</button>
+              <button type="button" class="iam-pill" data-catalog-kind="boot">boot</button>
+              <button type="button" class="iam-pill" data-catalog-kind="sysext">sysext</button>
+              <button type="button" class="iam-pill" data-catalog-kind="confext">confext</button>
+              <button type="button" class="iam-pill" data-catalog-kind="home">home</button>
+            </div>
+          </div>
+
+          <div class="iam-inline-form catalog-filter-bar">
+            <select data-catalog-org-filter aria-label="Filter by organization">
+              <option value="">All accessible organizations</option>
+            </select>
+            <label class="check-row" for="catalog-include-revoked">
+              <input type="checkbox" id="catalog-include-revoked" data-catalog-include-revoked>
+              <span>Show revoked</span>
+            </label>
+          </div>
+
+          <div class="iam-list catalog-list" data-catalog-list></div>
+        </article>
+      </div>
+    </section>
+
     <section role="tabpanel" id="settings-pane-system" aria-labelledby="settings-tab-system" data-view="system" hidden>
       <div class="pane-head">
         <div>
@@ -1013,7 +1207,37 @@
             <option value="menu-force">menu-force (always show menu)</option>
           </select>
           <button type="button" class="btn-secondary" data-boot-timeout-apply>Save Timeout</button>
+          <button type="button" class="btn-secondary" data-boot-toggle-add>Add Boot Entry…</button>
         </div>
+
+        <form class="catalog-inline-drawer" data-boot-add-form hidden>
+          <div class="iam-form-grid-3">
+            <label class="field-stack" for="boot-add-id">
+              <span>Entry filename (<code>*.conf</code>)</span>
+              <input id="boot-add-id" data-boot-add-id placeholder="os-custom.conf" maxlength="128" autocomplete="off">
+            </label>
+            <label class="field-stack" for="boot-add-title">
+              <span>Title</span>
+              <input id="boot-add-title" data-boot-add-title placeholder="Custom Verified OS" maxlength="128" autocomplete="off">
+            </label>
+            <label class="field-stack" for="boot-add-version">
+              <span>Version</span>
+              <input id="boot-add-version" data-boot-add-version value="3.0.0-os" maxlength="128" autocomplete="off">
+            </label>
+          </div>
+          <label class="field-stack" for="boot-add-options">
+            <span>Kernel options (must include <code>root=...</code>)</span>
+            <input id="boot-add-options" data-boot-add-options placeholder="root=oci:sr:acme:prod:app ro init=/usr/bin/init" maxlength="1024" autocomplete="off">
+          </label>
+          <label class="check-row" for="boot-add-default">
+            <input type="checkbox" id="boot-add-default" data-boot-add-default>
+            <span>Set as default entry in <code>/boot/loader/loader.conf</code></span>
+          </label>
+          <div class="card-actions">
+            <button type="button" class="btn-primary" data-boot-add-submit>Write BLS Entry</button>
+            <button type="button" class="btn-secondary" data-boot-add-cancel>Cancel</button>
+          </div>
+        </form>
 
         <div class="iam-list" data-boot-entries-list></div>
       </article>

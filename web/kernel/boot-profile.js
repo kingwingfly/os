@@ -38,6 +38,28 @@ export function defaultBootProfile() {
 }
 
 /**
+ * Extract a newly provisioned `cow_fs` root transition (`{ volumeUuid, writerMode }`) returned
+ * by Stage 1 when `previousProfile` had no persisted `cow_fs.volume_uuid` — including when a
+ * locked writable `UUID=auto` UKI converts an `ephemeral`, `snapshot`, or `cloud_opt_in` profile
+ * into `cow_fs` (Phase 3 R4-H19). Returns `null` on failure/recovery stages or unchanged roots.
+ */
+export function provisionedCowfsTransition(previousProfile, bootStatus) {
+  if (!bootStatus || typeof bootStatus !== 'object') return null;
+  if (bootStatus.stage === 'stage1_recovery' || bootStatus.stage === 'stage0_menu') return null;
+  if (previousProfile?.root?.cow_fs?.volume_uuid) return null;
+  const returned = bootStatus.boot_profile?.root?.cow_fs;
+  if (!returned || typeof returned !== 'object') return null;
+  const volumeUuid = typeof returned.volume_uuid === 'string' && returned.volume_uuid.trim()
+    ? returned.volume_uuid
+    : null;
+  if (!volumeUuid || volumeUuid.includes('\0') || volumeUuid.includes('/')) return null;
+  const writerMode = VALID_WRITER_MODES.has(returned.writer_mode)
+    ? returned.writer_mode
+    : 'fork_on_busy';
+  return { volumeUuid, writerMode };
+}
+
+/**
  * Validate and normalize a BootProfile matching `crates/client-kernel/src/boot_stage.rs`.
  */
 export function validateBootProfile(input) {
@@ -248,9 +270,13 @@ export function createBootProfileStore(options = {}) {
    * Returns `{ won: true, volumeUuid: candidateUuid, profile }` if this caller installed the
    * profile UUID, or `{ won: false, volumeUuid: existingUuid, profile }` if another tab won first.
    */
-  async function claimVolumeUuid(candidateUuid, { locked = false } = {}) {
+  async function claimVolumeUuid(candidateUuid, { locked = false, writerMode } = {}) {
     if (typeof candidateUuid !== 'string' || !candidateUuid.trim() || candidateUuid.includes('\0') || candidateUuid.includes('/')) {
       throw new Error('Invalid candidate volume_uuid.');
+    }
+    const hasWriterMode = writerMode !== undefined && writerMode !== null;
+    if (hasWriterMode && !VALID_WRITER_MODES.has(writerMode)) {
+      throw new Error(`Invalid cow_fs writer_mode: ${writerMode}`);
     }
     const runCas = async () => {
       const db = await openProfileDb(idbFactory, dbName);
@@ -274,9 +300,17 @@ export function createBootProfileStore(options = {}) {
               }
               const next = structuredClone(current);
               if (!next.root || typeof next.root !== 'object' || !next.root.cow_fs) {
-                next.root = { cow_fs: { volume_uuid: candidateUuid, writer_mode: 'fork_on_busy' } };
+                next.root = {
+                  cow_fs: {
+                    volume_uuid: candidateUuid,
+                    writer_mode: hasWriterMode ? writerMode : 'fork_on_busy',
+                  },
+                };
               } else {
                 next.root.cow_fs.volume_uuid = candidateUuid;
+                if (hasWriterMode) {
+                  next.root.cow_fs.writer_mode = writerMode;
+                }
               }
               resolvedProfile = validateBootProfile(next);
               resolvedUuid = candidateUuid;

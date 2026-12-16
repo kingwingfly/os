@@ -56,6 +56,7 @@ const desktopBridge = installDesktopCompatBridge({
   onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
   onGeneratePublisherKey: (action, ctx) => handleGeneratePublisherKey(action, ctx),
   onRewrapPublisherKey: (action, ctx) => handleRewrapPublisherKey(action, ctx),
+  onPublishCatalogDdi: (action, ctx) => handlePublishCatalogDdi(action, ctx),
   onApproveDekRequest: (action, ctx) => handleApproveDekRequest(action, ctx),
   onRotateVolumeDek: (action, ctx) => handleRotateVolumeDek(action, ctx),
   onVaultAction: action => handleVaultAction(action),
@@ -687,6 +688,47 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
     notice: rpcRes?.replaced_pubkeys
       ? `Rotated publisher key "${label}" to fresh dual keys (v${ver}) for ${count} owner(s).`
       : `Re-wrapped publisher key "${label}" to v${ver} for ${count} owner(s).`,
+  };
+}
+
+async function handlePublishCatalogDdi(action, ctx = {}) {
+  const startPurgeEpoch = saKeyPurgeEpoch;
+  if (ctx.sessionStale?.() || saKeyPurgeEpoch !== startPurgeEpoch) {
+    throw Object.assign(new Error('Session or vault lock state changed before dual-signing catalog DDI.'), { errno: 'ECANCELED' });
+  }
+  const orgSlug = String(action?.org_slug || '').trim();
+  const publisherKeyId = String(action?.publisher_key_id || '').trim();
+  const scope = String(action?.scope || '').trim();
+  const kind = String(action?.kind || '').trim();
+  const slug = String(action?.slug || '').trim();
+  const version = String(action?.version || '').trim();
+  const rootDigestSha384 = String(action?.root_digest_sha384 || '').trim().toLowerCase();
+  if (!orgSlug || !publisherKeyId || !scope || !kind || !slug || !version || !rootDigestSha384) {
+    throw Object.assign(new Error('Missing required catalog DDI publish fields.'), { errno: 'EINVAL' });
+  }
+  // Dual-sign canonical CatalogDdiManifestV4 and POST /api/cloud/catalog strictly inside the
+  // isolated vault Worker using the single-use bound `portalVaultGrants` token (never exposing
+  // private keys, seeds, or wrapped publisher key envelopes to page JS).
+  const rpcRes = await portalVaultReq('vault_sign_publisher_dual', {
+    orgSlug,
+    publisherKeyId,
+    scope,
+    kind,
+    slug,
+    version,
+    rootDigestSha384,
+    ...(action.tenant ? { tenant: String(action.tenant).trim() } : {}),
+    ...(action.volume_id ? { volumeId: String(action.volume_id).trim() } : {}),
+    ...(action.oci_ref ? { ociRef: String(action.oci_ref).trim() } : {}),
+    ...(action.delegation_id ? { delegationId: String(action.delegation_id).trim() } : {}),
+    ...(action.description ? { description: String(action.description).trim() } : {}),
+    ...(action.architecture ? { architecture: String(action.architecture).trim() } : {}),
+    ...(typeof action.size_bytes === 'number' ? { sizeBytes: action.size_bytes } : {}),
+  }, ctx);
+  const itemId = rpcRes?.item?.id || `ddi:${scope === 'official_public' ? 'official_public' : orgSlug}:${slug}:${version}`;
+  return {
+    item: rpcRes?.item ?? null,
+    notice: `Published dual-signed v4 DDI "${itemId}" (${kind} · ${scope}).`,
   };
 }
 
@@ -1619,6 +1661,7 @@ window.os = {
   pqcSignSaJwt,
   vaultGeneratePublisherKey: args => kernelPort().request('vault_generate_publisher_key', args),
   vaultRewrapPublisherKey: args => kernelPort().request('vault_rewrap_publisher_key', args),
+  vaultSignPublisherDual: args => kernelPort().request('vault_sign_publisher_dual', args),
   vaultApproveDekRequest: args => kernelPort().request('vault_approve_dek_request', args),
   vaultRotateVolumeDek: args => kernelPort().request('vault_rotate_volume_dek', args),
   restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),

@@ -259,42 +259,90 @@ fn wait_for_user_services(page: &Page<'_>) -> Result<u64> {
 }
 
 fn focus_surface(page: &Page<'_>, app_id: &str) -> Result<()> {
-    let focused = page
-        .evaluate(&format!(
-            r#"document.querySelector('.surface[data-app-id=' + {} + ']')?.dataset.focused === 'true'"#,
-            json!(app_id)
-        ))?
-        .as_bool()
-        .unwrap_or(false);
-    if !focused {
-        let label = match app_id {
-            "terminal" => "Terminal",
-            "files" => "Files",
-            "mounts" => "Mounts",
-            other => other,
-        };
-        let dock_sel = format!(r#"nav.dock button.dock-item[aria-label="{label}"]"#);
-        let in_dock = page
-            .evaluate(&format!("Boolean(document.querySelector({}))", json!(dock_sel)))?
-            .as_bool()
-            .unwrap_or(false);
-        if in_dock {
-            page.click_selector(&dock_sel)?;
-        } else {
-            page.click_selector(&format!(
-                r#".surface[data-app-id="{app_id}"] > .titlebar .title"#
-            ))?;
+    let label = match app_id {
+        "terminal" => "Terminal",
+        "files" => "Files",
+        "mounts" => "Mounts",
+        other => other,
+    };
+    let dock_sel = format!(r#"nav.dock button.dock-item[aria-label="{label}"]"#);
+    let title_sel = format!(r#".surface[data-app-id="{app_id}"] > .titlebar .title"#);
+    let state_js = format!(
+        r#"(() => {{
+            const s = document.querySelector('.surface[data-app-id=' + {app} + ']');
+            const d = document.querySelector({dock});
+            const t = document.querySelector({title});
+            let titleTopmost = false;
+            if (s && !s.hidden && t) {{
+                const r = t.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {{
+                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    titleTopmost = Boolean(hit && s.contains(hit));
+                }}
+            }}
+            const active = document.querySelector('.surface[data-focused="true"]')?.dataset.appId ?? null;
+            return {{
+                exists: Boolean(s),
+                focused: s?.dataset.focused === 'true',
+                hidden: Boolean(s?.hidden),
+                dockExists: Boolean(d),
+                dockPressed: d?.getAttribute('aria-pressed') ?? null,
+                titleTopmost,
+                activeApp: active,
+            }};
+        }})()"#,
+        app = json!(app_id),
+        dock = json!(dock_sel),
+        title = json!(title_sel),
+    );
+    let focused_pred = format!(
+        r#"(() => {{
+            const s = document.querySelector('.surface[data-app-id=' + {app} + ']');
+            return Boolean(s && !s.hidden && s.dataset.focused === 'true');
+        }})()"#,
+        app = json!(app_id),
+    );
+    let started = Instant::now();
+    let mut attempt = 0u32;
+    while started.elapsed() < READY {
+        let st = page.evaluate(&state_js)?;
+        if st["focused"].as_bool() == Some(true) && st["hidden"].as_bool() == Some(false) {
+            return Ok(());
         }
-        page.wait_for(
-            READY,
-            POLL,
-            &format!(
-                r#"document.querySelector('.surface[data-app-id=' + {} + ']')?.dataset.focused === 'true'"#,
-                json!(app_id)
-            ),
-        )?;
+        let hidden = st["hidden"].as_bool() == Some(true);
+        let dock_exists = st["dockExists"].as_bool() == Some(true);
+        let dock_pressed = st["dockPressed"].as_str() == Some("true");
+        let title_topmost = st["titleTopmost"].as_bool() == Some(true);
+        if hidden {
+            // Minimized window: clicking the dock button dispatches `ShellAction::Restore`.
+            if dock_exists {
+                let _ = page.click_selector(&dock_sel);
+            }
+        } else if title_topmost {
+            // Unobstructed titlebar click focuses idempotently without toggling minimize.
+            let _ = page.click_selector(&title_sel);
+        } else if attempt.is_multiple_of(2) {
+            // Idempotent `focus_request` avoids the `ToggleApp` race where clicking the dock
+            // button immediately after `window.os.localMounts()` sends `Focus` causes
+            // `desktop_shell` (`win.focused == true`) to minimize the window (`#1179`).
+            let _ = page.evaluate(&format!("window.osDesktop?.focusApp?.({})", json!(app_id)));
+        } else if dock_exists && !dock_pressed {
+            let _ = page.click_selector(&dock_sel);
+        } else {
+            let _ = page.evaluate(&format!("window.osDesktop?.focusApp?.({})", json!(app_id)));
+        }
+        attempt = attempt.wrapping_add(1);
+        let step_wait = Duration::from_secs(2).min(READY.saturating_sub(started.elapsed()));
+        if !step_wait.is_zero() && page.wait_for(step_wait, POLL, &focused_pred).is_ok() {
+            return Ok(());
+        }
     }
-    Ok(())
+    let final_state = page
+        .evaluate(&state_js)
+        .unwrap_or_else(|e| json!({ "evalError": e.to_string() }));
+    Err(CdpError::Timeout(format!(
+        "focus_surface({app_id:?}) timed out after {READY:?}; state={final_state}"
+    )))
 }
 
 fn run_terminal_focused(page: &Page<'_>, command: &str, wait: bool) -> Result<()> {
@@ -395,6 +443,13 @@ fn dismiss_mounts_toast(frame: &OpaqueFrame<'_>) -> Result<()> {
 fn open_mounts_pane<'p>(page: &'p Page<'_>, pane: &str) -> Result<OpaqueFrame<'p>> {
     page.evaluate_async(&format!("window.os.localMounts({})", json!(pane)))?;
     let frame = mounts_frame(page)?;
+    // `window.os.localMounts()` already sends async `ShellAction::Focus` + `focus_request`;
+    // wait briefly for the compositor chrome update before invoking `focus_surface` (`#1179`).
+    let _ = page.wait_for(
+        Duration::from_secs(2),
+        POLL,
+        r#"(() => { const s = document.querySelector('.surface[data-app-id="mounts"]'); return Boolean(s && !s.hidden && s.dataset.focused === 'true'); })()"#,
+    );
     focus_surface(page, "mounts")?;
     dismiss_mounts_toast(&frame)?;
     match pane {

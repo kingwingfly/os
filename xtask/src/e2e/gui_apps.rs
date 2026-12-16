@@ -2807,34 +2807,58 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
             &format!(
                 r#"(() => {{
                     if (window.innerWidth !== {width} || window.innerHeight !== 900) return false;
-                    const r = document.querySelector('button[aria-label="Applications"]')?.getBoundingClientRect();
-                    return Boolean(r && r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= {width} && r.bottom <= 900);
+                    if (document.querySelector('.dock-autohide-active')) return false;
+                    const btn = document.querySelector('button[aria-label="Applications"]');
+                    const r = btn?.getBoundingClientRect();
+                    if (!r || r.width <= 0 || r.height <= 0 || r.left < 0 || r.right > {width} || r.bottom > 900) return false;
+                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    return Boolean(hit && btn.contains(hit));
                 }})()"#
             ),
         )?;
-        page.click_selector(r#"button[aria-label="Applications"]"#)?;
-        if let Err(err) = wait_visible(page, r#"[role="menu"][aria-label="Applications"]"#) {
-            let diag = page
-                .evaluate(
-                    r#"(() => {
-                        const btn = document.querySelector('button[aria-label="Applications"]');
-                        const r = btn?.getBoundingClientRect();
-                        const hit = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
-                        return {
-                            innerWidth,
-                            innerHeight,
-                            autohide: Boolean(document.querySelector('.dock-autohide-active')),
-                            expanded: btn?.getAttribute('aria-expanded'),
-                            rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null,
-                            hitTag: hit?.tagName || null,
-                            hitClass: hit?.className || null,
-                            hitAria: hit?.getAttribute?.('aria-label') || null,
-                            menuCount: document.querySelectorAll('[role="menu"][aria-label="Applications"]').length,
-                        };
-                    })()"#,
+        // Let two animation frames settle after viewport resize so dock reflow / icon layout
+        // finishes before dispatching the launcher click (`#1128` width=390 flake).
+        let _ = page.evaluate_async(
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        )?;
+        let open_deadline = Instant::now() + READY;
+        loop {
+            page.click_selector(r#"button[aria-label="Applications"]"#)?;
+            if page
+                .wait_for(
+                    Duration::from_secs(2),
+                    POLL,
+                    r#"Boolean(document.querySelector('[role="menu"][aria-label="Applications"]')?.checkVisibility({checkVisibilityCSS:true, checkOpacity:true}))"#,
                 )
-                .unwrap_or(Value::Null);
-            return Err(fail(format!("width={width}: {err}; diag={diag}")));
+                .is_ok()
+            {
+                break;
+            }
+            if Instant::now() >= open_deadline {
+                let diag = page
+                    .evaluate(
+                        r#"(() => {
+                            const btn = document.querySelector('button[aria-label="Applications"]');
+                            const r = btn?.getBoundingClientRect();
+                            const hit = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+                            return {
+                                innerWidth,
+                                innerHeight,
+                                autohide: Boolean(document.querySelector('.dock-autohide-active')),
+                                expanded: btn?.getAttribute('aria-expanded'),
+                                rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null,
+                                hitTag: hit?.tagName || null,
+                                hitClass: hit?.className || null,
+                                hitAria: hit?.getAttribute?.('aria-label') || null,
+                                menuCount: document.querySelectorAll('[role="menu"][aria-label="Applications"]').length,
+                            };
+                        })()"#,
+                    )
+                    .unwrap_or(Value::Null);
+                return Err(fail(format!(
+                    "width={width}: timed out opening Applications menu after viewport resize; diag={diag}"
+                )));
+            }
         }
         page.move_mouse(0.0, 0.0)?;
         page.wait_for(

@@ -13,7 +13,7 @@
 
 use crate::fs::{AsyncMutex, CowFs, CowFsConfig, CowFsOpenMode};
 use crate::inode::ExtentDataValue;
-use crate::oci_client::{OciClient, OciTransport, verify_pqc_referrers};
+use crate::oci_client::{OciClient, OciTransport, verify_pqc_referrers_dual_at};
 use abi::Errno;
 use abi::contract::{Durability, WriterModel};
 use abi::fs::Timespec;
@@ -96,6 +96,10 @@ pub struct OciPushOptions {
     /// `PublicUnencrypted` volume head (set `strict_encryption_policy = false` only for explicit
     /// migration of legacy unannotated local volumes alongside `allow_public_unencrypted = true`).
     pub strict_encryption_policy: bool,
+    /// Optional mandatory 48-byte cowtree Merkle root head SHA-384 (`#134` R2-H10).
+    /// When set, `push_pinned_snapshot` fails closed (`Errno::ESTALE`) inside the GC lock if the
+    /// pinned `VolumeHead.root` differs before uploading any packs.
+    pub expected_root_digest: Option<Digest>,
 }
 
 impl Default for OciPushOptions {
@@ -106,6 +110,7 @@ impl Default for OciPushOptions {
             extra_annotations: BTreeMap::new(),
             allow_public_unencrypted: false,
             strict_encryption_policy: true,
+            expected_root_digest: None,
         }
     }
 }
@@ -580,6 +585,11 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
         return Err(Errno::EINVAL);
     }
     let root_digest = head.root;
+    if let Some(expected) = opts.expected_root_digest
+        && root_digest != expected
+    {
+        return Err(Errno::ESTALE);
+    }
     let raw_root = head_store.get_node(&root_digest).await?;
     let root_is_cowe = is_encrypted_envelope(&raw_root);
 
@@ -972,10 +982,14 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
             subject: None,
             annotations: Some(ann),
         };
+        use base64::Engine as _;
+        const MAX_INLINE_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
         let index_bytes = serde_json::to_vec(&index).map_err(|_| Errno::EIO)?;
         let (digest, _) = client
             .put_manifest(repo, reference, OCI_IMAGE_INDEX_MEDIA_TYPE, &index_bytes)
             .await?;
+        let manifest_bytes_b64 = (index_bytes.len() <= MAX_INLINE_MANIFEST_BYTES)
+            .then(|| base64::engine::general_purpose::STANDARD.encode(&index_bytes));
         Ok(CowfsOciPushResp {
             repo: repo.into(),
             reference: reference.into(),
@@ -984,12 +998,20 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
             shards: shard_count,
             packs_pushed,
             bytes_pushed,
+            volume: Some(volume.0.clone()),
+            root_sha384: Some(digest_to_hex(&root_digest)),
+            manifest_size: Some(index_bytes.len() as u64),
+            manifest_bytes_b64,
         })
     } else {
+        use base64::Engine as _;
+        const MAX_INLINE_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
         let raw = single_manifest_bytes.ok_or(Errno::EIO)?;
         let (digest, _) = client
             .put_manifest(repo, reference, OCI_IMAGE_MANIFEST_MEDIA_TYPE, &raw)
             .await?;
+        let manifest_bytes_b64 = (raw.len() <= MAX_INLINE_MANIFEST_BYTES)
+            .then(|| base64::engine::general_purpose::STANDARD.encode(&raw));
         Ok(CowfsOciPushResp {
             repo: repo.into(),
             reference: reference.into(),
@@ -998,6 +1020,10 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
             shards: 1,
             packs_pushed,
             bytes_pushed,
+            volume: Some(volume.0.clone()),
+            root_sha384: Some(digest_to_hex(&root_digest)),
+            manifest_size: Some(raw.len() as u64),
+            manifest_bytes_b64,
         })
     }
 }
@@ -1448,7 +1474,8 @@ async fn pull_cowfs_snapshot_to_remote_scoped<
         return Err(Errno::EPROTONOSUPPORT);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_pqc_referrers(client, repo, reference, t).await?;
+        let (digest, key_id, _slh_kid) =
+            verify_pqc_referrers_dual_at(client, repo, reference, t, Some(now.sec)).await?;
         (digest, Some(key_id))
     } else if allow_unsigned_dev {
         (reference.to_string(), None)
@@ -1553,7 +1580,8 @@ pub async fn pull_cowfs_snapshot_with_options<T: OciTransport, H: HeadStore, P: 
         return Err(Errno::EPROTONOSUPPORT);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_pqc_referrers(client, repo, reference, t).await?;
+        let (digest, key_id, _slh_kid) =
+            verify_pqc_referrers_dual_at(client, repo, reference, t, Some(now.sec)).await?;
         (digest, Some(key_id))
     } else if allow_unsigned_dev {
         (reference.to_string(), None)
@@ -2313,18 +2341,50 @@ pub async fn open_oci_snapshot_cowfs_with_options<T: OciTransport>(
     client: OciClient<T>,
     repo: &str,
     reference: &str,
-    mut config: CowFsConfig,
+    config: CowFsConfig,
     trust: Option<&os_image::Trust>,
     allow_unsigned_dev: bool,
     opts: OciPullOptions,
 ) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
+    open_oci_snapshot_cowfs_pinned(
+        client,
+        repo,
+        reference,
+        config,
+        trust,
+        allow_unsigned_dev,
+        opts,
+        None,
+    )
+    .await
+}
+
+/// Mount an OCI `cowfs` snapshot artifact lazily read-only with explicit Wave E [`OciPullOptions`]
+/// and an optional mandatory 48-byte cowtree Merkle root head pin (`expected_root_digest`, `#134`
+/// R2-B3 / R2-H5). Rejects all-zero or mismatched resolved/opened heads with `Errno::EACCES`.
+#[allow(clippy::too_many_arguments)]
+pub async fn open_oci_snapshot_cowfs_pinned<T: OciTransport>(
+    client: OciClient<T>,
+    repo: &str,
+    reference: &str,
+    mut config: CowFsConfig,
+    trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
+    opts: OciPullOptions,
+    expected_root_digest: Option<Digest>,
+) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
+    if expected_root_digest == Some(Digest::ZERO) {
+        return Err(Errno::EACCES);
+    }
     if config.crypto.is_none()
         && let Some(ctx) = opts.crypto
     {
         config.crypto = Some(ctx);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_pqc_referrers(&client, repo, reference, t).await?;
+        let now_sec = (config.clock)().sec;
+        let (digest, key_id, _slh_kid) =
+            verify_pqc_referrers_dual_at(&client, repo, reference, t, Some(now_sec)).await?;
         (digest, Some(key_id))
     } else if allow_unsigned_dev {
         (reference.to_string(), None)
@@ -2334,6 +2394,11 @@ pub async fn open_oci_snapshot_cowfs_with_options<T: OciTransport>(
     let resolved =
         resolve_snapshot_metadata(&client, repo, &pinned_ref, opts.allow_public_unencrypted)
             .await?;
+    if let Some(expected_root) = expected_root_digest
+        && resolved.root_digest != expected_root
+    {
+        return Err(Errno::EACCES);
+    }
     let snap_is_encrypted = resolved.encryption.is_encrypted();
     match config.crypto.as_ref() {
         Some(ctx) if ctx.is_encrypted() && !snap_is_encrypted => return Err(Errno::EACCES),
@@ -2368,14 +2433,21 @@ pub async fn open_oci_snapshot_cowfs_with_options<T: OciTransport>(
 
     config.capabilities.writer_model = WriterModel::Immutable;
     config.capabilities.durability = Durability::FencedCommit;
-    CowFs::open(
+    let fs = CowFs::open(
         head_store,
         pack_store,
         volume,
         CowFsOpenMode::ReadOnly,
         config,
     )
-    .await
+    .await?;
+    if let Some(expected_root) = expected_root_digest
+        && fs.current_head().root != expected_root
+    {
+        let _ = fs.close_clean().await;
+        return Err(Errno::EACCES);
+    }
+    Ok(fs)
 }
 
 #[cfg(test)]
@@ -4484,6 +4556,222 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err, Errno::EIO);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r2_b3_open_oci_snapshot_enforces_expected_root_digest_and_both_encryption_modes() {
+        vfs::now_or_never(async {
+            let now = Timespec { sec: 1_700_000_000, nsec: 0 };
+            let reg = Rc::new(InMemRegistry::default());
+            let client = OciClient::new("", reg.clone());
+
+            // 1. Official public plaintext snapshot: rejected when `allow_public_unencrypted == false`,
+            //    rejected when `expected_root_digest` mismatches, succeeds when both match!
+            let pub_hs = Rc::new(MemoryHeadStore::new());
+            let pub_ps = Rc::new(MemoryPackStore::new());
+            let pub_vol = VolumeId("vol-pub".into());
+            let pub_ctx = VolumeCryptoContext::public_unencrypted();
+            CowFs::format_volume_with_crypto(
+                &*pub_hs,
+                &*pub_ps,
+                pub_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&pub_ctx),
+            )
+            .await
+            .unwrap();
+            let pub_fs = CowFs::open(
+                pub_hs.clone(),
+                pub_ps.clone(),
+                pub_vol.clone(),
+                CowFsOpenMode::ReadWrite(crate::WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(pub_ctx.clone()),
+            )
+            .await
+            .unwrap();
+            let pub_root = pub_fs.current_head().root;
+            pub_fs.close_clean().await.unwrap();
+            let push_pub = push_cowfs_snapshot(
+                &*pub_hs,
+                &*pub_ps,
+                &pub_vol,
+                None,
+                &client,
+                "official/base",
+                "v1",
+                OciPushOptions {
+                    allow_public_unencrypted: true,
+                    ..OciPushOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(push_pub.volume.as_deref(), Some("vol-pub"));
+            assert_eq!(
+                push_pub.root_sha384.as_deref(),
+                Some(digest_to_hex(&pub_root).as_str())
+            );
+            assert!(push_pub.manifest_bytes_b64.is_some());
+
+            let wrong_root = cowtree::CasDigest([0x55; 48]);
+            assert_eq!(
+                open_oci_snapshot_cowfs_pinned(
+                    client.clone(),
+                    "official/base",
+                    &push_pub.manifest_digest,
+                    CowFsConfig::local_native(clock()),
+                    None,
+                    true,
+                    OciPullOptions {
+                        allow_public_unencrypted: false,
+                        ..OciPullOptions::default()
+                    },
+                    Some(pub_root),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+            assert_eq!(
+                open_oci_snapshot_cowfs_pinned(
+                    client.clone(),
+                    "official/base",
+                    &push_pub.manifest_digest,
+                    CowFsConfig::local_native(clock()),
+                    None,
+                    true,
+                    OciPullOptions {
+                        allow_public_unencrypted: true,
+                        crypto: Some(pub_ctx.clone()),
+                        ..OciPullOptions::default()
+                    },
+                    Some(wrong_root),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+            let opened_pub = open_oci_snapshot_cowfs_pinned(
+                client.clone(),
+                "official/base",
+                &push_pub.manifest_digest,
+                CowFsConfig::local_native(clock()),
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: true,
+                    crypto: Some(pub_ctx),
+                    ..OciPullOptions::default()
+                },
+                Some(pub_root),
+            )
+            .await
+            .unwrap();
+            assert_eq!(opened_pub.current_head().root, pub_root);
+            opened_pub.close_clean().await.unwrap();
+
+            // 2. Encrypted snapshot: rejected without crypto, rejected on wrong expected_root_digest,
+            //    succeeds when authorized Wave E crypto + matching expected_root_digest are supplied!
+            let enc_hs = Rc::new(MemoryHeadStore::new());
+            let enc_ps = Rc::new(MemoryPackStore::new());
+            let enc_vol = VolumeId("vol-enc".into());
+            let lin = generate_lineage_id().unwrap();
+            let dek = VolumeDek::from_bytes([0x77; 32]);
+            let mut kr = LineageKeyring::new();
+            kr.insert(lin, 1, dek).unwrap();
+            let enc_ctx = VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr)).unwrap();
+            CowFs::format_volume_with_crypto(
+                &*enc_hs,
+                &*enc_ps,
+                enc_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&enc_ctx),
+            )
+            .await
+            .unwrap();
+            let enc_fs = CowFs::open(
+                enc_hs.clone(),
+                enc_ps.clone(),
+                enc_vol.clone(),
+                CowFsOpenMode::ReadWrite(crate::WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(enc_ctx.clone()),
+            )
+            .await
+            .unwrap();
+            let enc_root = enc_fs.current_head().root;
+            enc_fs.close_clean().await.unwrap();
+            let push_enc = push_cowfs_snapshot(
+                &*enc_hs,
+                &*enc_ps,
+                &enc_vol,
+                None,
+                &client,
+                "acme/app",
+                "v1",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                open_oci_snapshot_cowfs_pinned(
+                    client.clone(),
+                    "acme/app",
+                    &push_enc.manifest_digest,
+                    CowFsConfig::local_native(clock()),
+                    None,
+                    true,
+                    OciPullOptions::default(),
+                    Some(enc_root),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+            assert_eq!(
+                open_oci_snapshot_cowfs_pinned(
+                    client.clone(),
+                    "acme/app",
+                    &push_enc.manifest_digest,
+                    CowFsConfig::local_native(clock()),
+                    None,
+                    true,
+                    OciPullOptions {
+                        crypto: Some(enc_ctx.clone()),
+                        ..OciPullOptions::default()
+                    },
+                    Some(wrong_root),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+            let opened_enc = open_oci_snapshot_cowfs_pinned(
+                client,
+                "acme/app",
+                &push_enc.manifest_digest,
+                CowFsConfig::local_native(clock()),
+                None,
+                true,
+                OciPullOptions {
+                    crypto: Some(enc_ctx),
+                    ..OciPullOptions::default()
+                },
+                Some(enc_root),
+            )
+            .await
+            .unwrap();
+            assert_eq!(opened_enc.current_head().root, enc_root);
+            opened_enc.close_clean().await.unwrap();
         })
         .unwrap();
     }

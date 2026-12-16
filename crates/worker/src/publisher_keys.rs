@@ -1234,6 +1234,50 @@ pub(crate) fn flag_org_wrapped_keys_rotation_required(db: &mut Db, org_id: &str)
     );
 }
 
+/// Authoritative stored dual-algorithm (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) publisher key record
+/// resolved strictly within its owning organization/workspace (`owner_id`).
+#[derive(Clone, Debug)]
+pub(crate) struct StoredPublisherKey {
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    pub slh_dsa_sha2_256s_pk_b64: String,
+    pub slh_kid_hex: String,
+    pub key_version: u32,
+    pub status: String,
+    pub rotation_required: bool,
+    pub revoked_at: Option<u64>,
+}
+
+/// Look up an organization/personal workspace's authoritative publisher key strictly scoped to
+/// `(owner_id, publisher_key_id)` (never globally by `id`).
+pub(crate) fn lookup_publisher_key(
+    db: &Db,
+    owner_id: &str,
+    publisher_key_id: &str,
+) -> Option<StoredPublisherKey> {
+    if !has_sqlite_table(db, "publisher_keys") {
+        return None;
+    }
+    db.rows::<PubKeyRow>(
+        "SELECT id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
+                slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, \
+                created_by, created_at, revoked_at \
+         FROM publisher_keys WHERE owner_id = ? AND id = ? LIMIT 1",
+        vec![text(owner_id), text(publisher_key_id)],
+    )
+    .pop()
+    .map(|r| StoredPublisherKey {
+        ml_dsa_87_pk_b64: r.ml_dsa_87_pk_b64,
+        dsa_kid_hex: r.dsa_kid_hex,
+        slh_dsa_sha2_256s_pk_b64: r.slh_dsa_sha2_256s_pk_b64,
+        slh_kid_hex: r.slh_kid_hex,
+        key_version: r.key_version,
+        status: r.status,
+        rotation_required: r.rotation_required != 0,
+        revoked_at: r.revoked_at,
+    })
+}
+
 fn hydrate_pub_key(
     db: &Db,
     row: PubKeyRow,

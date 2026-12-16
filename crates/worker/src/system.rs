@@ -29,6 +29,19 @@ fn invalid(e: impl std::fmt::Display) -> Error {
 fn io(e: impl std::fmt::Display) -> Error {
     Error::because(Errno::EIO, e.to_string())
 }
+fn current_unix_secs() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        worker::Date::now().as_millis() / 1000
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Clone, Default)]
 struct LoadedTrust {
@@ -252,24 +265,27 @@ impl Package {
             return Err(invalid("release digest mismatch"));
         }
         let release = Release::parse(self.release.bytes.as_bytes()).map_err(invalid)?;
+        let now = current_unix_secs();
         trust
-            .verify(
-                os_image::SIGNING_DOMAIN_RELEASE_V3,
+            .verify_dual_at(
+                os_image::SIGNING_DOMAIN_RELEASE_V4,
                 self.release.bytes.as_bytes(),
                 self.release.signature.as_bytes(),
+                now,
             )
             .map_err(invalid)?;
         trust.check_release_seq(&release).map_err(invalid)?;
         trust
-            .verify(
-                os_image::SIGNING_DOMAIN_KERNEL_V3,
+            .verify_dual_at(
+                os_image::SIGNING_DOMAIN_KERNEL_V4,
                 self.kernel.bytes.as_bytes(),
                 self.kernel.signature.as_bytes(),
+                now,
             )
             .map_err(invalid)?;
         let kernel_desc =
             abi::boot::parse_kernel_descriptor(self.kernel.bytes.as_bytes()).map_err(invalid)?;
-        if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+        if !kernel_desc.is_bootable_kernel() || kernel_desc.architecture != "wasm32" {
             return Err(invalid("kernel descriptor kind/architecture mismatch"));
         }
         release
@@ -280,10 +296,11 @@ impl Package {
             )
             .map_err(invalid)?;
         trust
-            .verify(
-                os_image::SIGNING_DOMAIN_KERNEL_V3,
+            .verify_dual_at(
+                os_image::SIGNING_DOMAIN_KERNEL_V4,
                 self.initramfs.bytes.as_bytes(),
                 self.initramfs.signature.as_bytes(),
+                now,
             )
             .map_err(invalid)?;
         let initramfs_desc =
@@ -305,10 +322,11 @@ impl Package {
                 return Err(invalid("image digest mismatch"));
             }
             trust
-                .verify(
-                    os_image::SIGNING_DOMAIN_IMAGE_V3,
+                .verify_dual_at(
+                    os_image::SIGNING_DOMAIN_IMAGE_V4,
                     signed.bytes.as_bytes(),
                     signed.signature.as_bytes(),
+                    now,
                 )
                 .map_err(invalid)?;
             images.push(Image::parse(signed.bytes.as_bytes()).map_err(invalid)?);
@@ -830,7 +848,7 @@ fn build_boot_entries_payload(
     };
     let mut payload = json!({
         "format": "os.boot",
-        "version": 3,
+        "version": os_image::RELEASE_VERSION,
         "default": default_id,
         "protocol": os_image::PROTOCOL,
         "schema": os_image::SCHEMA,
@@ -1204,13 +1222,15 @@ async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Respo
                 return Err(invalid("release digest mismatch"));
             }
             let release = Release::parse(release_text.as_bytes()).map_err(invalid)?;
+            let now = current_unix_secs();
             TRUST
                 .with(|t| {
                     let trust = &t.borrow().trust;
-                    trust.verify(
-                        os_image::SIGNING_DOMAIN_RELEASE_V3,
+                    trust.verify_dual_at(
+                        os_image::SIGNING_DOMAIN_RELEASE_V4,
                         release_text.as_bytes(),
                         release_sig.as_bytes(),
+                        now,
                     )?;
                     trust.check_release_seq(&release)
                 })
@@ -1219,7 +1239,7 @@ async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Respo
             let kernel_sig = metadata(env, &format!("/boot/releases/{id}/kernel.sig")).await?;
             let kernel_desc =
                 abi::boot::parse_kernel_descriptor(kernel_text.as_bytes()).map_err(invalid)?;
-            if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+            if !kernel_desc.is_bootable_kernel() || kernel_desc.architecture != "wasm32" {
                 return Err(invalid("kernel descriptor kind/architecture mismatch"));
             }
             release
@@ -1231,10 +1251,11 @@ async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Respo
                 .map_err(invalid)?;
             TRUST
                 .with(|t| {
-                    t.borrow().trust.verify(
-                        os_image::SIGNING_DOMAIN_KERNEL_V3,
+                    t.borrow().trust.verify_dual_at(
+                        os_image::SIGNING_DOMAIN_KERNEL_V4,
                         kernel_text.as_bytes(),
                         kernel_sig.as_bytes(),
+                        now,
                     )
                 })
                 .map_err(invalid)?;
@@ -1254,10 +1275,11 @@ async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Respo
                 .map_err(invalid)?;
             TRUST
                 .with(|t| {
-                    t.borrow().trust.verify(
-                        os_image::SIGNING_DOMAIN_KERNEL_V3,
+                    t.borrow().trust.verify_dual_at(
+                        os_image::SIGNING_DOMAIN_KERNEL_V4,
                         initramfs_text.as_bytes(),
                         initramfs_sig.as_bytes(),
+                        now,
                     )
                 })
                 .map_err(invalid)?;
@@ -1346,13 +1368,15 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
                 return Err(invalid("release digest mismatch"));
             }
             let release_parsed = Release::parse(release.as_bytes()).map_err(invalid)?;
+            let now = current_unix_secs();
             TRUST
                 .with(|t| {
                     let trust = &t.borrow().trust;
-                    trust.verify(
-                        os_image::SIGNING_DOMAIN_RELEASE_V3,
+                    trust.verify_dual_at(
+                        os_image::SIGNING_DOMAIN_RELEASE_V4,
                         release.as_bytes(),
                         signature.as_bytes(),
+                        now,
                     )?;
                     trust.check_release_seq(&release_parsed)
                 })
@@ -1365,10 +1389,11 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
             }
             TRUST
                 .with(|t| {
-                    t.borrow().trust.verify(
-                        os_image::SIGNING_DOMAIN_IMAGE_V3,
+                    t.borrow().trust.verify_dual_at(
+                        os_image::SIGNING_DOMAIN_IMAGE_V4,
                         image.as_bytes(),
                         signature.as_bytes(),
+                        now,
                     )
                 })
                 .map_err(invalid)?;
@@ -1462,18 +1487,8 @@ mod tests {
     fn verify_trust_bytes_against_pin_enforces_sha384_before_parse() {
         let seed = [0x11u8; 32];
         let pk = os_image::mldsa87_public_key_from_seed(&seed);
-        let trust = Trust {
-            format: "os.trust".into(),
-            version: os_image::TRUST_VERSION,
-            epoch: 1,
-            min_release_seq: 0,
-            root_mldsa_keys: BTreeMap::new(),
-            root_slh_keys: BTreeMap::new(),
-            release_keys: BTreeMap::from([
-                os_image::TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &pk).unwrap(),
-            ]),
-            revoked: std::collections::BTreeSet::new(),
-        };
+        let mut trust = Trust::default();
+        trust.add_release_key(&pk).unwrap();
         let raw = serde_json::to_vec(&trust).unwrap();
         let pin = os_image::sha384_hex(&raw);
 
@@ -1547,16 +1562,65 @@ mod tests {
         );
     }
 
-    fn make_signed_test_package(
-        seed: &[u8; 32],
-        release_seq: Option<u64>,
-    ) -> (String, Package, Release, Trust) {
-        let pk = os_image::mldsa87_public_key_from_seed(seed);
-        let mut trust = Trust::default();
-        trust.add_release_key(&pk).unwrap();
-        let sign_str = |domain: &str, bytes: &[u8]| -> String {
-            serde_json::to_string(&os_image::sign_mldsa87(domain, bytes, seed).unwrap()).unwrap()
+    fn test_dual_signer(tag: u8) -> (pqc_auth::publisher_key::PublisherKeyBundle, Trust) {
+        let bundle = pqc_auth::publisher_key::PublisherKeyBundle {
+            ml_dsa_87_seed: [tag; 32],
+            slh_dsa_sk_seed: [tag.wrapping_add(1); 32],
+            slh_dsa_sk_prf: [tag.wrapping_add(2); 32],
+            slh_dsa_pk_seed: [tag.wrapping_add(3); 32],
         };
+        let pks = bundle.public_keys();
+        let mut trust = Trust::default();
+        trust.add_release_key(&pks.ml_dsa_87_pk).unwrap();
+        trust.add_release_slh_key(&pks.slh_dsa_sha2_256s_pk).unwrap();
+        (bundle, trust)
+    }
+
+    fn sign_dual_json(
+        bundle: &pqc_auth::publisher_key::PublisherKeyBundle,
+        domain: &str,
+        bytes: &[u8],
+    ) -> String {
+        let pks = bundle.public_keys();
+        let (ml, slh) = pqc_auth::publisher_key::sign_dual_with_publisher_bundle_ctx(
+            bundle,
+            bytes,
+            domain.as_bytes(),
+        )
+        .unwrap();
+        serde_json::to_string(&os_image::DualSignatureV4 {
+            version: os_image::SIGNATURE_VERSION,
+            domain: domain.to_string(),
+            mldsa: os_image::Detached {
+                format: "os.signature".into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: os_image::ALG_ML_DSA_87.into(),
+                key: pks.dsa_kid_hex,
+                signature: os_image::b64url_encode(&ml),
+            },
+            slh: os_image::Detached {
+                format: "os.signature".into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: os_image::ALG_SLH_DSA_SHA2_256S.into(),
+                key: pks.slh_kid_hex,
+                signature: os_image::b64url_encode(&slh),
+            },
+        })
+        .unwrap()
+    }
+
+    fn make_signed_test_package(
+        tag: u8,
+        release_seq: Option<u64>,
+    ) -> (
+        String,
+        Package,
+        Release,
+        Trust,
+        pqc_auth::publisher_key::PublisherKeyBundle,
+    ) {
+        let (bundle, trust) = test_dual_signer(tag);
+        let sign_str = |domain: &str, bytes: &[u8]| -> String { sign_dual_json(&bundle, domain, bytes) };
         let mk_entry = |path: &str, mode: u16, node: os_image::Node| os_image::Entry {
             path: path.into(),
             uid: 0,
@@ -1592,7 +1656,7 @@ mod tests {
             };
             let raw = serde_json::to_string(&img).unwrap();
             let id = os_image::digest(raw.as_bytes());
-            let sig = sign_str(os_image::SIGNING_DOMAIN_IMAGE_V3, raw.as_bytes());
+            let sig = sign_str(os_image::SIGNING_DOMAIN_IMAGE_V4, raw.as_bytes());
             (
                 id,
                 Signed {
@@ -1660,12 +1724,12 @@ mod tests {
             &initramfs_id,
         );
         let kernel_json = serde_json::to_string(&kernel_desc).unwrap();
-        let kernel_sig = sign_str(os_image::SIGNING_DOMAIN_KERNEL_V3, kernel_json.as_bytes());
+        let kernel_sig = sign_str(os_image::SIGNING_DOMAIN_KERNEL_V4, kernel_json.as_bytes());
         let initramfs_desc =
             abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id);
         let initramfs_json = serde_json::to_string(&initramfs_desc).unwrap();
         let initramfs_sig = sign_str(
-            os_image::SIGNING_DOMAIN_KERNEL_V3,
+            os_image::SIGNING_DOMAIN_KERNEL_V4,
             initramfs_json.as_bytes(),
         );
 
@@ -1700,7 +1764,7 @@ mod tests {
         let release_json = serde_json::to_string(&release).unwrap();
         let release_id = os_image::digest(release_json.as_bytes());
         let release_sig = sign_str(
-            os_image::SIGNING_DOMAIN_RELEASE_V3,
+            os_image::SIGNING_DOMAIN_RELEASE_V4,
             release_json.as_bytes(),
         );
         let pkg = Package {
@@ -1718,15 +1782,25 @@ mod tests {
             },
             images: vec![boot_signed, initramfs_signed, root_tpl_signed, base_signed],
         };
-        (release_id, pkg, release, trust)
+        (release_id, pkg, release, trust, bundle)
     }
 
     #[test]
     fn package_verify_enforces_min_release_seq_and_kernel_binding() {
-        let seed = [0x33u8; 32];
-        let (id_seq1, pkg_seq1, release, mut trust) = make_signed_test_package(&seed, Some(1));
+        let (id_seq1, pkg_seq1, release, mut trust, bundle) = make_signed_test_package(0x33, Some(1));
         trust.min_release_seq = 1;
         assert!(pkg_seq1.verify_with_trust(&id_seq1, &trust).is_ok());
+
+        // Single-sig v3 detached payload is strictly rejected (zero downgrade!).
+        let mut downgraded = pkg_seq1.clone();
+        let v3_single = os_image::sign_mldsa87(
+            os_image::SIGNING_DOMAIN_RELEASE_V4,
+            downgraded.release.bytes.as_bytes(),
+            &bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        downgraded.release.signature = serde_json::to_string(&v3_single).unwrap();
+        assert!(downgraded.verify_with_trust(&id_seq1, &trust).is_err());
 
         // H1: Raising min_release_seq to 2 while keeping the SAME publisher key retires seq=1.
         let mut raised = trust.clone();
@@ -1734,7 +1808,7 @@ mod tests {
         assert!(pkg_seq1.verify_with_trust(&id_seq1, &raised).is_err());
 
         // H1: Missing release_seq fails when floor > 0.
-        let (id_unseq, pkg_unseq, _, _) = make_signed_test_package(&seed, None);
+        let (id_unseq, pkg_unseq, _, _, _) = make_signed_test_package(0x33, None);
         assert!(pkg_unseq.verify_with_trust(&id_unseq, &trust).is_err());
 
         // H2: Transplanting a validly signed kernel.json for a different initramfs fails closed.
@@ -1746,15 +1820,11 @@ mod tests {
         ))
         .unwrap();
         transplanted.kernel = Signed {
-            signature: serde_json::to_string(
-                &os_image::sign_mldsa87(
-                    os_image::SIGNING_DOMAIN_KERNEL_V3,
-                    alt_kernel.as_bytes(),
-                    &seed,
-                )
-                .unwrap(),
-            )
-            .unwrap(),
+            signature: sign_dual_json(
+                &bundle,
+                os_image::SIGNING_DOMAIN_KERNEL_V4,
+                alt_kernel.as_bytes(),
+            ),
             bytes: alt_kernel,
         };
         assert!(transplanted.verify_with_trust(&id_seq1, &trust).is_err());
@@ -1770,15 +1840,11 @@ mod tests {
         )
         .unwrap();
         transplanted_initrd.initramfs = Signed {
-            signature: serde_json::to_string(
-                &os_image::sign_mldsa87(
-                    os_image::SIGNING_DOMAIN_KERNEL_V3,
-                    alt_initrd.as_bytes(),
-                    &seed,
-                )
-                .unwrap(),
-            )
-            .unwrap(),
+            signature: sign_dual_json(
+                &bundle,
+                os_image::SIGNING_DOMAIN_KERNEL_V4,
+                alt_initrd.as_bytes(),
+            ),
             bytes: alt_initrd,
         };
         assert!(
@@ -1832,7 +1898,7 @@ mod tests {
         };
         let payload = build_boot_entries_payload(None, &trust, &raw_trust, Some(&[rot]));
         assert_eq!(payload["format"], "os.boot");
-        assert_eq!(payload["version"], 3);
+        assert_eq!(payload["version"], os_image::RELEASE_VERSION);
         assert!(payload["default"].is_null());
         assert_eq!(payload["trust_b64"], os_image::b64url_encode(&raw_trust));
         assert_eq!(payload["trust"]["epoch"], 2);

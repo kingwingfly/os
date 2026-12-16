@@ -34,7 +34,7 @@ function parseScope(scopeJson, mode) {
   if (!scope || Object.getPrototypeOf(scope) !== Object.prototype) throw new TypeError('Cloud scope must be an object.');
   for (const [key, value] of Object.entries(scope)) {
     if (['cloud_fs', 'containers', 'relay', 'volumes', 'volumes_ro'].includes(key) && typeof value === 'boolean') continue;
-    if (['devices', 'volume_ids'].includes(key) && Array.isArray(value) && value.every(v => typeof v === 'string')) continue;
+    if (['devices', 'volume_ids', 'ro_volume_ids'].includes(key) && Array.isArray(value) && value.every(v => typeof v === 'string')) continue;
     throw new TypeError(`Invalid requested Cloud scope field "${key}".`);
   }
   return scope;

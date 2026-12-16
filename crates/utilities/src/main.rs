@@ -14,6 +14,7 @@ mod exportctl;
 mod findmnt;
 mod iamctl;
 mod imagectl;
+mod importctl;
 mod losetup;
 mod mkfs_cowfs;
 mod mount;
@@ -130,6 +131,9 @@ fn main() {
     }
     if args[0] == "iamctl" {
         std::process::exit(iamctl::run(&args[1..]));
+    }
+    if args[0] == "importctl" {
+        std::process::exit(importctl::run(&args[1..]));
     }
     if args[0] == "tunctl" {
         std::process::exit(tunctl::run(&args[1..]));

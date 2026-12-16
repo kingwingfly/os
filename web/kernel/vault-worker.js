@@ -3,10 +3,15 @@
 //
 // Plaintext `UserSecretBundle` seeds stay strictly inside this dedicated Worker's memory
 // and are zeroized before the caller terminates the Worker.
-import { createVaultHost, VAULT_HOST_RPCS } from './vault-host.js';
+import { createVaultHost, PORTAL_BOUND_VAULT_RPCS, VAULT_HOST_RPCS } from './vault-host.js';
 
 const VERSION = 2;
-const vaultHost = createVaultHost();
+// Phase 3 R2 H12: Exclude portal-bound privileged RPCs (including `vault_sign_publisher_dual`)
+// from the standalone pre-desktop vault worker AND enforce `requirePortalGrant: true` (fail closed).
+export const STANDALONE_VAULT_RPCS = new Set(
+  [...VAULT_HOST_RPCS].filter(rpc => !PORTAL_BOUND_VAULT_RPCS.has(rpc)),
+);
+const vaultHost = createVaultHost({ requirePortalGrant: true });
 
 self.onmessage = async ({ data }) => {
   if (!data || data.v !== VERSION) {
@@ -22,6 +27,15 @@ self.onmessage = async ({ data }) => {
       v: VERSION,
       id: data.id,
       err: { errno: 'ENOSYS', detail: `Unsupported vault RPC: ${data.type}` },
+    });
+    return;
+  }
+  if (!STANDALONE_VAULT_RPCS.has(data.type)) {
+    const detail = `Portal-bound vault RPC '${data.type}' requires a desktop portal grant and is disabled in standalone vault-worker.`;
+    self.postMessage({
+      v: VERSION,
+      id: data.id,
+      err: { errno: 'EACCES', code: 'unauthorized_portal', detail, message: detail },
     });
     return;
   }

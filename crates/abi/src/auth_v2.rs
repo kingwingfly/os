@@ -51,6 +51,11 @@ pub struct RemoteScope {
     pub volume_ids: Vec<String>,
     #[serde(default)]
     pub volumes_ro: bool,
+    /// Specific volume IDs restricted to read-only access even when `volumes_ro == false`
+    /// (e.g. a read-only Cloud `/boot` ESP unioned alongside a writable Cloud root volume;
+    /// `#134` R2-H13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ro_volume_ids: Vec<String>,
     /// Pull manifests, blobs, tags, and referrers from the OCI v1.1 registry (`/v2/`).
     #[serde(default)]
     pub registry_pull: bool,
@@ -240,6 +245,7 @@ impl RemoteScope {
             volumes,
             volume_ids,
             volumes_ro,
+            ro_volume_ids,
             registry_pull,
             registry_push,
             registry_repos,
@@ -272,6 +278,24 @@ impl RemoteScope {
         fn retains<T: Eq>(parent: &Option<T>, child: &Option<T>) -> bool {
             parent.is_none() || parent == child
         }
+        let has_any_cap = *cloud_fs
+            || !devices.is_empty()
+            || *containers
+            || *relay
+            || *volumes
+            || *registry_pull
+            || *registry_push
+            || child.has_cluster()
+            || net.is_some()
+            || overlay.is_some();
+        let ro_volumes_ok = ro_volume_ids.iter().all(|id| valid_id(id))
+            && (!has_any_cap
+                || *volumes_ro
+                || (!*volumes && *sysroot_ro)
+                || self
+                    .ro_volume_ids
+                    .iter()
+                    .all(|ro_id| ro_volume_ids.iter().any(|c| c == ro_id)));
         (!cloud_fs || self.cloud_fs)
             && devices.iter().all(|d| self.allows_device(d))
             && (!containers || self.containers)
@@ -280,6 +304,7 @@ impl RemoteScope {
                 || (self.volumes
                     && (!self.volumes_ro || *volumes_ro)
                     && covers_list(&self.volume_ids, volume_ids, |a, b| a == b)))
+            && ro_volumes_ok
             && (!registry_pull || self.registry_pull)
             && (!registry_push || self.registry_push)
             && (!(*registry_pull || *registry_push)
@@ -372,6 +397,7 @@ impl RemoteScope {
             volumes: true,
             volume_ids: Vec::new(),
             volumes_ro: true,
+            ro_volume_ids: Vec::new(),
             registry_pull: true,
             registry_push: true,
             registry_repos: Vec::new(),
@@ -441,9 +467,15 @@ impl RemoteScope {
                 .any(|p| cluster_prefix_matches(p, rel_key))
     }
 
+    /// Returns `true` when `id` is restricted to read-only access under this scope
+    /// (either globally via `volumes_ro` or per-volume via `ro_volume_ids`).
+    pub fn is_volume_read_only(&self, id: &str) -> bool {
+        self.volumes_ro || self.ro_volume_ids.iter().any(|v| v == id)
+    }
+
     pub fn allows_volume(&self, id: &str, write: bool) -> bool {
         self.volumes
-            && !(write && self.volumes_ro)
+            && !(write && self.is_volume_read_only(id))
             && (self.volume_ids.is_empty() || self.volume_ids.iter().any(|v| v == id))
     }
 
@@ -463,6 +495,52 @@ impl RemoteScope {
 
     pub fn allows_device(&self, driver: &str) -> bool {
         self.devices.iter().any(|d| d == driver)
+    }
+
+    /// Returns `true` when intersecting `self` and `requested` into `effective` does NOT erase a
+    /// non-empty positive `volume_ids` pin from either side (via `volumes: false` or disjoint
+    /// `volume_ids`) while retaining control-plane capabilities (`R6-H12`, `R8-H3`). A pure single
+    /// exact-repo OCI registry transport scope (`!cloud_fs && !volumes && registry_repos.len() == 1`
+    /// without `*`) is permitted strictly when the server records a monotonic
+    /// `volume_pin_restricted` bit so `has_narrow_resource_pin()` stays enforced on control-plane
+    /// routes.
+    pub fn preserves_volume_pin_for_control(
+        &self,
+        requested: &RemoteScope,
+        effective: &RemoteScope,
+    ) -> bool {
+        fn one_way(pin_side: &RemoteScope, other: &RemoteScope, effective: &RemoteScope) -> bool {
+            if pin_side.volume_ids.is_empty()
+                || (effective.volumes && !effective.volume_ids.is_empty())
+            {
+                return true;
+            }
+            // Disjoint positive volume_ids intersection collapsed to empty: always reject.
+            if other.volumes && !other.volume_ids.is_empty() {
+                return false;
+            }
+            if effective.cloud_fs
+                || effective.containers
+                || effective.relay
+                || !effective.devices.is_empty()
+                || effective.cluster_read
+                || effective.cluster_write
+                || effective.cluster_watch
+                || effective.cluster_lease
+                || effective.cluster_compact
+            {
+                return false;
+            }
+            if effective.registry_pull || effective.registry_push {
+                let single_exact_repo = effective.registry_repos.len() == 1
+                    && !effective.registry_repos[0].contains('*');
+                if !single_exact_repo {
+                    return false;
+                }
+            }
+            true
+        }
+        one_way(self, requested, effective) && one_way(requested, self, effective)
     }
 
     /// Monotonic attenuation without `NetScope` intersection (always collapses `net` to `None`,
@@ -645,16 +723,36 @@ impl RemoteScope {
         } else {
             (Vec::new(), None)
         };
+        let volumes = self.volumes
+            && requested.volumes
+            && (self.volume_ids.is_empty()
+                || requested.volume_ids.is_empty()
+                || !volume_ids.is_empty());
+        let volume_ids = if volumes { volume_ids } else { Vec::new() };
+        // Phase 3 R5/R6 (R4-H11 + R5-H5): Always preserve ALL inherited `ro_volume_ids` as a
+        // monotonic write-denial list regardless of intermediate positive `volume_ids` narrowing
+        // or `volumes == false` control-plane stripping, so chained attenuation
+        // (`[esp, work]` -> `[work]` -> `volumes: false`) can NEVER erase read-only ESP protection.
+        let mut ro_volume_ids = Vec::new();
+        for id in self.ro_volume_ids.iter().chain(requested.ro_volume_ids.iter()) {
+            if valid_id(id) && !ro_volume_ids.contains(id) {
+                ro_volume_ids.push(id.clone());
+            }
+        }
+        let registry_pull = self.registry_pull && requested.registry_pull && has_repo;
+        let registry_push = self.registry_push && requested.registry_push && has_repo;
+        let registry_repos = if registry_pull || registry_push {
+            registry_repos
+        } else {
+            Vec::new()
+        };
         RemoteScope {
-            volumes: self.volumes
-                && requested.volumes
-                && (self.volume_ids.is_empty()
-                    || requested.volume_ids.is_empty()
-                    || !volume_ids.is_empty()),
+            volumes,
             volume_ids,
             volumes_ro: self.volumes_ro || requested.volumes_ro,
-            registry_pull: self.registry_pull && requested.registry_pull && has_repo,
-            registry_push: self.registry_push && requested.registry_push && has_repo,
+            ro_volume_ids,
+            registry_pull,
+            registry_push,
             registry_repos,
             cluster_read: self.cluster_read && requested.cluster_read && cluster_ok,
             cluster_write: self.cluster_write && requested.cluster_write && cluster_ok,
@@ -1611,5 +1709,220 @@ mod tests {
             serde_json::from_str::<Request>(&raw_with).unwrap(),
             Request::DeriveServiceCred(with)
         );
+    }
+
+    #[test]
+    fn r2_h13_ro_volume_ids_keeps_esp_read_only_alongside_rw_root() {
+        let unioned = RemoteScope {
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec!["sr_acme_default_root".into(), "sr_acme_default_esp".into()],
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        };
+        assert!(unioned.allows_volume("sr_acme_default_root", true));
+        assert!(unioned.allows_volume("sr_acme_default_root", false));
+        assert!(unioned.allows_volume("sr_acme_default_esp", false));
+        assert!(!unioned.allows_volume("sr_acme_default_esp", true));
+        assert!(unioned.is_volume_read_only("sr_acme_default_esp"));
+        assert!(!unioned.is_volume_read_only("sr_acme_default_root"));
+
+        // Attenuation preserves ro_volume_ids monotonically on ESP and drops unused entries when
+        // narrowing exclusively to the writable root.
+        let esp_req = RemoteScope {
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        };
+        let esp_derived = unioned.attenuate_without_net(&esp_req);
+        assert!(!esp_derived.allows_volume("sr_acme_default_esp", true));
+        assert!(esp_derived.allows_volume("sr_acme_default_esp", false));
+        assert_eq!(esp_derived.ro_volume_ids, vec!["sr_acme_default_esp"]);
+
+        let root_req = RemoteScope {
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec!["sr_acme_default_root".into()],
+            ..Default::default()
+        };
+        let root_derived = unioned.attenuate_without_net(&root_req);
+        assert!(root_derived.allows_volume("sr_acme_default_root", true));
+        assert!(!root_derived.allows_volume("sr_acme_default_esp", false));
+        assert!(root_derived.is_volume_read_only("sr_acme_default_esp"));
+        assert_eq!(
+            root_derived.ro_volume_ids,
+            vec!["sr_acme_default_esp"],
+            "R5-H5: narrowing volume_ids to a writable sibling must retain inherited ro_volume_ids"
+        );
+        // Dropping an inherited ro_volume_id when narrowing volume_ids must fail contains().
+        let dropped_ro_root = RemoteScope {
+            ro_volume_ids: Vec::new(),
+            ..root_derived.clone()
+        };
+        assert!(!unioned.contains(&dropped_ro_root));
+        // Chained attenuation: `[esp, root]` -> `[root]` -> `volumes: false` control-plane scope
+        // must STILL carry `sr_acme_default_esp` in `ro_volume_ids`.
+        let root_with_cfs = RemoteScope {
+            cloud_fs: true,
+            ..unioned.clone()
+        }
+        .attenuate_without_net(&RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["sr_acme_default_root".into()],
+            ..Default::default()
+        });
+        assert_eq!(root_with_cfs.volume_ids, vec!["sr_acme_default_root"]);
+        assert_eq!(root_with_cfs.ro_volume_ids, vec!["sr_acme_default_esp"]);
+        let chained_ctrl = root_with_cfs.attenuate_without_net(&RemoteScope {
+            cloud_fs: true,
+            ..Default::default()
+        });
+        assert!(!chained_ctrl.volumes);
+        assert!(chained_ctrl.volume_ids.is_empty());
+        assert_eq!(chained_ctrl.ro_volume_ids, vec!["sr_acme_default_esp"]);
+        assert!(root_with_cfs.contains(&chained_ctrl));
+
+        // `contains` rejects widening an ro_volume_id back to writable!
+        let widened = RemoteScope {
+            ro_volume_ids: Vec::new(),
+            ..unioned.clone()
+        };
+        assert!(!unioned.contains(&widened));
+        assert!(unioned.contains(&esp_derived));
+        assert!(unioned.contains(&root_derived));
+
+        // Phase 3 R5 (R4-H11): Dropping `volumes: false` clears `volume_ids` while monotonically
+        // preserving `ro_volume_ids` as a standalone write-denial list for sysroot/IAM mutations.
+        let ctrl = RemoteScope {
+            cloud_fs: true,
+            ..Default::default()
+        };
+        let parent_full = RemoteScope {
+            cloud_fs: true,
+            ..unioned.clone()
+        };
+        let stripped = parent_full.attenuate_without_net(&ctrl);
+        assert!(!stripped.volumes);
+        assert!(stripped.volume_ids.is_empty());
+        assert_eq!(stripped.ro_volume_ids, vec!["sr_acme_default_esp"]);
+        assert!(parent_full.contains(&stripped));
+        assert!(
+            !parent_full.contains(&ctrl),
+            "dropping ro_volume_ids on volumes=false cloud_fs scope must fail contains()"
+        );
+        assert_eq!(parent_full.attenuate_without_net(&stripped), stripped);
+        assert!(parent_full.contains(&RemoteScope::default()));
+        // Standalone `ro_volume_ids` merges monotonically across further attenuation.
+        let extra_ro = RemoteScope {
+            cloud_fs: true,
+            ro_volume_ids: vec!["sr_acme_default_esp2".into()],
+            ..Default::default()
+        };
+        let merged = stripped.attenuate_without_net(&extra_ro);
+        assert_eq!(
+            merged.ro_volume_ids,
+            vec!["sr_acme_default_esp", "sr_acme_default_esp2"]
+        );
+        assert!(stripped.contains(&merged));
+        assert!(!merged.contains(&stripped));
+    }
+
+    #[test]
+    fn r7_r6_h12_preserves_volume_pin_for_control() {
+        let parent = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["v1".into()],
+            cloud_fs: true,
+            registry_pull: true,
+            registry_push: true,
+            registry_repos: vec!["acme/*".into()],
+            containers: true,
+            relay: true,
+            cluster_read: true,
+            ..Default::default()
+        };
+        for req in [
+            RemoteScope {
+                volumes: false,
+                cloud_fs: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: true,
+                volume_ids: vec!["v2".into()],
+                cloud_fs: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                registry_pull: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                registry_push: true,
+                registry_repos: vec!["acme/*".into()],
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                containers: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                relay: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                cluster_read: true,
+                ..Default::default()
+            },
+        ] {
+            let eff = parent.attenuate_without_net(&req);
+            assert!(
+                !parent.preserves_volume_pin_for_control(&req, &eff),
+                "expected rejection for req={req:?} -> eff={eff:?}"
+            );
+        }
+        let same_vol = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["v1".into()],
+            cloud_fs: true,
+            ..Default::default()
+        };
+        assert!(
+            parent.preserves_volume_pin_for_control(&same_vol, &parent.attenuate_without_net(&same_vol))
+        );
+        let single_repo = RemoteScope {
+            volumes: false,
+            registry_pull: true,
+            registry_repos: vec!["acme/app".into()],
+            ..Default::default()
+        };
+        assert!(parent.preserves_volume_pin_for_control(
+            &single_repo,
+            &parent.attenuate_without_net(&single_repo)
+        ));
+        // R8-H3: Symmetric check rejects intersecting a `volumes: false` `cloud_fs` parent with a
+        // volume-pinned request/cap that would erase `requested.volume_ids` while keeping control.
+        let unpinned_cfs = RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            ..Default::default()
+        };
+        let pinned_req = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["v1".into()],
+            ..Default::default()
+        };
+        let dropped_req_eff = unpinned_cfs.attenuate_without_net(&pinned_req);
+        assert!(dropped_req_eff.volume_ids.is_empty() && dropped_req_eff.cloud_fs);
+        assert!(!unpinned_cfs.preserves_volume_pin_for_control(&pinned_req, &dropped_req_eff));
+        assert!(!pinned_req.preserves_volume_pin_for_control(&unpinned_cfs, &dropped_req_eff));
     }
 }

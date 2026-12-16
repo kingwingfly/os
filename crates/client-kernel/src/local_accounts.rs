@@ -727,6 +727,7 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
         ("/dev", 0, 0, 0o755),
         ("/dev/pts", 0, 0, 0o755),
         ("/etc", 0, 0, 0o755),
+        ("/etc/cryptsetup-keys.d", 0, 0, 0o700),
         ("/home", 0, 0, 0o755),
         ("/home/user", 1000, 1000, 0o750),
         ("/mnt", 0, 0, 0o755),
@@ -734,6 +735,7 @@ pub(crate) async fn seed_local_stage1_memfs(mem: &MemFs) -> vfs::Result<()> {
         ("/mnt/local", 0, 0, 0o755),
         ("/mnt/public", 0, 0, 0o755),
         ("/mnt/shared", 0, 0, 0o755),
+        ("/mnt/sysroots", 0, 0, 0o755),
         ("/opt", 0, 0, 0o755),
         ("/opt/private", 0, 0, 0o755),
         ("/proc", 0, 0, 0o555),
@@ -833,6 +835,7 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
         ("/dev", 0, 0, 0o755),
         ("/dev/pts", 0, 0, 0o755),
         ("/etc", 0, 0, 0o755),
+        ("/etc/cryptsetup-keys.d", 0, 0, 0o700),
         ("/home", 0, 0, 0o755),
         ("/home/user", 1000, 1000, 0o750),
         ("/mnt", 0, 0, 0o755),
@@ -840,6 +843,7 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
         ("/mnt/local", 0, 0, 0o755),
         ("/mnt/public", 0, 0, 0o755),
         ("/mnt/shared", 0, 0, 0o755),
+        ("/mnt/sysroots", 0, 0, 0o755),
         ("/opt", 0, 0, 0o755),
         ("/opt/private", 0, 0, 0o755),
         ("/proc", 0, 0, 0o555),
@@ -895,12 +899,16 @@ pub(crate) async fn seed_fresh_cowfs_root<F: Filesystem>(fs: &F) -> vfs::Result<
             let _ = fs.symlink(&root_cred, &root, link_name, target).await;
         }
     }
+    let default_fstab = abi::boot::default_fstab(None);
+    let default_crypttab = abi::boot::default_crypttab();
     let etc = fs.lookup(&root_cred, &root, "etc").await?.handle;
     let defaults: &[(&str, u16, &[u8])] = &[
         ("passwd", 0o644, DEFAULT_PASSWD.as_bytes()),
         ("group", 0o644, DEFAULT_GROUP.as_bytes()),
         ("shadow", 0o600, FIRST_BOOT_SHADOW.as_bytes()),
         ("sudoers", 0o440, DEFAULT_SUDOERS.as_bytes()),
+        ("fstab", 0o644, default_fstab.as_bytes()),
+        ("crypttab", 0o600, default_crypttab.as_bytes()),
         ("hostname", 0o644, b"os\n"),
         (
             "os-release",
@@ -2416,6 +2424,10 @@ mod tests {
                 host_epoch: 0,
                 pending_revocations: Vec::new(),
                 volume_tokens: Default::default(),
+                stripped_control_tokens: Default::default(),
+                explicit_proc_scope_ceilings: BTreeMap::new(),
+                next_proc_cred_gen: 1,
+                proc_cred_gen: BTreeMap::new(),
                 pending_detach: false,
                 attached_devices: BTreeMap::new(),
                 init_state: Init::new("boot-1".into(), now),

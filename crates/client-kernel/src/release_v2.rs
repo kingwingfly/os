@@ -10,7 +10,7 @@
 use crate::cloudfs::installed;
 use abi::Errno;
 use image::{
-    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_RELEASE_V3,
+    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V4, SIGNING_DOMAIN_RELEASE_V4,
     Trust,
 };
 use serde_json::json;
@@ -274,9 +274,30 @@ fn verify_bundle_core(
     trust_bytes: &[u8],
     images: &[(Vec<u8>, Vec<u8>)],
 ) -> std::result::Result<serde_json::Value, image::Error> {
+    verify_bundle_core_at(
+        release_bytes,
+        release_sig,
+        trust_bytes,
+        images,
+        crate::now_secs(),
+    )
+}
+
+fn verify_bundle_core_at(
+    release_bytes: &[u8],
+    release_sig: &[u8],
+    trust_bytes: &[u8],
+    images: &[(Vec<u8>, Vec<u8>)],
+    now: u64,
+) -> std::result::Result<serde_json::Value, image::Error> {
+    let _ = now;
     let trust = Trust::parse(trust_bytes)?;
     let release_id = image::digest(release_bytes);
-    let signer = trust.verify(SIGNING_DOMAIN_RELEASE_V3, release_bytes, release_sig)?;
+    // H1 defense-in-depth: `os.release.v4` and `os.image.v4` must verify strictly against active
+    // non-revoked `(release_keys, release_slh_keys)` — never embedded `official_public` catalog
+    // delegations (`os.catalog.ddi.v4` only).
+    let (signer, signer_slh) =
+        trust.verify_dual(SIGNING_DOMAIN_RELEASE_V4, release_bytes, release_sig)?;
     let release = Release::parse(release_bytes)?;
     trust.check_release_seq(&release)?;
     let effective_seq = release.effective_release_seq()?;
@@ -291,7 +312,7 @@ fn verify_bundle_core(
         if image::digest(img_bytes) != *expected_id {
             return Err(image::Error("image manifest digest mismatch".into()));
         }
-        trust.verify(SIGNING_DOMAIN_IMAGE_V3, img_bytes, img_sig)?;
+        trust.verify_dual(SIGNING_DOMAIN_IMAGE_V4, img_bytes, img_sig)?;
         let img = Image::parse(img_bytes)?;
         let expected_kind = match idx {
             0 => Kind::Boot,
@@ -329,6 +350,7 @@ fn verify_bundle_core(
         "name": release.name,
         "version": release.version,
         "signer": signer,
+        "signer_slh": signer_slh,
         "kernel_descriptor_sha384": release.kernel_descriptor_sha384,
         "release_seq": effective_seq,
         "boot": release.boot,
@@ -366,9 +388,11 @@ fn read_string_array(val: &JsValue, label: &str) -> std::result::Result<Vec<Vec<
     Ok(out)
 }
 
-/// Offline Stage 0 Release v3 cryptographic & structural verifier executed inside `client_kernel_bg.wasm`.
+/// Offline Stage 0 Release v4 mandatory dual-signature (`ML-DSA-87` + `SLH-DSA-SHA2-256s`)
+/// cryptographic & structural verifier executed inside `client_kernel_bg.wasm`.
+/// Strictly rejects legacy single-signature v3 payloads (zero downgrade).
 #[wasm_bindgen]
-pub fn verify_release_v3_bundle(
+pub fn verify_release_v4_bundle(
     release_json: &str,
     release_sig: &str,
     trust_json: &str,
@@ -390,6 +414,25 @@ pub fn verify_release_v3_bundle(
     .map_err(|e| js_err(e.to_string()))?;
     let text = serde_json::to_string(&summary).map_err(|e| js_err(e.to_string()))?;
     js_sys::JSON::parse(&text)
+}
+
+/// Compatibility export aliasing [`verify_release_v4_bundle`] (strictly requires mandatory v4
+/// dual signatures; single-signature v3 payloads are unconditionally rejected).
+#[wasm_bindgen]
+pub fn verify_release_v3_bundle(
+    release_json: &str,
+    release_sig: &str,
+    trust_json: &str,
+    images_json: JsValue,
+    images_sig: JsValue,
+) -> std::result::Result<JsValue, JsValue> {
+    verify_release_v4_bundle(
+        release_json,
+        release_sig,
+        trust_json,
+        images_json,
+        images_sig,
+    )
 }
 
 /// Convert a verified `os_image::Image` into `os_vfs::imagefs::ImageEntry` records.
@@ -718,16 +761,10 @@ mod tests {
         use std::collections::BTreeMap;
 
         let seed = [0x77u8; 32];
-        let pk = image::mldsa87_public_key_from_seed(&seed);
-        let mut trust_floor1 = Trust {
-            epoch: 1,
-            min_release_seq: 1,
-            ..Trust::default()
-        };
-        trust_floor1.add_release_key(&pk).unwrap();
+        let (trust_floor1, slh_sk) = crate::linux_boot::test_dual_trust(&seed, 0, 1);
 
         let sign = |domain: &str, bytes: &[u8]| {
-            serde_json::to_vec(&image::sign_mldsa87(domain, bytes, &seed).unwrap()).unwrap()
+            crate::linux_boot::test_sign_dual_bytes(domain, bytes, &seed, &slh_sk)
         };
         let mk_entry = |path: &str, mode: u16, node: Node| image::Entry {
             path: path.into(),
@@ -764,7 +801,7 @@ mod tests {
             };
             let raw = serde_json::to_vec(&img).unwrap();
             let id = digest(&raw);
-            let sig = sign(SIGNING_DOMAIN_IMAGE_V3, &raw);
+            let sig = sign(SIGNING_DOMAIN_IMAGE_V4, &raw);
             (id, (raw, sig))
         };
 
@@ -841,7 +878,7 @@ mod tests {
                 provenance,
             };
             let raw = serde_json::to_vec(&rel).unwrap();
-            let sig = sign(SIGNING_DOMAIN_RELEASE_V3, &raw);
+            let sig = sign(SIGNING_DOMAIN_RELEASE_V4, &raw);
             (raw, sig)
         };
 
@@ -850,6 +887,14 @@ mod tests {
         let ok = verify_bundle_core(&rel1_bytes, &rel1_sig, &trust1_bytes, &images).unwrap();
         assert_eq!(ok["release_seq"], 1);
         assert_eq!(ok["kernel_descriptor_sha384"], digest(b"kernel-descriptor"));
+        assert!(ok["signer_slh"].is_string());
+
+        // Legacy single-signature payload is strictly rejected (zero downgrade!).
+        let single_sig = serde_json::to_vec(
+            &image::sign_mldsa87(SIGNING_DOMAIN_RELEASE_V4, &rel1_bytes, &seed).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_bundle_core(&rel1_bytes, &single_sig, &trust1_bytes, &images).is_err());
 
         // Raising floor to 2 while keeping the SAME publisher key retires seq=1!
         let mut trust_floor2 = trust_floor1.clone();

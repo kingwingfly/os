@@ -7,11 +7,12 @@
 use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_DEFAULT_ENTRY_ID, BOOT_DEFAULT_INITRD_PATH,
     BOOT_DEFAULT_KERNEL_PATH, BOOT_DIR, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_LOADER_DIR,
-    BOOT_ONESHOT_PATH, BlsEntry, LoaderConfig, LoaderTimeout, PROC_CMDLINE_PATH,
-    default_initramfs_descriptor, default_kernel_descriptor, default_loader_conf_text,
-    default_local_bls_entry, format_bls_entry, format_loader_conf, parse_bls_entry,
-    parse_kernel_descriptor, parse_loader_conf, resolve_boot_entry, sort_bls_entries,
-    valid_bls_entry_id,
+    BOOT_ONESHOT_PATH, BlsEntry, BlsEntrySource, EMPTY_SHA384, LoaderConfig, LoaderTimeout,
+    PROC_CMDLINE_PATH, default_initramfs_descriptor, default_kernel_descriptor,
+    default_loader_conf_text, default_local_bls_entry, default_uki_descriptor, format_bls_entry,
+    format_loader_conf, format_qualified_bls_id, is_lower_hex_sha384, parse_bls_entry_with_source,
+    parse_kernel_descriptor, parse_loader_conf, parse_local_or_qualified_bls_id,
+    resolve_boot_entry, sort_bls_entries, valid_bls_entry_id, valid_boot_cmdline,
 };
 use serde_json::json;
 use std::fs::{self, OpenOptions};
@@ -28,6 +29,7 @@ Usage:
   bootctl set-oneshot [ENTRY] [--esp-path PATH]
   bootctl set-timeout SECONDS|menu-force|menu-hidden [--esp-path PATH]
   bootctl add ID --title TITLE --linux PATH [--initrd PATH] [--version VER] [--options OPTS] [--sort-key KEY] [--esp-path PATH]
+  bootctl add-entry ID [--title TITLE] [--linux PATH] [--initrd PATH] [--version VER] [--options OPTS] [--root SPEC] [--catalog-id ID] [--uki] [--kernel-sha384 HEX] [--initramfs-sha384 HEX] [--expected-root-sha384 HEX] [--default-cmdline CMD] [--sort-key KEY] [--set-default] [--esp-path PATH]
   bootctl remove ID [--force] [--esp-path PATH]
   bootctl install|update [--esp-path PATH]
 ";
@@ -212,7 +214,7 @@ fn read_entries_strict(esp: &Path) -> Result<Vec<BlsEntry>, String> {
         }
         let text = fs::read_to_string(item.path())
             .map_err(|e| format!("bootctl: read {}: {e}", item.path().display()))?;
-        if let Ok(entry) = parse_bls_entry(&name, &text) {
+        if let Ok(entry) = parse_bls_entry_with_source(BlsEntrySource::Local, &name, &text) {
             out.push(entry);
         }
     }
@@ -373,6 +375,7 @@ pub(crate) fn run_with_context(
                     "loader": loader,
                     "oneshot": oneshot,
                     "default_entry": resolved_default.map(|e| &e.id),
+                    "default_qualified_id": resolved_default.and_then(|e| e.effective_qualified_id().ok()),
                     "active": active,
                     "cmdline": cmdline,
                     "entries_count": entries.len(),
@@ -407,16 +410,30 @@ pub(crate) fn run_with_context(
             ));
             out.push_str(&format!("       Entries: {}\n", entries.len()));
             if let Some(act) = active {
+                let qid = if act.qualified_id.is_empty() {
+                    format_qualified_bls_id(&act.source, &act.entry_id)
+                        .unwrap_or_else(|_| act.entry_id.clone())
+                } else {
+                    act.qualified_id.clone()
+                };
                 out.push_str("\nBooted Entry:\n");
                 out.push_str(&format!("            ID: {}\n", act.entry_id));
+                out.push_str(&format!("  Qualified ID: {qid}\n"));
+                out.push_str(&format!("        Source: {:?}\n", act.source));
                 out.push_str(&format!("         Title: {}\n", act.title));
                 out.push_str(&format!("       Version: {}\n", act.version));
                 out.push_str(&format!("         Linux: {}\n", act.linux));
                 if let Some(k) = act.kernel {
                     out.push_str(&format!(
-                        "        Kernel: {} ({}, wasm={})\n",
-                        k.name, k.architecture, k.wasm_path
+                        "        Kernel: {} ({}, kind={}, wasm={})\n",
+                        k.name, k.architecture, k.kind, k.wasm_path
                     ));
+                    if let Some(ref dc) = k.default_cmdline {
+                        out.push_str(&format!("   UKI Cmdline: {dc}\n"));
+                    }
+                    if let Some(ref rs) = k.expected_root_sha384 {
+                        out.push_str(&format!("  ExpectedRoot: {rs}\n"));
+                    }
                 }
                 if act.oneshot_used {
                     out.push_str("       OneShot: yes (consumed)\n");
@@ -433,22 +450,34 @@ pub(crate) fn run_with_context(
             let oneshot = read_oneshot(&esp);
             let entries = read_entries(&esp);
             let default_id = resolve_boot_entry(&entries, &loader, None).map(|e| e.id.clone());
-            let active_id = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
+            let active_qid = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
                 .ok()
                 .and_then(|s| serde_json::from_str::<ActiveBootEntry>(&s).ok())
-                .map(|a| a.entry_id);
+                .map(|a| {
+                    if a.qualified_id.is_empty() {
+                        format_qualified_bls_id(&a.source, &a.entry_id)
+                            .unwrap_or_else(|_| a.entry_id.clone())
+                    } else {
+                        a.qualified_id
+                    }
+                });
 
             if json_mode {
                 let items: Vec<_> = entries
                     .iter()
                     .map(|e| {
                         let kpath = kernel_artifact_path(&esp, &e.linux);
-                        let kernel_valid = fs::read(&kpath)
+                        let parsed_kernel = fs::read(&kpath)
                             .ok()
-                            .and_then(|b| parse_kernel_descriptor(&b).ok())
-                            .is_some();
+                            .and_then(|b| parse_kernel_descriptor(&b).ok());
+                        let kernel_valid = parsed_kernel.is_some();
+                        let qid = e
+                            .effective_qualified_id()
+                            .unwrap_or_else(|_| format!("local:{}", e.id));
                         json!({
                             "id": e.id,
+                            "qualified_id": qid,
+                            "source": e.source,
                             "title": e.title,
                             "version": e.version,
                             "sort_key": e.sort_key,
@@ -457,8 +486,11 @@ pub(crate) fn run_with_context(
                             "options": e.cmdline(),
                             "is_default": default_id.as_deref() == Some(e.id.as_str()),
                             "is_oneshot": oneshot.as_deref() == Some(e.id.as_str()),
-                            "is_selected": active_id.as_deref() == Some(e.id.as_str()),
+                            "is_selected": active_qid.as_deref() == Some(qid.as_str()),
                             "kernel_valid": kernel_valid,
+                            "is_uki": parsed_kernel.as_ref().is_some_and(|k| k.is_uki()),
+                            "default_cmdline": parsed_kernel.as_ref().and_then(|k| k.default_cmdline.as_deref()),
+                            "expected_root_sha384": parsed_kernel.as_ref().and_then(|k| k.expected_root_sha384.as_deref()),
                         })
                     })
                     .collect();
@@ -484,7 +516,10 @@ pub(crate) fn run_with_context(
                 if oneshot.as_deref() == Some(e.id.as_str()) {
                     tags.push("oneshot");
                 }
-                if active_id.as_deref() == Some(e.id.as_str()) {
+                let qid = e
+                    .effective_qualified_id()
+                    .unwrap_or_else(|_| format!("local:{}", e.id));
+                if active_qid.as_deref() == Some(qid.as_str()) {
                     tags.push("selected");
                 }
                 let tag_suffix = if tags.is_empty() {
@@ -494,6 +529,7 @@ pub(crate) fn run_with_context(
                 };
                 out.push_str(&format!("        title: {}{}\n", e.title, tag_suffix));
                 out.push_str(&format!("           id: {}\n", e.id));
+                out.push_str(&format!(" qualified-id: {qid}\n"));
                 if let Some(ref v) = e.version {
                     out.push_str(&format!("      version: {v}\n"));
                 }
@@ -514,12 +550,23 @@ pub(crate) fn run_with_context(
             if let Err(e) = require_root(override_uid, "set-default") {
                 return (String::new(), vec![e], 1);
             }
-            let Some(target) = rest.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            let Some(target_raw) = rest.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
                 return (
                     String::new(),
                     vec!["bootctl: set-default requires ENTRY id".into()],
                     2,
                 );
+            };
+            let target = match target_raw.strip_prefix("local:") {
+                Some(bare) => bare,
+                None if target_raw.starts_with("cloud:") => {
+                    return (
+                        String::new(),
+                        vec!["bootctl: local loader.conf default cannot target a cloud: entry (select in Stage 0 menu)".into()],
+                        2,
+                    );
+                }
+                None => target_raw,
             };
             let _lock = match EspLockGuard::acquire(&esp) {
                 Ok(g) => g,
@@ -556,7 +603,18 @@ pub(crate) fn run_with_context(
                 Err(e) => return (String::new(), vec![e], 1),
             };
             let oneshot_file = esp.join("loader/oneshot");
-            let target = rest.first().map(|s| s.trim()).unwrap_or("");
+            let target_raw = rest.first().map(|s| s.trim()).unwrap_or("");
+            let target = match target_raw.strip_prefix("local:") {
+                Some(bare) => bare,
+                None if target_raw.starts_with("cloud:") => {
+                    return (
+                        String::new(),
+                        vec!["bootctl: local oneshot cannot target a cloud: entry".into()],
+                        2,
+                    );
+                }
+                None => target_raw,
+            };
             if target.is_empty() {
                 match fs::remove_file(&oneshot_file) {
                     Ok(()) => return ("Cleared one-shot boot entry\n".into(), Vec::new(), 0),
@@ -632,18 +690,30 @@ pub(crate) fn run_with_context(
             (format!("Boot menu timeout set to {raw}\n"), Vec::new(), 0)
         }
 
-        "add" => {
-            if let Err(e) = require_root(override_uid, "add") {
+        "add" | "add-entry" => {
+            if let Err(e) = require_root(override_uid, cmd) {
                 return (String::new(), vec![e], 1);
             }
             let Some(raw_id) = rest.first() else {
                 return (
                     String::new(),
-                    vec!["bootctl: add requires entry ID".into()],
+                    vec![format!("bootctl: {cmd} requires entry ID")],
                     2,
                 );
             };
-            let id = if raw_id.ends_with(".conf") {
+            let id = if raw_id.contains(':') {
+                match parse_local_or_qualified_bls_id(raw_id) {
+                    Ok((BlsEntrySource::Local, bare)) => bare,
+                    Ok((BlsEntrySource::Cloud { .. }, _)) => {
+                        return (
+                            String::new(),
+                            vec!["bootctl: cannot write cloud: entries into the local ESP".into()],
+                            2,
+                        );
+                    }
+                    Err(e) => return (String::new(), vec![format!("bootctl: {e}")], 2),
+                }
+            } else if raw_id.ends_with(".conf") {
                 raw_id.clone()
             } else {
                 format!("{raw_id}.conf")
@@ -661,6 +731,14 @@ pub(crate) fn run_with_context(
             let mut sort_key: Option<String> = None;
             let mut initrd: Vec<String> = Vec::new();
             let mut options: Vec<String> = Vec::new();
+            let mut root_spec: Option<String> = None;
+            let mut catalog_id: Option<String> = None;
+            let mut uki_mode = false;
+            let mut kernel_sha384: Option<String> = None;
+            let mut initramfs_sha384: Option<String> = None;
+            let mut expected_root_sha384: Option<String> = None;
+            let mut default_cmdline: Option<String> = None;
+            let mut set_default = false;
             let mut j = 1;
             while j < rest.len() {
                 match rest[j].as_str() {
@@ -692,6 +770,38 @@ pub(crate) fn run_with_context(
                         }
                         j += 2;
                     }
+                    "--root" => {
+                        root_spec = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--catalog-id" => {
+                        catalog_id = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--uki" => {
+                        uki_mode = true;
+                        j += 1;
+                    }
+                    "--kernel-sha384" => {
+                        kernel_sha384 = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--initramfs-sha384" => {
+                        initramfs_sha384 = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--expected-root-sha384" => {
+                        expected_root_sha384 = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--default-cmdline" => {
+                        default_cmdline = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--set-default" => {
+                        set_default = true;
+                        j += 1;
+                    }
                     bad => {
                         return (
                             String::new(),
@@ -701,33 +811,151 @@ pub(crate) fn run_with_context(
                     }
                 }
             }
-            let Some(linux) = linux else {
+            if let Some(ref dc) = default_cmdline
+                && !valid_boot_cmdline(dc)
+            {
                 return (
                     String::new(),
-                    vec!["bootctl: add requires --linux PATH".into()],
+                    vec!["bootctl: --default-cmdline contains invalid control chars or exceeds max length".into()],
                     2,
                 );
+            }
+            for (flag, val) in [
+                ("--kernel-sha384", kernel_sha384.as_deref()),
+                ("--initramfs-sha384", initramfs_sha384.as_deref()),
+                ("--expected-root-sha384", expected_root_sha384.as_deref()),
+            ] {
+                if let Some(h) = val
+                    && !is_lower_hex_sha384(h)
+                {
+                    return (
+                        String::new(),
+                        vec![format!("bootctl: {flag} must be a 96-character lowercase hex SHA-384 digest")],
+                        2,
+                    );
+                }
+            }
+            if let Some(ref cid) = catalog_id {
+                if cid.is_empty() || cid.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return (
+                        String::new(),
+                        vec!["bootctl: invalid --catalog-id".into()],
+                        2,
+                    );
+                }
+                if root_spec.is_none() {
+                    root_spec = Some(format!("oci:{cid}"));
+                }
+            }
+            if let Some(ref rs) = root_spec {
+                let mut parts = vec![format!("root={rs}"), "ro".to_string()];
+                if let Some(ref cid) = catalog_id {
+                    parts.push(format!("os.catalog={cid}"));
+                }
+                parts.push("init=/usr/bin/init".into());
+                let synthesized = parts.join(" ");
+                if !valid_boot_cmdline(&synthesized) {
+                    return (
+                        String::new(),
+                        vec!["bootctl: synthesized boot options contain invalid characters".into()],
+                        2,
+                    );
+                }
+                options.push(synthesized);
+            }
+            let linux = match linux {
+                Some(l) => l,
+                None if cmd == "add-entry" => {
+                    if uki_mode {
+                        format!("/vmlinuz-uki-{}", id.trim_end_matches(".conf"))
+                    } else {
+                        BOOT_DEFAULT_KERNEL_PATH
+                            .strip_prefix("/boot")
+                            .unwrap_or(BOOT_DEFAULT_KERNEL_PATH)
+                            .to_string()
+                    }
+                }
+                None => {
+                    return (
+                        String::new(),
+                        vec!["bootctl: add requires --linux PATH".into()],
+                        2,
+                    );
+                }
+            };
+            if cmd == "add-entry" && initrd.is_empty() {
+                initrd.push(
+                    BOOT_DEFAULT_INITRD_PATH
+                        .strip_prefix("/boot")
+                        .unwrap_or(BOOT_DEFAULT_INITRD_PATH)
+                        .to_string(),
+                );
+            }
+            let qualified_id = match format_qualified_bls_id(&BlsEntrySource::Local, &id) {
+                Ok(q) => q,
+                Err(e) => return (String::new(), vec![format!("bootctl: {e}")], 2),
             };
             let entry = BlsEntry {
                 id: id.clone(),
+                source: BlsEntrySource::Local,
+                qualified_id: qualified_id.clone(),
                 title: title.unwrap_or_else(|| id.trim_end_matches(".conf").to_string()),
-                version,
+                version: version.clone(),
                 machine_id: None,
                 sort_key,
-                linux,
+                linux: linux.clone(),
                 initrd,
-                options,
+                options: options.clone(),
                 architecture: Some("wasm32".into()),
             };
             let _lock = match EspLockGuard::acquire(&esp) {
                 Ok(g) => g,
                 Err(e) => return (String::new(), vec![e], 1),
             };
+            if uki_mode {
+                let ver = version.as_deref().unwrap_or("3.0.0-os");
+                let ksha = kernel_sha384.as_deref().unwrap_or(EMPTY_SHA384);
+                let isha = initramfs_sha384.as_deref().unwrap_or(EMPTY_SHA384);
+                let eff_default_cmd = default_cmdline
+                    .clone()
+                    .or_else(|| (!options.is_empty()).then(|| options.join(" ")));
+                let uki_desc = default_uki_descriptor(
+                    ver,
+                    ksha,
+                    isha,
+                    eff_default_cmd.as_deref(),
+                    expected_root_sha384.as_deref(),
+                );
+                if let Err(e) = uki_desc.validate() {
+                    return (String::new(), vec![format!("bootctl: invalid UKI descriptor: {e}")], 2);
+                }
+                let uki_path = kernel_artifact_path(&esp, &linux);
+                let uki_json = serde_json::to_string_pretty(&uki_desc).unwrap_or_default() + "\n";
+                if let Err(e) = write_text_file(&uki_path, &uki_json) {
+                    return (String::new(), vec![e], 1);
+                }
+            }
             let dst = esp.join("loader/entries").join(&id);
             if let Err(e) = write_text_file(&dst, &format_bls_entry(&entry)) {
                 return (String::new(), vec![e], 1);
             }
-            (format!("Installed BLS entry {}\n", dst.display()), Vec::new(), 0)
+            if set_default {
+                let mut loader = match read_loader_strict(&esp) {
+                    Ok(l) => l,
+                    Err(e) => return (String::new(), vec![e], 1),
+                };
+                loader.default = Some(id.clone());
+                if let Err(e) =
+                    write_text_file(&esp.join("loader/loader.conf"), &format_loader_conf(&loader))
+                {
+                    return (String::new(), vec![e], 1);
+                }
+            }
+            (
+                format!("Installed BLS entry {} ({qualified_id})\n", dst.display()),
+                Vec::new(),
+                0,
+            )
         }
 
         "remove" => {
@@ -738,7 +966,15 @@ pub(crate) fn run_with_context(
             let Some(raw_id) = rest.iter().find(|a| !a.starts_with('-')) else {
                 return (String::new(), vec!["bootctl: remove requires entry ID".into()], 2);
             };
-            let id = if raw_id.ends_with(".conf") {
+            let id = if let Some(bare) = raw_id.strip_prefix("local:") {
+                bare.to_string()
+            } else if raw_id.starts_with("cloud:") {
+                return (
+                    String::new(),
+                    vec!["bootctl: cannot remove cloud: entry from local ESP".into()],
+                    2,
+                );
+            } else if raw_id.ends_with(".conf") {
                 raw_id.clone()
             } else {
                 format!("{raw_id}.conf")
@@ -1129,6 +1365,66 @@ mod tests {
         assert_eq!(code, 1, "fresh live-pid lock must not be stolen");
         assert!(errs.iter().any(|e| e.contains("busy")), "errs={errs:?}");
         assert!(lock_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_bootctl_add_entry_uki_and_qualified_ids() {
+        let dir = std::env::temp_dir().join(format!("bootctl-p3-uki-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root_hex = "ab".repeat(48);
+        let k_hex = "cd".repeat(48);
+        let i_hex = "ef".repeat(48);
+        let (out, errs, code) = run_with_context(
+            &s(&[
+                "add-entry",
+                "catalog-app",
+                "--title",
+                "Catalog App UKI",
+                "--catalog-id",
+                "ddi:official_public:app:1.0.0",
+                "--uki",
+                "--kernel-sha384",
+                &k_hex,
+                "--initramfs-sha384",
+                &i_hex,
+                "--expected-root-sha384",
+                &root_hex,
+                "--default-cmdline",
+                "root=oci:ddi:official_public:app:1.0.0 ro init=/usr/bin/init",
+                "--set-default",
+            ]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(out.contains("local:catalog-app.conf"), "out={out}");
+
+        let uki_raw = fs::read(dir.join("vmlinuz-uki-catalog-app")).unwrap();
+        let uki = parse_kernel_descriptor(&uki_raw).unwrap();
+        assert!(uki.is_uki());
+        assert_eq!(uki.kind, abi::boot::KERNEL_KIND_UKI);
+        assert_eq!(uki.sha384, k_hex);
+        assert_eq!(uki.initramfs_sha384.as_deref(), Some(i_hex.as_str()));
+        assert_eq!(uki.expected_root_sha384.as_deref(), Some(root_hex.as_str()));
+
+        let (list_json, errs, code) = run_with_context(&s(&["list", "--json"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let v: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+        let e0 = &v["entries"][0];
+        assert_eq!(e0["qualified_id"], "local:catalog-app.conf");
+        assert_eq!(e0["source"]["kind"], "local");
+        assert_eq!(e0["is_uki"], true);
+        assert_eq!(e0["expected_root_sha384"], root_hex);
+
+        let (_, _, code) = run_with_context(
+            &s(&["set-default", "cloud:acme/vol1/os.conf"]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(code, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

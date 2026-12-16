@@ -8,16 +8,17 @@ use abi::fs::{OpenOptions, Timespec, WriteAt};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
+use cowfs::oci_client::verify_pqc_referrers_dual_at;
 use cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciClient, OciHttpReply, OciPushOptions,
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, OciTransport, SetuidPolicy,
-    attach_pqc_signature, export_and_push_oci_image, export_cowfs_oci_tar_layer,
-    import_oci_tar_layers, mirror_oci_artifact, push_cowfs_snapshot, verify_pqc_referrers,
+    SymlinkPolicy, attach_pqc_signature, export_and_push_oci_image, export_cowfs_oci_tar_layer,
+    import_oci_tar_layers, mirror_oci_artifact, push_cowfs_snapshot,
 };
 use cowtree::{VolumeId, WriterMode};
 use os_image::{
-    ALG_ML_DSA_87, ML_DSA_87_SEED_LEN, SIGNING_DOMAIN_OCI_ARTIFACT_V3, Trust, key_id_hex,
-    mldsa87_public_key_from_seed, sign_mldsa87, unhex,
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, ML_DSA_87_SEED_LEN, SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+    SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust, sign_dual_v4, unhex,
 };
 use os_oci::OciReference;
 use rustls::ClientConfig;
@@ -36,11 +37,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OCI_HELP: &str = "\
 cargo xtask oci push-snapshot --store DIR --volume VOL [--snapshot SNAP] --registry URL --ref REPO:TAG [--shard-max N] [AUTH] [TLS]\n\
 cargo xtask oci pull-snapshot --store DIR --volume VOL [--snapshot NAME] --registry URL --ref REPO:TAG (--trust FILE | --allow-unsigned-dev) [AUTH] [TLS]\n\
-cargo xtask oci import-tar --store DIR --volume VOL [--snapshot NAME] [--strip-setuid] --tar FILE [--tar FILE ...] [--diff-id SHA256]\n\
+cargo xtask oci import-tar --store DIR --volume VOL [--snapshot NAME] [--strip-setuid] [--rooted-symlinks] [--max-bytes N] [--max-inodes N] [--max-entries N] --tar FILE [--tar FILE ...] [--diff-id SHA256]\n\
 cargo xtask oci export-tar --store DIR --volume VOL [--snapshot SNAP] --out FILE [--uncompressed]\n\
 cargo xtask oci push-tar (--store DIR --volume VOL [--snapshot SNAP] | --root DIR) --registry URL --ref REPO:TAG [--arch ARCH] [--os OS] [--uncompressed] [AUTH] [TLS]\n\
-cargo xtask oci sign --registry URL --ref REPO:TAG --key-file FILE [AUTH] [TLS]\n\
-cargo xtask oci verify --registry URL --ref REPO:TAG --trust FILE [AUTH] [TLS]\n\
+cargo xtask oci sign --registry URL --ref REPO:TAG --key-file MLDSA_SEED --slh-key-file SLH_SK [AUTH] [TLS]\n\
+cargo xtask oci verify --registry URL --ref REPO:TAG --trust FILE [--now SECS] [AUTH] [TLS]\n\
 cargo xtask oci mirror --src-registry URL --src-ref REPO:TAG --dst-registry URL --dst-ref REPO:TAG [--referrers] [SRC/DST AUTH] [SRC/DST TLS]\n\
 AUTH: [--user U --password P] | [--token T --instance I]\n\
 TLS:  [--tls-profile third-party|os-strict] [--ca-cert FILE] (os-strict requires --ca-cert)";
@@ -833,6 +834,18 @@ fn load_mldsa87_seed(path: &Path) -> Result<[u8; ML_DSA_87_SEED_LEN]> {
     Ok(seed)
 }
 
+fn load_slh_dsa_sk(path: &Path) -> Result<[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN]> {
+    let mut bytes = fs::read(path)?;
+    let sk: [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN] =
+        if bytes.len() == SLH_DSA_SHA2_256S_SECRET_KEY_LEN {
+            bytes.as_slice().try_into()?
+        } else {
+            unhex(std::str::from_utf8(&bytes)?.trim())?
+        };
+    bytes.fill(0);
+    Ok(sk)
+}
+
 fn populate_cowfs_from_host_dir(
     fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
     host_root: &Path,
@@ -894,6 +907,7 @@ fn parse_cli_opts(rest: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--strip-setuid"
+            | "--rooted-symlinks"
             | "--uncompressed"
             | "--referrers"
             | "--allow-unsigned-dev"
@@ -1156,14 +1170,42 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     expected_diff_id: diff_ids.get(i).map(String::as_str),
                 })
                 .collect();
-            let import_opts = OciTarImportOptions {
+            let mut import_opts = OciTarImportOptions {
                 setuid_policy: if parse_bool_flag(&opts, "--strip-setuid")? {
                     SetuidPolicy::Strip
                 } else {
                     SetuidPolicy::Reject
                 },
+                symlink_policy: if parse_bool_flag(&opts, "--rooted-symlinks")? {
+                    SymlinkPolicy::RootedAbsolute
+                } else {
+                    SymlinkPolicy::StrictConfined
+                },
                 ..Default::default()
             };
+            if let Some(raw) = get("--max-bytes") {
+                let limit = raw.parse::<u64>()?;
+                if limit == 0 {
+                    return Err("--max-bytes must be >= 1".into());
+                }
+                import_opts.max_layer_uncompressed_bytes = limit;
+                import_opts.max_total_uncompressed_bytes = limit;
+                import_opts.max_file_bytes = import_opts.max_file_bytes.min(limit);
+            }
+            if let Some(raw) = get("--max-inodes") {
+                let limit = raw.parse::<usize>()?;
+                if limit == 0 {
+                    return Err("--max-inodes must be >= 1".into());
+                }
+                import_opts.max_inodes = limit;
+            }
+            if let Some(raw) = get("--max-entries") {
+                let limit = raw.parse::<usize>()?;
+                if limit == 0 {
+                    return Err("--max-entries must be >= 1".into());
+                }
+                import_opts.max_entries = limit;
+            }
             let cfg = CowFsConfig::local_native(Rc::new(now_timespec));
             let report = run_sync(import_oci_tar_layers(
                 head,
@@ -1303,18 +1345,31 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
             let mut seed = load_mldsa87_seed(Path::new(req("--key-file")?))?;
+            let mut slh_sk = match load_slh_dsa_sk(Path::new(req("--slh-key-file")?)) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    seed.fill(0);
+                    return Err(e);
+                }
+            };
             let client = OciClient::new(
                 registry,
                 Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
             let (subject_digest, subject_mt, subject_bytes) =
                 run_sync(client.get_manifest(&oci_ref.repo, &oci_ref.reference))?;
-            let det = sign_mldsa87(SIGNING_DOMAIN_OCI_ARTIFACT_V3, &subject_bytes, &seed);
-            let pk = mldsa87_public_key_from_seed(&seed);
+            let dual = sign_dual_v4(
+                SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+                &subject_bytes,
+                &seed,
+                &slh_sk,
+            );
             seed.fill(0);
-            let det = det?;
-            let key_id = key_id_hex(ALG_ML_DSA_87, &pk);
-            let sig_payload = serde_json::to_vec(&det)?;
+            slh_sk.fill(0);
+            let dual = dual?;
+            let mldsa_key = dual.mldsa.key.clone();
+            let slh_key = dual.slh.key.clone();
+            let sig_payload = serde_json::to_vec(&dual)?;
             let ref_digest = run_sync(attach_pqc_signature(
                 &client,
                 &oci_ref.repo,
@@ -1326,10 +1381,15 @@ pub fn run(args: Vec<String>) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "version": os_image::SIGNATURE_VERSION,
+                    "domain": SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+                    "artifact_type": os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4,
                     "subject_digest": subject_digest,
                     "referrer_digest": ref_digest,
-                    "alg": ALG_ML_DSA_87,
-                    "key": key_id,
+                    "alg": format!("{ALG_ML_DSA_87}+{ALG_SLH_DSA_SHA2_256S}"),
+                    "key": mldsa_key,
+                    "mldsa_key": mldsa_key,
+                    "slh_key": slh_key,
                 }))?
             );
         }
@@ -1337,23 +1397,29 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
             let trust = Trust::parse(&fs::read(req("--trust")?)?)?;
+            let now = get("--now").map(|r| r.parse::<u64>()).transpose()?;
             let client = OciClient::new(
                 registry,
                 Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
-            let (subject_digest, key_id) = run_sync(verify_pqc_referrers(
+            let (subject_digest, mldsa_key, slh_key) = run_sync(verify_pqc_referrers_dual_at(
                 &client,
                 &oci_ref.repo,
                 &oci_ref.reference,
                 &trust,
+                now,
             ))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "verified": true,
+                    "version": os_image::SIGNATURE_VERSION,
+                    "domain": SIGNING_DOMAIN_OCI_ARTIFACT_V4,
                     "subject_digest": subject_digest,
-                    "alg": ALG_ML_DSA_87,
-                    "key": key_id,
+                    "alg": format!("{ALG_ML_DSA_87}+{ALG_SLH_DSA_SHA2_256S}"),
+                    "key": mldsa_key,
+                    "mldsa_key": mldsa_key,
+                    "slh_key": slh_key,
                 }))?
             );
         }

@@ -414,11 +414,22 @@ fn verify_manifest_refs(db: &Db, repo: &str, refs: &[(String, String)]) -> VResu
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(
     db: &mut Db,
     cmd: RegistryCommand,
     quota: u64,
     retain: u64,
+) -> VResult<RegistryReply> {
+    dispatch_scoped(db, cmd, quota, retain, None)
+}
+
+pub(crate) fn dispatch_scoped(
+    db: &mut Db,
+    cmd: RegistryCommand,
+    quota: u64,
+    retain: u64,
+    active_claim_generation: Option<&str>,
 ) -> VResult<RegistryReply> {
     let RegistryCommand { grant: g, action } = cmd;
     let (repo_opt, push, from_repo_opt) = action.auth_context();
@@ -1054,6 +1065,22 @@ pub(crate) fn dispatch(
                     vec![text(&repo), text(&digest), text(kind), text(ref_digest)],
                 );
             }
+            crate::storage_do::pin_referrer_for_existing_claims_db(
+                db,
+                &repo,
+                &digest,
+                subject_digest.as_deref(),
+                artifact_type.as_deref(),
+                &refs,
+                now,
+            )?;
+            crate::storage_do::note_manifest_uploaded_for_unresolved_claims_db(
+                db,
+                &repo,
+                &digest,
+                subject_digest.as_deref(),
+                artifact_type.as_deref(),
+            );
             if let Some(tag_name) = tag {
                 db.run(
                     "INSERT OR REPLACE INTO registry_tags(repo, tag, digest, updated_at) VALUES(?,?,?,?)",
@@ -1116,6 +1143,9 @@ pub(crate) fn dispatch(
                 return Ok(RegistryReply::Done);
             }
             oci_sha256_from_hex(&reference)?;
+            if crate::storage_do::is_oci_manifest_pinned(db, &repo, &reference) {
+                return Err(Errno::EBUSY);
+            }
             let deleted = number(
                 db,
                 "DELETE FROM registry_manifests WHERE repo=? AND digest=? RETURNING 1 n",
@@ -1148,6 +1178,11 @@ pub(crate) fn dispatch(
             Ok(RegistryReply::Done)
         }
         RegistryAction::ListTags { repo, n, last } => {
+            // Phase 3 R5 (R4-H6): Claim-scoped bearers (`scope.sysroot_id`) are pinned to a
+            // specific digest-only OCI claim and must not enumerate all repository tags.
+            if g.scope.sysroot_id.is_some() {
+                return Err(Errno::EACCES);
+            }
             let cap = n.min(REGISTRY_TAGS_MAX_N);
             let fetch = cap.saturating_add(1);
             let mut tags = if let Some(last_tag) = last {
@@ -1178,6 +1213,59 @@ pub(crate) fn dispatch(
         } => {
             oci_sha256_from_hex(&subject_digest)?;
             let limit = n.clamp(1, REGISTRY_TAGS_MAX_N) + 1;
+            // Phase 3 R6 (R5-H4): Claim-scoped bearers (`scope.sysroot_id`) see ONLY verified
+            // release-signature referrers explicitly marked `readable_by_claim = 1` for their
+            // pinned claim (and active generation when known), with unverified manifest
+            // annotations stripped so late unverified referrers can never leak content.
+            if let Some(pinned_sr) = g.scope.sysroot_id.as_deref() {
+                // Phase 3 R7 (`R6-M3`): Fail closed when active claim generation is missing/empty
+                // so scoped `ListReferrers` NEVER widens across retired generations.
+                let Some(active_gen) = active_claim_generation.filter(|s| !s.is_empty()) else {
+                    return Err(Errno::EACCES);
+                };
+                if let Some(ref want_at) = artifact_type
+                    && want_at != os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4
+                {
+                    return Ok(RegistryReply::Referrers(Vec::new()));
+                }
+                let cur_restore_epoch = crate::storage_do::current_oci_restore_epoch_db(db);
+                let rows = db.rows::<ManifestRow>(
+                    "SELECT rm.digest, rm.media_type, rm.artifact_type, rm.subject_digest, CAST(rm.size AS TEXT) size, rm.annotations_json
+                     FROM registry_manifests rm
+                     WHERE rm.repo=?1 AND rm.subject_digest=?2 AND rm.artifact_type=?3 AND rm.digest>?4
+                       AND EXISTS(
+                         SELECT 1 FROM oci_claim_pins cp
+                         WHERE cp.repo=rm.repo AND cp.digest=rm.digest
+                           AND cp.sysroot_id=?5 AND cp.readable_by_claim=1
+                           AND cp.generation=?6
+                           AND cp.verifier_version>=?7
+                           AND cp.restore_epoch=?8
+                       )
+                     ORDER BY rm.digest LIMIT ?9",
+                    vec![
+                        text(&repo),
+                        text(&subject_digest),
+                        text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                        text(&last),
+                        text(pinned_sr),
+                        text(active_gen),
+                        int(crate::storage_do::OCI_CLAIM_VERIFIER_VERSION),
+                        int(cur_restore_epoch),
+                        int(limit as u64),
+                    ],
+                );
+                return Ok(RegistryReply::Referrers(
+                    rows.into_iter()
+                        .map(|r| ReferrerMeta {
+                            digest: r.digest,
+                            media_type: r.media_type,
+                            artifact_type: r.artifact_type,
+                            size: r.size,
+                            annotations_json: "{}".into(),
+                        })
+                        .collect(),
+                ));
+            }
             let rows = db.rows::<ManifestRow>(
                 "SELECT digest, media_type, artifact_type, subject_digest, CAST(size AS TEXT) size, annotations_json FROM registry_manifests
                  WHERE repo=?1 AND subject_digest=?2 AND (?3 IS NULL OR artifact_type=?3) AND digest>?4 ORDER BY digest LIMIT ?5",
@@ -1227,6 +1315,8 @@ mod security_tests {
             ml_dsa_87_pk_b64: None,
             caller_keys: Vec::new(),
             allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
         };
         dispatch(db, RegistryCommand { grant, action }, 1000000, 60)
     }
@@ -1692,6 +1782,69 @@ mod security_tests {
                 vec![text(&d_fin)]
             ),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn r5_h6_list_tags_denied_for_claim_scoped_bearer() {
+        let mut db = Db::testing(&[SCHEMA]);
+        let d = "ab".repeat(32);
+        db.run(
+            "INSERT INTO registry_tags(repo, tag, digest, updated_at) VALUES('repo-t', 'v1', ?, 1)",
+            vec![text(&d)],
+        );
+        let RegistryReply::Tags { tags, has_more } = run(
+            &mut db,
+            RegistryAction::ListTags {
+                repo: "repo-t".into(),
+                n: 10,
+                last: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Tags");
+        };
+        assert_eq!(tags, vec!["v1".to_owned()]);
+        assert!(!has_more);
+
+        let mut scoped = RemoteScope::full();
+        scoped.sysroot_id = Some("sr:acme:default:app".into());
+        let grant = Grant {
+            tenant: "org-acme".into(),
+            ns: "session.s".into(),
+            owner: "owner".into(),
+            scope: scoped,
+            admin: false,
+            tenant_admin: false,
+            can_read: false,
+            can_write: false,
+            volume_generation: None,
+            fork_generation: None,
+            fork_destination: None,
+            kem_kid_hex: None,
+            dsa_kid_hex: None,
+            ml_dsa_87_pk_b64: None,
+            caller_keys: Vec::new(),
+            allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
+        };
+        assert_eq!(
+            dispatch(
+                &mut db,
+                RegistryCommand {
+                    grant,
+                    action: RegistryAction::ListTags {
+                        repo: "repo-t".into(),
+                        n: 10,
+                        last: None,
+                    },
+                },
+                1_000_000,
+                60,
+            )
+            .unwrap_err(),
+            Errno::EACCES
         );
     }
 }

@@ -108,6 +108,7 @@ export function installDesktopCompatBridge({
   onFinalizeSaKey,
   onGeneratePublisherKey,
   onRewrapPublisherKey,
+  onPublishCatalogDdi,
   onApproveDekRequest,
   onRotateVolumeDek,
   onVaultAction,
@@ -773,6 +774,9 @@ export function installDesktopCompatBridge({
         relay: Boolean(rawScope.relay),
         volumes: Boolean(rawScope.volumes),
         volume_ids: Array.isArray(rawScope.volume_ids) ? rawScope.volume_ids.map(String) : [],
+        ...(Array.isArray(rawScope.ro_volume_ids) && rawScope.ro_volume_ids.length
+          ? { ro_volume_ids: rawScope.ro_volume_ids.map(String) }
+          : {}),
         volumes_ro: Boolean(rawScope.volumes_ro),
         registry_pull: Boolean(rawScope.registry_pull),
         registry_push: Boolean(rawScope.registry_push),
@@ -1242,6 +1246,97 @@ export function installDesktopCompatBridge({
           await sendOutcome({
             status: 'action_done',
             notice: result?.notice ?? 'Publisher key rotated.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'verify_catalog') {
+        const reqId = Number.isInteger(action.request_id) ? action.request_id : 0;
+        const sendVerifyResult = async (httpStatus, payload) => {
+          const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+          const bounded = PORTAL_UTF8_ENCODER.encode(raw).length > MAX_CLOUD_API_RESP_BODY_BYTES
+            ? JSON.stringify({ error: 'Verified catalog response exceeded portal size limit.' })
+            : raw;
+          await sendOutcome({
+            status: 'cloud_api_result',
+            request_id: reqId,
+            http_status: PORTAL_UTF8_ENCODER.encode(raw).length > MAX_CLOUD_API_RESP_BODY_BYTES ? 502 : httpStatus,
+            body_json: bounded,
+          });
+        };
+        if (!allowRemoteCloud) {
+          await sendVerifyResult(403, { error: 'Permission denied (cloud access revoked).' });
+          return;
+        }
+        const expectedUid = action.expected_uid === undefined || action.expected_uid === null
+          ? null
+          : action.expected_uid;
+        if (expectedUid !== null && (!Number.isInteger(expectedUid) || expectedUid < 0 || expectedUid > 0xffffffff)) {
+          await sendVerifyResult(400, { error: 'Invalid expected_uid on catalog verification request.' });
+          return;
+        }
+        try {
+          if (sessionStale()) {
+            await sendVerifyResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          const res = await kernelCall('portal_verify_catalog', {
+            portalRequest: request_id,
+            scope: action.scope ?? null,
+            kind: action.kind ?? null,
+            org: action.org ?? null,
+            targetScopeOrg: action.target_scope_org ?? null,
+            includeRevoked: Boolean(action.include_revoked),
+            expectedUid,
+          });
+          if (sessionStale()) {
+            await sendVerifyResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          const httpStatus = Number.isInteger(res?.http_status) ? res.http_status : 502;
+          const bodyJson = typeof res?.body_json === 'string' && res.body_json.trim()
+            ? res.body_json
+            : JSON.stringify({ error: 'Malformed kernel portal_verify_catalog response.' });
+          await sendVerifyResult(httpStatus, bodyJson);
+        } catch (err) {
+          await sendVerifyResult(502, { error: String(err?.message ?? err ?? 'Catalog verification failed.') });
+        }
+        return;
+      }
+      if (action.action === 'publish_catalog_ddi') {
+        if (!allowRemoteCloud) {
+          await sendOutcome({ status: 'error', errno: 'EACCES', detail: 'Permission denied (cloud access required to publish catalog DDIs).' });
+          return;
+        }
+        if (typeof onPublishCatalogDdi !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Catalog DDI dual-sign publish is unavailable.' });
+          return;
+        }
+        try {
+          if (!(await checkLiveCloudAccess())) {
+            await sendOutcome({ status: 'error', errno: 'EACCES', detail: 'Cloud access is no longer active.' });
+            return;
+          }
+          const result = await onPublishCatalogDdi(action, {
+            portalRequest: request_id,
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+            checkCloudAccess: checkLiveCloudAccess,
+          });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Published dual-signed catalog DDI.',
           });
         } catch (err) {
           await sendOutcome({

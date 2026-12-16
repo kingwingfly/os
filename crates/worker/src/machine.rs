@@ -757,7 +757,20 @@ impl Machine {
                     return auth_error_response(&Errno::EIO.into());
                 };
                 let parent_scope: auth_v2::RemoteScope = parent_scope;
+                if !crate::creds::valid_scope_ro_volume_ids(&derive.scope) {
+                    return auth_error_response(&Errno::EINVAL.into());
+                }
                 let requested_scope = parent_scope.attenuate(&derive.scope);
+                if !crate::creds::attenuated_preserves_pins(
+                    &parent_scope,
+                    &derive.scope,
+                    &requested_scope,
+                ) {
+                    return auth_error_response(&Errno::EACCES.into());
+                }
+                if !crate::creds::valid_scope_ro_volume_ids(&requested_scope) {
+                    return auth_error_response(&Errno::EINVAL.into());
+                }
                 let requested_cloud = (parent_row.cloud_access != 0)
                     && derive.cloud_access
                     && requested_scope.cloud_fs;

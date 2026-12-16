@@ -158,7 +158,7 @@ pub fn browser(db: &mut crate::db::Db, uid: u32, scope: &abi::auth_v2::RemoteSco
         "INSERT OR REPLACE INTO sessions(key, uid, expires, sudo_until) VALUES('sid', ?, ?, 0)",
         vec![int(uid), int(now + 300)],
     );
-    let placement = json!({"kind":"browser","instance_id":"inst","cgroup":"/","scope":scope});
+    let placement = json!({"kind":"browser","instance_id":"inst","cgroup":"/","scope":scope,"pin_provenance_v2":true});
     db.run("INSERT OR REPLACE INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,'session.sid',0,?,?,'[]',18,?,'lineage',?,?,1)",
         vec![text(&crate::auth::token_hash("secret")),int(uid),int(uid),int(now),int(now+300),text(&placement.to_string())]);
 }
@@ -169,7 +169,7 @@ pub fn enrolled_node(db: &mut crate::db::Db, uid: u32) {
     let mut scope = abi::auth_v2::RemoteScope::node_ceiling("node-a");
     scope.relay = true;
     let placement = json!({"kind":"node","instance_id":"inst","enrollment_id":"enrolled","node_id":"node-a",
-        "cluster":"default","cgroup":"/services/kubelet","scope":scope});
+        "cluster":"default","cgroup":"/services/kubelet","scope":scope,"pin_provenance_v2":true});
     db.run("INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,'node.enrolled',0,?,?,'[]',18,?,'node-owner',?,?,0)",
         vec![text(&crate::auth::token_hash("node-token")),int(uid),int(uid),int(now),int(now+300),text(&placement.to_string())]);
 }

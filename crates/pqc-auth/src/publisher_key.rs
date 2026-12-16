@@ -1178,6 +1178,84 @@ pub fn wasm_sign_publisher_dual(
     serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+/// Unwrap a verified `PublisherKeyWrapV1` envelope strictly inside zeroizing Rust memory and emit
+/// dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` signatures over `msg` under explicit FIPS 204/205
+/// context `domain`, without ever exposing the 128-byte plaintext `PublisherKeyBundle` to callers.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_wrapped_publisher_dual_ctx(
+    current_wrap: &PublisherKeyWrapV1,
+    expected_publisher_key_id: &str,
+    expected_owner_id: &str,
+    expected_key_version: u32,
+    recipient_kem_seed: &[u8; ML_KEM_1024_SEED_LEN],
+    recipient_ek: &[u8],
+    expected_granter_vk: &[u8],
+    msg: &[u8],
+    domain: &[u8],
+) -> Result<(PublisherPublicKeys, Vec<u8>, Vec<u8>), String> {
+    let bundle = unwrap_publisher_key_v1(
+        current_wrap,
+        expected_publisher_key_id,
+        expected_owner_id,
+        expected_key_version,
+        recipient_kem_seed,
+        recipient_ek,
+        expected_granter_vk,
+    )?;
+    let pubkeys = bundle.public_keys();
+    let (ml_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(&bundle, msg, domain)?;
+    Ok((pubkeys, ml_sig, slh_sig))
+}
+
+#[cfg(feature = "wasm")]
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn wasm_sign_wrapped_publisher_dual(
+    current_wrap_json: &str,
+    expected_publisher_key_id: &str,
+    expected_owner_id: &str,
+    expected_key_version: u32,
+    recipient_kem_seed: Vec<u8>,
+    recipient_ek: &[u8],
+    expected_granter_vk: &[u8],
+    msg: &[u8],
+    domain: &str,
+) -> Result<String, JsValue> {
+    let recipient_kem_seed = Zeroizing::new(recipient_kem_seed);
+    if recipient_kem_seed.len() != ML_KEM_1024_SEED_LEN {
+        return Err(crate::to_js_err(format!(
+            "invalid recipient_kem_seed length: expected {ML_KEM_1024_SEED_LEN}, got {}",
+            recipient_kem_seed.len()
+        )));
+    }
+    if domain.is_empty() {
+        return Err(crate::to_js_err("signing domain must not be empty".to_string()));
+    }
+    let current_wrap: PublisherKeyWrapV1 = serde_json::from_str(current_wrap_json)
+        .map_err(|e| crate::to_js_err(format!("invalid PublisherKeyWrapV1 JSON: {e}")))?;
+    let mut kem_seed = Zeroizing::new([0u8; ML_KEM_1024_SEED_LEN]);
+    kem_seed.copy_from_slice(recipient_kem_seed.as_slice());
+    let (pubkeys, ml_sig, slh_sig) = sign_wrapped_publisher_dual_ctx(
+        &current_wrap,
+        expected_publisher_key_id,
+        expected_owner_id,
+        expected_key_version,
+        &kem_seed,
+        recipient_ek,
+        expected_granter_vk,
+        msg,
+        domain.as_bytes(),
+    )
+    .map_err(crate::to_js_err)?;
+    let out = WasmDualSignOutput {
+        dsa_kid_hex: pubkeys.dsa_kid_hex,
+        slh_kid_hex: pubkeys.slh_kid_hex,
+        ml_dsa_87_sig_b64: encode_b64url(&ml_sig),
+        slh_dsa_sha2_256s_sig_b64: encode_b64url(&slh_sig),
+    };
+    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1578,5 +1656,54 @@ mod tests {
         let mut val = serde_json::to_value(&wrap).unwrap();
         val.as_object_mut().unwrap().insert("extra".into(), serde_json::json!(true));
         assert!(serde_json::from_value::<PublisherKeyWrapV1>(val).is_err());
+    }
+
+    #[test]
+    fn sign_wrapped_publisher_dual_ctx_verifies_catalog_ddi_v4_and_rejects_mismatch() {
+        let (alice_kem_seed, alice_ek, alice_dsa_seed, alice_vk) = owner_keys(0x91);
+        let (_bob_kem_seed, _bob_ek, _bob_dsa_seed, bob_vk) = owner_keys(0x92);
+        let generated = generate_publisher_key_wrapped(
+            "pk:org-acme:catalog",
+            "org:acme",
+            2,
+            &[PublisherWrapRecipient {
+                uid: Some(1000),
+                kem_kid_hex: Some(volume_key_id_hex(&alice_ek)),
+                kem_pk_b64: encode_b64url(&alice_ek),
+            }],
+            &alice_dsa_seed,
+        )
+        .expect("generate wrapped publisher key");
+        let wrap = &generated.wraps[0];
+        let transcript = b"canonical-catalog-ddi-v4-transcript";
+        let domain = b"os.catalog.ddi.v4";
+        let (pubkeys, ml_sig, slh_sig) = sign_wrapped_publisher_dual_ctx(
+            wrap,
+            "pk:org-acme:catalog",
+            "org:acme",
+            2,
+            &alice_kem_seed,
+            &alice_ek,
+            &alice_vk,
+            transcript,
+            domain,
+        )
+        .expect("unwrap and dual-sign");
+        assert_eq!(pubkeys.dsa_kid_hex, generated.dsa_kid_hex);
+        assert_eq!(pubkeys.slh_kid_hex, generated.slh_kid_hex);
+        assert_eq!(ml_sig.len(), ML_DSA_87_SIGNATURE_LEN);
+        assert_eq!(slh_sig.len(), SLH_DSA_SHA2_256S_SIGNATURE_LEN);
+        let ml_pk: [u8; ML_DSA_87_PUBLIC_KEY_LEN] =
+            crate::decode_b64url_exact(&generated.ml_dsa_87_pk_b64, "ml_pk").unwrap();
+        let slh_pk: [u8; SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN] =
+            crate::decode_b64url_exact(&generated.slh_dsa_sha2_256s_pk_b64, "slh_pk").unwrap();
+        assert!(verify_dual_with_publisher_keys_ctx(&ml_pk, &slh_pk, transcript, domain, &ml_sig, &slh_sig));
+        assert!(!verify_dual_with_publisher_keys_ctx(&ml_pk, &slh_pk, transcript, b"os.release.v4", &ml_sig, &slh_sig));
+
+        // Wrong owner, key_version, granter VK, or empty domain must fail closed.
+        assert!(sign_wrapped_publisher_dual_ctx(wrap, "pk:org-acme:catalog", "org:evil", 2, &alice_kem_seed, &alice_ek, &alice_vk, transcript, domain).is_err());
+        assert!(sign_wrapped_publisher_dual_ctx(wrap, "pk:org-acme:catalog", "org:acme", 3, &alice_kem_seed, &alice_ek, &alice_vk, transcript, domain).is_err());
+        assert!(sign_wrapped_publisher_dual_ctx(wrap, "pk:org-acme:catalog", "org:acme", 2, &alice_kem_seed, &alice_ek, &bob_vk, transcript, domain).is_err());
+        assert!(sign_wrapped_publisher_dual_ctx(wrap, "pk:org-acme:catalog", "org:acme", 2, &alice_kem_seed, &alice_ek, &alice_vk, transcript, b"").is_err());
     }
 }

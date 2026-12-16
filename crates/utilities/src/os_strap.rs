@@ -10,9 +10,10 @@
 //!   `<target-dir>` and emits standard 6-column `fstab(5)` lines.
 
 use abi::boot::{
-    BOOT_DEFAULT_INITRD_PATH, BOOT_DEFAULT_KERNEL_PATH, BlsEntry, ESP_VOLUME_ID, FstabEntry,
-    OS_USR_IMAGE_CURRENT, RootTarget, default_crypttab, format_bls_entry, format_fstab,
-    format_loader_conf, parse_loader_conf, parse_root_target_from_cmdline, valid_bls_entry_id,
+    BOOT_DEFAULT_INITRD_PATH, BOOT_DEFAULT_KERNEL_PATH, BlsEntry, BlsEntrySource, ESP_VOLUME_ID,
+    FstabEntry, OS_USR_IMAGE_CURRENT, RootTarget, default_crypttab, format_bls_entry, format_fstab,
+    format_loader_conf, format_qualified_bls_id, parse_loader_conf, parse_root_target_from_cmdline,
+    valid_bls_entry_id,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -915,6 +916,9 @@ fn bootstrap_layout(
 
         let entry = BlsEntry {
             id: id.clone(),
+            source: BlsEntrySource::Local,
+            qualified_id: format_qualified_bls_id(&BlsEntrySource::Local, &id)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             title: opts
                 .title
                 .clone()

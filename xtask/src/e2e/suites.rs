@@ -1,7 +1,7 @@
 use super::SuiteContext;
 use crate::cdp::{CdpError, OpaqueFrame, Page, Result};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(super) struct Suite {
@@ -295,7 +295,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
         // Boot without `?boot_menu=1` so the configured Stage 0 countdown bar activates.
         page.navigate(&format!("{url}/"))?;
         visible(page, "[data-stage0-menu]")?;
-        visible(page, r#"[data-stage0-entry-id="os-local.conf"].selected"#)?;
+        visible(page, r#"[data-stage0-entry-id="local:os-local.conf"].selected"#)?;
         visible(
             page,
             r#"[data-stage0-countdown][data-stage0-countdown-state="active"]"#,
@@ -350,11 +350,11 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
             page.wait_for(
                 READY,
                 POLL,
-                r#"document.querySelector('[data-stage0-entry-id="os-local.conf"].selected')?.matches(':hover') === false"#,
+                r#"document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected')?.matches(':hover') === false"#,
             )?;
             let before = page.evaluate(
                 r#"(() => {
-                    const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                    const sel = document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected');
                     const card = document.querySelector('.stage0-card');
                     const r = sel.getBoundingClientRect();
                     const cs = getComputedStyle(sel);
@@ -379,7 +379,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
                 Duration::from_millis(50),
                 &format!(
                     r#"(() => {{
-                        const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                        const sel = document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected');
                         if (!sel || !sel.matches(':hover')) return false;
                         const cs = getComputedStyle(sel);
                         return cs.backgroundColor !== {} || cs.borderTopColor !== {};
@@ -408,7 +408,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
                         };
                         return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
                     };
-                    const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                    const sel = document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected');
                     const card = document.querySelector('.stage0-card');
                     const cs = getComputedStyle(sel);
                     const base = parseRgba(getComputedStyle(card).backgroundColor) || [15, 23, 42, 1];
@@ -469,7 +469,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
         page.click_selector("[data-stage0-theme-toggle]")?;
         page.evaluate("try { localStorage.removeItem('os-theme'); } catch {}")?;
 
-        let alternate = format!(r#"[data-stage0-entry-id="{ALT}"]"#);
+        let alternate = format!(r#"[data-stage0-entry-id="local:{ALT}"]"#);
         page.click_selector(&alternate)?;
         visible(page, &format!("{alternate}.selected"))?;
         page.click_selector("[data-stage0-boot-btn]")?;
@@ -848,6 +848,45 @@ fn wait_desktop_ready(page: &Page<'_>) -> Result<(u64, u64)> {
     Ok((comp_pid, shell_pid))
 }
 
+/// Open the desktop topbar System Menu after two animation frames of layout/focus settle,
+/// retrying clicks while transient iframe focus (`on:focusout`) dismisses the popover
+/// (matching `gui_apps.rs`, `#1143` `system-menu-lock`).
+fn open_system_menu(page: &Page<'_>) -> Result<()> {
+    let _ = page.evaluate_async(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+    )?;
+    let deadline = Instant::now() + READY;
+    loop {
+        let already_open = page
+            .evaluate(
+                r#"Boolean(document.querySelector('[role="menu"][aria-label="System Menu"]')?.checkVisibility({checkVisibilityCSS:true, checkOpacity:true}))"#,
+            )
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if already_open {
+            return Ok(());
+        }
+        page.click_selector(".topbar .wordmark-btn")?;
+        if page
+            .wait_for(
+                Duration::from_secs(2),
+                POLL,
+                r#"Boolean(document.querySelector('[role="menu"][aria-label="System Menu"]')?.checkVisibility({checkVisibilityCSS:true, checkOpacity:true}))"#,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return visible(page, r#"[role="menu"][aria-label="System Menu"]"#);
+        }
+        let _ = page.evaluate_async(
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        )?;
+    }
+}
+
 fn click_menu_item(page: &Page<'_>, label_substr: &str) -> Result<()> {
     let point = page.evaluate(&format!(
         r#"(() => {{
@@ -928,8 +967,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 1. Open macOS-style System / Power Menu via the top-left wordmark button.
     visible(page, ".topbar .wordmark-btn")?;
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     let menu_check = page.evaluate(
         r#"(() => {
             const menu = document.querySelector('[role="menu"][aria-label="System Menu"]');
@@ -997,8 +1035,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
     if pw["status"] != 0 {
         return Err(CdpError::Message(format!("passwd user failed: {pw}")));
     }
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     click_menu_item(page, "Lock Screen")?;
     visible(page, ".greeter-modal-overlay #lock-password")?;
     page.fill_input(".greeter-modal-overlay #lock-password", "wrong-password-123")?;
@@ -1051,8 +1088,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
             "unexpected .graphical-ended-banner after restartGraphical: {ended_banner}"
         )));
     }
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     click_menu_item(page, "System Settings")?;
     visible(page, r#".surface[data-app-id="settings"]"#)?;
 
@@ -1060,8 +1096,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
     //    must complete cleanly without `serially` deadlock or spurious `.graphical-ended-banner`.
     // 6a. Normal Reboot reloads cleanly without `?boot_menu=1` or power error.
     page.evaluate("window.__e2ePowerMarker = 'pre-reboot'")?;
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     page.click_selector(r#"[data-sys-menu-action="reboot"]"#)?;
     page.wait_for(
         READY,
@@ -1084,8 +1119,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 6b. Reboot to Boot Menu shuts down cleanly and reopens the Stage 0 boot menu.
     page.evaluate("window.__e2ePowerMarker = 'pre-boot-menu'")?;
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     page.click_selector(r#"[data-sys-menu-action="reboot-boot-menu"]"#)?;
     page.wait_for(
         READY,
@@ -1103,8 +1137,7 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 6c. Power Off shuts down cleanly into `[data-poweroff-overlay="1"]` with no error/ended banner,
     //     and Power On boots back cleanly.
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     page.click_selector(r#"[data-sys-menu-action="poweroff"]"#)?;
     visible(page, r#"[data-poweroff-overlay="1"]"#)?;
     let poweroff_diag = page.evaluate(
@@ -1137,8 +1170,7 @@ fn desktop_shell(ctx: &SuiteContext<'_>) -> Result<()> {
     wait_desktop_ready(page)?;
 
     // 1. Launch Settings as a sandboxed opaque Document GUI app alongside Terminal & Files.
-    page.click_selector(".topbar .wordmark-btn")?;
-    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    open_system_menu(page)?;
     click_menu_item(page, "System Settings")?;
     visible(page, r#".surface[data-app-id="settings"]"#)?;
     let settings_frame = page.opaque_frame(r#".surface[data-app-id="settings"] iframe"#, READY)?;

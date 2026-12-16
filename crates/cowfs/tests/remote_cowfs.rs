@@ -847,3 +847,158 @@ fn mounting_snapshot_device_repins_exact_root_after_name_reuse() {
     })
     .unwrap();
 }
+
+#[test]
+fn r7_h23_mounted_remote_tar_dry_run_and_staging_preserve_live_writer_fence() {
+    use cowtree::HeadStore;
+    use os_cowfs::CowFsConfig;
+    use os_cowfs::oci_tar::{
+        OciTarImportOptions, OciTarLayerInput, import_oci_tar_layers_into_mounted,
+    };
+
+    now_or_never(async {
+        let p = Rc::new(Peer::default());
+        let fs = writer(&p, "live-remote").await;
+        let cred = Cred::root();
+        let clock: Rc<dyn Fn() -> vfs::Timespec> = {
+            let p = Rc::clone(&p);
+            Rc::new(move || vfs::Timespec {
+                sec: p.time.get(),
+                nsec: 0,
+            })
+        };
+
+        // Build a tar archive with an out-of-line payload (> 2 KiB) so staging performs a real
+        // remote `PUT /api/volumes/packs/<id>` under its own scoped writer fence.
+        let payload = vec![0x5a_u8; 4096];
+        let mut tb = tar::Builder::new(Vec::new());
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_mode(0o644);
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mtime(1_700_000_000);
+        hdr.set_cksum();
+        tb.append_data(&mut hdr, "etc/remote-payload.bin", payload.as_slice())
+            .unwrap();
+        let archive = tb.into_inner().unwrap();
+
+        let live_store = fs.head_store_rc();
+        let head_before = fs.current_head();
+        let fixed_ts = 1_700_000_555u64;
+
+        // 1. Remote dry-run stages into an isolated scoped volume without mutating live mount
+        //    volume ID, head, epoch, or writer fence.
+        let dry = import_oci_tar_layers_into_mounted(
+            &fs,
+            &[OciTarLayerInput {
+                bytes: &archive,
+                expected_diff_id: None,
+            }],
+            &OciTarImportOptions {
+                stage_timestamp_secs: Some(fixed_ts),
+                dry_run: true,
+                ..Default::default()
+            },
+            Some("ignored-snap"),
+            CowFsConfig::remote(Rc::clone(&clock)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry.volume, "live-remote");
+        assert_eq!(fs.volume_id().0, "live-remote");
+        assert_eq!(fs.current_head(), head_before);
+        assert!(live_store.check_writer_deadline().is_ok());
+        assert_eq!(p.heads.list_volumes().await.unwrap().len(), 1);
+
+        // 2. Rejected guarded staging (`ESTALE`) also leaves live volume ID, head, and writer
+        //    fence untouched and cleans up its temporary staging volume.
+        let wrong_root = cowtree::Digest::from_hex(&"cc".repeat(48)).unwrap();
+        let err = import_oci_tar_layers_into_mounted(
+            &fs,
+            &[OciTarLayerInput {
+                bytes: &archive,
+                expected_diff_id: None,
+            }],
+            &OciTarImportOptions {
+                expected_root_digest: Some(wrong_root),
+                stage_timestamp_secs: Some(fixed_ts),
+                ..Default::default()
+            },
+            Some("bad-snap"),
+            CowFsConfig::remote(Rc::clone(&clock)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, Errno::ESTALE);
+        assert_eq!(fs.volume_id().0, "live-remote");
+        assert_eq!(fs.current_head(), head_before);
+        assert!(live_store.check_writer_deadline().is_ok());
+        assert_eq!(p.heads.list_volumes().await.unwrap().len(), 1);
+
+        // 3. Live lease renewal (`Op::Renew`) and subsequent out-of-line pack write (`PUT` with
+        //    `X-OS-Volume`, `X-OS-Incarnation`, `X-OS-Fence`) + commit on the live mount succeed!
+        p.tick(20).await;
+        assert!(live_store.check_writer_deadline().is_ok());
+        let puts_before = p.puts.get();
+        let live_data = vec![0x33_u8; 4096];
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true);
+        let (_, fd) = fs
+            .create(&cred, &fs.root(), "after-dry-run.bin", 0o644, &opts)
+            .await
+            .unwrap();
+        fs.write_at(&fd, &live_data, WriteAt::Offset(0))
+            .await
+            .unwrap();
+        fs.release(&fd).await.unwrap();
+        let post_write_head = fs.commit_tx_group().await.unwrap();
+        assert_eq!(post_write_head.volume.0, "live-remote");
+        assert_eq!(post_write_head.epoch, head_before.epoch + 1);
+        assert_eq!(post_write_head.incarnation, head_before.incarnation);
+        assert_eq!(post_write_head.fence, head_before.fence);
+        assert!(p.puts.get() > puts_before);
+
+        // 4. Re-preview against the updated head and adopt with matching `expected_root_digest`.
+        let dry2 = import_oci_tar_layers_into_mounted(
+            &fs,
+            &[OciTarLayerInput {
+                bytes: &archive,
+                expected_diff_id: None,
+            }],
+            &OciTarImportOptions {
+                stage_timestamp_secs: Some(fixed_ts),
+                dry_run: true,
+                ..Default::default()
+            },
+            None,
+            CowFsConfig::remote(Rc::clone(&clock)),
+        )
+        .await
+        .unwrap();
+        let expected = cowtree::Digest::from_hex(&dry2.root).unwrap();
+        let adopted = import_oci_tar_layers_into_mounted(
+            &fs,
+            &[OciTarLayerInput {
+                bytes: &archive,
+                expected_diff_id: None,
+            }],
+            &OciTarImportOptions {
+                expected_root_digest: Some(expected),
+                stage_timestamp_secs: Some(fixed_ts),
+                ..Default::default()
+            },
+            Some("ok-snap"),
+            CowFsConfig::remote(Rc::clone(&clock)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(adopted.root, dry2.root);
+        assert_eq!(fs.current_head().root, expected);
+        assert_eq!(fs.volume_id().0, "live-remote");
+        assert!(live_store.check_writer_deadline().is_ok());
+        assert_eq!(p.heads.list_volumes().await.unwrap().len(), 1);
+        assert_eq!(contents(&fs, "after-dry-run.bin", live_data.len()).await, live_data);
+        fs.close_clean().await.unwrap();
+    })
+    .unwrap();
+}

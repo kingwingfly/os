@@ -1370,8 +1370,16 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
   assert.ok(!settingsHtml.includes('org:default'), 'Settings HTML must not hardcode org:default');
   // cloud_fs remains unchecked by default.
   assert.match(settingsHtml, /<input type="checkbox" name="cloud_fs">/);
-  // OCI disabled with Phase 3 dual-signature verification label.
-  assert.match(settingsHtml, /<option value="oci" disabled>[^<]*coming in Phase 3 after dual-signature verification/i);
+  // Phase 3 (#134): OCI image-backed DDI option is unlocked with dual-signature verification label.
+  assert.match(settingsHtml, /<option value="oci">[^<]*Image-backed DDI[^<]*Dual-Sig Verified/i);
+  assert.ok(!/<option value="oci" disabled>/i.test(settingsHtml), 'Phase 3 must unlock oci backing option');
+  assert.ok(settingsHtml.includes('id="settings-tab-catalog"'), 'missing #settings-tab-catalog');
+  assert.ok(settingsHtml.includes('id="settings-pane-catalog"'), 'missing #settings-pane-catalog');
+  assert.match(settingsHtml, /3rd-party public community images are disabled/i);
+  assert.match(settingsHtml, /Preserves ELF binaries &amp; arbitrary files; enforces archive safety &amp; quotas only/i);
+  assert.ok(settingsJs.includes('let catalogLoadSeq = 0;'), 'missing monotonic catalogLoadSeq');
+  assert.ok(settingsJs.includes('resetCatalogSessionState()'), 'missing resetCatalogSessionState()');
+  assert.ok(!/\binnerHTML\b|\bouterHTML\b|window\.confirm\(/.test(settingsJs), 'Settings JS must never use innerHTML or window.confirm');
   // All existing + new IAM subtabs present.
   for (const tab of ['members', 'invites', 'pubkeys', 'dek', 'policies', 'sa', 'audit']) {
     assert.ok(settingsHtml.includes(`data-iam-tab="${tab}"`), `missing IAM tab ${tab}`);
@@ -1389,7 +1397,7 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
   assert.ok(mountsJs.includes('gen #${'));
 
   // Rust portal contract matches wire tags.
-  for (const variant of ['CloudApi {', 'CloudSudo {', 'GeneratePublisherKey {', 'RewrapPublisherKey {', 'ApproveDekRequest {', 'RotateVolumeDek {', 'CloudApiResult {']) {
+  for (const variant of ['CloudApi {', 'CloudSudo {', 'GeneratePublisherKey {', 'RewrapPublisherKey {', 'PublishCatalogDdi {', 'VerifyCatalog {', 'ApproveDekRequest {', 'RotateVolumeDek {', 'CloudApiResult {']) {
     assert.ok(portalRs.includes(variant), `missing portal.rs variant ${variant}`);
   }
 });
@@ -1810,6 +1818,14 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
       false,
       'R7 H3: omitted expectedSessionGen must still require live binding.cloudAccess',
     );
+    assert.equal(
+      livePortalCloudAccess(
+        { kind: 'account', surface: 1, action: { action: 'cloud_sign_out' }, cloudSessionGen: 7, selfSignOutGen: null },
+        { requireSameSessionGen: true, expectedSessionGen: 7 },
+      ),
+      false,
+      'R8 L1: unstamped portal (selfSignOutGen: null) must be rejected when binding.cloudAccess is false',
+    );
     bindingCloudAccess = true;
     assert.equal(
       livePortalCloudAccess({ ...signOutPortal, cloudSessionGen: 7 }, { requireSameSessionGen: true }),
@@ -1826,4 +1842,1964 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
     if (origNav === undefined) delete globalThis.navigator;
     else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
   }
+});
+
+test('Phase 3 (#134): PublishCatalogDdi portalVaultGrants binding/swap/replay rejection & Stage 1 crypttab zeroization', async t => {
+  const {
+    createVaultHost,
+    createStage1CrypttabBroker,
+    PORTAL_BOUND_VAULT_RPCS,
+  } = await import('../web/kernel/vault-host.js');
+  const { webcrypto } = await import('node:crypto');
+
+  assert.ok(PORTAL_BOUND_VAULT_RPCS.has('vault_sign_publisher_dual'));
+
+  const host = createVaultHost({
+    cryptoApi: webcrypto,
+    requirePortalGrant: true,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 }),
+  });
+  t.after(() => host.close());
+
+  const digestA = 'a'.repeat(96);
+  const digestB = 'b'.repeat(96);
+  const baseAction = {
+    action: 'publish_catalog_ddi',
+    org_slug: 'acme',
+    publisher_key_id: 'pk:acme:main',
+    scope: 'org',
+    kind: 'rootfs',
+    slug: 'app-base',
+    version: '1.0.0',
+    root_digest_sha384: digestA,
+    tenant: 'org-acme',
+    volume_id: 'vol-42',
+    oci_ref: 'oci://reg.local/acme/app-base:1.0.0',
+  };
+  const baseRpcArgs = {
+    orgSlug: 'acme',
+    publisherKeyId: 'pk:acme:main',
+    scope: 'org',
+    kind: 'rootfs',
+    slug: 'app-base',
+    version: '1.0.0',
+    rootDigestSha384: digestA,
+    tenant: 'org-acme',
+    volumeId: 'vol-42',
+    ociRef: 'oci://reg.local/acme/app-base:1.0.0',
+  };
+
+  // Reject 3rd-party public scope and non-official delegation_id at grant issuance.
+  assert.throws(
+    () => host.issuePortalVaultGrant({ ...baseAction, scope: 'public' }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.code === 'forbidden_scope' && err?.status === 403,
+  );
+  assert.throws(
+    () => host.issuePortalVaultGrant({ ...baseAction, delegation_id: 'del-1' }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.errno === 'EACCES',
+  );
+  assert.throws(
+    () => host.issuePortalVaultGrant({ ...baseAction, volume_id: null }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.errno === 'EINVAL',
+  );
+
+  // Missing grant token fails closed.
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', baseRpcArgs, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+  );
+
+  // Field-swap on every single canonical field must fail closed AND consume the single-use grant!
+  for (const [field, badVal] of [
+    ['orgSlug', 'evil-org'],
+    ['publisherKeyId', 'pk:acme:other'],
+    ['scope', 'private'],
+    ['kind', 'boot'],
+    ['slug', 'other-slug'],
+    ['version', '2.0.0'],
+    ['rootDigestSha384', digestB],
+    ['tenant', 'org-evil'],
+    ['volumeId', 'vol-99'],
+    ['ociRef', 'oci://evil.local/x:1'],
+  ]) {
+    const tok = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+    await assert.rejects(
+      () => host.handleRpc(
+        'vault_sign_publisher_dual',
+        { ...baseRpcArgs, [field]: badVal },
+        { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tok },
+      ),
+      err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+      `swapping '${field}' must fail closed`,
+    );
+    // Replay of the exact same token with valid args MUST ALSO fail (consumed synchronously).
+    await assert.rejects(
+      () => host.handleRpc(
+        'vault_sign_publisher_dual',
+        baseRpcArgs,
+        { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tok },
+      ),
+      err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+      `replaying consumed token after '${field}' swap must fail`,
+    );
+  }
+
+  // Wrong RPC type, wrong PID, wrong cloudSessionGen, wrong UID, and vault lock all fail closed.
+  const tokWrongRpc = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+  await assert.rejects(
+    () => host.handleRpc('vault_rewrap_publisher_key', { orgSlug: 'acme', publisherKeyId: 'pk:acme:main' }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tokWrongRpc }),
+    err => err?.code === 'unauthorized_portal',
+  );
+  const tokWrongGen = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', baseRpcArgs, { pid: 10, expectedUid: 1000, cloudSessionGen: 2, portalGrantToken: tokWrongGen }),
+    err => err?.code === 'cloud_session_changed' && err?.errno === 'ESTALE',
+  );
+  const tokLocked = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+  host.zeroizeCustody({ bumpLockEpoch: true });
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', baseRpcArgs, { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tokLocked }),
+    err => err?.code === 'vault_locked' || err?.code === 'unauthorized_portal',
+  );
+
+  // Valid grant for delegationId on official_public succeeds through grant check (then fails vault_locked since locked).
+  const tokOfficial = host.issuePortalVaultGrant(
+    {
+      action: 'publish_catalog_ddi',
+      org_slug: 'personal-0',
+      publisher_key_id: 'pk:root:official',
+      scope: 'official_public',
+      kind: 'rootfs',
+      slug: 'os-base',
+      version: '3.0.0',
+      root_digest_sha384: digestA,
+      delegation_id: 'del-root-1',
+    },
+    { pid: 10, expectedUid: 1000, cloudSessionGen: 1 },
+  );
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_sign_publisher_dual',
+      {
+        orgSlug: 'personal-0',
+        publisherKeyId: 'pk:root:official',
+        scope: 'official_public',
+        kind: 'rootfs',
+        slug: 'os-base',
+        version: '3.0.0',
+        rootDigestSha384: digestA,
+        delegationId: 'del-root-2',
+      },
+      { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tokOfficial },
+    ),
+    err => err?.code === 'unauthorized_portal',
+  );
+
+  // --- Stage 1 interactive crypttab passphrase broker zeroization tests ---
+  const events = [];
+  let seqId = 0;
+  const timers = new Map();
+  let nextTimer = 1;
+  const broker = createStage1CrypttabBroker({
+    broadcast: (event, value) => events.push({ event, value }),
+    randomId: () => `req-${++seqId}`,
+    timeoutMs: 60_000,
+    setTimer: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+    clearTimer: (id) => { timers.delete(id); },
+  });
+
+  // 1. Valid reply hands off bytes AND zeroizes incoming transferred Uint8Array synchronously.
+  const p1 = broker.prompt(JSON.stringify({
+    qualifiedEntryId: 'cloud:org-acme/vol-boot/os-prod.conf',
+    mapperName: 'var_crypt',
+    device: '/var/crypt/var.img',
+    attempt: 1,
+    maxTries: 3,
+    readonly: false,
+    error: null,
+  }));
+  assert.equal(events[0].event, 'stage1-crypttab-prompt');
+  assert.equal(events[0].value.qualifiedEntryId, 'cloud:org-acme/vol-boot/os-prod.conf');
+  assert.equal(events[0].value.requestId, 'req-1');
+  const incoming = new TextEncoder().encode('super-secret-passphrase');
+  const r1 = broker.reply({ requestId: 'req-1', cancelled: false, passphrase: incoming });
+  assert.deepEqual(r1, { ok: true, accepted: true, cancelled: false });
+  assert.ok(incoming.every(b => b === 0), 'incoming passphrase Uint8Array MUST be zeroized in finally');
+  const got1 = await p1;
+  assert.equal(new TextDecoder().decode(got1), 'super-secret-passphrase');
+  got1.fill(0);
+  assert.equal(broker.pendingCount(), 0);
+
+  // 2. Stale/replayed requestId still zeroizes incoming buffer!
+  const staleBuf = new TextEncoder().encode('late-secret');
+  const rStale = broker.reply({ requestId: 'req-1', passphrase: staleBuf });
+  assert.deepEqual(rStale, { ok: true, accepted: false, cancelled: true });
+  assert.ok(staleBuf.every(b => b === 0), 'stale reply passphrase buffer MUST be zeroized');
+
+  // 3. Explicit cancel with stray buffer resolves null AND zeroizes buffer.
+  const p2 = broker.prompt({ qualifiedEntryId: 'local:os-local.conf', mapperName: 'home', device: '/var/h.img', attempt: 2, maxTries: 3 });
+  const cancelBuf = new TextEncoder().encode('should-wipe');
+  const r2 = broker.reply({ requestId: 'req-2', cancelled: true, passphrase: cancelBuf });
+  assert.deepEqual(r2, { ok: true, accepted: true, cancelled: true });
+  assert.ok(cancelBuf.every(b => b === 0), 'canceled passphrase buffer MUST be zeroized');
+  assert.equal(await p2, null);
+
+  // 4. Timeout resolves null & emits closed event.
+  const p3 = broker.prompt({ qualifiedEntryId: 'local:os-local.conf', mapperName: 'data', device: '/var/d.img', attempt: 1, maxTries: 1 });
+  const [tid, tfn] = [...timers.entries()][0];
+  timers.delete(tid);
+  tfn();
+  assert.equal(await p3, null);
+  assert.equal(events.at(-1).event, 'stage1-crypttab-prompt-closed');
+  assert.equal(events.at(-1).value.reason, 'timeout');
+
+  // 5. cancelAll on vault lock resolves null immediately.
+  const p4 = broker.prompt({ qualifiedEntryId: 'local:os-local.conf', mapperName: 'logs', device: '/var/l.img', attempt: 1, maxTries: 2 });
+  broker.cancelAll('vault_locked');
+  assert.equal(await p4, null);
+  assert.equal(broker.pendingCount(), 0);
+});
+
+test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separate from root_digest_sha384 and enforces verified canonical catalog items', async () => {
+  const [settingsSrc, vaultWorkerSrc, bridgeSrc] = await Promise.all([
+    readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/kernel/vault-worker.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
+  ]);
+
+  // H9: Raw `.tar` digest MUST be returned as `archive_sha384`, NEVER written into `[data-catalog-pub-digest]`.
+  assert.equal(
+    /digestInp\.value\s*=\s*info\./.test(settingsSrc),
+    false,
+    'H9: handleCatalogTarSelected must NEVER write raw tar SHA-384 into root_digest_sha384 input',
+  );
+  assert.ok(settingsSrc.includes('archive_sha384'), 'H9: inspectTarArchiveFile must name raw tar digest archive_sha384');
+  assert.ok(
+    settingsSrc.includes('statusEl.dataset.archiveSha384 = info.archive_sha384'),
+    'H9: Settings must record archive_sha384 strictly as pre-check status metadata',
+  );
+  assert.ok(
+    settingsSrc.includes('root_digest_sha384 === catalogTarState.archive_sha384'),
+    'H9: Publish handler must reject submitting raw tar archive_sha384 as root_digest_sha384',
+  );
+  assert.ok(
+    settingsSrc.includes('if (!volume_id && !oci_ref)'),
+    'H9: Publish handler must require a materialized backing target (tenant+volume_id or oci_ref)',
+  );
+
+  // H13: Behavioral check on canonicalCatalogItemId & isActionableVerifiedCatalogItem extracted from settings.js.
+  const helperStart = settingsSrc.indexOf('function canonicalCatalogItemId(item)');
+  const helperEnd = settingsSrc.indexOf('async function handleCatalogTarSelected(file)');
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'canonical catalog helpers must exist in settings.js');
+  const {
+    canonicalCatalogItemId,
+    isActionableVerifiedCatalogItem,
+    isDigestPinnedOciRef,
+    validateCatalogPublishBacking,
+  } = new Function(
+    `${settingsSrc.slice(helperStart, helperEnd)}; return { canonicalCatalogItemId, isActionableVerifiedCatalogItem, isDigestPinnedOciRef, validateCatalogPublishBacking };`,
+  )();
+  const goodDigest = 'a'.repeat(96);
+  const validOrg = {
+    id: 'ddi:acme:rootfs:1.0.0',
+    scope: 'org',
+    publisher: 'org:acme',
+    slug: 'rootfs',
+    version: '1.0.0',
+    root_digest_sha384: goodDigest,
+    revoked: false,
+    verification: { status: 'verified' },
+  };
+  const validOfficial = {
+    id: 'ddi:official_public:os-base:4.0.0',
+    scope: 'official_public',
+    publisher: 'root',
+    slug: 'os-base',
+    version: '4.0.0',
+    root_digest_sha384: goodDigest,
+    revoked: false,
+    verification: { status: 'verified' },
+  };
+  assert.equal(canonicalCatalogItemId(validOrg), 'ddi:acme:rootfs:1.0.0');
+  assert.equal(canonicalCatalogItemId(validOfficial), 'ddi:official_public:os-base:4.0.0');
+  assert.equal(isActionableVerifiedCatalogItem(validOrg), true);
+  assert.equal(isActionableVerifiedCatalogItem(validOfficial), true);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, id: 'ddi:evil:rootfs:1.0.0' }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, publisher: 'root' }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOfficial, publisher: 'org:acme' }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, verification: { status: 'invalid' } }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, revoked: true }), false);
+
+  // R2-H11 [UI]: Reject tag-only OCI refs, uppercase digests, `ddi:`, `oci://`, and unpaired volume_id/tenant!
+  const sha256Good = '0123456789abcdef'.repeat(4);
+  assert.equal(isDigestPinnedOciRef(`acme/rootfs@sha256:${sha256Good}`), true);
+  assert.equal(isDigestPinnedOciRef(`oci:registry.example.com/acme/rootfs@sha256:${sha256Good}`), true);
+  for (const badRef of [
+    'acme/rootfs:1.0.0',
+    'oci:acme/rootfs:latest',
+    `oci://registry.local/acme/rootfs@sha256:${sha256Good}`,
+    `acme/rootfs:1.0.0@sha256:${sha256Good}`,
+    `acme/rootfs@sha256:${sha256Good.toUpperCase()}`,
+    `acme/rootfs@sha256:${'a'.repeat(63)}`,
+    'ddi:acme:rootfs:1.0.0',
+    `acme/../evil@sha256:${sha256Good}`,
+    '',
+  ]) {
+    assert.equal(isDigestPinnedOciRef(badRef), false, `R2-H11: must reject oci_ref "${badRef}"`);
+  }
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: 'vol-1', oci_ref: null }).ok, true);
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: null, oci_ref: `acme/rootfs@sha256:${sha256Good}` }).ok, true);
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: 'vol-1', oci_ref: `acme/rootfs@sha256:${sha256Good}` }).ok, true);
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: 'vol-1', oci_ref: null }).ok, false, 'R2-H11: volume_id without tenant must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: 'vol-1', oci_ref: `acme/rootfs@sha256:${sha256Good}` }).ok, false, 'R2-H11: volume_id without tenant with oci_ref must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: null, oci_ref: null }).ok, false, 'R2-H11: tenant without volume_id must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: null, oci_ref: 'acme/rootfs:1.0.0' }).ok, false, 'R2-H11: tag-only oci_ref must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: 'vol-1', oci_ref: 'acme/rootfs:latest' }).ok, false, 'R2-H11: tag-only oci_ref alongside volume must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: null, oci_ref: null }).ok, false, 'R2-H11: empty backing must be rejected');
+  assert.ok(settingsSrc.includes('validateCatalogPublishBacking({ tenant, volume_id, oci_ref })'));
+
+  assert.equal(
+    settingsSrc.includes('root=cowfs:remote:') || settingsSrc.includes('root=oci:catalog:'),
+    false,
+    'H13: Add boot entry drawer must not synthesize unsupported root strings from raw locators without a claim',
+  );
+  assert.ok(
+    settingsSrc.includes('saveBtn.disabled = busy || !matchingSr;'),
+    'H13: Write BLS Entry button must remain disabled until a verified claim matches',
+  );
+  // R2-H15: Separate consuming workspace `target_scope_org` wired across settings.js + compat-bridge.js!
+  assert.ok(
+    settingsSrc.includes('scopeOrg: catalogTargetOrg || catalogOrgFilter || orgSlug'),
+    'R2-H15: Pin button must store pins in consuming target org scope before browse filter',
+  );
+  assert.ok(
+    settingsSrc.includes('if (target_scope_org) msg.target_scope_org = target_scope_org;'),
+    'R2-H15: verifyCatalogCall must forward explicit target_scope_org separately from org filter',
+  );
+  assert.ok(
+    settingsSrc.includes("targetOrgSel.dataset.catalogTargetOrg = ''")
+    && settingsSrc.includes("e.target.matches('[data-catalog-target-org]')"),
+    'R2-H15: Settings UI must expose consuming destination org selector and re-verify on change',
+  );
+  assert.ok(
+    settingsSrc.includes('verifiedScopeId !== expectedScopeId'),
+    'R2-H15: Claim submit must guard against claiming into an org whose pin scope was not verified',
+  );
+  assert.ok(
+    bridgeSrc.includes('targetScopeOrg: action.target_scope_org ?? null'),
+    'R2-H15: compat-bridge must forward target_scope_org into portal_verify_catalog',
+  );
+
+  // H12 static parity check: vault-worker excludes PORTAL_BOUND_VAULT_RPCS.
+  assert.ok(vaultWorkerSrc.includes('PORTAL_BOUND_VAULT_RPCS'));
+  assert.ok(vaultWorkerSrc.includes('requirePortalGrant: true'));
+});
+
+test('Phase 3 R3-H19 & R3-H20: portal_cloud_api routes /api/volumes/* to volumes mint kind without cross-coalescing and prepareCloudForCmdline rejects conflicting cloudImageRef', async () => {
+  const vm = await import('node:vm');
+  const { webcrypto } = await import('node:crypto');
+  const { fileURLToPath } = await import('node:url');
+  const esbuild = await import('esbuild');
+  const { createPortalCloudMintCoalescer } = await import('../web/kernel/vault-host.js');
+
+  // 1. Coalescer separates concurrent `cloud_control` and `volumes` mints for the same PID.
+  const calls = [];
+  const gates = new Map();
+  const coalescer = createPortalCloudMintCoalescer({
+    mintFn: async ({ kind, pid, expectedUid, forceRefresh }) => {
+      calls.push({ kind, pid, expectedUid, forceRefresh });
+      return await new Promise(resolve => { gates.set(kind, resolve); });
+    },
+  });
+  const g0 = coalescer.getSessionGen();
+  const pCc1 = coalescer.coalesce(42, 1000, false, null, g0, 'cloud_control');
+  const pCc2 = coalescer.coalesce(42, 1000, false, null, g0); // defaults to cloud_control
+  const pVol1 = coalescer.coalesce(42, 1000, false, null, g0, 'volumes');
+  const pVol2 = coalescer.coalesce(42, 1000, false, null, g0, 'volumes');
+  assert.equal(calls.length, 2, 'R3-H19: distinct mint kinds must not coalesce onto one another');
+  assert.deepEqual(calls.map(c => c.kind).sort(), ['cloud_control', 'volumes']);
+  gates.get('cloud_control')({ ok: true, token: 'tok-cc', uid: 1000 });
+  gates.get('volumes')({ ok: true, token: 'tok-vol', uid: 1000 });
+  const [rCc1, rCc2, rVol1, rVol2] = await Promise.all([pCc1, pCc2, pVol1, pVol2]);
+  assert.equal(rCc1.token, 'tok-cc');
+  assert.equal(rCc2.token, 'tok-cc');
+  assert.equal(rVol1.token, 'tok-vol');
+  assert.equal(rVol2.token, 'tok-vol');
+
+  // 2. Live compiled `web/kernel/client.js` VM verification of `portal_cloud_api` (R3-H19)
+  //    and `prepareCloudForCmdline` (R3-H20).
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const built = await esbuild.build({
+    absWorkingDir: rootDir,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    format: 'iife',
+    minify: false,
+    write: false,
+    define: {
+      __OS_BUILD_ASSET_SIZES__: JSON.stringify({}),
+      __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const rawIife = built.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  const closeIdx = rawIife.lastIndexOf('})();');
+  assert.ok(closeIdx > 0);
+  const instrumented = `${rawIife.slice(0, closeIdx)}
+self.__r4Test = {
+  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
+  invokePortalCloudApi: async (reqId, method, path, bodyJson = null, expectedUid = 1000) => {
+    login = {
+      epoch: 1,
+      current: () => ({ connected: true, session: { id: 'sess-r4', uid: 1000, generation: 1 } }),
+    };
+    const sess = guiSession();
+    const binding = {
+      pid: 77,
+      endpoint: 1,
+      uid: 1000,
+      session: 'sess-r4',
+      loginGeneration: 1,
+      isSettings: true,
+      isMounts: false,
+      cloudAccess: true,
+    };
+    guiPortals.set(reqId, {
+      request: reqId,
+      surface: 1,
+      pid: 77,
+      endpoint: 1,
+      kind: 'account',
+      action: { action: 'cloud_api', method, path, body_json: bodyJson, expected_uid: expectedUid },
+      session: sess,
+      isSettings: true,
+      isMounts: false,
+      cloudAccess: true,
+      cloudSessionGen: portalCloudMint.getSessionGen(),
+      selfSignOutGen: null,
+    });
+    kernel.gui_surface_binding = () => JSON.stringify(binding);
+    try {
+      return await dispatch({
+        type: 'portal_cloud_api',
+        args: { portalRequest: reqId, method, path, bodyJson, expectedUid },
+      }, 1, 1);
+    } finally {
+      guiPortals.delete(reqId);
+    }
+  },
+};
+})();`;
+
+  const mintedKinds = [];
+  const fetchTokens = [];
+  const signInScopes = [];
+  let cloudState = { signed_in: true, cloud_user: 'alice', cloud_uid: 1000, scope: {} };
+  let fetchImpl = async (url, init) => {
+    fetchTokens.push({ url, method: init?.method, token: init?.headers?.['X-Process-Token'] });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  let mintGate = null;
+  const mockKernel = {
+    cloud_status: () => JSON.stringify(cloudState),
+    cloud_sign_in: async (user, uid, _gid, _groups, scopeJson) => {
+      const parsedScope = JSON.parse(scopeJson);
+      signInScopes.push(parsedScope);
+      cloudState = { signed_in: true, cloud_user: user, cloud_uid: uid, scope: parsedScope };
+      return JSON.stringify(cloudState);
+    },
+    cloud_mint_portal_auth: async (kind, pid, expectedUid) => {
+      mintedKinds.push({ kind, pid, expectedUid });
+      if (mintGate) await mintGate(kind);
+      return JSON.stringify({
+        ok: true,
+        token: `tok-${kind}-${pid}`,
+        instance_id: 'inst-r4',
+        uid: 1000,
+      });
+    },
+    gui_session_id: () => 1,
+    gui_endpoint_live: () => true,
+    clear_volume_key_material: () => {},
+  };
+  const sandbox = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly,
+    TextEncoder,
+    TextDecoder,
+    Headers,
+    Request,
+    Response,
+    URL,
+    URLSearchParams,
+    AbortController,
+    Blob,
+    Uint8Array,
+    Int8Array,
+    ArrayBuffer,
+    DataView,
+    FinalizationRegistry,
+    BroadcastChannel: undefined,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    navigator: { onLine: true },
+    importScripts() {},
+    fetch: async (url, init) => await fetchImpl(String(url), init),
+    postMessage() {},
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      throw new Error(`unexpected dynamic import: ${spec}`);
+    },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(instrumented, sandbox);
+  sandbox.__r4Test.setKernel(mockKernel);
+
+  // R3-H19: portal_cloud_api routes /api/volumes/* through `volumes` and /api/cloud/* through `cloud_control`.
+  const routes = [
+    ['GET', '/api/cloud/orgs', null, 'cloud_control'],
+    ['GET', '/api/volumes/vol-1/dek-requests?tenant=org-acme', null, 'volumes'],
+    ['POST', '/api/volumes/vol-1/dek-requests/dr-1/deny', '{}', 'volumes'],
+    ['POST', '/api/volumes/vol-1/dek-requests/dr-1/approve', '{}', 'volumes'],
+    ['GET', '/api/volumes/members-keys?volume=vol-1', null, 'volumes'],
+  ];
+  for (let i = 0; i < routes.length; i++) {
+    const [method, path, body, wantKind] = routes[i];
+    const res = await sandbox.__r4Test.invokePortalCloudApi(9100 + i, method, path, body, 1000);
+    assert.equal(res.http_status, 200, `R3-H19: expected 200 for ${method} ${path}, got ${JSON.stringify(res)}`);
+    assert.equal(mintedKinds[i].kind, wantKind, `R3-H19: ${method} ${path} must mint ${wantKind}`);
+    assert.equal(fetchTokens[i].token, `tok-${wantKind}-77`, `R3-H19: ${method} ${path} must send ${wantKind} token`);
+  }
+
+  // R3-H19: Concurrent /api/cloud/* + /api/volumes/* calls on same PID do not share stripped token!
+  mintedKinds.length = 0;
+  fetchTokens.length = 0;
+  const kindResolvers = new Map();
+  mintGate = kind => new Promise(resolve => { kindResolvers.set(kind, resolve); });
+  const concCloud = sandbox.__r4Test.invokePortalCloudApi(9201, 'GET', '/api/cloud/orgs', null, 1000);
+  const concVol = sandbox.__r4Test.invokePortalCloudApi(9202, 'GET', '/api/volumes/vol-1/dek-requests', null, 1000);
+  await Promise.resolve();
+  assert.deepEqual(mintedKinds.map(m => m.kind).sort(), ['cloud_control', 'volumes']);
+  kindResolvers.get('cloud_control')();
+  kindResolvers.get('volumes')();
+  await Promise.all([concCloud, concVol]);
+  mintGate = null;
+  const byUrl = new Map(fetchTokens.map(e => [e.url, e.token]));
+  assert.equal(byUrl.get('/api/cloud/orgs'), 'tok-cloud_control-77');
+  assert.equal(byUrl.get('/api/volumes/vol-1/dek-requests'), 'tok-volumes-77');
+
+  // R3-H20: Explicit conflicting or absent cloudImageRef fails closed (`not_bootable`) without cloud_sign_in!
+  const digA = 'a'.repeat(64);
+  const digB = 'b'.repeat(64);
+  const refA = `acme/app@sha256:${digA}`;
+  const refB = `acme/app@sha256:${digB}`;
+  let ctxImageRef = refB;
+  cloudState = { signed_in: false };
+  signInScopes.length = 0;
+  fetchImpl = async url => {
+    if (url === '/api/cloud/context') {
+      return new Response(JSON.stringify({
+        signed_in: true,
+        username: 'alice',
+        uid: 1000,
+        gid: 1000,
+        groups: [],
+        sysroots: [{
+          backing: 'oci',
+          org_slug: 'acme',
+          namespace_slug: 'default',
+          slug: 'app',
+          tenant: null,
+          volume_id: null,
+          image_ref: ctxImageRef,
+          catalog_id: null,
+        }],
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const conflictRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    { cloudImageRef: refA },
+    null,
+  );
+  assert.equal(conflictRes.failure?.kind, 'not_bootable', 'R3-H20: conflicting explicit cloudImageRef must reject as not_bootable');
+  assert.match(conflictRes.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInScopes.length, 0, 'R3-H20: conflicting cloudImageRef must not call cloud_sign_in');
+
+  ctxImageRef = null;
+  const missingRefRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    { cloudImageRef: refA },
+    null,
+  );
+  assert.equal(missingRefRes.failure?.kind, 'not_bootable', 'R3-H20: explicit cloudImageRef with null sr.image_ref must reject as not_bootable');
+  assert.equal(signInScopes.length, 0);
+
+  // Matching explicit cloudImageRef succeeds and preserves refB.
+  ctxImageRef = refB;
+  const matchRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    { cloudImageRef: refB },
+    null,
+  );
+  assert.equal(matchRes.failure, undefined);
+  assert.equal(matchRes.cloudImageRef, refB);
+  assert.equal(signInScopes.length, 1);
+
+  // Absent cloudImageRef fills from /api/cloud/context.
+  const filledRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    {},
+    null,
+  );
+  assert.equal(filledRes.failure, undefined);
+  assert.equal(filledRes.cloudImageRef, refB);
+});
+
+test('Phase 3 R4-H11 & R4-H24: sysroot mutations preserve volume_ids/ro_volume_ids scope and unattended stored one-shot preserves explicit cloudImageRef pin', async () => {
+  const vm = await import('node:vm');
+  const { webcrypto } = await import('node:crypto');
+  const esbuild = await import('esbuild');
+  const { readBootOverride } = await import('../web/kernel/protocol.js');
+  const { isBootOverrideRootReplaced } = await import('../web/kernel/boot-target.js');
+  const { defaultBootProfile } = await import('../web/kernel/boot-profile.js');
+
+  const refA = `acme/app@sha256:${'a'.repeat(64)}`;
+  const refB = `acme/app@sha256:${'b'.repeat(64)}`;
+  const refOther = `acme/other@sha256:${'d'.repeat(64)}`;
+
+  const makeStorage = initial => {
+    const map = new Map(Object.entries(initial ?? {}));
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      removeItem: k => { map.delete(k); },
+    };
+  };
+
+  // --- R4-H24: readBootOverride provenance & isBootOverrideRootReplaced ---
+  // 1. Saved one-shot combining bootEntry + cmdlineOverride + cloudImageRef (no URL cmdline):
+  //    MUST NOT mark cmdlineFromUrl (even if spoofed inside sessionStorage!) and MUST NOT replace root.
+  const savedOnly = readBootOverride({
+    search: '',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cmdlineFromUrl: true, // spoofed in storage — MUST be ignored!
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  assert.equal(savedOnly.cmdlineFromUrl, undefined, 'R4-H24: spoofed stored cmdlineFromUrl must be ignored');
+  assert.equal(savedOnly.cmdlineOverride, 'root=oci:sr:acme:default:app ro');
+  assert.equal(savedOnly.cloudImageRef, refA);
+  assert.equal(
+    isBootOverrideRootReplaced(savedOnly, 'root=UUID=auto rw'),
+    false,
+    'R4-H24: stored cmdlineOverride saved alongside cloudImageRef must NOT discard its own pin',
+  );
+
+  // 2. Same saved one-shot superseded by URL ?cmdline= selecting a DIFFERENT root:
+  const urlReplaced = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:other ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  assert.equal(urlReplaced.cmdlineFromUrl, true);
+  assert.equal(urlReplaced.storedCmdlineOverride, 'root=oci:sr:acme:default:app ro');
+  assert.equal(isBootOverrideRootReplaced(urlReplaced, 'root=UUID=auto rw'), true);
+
+  // 3. URL ?cmdline= targeting the SAME root as stored.cmdlineOverride (e.g. adding `quiet`) keeps pin!
+  const urlSameRoot = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:app ro quiet')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(urlSameRoot.cmdlineFromUrl, true);
+  assert.equal(
+    isBootOverrideRootReplaced(urlSameRoot, 'root=UUID=auto rw'),
+    false,
+    'R4-H24: URL cmdline keeping stored root must retain stored cloudImageRef pin',
+  );
+
+  // 4. URL ?cmdline= switching back to entryCmdline's root (`UUID=auto`) differs from storedCmdlineOverride -> replaced!
+  const urlBackToEntry = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=UUID=auto rw')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(isBootOverrideRootReplaced(urlBackToEntry, 'root=UUID=auto rw'), true);
+
+  // 5. Saved one-shot WITHOUT stored.cmdlineOverride + URL ?cmdline= switching root -> replaced vs entryCmdline.
+  const urlVsEntry = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:other ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-cloud-app.conf',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(isBootOverrideRootReplaced(urlVsEntry, 'root=oci:sr:acme:default:app ro'), true);
+  assert.equal(isBootOverrideRootReplaced(urlVsEntry, 'root=oci:sr:acme:default:app ro', { interactive: true }), false);
+
+  // 6. URL ?boot_entry= superseding (or malformed) drops stale stored cloud pins & ESP metadata.
+  const urlNewEntry = readBootOverride({
+    search: '?boot_entry=local:os-other.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-cloud-app.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+        cloudEspVolumeId: 'vol-esp',
+      }),
+    }),
+  });
+  assert.equal(urlNewEntry.bootEntry, 'local:os-other.conf');
+  assert.equal(urlNewEntry.bootEntryFromUrl, true);
+  assert.equal(urlNewEntry.cloudImageRef, undefined);
+  assert.equal(urlNewEntry.cmdlineOverride, undefined);
+  assert.equal(urlNewEntry.cloudEspVolumeId, undefined);
+
+  const urlBadEntry = readBootOverride({
+    search: '?boot_entry=../evil.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-cloud-app.conf',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(urlBadEntry.bootEntry, undefined);
+  assert.equal(urlBadEntry.cloudImageRef, undefined);
+
+  // --- Compile real web/kernel/client.js to test live R4-H11 portal routing AND live R4-H24 unattended boot() ---
+  const built = await esbuild.build({
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    platform: 'browser',
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('legacy'),
+      __OS_RELEASE_PUBLIC__: 'false',
+      __OS_RELEASE_PATH_PREFIX__: JSON.stringify(''),
+      __OS_RELEASE_MANIFEST_URL__: JSON.stringify('/release.json'),
+      __OS_RELEASE_SIG_URL__: JSON.stringify('/release.json.sig'),
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const rawIife = built.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  const closeIdx = rawIife.lastIndexOf('})();');
+  const instrumented = `${rawIife.slice(0, closeIdx)}
+self.__r5GuiTest = {
+  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  addPort: p => { ports.add(p); },
+  boot: override => { starting = null; return boot(override); },
+  resolveStage0Choice: ch => { stage0SelectionWait?.resolve(ch); },
+  invokePortalCloudApi: async (reqId, method, path, bodyJson = null, expectedUid = 1000) => {
+    login = {
+      epoch: 1,
+      current: () => ({ connected: true, session: { id: 'sess-r5', uid: 1000, generation: 1 } }),
+    };
+    const sess = guiSession();
+    guiPortals.set(reqId, {
+      request: reqId,
+      surface: 1,
+      pid: 77,
+      endpoint: 1,
+      kind: 'account',
+      action: { action: 'cloud_api', method, path, body_json: bodyJson, expected_uid: expectedUid },
+      session: sess,
+      isSettings: true,
+      isMounts: false,
+      cloudAccess: true,
+      cloudSessionGen: portalCloudMint.getSessionGen(),
+      selfSignOutGen: null,
+    });
+    kernel.gui_surface_binding = () => JSON.stringify({
+      pid: 77, endpoint: 1, uid: 1000, session: 'sess-r5', loginGeneration: 1,
+      isSettings: true, isMounts: false, cloudAccess: true,
+    });
+    try {
+      return await dispatch({
+        type: 'portal_cloud_api',
+        args: { portalRequest: reqId, method, path, bodyJson, expectedUid },
+      }, 1, 1);
+    } finally {
+      guiPortals.delete(reqId);
+    }
+  },
+};
+})();`;
+
+  // R4-H11 + R5-L11: Mixed desktop session (volumes: true + ro_volume_ids: ['vol-esp']) keeps
+  // `/api/cloud/*` sysroot mutations on `cloud_control` (matching `/dev/cloud-ctl`: kernel/Worker
+  // preserve standalone `ro_volume_ids` to block RO ESP mutations while still allowing scratch
+  // sysroot management outside `ro_volume_ids`) and routes `/api/volumes/*` strictly to `volumes`.
+  const mintedKinds = [];
+  const tokenScopes = new Map();
+  let tokenSeq = 0;
+  const sysrootVolumeMap = new Map([
+    ['sr2', 'vol-rw'],
+    ['esp', 'vol-esp'],
+    ['cfs', null],
+  ]);
+  let cloudState = {
+    signed_in: true,
+    cloud_user: 'alice',
+    cloud_uid: 1000,
+    scope: {
+      cloud_fs: true,
+      volumes: true,
+      volume_ids: ['vol-rw', 'vol-esp'],
+      ro_volume_ids: ['vol-esp'],
+      volumes_ro: false,
+    },
+  };
+  const h11Sb = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, DataView, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    navigator: { onLine: true }, importScripts() {},
+    fetch: async (url, init) => {
+      const method = String(init?.method ?? 'GET').toUpperCase();
+      const pathname = new URL(String(url), 'http://localhost').pathname;
+      const hdrs = new Headers(init?.headers ?? {});
+      const tok = hdrs.get('X-Process-Token') ?? '';
+      const mintedScope = tokenScopes.get(tok) ?? {};
+      const roVols = Array.isArray(mintedScope.ro_volume_ids) ? mintedScope.ro_volume_ids : [];
+      const srMutMatch = /^\/api\/cloud\/orgs\/acme\/namespaces\/default\/sysroots\/([^/]+)(?:\/posix)?$/.exec(pathname);
+      if (srMutMatch && (method === 'DELETE' || method === 'PATCH' || method === 'PUT')) {
+        const mappedVol = sysrootVolumeMap.get(srMutMatch[1]) ?? null;
+        if (mappedVol && (mintedScope.volumes_ro === true || roVols.includes(mappedVol))) {
+          return new Response(
+            JSON.stringify({ error: `Sysroot volume ${mappedVol} is forced read-only by session scope.` }),
+            { status: 403 },
+          );
+        }
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    postMessage() {},
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      throw new Error(`unexpected dynamic import: ${spec}`);
+    },
+  };
+  h11Sb.self = h11Sb;
+  vm.runInNewContext(instrumented, h11Sb, { filename: 'client-r5-h11.js' });
+  h11Sb.__r5GuiTest.setKernel({
+    cloud_status: () => JSON.stringify(cloudState),
+    cloud_mint_portal_auth: async (kind, pid, expectedUid) => {
+      mintedKinds.push({ kind, pid, expectedUid });
+      const tok = `tok-${kind}-${++tokenSeq}`;
+      // Model lib.rs:473 + R5-H5: cloud_control strips volume_ids while preserving ro_volume_ids.
+      const base = cloudState.scope;
+      tokenScopes.set(tok, kind === 'cloud_control'
+        ? { ...base, volumes: false, volume_ids: [], ro_volume_ids: [...(base.ro_volume_ids ?? [])] }
+        : { ...base, volume_ids: [...(base.volume_ids ?? [])], ro_volume_ids: [...(base.ro_volume_ids ?? [])] });
+      return JSON.stringify({ ok: true, token: tok, instance_id: 'inst-r5', uid: 1000 });
+    },
+    gui_session_id: () => 1,
+    gui_endpoint_live: () => true,
+    clear_volume_key_material: () => {},
+  });
+  const mixedCases = [
+    ['DELETE', '/api/cloud/orgs/acme/namespaces/default/sysroots/sr2', null, 'cloud_control', 200],
+    ['PATCH', '/api/cloud/orgs/acme/namespaces/default/sysroots/sr2', '{"display_name":"x"}', 'cloud_control', 200],
+    ['PUT', '/api/cloud/orgs/acme/namespaces/default/sysroots/sr2/posix', '{"root_squash":false}', 'cloud_control', 200],
+    ['PUT', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/posix', '{"root_squash":false}', 'cloud_control', 403],
+    ['DELETE', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp', null, 'cloud_control', 403],
+    ['PATCH', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp', '{"display_name":"y"}', 'cloud_control', 403],
+    ['GET', '/api/cloud/orgs/acme/namespaces/default/sysroots', null, 'cloud_control', 200],
+    ['POST', '/api/cloud/orgs/acme/namespaces/default/sysroots', '{}', 'cloud_control', 200],
+    ['POST', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/fork', '{"target_slug":"clone"}', 'cloud_control', 200],
+    ['GET', '/api/volumes/vol-esp/dek-requests', null, 'volumes', 200],
+  ];
+  for (let i = 0; i < mixedCases.length; i++) {
+    const [method, path, body, wantKind, wantStatus] = mixedCases[i];
+    const r = await h11Sb.__r5GuiTest.invokePortalCloudApi(9500 + i, method, path, body, 1000);
+    assert.equal(r.http_status, wantStatus, `R4-H11/R5-L11 ${method} ${path} expected ${wantStatus}, got ${JSON.stringify(r)}`);
+    assert.equal(mintedKinds[i].kind, wantKind, `R4-H11 mixed session ${method} ${path} must mint ${wantKind}`);
+  }
+  // CloudFS-only session (`volumes: false` with standalone `ro_volume_ids`) allows CloudFS mutation
+  // while still returning 403 on protected mapped RO ESP POSIX write.
+  mintedKinds.length = 0;
+  cloudState = {
+    signed_in: true,
+    cloud_user: 'alice',
+    cloud_uid: 1000,
+    scope: { cloud_fs: true, volumes: false, volume_ids: [], ro_volume_ids: ['vol-esp'], volumes_ro: false },
+  };
+  const cfsDel = await h11Sb.__r5GuiTest.invokePortalCloudApi(
+    9600,
+    'DELETE',
+    '/api/cloud/orgs/acme/namespaces/default/sysroots/cfs',
+    null,
+    1000,
+  );
+  assert.equal(cfsDel.http_status, 200);
+  assert.equal(mintedKinds[0].kind, 'cloud_control');
+  const cfsEspPosix = await h11Sb.__r5GuiTest.invokePortalCloudApi(
+    9601,
+    'PUT',
+    '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/posix',
+    '{"root_squash":false}',
+    1000,
+  );
+  assert.equal(cfsEspPosix.http_status, 403, 'R5-L11: standalone ro_volume_ids must deny mapped RO ESP POSIX write');
+  assert.equal(mintedKinds[1].kind, 'cloud_control');
+
+  // R4-H11 UI & scope-plumbing parity: compat-bridge, greeter, and settings preserve ro_volume_ids without innerHTML/window.confirm.
+  const bridgeSrc = await readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8');
+  const greeterSrc = await readFile(new URL('../web/greeter.js', import.meta.url), 'utf8');
+  const settingsSrc = await readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8');
+  assert.ok(bridgeSrc.includes('rawScope.ro_volume_ids'), 'R4-H11: compat-bridge must preserve ro_volume_ids');
+  assert.ok(greeterSrc.includes("'ro_volume_ids'"), 'R4-H11: greeter parseScope must permit ro_volume_ids');
+  assert.ok(settingsSrc.includes('function isSysrootForcedRo(sr, scope)') && settingsSrc.includes('isSysrootForcedRo(sel.sr, state.cloud?.scope)'));
+  assert.ok(!settingsSrc.includes('window.confirm('), 'Settings iframe must never call window.confirm');
+
+  // R4-H24 live unattended boot() in client.js:
+  // (a) Saved one-shot `{ bootEntry, cmdlineOverride, cloudImageRef: refA }` vs recreated `sr.image_ref = refB`
+  //     MUST fail closed into `stage0_menu` (`not_bootable`) with ZERO `cloud_sign_in` calls!
+  const bootAttempts = [];
+  const signInCalls = [];
+  const stage0Events = [];
+  let stage0BootCloud = { signed_in: false };
+  class UnattendedBootKernel {
+    async boot_vfs() { return JSON.stringify({ ok: true }); }
+    async stage0_inspect() {
+      return JSON.stringify({
+        should_show_menu: false,
+        entries: [{ id: 'os-default.conf', qualified_id: 'local:os-default.conf', options: ['root=UUID=auto', 'rw'] }],
+        selected: { id: 'os-default.conf', qualified_id: 'local:os-default.conf', options: ['root=UUID=auto', 'rw'] },
+        loader: { timeout: { seconds: 0 } },
+      });
+    }
+    async boot_cowfs_root(_store, _prof, optsJson) {
+      const parsed = optsJson ? JSON.parse(optsJson) : {};
+      bootAttempts.push(parsed);
+      return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-ok' } });
+    }
+    cloud_status() { return JSON.stringify(stage0BootCloud); }
+    async cloud_sign_in(user, uid, _gid, _groups, scopeJson) {
+      const sc = JSON.parse(scopeJson);
+      signInCalls.push(sc);
+      stage0BootCloud = { signed_in: true, cloud_user: user, cloud_uid: uid, scope: sc };
+      return JSON.stringify(stage0BootCloud);
+    }
+    clear_volume_key_material() {}
+    async init() { return JSON.stringify({ ok: true }); }
+    boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+    async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+    async login_session_action() { return JSON.stringify({ sessions: [] }); }
+    workspace_credentials() { return JSON.stringify({ uid: 0 }); }
+  }
+  const wb = async () => {};
+  wb.Kernel = UnattendedBootKernel;
+  const h24Sb = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, DataView, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    structuredClone: v => JSON.parse(JSON.stringify(v)),
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    navigator: { onLine: true }, importScripts() {},
+    wasm_bindgen: wb,
+    fetch: async url => {
+      if (String(url) === '/api/cloud/context') {
+        return new Response(JSON.stringify({
+          signed_in: true, username: 'alice', uid: 1000, gid: 1000, groups: [],
+          sysroots: [
+            { id: 'sr:acme:default:app', org_id: 'org:acme', backing: 'oci', org_slug: 'acme', namespace_slug: 'default', slug: 'app', tenant: null, volume_id: null, image_ref: refB, catalog_id: 'cat-a' },
+            { id: 'sr:acme:default:other', org_id: 'org:acme', backing: 'oci', org_slug: 'acme', namespace_slug: 'default', slug: 'other', tenant: null, volume_id: null, image_ref: refOther, catalog_id: 'cat-other' },
+          ],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+    postMessage: msg => {
+      if (msg?.type === 'event' && msg.event === 'stage0-menu') {
+        stage0Events.push(msg.value);
+        // Unblock boot loop cleanly by selecting local default root after observing the failure.
+        queueMicrotask(() => h24Sb.__r5GuiTest.resolveStage0Choice({ bootEntry: 'local:os-default.conf', onAttemptResult: () => {} }));
+      }
+    },
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      throw new Error(`unexpected dynamic import: ${spec}`);
+    },
+  };
+  h24Sb.self = h24Sb;
+  vm.runInNewContext(instrumented, h24Sb, { filename: 'client-r5-h24.js' });
+  h24Sb.__r5GuiTest.addPort({ postMessage: h24Sb.postMessage });
+  const testStores = {
+    bootProfileStore: {
+      async load() { return { ...defaultBootProfile(), root: { cow_fs: { volume_uuid: 'v-existing', writer_mode: 'fork_on_busy' } } }; },
+      async withProvisionLock(fn) { return fn(); },
+      async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+    },
+    cowfsStore: { async listVolumes() { return []; } },
+  };
+  await h24Sb.__r5GuiTest.boot({ ...savedOnly, testStores });
+  assert.equal(stage0Events.length, 1, 'R4-H24: conflicting saved one-shot pin must drop to stage0_menu');
+  assert.equal(stage0Events[0]?.failure?.kind, 'not_bootable');
+  assert.match(stage0Events[0]?.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInCalls.length, 0, 'R4-H24: conflicting saved one-shot pin must NOT sign in');
+
+  // (b) Higher-precedence URL ?cmdline= targeting `other` discards stale `refA` and boots `other` with `refOther`!
+  stage0Events.length = 0;
+  bootAttempts.length = 0;
+  await h24Sb.__r5GuiTest.boot({ ...urlReplaced, testStores });
+  assert.equal(stage0Events.length, 0, 'R4-H24: URL cmdline overriding root should not trip stale refA conflict');
+  assert.equal(signInCalls.length, 1);
+  assert.equal(signInCalls[0].sysroot_id, 'sr:acme:default:other');
+  assert.equal(bootAttempts[0].cloudImageRef, refOther);
+});
+
+test('Phase 3 R6 (#1205, R5-H21, R5-M25): verify_catalog non-mutating portal parity, canonical boot entry/root pins, malformed selection errors, and throwing sessionStorage getter', async () => {
+  const vm = await import('node:vm');
+  const { webcrypto } = await import('node:crypto');
+  const esbuild = await import('esbuild');
+  const { canonicalizeBootEntryId, readBootOverride } = await import('../web/kernel/protocol.js');
+  const { isBootOverrideRootReplaced, parseCanonicalBootRoot } = await import('../web/kernel/boot-target.js');
+  const { defaultBootProfile } = await import('../web/kernel/boot-profile.js');
+
+  const refA = `acme/app@sha256:${'a'.repeat(64)}`;
+  const refB = `acme/app@sha256:${'b'.repeat(64)}`;
+  const pubPin = 'c'.repeat(96);
+  const makeStorage = initial => {
+    const map = new Map(Object.entries(initial ?? {}));
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      removeItem: k => { map.delete(k); },
+    };
+  };
+
+  // --- 1. R5-H21: Canonical BLS entry ID comparison & Cloud ESP source isolation ---
+  assert.equal(canonicalizeBootEntryId('os-app.conf'), 'local:os-app.conf');
+  assert.equal(canonicalizeBootEntryId('local:os-app.conf'), 'local:os-app.conf');
+  assert.equal(canonicalizeBootEntryId('cloud:org-acme/vol-esp/os-app.conf'), 'cloud:org-acme/vol-esp/os-app.conf');
+  for (const bad of ['', 'notconf', '.hidden.conf', '../evil.conf', 'a/b.conf', 'foo:os.conf', 'local:../x.conf', 'cloud:acme/onlytwo.conf', 'cloud:a..b/v/os.conf', 'a'.repeat(125) + '.conf']) {
+    assert.equal(canonicalizeBootEntryId(bad), null, `expected invalid BLS entry ID: ${bad}`);
+  }
+
+  // Bare stored `os-app.conf` vs URL `local:os-app.conf` retains stored cloudImageRef & cmdlineOverride.
+  const bareToLocal = readBootOverride({
+    search: '?boot_entry=local:os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'os-app.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  assert.equal(bareToLocal.bootEntry, 'local:os-app.conf');
+  assert.equal(bareToLocal.bootEntryFromUrl, true);
+  assert.equal(bareToLocal.cloudImageRef, refA, 'R5-H21: os-app.conf === local:os-app.conf must retain cloudImageRef');
+  assert.equal(bareToLocal.cloudCatalogId, 'cat-a');
+  assert.equal(bareToLocal.cmdlineOverride, 'root=oci:sr:acme:default:app ro');
+  assert.equal(bareToLocal.bootOverrideError, undefined);
+
+  // Reverse direction: stored `local:os-app.conf` vs URL bare `os-app.conf` retains pin and canonicalizes.
+  const localToBare = readBootOverride({
+    search: '?boot_entry=os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-app.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(localToBare.bootEntry, 'local:os-app.conf');
+  assert.equal(localToBare.cloudImageRef, refA, 'R5-H21: local:os-app.conf === os-app.conf must retain cloudImageRef');
+  assert.equal(localToBare.bootOverrideError, undefined);
+
+  // Distinct `cloud:` vs `local:` (or bare) with identical filename MUST NOT alias!
+  for (const urlParam of ['os-app.conf', 'local:os-app.conf']) {
+    const cloudToLocal = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(urlParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({
+          bootEntry: 'cloud:org-acme/vol-esp/os-app.conf',
+          cloudEspTenant: 'org-acme',
+          cloudEspVolumeId: 'vol-esp',
+          cloudEspExpectedPublicRoot: pubPin,
+          cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+          cloudImageRef: refA,
+        }),
+      }),
+    });
+    assert.equal(cloudToLocal.bootEntry, 'local:os-app.conf');
+    assert.equal(cloudToLocal.cloudImageRef, undefined, `cloud: vs ${urlParam} must drop stored cloud pin`);
+    assert.equal(cloudToLocal.cloudEspTenant, undefined);
+    assert.equal(cloudToLocal.cloudEspVolumeId, undefined);
+    assert.equal(cloudToLocal.cloudEspExpectedPublicRoot, undefined);
+    assert.equal(cloudToLocal.bootOverrideError, undefined);
+  }
+
+  // Same `cloud:` entry preserves Cloud ESP source identity, public root pin, and cloudImageRef.
+  const sameCloud = readBootOverride({
+    search: '?boot_entry=cloud:org-acme/vol-esp/os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'cloud:org-acme/vol-esp/os-app.conf',
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp',
+        cloudEspExpectedPublicRoot: pubPin,
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(sameCloud.bootEntry, 'cloud:org-acme/vol-esp/os-app.conf');
+  assert.equal(sameCloud.cloudEspTenant, 'org-acme');
+  assert.equal(sameCloud.cloudEspVolumeId, 'vol-esp');
+  assert.equal(sameCloud.cloudEspExpectedPublicRoot, pubPin);
+  assert.equal(sameCloud.cloudImageRef, refA);
+  assert.equal(sameCloud.bootOverrideError, undefined);
+
+  // Distinct Cloud ESP volume drops stored pin & ESP metadata.
+  const diffCloudVol = readBootOverride({
+    search: '?boot_entry=cloud:org-acme/vol-esp-2/os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'cloud:org-acme/vol-esp-1/os-app.conf',
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp-1',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(diffCloudVol.bootEntry, 'cloud:org-acme/vol-esp-2/os-app.conf');
+  assert.equal(diffCloudVol.cloudImageRef, undefined);
+  assert.equal(diffCloudVol.cloudEspVolumeId, undefined);
+
+  // Contradictory Cloud ESP coordinates on a `local:` entry surface a typed error.
+  const conflictEsp = readBootOverride({
+    search: '?boot_entry=local:os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'os-app.conf',
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(conflictEsp.bootOverrideError?.kind, 'not_bootable');
+  assert.equal(conflictEsp.bootOverrideError?.errno, 'EINVAL');
+  assert.match(conflictEsp.bootOverrideError?.message ?? '', /Conflicting Cloud \/boot ESP/i);
+
+  // --- 2. R5-H21: Canonical root= coordinate equivalence matching abi::boot::parse_root_target_from_cmdline ---
+  const equivPairs = [
+    ['root=oci:sr:acme:default:app ro', 'root=oci:sr:sr:acme:default:app ro quiet'],
+    ['root=oci:sr:default ro', 'root=oci:sr:default:default:default ro'],
+    ['root=oci:sr:default ro', 'root=oci:sr:sr:default:default:default ro rootflags=subvol=@alt'],
+    ['root=cowfs:sr:default ro', 'root=cowfs:sr:sr:default:default:default ro'],
+    ['root=cowfs:sr:acme:prod:base ro', 'root=cowfs:sr:sr:acme:prod:base ro'],
+    ['root=cloudfs:default rw', 'root=cloudfs:sr:default:default:default rw'],
+    ['root=cloudfs:acme:default:app rw', 'root=cloudfs:sr:acme:default:app rw'],
+    ['root=UUID=auto rw', 'root=cowfs:UUID=auto rw'],
+    ['root=ephemeral', 'root=tmpfs:ephemeral'],
+  ];
+  for (const [savedCmd, urlCmd] of equivPairs) {
+    const ov = readBootOverride({
+      search: `?boot_entry=local:os-app.conf&cmdline=${encodeURIComponent(urlCmd)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({
+          bootEntry: 'os-app.conf',
+          cmdlineOverride: savedCmd,
+          cloudImageRef: refA,
+        }),
+      }),
+    });
+    assert.equal(ov.bootOverrideError, undefined, `unexpected error for ${urlCmd}: ${JSON.stringify(ov.bootOverrideError)}`);
+    assert.equal(ov.cloudImageRef, refA);
+    assert.equal(
+      isBootOverrideRootReplaced(ov, 'root=UUID=auto rw'),
+      false,
+      `R5-H21: equivalent root spellings must keep pin (${savedCmd} vs ${urlCmd})`,
+    );
+  }
+  // Distinct backing on same triplet IS replaced.
+  const diffBacking = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=cowfs:sr:acme:default:app ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-app.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(isBootOverrideRootReplaced(diffBacking, 'root=UUID=auto rw'), true);
+
+  // Unknown base cmdline (e.g. uncached Cloud ESP entry) fails closed and retains pin.
+  const uncachedCloudEsp = readBootOverride({
+    search: `?boot_entry=cloud:org-acme/vol-esp/os-app.conf&cmdline=${encodeURIComponent('root=oci:sr:acme:default:app ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'cloud:org-acme/vol-esp/os-app.conf',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(isBootOverrideRootReplaced(uncachedCloudEsp, ''), false, 'R5-H21: unknown base cmdline must not drop pin');
+
+  // Malformed root= spellings match Rust rejection (including sr:default, triple sr:, rw+public_unencrypted).
+  for (const badCmd of [
+    'quiet',
+    'root=',
+    'root=UUID=',
+    'root=cowfs:UUID=',
+    'root=cloudfs:sr:default',
+    'root=oci:sr:BAD',
+    'root=oci:sr:sr:sr:acme:default:app ro',
+    'root=cowfs:sr:a:b ro',
+    'root=cowfs:sr:acme:default:app rw rootflags=public_unencrypted',
+    'root=unknown:foo',
+  ]) {
+    assert.equal(parseCanonicalBootRoot(badCmd).valid, false, `expected malformed cmdline: ${badCmd}`);
+  }
+  const badUrlCmd = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:BAD ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-app.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(badUrlCmd.bootOverrideError?.kind, 'not_bootable');
+  assert.equal(badUrlCmd.bootOverrideError?.errno, 'EINVAL');
+  assert.equal(badUrlCmd.cloudImageRef, refA, 'malformed URL cmdline must not silently clear cloudImageRef');
+  assert.equal(isBootOverrideRootReplaced(badUrlCmd, 'root=UUID=auto rw'), false);
+
+  const badUrlEntry = readBootOverride({ search: '?boot_entry=../evil.conf', pathname: '/' });
+  assert.equal(badUrlEntry.bootEntry, undefined);
+  assert.equal(badUrlEntry.bootOverrideError?.kind, 'not_bootable');
+  assert.equal(badUrlEntry.bootOverrideError?.errno, 'EINVAL');
+
+  const emptyUrlEntry = readBootOverride({ search: '?boot_entry=', pathname: '/' });
+  assert.equal(emptyUrlEntry.bootOverrideError?.kind, 'not_bootable');
+  assert.equal(emptyUrlEntry.bootOverrideError?.errno, 'EINVAL');
+
+  const dupConflictEntry = readBootOverride({ search: '?boot_entry=os-a.conf&boot_entry=os-b.conf', pathname: '/' });
+  assert.equal(dupConflictEntry.bootOverrideError?.kind, 'not_bootable');
+  assert.equal(dupConflictEntry.bootOverrideError?.errno, 'EINVAL');
+
+  const dupEquivEntry = readBootOverride({ search: '?boot_entry=os-a.conf&boot_entry=local:os-a.conf', pathname: '/' });
+  assert.equal(dupEquivEntry.bootEntry, 'local:os-a.conf');
+  assert.equal(dupEquivEntry.bootOverrideError, undefined);
+
+  // --- 3. R5-M25: Throwing globalThis.sessionStorage getter still preserves URL-only boot controls ---
+  const protoBuilt = await esbuild.build({
+    entryPoints: ['web/kernel/protocol.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    globalName: '__protoMod',
+    platform: 'browser',
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('legacy'),
+      __OS_RELEASE_PUBLIC__: 'false',
+      __OS_RELEASE_PATH_PREFIX__: JSON.stringify(''),
+      __OS_RELEASE_MANIFEST_URL__: JSON.stringify('/release.json'),
+      __OS_RELEASE_SIG_URL__: JSON.stringify('/release.json.sig'),
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(''),
+      'import.meta.url': '"http://localhost/kernel/protocol.js"',
+    },
+  });
+  const postedMsgs = [];
+  const protoSb = {
+    location: new URL('http://localhost/?boot_menu=1&boot_entry=os-app.conf&cmdline=root%3Doci%3Asr%3Adefault%20ro'),
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    URL,
+    URLSearchParams,
+    Worker: class MockWorker {
+      postMessage(msg) {
+        postedMsgs.push(msg);
+        queueMicrotask(() => this.onmessage?.({ data: { v: 2, id: msg.id, ok: true } }));
+      }
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+  Object.defineProperty(protoSb, 'sessionStorage', {
+    configurable: true,
+    enumerable: true,
+    get() { throw new Error('SecurityError: sessionStorage is blocked'); },
+  });
+  protoSb.globalThis = protoSb;
+  protoSb.self = protoSb;
+  vm.runInNewContext(protoBuilt.outputFiles[0].text, protoSb, { filename: 'protocol-r5-m25.js' });
+  await protoSb.__protoMod.kernelCall('ping', {});
+  assert.equal(postedMsgs.length, 1);
+  assert.equal(postedMsgs[0].bootOverride?.forceBootMenu, true, 'R5-M25: ?boot_menu=1 must survive throwing sessionStorage getter');
+  assert.equal(postedMsgs[0].bootOverride?.bootEntry, 'local:os-app.conf');
+  assert.equal(postedMsgs[0].bootOverride?.cmdlineOverride, 'root=oci:sr:default ro');
+
+  // --- 4. LIVE client.js tests: #1205 verify_catalog parity + R5-H21 unattended boot() ---
+  const built = await esbuild.build({
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    platform: 'browser',
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('legacy'),
+      __OS_RELEASE_PUBLIC__: 'false',
+      __OS_RELEASE_PATH_PREFIX__: JSON.stringify(''),
+      __OS_RELEASE_MANIFEST_URL__: JSON.stringify('/release.json'),
+      __OS_RELEASE_SIG_URL__: JSON.stringify('/release.json.sig'),
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const rawIife = built.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  const closeIdx = rawIife.lastIndexOf('})();');
+  const instrumented = `${rawIife.slice(0, closeIdx)}
+self.__r6Test = {
+  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  addPort: p => { ports.add(p); },
+  boot: override => { starting = null; return boot(override); },
+  resolveStage0Choice: ch => { stage0SelectionWait?.resolve(ch); },
+  setupGuiSession: () => {
+    login = {
+      epoch: 1,
+      current: () => ({ connected: true, session: { id: 'sess-r6', uid: 1000, generation: 1 } }),
+    };
+  },
+  setGuiActivation: surfaceId => { guiActivation = { surface: surfaceId, session: guiSession() }; },
+  getGuiActivation: () => guiActivation,
+  hasPendingPortal: reqId => guiPortals.has(reqId),
+  deletePendingPortal: reqId => { guiPortals.delete(reqId); },
+};
+})();`;
+
+  // 4a. LIVE #1205: Real `self.onGuiDisplayCmd` `cmd.op === 'portal'` parity check!
+  // Confirm `POST /api/cloud/trust/publisher-pins` consumes `guiActivation`, and then
+  // `verify_catalog` plus EVERY other non-mutating portal action succeeds without fresh activation,
+  // while mutating actions fail closed with HTTP 499 / ECANCELED!
+  const guiInputs = [];
+  const portalSb = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, DataView, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    structuredClone: v => JSON.parse(JSON.stringify(v)),
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    navigator: { onLine: true }, importScripts() {},
+    fetch: async () => new Response('{}', { status: 200 }),
+    postMessage() {},
+    __vmDynamicImport: async () => ({ async resetMountHost() {}, async reconcile() {} }),
+  };
+  portalSb.self = portalSb;
+  vm.runInNewContext(instrumented, portalSb, { filename: 'client-r6-portal.js' });
+  portalSb.__r6Test.setKernel({
+    cloud_status: () => JSON.stringify({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000, scope: { cloud_fs: true } }),
+    gui_session_id: () => 1,
+    gui_endpoint_live: () => true,
+    gui_surface_binding: surfaceId => JSON.stringify(
+      Number(surfaceId) === 2
+        ? { pid: 88, endpoint: 2, uid: 1000, session: 'sess-r6', loginGeneration: 1, isSettings: false, isMounts: true, cloudAccess: true }
+        : { pid: 77, endpoint: 1, uid: 1000, session: 'sess-r6', loginGeneration: 1, isSettings: true, isMounts: false, cloudAccess: true },
+    ),
+    gui_host_event: json => { guiInputs.push(JSON.parse(json)); },
+    clear_volume_key_material: () => {},
+  });
+  portalSb.__r6Test.setupGuiSession();
+
+  // Step 5 reproduction: activated Confirm Pin Key POST consumes guiActivation.
+  portalSb.__r6Test.setGuiActivation(1);
+  portalSb.onGuiDisplayCmd(JSON.stringify({
+    op: 'portal',
+    request_id: 100,
+    surface_id: 1,
+    owner_pid: 77,
+    request: {
+      portal: 'account',
+      action: { action: 'cloud_api', request_id: 1, method: 'POST', path: '/api/cloud/trust/publisher-pins', body_json: '{}' },
+    },
+  }));
+  assert.equal(portalSb.__r6Test.hasPendingPortal(100), true, 'activated POST publisher-pins must be accepted');
+  assert.equal(portalSb.__r6Test.getGuiActivation(), null, 'mutating POST must consume guiActivation');
+  portalSb.__r6Test.deletePendingPortal(100);
+
+  // Now with guiActivation === null, ALL non-mutating PortalRequest variants from crates/gui-proto/src/portal.rs:410-429 MUST pass!
+  const nonMutatingCases = [
+    [101, 1, 'account', { action: 'verify_catalog', request_id: 2, scope: 'org', org: 'acme', include_revoked: false }],
+    [102, 1, 'account', { action: 'status' }],
+    [103, 1, 'account', { action: 'finalize_sa_key', key_request_id: 'kr-1', committed: true, kid: 'k-1' }],
+    [104, 1, 'account', { action: 'cloud_api', request_id: 3, method: 'GET', path: '/api/cloud/catalog' }],
+    [105, 2, 'mounts', { action: 'capabilities' }],
+    [106, 1, 'desktop', { action: 'get_preferences' }],
+  ];
+  for (const [reqId, surfaceId, portal, action] of nonMutatingCases) {
+    guiInputs.length = 0;
+    portalSb.onGuiDisplayCmd(JSON.stringify({
+      op: 'portal',
+      request_id: reqId,
+      surface_id: surfaceId,
+      owner_pid: surfaceId === 2 ? 88 : 77,
+      request: { portal, action },
+    }));
+    await new Promise(r => setImmediate(r));
+    assert.equal(
+      portalSb.__r6Test.hasPendingPortal(reqId),
+      true,
+      `#1205: non-mutating ${portal}/${action.action} must stay accepted without guiActivation (inputs=${JSON.stringify(guiInputs)})`,
+    );
+    assert.equal(guiInputs.length, 0, `#1205: non-mutating ${portal}/${action.action} must NOT be cancelled with HTTP 499`);
+    portalSb.__r6Test.deletePendingPortal(reqId);
+  }
+
+  // Every mutating AccountPortalAction variant MUST still require fresh guiActivation!
+  const mutatingAccountActions = [
+    { action: 'cloud_sign_in', username: 'a', password: 'p', scope: {} },
+    { action: 'cloud_register', username: 'a', password: 'p', scope: {} },
+    { action: 'cloud_sign_out' },
+    { action: 'cloud_sudo', password: 'p' },
+    { action: 'cloud_api', request_id: 4, method: 'POST', path: '/api/cloud/trust/publisher-pins', body_json: '{}' },
+    { action: 'switch_local_user' },
+    { action: 'open_mounts' },
+    { action: 'create_sa_key', org_slug: 'acme', sa_id: 'sa-1' },
+    { action: 'generate_publisher_key', org_slug: 'acme', custody_mode: 'vault_e2ee' },
+    { action: 'rewrap_publisher_key', org_slug: 'acme', publisher_key_id: 'pk-1' },
+    { action: 'publish_catalog_ddi', org_slug: 'acme', publisher_key_id: 'pk-1', scope: 'org', kind: 'rootfs', slug: 's', version: '1.0.0', root_digest_sha384: 'a'.repeat(96) },
+    { action: 'approve_dek_request', volume_id: 'v-1', request_id: 'dr-1', requester_kem_kid_hex: '00', requester_kem_pk_b64: 'AA' },
+    { action: 'rotate_volume_dek', volume_id: 'v-1' },
+    { action: 'vault_action', op: 'lock' },
+  ];
+  for (let i = 0; i < mutatingAccountActions.length; i++) {
+    const action = mutatingAccountActions[i];
+    const reqId = 200 + i;
+    guiInputs.length = 0;
+    portalSb.onGuiDisplayCmd(JSON.stringify({
+      op: 'portal',
+      request_id: reqId,
+      surface_id: 1,
+      owner_pid: 77,
+      request: { portal: 'account', action },
+    }));
+    await new Promise(r => setImmediate(r));
+    assert.equal(portalSb.__r6Test.hasPendingPortal(reqId), false, `mutating account/${action.action} must reject without guiActivation`);
+    assert.equal(guiInputs.length, 1);
+    if (action.action === 'cloud_api') {
+      assert.equal(guiInputs[0].response?.outcome?.http_status, 499);
+    } else {
+      assert.equal(guiInputs[0].response?.outcome?.status, 'canceled');
+      assert.equal(guiInputs[0].response?.outcome?.errno, 'ECANCELED');
+    }
+  }
+  // Source cross-check against crates/gui-proto/src/portal.rs: ensure no new non-mutating variant drifted.
+  const portalRs = await readFile(new URL('../crates/gui-proto/src/portal.rs', import.meta.url), 'utf8');
+  const isMutBlock = portalRs.slice(portalRs.indexOf('pub fn is_mutating'), portalRs.indexOf('pub enum PortalResponse'));
+  for (const variant of ['Capabilities', 'Status', 'FinalizeSaKey', 'VerifyCatalog', 'GetPreferences', 'CloudApi']) {
+    assert.ok(isMutBlock.includes(variant), `expected ${variant} in PortalRequest::is_mutating`);
+  }
+
+  // 4b. Live unattended boot() for R5-H21:
+  //     (i) Equivalent URL entry + equivalent root= (`os-app.conf` -> `local:os-app.conf`, `sr:` extra prefix)
+  //         retains stored `refA`, detects conflict with recreated `refB`, drops to stage0_menu (`not_bootable`), 0 sign-ins!
+  //     (ii) Malformed URL `?boot_entry=../evil.conf` and malformed `?cmdline=root=oci:sr:BAD` surface typed
+  //          boot-menu errors (`not_bootable` / `EINVAL`) instead of booting unattended default!
+  const bootAttempts = [];
+  const signInCalls = [];
+  const stage0Events = [];
+  class R6BootKernel {
+    async boot_vfs() { return JSON.stringify({ ok: true }); }
+    async stage0_inspect() {
+      return JSON.stringify({
+        should_show_menu: false,
+        entries: [
+          { id: 'os-default.conf', qualified_id: 'local:os-default.conf', options: ['root=UUID=auto', 'rw'] },
+          { id: 'os-app.conf', qualified_id: 'local:os-app.conf', options: ['root=oci:sr:acme:default:app', 'ro'] },
+        ],
+        selected: { id: 'os-default.conf', qualified_id: 'local:os-default.conf', options: ['root=UUID=auto', 'rw'] },
+        loader: { timeout: { seconds: 0 } },
+      });
+    }
+    async boot_cowfs_root(_store, _prof, optsJson) {
+      bootAttempts.push(optsJson ? JSON.parse(optsJson) : {});
+      return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-ok' } });
+    }
+    cloud_status() { return JSON.stringify({ signed_in: false }); }
+    async cloud_sign_in(_u, _uid, _g, _gr, scopeJson) {
+      signInCalls.push(JSON.parse(scopeJson));
+      return JSON.stringify({ signed_in: true });
+    }
+    clear_volume_key_material() {}
+    async init() { return JSON.stringify({ ok: true }); }
+    boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+    async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+    async login_session_action() { return JSON.stringify({ sessions: [] }); }
+    workspace_credentials() { return JSON.stringify({ uid: 0 }); }
+  }
+  const wb = async () => {};
+  wb.Kernel = R6BootKernel;
+  const bootSb = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, DataView, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    structuredClone: v => JSON.parse(JSON.stringify(v)),
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    navigator: { onLine: true }, importScripts() {},
+    wasm_bindgen: wb,
+    fetch: async url => {
+      if (String(url) === '/api/cloud/context') {
+        return new Response(JSON.stringify({
+          signed_in: true, username: 'alice', uid: 1000, gid: 1000, groups: [],
+          sysroots: [
+            { id: 'sr:acme:default:app', org_id: 'org:acme', backing: 'oci', org_slug: 'acme', namespace_slug: 'default', slug: 'app', tenant: null, volume_id: null, image_ref: refB, catalog_id: 'cat-a' },
+          ],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+    postMessage: msg => {
+      if (msg?.type === 'event' && msg.event === 'stage0-menu') {
+        stage0Events.push(msg.value);
+        queueMicrotask(() => bootSb.__r6Test.resolveStage0Choice({ bootEntry: 'local:os-default.conf', onAttemptResult: () => {} }));
+      }
+    },
+    __vmDynamicImport: async spec => {
+      if (String(spec).includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      return { async resetMountHost() {}, async reconcile() {} };
+    },
+  };
+  bootSb.self = bootSb;
+  vm.runInNewContext(instrumented, bootSb, { filename: 'client-r6-h21.js' });
+  bootSb.__r6Test.addPort({ postMessage: bootSb.postMessage });
+  const testStores = {
+    bootProfileStore: {
+      async load() { return { ...defaultBootProfile(), root: { cow_fs: { volume_uuid: 'v-existing', writer_mode: 'fork_on_busy' } } }; },
+      async withProvisionLock(fn) { return fn(); },
+      async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+    },
+    cowfsStore: { async listVolumes() { return []; } },
+  };
+
+  // (i) Equivalent entry (`os-app.conf` -> `local:os-app.conf`) + equivalent root (`oci:sr:sr:acme:default:app`).
+  const equivBootOv = readBootOverride({
+    search: `?boot_entry=local:os-app.conf&cmdline=${encodeURIComponent('root=oci:sr:sr:acme:default:app ro quiet')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'os-app.conf',
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  await bootSb.__r6Test.boot({ ...equivBootOv, testStores });
+  assert.equal(stage0Events.length, 1, 'R5-H21: equivalent URL entry+root must preserve refA and catch recreated refB conflict');
+  assert.equal(stage0Events[0]?.failure?.kind, 'not_bootable');
+  assert.match(stage0Events[0]?.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInCalls.length, 0);
+  assert.equal(bootAttempts.length, 1);
+  assert.equal(bootAttempts[0].bootEntry, 'local:os-default.conf');
+
+  // (ii) Malformed explicit URL boot_entry and cmdline pause at stage0_menu with typed EINVAL failure.
+  for (const [label, ov] of [
+    ['malformed boot_entry', badUrlEntry],
+    ['malformed cmdline', badUrlCmd],
+    ['conflicting cloud ESP coords', conflictEsp],
+  ]) {
+    stage0Events.length = 0;
+    bootAttempts.length = 0;
+    signInCalls.length = 0;
+    await bootSb.__r6Test.boot({ ...ov, testStores });
+    assert.equal(stage0Events.length, 1, `R5-H21 (${label}): must surface boot-menu error instead of unattended default`);
+    assert.equal(stage0Events[0]?.failure?.kind, 'not_bootable', label);
+    assert.equal(stage0Events[0]?.failure?.errno, 'EINVAL', label);
+    assert.equal(signInCalls.length, 0, `${label} must make 0 cloud_sign_in calls`);
+    assert.equal(bootAttempts.length, 1, `${label} must only boot after interactive recovery selection`);
+    assert.equal(bootAttempts[0].bootEntry, 'local:os-default.conf', label);
+  }
+
+  // --- 6. R6-H17: Preset-only stored selection (no bootEntry) + equivalent ?boot_entry= retains pin ---
+  const { validateExplicitBootOverride } = await import('../web/kernel/boot-target.js');
+  const localPreset = {
+    id: 'os-app.conf',
+    source: { kind: 'local' },
+    qualified_id: 'local:os-app.conf',
+    title: 'App Preset',
+    linux: '/vmlinuz-os-wasm',
+    options: ['root=oci:sr:acme:default:app ro'],
+  };
+  for (const urlParam of ['os-app.conf', 'local:os-app.conf']) {
+    const presetEquiv = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(urlParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({
+          bootEntryOverride: localPreset,
+          cloudImageRef: refA,
+          cloudCatalogId: 'cat-a',
+        }),
+      }),
+    });
+    assert.equal(presetEquiv.bootOverrideError, undefined, `R6-H17 (${urlParam}): unexpected error`);
+    assert.equal(presetEquiv.bootEntry, 'local:os-app.conf');
+    assert.equal(presetEquiv.bootEntryFromUrl, true);
+    assert.deepEqual(presetEquiv.bootEntryOverride, localPreset);
+    assert.equal(presetEquiv.cloudImageRef, refA, `R6-H17 (${urlParam}): must preserve stored cloudImageRef`);
+    assert.equal(presetEquiv.cloudCatalogId, 'cat-a');
+  }
+  // Preset-only with bare `id` (omitting `source` and `qualified_id`) also matches bare and `local:`.
+  const minimalPreset = { id: 'os-app.conf', title: 'Minimal', linux: '/vmlinuz-os-wasm', options: ['root=oci:sr:acme:default:app ro'] };
+  for (const urlParam of ['os-app.conf', 'local:os-app.conf']) {
+    const ov = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(urlParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntryOverride: minimalPreset, cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(ov.bootOverrideError, undefined);
+    assert.deepEqual(ov.bootEntryOverride, minimalPreset);
+    assert.equal(ov.cloudImageRef, refA);
+  }
+  // Without URL ?boot_entry=, preset-only selection preserves override & pin without inventing bootEntry.
+  const presetNoUrl = readBootOverride({
+    search: '',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({ bootEntryOverride: localPreset, cloudImageRef: refA }),
+    }),
+  });
+  assert.equal(presetNoUrl.bootEntry, undefined);
+  assert.deepEqual(presetNoUrl.bootEntryOverride, localPreset);
+  assert.equal(presetNoUrl.cloudImageRef, refA);
+  assert.equal(presetNoUrl.bootOverrideError, undefined);
+
+  // Different entry ID or distinct `cloud:` source supersedes preset-only stored selection.
+  for (const otherParam of ['os-other.conf', 'cloud:org-acme/vol-esp/os-app.conf']) {
+    const replaced = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(otherParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntryOverride: localPreset, cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(replaced.bootOverrideError, undefined);
+    assert.equal(replaced.bootEntryOverride, undefined, `R6-H17: ${otherParam} must drop preset`);
+    assert.equal(replaced.cloudImageRef, undefined, `R6-H17: ${otherParam} must drop pin`);
+  }
+  // Cloud preset-only retains pin on matching `cloud:` URL and drops it on bare/`local:`.
+  const cloudPreset = {
+    id: 'os-app.conf',
+    source: { kind: 'cloud', tenant: 'org-acme', volume_id: 'vol-esp' },
+    qualified_id: 'cloud:org-acme/vol-esp/os-app.conf',
+    title: 'Cloud App',
+    linux: '/vmlinuz-os-wasm',
+    options: ['root=oci:sr:acme:default:app ro'],
+  };
+  const cloudPresetMatch = readBootOverride({
+    search: '?boot_entry=cloud:org-acme/vol-esp/os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: cloudPreset,
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(cloudPresetMatch.bootOverrideError, undefined);
+  assert.equal(cloudPresetMatch.cloudImageRef, refA);
+  assert.deepEqual(cloudPresetMatch.bootEntryOverride, cloudPreset);
+  const cloudPresetVsLocal = readBootOverride({
+    search: '?boot_entry=os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: cloudPreset,
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(cloudPresetVsLocal.bootOverrideError, undefined);
+  assert.equal(cloudPresetVsLocal.bootEntryOverride, undefined);
+  assert.equal(cloudPresetVsLocal.cloudImageRef, undefined);
+
+  // Mismatched/invalid preset-only overrides reject cleanly with EINVAL (without silently dropping pin
+  // when URL targets either conflicted ID, while unrelated recovery URL can still supersede).
+  for (const [label, badPreset, search] of [
+    ['mismatched qualified_id (no URL)', { id: 'os-app.conf', qualified_id: 'local:os-other.conf' }, ''],
+    ['mismatched qualified_id (URL matches id)', { id: 'os-app.conf', qualified_id: 'local:os-other.conf' }, '?boot_entry=os-app.conf'],
+    ['mismatched qualified_id (URL matches qid)', { id: 'os-app.conf', qualified_id: 'local:os-other.conf' }, '?boot_entry=local:os-other.conf'],
+    ['bare qualified_id', { id: 'os-app.conf', qualified_id: 'os-app.conf' }, '?boot_entry=local:os-app.conf'],
+    ['missing id with qualified_id', { qualified_id: 'local:os-app.conf' }, '?boot_entry=local:os-app.conf'],
+    ['invalid local source tenant', { id: 'os-app.conf', source: { kind: 'local', tenant: 'org-acme' } }, '?boot_entry=os-app.conf'],
+    ['invalid id traversal (no URL)', { id: '../evil.conf' }, ''],
+    ['non-object preset (no URL)', 'not-an-object', ''],
+  ]) {
+    const res = readBootOverride({
+      search,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntryOverride: badPreset, cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(res.bootOverrideError?.kind, 'not_bootable', `R6-H17 (${label})`);
+    assert.equal(res.bootOverrideError?.errno, 'EINVAL', `R6-H17 (${label})`);
+  }
+  const rescueSupersedesBadPreset = readBootOverride({
+    search: '?boot_entry=local:os-rescue.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: { id: 'os-app.conf', qualified_id: 'local:os-other.conf' },
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(rescueSupersedesBadPreset.bootOverrideError, undefined);
+  assert.equal(rescueSupersedesBadPreset.bootEntry, 'local:os-rescue.conf');
+  assert.equal(rescueSupersedesBadPreset.bootEntryOverride, undefined);
+  assert.equal(rescueSupersedesBadPreset.cloudImageRef, undefined);
+
+  // Live client.js boot() check: preset-only + bare ?boot_entry=os-app.conf catches recreated refB!
+  stage0Events.length = 0;
+  bootAttempts.length = 0;
+  signInCalls.length = 0;
+  const livePresetOv = readBootOverride({
+    search: '?boot_entry=os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: localPreset,
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  await bootSb.__r6Test.boot({ ...livePresetOv, testStores });
+  assert.equal(stage0Events.length, 1, 'R6-H17: live boot must keep refA and reject recreated refB');
+  assert.equal(stage0Events[0]?.failure?.kind, 'not_bootable');
+  assert.match(stage0Events[0]?.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInCalls.length, 0);
+
+  // --- 7. R6-M27: Allow signed-UKI cmdline edits omitting root= while validating root= strictly ---
+  assert.deepEqual(
+    { valid: parseCanonicalBootRoot('quiet').valid, hasRoot: parseCanonicalBootRoot('quiet').hasRoot },
+    { valid: false, hasRoot: false },
+  );
+  for (const ukiEdit of ['quiet', 'systemd.volatile=yes', 'quiet loglevel=3 systemd.volatile=yes']) {
+    assert.equal(validateExplicitBootOverride({ cmdlineOverride: ukiEdit }), null, `R6-M27: should allow '${ukiEdit}'`);
+    const urlUki = readBootOverride({
+      search: `?cmdline=${encodeURIComponent(ukiEdit)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(urlUki.bootOverrideError, undefined, `R6-M27 URL '${ukiEdit}'`);
+    assert.equal(urlUki.cmdlineOverride, ukiEdit);
+    assert.equal(urlUki.cloudImageRef, refA);
+    assert.equal(isBootOverrideRootReplaced(urlUki, 'root=oci:sr:acme:default:app ro'), false);
+    const storedUki = readBootOverride({
+      search: '',
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cmdlineOverride: ukiEdit }),
+      }),
+    });
+    assert.equal(storedUki.bootOverrideError, undefined, `R6-M27 stored '${ukiEdit}'`);
+    assert.equal(storedUki.cmdlineOverride, ukiEdit);
+  }
+  for (const badRootEdit of ['quiet root=', 'quiet root=oci:sr:BAD', 'quiet root', 'root=unknown:foo', 'root=cowfs:sr:acme:default:app rw rootflags=public_unencrypted']) {
+    assert.equal(validateExplicitBootOverride({ cmdlineOverride: badRootEdit })?.errno, 'EINVAL', `R6-M27 must still reject '${badRootEdit}'`);
+    assert.equal(readBootOverride({ search: `?cmdline=${encodeURIComponent(badRootEdit)}`, pathname: '/' }).bootOverrideError?.errno, 'EINVAL');
+  }
+  assert.equal(validateExplicitBootOverride({ cmdlineOverride: '' })?.errno, 'EINVAL');
+  assert.equal(validateExplicitBootOverride({ cmdlineOverride: '   ' })?.errno, 'EINVAL');
+
+  // --- 8. R6-M28: Reject non-string (and blank) stored cmdlineOverride / cloudImageRef ---
+  for (const badVal of [123, 0, false, true, {}, [], '', '   ']) {
+    const badStoredCmd = readBootOverride({
+      search: '',
+      pathname: '/terminal.html',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cmdlineOverride: badVal }),
+      }),
+    });
+    assert.equal(badStoredCmd?.bootOverrideError?.kind, 'not_bootable', `R6-M28 cmdline=${JSON.stringify(badVal)}`);
+    assert.equal(badStoredCmd?.bootOverrideError?.errno, 'EINVAL', `R6-M28 cmdline=${JSON.stringify(badVal)}`);
+
+    const badStoredImg = readBootOverride({
+      search: '',
+      pathname: '/terminal.html',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cloudImageRef: badVal }),
+      }),
+    });
+    assert.equal(badStoredImg?.bootOverrideError?.kind, 'not_bootable', `R6-M28 cloudImageRef=${JSON.stringify(badVal)}`);
+    assert.equal(badStoredImg?.bootOverrideError?.errno, 'EINVAL', `R6-M28 cloudImageRef=${JSON.stringify(badVal)}`);
+  }
+  // Non-string stored cmdlineOverride is rejected even when a valid URL ?cmdline= is also present.
+  const badStoredCmdWithUrl = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:app ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cmdlineOverride: 42, cloudImageRef: refA }),
+    }),
+  });
+  assert.equal(badStoredCmdWithUrl.bootOverrideError?.errno, 'EINVAL');
+  // Live client.js boot() check: non-string stored cloudImageRef must NOT fall back to sr.image_ref!
+  stage0Events.length = 0;
+  bootAttempts.length = 0;
+  signInCalls.length = 0;
+  const liveBadImgOv = readBootOverride({
+    search: '',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cloudImageRef: { bad: true } }),
+    }),
+  });
+  await bootSb.__r6Test.boot({ ...liveBadImgOv, testStores });
+  assert.equal(stage0Events.length, 1, 'R6-M28: malformed cloudImageRef must pause at stage0_menu');
+  assert.equal(stage0Events[0]?.failure?.errno, 'EINVAL');
+  assert.equal(signInCalls.length, 0);
 });

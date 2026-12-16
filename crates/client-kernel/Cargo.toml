@@ -13,7 +13,7 @@ os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
 cowfs = { package = "os-cowfs", path = "../cowfs" }
 cowtree = { package = "os-cowtree", path = "../cowtree" }
-image = { package = "os-image", path = "../image" }
+image = { package = "os-image", path = "../image", default-features = false }
 kernel = { package = "os-kernel", path = "../kernel" }
 os-core = { path = "../core" }
 os-luks2 = { path = "../luks2" }
@@ -35,3 +35,4 @@ wasmparser = { version = "0.263.0", default-features = false, features = ["valid
 
 [dev-dependencies]
 cowtree = { package = "os-cowtree", path = "../cowtree", features = ["test-store"] }
+image = { package = "os-image", path = "../image", features = ["signing"] }

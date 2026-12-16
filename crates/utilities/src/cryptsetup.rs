@@ -1322,35 +1322,73 @@ pub(crate) fn run_with_backend(
                 if opts.noauto {
                     continue;
                 }
-                let Some(ref kf) = entry.key_file else {
-                    if !opts.nofail {
-                        errs.push(format!(
-                            "cryptsetup: {}: missing keyfile for non-interactive unlock",
-                            entry.name
-                        ));
-                        failed_mandatory = true;
-                        break;
-                    }
-                    continue;
-                };
-                let key_path = join_pref(kf);
                 // `/dev/*` backing devices live in live Stage 1 `/dev` (never under `--prefix`).
                 let dev_path = if entry.device.starts_with("/dev/") {
                     entry.device.clone()
                 } else {
                     join_pref(&entry.device)
                 };
-                match read_keyfile_capped(&key_path, MAX_KEYFILE_BYTES)
-                    .map_err(|e| (e, 1))
-                    .and_then(|sec| {
-                        open_single_device(
+                let readonly = opts.readonly || parsed.readonly;
+                let unlock_res = if let Some(ref kf) = entry.key_file {
+                    let key_path = join_pref(kf);
+                    read_keyfile_capped(&key_path, MAX_KEYFILE_BYTES)
+                        .map_err(|e| (e, 1))
+                        .and_then(|sec| {
+                            open_single_device(backend, &dev_path, &entry.name, &sec, readonly)
+                        })
+                } else if parsed.batch_mode {
+                    Err((
+                        "interactive passphrase prompt disabled in batch mode".to_string(),
+                        1,
+                    ))
+                } else {
+                    let max_tries = opts.tries.max(1);
+                    let mut result: Result<CryptMappingStatus, (String, i32)> = Err((
+                        "missing keyfile for interactive unlock".to_string(),
+                        1,
+                    ));
+                    for attempt in 1..=max_tries {
+                        let prompt = if max_tries > 1 {
+                            format!(
+                                "Enter passphrase for {} ({dev_path}) [{attempt}/{max_tries}]: ",
+                                entry.name
+                            )
+                        } else {
+                            format!("Enter passphrase for {} ({dev_path}): ", entry.name)
+                        };
+                        let pass: Zeroizing<String> = match backend.prompt_passphrase(&prompt) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                // Non-TTY stdin or cancelled/EOF: fail cleanly without re-prompting.
+                                result = Err((e, 1));
+                                break;
+                            }
+                        };
+                        if pass.is_empty() {
+                            result = Err(("empty passphrase rejected".to_string(), 1));
+                            continue;
+                        }
+                        let secret = Zeroizing::new(pass.as_bytes().to_vec());
+                        drop(pass);
+                        match open_single_device(
                             backend,
                             &dev_path,
                             &entry.name,
-                            &sec,
-                            opts.readonly || parsed.readonly,
-                        )
-                    }) {
+                            &secret,
+                            readonly,
+                        ) {
+                            Ok(st) => {
+                                result = Ok(st);
+                                break;
+                            }
+                            Err(err) => {
+                                result = Err(err);
+                            }
+                        }
+                    }
+                    result
+                };
+                match unlock_res {
                     Ok(st) => {
                         out.push_str(&format!("Unlocked {}\n", st.device_path));
                         unlocked_names.push(entry.name.clone());
@@ -1858,6 +1896,53 @@ okvol {dev_str} {key_str} luks,readonly
         assert!(out.contains("okvol"));
         assert!(!backend.active.contains_key("skip_noauto"));
         assert!(backend.active["okvol"].read_only);
+
+        // Phase 3: interactive TTY passphrase unlock for `none`/`-` crypttab entries with `tries`.
+        let inter_ct = base.join("crypttab.interactive");
+        fs::write(&inter_ct, format!("promptvol {dev_str} none luks,tries=3\n")).unwrap();
+        let inter_str = inter_ct.to_string_lossy().into_owned();
+        let real_pass = fs::read_to_string(&key_str).unwrap();
+        backend.seen_prompts.clear();
+        backend.push_prompt_ok("wrong-pass-1");
+        backend.push_prompt_ok(&real_pass);
+        let (out, errs, code) =
+            run_with_backend(&s(&["unlock-all", "--crypttab", &inter_str]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(out.contains("/dev/mapper/promptvol"), "out={out}");
+        assert_eq!(backend.seen_prompts.len(), 2);
+        let _ = backend.dm_remove("promptvol");
+
+        // Exhausting `tries=2` on mandatory entry fails with code 1.
+        let fail_tries_ct = base.join("crypttab.failtries");
+        fs::write(&fail_tries_ct, format!("promptvol2 {dev_str} - luks,tries=2\n")).unwrap();
+        let fail_tries_str = fail_tries_ct.to_string_lossy().into_owned();
+        backend.seen_prompts.clear();
+        backend.push_prompt_ok("bad-1");
+        backend.push_prompt_ok("bad-2");
+        let (_, errs, code) =
+            run_with_backend(&s(&["unlock-all", "--crypttab", &fail_tries_str]), &mut backend);
+        assert_eq!(code, 1);
+        assert_eq!(backend.seen_prompts.len(), 2);
+        assert!(errs[0].contains("promptvol2"), "errs={errs:?}");
+
+        // Exhausting `tries=2` with `nofail` succeeds cleanly without unlocking.
+        let nofail_tries_ct = base.join("crypttab.nofailtries");
+        fs::write(
+            &nofail_tries_ct,
+            format!("promptvol3 {dev_str} none luks,tries=2,nofail\n"),
+        )
+        .unwrap();
+        let nofail_tries_str = nofail_tries_ct.to_string_lossy().into_owned();
+        backend.seen_prompts.clear();
+        backend.push_prompt_ok("bad-1");
+        backend.push_prompt_ok("bad-2");
+        let (_, errs, code) = run_with_backend(
+            &s(&["unlock-all", "--crypttab", &nofail_tries_str]),
+            &mut backend,
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(errs.is_empty());
+        assert_eq!(backend.seen_prompts.len(), 2);
 
         let _ = fs::remove_dir_all(&base);
     }

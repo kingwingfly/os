@@ -361,8 +361,9 @@ fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<(St
                 )
             })?;
             if !active.cmdline.trim().is_empty() {
-                let is_default_local =
-                    !active.oneshot_used && active.entry_id == abi::boot::BOOT_DEFAULT_ENTRY_ID;
+                let is_default_local = !active.oneshot_used
+                    && active.source.is_local()
+                    && active.entry_id == abi::boot::BOOT_DEFAULT_ENTRY_ID;
                 return Ok(Some((active.cmdline, is_default_local)));
             }
         }
@@ -379,8 +380,10 @@ fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<(St
                 }
                 let full = format!("{BOOT_ENTRIES_DIR}/{name}");
                 let text = backend.read_file(&full)?;
-                if let Ok(entry) = parse_bls_entry(&name, &text) {
-                    entries.push(entry);
+                if let Ok(entry) = parse_bls_entry(&name, &text)
+                    && let Ok(qualified) = entry.with_source(abi::boot::BlsEntrySource::Local)
+                {
+                    entries.push(qualified);
                 }
             }
             if !entries.is_empty() {
@@ -405,7 +408,12 @@ fn resolve_bls_cmdline(backend: &impl EarlyInitBackend) -> io::Result<Option<(St
                             "no selectable BLS entry under /boot/loader/entries",
                         )
                     })?;
-                let is_default_local = oneshot.as_deref() != Some(selected.id.as_str())
+                let oneshot_matches_selected = oneshot.as_deref().is_some_and(|raw| {
+                    abi::boot::parse_local_or_qualified_bls_id(raw)
+                        .is_ok_and(|(src, id)| src == selected.source && id == selected.id)
+                });
+                let is_default_local = !oneshot_matches_selected
+                    && selected.source.is_local()
                     && selected.id == abi::boot::BOOT_DEFAULT_ENTRY_ID;
                 return Ok(Some((selected.cmdline(), is_default_local)));
             }

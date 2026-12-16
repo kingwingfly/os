@@ -27,7 +27,7 @@ Usage:
   sysrootctl ns list <ORG> [--json]
   sysrootctl ns create <ORG> <SLUG> [--name <DISPLAY>] [--json]
   sysrootctl list [<ORG> <NS>] [--json]
-  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs> [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]... [--name <DISPLAY>] [--json]
+  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--catalog-id <ID>] [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]... [--name <DISPLAY>] [--json]
   sysrootctl bootstrap <ORG> <NS> <SLUG> [--usr <SPEC|none>] [--mountpoint <PATH>] [--add-boot-entry] [--set-default] [--force] [--json]
   sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>] [--json]
   sysrootctl delete <ORG> <NS> <SLUG> [--json]
@@ -35,8 +35,8 @@ Usage:
   sysrootctl break-glass <disable|enable> [--json]
 ";
 
-pub(super) const OCI_PHASE3_MSG: &str =
-    "image-backed (oci) claims are disabled until Phase 3 dual-signature verification";
+pub(super) const OCI_IMMUTABLE_BOOTSTRAP_MSG: &str =
+    "immutable image-backed (oci) sysroots cannot be mutated with os-strap";
 
 pub(super) fn format_cloud_ctl_open_error(err: abi::Error) -> String {
     if matches!(err.errno, Errno::EACCES | Errno::EPERM) {
@@ -51,7 +51,15 @@ pub(super) fn storage_class_label(backing: &str, raw_class: Option<&str>) -> &'s
     // non-ZK `cloudfs` claim (or deferred `oci` claim) as ZK-encrypted.
     match backing {
         "cloudfs" => return "cloudfs-rwx-non-zk (non-ZK server-mediated RWX Filestore/NFS)",
-        "oci" => return "oci (deferred to Phase 3)",
+        "oci" => {
+            return match raw_class {
+                Some("os-cowfs-ddi-public") => {
+                    "oci / os-cowfs-ddi-public (official_public EROFS)"
+                }
+                Some("os-cowfs-ddi-zk") => "oci / os-cowfs-ddi-zk (ZK-encrypted DDI)",
+                _ => "oci (dual-signed image-backed DDI)",
+            };
+        }
         _ => {}
     }
     if let Some(class) = raw_class {
@@ -575,9 +583,10 @@ fn cmd_list(args: &[String], as_json: bool) -> Result<(), String> {
 
 fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
     let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
-        return Err("usage: sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]...".into());
+        return Err("usage: sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--catalog-id <ID>] [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]...".into());
     };
     let mut backing: Option<SysrootBacking> = None;
+    let mut catalog_id: Option<String> = None;
     let mut image_ref: Option<String> = None;
     let mut display_name = String::new();
     let mut labels = BTreeMap::new();
@@ -595,9 +604,13 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
                         .ok_or_else(|| format!("invalid backing '{raw}' (expected cowfs|cloudfs|oci)"))?,
                 );
             }
-            "--image" => {
+            "--catalog-id" => {
                 i += 1;
-                image_ref = Some(args.get(i).ok_or("missing value for --image")?.clone());
+                catalog_id = Some(args.get(i).ok_or("missing value for --catalog-id")?.clone());
+            }
+            "--image" | "--image-ref" => {
+                i += 1;
+                image_ref = Some(args.get(i).ok_or("missing value for --image-ref")?.clone());
             }
             "--name" => {
                 i += 1;
@@ -636,24 +649,34 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
         }
         i += 1;
     }
-    let backing = backing.ok_or("missing required --backing <cowfs|cloudfs>")?;
-    if backing == SysrootBacking::Oci {
-        return Err(OCI_PHASE3_MSG.into());
+    let backing = backing.ok_or("missing required --backing <cowfs|cloudfs|oci>")?;
+    if backing == SysrootBacking::Oci && catalog_id.is_none() && image_ref.is_none() {
+        return Err(
+            "--backing oci requires --catalog-id <ID> or --image-ref <REF> referencing a verified dual-signed catalog DDI"
+                .into(),
+        );
+    }
+    if backing != SysrootBacking::Oci && catalog_id.is_some() {
+        return Err("--catalog-id is only valid with --backing oci".into());
     }
     validate_segment(slug)?;
-    if bootable {
+    if bootable && backing != SysrootBacking::Oci {
         labels.insert(
             LABEL_OS_USR.into(),
             usr_spec.as_deref().unwrap_or("none").into(),
         );
     }
+    let initial_bootable = bootable && backing == SysrootBacking::Oci;
     let mut payload = json!({
         "slug": slug,
         "display_name": display_name,
         "backing": backing,
         "labels": labels,
-        "bootable": false,
+        "bootable": initial_bootable,
     });
+    if let Some(cid) = catalog_id {
+        payload["catalog_id"] = json!(cid);
+    }
     if let Some(img) = image_ref {
         payload["image_ref"] = json!(img);
     }
@@ -667,12 +690,12 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
         || sr.namespace_slug != *ns
         || sr.slug != *slug
         || sr.backing != backing
-        || sr.is_bootable()
+        || (backing != SysrootBacking::Oci && sr.is_bootable())
     {
         return Err("cloud returned an unexpected newly created sysroot".into());
     }
     let claim_generation = body["sysroot"]["claim_generation"].as_u64().unwrap_or(0);
-    let strapped = bootable && !no_strap;
+    let strapped = bootable && !no_strap && backing != SysrootBacking::Oci;
     if strapped {
         let opts = crate::os_strap::StrapOptions {
             usr_spec,
@@ -734,7 +757,7 @@ fn bootstrap_record(
         &sr.slug,
     ])?;
     if sr.backing == SysrootBacking::Oci {
-        return Err(OCI_PHASE3_MSG.into());
+        return Err(OCI_IMMUTABLE_BOOTSTRAP_MSG.into());
     }
     if sr.backing == SysrootBacking::Cloudfs && claim_generation == 0 {
         return Err(format!(
@@ -1015,9 +1038,6 @@ fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
     let server_generation = raw_match["claim_generation"].as_u64().unwrap_or(0);
     let storage_class = raw_match["storage_class"].as_str().map(str::to_owned);
     let sr: SysrootRecord = serde_json::from_value(raw_match.clone()).map_err(|e| e.to_string())?;
-    if sr.backing == SysrootBacking::Oci {
-        return Err(OCI_PHASE3_MSG.into());
-    }
     let claim_generation = generation_override.unwrap_or(server_generation);
     if sr.backing == SysrootBacking::Cloudfs && claim_generation == 0 {
         return Err(format!(
@@ -1571,6 +1591,84 @@ mod tests {
         // Low #12: backing takes precedence over stale storage_class metadata.
         assert!(storage_class_label("cloudfs", Some("os-cowfs-zk")).starts_with("cloudfs-rwx-non-zk"));
         assert!(storage_class_label("oci", Some("os-cowfs-zk")).starts_with("oci"));
+        assert!(
+            storage_class_label("oci", Some("os-cowfs-ddi-public"))
+                .contains("os-cowfs-ddi-public")
+        );
+        assert!(
+            storage_class_label("oci", Some("os-cowfs-ddi-zk")).contains("os-cowfs-ddi-zk")
+        );
         assert!(storage_class_label("cowfs", Some("os-cowfs-zk")).starts_with("os-cowfs-zk"));
+    }
+
+    #[test]
+    fn phase3_oci_create_and_attach_unlocked() {
+        assert_ne!(
+            run(&s(&["create", "acme", "prod", "img", "--backing", "oci"])),
+            0
+        );
+        let sr_json = json!({
+            "id": "sr-oci-1",
+            "org_id": "org:acme",
+            "org_slug": "acme",
+            "namespace_id": "ns-1",
+            "namespace_slug": "prod",
+            "slug": "img",
+            "display_name": "Base Image",
+            "backing": "oci",
+            "storage_class": "os-cowfs-ddi-zk",
+            "tenant": "org-acme",
+            "volume_id": "vol-ddi-1",
+            "image_ref": "ddi:acme:base:1.0.0",
+            "catalog_id": "ddi:acme:base:1.0.0",
+            "labels": {},
+            "claim_generation": 1,
+            "created_by": 1000,
+            "created_at": 1700000000,
+            "updated_at": 1700000000,
+        });
+        let (apis, attaches) = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "sysroot": sr_json }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "sysroots": [sr_json] }),
+                }),
+            ],
+            vec![Ok(CloudAttachSysrootResp {
+                sysroot_id: "sr-oci-1".into(),
+                backing: SysrootBacking::Oci,
+                mountpoint: "/mnt/sysroots/acme/prod/img".into(),
+                read_only: true,
+            })],
+            || {
+                assert_eq!(
+                    run(&s(&[
+                        "create",
+                        "acme",
+                        "prod",
+                        "img",
+                        "--backing",
+                        "oci",
+                        "--catalog-id",
+                        "ddi:acme:base:1.0.0",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&["attach", "acme", "prod", "img", "--ro"])),
+                    0
+                );
+            },
+        );
+        assert_eq!(
+            apis[0].body.as_ref().unwrap()["catalog_id"],
+            json!("ddi:acme:base:1.0.0")
+        );
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0].backing, SysrootBacking::Oci);
     }
 }
