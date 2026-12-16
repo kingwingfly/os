@@ -3903,3 +3903,18 @@ test('Settings sysroot feedback, unmount action, and Stage 0 RO scope rollback c
     /stage0_inspect_cloud_esp\([\s\S]{0,700}await rollbackStaleEspSignIn\(\);\s*throw err;/,
   );
 });
+
+test('Mounts Host folder UI offers opt-in Local helper toggle, copyable command, and blocked-path error', async () => {
+  const mountsHtml = await readFile(new URL('../web/gui/mounts/index.html', import.meta.url), 'utf8');
+  const mountsJs = await readFile(new URL('../web/gui/mounts/mounts.js', import.meta.url), 'utf8');
+  const compatJs = await readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8');
+
+  assert.match(mountsHtml, /data-host-method-bar/);
+  assert.match(mountsHtml, /data-host-method="picker"/);
+  assert.match(mountsHtml, /data-host-method="helper"/);
+  assert.match(mountsHtml, /data-copy-helper-cmd/);
+  assert.match(mountsJs, /preferLocalHelper/);
+  assert.match(mountsJs, /data-copy-helper-cmd/);
+  assert.match(mountsJs, /const useHelper = Boolean\(state\.helper_mode\) \|\| preferLocalHelper;/);
+  assert.match(compatJs, /err\?\.name === 'SecurityError'[\s\S]{0,220}Local helper/);
+});

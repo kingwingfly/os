@@ -25,6 +25,13 @@ function normalizeErrno(code) {
 }
 function classifyConsentError(err) {
   if (err?.name === 'AbortError') return { status: 'canceled', errno: 'ECANCELED' };
+  if (err?.name === 'SecurityError') {
+    return {
+      status: 'error',
+      errno: 'EACCES',
+      detail: 'Browser blocked this folder (system or protected path such as ~/Downloads or /run/media/...). Pick a subfolder or switch to Local helper.',
+    };
+  }
   if (['NotSupportedError', 'DataCloneError'].includes(err?.name)) {
     return {
       status: 'unsupported',

@@ -296,6 +296,7 @@
 
   let activeSubview = 'user'; // 'user' | 'system' | 'saved'
   let addMode = 'host'; // 'host' | 'storage' | 'share'
+  let preferLocalHelper = false; // user-selected os-local-helper opt-in even when showDirectoryPicker exists
   let extensionNameDraft = 'tools';
   let lastExportSourcesKey = '';
   let lastNoticeSeq = 0;
@@ -505,11 +506,25 @@
 
   function syncAddSourceUi() {
     const kind = addMode;
-    const helper = Boolean(state.helper_mode);
+    const forcedHelper = Boolean(state.helper_mode);
+    const helper = forcedHelper || preferLocalHelper;
     for (const item of root.querySelectorAll('[data-source]')) {
       item.hidden = item.dataset.source !== kind;
     }
+    const methodBar = query('[data-host-method-bar]');
+    if (methodBar) {
+      methodBar.hidden = forcedHelper || kind !== 'host';
+      for (const pill of root.querySelectorAll('[data-host-method]')) {
+        const active = pill.dataset.hostMethod === (helper ? 'helper' : 'picker');
+        pill.classList.toggle('active', active);
+        pill.setAttribute('aria-pressed', String(active));
+      }
+    }
     query('[data-helper]').hidden = !helper;
+    const unsupportedCopy = query('[data-helper-unsupported-copy]');
+    if (unsupportedCopy) unsupportedCopy.hidden = !forcedHelper;
+    const manualCopy = query('[data-helper-manual-copy]');
+    if (manualCopy) manualCopy.hidden = forcedHelper || !helper;
     const directNote = query('[data-direct-note]');
     if (directNote) directNote.hidden = helper;
     query('[data-save]').hidden = helper || kind !== 'host';
@@ -1087,6 +1102,21 @@
     });
   }
 
+  // Host folder connection method toggle (Browser picker vs Local helper)
+  for (const pill of root.querySelectorAll('[data-host-method]')) {
+    pill.addEventListener('click', () => {
+      preferLocalHelper = pill.dataset.hostMethod === 'helper';
+      syncAddSourceUi();
+    });
+  }
+  const copyHelperCmdBtn = query('[data-copy-helper-cmd]');
+  if (copyHelperCmdBtn) {
+    copyHelperCmdBtn.addEventListener('click', () => {
+      const text = query('[data-helper-command]')?.textContent?.trim() || '';
+      if (text) send({ t: 'copy_text', text });
+    });
+  }
+
   function openAddTab() {
     state.tab = 'add';
     renderTabs();
@@ -1121,9 +1151,10 @@
     const cloud = addForm.elements.cloud.checked;
     const allow_other = Boolean(addForm.elements.allow_other?.checked);
     hideToast();
+    const useHelper = Boolean(state.helper_mode) || preferLocalHelper;
     if (kind === 'storage') {
       send({ t: 'mount_opfs', name, writable, execute, cloud, allow_other });
-    } else if (state.helper_mode) {
+    } else if (useHelper) {
       send({
         t: 'mount_helper',
         name,
