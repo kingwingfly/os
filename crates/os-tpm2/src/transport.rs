@@ -10,6 +10,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Default Linux kernel TPM 2.0 resource-managed character device.
 pub const DEFAULT_TPM_RM_DEVICE: &str = "/dev/tpmrm0";
@@ -94,9 +95,10 @@ impl Tpm2Transport for LinuxTpmRmTransport {
         validate_command_packet(command)?;
         self.file.write_all(command)?;
 
-        // Perform an initial 4 KiB read (matches Linux `tpm_common_read` single-read semantics)
-        // and loop cleanly if partial or larger than 4 KiB.
-        let mut buf = vec![0u8; 4096];
+        // Pre-allocate full MAX_TPM_PACKET_BYTES in a Zeroizing buffer so no Vec reallocations
+        // leave unzeroized copies of unsealed secrets on the heap, and every read path wipes
+        // the staging buffer on return or error.
+        let mut buf = Zeroizing::new(vec![0u8; MAX_TPM_PACKET_BYTES]);
         let mut filled = 0usize;
         while filled < TPM_HEADER_LEN {
             let n = self.file.read(&mut buf[filled..])?;
@@ -115,14 +117,11 @@ impl Tpm2Transport for LinuxTpmRmTransport {
                 "TPM2 character device returned more bytes than declared responseSize",
             ));
         }
-        if response_size > buf.len() {
-            buf.resize(response_size, 0);
-        }
         if filled < response_size {
             self.file.read_exact(&mut buf[filled..response_size])?;
         }
-        buf.truncate(response_size);
-        Ok(buf)
+        let out = buf[..response_size].to_vec();
+        Ok(out)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -240,12 +239,12 @@ impl Tpm2Transport for SwtpmSocketTransport {
                 let mut hdr = [0u8; TPM_HEADER_LEN];
                 self.stream.read_exact(&mut hdr)?;
                 let response_size = parse_response_size(&hdr)?;
-                let mut resp = vec![0u8; response_size];
+                let mut resp = Zeroizing::new(vec![0u8; response_size]);
                 resp[..TPM_HEADER_LEN].copy_from_slice(&hdr);
                 if response_size > TPM_HEADER_LEN {
                     self.stream.read_exact(&mut resp[TPM_HEADER_LEN..])?;
                 }
-                Ok(resp)
+                Ok(std::mem::take(&mut *resp))
             }
             SwtpmFraming::Mssim => {
                 // MSSIM request: u32(TPM_SEND_COMMAND = 8) || u8(locality = 0) || u32(len) || cmd
@@ -267,7 +266,7 @@ impl Tpm2Transport for SwtpmSocketTransport {
                         format!("invalid swtpm MSSIM response length: {resp_len}"),
                     ));
                 }
-                let mut resp = vec![0u8; resp_len];
+                let mut resp = Zeroizing::new(vec![0u8; resp_len]);
                 self.stream.read_exact(&mut resp)?;
                 let mut ack_buf = [0u8; 4];
                 self.stream.read_exact(&mut ack_buf)?;
@@ -278,7 +277,7 @@ impl Tpm2Transport for SwtpmSocketTransport {
                         "swtpm MSSIM frame length mismatches TPM2 responseSize",
                     ));
                 }
-                Ok(resp)
+                Ok(std::mem::take(&mut *resp))
             }
         }
     }

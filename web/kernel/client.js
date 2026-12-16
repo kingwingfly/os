@@ -556,8 +556,13 @@ self.cloudFactoryResetVolume = async reqJson => {
 };
 
 self.remoteVolumeFetch = async (method, path, headers, bytes) => {
+  const useKeepalive = method === 'POST'
+    && path === '/api/volumes/rpc'
+    && bytes instanceof Uint8Array
+    && bytes.byteLength <= 16_384;
   const response = await fetch(path, {
     method, headers, credentials: 'same-origin', redirect: 'error',
+    ...(useKeepalive ? { keepalive: true } : {}),
     body: method === 'POST' || method === 'PUT' ? bytes : undefined,
   });
   const length = response.headers.get('Content-Length');
@@ -783,6 +788,7 @@ function buildAssetSizesOption() {
       '/usr/bin/files.wasm',
       '/usr/bin/mounts.wasm',
       '/usr/bin/settings.wasm',
+      '/usr/bin/sysmon.wasm',
       '/usr/bin/editor.wasm',
       '/usr/bin/preview.wasm',
       '/usr/bin/present-app.wasm',
@@ -791,6 +797,7 @@ function buildAssetSizesOption() {
       '/usr/share/gui/files/files.json',
       '/usr/share/gui/mounts/mounts.json',
       '/usr/share/gui/settings/settings.json',
+      '/usr/share/gui/sysmon/sysmon.json',
       '/usr/share/gui/editor/editor.json',
       '/usr/share/gui/preview/preview.json',
       '/usr/share/gui/present/present.json',
@@ -1603,6 +1610,10 @@ let cloudEspEpoch = 0;
 let kernelCloudSignInSeq = 0;
 let lastKernelCloudSignInUid = null;
 let lastKernelCloudSignInScope = null;
+// Track whether the latest kernel Cloud sign-in was an automatic/narrow Stage 0 boot or
+// Cloud-ESP probe scope so falling back to a purely local OS boot never traps the user
+// in a locked-down read-only Stage 0 Cloud session.
+let stage0TransientBootSignInSeq = 0;
 function getCachedCloudEspEntries() {
   const out = [];
   for (const rec of stage0CloudEsps.values()) {
@@ -2020,6 +2031,7 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
     }
     try {
       kernelCloudSignInSeq += 1;
+      stage0TransientBootSignInSeq = kernelCloudSignInSeq;
       lastKernelCloudSignInUid = nextUid;
       lastKernelCloudSignInScope = scope;
       await kernel.cloud_sign_in(
@@ -2399,11 +2411,14 @@ function boot(bootOverride = null) {
             st && (st.trustRoot || st.active || st.previous || Object.keys(st.generations ?? {}).length > 0),
           );
           if (st && (st.active || st.previous || st.generations?.[profile?.generation ?? releaseId])) {
+            // W1: Skip redundant 228 MiB full-cache SHA-384 sweep on Stage 0 boot; Stage 0
+            // directly verifies `client_kernel_bg.wasm` and `pqc_verify_bg.wasm` below and
+            // `/offline-sw.js` verifies every other cached boot asset on serve.
             let resolved = await offlineInstaller.resolveInstalledForBoot({
               generation: profile?.generation ?? (releaseId !== 'legacy' ? releaseId : null),
               trackActiveBoot: !profile?.generation,
               verifyAllBlobs: false,
-              verifyCache: true,
+              verifyCache: false,
             });
             bootedOfflineReleaseId = resolved.releaseId;
             if (releaseId !== 'legacy' && resolved.releaseId !== releaseId) {
@@ -2411,20 +2426,22 @@ function boot(bootOverride = null) {
             }
             bootedOfflinePinned = Boolean(resolved.pinnedGeneration);
             resolvedOffline = resolved;
-            verifiedWasmBytes = new Uint8Array(await offlineInstaller.readVerifiedBootAsset(
-              resolved,
-              resolved.release.loader.client_kernel_wasm,
-            ));
-            const actualSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedWasmBytes))]
+            const [rawKernelBytes, rawPqcBytes] = await Promise.all([
+              offlineInstaller.readVerifiedBootAsset(resolved, resolved.release.loader.client_kernel_wasm),
+              offlineInstaller.readVerifiedBootAsset(resolved, resolved.release.loader.pqc_verify_wasm),
+            ]);
+            verifiedWasmBytes = new Uint8Array(rawKernelBytes);
+            const verifiedPqcBytes = new Uint8Array(rawPqcBytes);
+            const [kernelDigestBuf, pqcDigestBuf] = await Promise.all([
+              crypto.subtle.digest('SHA-384', verifiedWasmBytes),
+              crypto.subtle.digest('SHA-384', verifiedPqcBytes),
+            ]);
+            const actualSha = [...new Uint8Array(kernelDigestBuf)]
               .map(b => b.toString(16).padStart(2, '0')).join('');
             if (actualSha !== resolved.release.loader.client_kernel_sha384) {
               throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
             }
-            const verifiedPqcBytes = new Uint8Array(await offlineInstaller.readVerifiedBootAsset(
-              resolved,
-              resolved.release.loader.pqc_verify_wasm,
-            ));
-            const actualPqcSha = [...new Uint8Array(await crypto.subtle.digest('SHA-384', verifiedPqcBytes))]
+            const actualPqcSha = [...new Uint8Array(pqcDigestBuf)]
               .map(b => b.toString(16).padStart(2, '0')).join('');
             if (actualPqcSha !== resolved.release.loader.pqc_verify_sha384) {
               throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
@@ -2457,7 +2474,7 @@ function boot(bootOverride = null) {
               }
               resolved = await offlineInstaller.verifyInstalledOffline(resolved.releaseId, {
                 verifyAllBlobs: false,
-                verifyCache: true,
+                verifyCache: false,
                 allowAuthorizedRollback: Boolean(resolved.rolledBack),
               });
               if (actualSha !== resolved.release.loader.client_kernel_sha384) {
@@ -2763,6 +2780,27 @@ function boot(bootOverride = null) {
                 replacedRoot ? null : effectiveOverride,
                 { cloudEspVolumeId },
               );
+          // If the user fell back from a failed Cloud boot/ESP attempt to a purely local OS
+          // entry, sign out any leftover narrow Stage 0 transient Cloud scope so the booted
+          // local desktop is not trapped in a read-only (`volumes_ro`/`sysroot_ro`) session.
+          if (
+            !overrideFailure
+            && !target.backing
+            && !cloudEspVolumeId
+            && stage0TransientBootSignInSeq !== 0
+            && stage0TransientBootSignInSeq === kernelCloudSignInSeq
+          ) {
+            stage0TransientBootSignInSeq = 0;
+            clearKernelVolumeKeyMaterial();
+            clearStage0CloudEsps();
+            try {
+              if (typeof kernel?.cloud_sign_out === 'function') {
+                await kernel.cloud_sign_out();
+              } else if (typeof kernel?.cloud_revoke_tokens_only === 'function') {
+                await kernel.cloud_revoke_tokens_only();
+              }
+            } catch {}
+          }
           const rawEspRoot = typeof effectiveOverride.cloudEspExpectedPublicRoot === 'string'
             ? effectiveOverride.cloudEspExpectedPublicRoot.trim().toLowerCase()
             : (cachedCloudEsp?.expectedPublicRoot ?? null);
@@ -4188,6 +4226,7 @@ const GUI_APP_LOADING_LABELS = {
   files: 'Opening Files…',
   mounts: 'Opening Mounts…',
   settings: 'Opening Settings…',
+  sysmon: 'Opening System Monitor…',
   editor: 'Opening Editor…',
   preview: 'Opening Preview…',
   'present-app': 'Opening Present…',
@@ -4230,7 +4269,7 @@ setPreviewActivityListener(({ id, appId, active, label }) => {
 const SILENT_WASM_BINARIES = new Set([
   'init', 'early-init', 'mountd', 'exportd', 'netd', 'kubelet', 'devattach',
   'compositor', 'desktop-shell', 'greeter',
-  'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app',
+  'terminal', 'files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app',
   'gui-sample-doc', 'gui-sample-pixel',
 ]);
 const cliLoadingActivities = new Map(); // id -> label
@@ -5172,6 +5211,63 @@ async function guiRequest(type, args) {
       await sockOp({ op: 'close', sockId }).catch(() => {});
     }
   }
+  if (type === 'gui_sysmon_focus' || type === 'gui_sysmon_refresh') {
+    await awaitLoginRefresh();
+    const workspace = await guiExecutor.currentWorkspace();
+    const sid = workspace?.id || login?.current()?.session?.id;
+    const uid = workspace?.identity?.uid ?? login?.current()?.session?.uid;
+    if (!sid || typeof uid !== 'number') throw { errno: 'EACCES' };
+    const pid = kernel.gui_session_helper(sid);
+    const sockOp = a => guiExecutor.mountSocketOp({ pid, args: a });
+    const created = await sockOp({ op: 'create', sockType: 1 });
+    const sockId = created.sockId;
+    const tab = typeof args?.tab === 'string' && args.tab ? args.tab : null;
+    const reqObj = type === 'gui_sysmon_focus'
+      ? { op: 'focus', ...(tab ? { tab } : {}) }
+      : { op: 'refresh' };
+    try {
+      const conn = await sockOp({ op: 'connect', sockId, path: `/run/user/${uid}/sysmon.sock` });
+      const peerCred = conn?.peerCred ?? await sockOp({ op: 'peercred', sockId });
+      if (peerCred?.uid !== uid) throw { errno: 'EACCES', detail: 'sysmon control socket peer UID mismatch' };
+      const reqLine = textEncoder.encode(JSON.stringify(reqObj) + '\n');
+      await sendSocketBytes(pid, sockId, reqLine);
+      const deadline = Date.now() + 2000;
+      let buf = '';
+      let bufBytes = 0;
+      while (Date.now() < deadline && !buf.includes('\n')) {
+        const r = await sockOp({ op: 'recvmsg', sockId, sabStream: true, bufLen: 1024, maxFds: 0 });
+        if (r?.wouldBlock) { await new Promise(res => setTimeout(res, 15)); continue; }
+        const chunk = typeof r?.data === 'string'
+          ? base64ToBytes(r.data)
+          : r?.data instanceof Uint8Array ? r.data : new Uint8Array(r?.data ?? []);
+        if (!chunk.length) break;
+        bufBytes += chunk.length;
+        if (bufBytes > MAX_TERMINAL_CTRL_REPLY_BYTES) throw { errno: 'E2BIG', detail: 'sysmon control reply too large' };
+        buf += textDecoder.decode(chunk, { stream: true });
+      }
+      const nl = buf.indexOf('\n');
+      if (nl < 0) throw { errno: 'EIO', detail: 'sysmon control socket closed without reply' };
+      let reply;
+      try { reply = JSON.parse(buf.slice(0, nl)); } catch {
+        throw { errno: 'EIO', detail: 'malformed sysmon control reply' };
+      }
+      if (!reply?.ok) {
+        throw { errno: 'EIO', detail: typeof reply?.error === 'string' ? reply.error : 'sysmon control request failed' };
+      }
+      return { ok: true, reused: true, tab: reply.tab ?? null };
+    } catch (err) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(err?.errno)) throw err;
+      if (type !== 'gui_sysmon_focus') return { ok: true, reused: false };
+      const launchArgv = tab ? ['--tab', tab] : [];
+      const spawned = await guiRequest('gui_start', {
+        program: 'sysmon',
+        argv: launchArgv,
+      });
+      return { ok: true, reused: false, pid: spawned };
+    } finally {
+      await sockOp({ op: 'close', sockId }).catch(() => {});
+    }
+  }
   if (type === 'gui_user_settings_read') {
     await awaitLoginRefresh();
     const workspace = await guiExecutor.currentWorkspace();
@@ -5581,7 +5677,7 @@ async function guiRequest(type, args) {
   if (type === 'gui_start') {
     // Only this immutable system image can receive the host's explicit seat grant.
     const name = args.program;
-    if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'].includes(name)) throw { errno: 'EINVAL' };
+    if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app'].includes(name)) throw { errno: 'EINVAL' };
     const compositor = name === 'compositor';
     const workspace = await guiExecutor.currentWorkspace();
     // The host can designate a verified modal client for this login's compositor.
@@ -7774,8 +7870,8 @@ async function dispatch(message, host, tab, internal = false) {
         let hadTerminal = false;
         if (uidChanged) {
           const killPrograms = args?.relaunchTerminal
-            ? ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'terminal']
-            : ['files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
+            ? ['files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app', 'terminal']
+            : ['files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app'];
           const priorEntries = [];
           const stopping = [];
           for (const entry of guiJobs.values()) {
@@ -8499,6 +8595,7 @@ async function handle(port, message) {
         clearStage0CloudEsps();
         const stage0Uid = Number(a.cloudUid ?? 0);
         kernelCloudSignInSeq += 1;
+        stage0TransientBootSignInSeq = kernelCloudSignInSeq;
         lastKernelCloudSignInUid = stage0Uid;
         lastKernelCloudSignInScope = scope;
         value = JSON.parse(await kernel.cloud_sign_in(
@@ -8651,7 +8748,13 @@ async function handle(port, message) {
               await rollbackStaleEspSignIn();
               throw Object.assign(new Error('Cloud session or ESP state changed while inspecting Cloud /boot ESP.'), { errno: 'ESTALE' });
             }
+            // Roll back any transient read-only sign-in performed solely for this failed probe
+            // so the kernel is not left trapped in a read-only Cloud session on local fallback.
+            await rollbackStaleEspSignIn();
             throw err;
+          }
+          if (didTransientSignIn && mySignInSeq !== 0) {
+            stage0TransientBootSignInSeq = mySignInSeq;
           }
           if (espFenceStale()) {
             await rollbackStaleEspSignIn();

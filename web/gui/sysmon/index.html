@@ -1,0 +1,340 @@
+<div id="sysmon-app" data-ready="0" data-varlink-online="0" data-varlink-total="8" data-is-root="0" data-active-tab="overview">
+  <aside class="sysmon-sidebar" aria-label="System Monitor sections">
+    <div class="sidebar-title">System Monitor</div>
+    <nav class="sysmon-nav" role="tablist" aria-orientation="vertical" aria-label="System Monitor">
+      <button type="button" role="tab" id="sysmon-tab-overview" aria-controls="sysmon-pane-overview" data-tab="overview" aria-selected="true" tabindex="0">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 12 7 12 10 5 14 19 17 12 21 12"/>
+        </svg>
+        <span>Overview</span>
+      </button>
+      <button type="button" role="tab" id="sysmon-tab-services" aria-controls="sysmon-pane-services" data-tab="services" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="6" rx="1.8"/>
+          <rect x="3" y="14" width="18" height="6" rx="1.8"/>
+          <circle cx="7" cy="7" r="1" fill="currentColor" stroke="none"/>
+          <circle cx="7" cy="17" r="1" fill="currentColor" stroke="none"/>
+        </svg>
+        <span>Services</span>
+        <span class="badge nav-badge" data-services-nav-badge hidden>0</span>
+      </button>
+      <button type="button" role="tab" id="sysmon-tab-updates" aria-controls="sysmon-pane-updates" data-tab="updates" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l8 4.5-8 4.5-8-4.5L12 3Z"/>
+          <path d="M4 12l8 4.5 8-4.5"/>
+          <path d="M4 16.5L12 21l8-4.5"/>
+        </svg>
+        <span>Extensions &amp; Updates</span>
+      </button>
+      <button type="button" role="tab" id="sysmon-tab-storage" aria-controls="sysmon-pane-storage" data-tab="storage" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <ellipse cx="12" cy="6" rx="8" ry="3"/>
+          <path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/>
+          <path d="M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>
+        </svg>
+        <span>Storage &amp; Homes</span>
+      </button>
+      <button type="button" role="tab" id="sysmon-tab-api" aria-controls="sysmon-pane-api" data-tab="api" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="8 7 3 12 8 17"/>
+          <polyline points="16 7 21 12 16 17"/>
+          <line x1="14" y1="5" x2="10" y2="19"/>
+        </svg>
+        <span>API / Varlink</span>
+      </button>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="sidebar-pill" data-caller-pill>
+        <span data-caller-label>Connecting…</span>
+        <span class="info-tip" data-caller-tip tabindex="0" role="img" aria-label="Privilege details" hidden data-tooltip="Local Varlink IPC enforces kernel SO_PEERCRED privilege separation on every call. Read-only inspection is available to all users; service control requires uid 0.">i</span>
+      </div>
+      <div class="sidebar-pill" data-varlink-pill>Varlink · 0/8 online</div>
+    </div>
+  </aside>
+
+  <main class="sysmon-main">
+    <div class="toast-stack" aria-live="polite">
+      <div class="toast" data-toast data-toast-level="info" hidden>
+        <span class="toast-dot" aria-hidden="true"></span>
+        <span class="toast-text" data-toast-text role="status"></span>
+        <button type="button" class="toast-close" data-toast-close aria-label="Dismiss">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Tab 1: Overview -->
+    <section role="tabpanel" id="sysmon-pane-overview" aria-labelledby="sysmon-tab-overview" data-view="overview">
+      <div class="pane-head">
+        <div>
+          <h1>System Overview</h1>
+          <p class="pane-sub">Live boot verification, service health, and security posture.</p>
+        </div>
+        <div class="pane-head-actions">
+          <span class="updated-at" data-updated-at>Connecting…</span>
+          <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="health-banner" data-health-banner data-health="degraded">
+        <span class="health-pill" data-health-pill data-health="degraded">Connecting</span>
+        <span class="health-summary" data-health-summary>Reading live system state over local Varlink sockets…</span>
+      </div>
+
+      <div class="error-list" data-overview-errors hidden></div>
+
+      <div class="kpi-grid">
+        <button type="button" class="kpi-card kpi-card-btn" data-kpi="services">
+          <span class="kpi-label">Active Services</span>
+          <strong class="kpi-val" data-kpi-services-val>—</strong>
+          <span class="kpi-sub" data-kpi-services-sub>View service list</span>
+        </button>
+        <div class="kpi-card" data-kpi="boot">
+          <span class="kpi-label">Boot Status</span>
+          <strong class="kpi-val" data-kpi-boot-val>—</strong>
+          <span class="kpi-sub" data-kpi-boot-sub>Attempt —</span>
+        </div>
+        <div class="kpi-card" data-kpi="epoch">
+          <span class="kpi-label title-with-meta">
+            <span>Trust Epoch</span>
+            <span class="pqc-badge" tabindex="0" data-tooltip="Out-of-/var anti-rollback security floor verified with dual post-quantum signatures (ML-DSA-87 + SLH-DSA-SHA2-256s).">PQC</span>
+          </span>
+          <strong class="kpi-val" data-kpi-epoch-val>—</strong>
+          <span class="kpi-sub" data-kpi-epoch-sub>Min release —</span>
+        </div>
+        <div class="kpi-card" data-kpi="hardware">
+          <span class="kpi-label title-with-meta">
+            <span>Hardware Trust</span>
+            <span class="info-tip" data-hardware-tip tabindex="0" role="img" aria-label="Hardware trust details" data-tooltip="Browser sessions use SoftwareVault without hardware PCR attestation. Hardware TPM2 sealing and PCR-bound LUKS2 unlock require native Linux with /dev/tpmrm0.">i</span>
+          </span>
+          <strong class="kpi-val" data-kpi-hardware-val data-has-tpm2="false">—</strong>
+          <span class="kpi-sub" data-kpi-hardware-sub>Checking attestation…</span>
+        </div>
+      </div>
+
+      <article class="card" data-boot-card>
+        <header class="card-head">
+          <div>
+            <h2>Boot &amp; Active Slot</h2>
+            <p class="card-sub">Verified boot entry state and soft-reboot readiness.</p>
+          </div>
+          <span class="badge" data-boot-slot-badge>—</span>
+        </header>
+        <dl class="meta-grid" data-boot-meta></dl>
+        <div class="card-actions">
+          <button type="button" class="btn-primary" data-soft-reboot-check>Check Soft-Reboot Eligibility</button>
+          <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
+        </div>
+        <div class="callout" data-soft-reboot-result hidden></div>
+      </article>
+
+      <article class="card" data-security-card>
+        <header class="card-head">
+          <div>
+            <h2 class="title-with-meta">
+              <span>Security Floor &amp; Attestation</span>
+              <span class="pqc-badge" tabindex="0" data-tooltip="Committed trust root digest and revoked publisher key list enforced outside /var.">Signed Floor</span>
+            </h2>
+            <p class="card-sub">Committed trust anchor, revoked publisher keys, and hardware vault backend.</p>
+          </div>
+        </header>
+        <dl class="meta-grid" data-security-meta></dl>
+      </article>
+    </section>
+
+    <!-- Tab 2: Services -->
+    <section role="tabpanel" id="sysmon-pane-services" aria-labelledby="sysmon-tab-services" data-view="services" hidden>
+      <div class="pane-head">
+        <div>
+          <h1>Services</h1>
+          <p class="pane-sub">Inspect live service units and manage runtime lifecycle.</p>
+        </div>
+        <div class="pane-head-actions">
+          <span class="updated-at" data-updated-at>Connecting…</span>
+          <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="info-banner" data-readonly-banner hidden>
+        <span data-readonly-text>Viewing in read-only mode. Service actions require administrator privileges.</span>
+        <span class="info-tip" tabindex="0" role="img" aria-label="Privilege separation details" data-tooltip="Mutating service controls (Start, Stop, Restart, Reload) require uid 0. The local Varlink daemon enforces kernel SO_PEERCRED on every call.">i</span>
+      </div>
+
+      <div class="banner-error" data-services-error hidden></div>
+
+      <article class="card">
+        <div class="services-toolbar">
+          <input type="search" class="services-search" data-services-search aria-label="Filter services" placeholder="Filter units by name or status…" autocomplete="off" spellcheck="false">
+          <div class="filter-pills" role="group" aria-label="Unit filter">
+            <button type="button" class="filter-pill active" data-services-filter="all" aria-pressed="true">All (0)</button>
+            <button type="button" class="filter-pill" data-services-filter="active" aria-pressed="false">Active (0)</button>
+            <button type="button" class="filter-pill" data-services-filter="inactive" aria-pressed="false">Inactive (0)</button>
+            <button type="button" class="filter-pill" data-services-filter="failed" aria-pressed="false">Failed (0)</button>
+            <button type="button" class="filter-pill" data-services-filter="service" aria-pressed="false">Services</button>
+            <button type="button" class="filter-pill" data-services-filter="target" aria-pressed="false">Targets</button>
+          </div>
+        </div>
+        <div class="unit-list" data-services-list></div>
+      </article>
+    </section>
+
+    <!-- Tab 3: Extensions & Updates -->
+    <section role="tabpanel" id="sysmon-pane-updates" aria-labelledby="sysmon-tab-updates" data-view="updates" hidden>
+      <div class="pane-head">
+        <div>
+          <h1>Extensions &amp; Updates</h1>
+          <p class="pane-sub">Active image layers, update feed freshness, and A/B boot slots.</p>
+        </div>
+        <div class="pane-head-actions">
+          <span class="updated-at" data-updated-at>Connecting…</span>
+          <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="ext-grid">
+        <article class="card" data-sysext-card>
+          <header class="card-head">
+            <div>
+              <h2>System Extensions</h2>
+              <p class="card-sub"><code>sysext</code> · <code>/usr</code>, <code>/opt</code></p>
+            </div>
+            <span class="badge" data-sysext-status>Base image only</span>
+          </header>
+          <div class="chip-row mb-10" data-sysext-meta></div>
+          <div class="item-list" data-sysext-list></div>
+        </article>
+
+        <article class="card" data-confext-card>
+          <header class="card-head">
+            <div>
+              <h2>Configuration Extensions</h2>
+              <p class="card-sub"><code>confext</code> · <code>/etc</code></p>
+            </div>
+            <span class="badge" data-confext-status>Base image only</span>
+          </header>
+          <div class="chip-row mb-10" data-confext-meta></div>
+          <div class="item-list" data-confext-list></div>
+        </article>
+      </div>
+
+      <article class="card" data-sysupdate-card>
+        <header class="card-head">
+          <div>
+            <h2 class="title-with-meta">
+              <span>System Updates</span>
+              <span class="info-tip" tabindex="0" role="img" aria-label="Update freshness details" data-tooltip="Signed update metadata carries a strict expiry timestamp to defend against freeze attacks. Offline or expired feeds fail closed safely.">i</span>
+            </h2>
+            <p class="card-sub">Check for signed release updates and inspect managed components.</p>
+          </div>
+          <div class="card-head-right">
+            <span class="badge" data-sysupdate-freshness>Checking…</span>
+            <button type="button" class="btn-primary" data-check-updates>Check for Updates</button>
+          </div>
+        </header>
+        <div class="callout" data-update-check-result hidden></div>
+        <div class="item-list" data-sysupdate-components></div>
+      </article>
+
+      <article class="card" data-boot-slots-card>
+        <header class="card-head">
+          <div>
+            <h2>A/B Boot Slots</h2>
+            <p class="card-sub">Tracked boot entries, verification states, and remaining try counts.</p>
+          </div>
+          <span class="badge" data-boot-slots-count>0 slots</span>
+        </header>
+        <div class="item-list" data-boot-slots-list></div>
+      </article>
+    </section>
+
+    <!-- Tab 4: Storage & Homes -->
+    <section role="tabpanel" id="sysmon-pane-storage" aria-labelledby="sysmon-tab-storage" data-view="storage" hidden>
+      <div class="pane-head">
+        <div>
+          <h1>Storage &amp; Homes</h1>
+          <p class="pane-sub">Provisioned disk volumes and portable home directories.</p>
+        </div>
+        <div class="pane-head-actions">
+          <span class="updated-at" data-updated-at>Connecting…</span>
+          <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
+        </div>
+      </div>
+
+      <article class="card" data-repart-card>
+        <header class="card-head">
+          <div>
+            <h2>Provisioned Volumes &amp; Partitions</h2>
+            <p class="card-sub">Click any volume to inspect its partition identifiers and sizing constraints.</p>
+          </div>
+          <span class="badge" data-repart-count>0 volumes</span>
+        </header>
+        <div class="banner-error" data-repart-error hidden></div>
+        <div class="item-list" data-repart-list></div>
+      </article>
+
+      <article class="card" data-homes-card>
+        <header class="card-head">
+          <div>
+            <h2 class="title-with-meta">
+              <span>Portable Home Directories</span>
+              <span class="pqc-badge" tabindex="0" data-tooltip="Portable home records carry ML-DSA-87 signatures. Only public metadata is ever exposed over Varlink.">ML-DSA-87</span>
+            </h2>
+            <p class="card-sub">Provisioned homed accounts and self-scoped metadata inspection.</p>
+          </div>
+          <span class="badge" data-homes-count>0 homes</span>
+        </header>
+        <div class="banner-error" data-homes-error hidden></div>
+        <div class="item-list" data-homes-list></div>
+      </article>
+    </section>
+
+    <!-- Tab 5: API / Varlink -->
+    <section role="tabpanel" id="sysmon-pane-api" aria-labelledby="sysmon-tab-api" data-view="api" hidden>
+      <div class="pane-head">
+        <div>
+          <h1 class="title-with-meta">
+            <span>API / Varlink</span>
+            <span class="info-tip" tabindex="0" role="img" aria-label="Varlink OpenAPI projection details" data-tooltip="Live Varlink sockets under /run/systemd/ projected deterministically to OpenAPI 3.1.0 (JSON Schema 2020-12) with x-varlink-authz local &amp; Cloud IAM metadata.">i</span>
+          </h1>
+          <p class="pane-sub">Live control-plane sockets, authorization rules, and OpenAPI 3.1.0 export.</p>
+        </div>
+        <div class="pane-head-actions">
+          <span class="badge" data-api-online-badge>0/8 online</span>
+          <button type="button" class="btn-secondary" data-view-openapi>View OpenAPI 3.1.0</button>
+          <button type="button" class="btn-primary" data-copy-openapi>Copy OpenAPI 3.1.0</button>
+        </div>
+      </div>
+
+      <article class="card">
+        <div class="iface-strip" data-api-interfaces role="group" aria-label="Varlink interfaces"></div>
+
+        <div class="api-mode-bar">
+          <div class="api-mode-tabs" role="tablist" aria-label="API view mode">
+            <button type="button" role="tab" id="api-tab-methods" aria-controls="api-panel-methods" class="api-mode-tab active" data-api-mode="methods" aria-selected="true" tabindex="0">Methods</button>
+            <button type="button" role="tab" id="api-tab-openapi" aria-controls="api-panel-schema" class="api-mode-tab" data-api-mode="openapi" aria-selected="false" tabindex="-1">OpenAPI 3.1.0</button>
+            <button type="button" role="tab" id="api-tab-idl" aria-controls="api-panel-schema" class="api-mode-tab" data-api-mode="idl" aria-selected="false" tabindex="-1">.varlink IDL</button>
+          </div>
+          <span class="api-iface-meta" data-api-iface-meta></span>
+        </div>
+
+        <div id="api-panel-methods" role="tabpanel" aria-labelledby="api-tab-methods" data-api-methods-view>
+          <div class="api-search-row">
+            <input type="search" data-api-method-search aria-label="Filter Varlink methods" placeholder="Filter methods, interfaces, or permissions…" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="item-list" data-api-methods-list></div>
+        </div>
+
+        <div id="api-panel-schema" role="tabpanel" aria-labelledby="api-tab-openapi" data-api-schema-view hidden>
+          <div class="schema-toolbar">
+            <span class="schema-meta" data-api-schema-meta>Loading schema…</span>
+            <div class="schema-toolbar-actions">
+              <input type="search" class="schema-search" data-api-schema-search aria-label="Filter schema preview" placeholder="Filter lines…" autocomplete="off" spellcheck="false">
+              <button type="button" class="btn-secondary" data-copy-schema>Copy</button>
+            </div>
+          </div>
+          <pre class="schema-pre" data-api-schema-preview data-schema-format="openapi" data-schema-loaded="0" tabindex="0"><code data-api-schema-code></code></pre>
+        </div>
+      </article>
+    </section>
+  </main>
+</div>

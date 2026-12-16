@@ -60,7 +60,8 @@ test('Varlink NUL-delimited framing codec & _auth extraction/stripping', () => {
     target_host: 'browser-1',
   });
   assert.equal('resource_id' in auth, false, 'caller _auth.resource_id MUST be stripped');
-  assert.deepEqual(parameters, { unit: 'nginx.service' });
+  assert.equal(Object.getPrototypeOf(parameters), null, 'stripped parameters MUST use null prototype');
+  assert.deepEqual({ ...parameters }, { unit: 'nginx.service' });
   assert.equal('_auth' in parameters, false);
 
   // Method qualification normalization.
@@ -166,7 +167,8 @@ test('Phase 6 Browser Remote Varlink over real pqc-tunnel Stream E2EE: allow pat
   assert.equal(dispatched.length, 1);
   assert.equal(dispatched[0].iface, 'io.systemd.Boot');
   assert.equal(dispatched[0].method, 'io.systemd.Boot.GetStatus');
-  assert.deepEqual(dispatched[0].params, { detail: 'full' });
+  assert.equal(Object.getPrototypeOf(dispatched[0].params), null);
+  assert.deepEqual({ ...dispatched[0].params }, { detail: 'full' });
   assert.equal('_auth' in dispatched[0].params, false, '_auth MUST be stripped before local dispatch');
   assert.equal(authRequests[0].authHeader, 'Bearer owner.jwt.token');
 
@@ -582,11 +584,13 @@ test('Phase 6 B1: BrowserVarlinkTunnelResponder pins hostOrgId, rejects target_h
   const decryptPayload = seenAuthPayloads.at(-1);
   assert.equal(decryptPayload.host, 'app.service');
   assert.equal('target' in decryptPayload, false, 'omitted unit param MUST NOT fall back to host');
-  assert.deepEqual(decryptPayload.parameters, { ciphertext_b64: 'AAAA' });
+  assert.equal(Object.getPrototypeOf(decryptPayload.parameters), null);
+  assert.deepEqual({ ...decryptPayload.parameters }, { ciphertext_b64: 'AAAA' });
 
-  const sysextNoExtRes = await callRemotePqcTunnel({
+  // `SysUpdate.Update` has optional `entry` target in `crates/varlink/src/authz.rs` -> omitted entry MUST NOT fall back to host!
+  const sysUpdateNoEntryRes = await callRemotePqcTunnel({
     pqcMod,
-    method: 'io.systemd.Sysext.Merge',
+    method: 'io.systemd.SysUpdate.Update',
     parameters: {},
     bearerJwt: 'owner.jwt.token',
     orgId: 'org:acme',
@@ -597,10 +601,41 @@ test('Phase 6 B1: BrowserVarlinkTunnelResponder pins hostOrgId, rejects target_h
       seenAuthPayloads.push(payload);
       return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
     },
-    dispatchLocal: async () => ({ ok: true, parameters: { merged: true } }),
+    dispatchLocal: async () => ({ ok: true, parameters: { updated: true } }),
   });
-  assert.equal(sysextNoExtRes.ok, true);
-  assert.equal('target' in seenAuthPayloads.at(-1), false, 'omitted extension param MUST NOT fall back to host');
+  assert.equal(sysUpdateNoEntryRes.ok, true);
+  assert.equal('target' in seenAuthPayloads.at(-1), false, 'omitted entry param MUST NOT fall back to host');
+
+  // F9 / L11: `Sysext.*`, `Confext.*`, and `Boot.FactoryReset` are `host_target()` in
+  // `crates/varlink/src/authz.rs`, so responder MUST target `host` (ignoring stale `extension`/`volume` params).
+  for (const [hostMethod, params] of [
+    ['io.systemd.Sysext.Merge', { extension: 'ignored-ext' }],
+    ['io.systemd.Sysext.Unmerge', { extension: 'ignored-ext' }],
+    ['io.systemd.Confext.Unmerge', { extension: 'ignored-ext' }],
+    ['io.systemd.Boot.FactoryReset', { volume: 'ignored-vol' }],
+  ]) {
+    const hostTargetRes = await callRemotePqcTunnel({
+      pqcMod,
+      method: hostMethod,
+      parameters: params,
+      bearerJwt: 'owner.jwt.token',
+      orgId: 'org:acme',
+      hostOrgId: 'org:acme',
+      hostId: 'dev-tools',
+      targetHost: 'dev-tools',
+      authorizeFn: async payload => {
+        seenAuthPayloads.push(payload);
+        return { allowed: true, principal: 'serviceAccount:acme:owner-bot' };
+      },
+      dispatchLocal: async () => ({ ok: true, parameters: { ok: true } }),
+    });
+    assert.equal(hostTargetRes.ok, true, `${hostMethod} should succeed`);
+    assert.equal(
+      seenAuthPayloads.at(-1).target,
+      'dev-tools',
+      `${hostMethod} is host_target() in authz.rs and must target host`,
+    );
+  }
 
   // Explicit `unit` parameter IS forwarded as `target`.
   const decryptWithUnitRes = await callRemotePqcTunnel({
@@ -896,11 +931,15 @@ test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescri
   });
   assert.equal(remoteBootDesc.ok, true);
   assert.equal(remoteAuthMethods.at(-1), 'org.varlink.service.GetInterfaceDescription');
-  assert.deepEqual(remoteDispatches.at(-1), {
-    iface: 'io.systemd.Boot',
-    method: 'org.varlink.service.GetInterfaceDescription',
-    params: { interface: 'io.systemd.Boot' },
-  });
+  assert.equal(Object.getPrototypeOf(remoteDispatches.at(-1).params), null);
+  assert.deepEqual(
+    { ...remoteDispatches.at(-1), params: { ...remoteDispatches.at(-1).params } },
+    {
+      iface: 'io.systemd.Boot',
+      method: 'org.varlink.service.GetInterfaceDescription',
+      params: { interface: 'io.systemd.Boot' },
+    },
+  );
 
   const remoteSvcDesc = await callRemotePqcTunnel({
     pqcMod,
@@ -934,4 +973,256 @@ test('Phase 6 H3: org.varlink.service.GetInfo aggregation and GetInterfaceDescri
   });
   assert.equal(remoteBadDesc.ok, false);
   assert.equal(remoteBadDesc.error, ERR_INTERFACE_NOT_FOUND);
+});
+
+test('Wave 2A M11 & M12: varlink-bridge blocks __proto__ prototype mutation and zeroizes identity seeds & plaintext frames on all paths', async () => {
+  resetPqcTunnelLoaderForTests();
+  resetSharedNonceCacheForTests();
+  const realPqcMod = await loadPqcTunnel(pqcOptions);
+
+  // M11: Untrusted JSON containing `__proto__`, `constructor`, or `prototype` MUST fail closed
+  // with ERR_INVALID_PARAMETER and NEVER mutate prototypes.
+  const protoJson = JSON.parse('{"__proto__":{"unit":"nginx.service","interface":"io.systemd.Manager"},"_auth":{"bearer_jwt":"tok","org_id":"org:acme"}}');
+  assert.throws(
+    () => extractAndStripRemoteAuth(protoJson),
+    err => err?.varlinkError === ERR_INVALID_PARAMETER && err?.parameter === '__proto__',
+  );
+  assert.throws(
+    () => extractAndStripRemoteAuth({ constructor: 'evil' }),
+    err => err?.varlinkError === ERR_INVALID_PARAMETER && err?.parameter === 'constructor',
+  );
+  assert.throws(
+    () => extractAndStripRemoteAuth({ prototype: 'evil' }),
+    err => err?.varlinkError === ERR_INVALID_PARAMETER && err?.parameter === 'prototype',
+  );
+  assert.equal(({}).unit, undefined, 'Object.prototype must never be polluted');
+  assert.equal(({}).interface, undefined, 'Object.prototype must never be polluted');
+
+  // M11 end-to-end over encrypted Responder: raw JSON frame carrying `"__proto__"` MUST return
+  // InvalidParameter without reaching authorizeFn or dispatchLocal.
+  {
+    const nonce = new TextEncoder().encode('varlink-m11-test');
+    const cache = new realPqcMod.WasmNonceReplayCache(16);
+    const respId = realPqcMod.wasm_generate_identity_keypair();
+    const respSeed = respId.seed.slice();
+    respId.seed.fill(0);
+    const init = await BrowserVarlinkTunnelInitiator.create({
+      pqcMod: realPqcMod,
+      channelId: 'varlink-m11-chan',
+      relayNonce: nonce,
+      initiatorId: 'init-m11',
+      responderId: 'resp-m11',
+      peerPublicKey: respId.public_key,
+    });
+    let authCalls = 0;
+    let dispCalls = 0;
+    const resp = await BrowserVarlinkTunnelResponder.accept(init.clientHelloBytes(), {
+      pqcMod: realPqcMod,
+      channelId: 'varlink-m11-chan',
+      relayNonce: nonce,
+      initiatorId: 'init-m11',
+      responderId: 'resp-m11',
+      identitySeed: respSeed,
+      peerPublicKey: init.publicKey,
+      nonceCache: cache,
+      hostOrgId: 'org:acme',
+      hostId: 'host-m11',
+      authorizeFn: async () => { authCalls += 1; return { allowed: true }; },
+      dispatchLocal: async () => { dispCalls += 1; return { ok: true, parameters: {} }; },
+    });
+    init.finishHandshake(resp.serverHelloBytes());
+    resp.finishHandshake(init.takeClientFinished());
+
+    const rawProtoFrame = new TextEncoder().encode(
+      '{"method":"org.varlink.service.GetInterfaceDescription","parameters":{"__proto__":{"interface":"io.systemd.Manager"},"_auth":{"bearer_jwt":"tok","org_id":"org:acme"}}}\0',
+    );
+    const ct = init._session.seal(rawProtoFrame);
+    const handled = await resp.handleEncryptedCall(ct);
+    const reply = init.openResponse(handled.ciphertext);
+    assert.equal(handled.allowed, false);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, ERR_INVALID_PARAMETER);
+    assert.equal(authCalls, 0);
+    assert.equal(dispCalls, 0);
+
+    respSeed.fill(0);
+    init.close();
+    resp.close();
+    cache.free();
+  }
+
+  // M12: `Initiator.create` and `Responder.accept` MUST reuse a single `seedCopy` (zero dangling
+  // `rawSeed.slice()` copies) and zeroize `seedCopy` in `finally` even when prologue or constructor throws!
+  {
+    const seenFromSeedBufs = [];
+    const seenCtorSeedBufs = [];
+    const seenGeneratedSeeds = [];
+    let throwInPrologue = false;
+    let throwInCtor = false;
+
+    const spyPqc = {
+      wasm_identity_from_seed(seedBuf) {
+        seenFromSeedBufs.push(seedBuf);
+        return realPqcMod.wasm_identity_from_seed(seedBuf);
+      },
+      wasm_generate_identity_keypair() {
+        const kp = realPqcMod.wasm_generate_identity_keypair();
+        seenGeneratedSeeds.push(kp.seed);
+        return kp;
+      },
+      wasm_build_prologue(...args) {
+        if (throwInPrologue) throw new Error('injected prologue failure');
+        return realPqcMod.wasm_build_prologue(...args);
+      },
+      WasmTunnelInitiator: class SpyInitiator {
+        constructor(seedBuf, ...rest) {
+          seenCtorSeedBufs.push(seedBuf);
+          if (throwInCtor) throw new Error('injected initiator ctor failure');
+          return new realPqcMod.WasmTunnelInitiator(seedBuf, ...rest);
+        }
+      },
+      WasmTunnelResponder: {
+        accept_with_cache(seedBuf, ...rest) {
+          seenCtorSeedBufs.push(seedBuf);
+          if (throwInCtor) throw new Error('injected responder ctor failure');
+          return realPqcMod.WasmTunnelResponder.accept_with_cache(seedBuf, ...rest);
+        },
+      },
+      WasmNonceReplayCache: realPqcMod.WasmNonceReplayCache,
+    };
+
+    const seed = new Uint8Array(32).fill(0x5a);
+    // 1. Throw inside `wasm_build_prologue` (both identitySeed and generated paths):
+    throwInPrologue = true;
+    await assert.rejects(
+      () => BrowserVarlinkTunnelInitiator.create({ pqcMod: spyPqc, identitySeed: seed }),
+      /injected prologue failure/,
+    );
+    assert.equal(seenFromSeedBufs.length, 1);
+    assert.equal(seenFromSeedBufs[0].every(b => b === 0), true, 'Initiator seedCopy MUST be zeroed when prologue throws');
+
+    await assert.rejects(
+      () => BrowserVarlinkTunnelInitiator.create({ pqcMod: spyPqc }),
+      /injected prologue failure/,
+    );
+    assert.equal(seenGeneratedSeeds[0].every(b => b === 0), true, 'Generated seed MUST be zeroed when prologue throws');
+
+    await assert.rejects(
+      () => BrowserVarlinkTunnelResponder.accept(new Uint8Array([1, 2, 3]), {
+        pqcMod: spyPqc,
+        channelId: 'm12-resp-fail',
+        relayNonce: new Uint8Array(16).fill(7),
+        initiatorId: 'i',
+        responderId: 'r',
+        identitySeed: seed,
+        dispatchLocal: async () => ({ ok: true }),
+      }),
+      /injected prologue failure/,
+    );
+    assert.equal(seenFromSeedBufs.length, 2);
+    assert.equal(seenFromSeedBufs[1].every(b => b === 0), true, 'Responder seedCopy MUST be zeroed when prologue throws');
+
+    // 2. Normal path + ctor-throw path: `wasm_identity_from_seed` and constructor MUST receive the
+    //    EXACT SAME `seedCopy` instance (zero dangling `rawSeed.slice()`) and zero it in `finally`!
+    throwInPrologue = false;
+    throwInCtor = true;
+    await assert.rejects(
+      () => BrowserVarlinkTunnelInitiator.create({ pqcMod: spyPqc, identitySeed: seed }),
+      /injected initiator ctor failure/,
+    );
+    assert.equal(seenFromSeedBufs[2], seenCtorSeedBufs[0], 'must reuse single seedCopy buffer (no dangling slice)');
+    assert.equal(seenCtorSeedBufs[0].every(b => b === 0), true, 'seedCopy MUST be zeroed when constructor throws');
+
+    throwInCtor = false;
+    const initOk = await BrowserVarlinkTunnelInitiator.create({ pqcMod: spyPqc, identitySeed: seed });
+    assert.equal(seenFromSeedBufs[3], seenCtorSeedBufs[1], 'must reuse single seedCopy buffer on success');
+    assert.equal(seenCtorSeedBufs[1].every(b => b === 0), true, 'seedCopy MUST be zeroed on success');
+
+    // 3. `sealCall` and `handleEncryptedCall` MUST zeroize plaintext bearer_jwt buffers!
+    initOk.close();
+
+    // Verify with a real established pair wrapped with a thin session spy on `seal` & `open`.
+    const nonce = new TextEncoder().encode('varlink-m12-zero');
+    const cache = new realPqcMod.WasmNonceReplayCache(16);
+    const respKp = realPqcMod.wasm_generate_identity_keypair();
+    const rSeed = respKp.seed.slice();
+    respKp.seed.fill(0);
+    const initPair = await BrowserVarlinkTunnelInitiator.create({
+      pqcMod: realPqcMod,
+      channelId: 'varlink-m12-zero',
+      relayNonce: nonce,
+      initiatorId: 'i12',
+      responderId: 'r12',
+      peerPublicKey: respKp.public_key,
+    });
+    const respPair = await BrowserVarlinkTunnelResponder.accept(initPair.clientHelloBytes(), {
+      pqcMod: realPqcMod,
+      channelId: 'varlink-m12-zero',
+      relayNonce: nonce,
+      initiatorId: 'i12',
+      responderId: 'r12',
+      identitySeed: rSeed,
+      peerPublicKey: initPair.publicKey,
+      nonceCache: cache,
+      hostOrgId: 'org:acme',
+      hostId: 'host-12',
+      authorizeFn: async () => ({ allowed: true, principal: 'serviceAccount:acme:bot' }),
+      dispatchLocal: async () => ({ ok: true, parameters: { status: 'ok' } }),
+    });
+    initPair.finishHandshake(respPair.serverHelloBytes());
+    respPair.finishHandshake(initPair.takeClientFinished());
+
+    const origInitSession = initPair._session;
+    const capturedPlainReqFrames = [];
+    initPair._session = {
+      is_established: () => origInitSession.is_established(),
+      seal(frame) {
+        capturedPlainReqFrames.push(frame);
+        return origInitSession.seal(frame);
+      },
+      open: ct => origInitSession.open(ct),
+      close: () => origInitSession.close(),
+      free: () => origInitSession.free(),
+    };
+    const origRespSession = respPair._session;
+    const capturedRespPlaintexts = [];
+    respPair._session = {
+      is_established: () => origRespSession.is_established(),
+      seal: frame => origRespSession.seal(frame),
+      open(ct) {
+        const opened = origRespSession.open(ct);
+        capturedRespPlaintexts.push(opened.plaintext);
+        return opened;
+      },
+      close: () => origRespSession.close(),
+      free: () => origRespSession.free(),
+    };
+
+    const ctReq = initPair.sealCall({
+      method: 'io.systemd.Boot.GetStatus',
+      parameters: {},
+      auth: { bearer_jwt: 'secret.bearer.jwt.value', org_id: 'org:acme' },
+    });
+    assert.equal(capturedPlainReqFrames.length, 1);
+    assert.equal(
+      capturedPlainReqFrames[0].every(b => b === 0),
+      true,
+      'sealCall MUST zeroize plaintext request frame holding bearer_jwt in finally',
+    );
+
+    const handled = await respPair.handleEncryptedCall(ctReq);
+    assert.equal(handled.allowed, true);
+    assert.equal(capturedRespPlaintexts.length, 1);
+    assert.equal(
+      capturedRespPlaintexts[0].every(b => b === 0),
+      true,
+      'handleEncryptedCall MUST zeroize decrypted plaintext buffer holding bearer_jwt',
+    );
+
+    seed.fill(0);
+    rSeed.fill(0);
+    initPair.close();
+    respPair.close();
+    cache.free();
+  }
 });

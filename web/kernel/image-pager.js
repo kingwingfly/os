@@ -81,18 +81,32 @@ function defaultResolveUrl(blobId) {
   return asset(blobId.startsWith('/') ? blobId : `/${blobId}`);
 }
 
-export async function readOpfsBlobRange(sha384, start, endExclusive, rootProvider) {
+export async function readOpfsBlobRange(sha384, start, endExclusive, rootProvider, blobsDirProvider = null) {
   if (!HEX96.test(sha384)) return null;
-  let root;
-  try {
-    root = rootProvider ? await rootProvider() : await globalThis.navigator?.storage?.getDirectory?.();
-  } catch {
-    return null;
+  let blobsDir = null;
+  if (blobsDirProvider) {
+    try {
+      blobsDir = await blobsDirProvider();
+    } catch {
+      blobsDir = null;
+    }
   }
-  if (!root) return null;
+  if (!blobsDir) {
+    let root;
+    try {
+      root = rootProvider ? await rootProvider() : await globalThis.navigator?.storage?.getDirectory?.();
+    } catch {
+      return null;
+    }
+    if (!root) return null;
+    try {
+      const releasesDir = await root.getDirectoryHandle('os-releases');
+      blobsDir = await releasesDir.getDirectoryHandle('blobs');
+    } catch {
+      return null;
+    }
+  }
   try {
-    const releasesDir = await root.getDirectoryHandle('os-releases');
-    const blobsDir = await releasesDir.getDirectoryHandle('blobs');
     const fileHandle = await blobsDir.getFileHandle(sha384);
     const file = await fileHandle.getFile();
     const slice = file.slice(start, endExclusive);
@@ -125,8 +139,28 @@ export function createImagePager(options = {}) {
   const fetchFn = options.fetch ?? ((...args) => globalThis.fetch(...args));
   const cryptoApi = options.crypto ?? globalThis.crypto;
   const resolveUrl = options.resolveUrl ?? defaultResolveUrl;
+  let opfsBlobsDirPromise = null;
+  const getOpfsBlobsDir = () => {
+    if (!opfsBlobsDirPromise) {
+      opfsBlobsDirPromise = (async () => {
+        const root = options.opfsRoot
+          ? await options.opfsRoot()
+          : await globalThis.navigator?.storage?.getDirectory?.();
+        if (!root) return null;
+        const releasesDir = await root.getDirectoryHandle('os-releases');
+        return releasesDir.getDirectoryHandle('blobs');
+      })().catch(() => {
+        opfsBlobsDirPromise = null;
+        return null;
+      }).then(dir => {
+        if (!dir) opfsBlobsDirPromise = null;
+        return dir;
+      });
+    }
+    return opfsBlobsDirPromise;
+  };
   const readLocalRange = options.readLocalRange
-    ?? ((sha384, start, endExclusive) => readOpfsBlobRange(sha384, start, endExclusive, options.opfsRoot));
+    ?? ((sha384, start, endExclusive) => readOpfsBlobRange(sha384, start, endExclusive, options.opfsRoot, getOpfsBlobsDir));
   const maxConcurrent = options.maxConcurrent ?? MAX_CONCURRENT_FETCHES;
   const maxCacheBytes = options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES;
 
@@ -328,7 +362,9 @@ export function createImagePager(options = {}) {
 
     const cached = cacheGet(key);
     if (cached) {
-      if (cached.byteLength === expectedLen && (await sha384Hex(cached)) === expectedChunkSha) {
+      // W7: Chunks are SHA-384 verified before insertion into this closure-private LRU and
+      // callers only ever receive copied slices, so re-hashing on in-RAM cache hits is redundant.
+      if (cached.byteLength === expectedLen) {
         cacheHits++;
         return cached;
       }

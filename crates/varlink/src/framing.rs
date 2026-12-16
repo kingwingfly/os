@@ -111,7 +111,7 @@ pub fn split_qualified_method(qualified: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (iface, method) = qualified.rsplit_once('.')?;
-    if !iface.contains('.') || method.is_empty() {
+    if !crate::idl::valid_interface_name(iface) || method.is_empty() {
         return None;
     }
     let first = method.as_bytes()[0];
@@ -575,8 +575,13 @@ pub fn read_frame<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Opt
 }
 
 /// Streaming bounded NUL-delimited Varlink frame reader supporting pipelined messages.
+///
+/// Once a frame exceeds [`MAX_VARLINK_FRAME_BYTES`], the reader latches a permanent `poisoned`
+/// state so unconsumed tail bytes from the oversized frame can never be misinterpreted as a
+/// subsequent Varlink message.
 pub struct VarlinkFrameReader<R: Read> {
     inner: BufReader<R>,
+    poisoned: bool,
 }
 
 impl<R: Read> VarlinkFrameReader<R> {
@@ -584,12 +589,39 @@ impl<R: Read> VarlinkFrameReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             inner: BufReader::new(reader),
+            poisoned: false,
+        }
+    }
+
+    /// Returns `true` if this reader has been permanently poisoned by an oversized frame.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn read_raw_checked(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        if self.poisoned {
+            return Err(FrameError::FrameTooLarge {
+                max: MAX_VARLINK_FRAME_BYTES,
+            });
+        }
+        match read_frame_raw(&mut self.inner) {
+            Ok(frame) => Ok(frame),
+            Err(FrameError::FrameTooLarge { max }) => {
+                self.poisoned = true;
+                Err(FrameError::FrameTooLarge { max })
+            }
+            Err(err) => Err(err),
         }
     }
 
     /// Read the next NUL-delimited frame decoded as `T`.
     pub fn read_next<T: DeserializeOwned>(&mut self) -> Result<Option<T>, FrameError> {
-        read_frame(&mut self.inner)
+        let Some(payload) = self.read_raw_checked()? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&payload)
+            .map(Some)
+            .map_err(|e| FrameError::InvalidJson(e.to_string()))
     }
 
     /// Read and validate the next [`VarlinkCall`].
@@ -604,7 +636,7 @@ impl<R: Read> VarlinkFrameReader<R> {
 
     /// Read the next [`VarlinkResponse`].
     pub fn read_response(&mut self) -> Result<Option<VarlinkResponse>, FrameError> {
-        let Some(mut payload) = read_frame_raw(&mut self.inner)? else {
+        let Some(mut payload) = self.read_raw_checked()? else {
             return Ok(None);
         };
         payload.push(0);

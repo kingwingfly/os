@@ -33,6 +33,7 @@ csv = "1.4"
 os-core = { path = "../core" }
 os-posix = { path = "../posix" }
 os-preview = { path = "../preview" }
+os-varlink = { path = "../varlink" }
 pqc-auth = { path = "../pqc-auth", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 pulldown-latex = "0.8"
@@ -98,3 +99,7 @@ path = "src/bin/preview.rs"
 [[bin]]
 name = "present-app"
 path = "src/bin/present.rs"
+
+[[bin]]
+name = "sysmon"
+path = "src/bin/sysmon.rs"

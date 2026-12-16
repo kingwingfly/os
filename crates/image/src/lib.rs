@@ -1888,12 +1888,13 @@ pub fn valid_catalog_slug(slug: &str) -> bool {
 }
 
 pub fn valid_catalog_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 128
-        && !version.starts_with(['.', '~', '^'])
+    let b = version.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
         && !version.contains("..")
-        && version.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'~' | b'^')
+        && b.iter().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'+' | b'-' | b'~' | b'^')
         })
 }
 

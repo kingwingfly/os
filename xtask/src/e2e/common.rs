@@ -37,6 +37,7 @@ pub const EDITOR_IFRAME: &str = r#".surface[data-app-id="editor"] iframe"#;
 pub const PREVIEW_IFRAME: &str = r#".surface[data-app-id="preview"] iframe"#;
 pub const MOUNTS_IFRAME: &str = r#".surface[data-app-id="mounts"] iframe"#;
 pub const PRESENT_IFRAME: &str = r#".surface[data-app-id="present"] iframe"#;
+pub const SYSMON_IFRAME: &str = r#".surface[data-app-id="sysmon"] iframe"#;
 pub const TERMINAL_IDLE: &str = "document.querySelector('#viewport')?.dataset.state === 'idle'";
 
 pub struct SuiteContext<'a> {
@@ -175,6 +176,20 @@ pub fn present_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
     page.opaque_frame(PRESENT_IFRAME, READY)
 }
 
+pub fn sysmon_frame<'p>(page: &'p Page<'_>) -> Result<OpaqueFrame<'p>> {
+    wait_visible(page, r#".surface[data-app-id="sysmon"]"#)?;
+    let frame = page.opaque_frame(SYSMON_IFRAME, READY)?;
+    frame.wait_for(
+        READY,
+        POLL,
+        r#"(() => {
+            const app = document.querySelector('#sysmon-app');
+            return app?.dataset.ready === '1' && Number(app.dataset.varlinkOnline || '0') > 0;
+        })()"#,
+    )?;
+    Ok(frame)
+}
+
 /// Wait for the Desktop GUI shell to finish booting (Terminal ready, plus Files ready on >650px viewports).
 pub fn wait_for_desktop_ready(page: &Page<'_>) -> Result<()> {
     terminal_frame(page)?;
@@ -229,7 +244,7 @@ pub fn run_terminal(page: &Page<'_>, command: &str, wait: bool) -> Result<()> {
     Ok(())
 }
 
-/// Open a desktop application by `app_id` (e.g. `"terminal"`, `"files"`, `"settings"`, `"mounts"`, `"present"`).
+/// Open a desktop application by `app_id` (e.g. `"terminal"`, `"files"`, `"settings"`, `"mounts"`, `"sysmon"`, `"present"`).
 pub fn open_app(page: &Page<'_>, app_id: &str) -> Result<()> {
     let surface_sel = format!(r#".surface[data-app-id="{app_id}"]"#);
     let already_visible = page
@@ -247,6 +262,7 @@ pub fn open_app(page: &Page<'_>, app_id: &str) -> Result<()> {
         "files" => "Files",
         "mounts" => "Mounts",
         "settings" => "Settings",
+        "sysmon" => "System Monitor",
         "present" => "Present",
         "preview" => "Preview",
         "editor" => "Editor",

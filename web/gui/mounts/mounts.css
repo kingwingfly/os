@@ -773,10 +773,50 @@ code {
   margin-bottom: 0;
 }
 
+.host-method-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.host-method-row[hidden] {
+  display: none;
+}
+
+.host-method-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.source-note-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.source-note-inline[hidden] {
+  display: none;
+}
+
+.mount-helper-cmd-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
 .mount-helper-command {
+  flex: 1;
+  min-width: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: 0 0 12px;
+  margin: 0;
   padding: 10px 12px;
   border-radius: 9px;
   background: var(--input-bg);
@@ -784,6 +824,11 @@ code {
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 12px;
+}
+
+.copy-cmd-btn {
+  flex-shrink: 0;
+  align-self: flex-start;
 }
 
 .mount-actions {

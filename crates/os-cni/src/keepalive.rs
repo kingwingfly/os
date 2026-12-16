@@ -151,6 +151,9 @@ fn conservative_ttl(remaining_ttl_secs: u64) -> Duration {
     Duration::from_secs(remaining_ttl_secs.saturating_sub(margin))
 }
 
+/// Callback invoked when a CNI attachment is self-fenced.
+pub type FenceCallback = Arc<dyn Fn(&CniAttachmentDescriptor) + Send + Sync>;
+
 /// Node-resident lease keeper + self-fencing loop for active CNI attachments.
 pub struct CniLeaseKeeper<C: ClusterStore> {
     store: Arc<C>,
@@ -161,7 +164,7 @@ pub struct CniLeaseKeeper<C: ClusterStore> {
     driver: Arc<dyn NetnsDriver>,
     clock: ClockFn,
     deadlines: HashMap<AttachmentKey, Instant>,
-    on_fence: Option<Arc<dyn Fn(&CniAttachmentDescriptor) + Send + Sync>>,
+    on_fence: Option<FenceCallback>,
 }
 
 impl<C: ClusterStore> CniLeaseKeeper<C> {
@@ -191,10 +194,7 @@ impl<C: ClusterStore> CniLeaseKeeper<C> {
         self
     }
 
-    pub fn with_fence_callback(
-        mut self,
-        cb: Arc<dyn Fn(&CniAttachmentDescriptor) + Send + Sync>,
-    ) -> Self {
+    pub fn with_fence_callback(mut self, cb: FenceCallback) -> Self {
         self.on_fence = Some(cb);
         self
     }

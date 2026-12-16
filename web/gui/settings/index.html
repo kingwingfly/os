@@ -87,12 +87,12 @@
 
         <form class="cloud-signin-form" data-signin-form>
           <div class="cloud-auth-tabs" role="tablist" aria-label="Cloud authentication mode">
-            <button type="button" role="tab" class="cloud-auth-tab active" data-cloud-tab="signin" aria-selected="true">Sign in</button>
-            <button type="button" role="tab" class="cloud-auth-tab" data-cloud-tab="register" aria-selected="false">Create account</button>
+            <button type="button" role="tab" class="cloud-auth-tab active" data-cloud-tab="signin" aria-selected="true" tabindex="0">Sign in</button>
+            <button type="button" role="tab" class="cloud-auth-tab" data-cloud-tab="register" aria-selected="false" tabindex="-1">Create account</button>
           </div>
           <p class="card-sub cloud-register-disabled-note" data-register-disabled-note role="status" hidden>Account registration is currently disabled by server policy.</p>
-          <div class="field-grid">
-            <label for="cloud-auth-user">
+          <div class="field-grid cloud-auth-fields">
+            <label class="cloud-auth-user-field" for="cloud-auth-user">
               <span data-cloud-user-label>Cloud username</span>
               <input id="cloud-auth-user" name="cloud_username" autocomplete="username" required maxlength="64">
             </label>
@@ -110,7 +110,7 @@
             <legend>Requested scopes</legend>
             <p class="card-sub cloud-scope-note">Cloud sign-in authenticates your account only; mount storage explicitly.</p>
             <div class="scope-grid">
-              <label class="check-row"><input type="checkbox" name="cloud_fs"><span>Cloud filesystem (<code>/mnt/cloud</code>)</span></label>
+              <label class="check-row"><input type="checkbox" name="cloud_fs"><span>Cloud filesystem (<code>cloudfs</code>)</span></label>
               <label class="check-row"><input type="checkbox" name="dev_archive" checked><span>Device: <code>/dev/archive</code></span></label>
               <label class="check-row"><input type="checkbox" name="dev_media" checked><span>Device: <code>/dev/media</code></span></label>
               <label class="check-row"><input type="checkbox" name="dev_snd" checked><span>Device: <code>/dev/snd</code></span></label>
@@ -182,6 +182,7 @@
           <label class="check-row"><input type="checkbox" id="cloud-sr-ro" data-sr-ro><span>Read-only</span></label>
           <div class="sysroot-action-btns">
             <button type="button" class="btn-primary" data-sr-attach data-tooltip="Attach claim under /mnt/sysroots/">Attach</button>
+            <button type="button" class="btn-secondary" data-sr-unmount hidden data-tooltip="Cleanly unmount and release active lease">Unmount</button>
             <button type="button" class="btn-secondary" data-sr-toggle-fork hidden data-tooltip="Create an instant copy-on-write clone">Clone / Fork</button>
             <button type="button" class="btn-secondary" data-sr-bootstrap hidden data-tooltip="Runs os-strap to initialize a bootable OS">Make Bootable</button>
             <button type="button" class="btn-secondary" data-sr-add-boot hidden data-tooltip="Adds entry to /boot and sets it as default">Set as Boot Default</button>
@@ -434,17 +435,17 @@
           <p class="iam-scope-hint">Permissions, Explicit Deny guardrails, and Governed Tags cascade downward from <strong>Organization &rarr; Namespace &rarr; Sysroot</strong>.</p>
 
           <div class="iam-pill-tabs" role="tablist" aria-label="IAM panels">
-            <button type="button" class="iam-pill active" data-iam-tab="members">IAM &amp; Members</button>
-            <button type="button" class="iam-pill" data-iam-tab="invites">Invites &amp; Joins <span class="pill-count" data-iam-inbox-count hidden>0</span></button>
-            <button type="button" class="iam-pill" data-iam-tab="pubkeys">Publisher Keys &amp; Trust</button>
-            <button type="button" class="iam-pill" data-iam-tab="dek">Volume DEK Requests</button>
-            <button type="button" class="iam-pill" data-iam-tab="policies">Policies, Deny &amp; Tags</button>
-            <button type="button" class="iam-pill" data-iam-tab="sa">Service Accounts &amp; SSO</button>
-            <button type="button" class="iam-pill" data-iam-tab="audit">Audit Log</button>
+            <button type="button" role="tab" id="iam-tab-members" aria-controls="iam-panel-members" aria-selected="true" tabindex="0" class="iam-pill active" data-iam-tab="members">IAM &amp; Members</button>
+            <button type="button" role="tab" id="iam-tab-invites" aria-controls="iam-panel-invites" aria-selected="false" tabindex="-1" class="iam-pill" data-iam-tab="invites">Invites &amp; Joins <span class="pill-count" data-iam-inbox-count hidden>0</span></button>
+            <button type="button" role="tab" id="iam-tab-pubkeys" aria-controls="iam-panel-pubkeys" aria-selected="false" tabindex="-1" class="iam-pill" data-iam-tab="pubkeys">Publisher Keys &amp; Trust</button>
+            <button type="button" role="tab" id="iam-tab-dek" aria-controls="iam-panel-dek" aria-selected="false" tabindex="-1" class="iam-pill" data-iam-tab="dek">Volume DEK Requests</button>
+            <button type="button" role="tab" id="iam-tab-policies" aria-controls="iam-panel-policies" aria-selected="false" tabindex="-1" class="iam-pill" data-iam-tab="policies">Policies, Deny &amp; Tags</button>
+            <button type="button" role="tab" id="iam-tab-sa" aria-controls="iam-panel-sa" aria-selected="false" tabindex="-1" class="iam-pill" data-iam-tab="sa">Service Accounts &amp; SSO</button>
+            <button type="button" role="tab" id="iam-tab-audit" aria-controls="iam-panel-audit" aria-selected="false" tabindex="-1" class="iam-pill" data-iam-tab="audit">Audit Log</button>
           </div>
         </article>
 
-        <div data-iam-panel="members">
+        <div role="tabpanel" id="iam-panel-members" aria-labelledby="iam-tab-members" data-iam-panel="members">
           <div class="iam-kpi-grid" data-iam-kpi-grid>
             <div class="iam-kpi-card">
               <span class="iam-kpi-label">Org Members</span>
@@ -472,8 +473,8 @@
               </div>
             </header>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Cloud username (e.g. alice)" data-iam-member-user autocomplete="off">
-              <select data-iam-member-role>
+              <input type="text" placeholder="Cloud username (e.g. alice)" aria-label="Cloud username" data-iam-member-user autocomplete="off">
+              <select data-iam-member-role aria-label="Member role">
                 <option value="viewer">Viewer — read-only sysroot access</option>
                 <option value="member" selected>Member — sysroot writer</option>
                 <option value="admin">Admin — organization administrator</option>
@@ -495,8 +496,8 @@
 
             <h3 class="iam-subhead">Create Organization</h3>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Org slug (e.g. acme-team)" maxlength="32" autocomplete="off" data-iam-org-create-slug>
-              <input type="text" placeholder="Display name (optional)" maxlength="80" autocomplete="off" data-iam-org-create-name>
+              <input type="text" placeholder="Org slug (e.g. acme-team)" aria-label="Organization slug" maxlength="32" autocomplete="off" data-iam-org-create-slug>
+              <input type="text" placeholder="Display name (optional)" aria-label="Organization display name" maxlength="80" autocomplete="off" data-iam-org-create-name>
               <button type="button" class="btn-primary" data-iam-org-create-btn>+ Create Org</button>
             </div>
 
@@ -507,7 +508,7 @@
             <div data-iam-org-manage-wrap hidden>
               <h3 class="iam-subhead">Manage <code data-iam-org-manage-slug></code></h3>
               <div class="iam-inline-form">
-                <input type="text" placeholder="Display name" maxlength="80" autocomplete="off" data-iam-org-edit-name>
+                <input type="text" placeholder="Display name" aria-label="Organization display name" maxlength="80" autocomplete="off" data-iam-org-edit-name>
                 <label class="check-row"><input type="checkbox" data-iam-org-edit-discoverable><span>Discoverable (allow join requests)</span></label>
                 <button type="button" class="btn-secondary" data-iam-org-save-btn>Save Settings</button>
               </div>
@@ -534,7 +535,7 @@
           </article>
         </div>
 
-        <div data-iam-panel="invites" hidden>
+        <div role="tabpanel" id="iam-panel-invites" aria-labelledby="iam-tab-invites" data-iam-panel="invites" hidden>
           <article class="card">
             <header class="card-head">
               <div>
@@ -547,7 +548,7 @@
 
             <h3 class="iam-subhead">Redeem Invite Token</h3>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Paste one-time invite token…" autocomplete="off" spellcheck="false" data-iam-redeem-token>
+              <input type="text" placeholder="Paste one-time invite token…" aria-label="Invite token" autocomplete="off" spellcheck="false" data-iam-redeem-token>
               <button type="button" class="btn-primary" data-iam-redeem-btn>Redeem Token</button>
             </div>
           </article>
@@ -564,7 +565,7 @@
             </div>
             <div data-iam-invites-org-body>
               <div class="iam-inline-form">
-                <input type="text" placeholder="Cloud username (e.g. bob)" autocomplete="off" data-iam-invite-user>
+                <input type="text" placeholder="Cloud username (e.g. bob)" aria-label="Cloud username to invite" autocomplete="off" data-iam-invite-user>
                 <select data-iam-invite-role aria-label="Invite role">
                   <option value="viewer">Viewer</option>
                   <option value="member" selected>Member</option>
@@ -627,7 +628,7 @@
             </header>
             <h3 class="iam-subhead">Browse Discoverable Organizations</h3>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Optional note when applying (e.g. Platform team)" maxlength="240" autocomplete="off" data-iam-discover-note>
+              <input type="text" placeholder="Optional note when applying (e.g. Platform team)" aria-label="Join request note" maxlength="240" autocomplete="off" data-iam-discover-note>
               <select data-iam-discover-role aria-label="Requested join role">
                 <option value="viewer">Viewer</option>
                 <option value="member" selected>Member</option>
@@ -642,7 +643,7 @@
           </article>
         </div>
 
-        <div data-iam-panel="pubkeys" hidden>
+        <div role="tabpanel" id="iam-panel-pubkeys" aria-labelledby="iam-tab-pubkeys" data-iam-panel="pubkeys" hidden>
           <article class="card">
             <header class="card-head">
               <div>
@@ -651,7 +652,7 @@
               </div>
             </header>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Key label / slug (e.g. release-prod)" maxlength="32" autocomplete="off" data-iam-pk-label>
+              <input type="text" placeholder="Key label / slug (e.g. release-prod)" aria-label="Publisher key label" maxlength="32" autocomplete="off" data-iam-pk-label>
               <button type="button" class="btn-primary" data-iam-pk-gen-wrapped data-tooltip="Private seed bundle wrapped to active org owners' ML-KEM-1024 keys">Generate Wrapped Org Key</button>
               <button type="button" class="btn-secondary" data-iam-pk-gen-offline data-tooltip="Downloads a one-time local bundle and uploads public keys only">Generate Offline CI Key</button>
             </div>
@@ -662,9 +663,9 @@
                 <span class="badge">Pubkeys Only</span>
               </summary>
               <div class="iam-grant-panel iam-inline-form mt-8">
-                <input type="text" placeholder="Key slug (e.g. github-ci)" maxlength="32" autocomplete="off" data-iam-pk-reg-slug>
-                <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url, 2592 B decoded)" data-iam-pk-reg-dsa></textarea>
-                <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url, 64 B decoded)" data-iam-pk-reg-slh></textarea>
+                <input type="text" placeholder="Key slug (e.g. github-ci)" aria-label="Offline CI key slug" maxlength="32" autocomplete="off" data-iam-pk-reg-slug>
+                <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url, 2592 B decoded)" aria-label="ML-DSA-87 public key" data-iam-pk-reg-dsa></textarea>
+                <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url, 64 B decoded)" aria-label="SLH-DSA-SHA2-256s public key" data-iam-pk-reg-slh></textarea>
                 <button type="button" class="btn-secondary" data-iam-pk-reg-btn>Register Offline CI Pubkeys</button>
               </div>
             </details>
@@ -682,19 +683,19 @@
             </header>
             <div class="iam-grant-panel iam-inline-form">
               <div class="iam-form-grid iam-form-grid-3">
-                <input type="text" placeholder="Subject org ID (e.g. org:acme)" autocomplete="off" data-iam-pin-subject>
-                <input type="text" placeholder="Publisher key ID (e.g. pk-…)" autocomplete="off" data-iam-pin-key-id>
-                <input type="text" placeholder="Label (optional)" maxlength="80" autocomplete="off" data-iam-pin-label>
+                <input type="text" placeholder="Subject org ID (e.g. org:acme)" aria-label="Subject organization ID" autocomplete="off" data-iam-pin-subject>
+                <input type="text" placeholder="Publisher key ID (e.g. pk-…)" aria-label="Publisher key ID" autocomplete="off" data-iam-pin-key-id>
+                <input type="text" placeholder="Label (optional)" aria-label="Pin label" maxlength="80" autocomplete="off" data-iam-pin-label>
               </div>
-              <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url)" data-iam-pin-dsa></textarea>
-              <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url)" data-iam-pin-slh></textarea>
+              <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url)" aria-label="ML-DSA-87 public key to pin" data-iam-pin-dsa></textarea>
+              <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url)" aria-label="SLH-DSA-SHA2-256s public key to pin" data-iam-pin-slh></textarea>
               <button type="button" class="btn-primary" data-iam-pin-add>+ Pin Publisher Key</button>
             </div>
             <div class="iam-list" data-iam-pins-list></div>
           </article>
         </div>
 
-        <div data-iam-panel="dek" hidden>
+        <div role="tabpanel" id="iam-panel-dek" aria-labelledby="iam-tab-dek" data-iam-panel="dek" hidden>
           <article class="card">
             <header class="card-head">
               <div>
@@ -744,7 +745,7 @@
           </article>
         </div>
 
-        <div data-iam-panel="policies" hidden>
+        <div role="tabpanel" id="iam-panel-policies" aria-labelledby="iam-tab-policies" data-iam-panel="policies" hidden>
           <article class="card">
             <header class="card-head">
               <div>
@@ -892,15 +893,15 @@
 
             <h3 class="iam-subhead">Organization Tag Taxonomy (Define Keys &amp; Allowed Values)</h3>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Key (e.g. env)" data-iam-tag-key autocomplete="off">
-              <input type="text" placeholder="Value (e.g. prod)" data-iam-tag-val autocomplete="off">
+              <input type="text" placeholder="Key (e.g. env)" aria-label="Tag key" data-iam-tag-key autocomplete="off">
+              <input type="text" placeholder="Value (e.g. prod)" aria-label="Tag value" data-iam-tag-val autocomplete="off">
               <button type="button" class="btn-secondary" data-iam-tag-create>+ Create Key / Value</button>
             </div>
             <div class="iam-list" data-iam-tags-list></div>
           </article>
         </div>
 
-        <div data-iam-panel="sa" hidden>
+        <div role="tabpanel" id="iam-panel-sa" aria-labelledby="iam-tab-sa" data-iam-panel="sa" hidden>
           <article class="card">
             <header class="card-head">
               <div>
@@ -909,8 +910,8 @@
               </div>
             </header>
             <div class="iam-inline-form">
-              <input type="text" placeholder="SA slug (e.g. ci-bot)" data-iam-sa-slug autocomplete="off">
-              <input type="text" placeholder="Display name (optional)" data-iam-sa-name autocomplete="off">
+              <input type="text" placeholder="SA slug (e.g. ci-bot)" aria-label="Service account slug" data-iam-sa-slug autocomplete="off">
+              <input type="text" placeholder="Display name (optional)" aria-label="Service account display name" data-iam-sa-name autocomplete="off">
               <button type="button" class="btn-primary" data-iam-sa-create>+ New Service Account</button>
             </div>
             <div class="iam-list" data-iam-sa-list></div>
@@ -949,7 +950,7 @@
           </article>
         </div>
 
-        <div data-iam-panel="audit" hidden>
+        <div role="tabpanel" id="iam-panel-audit" aria-labelledby="iam-tab-audit" data-iam-panel="audit" hidden>
           <article class="card">
             <header class="card-head">
               <div>
@@ -958,7 +959,7 @@
               </div>
             </header>
             <div class="iam-inline-form">
-              <input type="text" placeholder="Filter by action, principal, or resource…" data-iam-audit-filter autocomplete="off">
+              <input type="text" placeholder="Filter by action, principal, or resource…" aria-label="Filter IAM audit log" data-iam-audit-filter autocomplete="off">
             </div>
             <div class="iam-list" data-iam-audit-list></div>
           </article>

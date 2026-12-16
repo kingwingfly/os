@@ -69,6 +69,35 @@ pub fn read_system_boot_summary() -> BootSummary {
     summary
 }
 
+/// Parse `/proc/mounts` lines and return active mountpoints under `/mnt/sysroots/` mapped to
+/// `"ro"` or `"rw"`.
+pub fn parse_mounted_sysroots(proc_mounts: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in proc_mounts.lines() {
+        let mut cols = line.split_ascii_whitespace();
+        let (_source, Some(target), Some(_fstype), Some(opts)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if !target.starts_with("/mnt/sysroots/") {
+            continue;
+        }
+        let is_ro = opts.split(',').any(|opt| opt == "ro");
+        out.insert(
+            target.to_owned(),
+            if is_ro { "ro".to_owned() } else { "rw".to_owned() },
+        );
+    }
+    out
+}
+
+pub fn read_mounted_sysroots() -> BTreeMap<String, String> {
+    fs::read_to_string("/proc/mounts")
+        .map(|text| parse_mounted_sysroots(&text))
+        .unwrap_or_default()
+}
+
 pub fn read_boot_summary_at(root: &Path) -> BootSummary {
     let under = |abs: &str| root.join(abs.trim_start_matches('/'));
     let loader = fs::read_to_string(under(BOOT_LOADER_CONF))
@@ -327,6 +356,11 @@ pub enum SettingsUiMsg {
         #[serde(default)]
         claim_generation: u64,
     },
+    UnmountSysroot {
+        org_slug: String,
+        namespace_slug: String,
+        slug: String,
+    },
     SetCloudBootPref {
         #[serde(default)]
         pref: Option<abi::sysroot::CloudBootPref>,
@@ -501,6 +535,8 @@ pub enum SettingsHostMsg {
         cloud: CloudAccountSummary,
         #[serde(default)]
         boot: BootSummary,
+        #[serde(default)]
+        mounted_sysroots: BTreeMap<String, String>,
         theme: String,
         dock_autohide: bool,
         fullscreen: bool,
@@ -508,6 +544,8 @@ pub enum SettingsHostMsg {
         busy: bool,
         error: Option<String>,
         notice: Option<String>,
+        #[serde(default)]
+        feedback_seq: u64,
         ready: bool,
     },
     Paste {
@@ -654,6 +692,7 @@ pub struct SettingsCore {
     pub cloud: CloudAccountSummary,
     pub cloud_identity_gen: u64,
     pub boot: BootSummary,
+    pub mounted_sysroots: BTreeMap<String, String>,
     pub theme: String,
     pub dock_autohide: bool,
     pub fullscreen: bool,
@@ -661,6 +700,7 @@ pub struct SettingsCore {
     pub busy: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
+    pub feedback_seq: u64,
     pub account_loaded: bool,
     pub prefs_loaded: bool,
     pub has_disk_prefs: bool,
@@ -697,6 +737,7 @@ impl SettingsCore {
             cloud: CloudAccountSummary::default(),
             cloud_identity_gen: 0,
             boot: BootSummary::default(),
+            mounted_sysroots: BTreeMap::new(),
             theme: prefs.theme,
             dock_autohide: prefs.dock_autohide,
             fullscreen: false,
@@ -704,6 +745,7 @@ impl SettingsCore {
             busy: false,
             error: refused_version.map(|v| newer_settings_error(v).to_string()),
             notice: None,
+            feedback_seq: 0,
             account_loaded: false,
             prefs_loaded: has_disk_prefs,
             has_disk_prefs,
@@ -758,12 +800,14 @@ impl SettingsCore {
                 self.error = None;
                 if notice.is_some() {
                     self.notice = notice;
+                    self.bump_feedback();
                 }
             }
             AccountPortalOutcome::ActionDone { notice } => {
                 self.error = None;
                 if notice.is_some() {
                     self.notice = notice;
+                    self.bump_feedback();
                 }
             }
             AccountPortalOutcome::CloudApiResult { .. } => {
@@ -776,6 +820,7 @@ impl SettingsCore {
             AccountPortalOutcome::Canceled { .. } => {
                 self.error = None;
                 self.notice = Some("Cancelled.".into());
+                self.bump_feedback();
             }
             AccountPortalOutcome::Error { detail, .. } => {
                 self.notice = None;
@@ -784,6 +829,7 @@ impl SettingsCore {
                 } else {
                     detail
                 });
+                self.bump_feedback();
             }
         }
     }
@@ -815,12 +861,17 @@ impl SettingsCore {
         }
     }
 
+    pub fn bump_feedback(&mut self) {
+        self.feedback_seq = self.feedback_seq.wrapping_add(1);
+    }
+
     pub fn snapshot_msg(&self) -> SettingsHostMsg {
         SettingsHostMsg::Snapshot {
             section: self.section.as_str().into(),
             local: self.local.clone(),
             cloud: self.cloud.clone(),
             boot: self.boot.clone(),
+            mounted_sysroots: self.mounted_sysroots.clone(),
             theme: self.theme.clone(),
             dock_autohide: self.dock_autohide,
             fullscreen: self.fullscreen,
@@ -828,6 +879,7 @@ impl SettingsCore {
             busy: self.busy,
             error: self.error.clone(),
             notice: self.notice.clone(),
+            feedback_seq: self.feedback_seq,
             ready: self.account_loaded || self.prefs_loaded,
         }
     }
@@ -1310,5 +1362,39 @@ mod tests {
         assert_eq!(read_boot_summary_at(&root).loader_timeout, "9");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_mounted_sysroots_extracts_only_sysroot_mountpoints_with_mode() {
+        let proc_mounts = "\
+cowfs / cowfs ro,nosuid,nodev 0 0
+tmpfs /mnt tmpfs rw,nosuid,nodev 0 0
+remote:volume:sr_personal-0_default_1 /mnt/sysroots/personal-0/default/1 cowfs rw,nosuid,nodev 0 0
+cloud:sr:acme:default:shared /mnt/sysroots/acme/default/shared cloud ro,nosuid,nodev 0 0
+tmpfs /mnt/local/scratch tmpfs rw 0 0
+";
+        let parsed = parse_mounted_sysroots(proc_mounts);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("/mnt/sysroots/personal-0/default/1").map(String::as_str),
+            Some("rw")
+        );
+        assert_eq!(
+            parsed.get("/mnt/sysroots/acme/default/shared").map(String::as_str),
+            Some("ro")
+        );
+
+        let umount_msg: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"unmount_sysroot","org_slug":"personal-0","namespace_slug":"default","slug":"1"}"#,
+        )
+        .expect("parse unmount_sysroot msg");
+        assert_eq!(
+            umount_msg,
+            SettingsUiMsg::UnmountSysroot {
+                org_slug: "personal-0".into(),
+                namespace_slug: "default".into(),
+                slug: "1".into(),
+            }
+        );
     }
 }

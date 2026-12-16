@@ -568,6 +568,7 @@ impl SettingsApp {
 
     fn push_snapshot(&mut self) -> Result<(), Errno> {
         self.core.boot = read_system_boot_summary();
+        self.core.mounted_sysroots = os_services::settings::read_mounted_sysroots();
         let msg = self.core.snapshot_msg();
         self.send_doc_msg(&msg)
     }
@@ -873,6 +874,7 @@ impl SettingsApp {
                         .get("claim_generation")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    let scope = self.core.cloud.scope.clone();
                     match bootstrap_sysroot_stage1(
                         &org_slug,
                         &namespace_slug,
@@ -882,6 +884,7 @@ impl SettingsApp {
                         tenant,
                         volume_id,
                         claim_generation,
+                        Some(&scope),
                     ) {
                         Ok(expected_mp) => {
                             let patch_path = format!(
@@ -907,7 +910,10 @@ impl SettingsApp {
                         Err(err) => {
                             self.core.busy = false;
                             self.core.notice = None;
-                            self.core.error = Some(err);
+                            self.core.error = Some(format!(
+                                "Created claim \"{org_slug}/{namespace_slug}/{slug}\", but Make Bootable (os-strap) failed: {err}"
+                            ));
+                            self.core.bump_feedback();
                             self.push_snapshot()?;
                             self.request_account_status()?;
                         }
@@ -925,6 +931,7 @@ impl SettingsApp {
                         "Created {} claim \"{org_slug}/{namespace_slug}/{slug}\"{gen_note}.",
                         backing.as_str(),
                     ));
+                    self.core.bump_feedback();
                     self.push_snapshot()?;
                     self.request_account_status()?;
                 }
@@ -949,6 +956,7 @@ impl SettingsApp {
                     self.core.notice = Some(format!(
                         "Bootstrapped \"{org_slug}/{namespace_slug}/{slug}\" at {expected_mp} as a Bootable OS."
                     ));
+                    self.core.bump_feedback();
                     self.push_snapshot()?;
                     self.request_account_status()?;
                 } else {
@@ -958,6 +966,7 @@ impl SettingsApp {
                     } else {
                         err_text()
                     });
+                    self.core.bump_feedback();
                     self.push_snapshot()?;
                 }
             }
@@ -1485,6 +1494,11 @@ impl SettingsApp {
                 volume_id,
                 claim_generation,
             } => {
+                self.core.busy = true;
+                self.core.error = None;
+                self.core.notice = None;
+                self.push_snapshot()?;
+                let scope = self.core.cloud.scope.clone();
                 match bootstrap_sysroot_stage1(
                     &org_slug,
                     &namespace_slug,
@@ -1494,14 +1508,12 @@ impl SettingsApp {
                     tenant,
                     volume_id,
                     claim_generation,
+                    Some(&scope),
                 ) {
                     Ok(expected_mp) => {
                         let patch_path = format!(
                             "/api/cloud/orgs/{org_slug}/namespaces/{namespace_slug}/sysroots/{slug}"
                         );
-                        self.core.busy = true;
-                        self.core.error = None;
-                        self.core.notice = None;
                         self.push_snapshot()?;
                         self.enqueue_cloud_api(
                             "PATCH",
@@ -1521,8 +1533,10 @@ impl SettingsApp {
                         )?;
                     }
                     Err(err) => {
+                        self.core.busy = false;
                         self.core.notice = None;
                         self.core.error = Some(err);
+                        self.core.bump_feedback();
                         self.push_snapshot()?;
                     }
                 }
@@ -1538,6 +1552,11 @@ impl SettingsApp {
                 read_only,
                 claim_generation,
             } => {
+                self.core.busy = true;
+                self.core.error = None;
+                self.core.notice = None;
+                self.push_snapshot()?;
+                let scope = self.core.cloud.scope.clone();
                 match attach_sysroot_via_cloud_ctl(
                     &org_slug,
                     &namespace_slug,
@@ -1548,8 +1567,10 @@ impl SettingsApp {
                     volume_id,
                     read_only,
                     claim_generation,
+                    Some(&scope),
                 ) {
                     Ok(resp) => {
+                        self.core.busy = false;
                         self.core.error = None;
                         let gen_note = if claim_generation > 0 {
                             format!(" [gen #{claim_generation}]")
@@ -1561,15 +1582,77 @@ impl SettingsApp {
                             resp.mountpoint,
                             if resp.read_only { " (ro)" } else { "" }
                         ));
+                        self.core.bump_feedback();
                         self.push_snapshot()?;
                         self.request_account_status()?;
                     }
                     Err(err) => {
+                        self.core.busy = false;
                         self.core.notice = None;
                         self.core.error = Some(err);
+                        self.core.bump_feedback();
                         self.push_snapshot()?;
                     }
                 }
+            }
+            SettingsUiMsg::UnmountSysroot {
+                org_slug,
+                namespace_slug,
+                slug,
+            } => {
+                if let Err(err) = validate_sysroot_coords(&org_slug, &namespace_slug, &slug) {
+                    self.core.notice = None;
+                    self.core.error = Some(err);
+                    self.core.bump_feedback();
+                    self.push_snapshot()?;
+                    return Ok(());
+                }
+                let target = format!("/mnt/sysroots/{org_slug}/{namespace_slug}/{slug}");
+                self.core.busy = true;
+                self.core.error = None;
+                self.core.notice = None;
+                self.push_snapshot()?;
+                let umount_res = os_posix::batch(&[abi::Call::Umount2 {
+                    target: target.clone(),
+                    flags: 0,
+                }])
+                .map_err(|e| (os_posix::errno_of(&e), e.to_string()))
+                .and_then(|rep| {
+                    rep.results
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| (Some(Errno::EIO), "empty umount reply".to_owned()))?
+                        .into_result()
+                        .map(|_| ())
+                        .map_err(|e| (Some(e.errno), e.to_string()))
+                });
+                self.core.busy = false;
+                match umount_res {
+                    Ok(()) => {
+                        self.core.error = None;
+                        self.core.notice = Some(format!(
+                            "Unmounted {org_slug}/{namespace_slug}/{slug} from {target}."
+                        ));
+                    }
+                    Err((Some(Errno::EPERM | Errno::EACCES), _)) => {
+                        self.core.notice = None;
+                        self.core.error = Some(format!(
+                            "Permission denied unmounting {target}. Unmount in Terminal with: sudo umount {target}"
+                        ));
+                    }
+                    Err((Some(Errno::EBUSY), _)) => {
+                        self.core.notice = None;
+                        self.core.error = Some(format!(
+                            "{target} is busy (an open file or terminal is using it). Close handles under {target} and retry."
+                        ));
+                    }
+                    Err((_, msg)) => {
+                        self.core.notice = None;
+                        self.core.error = Some(format!("Failed unmounting {target}: {msg}"));
+                    }
+                }
+                self.core.bump_feedback();
+                self.push_snapshot()?;
             }
             SettingsUiMsg::SetCloudBootPref { pref } => {
                 // Write a real BLS Type #1 entry into the independent `/boot` ESP and set
@@ -1617,6 +1700,7 @@ impl SettingsApp {
                 self.core.boot = read_system_boot_summary();
                 if let Err(err) = boot_res {
                     self.core.error = Some(format!("Failed updating /boot ESP: {err}"));
+                    self.core.bump_feedback();
                     return self.push_snapshot();
                 }
                 self.core.error = None;
@@ -1628,6 +1712,7 @@ impl SettingsApp {
                 } else {
                     "Restored os-local.conf as the default boot entry in /boot ESP.".into()
                 });
+                self.core.bump_feedback();
                 return self.push_snapshot();
             }
             SettingsUiMsg::SetBreakGlass { disabled } => {
@@ -2670,9 +2755,59 @@ fn format_cloud_ctl_attach_error(
     }
 }
 
+fn format_cloud_attach_ioctl_error(
+    errno: Option<Errno>,
+    raw_msg: &str,
+    req: &abi::sysroot::CloudAttachSysrootReq,
+    scope: Option<&abi::auth_v2::RemoteScope>,
+) -> String {
+    use abi::sysroot::SysrootBacking;
+    let coords = format!("{}/{}/{}", req.org_slug, req.namespace_slug, req.slug);
+    match errno {
+        Some(Errno::EACCES | Errno::EPERM) => {
+            if let Some(sc) = scope {
+                if matches!(req.backing, SysrootBacking::Cowfs) && !sc.volumes {
+                    return "Cloud session does not include the 'Volumes' scope. Sign out of Cloud and sign back in with 'Volumes' checked.".into();
+                }
+                if matches!(req.backing, SysrootBacking::Cloudfs) && !sc.cloud_fs {
+                    return "Cloud session does not include the 'Cloud filesystem' scope. Sign out of Cloud and sign back in with 'Cloud filesystem (cloudfs)' checked.".into();
+                }
+                let vol_forced_ro = matches!(req.backing, SysrootBacking::Cowfs)
+                    && (sc.volumes_ro
+                        || req
+                            .volume_id
+                            .as_deref()
+                            .is_some_and(|v| sc.ro_volume_ids.iter().any(|r| r == v)));
+                if !req.read_only && (sc.sysroot_ro || vol_forced_ro) {
+                    return format!(
+                        "This Cloud session is pinned read-only for '{coords}'. Sign out of Cloud and sign back in with write access, or check 'Read-only'."
+                    );
+                }
+            }
+            format!(
+                "Access denied attaching '{coords}' ({raw_msg}). Check your Cloud session scopes (Volumes / Cloud filesystem) and org permissions."
+            )
+        }
+        Some(Errno::EBUSY) => format!(
+            "Claim '{coords}' is currently locked by another active exclusive writer lease (EBUSY). If another tab is open or you refreshed without unmounting, wait up to 60s for the lease to expire and retry, or attach Read-only."
+        ),
+        Some(Errno::ENOENT) => {
+            if matches!(req.backing, SysrootBacking::Cowfs) && req.read_only {
+                format!(
+                    "Volume '{coords}' has not been formatted yet (ENOENT). Uncheck 'Read-only' and click Attach (or Make Bootable) once to initialize it."
+                )
+            } else {
+                format!("Backing store for '{coords}' was not found ({raw_msg}).")
+            }
+        }
+        _ => format!("Failed attaching '{coords}': {raw_msg}"),
+    }
+}
+
 fn invoke_cloud_attach(
     req: &abi::sysroot::CloudAttachSysrootReq,
     claim_generation: u64,
+    scope: Option<&abi::auth_v2::RemoteScope>,
 ) -> Result<abi::sysroot::CloudAttachSysrootResp, String> {
     use abi::sysroot::{CLOUD_ATTACH_IOCTL, CLOUD_CTL_DEVICE, CloudAttachSysrootResp};
     let open_reply = os_posix::batch(&[abi::Call::Open {
@@ -2719,7 +2854,9 @@ fn invoke_cloud_attach(
                 request: CLOUD_ATTACH_IOCTL,
                 arg,
             }])
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                format_cloud_attach_ioctl_error(os_posix::errno_of(&e), &e.to_string(), req, scope)
+            })
         })
         .and_then(|rep| {
             rep.results
@@ -2727,7 +2864,9 @@ fn invoke_cloud_attach(
                 .next()
                 .ok_or_else(|| "empty ioctl reply".to_owned())?
                 .into_result()
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    format_cloud_attach_ioctl_error(Some(e.errno), &e.to_string(), req, scope)
+                })
         })
         .and_then(|raw| {
             serde_json::from_value::<CloudAttachSysrootResp>(raw).map_err(|e| e.to_string())
@@ -2762,6 +2901,7 @@ fn attach_sysroot_via_cloud_ctl(
     volume_id: Option<String>,
     read_only: bool,
     claim_generation: u64,
+    scope: Option<&abi::auth_v2::RemoteScope>,
 ) -> Result<abi::sysroot::CloudAttachSysrootResp, String> {
     validate_sysroot_coords(org_slug, namespace_slug, slug)?;
     if sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID {
@@ -2795,6 +2935,7 @@ fn attach_sysroot_via_cloud_ctl(
             claim_generation,
         },
         claim_generation,
+        scope,
     )
 }
 
@@ -2808,6 +2949,7 @@ fn bootstrap_sysroot_stage1(
     tenant: Option<String>,
     volume_id: Option<String>,
     claim_generation: u64,
+    scope: Option<&abi::auth_v2::RemoteScope>,
 ) -> Result<String, String> {
     use abi::sysroot::SysrootBacking;
     validate_sysroot_coords(org_slug, namespace_slug, slug)?;
@@ -2824,6 +2966,7 @@ fn bootstrap_sysroot_stage1(
         volume_id,
         false,
         claim_generation,
+        scope,
     )?;
     let expected_mp = format!("/mnt/sysroots/{org_slug}/{namespace_slug}/{slug}");
     if attached.mountpoint != expected_mp || attached.read_only {
@@ -3060,8 +3203,75 @@ mod tests {
             None,
             false,
             1,
+            None,
         )
         .unwrap_err();
         assert!(retired.contains("retired"));
+
+        let cowfs_req = abi::sysroot::CloudAttachSysrootReq {
+            sysroot_id: "sr:personal-0:default:1".into(),
+            org_slug: "personal-0".into(),
+            namespace_slug: "default".into(),
+            slug: "1".into(),
+            backing: abi::sysroot::SysrootBacking::Cowfs,
+            tenant: Some("org-personal-0".into()),
+            volume_id: Some("sr_personal-0_default_1".into()),
+            read_only: false,
+            mountpoint: None,
+            claim_generation: 0,
+        };
+        let no_vol_scope = abi::auth_v2::RemoteScope::default();
+        let no_vol_msg = format_cloud_attach_ioctl_error(
+            Some(Errno::EACCES),
+            "EACCES",
+            &cowfs_req,
+            Some(&no_vol_scope),
+        );
+        assert!(no_vol_msg.contains("'Volumes' scope"));
+
+        let ro_scope = abi::auth_v2::RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            ..Default::default()
+        };
+        let ro_msg = format_cloud_attach_ioctl_error(
+            Some(Errno::EACCES),
+            "EACCES",
+            &cowfs_req,
+            Some(&ro_scope),
+        );
+        assert!(ro_msg.contains("pinned read-only"));
+
+        let busy_msg = format_cloud_attach_ioctl_error(
+            Some(Errno::EBUSY),
+            "EBUSY",
+            &cowfs_req,
+            Some(&abi::auth_v2::RemoteScope {
+                volumes: true,
+                ..Default::default()
+            }),
+        );
+        assert!(busy_msg.contains("exclusive writer lease"));
+        assert!(busy_msg.contains("60s"));
+
+        let no_cfs_msg = format_cloud_attach_ioctl_error(
+            Some(Errno::EACCES),
+            "EACCES",
+            &req,
+            Some(&no_vol_scope),
+        );
+        assert!(no_cfs_msg.contains("'Cloud filesystem' scope"));
+
+        let unfmt_ro_req = abi::sysroot::CloudAttachSysrootReq {
+            read_only: true,
+            ..cowfs_req
+        };
+        let enoent_msg = format_cloud_attach_ioctl_error(
+            Some(Errno::ENOENT),
+            "ENOENT",
+            &unfmt_ro_req,
+            None,
+        );
+        assert!(enoent_msg.contains("has not been formatted yet"));
     }
 }

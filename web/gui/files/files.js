@@ -17,22 +17,33 @@
     text: ['Text file', 'M5 3h10l4 4v14H5ZM14 3v5h5M8 12h8M8 16h6'],
   };
 
+  const iconTemplates = new Map();
   function makeIcon(kind, directory) {
-    const [label, d] = directory ? ICONS.directory : (ICONS[kind] || ICONS.text);
-    const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('class', 'file-icon');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.5');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', label);
-    const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', d);
-    svg.appendChild(path);
-    return svg;
+    const key = directory ? 'directory' : (ICONS[kind] ? kind : 'text');
+    let template = iconTemplates.get(key);
+    if (!template) {
+      const [label, d] = ICONS[key];
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('class', 'file-icon');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.5');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', label);
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+      if (typeof svg.cloneNode === 'function') {
+        iconTemplates.set(key, svg);
+        template = svg;
+      } else {
+        return svg;
+      }
+    }
+    return template.cloneNode(true);
   }
 
   const upBtn = document.querySelector('.files-up');
@@ -60,7 +71,19 @@
   let editing = false;
   let uploading = false;
   let renderSeq = 0;
+  let measureRaf = 0;
+  let lastRenderState = null;
   const scrollPositions = new Map();
+  const rowActions = new WeakMap();
+
+  filesEl.addEventListener('click', e => {
+    const btn = e.target?.closest?.('button.file');
+    if (!btn || (typeof filesEl.contains === 'function' && !filesEl.contains(btn))) return;
+    const action = rowActions.get(btn);
+    if (!action) return;
+    if (action.up) send({ t: 'up' });
+    else send({ t: 'open', name: action.name });
+  });
 
   // Bounded chunk reassembler matching gui_doc::chunk_document_message.
   const chunks = new Map();
@@ -71,18 +94,57 @@
   }
 
   function measureNames() {
-    for (const el of filesEl.querySelectorAll('.filename')) {
-      const extra = Math.ceil(el.scrollWidth - el.clientWidth);
+    const nodes = filesEl.querySelectorAll('.filename');
+    const len = nodes.length;
+    if (len === 0) return;
+    // Pass 1 (read-only): read all layout widths in a single forced layout.
+    const extras = new Int32Array(len);
+    for (let i = 0; i < len; i++) {
+      const el = nodes[i];
+      extras[i] = Math.ceil(el.scrollWidth - el.clientWidth);
+    }
+    // Pass 2 (write-only): batch all DOM/style mutations without layout reads.
+    for (let i = 0; i < len; i++) {
+      const el = nodes[i];
+      const extra = extras[i];
       if (extra > 2) {
-        el.dataset.overflow = '';
+        if (el.dataset.overflow !== '') el.dataset.overflow = '';
         el.style.setProperty('--overflow', `-${extra}px`);
         el.style.setProperty('--duration', `${Math.min(18, Math.max(4, extra / 28 + 2.5)).toFixed(1)}s`);
-      } else {
+      } else if ('overflow' in el.dataset) {
         delete el.dataset.overflow;
         el.style.removeProperty('--overflow');
         el.style.removeProperty('--duration');
       }
     }
+  }
+
+  function scheduleMeasureNames() {
+    if (measureRaf) return;
+    measureRaf = requestAnimationFrame(() => {
+      measureRaf = 0;
+      measureNames();
+    });
+  }
+
+  function sameEntries(prev, next) {
+    if (!prev || prev.length !== next.length) return false;
+    for (let i = 0; i < next.length; i++) {
+      const a = prev[i];
+      const b = next[i];
+      if (
+        a.name !== b.name
+        || Boolean(a.directory) !== Boolean(b.directory)
+        || (a.kind || 'text') !== (b.kind || 'text')
+        || (a.link ?? null) !== (b.link ?? null)
+        || Boolean(a.denied) !== Boolean(b.denied)
+        || (a.title || '') !== (b.title || '')
+        || (a.size_label || '') !== (b.size_label || '')
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function updateProgress(text, isUploading) {
@@ -128,23 +190,50 @@
       setNotice(msg.notice);
     }
 
+    const entries = Array.isArray(msg.entries) ? msg.entries : [];
+    const errText = typeof msg.error === 'string' ? msg.error : '';
+    const canUp = Boolean(msg.can_up);
+
+    if (
+      lastRenderState
+      && lastRenderState.cwd === nextCwd
+      && lastRenderState.canUp === canUp
+      && lastRenderState.errText === errText
+      && sameEntries(lastRenderState.entries, entries)
+    ) {
+      return;
+    }
+    lastRenderState = {
+      cwd: nextCwd,
+      canUp,
+      errText,
+      entries: entries.map(e => ({
+        name: e.name,
+        directory: Boolean(e.directory),
+        kind: e.kind || 'text',
+        link: e.link ?? null,
+        denied: Boolean(e.denied),
+        title: e.title || '',
+        size_label: e.size_label || '',
+      })),
+    };
+
     const frag = document.createDocumentFragment();
-    if (msg.can_up) {
-      const upBtn = document.createElement('button');
-      upBtn.type = 'button';
-      upBtn.className = 'file';
-      upBtn.dataset.kind = 'directory';
+    if (canUp) {
+      const upRow = document.createElement('button');
+      upRow.type = 'button';
+      upRow.className = 'file';
+      upRow.dataset.kind = 'directory';
       const iconWrap = document.createElement('span');
       iconWrap.className = 'file-kind';
       iconWrap.appendChild(makeIcon('directory', true));
       const label = document.createElement('span');
       label.textContent = '../';
-      upBtn.append(iconWrap, label);
-      upBtn.addEventListener('click', () => send({ t: 'up' }));
-      frag.appendChild(upBtn);
+      upRow.append(iconWrap, label);
+      rowActions.set(upRow, { up: true });
+      frag.appendChild(upRow);
     }
 
-    const entries = Array.isArray(msg.entries) ? msg.entries : [];
     for (const entry of entries) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -173,11 +262,10 @@
       sizeEl.textContent = entry.size_label || '';
 
       btn.append(iconWrap, nameWrap, sizeEl);
-      btn.addEventListener('click', () => send({ t: 'open', name: entry.name }));
+      rowActions.set(btn, { up: false, name: entry.name });
       frag.appendChild(btn);
     }
 
-    const errText = typeof msg.error === 'string' ? msg.error : '';
     const errEl = document.createElement('p');
     errEl.className = 'directory-error';
     errEl.setAttribute('role', 'status');
@@ -346,7 +434,7 @@
   });
 
   if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(() => measureNames()).observe(filesEl);
+    new ResizeObserver(() => scheduleMeasureNames()).observe(filesEl);
   }
 
   let receivedState = false;

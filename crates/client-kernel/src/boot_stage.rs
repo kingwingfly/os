@@ -6962,18 +6962,19 @@ mod cgroup_bridge_tests {
                 .expect_err("R6-H4: blocked rollback leaving post_id mounted must surface EBUSY");
             assert_eq!(err_a.errno, Errno::EBUSY);
             {
-                let st = ext_state.borrow();
-                assert_eq!(st.overlay_mount_ids.get("/etc"), Some(&s2_id));
-                assert_eq!(st.active_confext.len(), 1);
-                assert_eq!(
-                    st.active_confext[0].info.name, "stage2",
-                    "R6-H4: active_confext must reflect retained Stage 2 overlay!"
-                );
-                let live_pin = st.active_confext[0]
-                    .raw_pin()
-                    .expect("Stage 2 pin preserved")
-                    .clone();
-                drop(st);
+                let live_pin = {
+                    let st = ext_state.borrow();
+                    assert_eq!(st.overlay_mount_ids.get("/etc"), Some(&s2_id));
+                    assert_eq!(st.active_confext.len(), 1);
+                    assert_eq!(
+                        st.active_confext[0].info.name, "stage2",
+                        "R6-H4: active_confext must reflect retained Stage 2 overlay!"
+                    );
+                    st.active_confext[0]
+                        .raw_pin()
+                        .expect("Stage 2 pin preserved")
+                        .clone()
+                };
                 let mut buf = [0u8; 32];
                 let n = live_pin
                     .read_at(&mut buf, 0)

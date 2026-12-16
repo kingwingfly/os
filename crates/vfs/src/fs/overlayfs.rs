@@ -435,6 +435,7 @@ async fn perm_node_of(
     fs: &Rc<dyn Filesystem>,
     handle: &Handle,
     meta: &Metadata,
+    include_default_acl: bool,
 ) -> PermNode {
     let mut node = meta_to_perm_node(meta);
     let root = root_cred_raw();
@@ -444,7 +445,8 @@ async fn perm_node_of(
     {
         node.set_entries(&entries);
     }
-    if meta.is_dir()
+    if include_default_acl
+        && meta.is_dir()
         && let Ok(bytes) = fs.getxattr(&root, handle, abi::ACL_DEFAULT).await
         && let Ok(entries) = serde_json::from_slice::<AclEntries>(&bytes)
     {
@@ -1174,7 +1176,19 @@ impl OverlayFs {
     async fn node_perm(&self, node: &OverlayNode) -> Result<(Metadata, PermNode)> {
         let (fs, handle) = self.authoritative_backend(node)?;
         let meta = fs.metadata(&root_cred_raw(), &handle).await?;
-        let pnode = perm_node_of(fs, &handle, &meta).await;
+        let pnode = perm_node_of(fs, &handle, &meta, false).await;
+        Ok((meta, pnode))
+    }
+
+    async fn node_perm_with_meta(&self, node: &OverlayNode, meta: &Metadata) -> Result<PermNode> {
+        let (fs, handle) = self.authoritative_backend(node)?;
+        Ok(perm_node_of(fs, &handle, meta, false).await)
+    }
+
+    async fn node_perm_for_create(&self, node: &OverlayNode) -> Result<(Metadata, PermNode)> {
+        let (fs, handle) = self.authoritative_backend(node)?;
+        let meta = fs.metadata(&root_cred_raw(), &handle).await?;
+        let pnode = perm_node_of(fs, &handle, &meta, true).await;
         Ok((meta, pnode))
     }
 
@@ -1389,7 +1403,7 @@ impl OverlayFs {
                     }
                     LayerProbe::Missing => {}
                 }
-                if is_layer_dir_opaque(l_fs, l_dir).await? {
+                if *idx != self.base_layer_idx() && is_layer_dir_opaque(l_fs, l_dir).await? {
                     break;
                 }
             }
@@ -1455,7 +1469,7 @@ impl OverlayFs {
                         break;
                     }
                 }
-                if is_layer_dir_opaque(l_fs, l_dir).await? {
+                if *idx != self.base_layer_idx() && is_layer_dir_opaque(l_fs, l_dir).await? {
                     break;
                 }
             }
@@ -2365,20 +2379,29 @@ impl OverlayFs {
 
     /// Collect merged, deduplicated, deterministically sorted visible directory entries for `dir`.
     async fn list_merged_entries(&self, dir: &OverlayNode) -> Result<Vec<DirEntry>> {
+        struct LayerDirListing {
+            layer_opt: Option<usize>,
+            handle: Handle,
+            entries: Vec<DirEntry>,
+            by_name: HashMap<String, usize>,
+            whiteouts: HashSet<String>,
+        }
+
         let root = root_cred_raw();
+        let base_idx = self.base_layer_idx();
         let mut hidden: HashSet<String> = HashSet::new();
         let mut out: BTreeMap<String, DirEntry> = BTreeMap::new();
 
-        // Build ordered layer dirs to inspect.
+        // Build ordered layer dirs to inspect (skipping opaque checks on the bottom-most base).
         let mut layer_dirs: Vec<(Option<usize>, Handle)> = Vec::new();
         if !dir.locked
             && let (Some(u), Some(u_dir)) = (&self.upper, &dir.upper)
         {
             layer_dirs.push((None, u_dir.clone()));
-            if !is_layer_dir_opaque(&u.fs, u_dir).await? {
+            if !dir.lowers.is_empty() && !is_layer_dir_opaque(&u.fs, u_dir).await? {
                 for (idx, l_dir) in &dir.lowers {
                     layer_dirs.push((Some(*idx), l_dir.clone()));
-                    if is_layer_dir_opaque(&self.lowers[*idx].fs, l_dir).await? {
+                    if *idx != base_idx && is_layer_dir_opaque(&self.lowers[*idx].fs, l_dir).await? {
                         break;
                     }
                 }
@@ -2386,26 +2409,28 @@ impl OverlayFs {
         } else if !dir.upper_opaque || dir.locked {
             for (idx, l_dir) in &dir.lowers {
                 layer_dirs.push((Some(*idx), l_dir.clone()));
-                if !dir.locked && is_layer_dir_opaque(&self.lowers[*idx].fs, l_dir).await? {
+                if !dir.locked
+                    && *idx != base_idx
+                    && is_layer_dir_opaque(&self.lowers[*idx].fs, l_dir).await?
+                {
                     break;
                 }
             }
         }
 
-        let mut child_path = dir.path.clone();
+        // Pass 1: read each layer directory once and collect per-layer whiteouts and lookup maps.
+        let mut listings: Vec<LayerDirListing> = Vec::with_capacity(layer_dirs.len());
         for (layer_opt, handle) in layer_dirs {
             let fs = match layer_opt {
                 None => &self.upper.as_ref().expect("upper").fs,
                 Some(idx) => &self.lowers[idx].fs,
             };
             let entries = fs.read_dir(&root, &handle).await?;
-
-            // Pass 1: collect whiteouts in this layer (`.wh.<name>` and `CharDevice("0:0")`).
-            let mut layer_whiteouts: HashSet<String> = HashSet::new();
+            let mut whiteouts: HashSet<String> = HashSet::new();
             for e in &entries {
                 if let Some(target) = e.name.strip_prefix(OVERLAY_WH_PREFIX) {
                     if !target.is_empty() && !target.starts_with(OVERLAY_WH_PREFIX) {
-                        layer_whiteouts.insert(target.to_string());
+                        whiteouts.insert(target.to_string());
                     }
                     continue;
                 }
@@ -2413,13 +2438,38 @@ impl OverlayFs {
                     && let Ok(looked) = fs.lookup(&root, &handle, &e.name).await
                     && is_char_whiteout(&looked.metadata)
                 {
-                    layer_whiteouts.insert(e.name.clone());
+                    whiteouts.insert(e.name.clone());
                 }
             }
+            let mut by_name = HashMap::with_capacity(entries.len());
+            for (idx, e) in entries.iter().enumerate() {
+                if !is_whiteout_name(&e.name) && !whiteouts.contains(&e.name) {
+                    by_name.insert(e.name.clone(), idx);
+                }
+            }
+            listings.push(LayerDirListing {
+                layer_opt,
+                handle,
+                entries,
+                by_name,
+                whiteouts,
+            });
+        }
 
-            // Pass 2: record visible non-hidden entries not shadowed by higher layers.
-            for e in entries {
-                if is_whiteout_name(&e.name) || layer_whiteouts.contains(&e.name) {
+        // Pass 2: resolve visible non-hidden entries without re-probing all layers via
+        // `resolve_child` (eliminates 4L+2 backend RPCs per entry).
+        let mut child_path = dir.path.clone();
+        for layer_pos in 0..listings.len() {
+            let layer_opt = listings[layer_pos].layer_opt;
+            let dir_handle = listings[layer_pos].handle.clone();
+            let fs = match layer_opt {
+                None => &self.upper.as_ref().expect("upper").fs,
+                Some(idx) => &self.lowers[idx].fs,
+            };
+
+            for entry_idx in 0..listings[layer_pos].entries.len() {
+                let e = &listings[layer_pos].entries[entry_idx];
+                if is_whiteout_name(&e.name) || listings[layer_pos].whiteouts.contains(&e.name) {
                     continue;
                 }
                 if hidden.contains(&e.name) || out.contains_key(&e.name) {
@@ -2437,28 +2487,247 @@ impl OverlayFs {
                     continue;
                 }
 
-                if let ChildLookup::Found(resolved) = self.resolve_child(dir, &e.name).await? {
+                if is_anc || dir.locked {
+                    if let ChildLookup::Found(resolved) = self.resolve_child(dir, &e.name).await? {
+                        let (node_id, _) =
+                            self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
+                        out.insert(
+                            e.name.clone(),
+                            DirEntry {
+                                name: e.name.clone(),
+                                node: node_id,
+                                file_type: resolved.file_type,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
+                if e.file_type != FileType::Dir {
+                    // O(1) warm cache fast path via `by_origin` (0 backend RPCs).
+                    let cached_handle: Option<Handle> = {
+                        let state = self.state.borrow();
+                        state
+                            .by_origin
+                            .get(&(layer_opt, e.node))
+                            .and_then(|&ino| state.nodes.get(&ino))
+                            .filter(|n| {
+                                !n.unlinked
+                                    && !n.locked
+                                    && n.file_type == e.file_type
+                                    && (layer_opt.is_none() == n.upper.is_some())
+                            })
+                            .and_then(|n| match layer_opt {
+                                None => n.upper.clone(),
+                                Some(idx) => n
+                                    .lowers
+                                    .first()
+                                    .filter(|(i, _)| *i == idx)
+                                    .map(|(_, h)| h.clone()),
+                            })
+                    };
+                    let resolved = if let Some(handle) = cached_handle {
+                        let (upper, lowers) = match layer_opt {
+                            None => (Some(handle), Vec::new()),
+                            Some(idx) => (None, vec![(idx, handle)]),
+                        };
+                        ResolvedChild {
+                            file_type: e.file_type,
+                            upper,
+                            lowers,
+                            upper_opaque: false,
+                            locked: false,
+                            locked_ancestor: false,
+                            metadata: Metadata {
+                                file_type: e.file_type,
+                                mode: 0,
+                                nlink: 1,
+                                uid: 0,
+                                gid: 0,
+                                size: 0,
+                                atime: crate::Timespec::default(),
+                                mtime: crate::Timespec::default(),
+                                ctime: crate::Timespec::default(),
+                                rdev: None,
+                                acl: false,
+                            },
+                        }
+                    } else {
+                        let looked = match fs.lookup(&root, &dir_handle, &e.name).await {
+                            Ok(entry) => entry,
+                            Err(Errno::ENOENT) => continue,
+                            Err(err) => return Err(err),
+                        };
+                        if looked.metadata.is_dir() {
+                            if let ChildLookup::Found(resolved) =
+                                self.resolve_child(dir, &e.name).await?
+                            {
+                                let (node_id, _) =
+                                    self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
+                                out.insert(
+                                    e.name.clone(),
+                                    DirEntry {
+                                        name: e.name.clone(),
+                                        node: node_id,
+                                        file_type: resolved.file_type,
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+                        let (upper, lowers) = match layer_opt {
+                            None => (Some(looked.handle), Vec::new()),
+                            Some(idx) => (None, vec![(idx, looked.handle)]),
+                        };
+                        ResolvedChild {
+                            file_type: looked.metadata.file_type,
+                            upper,
+                            lowers,
+                            upper_opaque: false,
+                            locked: false,
+                            locked_ancestor: false,
+                            metadata: looked.metadata,
+                        }
+                    };
                     let (node_id, _) =
                         self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
                     out.insert(
                         e.name.clone(),
                         DirEntry {
-                            name: e.name,
+                            name: e.name.clone(),
                             node: node_id,
                             file_type: resolved.file_type,
                         },
                     );
+                    continue;
                 }
+
+                // Directory entry: look up only in layers that actually contain `e.name` in the
+                // already-fetched `listings`.
+                let looked = match fs.lookup(&root, &dir_handle, &e.name).await {
+                    Ok(entry) => entry,
+                    Err(Errno::ENOENT) => continue,
+                    Err(err) => return Err(err),
+                };
+                if !looked.metadata.is_dir() {
+                    if let ChildLookup::Found(resolved) = self.resolve_child(dir, &e.name).await? {
+                        let (node_id, _) =
+                            self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
+                        out.insert(
+                            e.name.clone(),
+                            DirEntry {
+                                name: e.name.clone(),
+                                node: node_id,
+                                file_type: resolved.file_type,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
+                let has_lower_dir = |after_pos: usize, name: &str| -> bool {
+                    for l in &listings[after_pos + 1..] {
+                        if l.whiteouts.contains(name) {
+                            return false;
+                        }
+                        if let Some(&idx) = l.by_name.get(name) {
+                            return l.entries[idx].file_type == FileType::Dir;
+                        }
+                    }
+                    false
+                };
+
+                let mut upper_dir_handle: Option<Handle> = None;
+                let mut upper_opaque = false;
+                let mut lower_handles: Vec<(usize, Handle)> = Vec::new();
+                let mut stop_merging = false;
+
+                match layer_opt {
+                    None => {
+                        upper_opaque = is_layer_dir_opaque(fs, &looked.handle).await?;
+                        upper_dir_handle = Some(looked.handle);
+                        stop_merging = upper_opaque;
+                    }
+                    Some(idx) => {
+                        let should_check_opaque = has_lower_dir(layer_pos, &e.name);
+                        if should_check_opaque
+                            && is_layer_dir_opaque(fs, &looked.handle).await?
+                        {
+                            stop_merging = true;
+                        }
+                        lower_handles.push((idx, looked.handle));
+                    }
+                }
+
+                if !stop_merging {
+                    for (next_pos, next_listing) in listings.iter().enumerate().skip(layer_pos + 1)
+                    {
+                        if next_listing.whiteouts.contains(&e.name) {
+                            break;
+                        }
+                        let Some(&next_idx) = next_listing.by_name.get(&e.name) else {
+                            continue;
+                        };
+                        if next_listing.entries[next_idx].file_type != FileType::Dir {
+                            break;
+                        }
+                        let Some(l_idx) = next_listing.layer_opt else {
+                            break;
+                        };
+                        let l_fs = &self.lowers[l_idx].fs;
+                        let l_looked = match l_fs
+                            .lookup(&root, &next_listing.handle, &e.name)
+                            .await
+                        {
+                            Ok(entry) => entry,
+                            Err(Errno::ENOENT) => continue,
+                            Err(err) => return Err(err),
+                        };
+                        if !l_looked.metadata.is_dir() {
+                            break;
+                        }
+                        let should_check_opaque = has_lower_dir(next_pos, &e.name);
+                        let opaque = if should_check_opaque {
+                            is_layer_dir_opaque(l_fs, &l_looked.handle).await?
+                        } else {
+                            false
+                        };
+                        lower_handles.push((l_idx, l_looked.handle));
+                        if opaque {
+                            break;
+                        }
+                    }
+                }
+
+                let resolved = ResolvedChild {
+                    file_type: FileType::Dir,
+                    upper: upper_dir_handle,
+                    lowers: lower_handles,
+                    upper_opaque,
+                    locked: false,
+                    locked_ancestor: false,
+                    metadata: looked.metadata,
+                };
+                let (node_id, _) =
+                    self.register_resolved(dir.ino, &dir.path, &e.name, &resolved)?;
+                out.insert(
+                    e.name.clone(),
+                    DirEntry {
+                        name: e.name.clone(),
+                        node: node_id,
+                        file_type: FileType::Dir,
+                    },
+                );
             }
 
             // Propagate whiteouts to lower layers (except for locked ancestors/paths handled below).
-            for wh_target in layer_whiteouts {
+            for wh_target in &listings[layer_pos].whiteouts {
                 child_path.push(wh_target.clone());
                 let protect =
                     self.is_locked_path(&child_path) || self.is_locked_ancestor(&child_path);
                 child_path.pop();
                 if !protect {
-                    hidden.insert(wh_target);
+                    hidden.insert(wh_target.clone());
                 }
             }
         }
@@ -3087,6 +3356,7 @@ impl Filesystem for OverlayFs {
                 check_component(name)?;
             }
             let mut entries = Vec::new();
+            let mut prev_meta: Option<Metadata> = None;
             for (index, name) in names.iter().enumerate() {
                 if index > 0 {
                     let stop = match cur_node.file_type {
@@ -3105,12 +3375,16 @@ impl Filesystem for OverlayFs {
                         return Err(Errno::ENOTDIR);
                     }
                 }
-                let (_, dir_perm) = self.node_perm(&cur_node).await?;
+                let dir_perm = match prev_meta.as_ref() {
+                    Some(meta) => self.node_perm_with_meta(&cur_node, meta).await?,
+                    None => self.node_perm(&cur_node).await?.1,
+                };
                 inode::require(&cred.identity, &dir_perm, EXEC)?;
                 match self.resolve_child(&cur_node, name).await? {
                     ChildLookup::Found(resolved) => {
                         let (node_id, alias_id) =
                             self.register_resolved(cur_node.ino, &cur_node.path, name, &resolved)?;
+                        prev_meta = Some(resolved.metadata.clone());
                         let entry = Entry {
                             handle: self.make_handle_with_alias(node_id, alias_id),
                             metadata: resolved.metadata,
@@ -3315,7 +3589,7 @@ impl Filesystem for OverlayFs {
                 return Err(Errno::EINVAL);
             }
             let dir_node = self.check_live_dir(dir)?;
-            let (_, dir_perm) = self.node_perm(&dir_node).await?;
+            let (_, dir_perm) = self.node_perm_for_create(&dir_node).await?;
             inode::require(&cred.identity, &dir_perm, EXEC)?;
 
             let mut child_path = dir_node.path.clone();
@@ -3503,7 +3777,7 @@ impl Filesystem for OverlayFs {
                 return Err(Errno::EINVAL);
             }
             let dir_node = self.check_live_dir(dir)?;
-            let (_, dir_perm) = self.node_perm(&dir_node).await?;
+            let (_, dir_perm) = self.node_perm_for_create(&dir_node).await?;
             inode::require(&cred.identity, &dir_perm, EXEC)?;
 
             let mut child_path = dir_node.path.clone();
@@ -3679,7 +3953,7 @@ impl Filesystem for OverlayFs {
                 return Err(Errno::EPERM);
             }
             let dir_node = self.check_live_dir(dir)?;
-            let (_, dir_perm) = self.node_perm(&dir_node).await?;
+            let (_, dir_perm) = self.node_perm_for_create(&dir_node).await?;
             inode::require(&cred.identity, &dir_perm, EXEC)?;
 
             let mut child_path = dir_node.path.clone();
@@ -3743,7 +4017,7 @@ impl Filesystem for OverlayFs {
                 return Err(Errno::EINVAL);
             }
             let dir_node = self.check_live_dir(dir)?;
-            let (_, dir_perm) = self.node_perm(&dir_node).await?;
+            let (_, dir_perm) = self.node_perm_for_create(&dir_node).await?;
             inode::require(&cred.identity, &dir_perm, EXEC)?;
 
             let mut child_path = dir_node.path.clone();
@@ -4621,6 +4895,19 @@ impl Filesystem for OverlayFs {
             let sp = xattr::space(name)?;
             let (_, pnode) = self.node_perm(&node).await?;
             xattr::settable(&cred.identity, &pnode, sp)?;
+            if node.upper.is_none()
+                && flags.intersects(XattrFlags::CREATE | XattrFlags::REPLACE)
+            {
+                // Pre-check XATTR_CREATE / XATTR_REPLACE against the authoritative lower layer
+                // BEFORE copying up so failing EEXIST/ENODATA never triggers a spurious copy-up.
+                let (fs, h) = self.authoritative_backend(&node)?;
+                let exists = match fs.getxattr(&root_cred_raw(), &h, name).await {
+                    Ok(_) => true,
+                    Err(Errno::ENODATA) => false,
+                    Err(e) => return Err(e),
+                };
+                xattr::check_flags(flags.bits(), exists)?;
+            }
             let (_, u_handle) = self
                 .copy_up_node_with_alias(node.ino, alias_opt.as_ref(), false)
                 .await?;

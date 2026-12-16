@@ -5805,7 +5805,7 @@ mod r3_unit_tests {
             // Without volatile upper, the extension link alone looks harmless (`/etc/vol_escape`).
             audit_composed_extension_symlinks(
                 ExtensionClass::Confext,
-                &[("/etc", &[ext_layer.clone()], Some(&base_layer))],
+                &[("/etc", std::slice::from_ref(&ext_layer), Some(&base_layer))],
             )
             .await
             .expect("without volatile upper, relative /etc/ext_link -> vol_escape is within /etc");

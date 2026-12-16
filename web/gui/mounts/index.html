@@ -118,17 +118,32 @@
         </div>
 
         <div class="mount-source" data-source="host">
+          <div class="host-method-row" data-host-method-bar>
+            <span class="host-method-label">Connection</span>
+            <div class="subview-bar" role="group" aria-label="Host folder connection method">
+              <button type="button" class="subview-pill active" data-host-method="picker" aria-pressed="true">Browser picker</button>
+              <button type="button" class="subview-pill" data-host-method="helper" aria-pressed="false" data-tooltip="Use os-local-helper (Linux) for paths blocked by the browser picker, such as ~/Downloads or /run/media/…">Local helper</button>
+            </div>
+          </div>
           <div data-helper hidden>
-            <p data-browser-limitation></p>
-            <p>Use <strong>Chrome or Edge on macOS, Windows or Linux</strong> to mount folders directly.</p>
-            <p>To stay in this browser, connect <code>os-local-helper</code> (currently Linux only).</p>
-            <pre class="mount-helper-command"><code data-helper-command></code></pre>
+            <div data-helper-unsupported-copy>
+              <p data-browser-limitation></p>
+              <p>Use <strong>Chrome or Edge</strong> to mount folders directly, or connect <code>os-local-helper</code> (Linux).</p>
+            </div>
+            <p class="source-note" data-helper-manual-copy hidden>Connect <code>os-local-helper</code> (Linux) to mount paths blocked by the browser picker (such as <code>~/Downloads</code> or <code>/run/media/…</code>).</p>
+            <div class="mount-helper-cmd-wrap">
+              <pre class="mount-helper-command"><code data-helper-command></code></pre>
+              <button type="button" class="copy-cmd-btn" data-copy-helper-cmd data-tooltip="Copy command">Copy</button>
+            </div>
             <div class="mount-fields">
               <label>Helper URL<input name="url" type="url" placeholder="http://127.0.0.1:port/" required disabled></label>
               <label>Token<input type="password" name="token" required autocomplete="off" disabled></label>
             </div>
           </div>
-          <p class="source-note" data-direct-note>Pick a folder from your computer. Access stays local to this session unless saved.</p>
+          <p class="source-note source-note-inline" data-direct-note>
+            <span>Pick a subfolder from your computer. Stays local to this session unless saved.</span>
+            <span class="info-tip" tabindex="0" role="img" aria-label="Browser path restrictions" data-tooltip="Browsers block system/root paths (e.g. ~, ~/Downloads itself, /run/media/…). Pick a subfolder or switch to Local helper.">i</span>
+          </p>
         </div>
 
         <div class="mount-source" data-source="storage" hidden>

@@ -1186,11 +1186,19 @@ async function fetchJson(path, {
     method,
     headers: reqHeaders,
     cache: 'no-store',
+    credentials: 'same-origin',
+    redirect: 'error',
   };
   if (body !== undefined) {
     init.body = typeof body === 'string' ? body : JSON.stringify(body);
   }
   const res = await fetchFn(url, init);
+  if (res.status >= 300 && res.status < 400) {
+    const err = new Error(`Request ${method} ${path} unexpectedly redirected (HTTP ${res.status})`);
+    err.status = res.status;
+    err.response = res;
+    throw err;
+  }
   const parsed = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(parsed?.error || `Request ${method} ${path} failed (HTTP ${res.status})`);
@@ -1277,8 +1285,8 @@ export async function loadPqcAuth(options = {}) {
       const jsUrl = options.jsUrl ?? `${prefix}/pqc-auth.js${prefix ? '' : PQC_AUTH_JS_V}`;
       const wasmUrl = options.wasmUrl ?? `${prefix}/pqc_auth_bg.wasm${prefix ? '' : PQC_AUTH_WASM_V}`;
       const [jsRes, wasmRes] = await Promise.all([
-        fetchFn(jsUrl, { credentials: 'same-origin' }),
-        fetchFn(wasmUrl, { credentials: 'same-origin' }),
+        fetchFn(jsUrl, { credentials: 'same-origin', redirect: 'error' }),
+        fetchFn(wasmUrl, { credentials: 'same-origin', redirect: 'error' }),
       ]);
       if (!jsRes.ok) throw new Error(`Failed to fetch pqc-auth.js (HTTP ${jsRes.status})`);
       if (!wasmRes.ok) throw new Error(`Failed to fetch pqc_auth_bg.wasm (HTTP ${wasmRes.status})`);

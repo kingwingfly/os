@@ -14,20 +14,27 @@ use crate::{
         resolve_api_caller_checked,
     },
 };
-use abi::{auth_v2::RemoteScope, sysroot::valid_slug};
-use os_cloud_iam::iam::{
-    BindTagReq, CreateCustomRoleReq, CreateIamBindingReq, CreateIamDenyPolicyReq, CreateTagKeyReq,
-    CreateTagValueReq, CustomRoleRecord, IamBindingRecord, IamCondition, IamDenyPolicyRecord,
-    IamDenyRule, IamEvalInput, IamExplainResult, MAX_DENY_PERMISSIONS, MAX_DENY_PRINCIPALS,
-    MAX_DENY_RULES_PER_POLICY, MAX_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS, MAX_TITLE_LEN,
-    NssGroupEntry, NssPasswdEntry, OsLoginNssResp, OsLoginProfileRecord, ROLE_OWNER,
-    RoleDescriptor, SysrootPosixConfig, TagBindingRecord, TagKeyRecord, TagValueRecord, TestIamReq,
-    UnbindTagReq, UpdateCustomRoleReq, UpdateOsLoginReq, UpdateSysrootPosixReq,
-    canonicalize_principal, checked_oslogin_group_gid, checked_oslogin_posix_uid,
-    custom_role_id_for, evaluate_iam, org_role_to_iam_role, predefined_role_permissions,
-    predefined_roles, resolve_effective_tags, tag_key_id_for, tag_value_id_for,
-    valid_deny_permission_pattern, valid_permission, valid_resource_id_for_org,
-    valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
+use abi::{
+    auth_v2::RemoteScope,
+    sysroot::{OrgRole, valid_slug},
+};
+use os_cloud_iam::{
+    iam::{
+        BindTagReq, CreateCustomRoleReq, CreateIamBindingReq, CreateIamDenyPolicyReq,
+        CreateTagKeyReq, CreateTagValueReq, CustomRoleRecord, IamBindingRecord, IamCondition,
+        IamDenyPolicyRecord, IamDenyRule, IamEvalInput, IamExplainResult, MAX_DENY_PERMISSIONS,
+        MAX_DENY_PRINCIPALS, MAX_DENY_RULES_PER_POLICY, MAX_DESCRIPTION_LEN, MAX_ROLE_PERMISSIONS,
+        MAX_TITLE_LEN, NssGroupEntry, NssPasswdEntry, OsLoginNssResp, OsLoginProfileRecord,
+        ROLE_OWNER, RoleDescriptor, SysrootPosixConfig, TagBindingRecord, TagKeyRecord,
+        TagValueRecord, TestIamReq, UnbindTagReq, UpdateCustomRoleReq, UpdateOsLoginReq,
+        UpdateSysrootPosixReq, canonicalize_principal, checked_oslogin_group_gid,
+        checked_oslogin_posix_uid, custom_role_id_for, deny_permission_matches, evaluate_iam,
+        org_role_to_iam_role, predefined_role_permissions, predefined_roles,
+        resolve_effective_tags, tag_key_id_for, tag_value_id_for, valid_deny_permission_pattern,
+        valid_fs_group, valid_oslogin_posix_username, valid_permission, valid_resource_id_for_org,
+        valid_role_id_for_org, valid_tag_short_name, valid_username_seg,
+    },
+    identity::MAX_JWKS_BYTES,
 };
 use os_core::permissions::{Store, is_guest_id};
 use serde::Deserialize;
@@ -433,10 +440,15 @@ struct BindingRow {
 
 impl From<BindingRow> for IamBindingRecord {
     fn from(r: BindingRow) -> Self {
-        let condition = r
-            .condition_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<IamCondition>(s).ok());
+        // M5: Fail closed if persisted `condition_json` fails to deserialize (NEVER drop a
+        // corrupt condition into an unconditional Allow!).
+        let condition = r.condition_json.as_deref().map(|s| {
+            serde_json::from_str::<IamCondition>(s).unwrap_or_else(|_| IamCondition {
+                title: "corrupt-condition-fail-closed".into(),
+                description: "persisted condition_json failed to deserialize".into(),
+                expression: "false".into(),
+            })
+        });
         Self {
             id: r.id,
             org_id: r.org_id,
@@ -498,7 +510,20 @@ struct DenyPolicyRow {
 
 impl From<DenyPolicyRow> for IamDenyPolicyRecord {
     fn from(r: DenyPolicyRow) -> Self {
-        let rules: Vec<IamDenyRule> = serde_json::from_str(&r.rules_json).unwrap_or_default();
+        // M5: Fail closed if persisted `rules_json` fails to deserialize (NEVER silently drop a
+        // corrupt Explicit Deny policy into an empty rule set!).
+        let rules: Vec<IamDenyRule> = serde_json::from_str(&r.rules_json).unwrap_or_else(|_| {
+            vec![IamDenyRule {
+                denied_principals: vec!["allUsers".into(), "allOrgMembers".into()],
+                exception_principals: Vec::new(),
+                denied_permissions: vec!["*".into()],
+                condition: Some(IamCondition {
+                    title: "corrupt-deny-policy-fail-closed".into(),
+                    description: "persisted rules_json failed to deserialize".into(),
+                    expression: "corrupt_deny_rules_json".into(),
+                }),
+            }]
+        });
         Self {
             id: r.id,
             org_id: r.org_id,
@@ -676,6 +701,10 @@ pub(crate) fn check_permission_actor(
 }
 
 /// Intersect the enrolled service scope with the live IAM ceiling for a tenant gateway.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors check_permission's resource tuple plus the optional SA principal"
+)]
 pub(crate) fn check_tenant_permission(
     db: &Db,
     org_id: &str,
@@ -757,6 +786,210 @@ pub fn org_has_role_grant_for_permission(
         .is_some_and(|r| r.permissions.iter().any(|p| p == permission))
 }
 
+/// H5: Returns `true` if `principal` (e.g. `serviceAccount:<org>:<sa>` or `group:<org>:<slug>`)
+/// holds ANY explicit IAM binding in `org_id` whose role grants `permission` (predefined or
+/// custom role, regardless of condition — fail-closed for privilege boundary checks).
+pub fn principal_grants_permission(
+    db: &Db,
+    org_id: &str,
+    principal: &str,
+    permission: &str,
+) -> bool {
+    let custom_roles = list_custom_roles(db, org_id);
+    list_explicit_bindings(db, org_id).into_iter().any(|b| {
+        if b.principal != principal {
+            return false;
+        }
+        if let Some(perms) = predefined_role_permissions(&b.role) {
+            return perms.iter().any(|p| p == permission);
+        }
+        custom_roles
+            .iter()
+            .find(|r| r.id == b.role)
+            .is_some_and(|r| r.permissions.iter().any(|p| p == permission))
+    })
+}
+
+/// H5: Require caller to hold `org.owners.manage` whenever mutating/impersonating a principal
+/// (Service Account or Group) that itself holds `org.owners.manage`.
+pub fn require_owners_manage_for_principal(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    caller: &ApiCaller,
+    target_principal: &str,
+    mutating: bool,
+) -> std::result::Result<(), Reply> {
+    if principal_grants_permission(db, org_id, target_principal, "org.owners.manage") {
+        require_iam(
+            db,
+            org_id,
+            org_slug,
+            org_id,
+            caller,
+            "org.owners.manage",
+            mutating,
+        )?;
+    }
+    Ok(())
+}
+
+fn rules_target_owner_or_deny_admin(rules: &[IamDenyRule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.denied_permissions.iter().any(|pat| {
+            deny_permission_matches(pat, "org.owners.manage")
+                || deny_permission_matches(pat, "iam.deny.set")
+        })
+    })
+}
+
+/// H5: Guard Explicit Deny creation against (a) non-Owners denying `org.owners.manage` or
+/// `iam.deny.set`, and (b) creating an org-wide deny policy that would lock out all active Owners.
+pub(crate) fn validate_deny_policy_create_db(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    caller: &ApiCaller,
+    resource_id: &str,
+    clean_rules: &[IamDenyRule],
+) -> std::result::Result<(), Reply> {
+    if rules_target_owner_or_deny_admin(clean_rules) {
+        require_iam(
+            db,
+            org_id,
+            org_slug,
+            org_id,
+            caller,
+            "org.owners.manage",
+            true,
+        )?;
+    }
+    if resource_id != org_id {
+        return Ok(());
+    }
+
+    let bindings = all_org_bindings(db, org_id);
+    let existing_denies = list_deny_policies(db, org_id);
+    let custom_roles = list_custom_roles(db, org_id);
+    let tag_bindings = list_org_tag_bindings(db, org_id);
+    let policy_epoch = org_policy_epoch(db, org_id);
+    let now_sec = auth::now();
+    let break_glass_off = crate::tenancy::break_glass_disabled(db);
+
+    let active_owners: Vec<BTreeSet<String>> = list_org_members(db, org_id)
+        .into_iter()
+        .filter(|m| {
+            m.role == OrgRole::Owner
+                && !(m.uid == 0 && break_glass_off)
+                && db.user_by_id(m.uid).is_some_and(|(_, u)| !u.locked)
+        })
+        .map(|m| caller_principals_in_org(db, org_id, org_slug, m.uid))
+        .collect();
+
+    if active_owners.is_empty() {
+        return Ok(());
+    }
+
+    let owner_can_admin = |principals: &BTreeSet<String>, denies: &[IamDenyPolicyRecord]| {
+        ["org.owners.manage", "iam.deny.set"].iter().all(|perm| {
+            evaluate_iam(&IamEvalInput {
+                resource_id: org_id,
+                resource_kind: Some("org"),
+                backing: None,
+                permission: perm,
+                policy_epoch,
+                now_sec,
+                principals,
+                bindings: &bindings,
+                deny_policies: denies,
+                custom_roles: &custom_roles,
+                tag_bindings: &tag_bindings,
+            })
+            .allowed
+        })
+    };
+
+    let before_survivors = active_owners
+        .iter()
+        .filter(|p| owner_can_admin(p, &existing_denies))
+        .count();
+    if before_survivors == 0 {
+        return Ok(());
+    }
+
+    let mut simulated_denies = existing_denies;
+    simulated_denies.push(IamDenyPolicyRecord {
+        id: "deny-candidate".into(),
+        org_id: org_id.to_owned(),
+        resource_id: resource_id.to_owned(),
+        display_name: "candidate".into(),
+        rules: clean_rules.to_vec(),
+        created_by: caller.uid,
+        created_at: now_sec,
+    });
+    let after_survivors = active_owners
+        .iter()
+        .filter(|p| owner_can_admin(p, &simulated_denies))
+        .count();
+
+    if after_survivors == 0 {
+        return Err(Reply::error(
+            "Deny policy would lock out all active organization Owners; add an Owner exception principal",
+            409,
+        ));
+    }
+    Ok(())
+}
+
+/// H5: Guard Explicit Deny deletion so non-Owners cannot remove a deny policy targeting
+/// `org.owners.manage` or `iam.deny.set`.
+pub(crate) fn validate_deny_policy_delete_db(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    caller: &ApiCaller,
+    existing: &IamDenyPolicyRecord,
+) -> std::result::Result<(), Reply> {
+    if rules_target_owner_or_deny_admin(&existing.rules) {
+        require_iam(
+            db,
+            org_id,
+            org_slug,
+            org_id,
+            caller,
+            "org.owners.manage",
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+/// H5: Guard custom role updates/deletes whenever EITHER existing or incoming permissions include
+/// `org.owners.manage`.
+pub(crate) fn validate_custom_role_owner_guard_db(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    caller: &ApiCaller,
+    existing_perms: &[String],
+    incoming_perms: Option<&[String]>,
+) -> std::result::Result<(), Reply> {
+    let touches_owners = existing_perms.iter().any(|p| p == "org.owners.manage")
+        || incoming_perms.is_some_and(|ps| ps.iter().any(|p| p == "org.owners.manage"));
+    if touches_owners {
+        require_iam(
+            db,
+            org_id,
+            org_slug,
+            org_id,
+            caller,
+            "org.owners.manage",
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // OS Login POSIX Profiles & Sysroot POSIX Config
 // ---------------------------------------------------------------------------
@@ -825,6 +1058,25 @@ fn profile_access(db: &Db, org: &str, caller: &ApiCaller, target: u32, write: bo
         && (!write || target == caller.uid)
 }
 
+fn fallback_oslogin_username(base: &str, uid: u32) -> String {
+    let suffix = format!("-{uid}");
+    let mut prefix: String = base
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if prefix.is_empty()
+        || !prefix.as_bytes()[0].is_ascii_lowercase()
+        || prefix.starts_with("sa-")
+        || prefix.starts_with("systemd-")
+    {
+        prefix = format!("u{prefix}");
+    }
+    let max_prefix = 32usize.saturating_sub(suffix.len()).max(1);
+    prefix.truncate(max_prefix);
+    format!("{prefix}{suffix}")
+}
+
 pub fn ensure_oslogin_profile(db: &mut Db, uid: u32) -> Option<OsLoginProfileRecord> {
     let prof = get_or_default_oslogin_profile(db, uid)?;
     if prof.updated_at == 0 {
@@ -842,9 +1094,154 @@ pub fn ensure_oslogin_profile(db: &mut Db, uid: u32) -> Option<OsLoginProfileRec
                 int(now),
             ],
         );
-        return get_or_default_oslogin_profile(db, uid);
+        // M6: If a legacy row already occupied `UNIQUE(posix_username)`, INSERT OR IGNORE inserted
+        // 0 rows and `updated_at` would remain 0; materialize with a guaranteed unique fallback!
+        let inserted = get_or_default_oslogin_profile(db, uid)?;
+        if inserted.updated_at == 0 {
+            let fallback = fallback_oslogin_username(&prof.posix_username, uid);
+            db.run(
+                "INSERT OR IGNORE INTO os_login_profiles(uid, posix_uid, posix_gid, posix_username, home_dir, shell, updated_at) \
+                 VALUES(?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    int(prof.uid),
+                    int(prof.posix_uid),
+                    int(prof.posix_gid),
+                    text(&fallback),
+                    text(&prof.home_dir),
+                    text(&prof.shell),
+                    int(now),
+                ],
+            );
+            return get_or_default_oslogin_profile(db, uid);
+        }
+        return Some(inserted);
     }
     Some(prof)
+}
+
+/// M6: Validate and apply an OS Login profile update, rejecting reserved names (`root`, `admin`,
+/// `nobody`, `sa-*`, etc.) and squatting of existing unmaterialized cloud `users.name`.
+pub(crate) fn update_oslogin_profile_db(
+    db: &mut Db,
+    target_uid: u32,
+    body: &UpdateOsLoginReq,
+) -> std::result::Result<OsLoginProfileRecord, Reply> {
+    if let Some(ref u) = body.posix_username
+        && !valid_oslogin_posix_username(u)
+    {
+        return Err(Reply::error(
+            "Invalid or reserved posix_username (must match [a-z][a-z0-9._-]{0,31} and not use reserved/sa-* names)",
+            400,
+        ));
+    }
+    if let Some(ref h) = body.home_dir
+        && !valid_posix_path(h)
+    {
+        return Err(Reply::error("Invalid home_dir path", 400));
+    }
+    if let Some(ref sh) = body.shell
+        && !valid_posix_path(sh)
+    {
+        return Err(Reply::error("Invalid shell path", 400));
+    }
+    let Some(mut prof) = ensure_oslogin_profile(db, target_uid) else {
+        return Err(Reply::error("OS Login profile unavailable", 404));
+    };
+    if let Some(ref new_name) = body.posix_username {
+        #[derive(Deserialize)]
+        struct OwnerUid {
+            #[serde(rename = "uid")]
+            _uid: u32,
+        }
+        let clash_profile = db
+            .rows::<OwnerUid>(
+                "SELECT uid FROM os_login_profiles WHERE posix_username = ? AND uid != ?",
+                vec![text(new_name), int(target_uid)],
+            )
+            .pop();
+        if clash_profile.is_some() {
+            return Err(Reply::error("POSIX username already taken", 409));
+        }
+        if db.user(new_name).is_some_and(|u| u.id != target_uid) {
+            return Err(Reply::error("POSIX username already taken", 409));
+        }
+        prof.posix_username = new_name.clone();
+    }
+    if let Some(ref new_home) = body.home_dir {
+        prof.home_dir = new_home.clone();
+    }
+    if let Some(ref new_shell) = body.shell {
+        prof.shell = new_shell.clone();
+    }
+    let now = auth::now();
+    prof.updated_at = now;
+    db.run(
+        "UPDATE os_login_profiles SET posix_username = ?, home_dir = ?, shell = ?, updated_at = ? WHERE uid = ?",
+        vec![
+            text(&prof.posix_username),
+            text(&prof.home_dir),
+            text(&prof.shell),
+            int(now),
+            int(target_uid),
+        ],
+    );
+    Ok(prof)
+}
+
+/// H6: Validate and persist sysroot POSIX config (`fs_group` strictly in `1000..65534` or `0`),
+/// bumping policy epoch, revoking stale org credentials, and recording an audit event.
+pub(crate) fn update_sysroot_posix_db(
+    db: &mut Db,
+    org_id: &str,
+    sr_id: &str,
+    caller: &ApiCaller,
+    body: &UpdateSysrootPosixReq,
+) -> std::result::Result<(SysrootPosixConfig, u64, usize), Reply> {
+    if let Some(fg) = body.fs_group
+        && fg != 0
+        && !valid_fs_group(fg)
+    {
+        return Err(Reply::error(
+            "fs_group must be in 1000..65534 (or 0 to clear)",
+            400,
+        ));
+    }
+    let mut cfg = get_sysroot_posix_config(db, sr_id);
+    if let Some(rs) = body.root_squash {
+        cfg.root_squash = rs;
+    }
+    if let Some(fg) = body.fs_group {
+        cfg.fs_group = if fg == 0 { None } else { Some(fg) };
+    }
+    db.run(
+        "INSERT INTO sysroot_posix_config(sysroot_id, root_squash, fs_group) VALUES(?, ?, ?) \
+         ON CONFLICT(sysroot_id) DO UPDATE SET root_squash = excluded.root_squash, fs_group = excluded.fs_group",
+        vec![
+            text(sr_id),
+            int(u8::from(cfg.root_squash)),
+            cfg.fs_group.map(int).unwrap_or(SqlStorageValue::Null),
+        ],
+    );
+    let epoch = bump_policy_epoch(db, org_id);
+    let revoked = revoke_stale_org_credentials(db, org_id, epoch, None);
+    let actor = caller
+        .sa_principal
+        .clone()
+        .unwrap_or_else(|| format!("user:{}", caller.username));
+    crate::identity::record_audit(
+        db,
+        org_id,
+        caller.uid,
+        &actor,
+        "sysroot.posix.update",
+        sr_id,
+        "allow",
+        &format!(
+            "root_squash={} fs_group={:?} revoked={revoked}",
+            cfg.root_squash, cfg.fs_group
+        ),
+    );
+    Ok((cfg, epoch, revoked))
 }
 
 #[derive(Deserialize)]
@@ -864,7 +1261,7 @@ pub fn get_sysroot_posix_config(db: &Db, sysroot_id: &str) -> SysrootPosixConfig
         Some(r) => SysrootPosixConfig {
             sysroot_id: sysroot_id.to_owned(),
             root_squash: r.root_squash != 0,
-            fs_group: r.fs_group,
+            fs_group: r.fs_group.filter(|&g| valid_fs_group(g)),
         },
         None => SysrootPosixConfig {
             sysroot_id: sysroot_id.to_owned(),
@@ -1236,8 +1633,15 @@ pub async fn handle_org_route(
         }),
 
         (Method::Post, ["iam", "roles"]) => {
-            let Ok(body) = req.json::<CreateCustomRoleReq>().await else {
-                return Ok(Some(Reply::error("Invalid custom role request", 400)));
+            let body = match crate::identity::read_bounded_json::<CreateCustomRoleReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid custom role request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if !valid_slug(&body.slug) {
                 return Ok(Some(Reply::error("Invalid custom role slug", 400)));
@@ -1335,8 +1739,15 @@ pub async fn handle_org_route(
             if !valid_slug(&role_slug) {
                 return Ok(Some(Reply::error("Invalid custom role slug", 400)));
             }
-            let Ok(body) = req.json::<UpdateCustomRoleReq>().await else {
-                return Ok(Some(Reply::error("Invalid update custom role request", 400)));
+            let body = match crate::identity::read_bounded_json::<UpdateCustomRoleReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid update custom role request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             let permissions = match validate_permissions_list(&body.permissions) {
                 Ok(v) => v,
@@ -1382,22 +1793,19 @@ pub async fn handle_org_route(
                 ) {
                     return ((r, None), false);
                 }
-                if permissions.iter().any(|p| p == "org.owners.manage")
-                    && let Err(r) = require_iam(
-                        db,
-                        &org.id,
-                        &org.slug,
-                        &org.id,
-                        &caller,
-                        "org.owners.manage",
-                        true,
-                    )
-                {
-                    return ((r, None), false);
-                }
                 let Some(mut existing) = get_custom_role_by_slug(db, &org.id, &role_slug) else {
                     return ((Reply::error("Custom role not found", 404), None), false);
                 };
+                if let Err(r) = validate_custom_role_owner_guard_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &existing.permissions,
+                    Some(&permissions),
+                ) {
+                    return ((r, None), false);
+                }
                 let bound_principals: Vec<String> = list_explicit_bindings(db, &org.id)
                     .into_iter()
                     .filter(|b| b.role == existing.id)
@@ -1482,6 +1890,16 @@ pub async fn handle_org_route(
                 let Some(existing) = get_custom_role_by_slug(db, &org.id, &role_slug) else {
                     return ((Reply::error("Custom role not found", 404), None), false);
                 };
+                if let Err(r) = validate_custom_role_owner_guard_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &existing.permissions,
+                    None,
+                ) {
+                    return ((r, None), false);
+                }
                 let bound_principals: Vec<String> = list_explicit_bindings(db, &org.id)
                     .into_iter()
                     .filter(|b| b.role == existing.id)
@@ -1556,8 +1974,15 @@ pub async fn handle_org_route(
         }),
 
         (Method::Post, ["tags", "keys"]) => {
-            let Ok(body) = req.json::<CreateTagKeyReq>().await else {
-                return Ok(Some(Reply::error("Invalid tag key request", 400)));
+            let body = match crate::identity::read_bounded_json::<CreateTagKeyReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid tag key request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if !valid_tag_short_name(&body.short_name) {
                 return Ok(Some(Reply::error("Invalid tag key short_name", 400)));
@@ -1676,8 +2101,15 @@ pub async fn handle_org_route(
 
         (Method::Post, ["tags", "keys", key_name, "values"]) => {
             let key_name = (*key_name).to_owned();
-            let Ok(body) = req.json::<CreateTagValueReq>().await else {
-                return Ok(Some(Reply::error("Invalid tag value request", 400)));
+            let body = match crate::identity::read_bounded_json::<CreateTagValueReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid tag value request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if !valid_tag_short_name(&body.short_name) {
                 return Ok(Some(Reply::error("Invalid tag value short_name", 400)));
@@ -1861,8 +2293,15 @@ pub async fn handle_org_route(
         }
 
         (Method::Post, ["tags", "bindings"]) => {
-            let Ok(body) = req.json::<BindTagReq>().await else {
-                return Ok(Some(Reply::error("Invalid tag binding request", 400)));
+            let body = match crate::identity::read_bounded_json::<BindTagReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid tag binding request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
@@ -1957,14 +2396,15 @@ pub async fn handle_org_route(
             let q_key = query_param(&url, "key");
             let (resource_id, key_name) = match (q_res, q_key) {
                 (Some(r), Some(k)) => (r, k),
-                _ => match req.json::<UnbindTagReq>().await {
+                _ => match crate::identity::read_bounded_json::<UnbindTagReq>(
+                    req,
+                    crate::identity::MAX_AUTH_BODY_BYTES,
+                    "Provide resource and key via query string or JSON body",
+                )
+                .await?
+                {
                     Ok(b) => (b.resource_id, b.key),
-                    Err(_) => {
-                        return Ok(Some(Reply::error(
-                            "Provide resource and key via query string or JSON body",
-                            400,
-                        )));
-                    }
+                    Err(r) => return Ok(Some(r)),
                 },
             };
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
@@ -2079,8 +2519,15 @@ pub async fn handle_org_route(
         }
 
         (Method::Post, ["iam", "bindings"]) => {
-            let Ok(body) = req.json::<CreateIamBindingReq>().await else {
-                return Ok(Some(Reply::error("Invalid IAM binding request", 400)));
+            let body = match crate::identity::read_bounded_json::<CreateIamBindingReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid IAM binding request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             let condition = match validate_condition(&body.condition) {
                 Ok(c) => c,
@@ -2370,8 +2817,15 @@ pub async fn handle_org_route(
         }
 
         (Method::Post, ["iam", "deny"]) => {
-            let Ok(body) = req.json::<CreateIamDenyPolicyReq>().await else {
-                return Ok(Some(Reply::error("Invalid IAM deny policy request", 400)));
+            let body = match crate::identity::read_bounded_json::<CreateIamDenyPolicyReq>(
+                req,
+                MAX_JWKS_BYTES,
+                "Invalid IAM deny policy request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if body.rules.is_empty() || body.rules.len() > MAX_DENY_RULES_PER_POLICY {
                 return Ok(Some(Reply::error(
@@ -2472,6 +2926,16 @@ pub async fn handle_org_route(
                         denied_permissions: perms,
                         condition: cond,
                     });
+                }
+                if let Err(r) = validate_deny_policy_create_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &body.resource_id,
+                    &clean_rules,
+                ) {
+                    return err_ret(r);
                 }
 
                 let denied_specs: Vec<String> = clean_rules
@@ -2579,6 +3043,15 @@ pub async fn handle_org_route(
                 ) {
                     return r;
                 }
+                if let Err(r) = validate_deny_policy_delete_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &caller,
+                    &existing,
+                ) {
+                    return r;
+                }
                 db.run(
                     "DELETE FROM iam_deny_policies WHERE id = ? AND org_id = ?",
                     vec![text(&policy_id), text(&org.id)],
@@ -2609,8 +3082,15 @@ pub async fn handle_org_route(
         // IAM Explain / Test: POST /iam/test
         // -------------------------------------------------------------------
         (Method::Post, ["iam", "test"]) => {
-            let Ok(body) = req.json::<TestIamReq>().await else {
-                return Ok(Some(Reply::error("Invalid IAM test request", 400)));
+            let body = match crate::identity::read_bounded_json::<TestIamReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid IAM test request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if !valid_permission(&body.permission) {
                 return Ok(Some(Reply::error("Unknown IAM permission", 400)));
@@ -2654,8 +3134,8 @@ pub async fn handle_org_route(
                     let Some(canon) = canon else {
                         return Reply::error("Invalid principal to test", 400);
                     };
-                    if canon != self_p {
-                        if let Err(r) = require_iam(
+                    if canon != self_p
+                        && let Err(r) = require_iam(
                             db,
                             &org.id,
                             &org.slug,
@@ -2663,9 +3143,9 @@ pub async fn handle_org_route(
                             &caller,
                             "iam.policies.test",
                             false,
-                        ) {
-                            return r;
-                        }
+                        )
+                    {
+                        return r;
                     }
                     if let Some(uname) = canon.strip_prefix("user:") {
                         if let Some(u) = db.user(uname) {
@@ -2773,13 +3253,23 @@ pub async fn handle_org_route(
 
         (Method::Put, ["oslogin", "profile"]) => {
             let target_user = query_param(&url, "username");
-            let Ok(body) = req.json::<UpdateOsLoginReq>().await else {
-                return Ok(Some(Reply::error("Invalid OS Login update request", 400)));
+            let body = match crate::identity::read_bounded_json::<UpdateOsLoginReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid OS Login update request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if let Some(ref u) = body.posix_username
-                && !valid_username_seg(u)
+                && !valid_oslogin_posix_username(u)
             {
-                return Ok(Some(Reply::error("Invalid posix_username", 400)));
+                return Ok(Some(Reply::error(
+                    "Invalid or reserved posix_username (must match [a-z][a-z0-9._-]{0,31} and not use reserved/sa-* names)",
+                    400,
+                )));
             }
             if let Some(ref h) = body.home_dir
                 && !valid_posix_path(h)
@@ -2839,45 +3329,10 @@ pub async fn handle_org_route(
                         403,
                     );
                 }
-                let Some(mut prof) = ensure_oslogin_profile(db, target_uid) else {
-                    return Reply::error("OS Login profile unavailable", 404);
-                };
-                if let Some(new_name) = body.posix_username {
-                    #[derive(Deserialize)]
-                    struct OwnerUid {
-                        #[serde(rename = "uid")]
-                        _uid: u32,
-                    }
-                    let clash = db
-                        .rows::<OwnerUid>(
-                            "SELECT uid FROM os_login_profiles WHERE posix_username = ? AND uid != ?",
-                            vec![text(&new_name), int(target_uid)],
-                        )
-                        .pop();
-                    if clash.is_some() {
-                        return Reply::error("POSIX username already taken", 409);
-                    }
-                    prof.posix_username = new_name;
+                match update_oslogin_profile_db(db, target_uid, &body) {
+                    Ok(prof) => Reply::ok(json!({ "profile": prof })),
+                    Err(r) => r,
                 }
-                if let Some(new_home) = body.home_dir {
-                    prof.home_dir = new_home;
-                }
-                if let Some(new_shell) = body.shell {
-                    prof.shell = new_shell;
-                }
-                let now = auth::now();
-                prof.updated_at = now;
-                db.run(
-                    "UPDATE os_login_profiles SET posix_username = ?, home_dir = ?, shell = ?, updated_at = ? WHERE uid = ?",
-                    vec![
-                        text(&prof.posix_username),
-                        text(&prof.home_dir),
-                        text(&prof.shell),
-                        int(now),
-                        int(target_uid),
-                    ],
-                );
-                Reply::ok(json!({ "profile": prof }))
             })
         }
 
@@ -2949,15 +3404,22 @@ pub async fn handle_org_route(
         (Method::Put, ["namespaces", ns_slug, "sysroots", sr_slug, "posix"]) => {
             let ns_slug = (*ns_slug).to_owned();
             let sr_slug = (*sr_slug).to_owned();
-            let Ok(body) = req.json::<UpdateSysrootPosixReq>().await else {
-                return Ok(Some(Reply::error("Invalid sysroot POSIX config request", 400)));
+            let body = match crate::identity::read_bounded_json::<UpdateSysrootPosixReq>(
+                req,
+                crate::identity::MAX_AUTH_BODY_BYTES,
+                "Invalid sysroot POSIX config request",
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
             };
             if let Some(fg) = body.fs_group
                 && fg != 0
-                && fg < 1000
+                && !valid_fs_group(fg)
             {
                 return Ok(Some(Reply::error(
-                    "fs_group must be >= 1000 (or 0 to clear)",
+                    "fs_group must be in 1000..65534 (or 0 to clear)",
                     400,
                 )));
             }
@@ -3003,24 +3465,14 @@ pub async fn handle_org_route(
                 {
                     return r;
                 }
-                let mut cfg = get_sysroot_posix_config(db, &sr.id);
-                if let Some(rs) = body.root_squash {
-                    cfg.root_squash = rs;
+                match update_sysroot_posix_db(db, &org.id, &sr.id, &caller, &body) {
+                    Ok((cfg, epoch, revoked)) => Reply::ok(json!({
+                        "posix": cfg,
+                        "policy_epoch": epoch,
+                        "revoked_credentials": revoked,
+                    })),
+                    Err(r) => r,
                 }
-                if let Some(fg) = body.fs_group {
-                    cfg.fs_group = if fg == 0 { None } else { Some(fg) };
-                }
-                db.run(
-                    "INSERT INTO sysroot_posix_config(sysroot_id, root_squash, fs_group) VALUES(?, ?, ?) \
-                     ON CONFLICT(sysroot_id) DO UPDATE SET root_squash = excluded.root_squash, fs_group = excluded.fs_group",
-                    vec![
-                        text(&sr.id),
-                        int(u8::from(cfg.root_squash)),
-                        cfg.fs_group.map(int).unwrap_or(SqlStorageValue::Null),
-                    ],
-                );
-                let epoch = bump_policy_epoch(db, &org.id);
-                Reply::ok(json!({ "posix": cfg, "policy_epoch": epoch }))
             })
         }
 
@@ -3371,5 +3823,387 @@ mod profile_tests {
             require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:root", &standalone, "sysroot.roots.posix_root", true)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn h5_non_owner_admin_blocked_from_owner_sa_group_role_and_owner_lockout_deny() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 5101, "owner_u");
+        crate::test_sql::user(&mut db, 5102, "admin_u");
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:h5sec', 'h5sec', 'H5 Sec', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:h5sec', 5101, 'owner', ?), ('org:h5sec', 5102, 'admin', ?)",
+            vec![int(now), int(now)],
+        );
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) VALUES('grp:h5sec:owner-grp', 'org:h5sec', 'owner-grp', 'Owner Grp', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT INTO service_accounts(id, org_id, slug, display_name, description, posix_uid, disabled, created_by, created_at) \
+             VALUES('sa:h5sec:owner-sa', 'org:h5sec', 'owner-sa', 'Owner SA', '', 200501, 0, 5101, ?)",
+            vec![int(now)],
+        );
+        // Bind `roles/owner` to both `serviceAccount:h5sec:owner-sa` and `group:h5sec:owner-grp`.
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at) \
+             VALUES('b-sa', 'org:h5sec', 'org:h5sec', 'roles/owner', 'serviceAccount:h5sec:owner-sa', NULL, 5101, ?), \
+                   ('b-grp', 'org:h5sec', 'org:h5sec', 'roles/owner', 'group:h5sec:owner-grp', NULL, 5101, ?)",
+            vec![int(now), int(now)],
+        );
+
+        let owner = ApiCaller {
+            uid: 5101,
+            username: "owner_u".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        let admin = ApiCaller {
+            uid: 5102,
+            username: "admin_u".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+
+        // 1. Non-Owner Admin MUST be blocked from modifying Owner-bound SAs and Groups!
+        assert_eq!(
+            require_owners_manage_for_principal(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &admin,
+                "serviceAccount:h5sec:owner-sa",
+                true,
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            require_owners_manage_for_principal(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &admin,
+                "group:h5sec:owner-grp",
+                true,
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert!(
+            require_owners_manage_for_principal(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &owner,
+                "serviceAccount:h5sec:owner-sa",
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            require_owners_manage_for_principal(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &owner,
+                "group:h5sec:owner-grp",
+                true,
+            )
+            .is_ok()
+        );
+
+        // 2. Custom role owner-guard blocks non-Owner Admin from stripping/deleting `org.owners.manage`!
+        let existing_owner_perms = vec!["org.get".to_owned(), "org.owners.manage".to_owned()];
+        let stripped_perms = vec!["org.get".to_owned()];
+        assert_eq!(
+            validate_custom_role_owner_guard_db(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &admin,
+                &existing_owner_perms,
+                Some(&stripped_perms),
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            validate_custom_role_owner_guard_db(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &admin,
+                &existing_owner_perms,
+                None,
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert!(
+            validate_custom_role_owner_guard_db(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &owner,
+                &existing_owner_perms,
+                Some(&stripped_perms),
+            )
+            .is_ok()
+        );
+
+        // 3. Explicit Deny blocks non-Owner Admin from denying `org.owners.manage`/`iam.deny.set`/`*`,
+        //    and blocks even an Owner from creating an org-wide deny locking out ALL active Owners!
+        let wildcard_lockout = vec![IamDenyRule {
+            denied_principals: vec!["allOrgMembers".into()],
+            exception_principals: vec!["user:admin_u".into()],
+            denied_permissions: vec!["*".into()],
+            condition: None,
+        }];
+        assert_eq!(
+            validate_deny_policy_create_db(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &admin,
+                "org:h5sec",
+                &wildcard_lockout,
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            validate_deny_policy_create_db(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &owner,
+                "org:h5sec",
+                &wildcard_lockout,
+            )
+            .unwrap_err()
+            .status,
+            409,
+            "org-wide deny without an active Owner exception must fail 409"
+        );
+        let safe_with_owner_ex = vec![IamDenyRule {
+            denied_principals: vec!["allOrgMembers".into()],
+            exception_principals: vec!["user:owner_u".into()],
+            denied_permissions: vec!["*".into()],
+            condition: None,
+        }];
+        assert!(
+            validate_deny_policy_create_db(
+                &db,
+                "org:h5sec",
+                "h5sec",
+                &owner,
+                "org:h5sec",
+                &safe_with_owner_ex,
+            )
+            .is_ok()
+        );
+        let owner_deny_rec = IamDenyPolicyRecord {
+            id: "dp-1".into(),
+            org_id: "org:h5sec".into(),
+            resource_id: "org:h5sec".into(),
+            display_name: "Owner deny".into(),
+            rules: safe_with_owner_ex,
+            created_by: 5101,
+            created_at: now,
+        };
+        assert_eq!(
+            validate_deny_policy_delete_db(&db, "org:h5sec", "h5sec", &admin, &owner_deny_rec)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(
+            validate_deny_policy_delete_db(&db, "org:h5sec", "h5sec", &owner, &owner_deny_rec)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn h6_sysroot_posix_rejects_reserved_fs_group_and_accepts_valid_range() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 5201, "posix_owner");
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:h6', 'h6', 'H6', ?)",
+            vec![int(now)],
+        );
+        let owner = ApiCaller {
+            uid: 5201,
+            username: "posix_owner".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        for bad_gid in [1, 999, 65_534, 65_535, 100_000, 150_000, 200_000, u32::MAX] {
+            let err = update_sysroot_posix_db(
+                &mut db,
+                "org:h6",
+                "sr:h6:default:app",
+                &owner,
+                &UpdateSysrootPosixReq {
+                    root_squash: None,
+                    fs_group: Some(bad_gid),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.status, 400, "reserved fs_group {bad_gid} must be rejected 400");
+        }
+
+        let (cfg, _epoch, _rev) = update_sysroot_posix_db(
+            &mut db,
+            "org:h6",
+            "sr:h6:default:app",
+            &owner,
+            &UpdateSysrootPosixReq {
+                root_squash: Some(true),
+                fs_group: Some(4500),
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.fs_group, Some(4500));
+        assert_eq!(get_sysroot_posix_config(&db, "sr:h6:default:app").fs_group, Some(4500));
+
+        // Legacy/corrupt out-of-range DB row is defensively filtered to None.
+        db.run(
+            "UPDATE sysroot_posix_config SET fs_group = 150001 WHERE sysroot_id = 'sr:h6:default:app'",
+            vec![],
+        );
+        assert_eq!(get_sysroot_posix_config(&db, "sr:h6:default:app").fs_group, None);
+
+        // Clearing with `0` succeeds.
+        let (cleared, _, _) = update_sysroot_posix_db(
+            &mut db,
+            "org:h6",
+            "sr:h6:default:app",
+            &owner,
+            &UpdateSysrootPosixReq {
+                root_squash: None,
+                fs_group: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.fs_group, None);
+    }
+
+    #[test]
+    fn m5_corrupt_binding_condition_and_corrupt_deny_rules_fail_closed() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 5301, "alice_m5");
+        crate::test_sql::user(&mut db, 5302, "bob_m5");
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:m5', 'm5', 'M5', ?)",
+            vec![int(now)],
+        );
+        // 1. Corrupt `condition_json` on an Allow binding MUST fail closed (NOT unconditional Allow!).
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at) \
+             VALUES('b-corrupt', 'org:m5', 'org:m5', 'roles/owner', 'user:alice_m5', '{not-valid-json', 0, ?)",
+            vec![int(now)],
+        );
+        let alice_res = check_permission(&db, "org:m5", "m5", "org:m5", Some("org"), None, 5301, "org.get");
+        assert!(
+            !alice_res.allowed,
+            "corrupt binding condition_json must fail closed: {alice_res:?}"
+        );
+
+        // 2. Corrupt `rules_json` on an Explicit Deny policy MUST fail closed as `IamEffect::Deny`
+        //    (NOT silently dropped into an empty deny policy!).
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:m5', 5302, 'owner', ?)",
+            vec![int(now)],
+        );
+        assert!(
+            check_permission(&db, "org:m5", "m5", "org:m5", Some("org"), None, 5302, "org.get").allowed
+        );
+        db.run(
+            "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+             VALUES('dp-corrupt', 'org:m5', 'org:m5', 'Corrupt Deny', '{not-valid-json', 0, ?)",
+            vec![int(now)],
+        );
+        let bob_res = check_permission(&db, "org:m5", "m5", "org:m5", Some("org"), None, 5302, "org.get");
+        assert!(!bob_res.allowed, "corrupt deny rules_json must fail closed: {bob_res:?}");
+        assert_eq!(bob_res.effect, os_cloud_iam::iam::IamEffect::Deny);
+    }
+
+    #[test]
+    fn m6_oslogin_profile_blocks_reserved_names_and_unmaterialized_user_squatting() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 5401, "alice_m6");
+        crate::test_sql::user(&mut db, 5402, "bob_m6");
+        crate::test_sql::user(&mut db, 5403, "carol_m6");
+
+        // 1. Reserved POSIX names & `sa-*` / `systemd-*` prefixes rejected 400.
+        for reserved in ["root", "admin", "nobody", "wheel", "sa-ops", "systemd-network"] {
+            let err = update_oslogin_profile_db(
+                &mut db,
+                5401,
+                &UpdateOsLoginReq {
+                    posix_username: Some(reserved.into()),
+                    home_dir: None,
+                    shell: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.status, 400, "reserved posix_username '{reserved}' must fail 400");
+        }
+
+        // 2. Squatting an existing unmaterialized cloud user (`bob_m6`) rejected 409!
+        let squat_err = update_oslogin_profile_db(
+            &mut db,
+            5401,
+            &UpdateOsLoginReq {
+                posix_username: Some("bob_m6".into()),
+                home_dir: None,
+                shell: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(squat_err.status, 409, "squatting existing users.name must fail 409");
+
+        // 3. Valid non-reserved username succeeds.
+        let ok = update_oslogin_profile_db(
+            &mut db,
+            5401,
+            &UpdateOsLoginReq {
+                posix_username: Some("alice.dev".into()),
+                home_dir: None,
+                shell: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.posix_username, "alice.dev");
+
+        // 4. Legacy `os_login_profiles` collision fallback: even if another row already took
+        //    `"carol_m6"`, `ensure_oslogin_profile` materializes with unique fallback instead of
+        //    silently leaving 0 rows!
+        db.run(
+            "INSERT INTO os_login_profiles(uid, posix_uid, posix_gid, posix_username, home_dir, shell, updated_at) \
+             VALUES(5499, 105499, 105499, 'carol_m6', '/home/legacy', '/bin/osh', 1)",
+            vec![],
+        );
+        let carol_prof = ensure_oslogin_profile(&mut db, 5403).unwrap();
+        assert!(carol_prof.updated_at > 0, "carol_m6 profile must be materialized");
+        assert_eq!(carol_prof.posix_username, "carol_m6-5403");
     }
 }

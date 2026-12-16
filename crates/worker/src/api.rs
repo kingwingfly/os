@@ -4300,7 +4300,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     for (h, resolved_tenant) in req
         .volume_handoffs
         .iter()
-        .zip(resolved_handoff_tenants.into_iter())
+        .zip(resolved_handoff_tenants)
     {
         if !crate::tenancy::user_can_write_tenant_volume(db, who.id, &resolved_tenant, &h.volume_id)
         {
@@ -4388,7 +4388,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     for (d, resolved_tenant) in req
         .staged_handoff_digests
         .iter()
-        .zip(resolved_staged_tenants.into_iter())
+        .zip(resolved_staged_tenants)
     {
         if !crate::tenancy::user_can_write_tenant_volume(db, who.id, &resolved_tenant, &d.volume_id)
         {

@@ -544,9 +544,7 @@ pub fn find_live_by_stream(db: &Db, stream_id: &str) -> Option<Device> {
     }
     let dev_path = stream_id.split_once('#').map_or(stream_id, |(d, _)| d);
     let device = db.device(dev_path)?;
-    if device.media.is_none() {
-        return None;
-    }
+    device.media.as_ref()?;
     let meta = sframe_meta(&device)?;
     if meta.stream_id == stream_id || device.name == stream_id {
         Some(device)

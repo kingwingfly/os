@@ -3,10 +3,10 @@
 //! user private extensions at `/opt/private/<name>`.
 
 use crate::{
-    Access, BoxFuture, Conflict, Cred, DirEntry, Entry, FILE_MAX, FileType, Filesystem, FsId,
-    Handle, LockFamily, LockKind, LockRange, Metadata, NodeId, OpenOptions, OpenRef, RenameFlags,
-    Result, SetAttr, StatFs, Stop, Timespec, Walked, WriteAt, Written, XattrFlags, check_component,
-    profiles,
+    Access, BoxFuture, Conflict, Cred, DIR_PAGE_MAX, DirEntry, DirPage, Entry, FILE_MAX, FileType,
+    Filesystem, FsId, Handle, LockFamily, LockKind, LockRange, Metadata, NodeId, OpenOptions,
+    OpenRef, RenameFlags, Result, SetAttr, StatFs, Stop, Timespec, Walked, WriteAt, Written,
+    XattrFlags, check_component, profiles,
 };
 use abi::Errno;
 use abi::contract::FsCapabilities;
@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 const ROOT_INO: u64 = 1;
@@ -319,6 +320,59 @@ struct Waiter {
     waker: Waker,
 }
 
+/// Bounded LRU cache of verified immutable Release v3 chunks inside [`ImageFs`].
+/// Eliminates 8x-256x blob fetch + SHA-384 re-verification on sequential small `/usr` reads
+/// (e.g. `execve` header sniff + binary load, 4 KiB WASI stdio read loops).
+const VERIFIED_CHUNK_CACHE_MAX_CHUNKS: usize = 32;
+const VERIFIED_CHUNK_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+type VerifiedChunkKey = (u64, usize);
+type VerifiedChunkEntry = (VerifiedChunkKey, Rc<[u8]>);
+
+#[derive(Default)]
+struct VerifiedChunkCache {
+    /// MRU-ordered entries (most recently used at back): `((ino, chunk_idx), Rc<[u8]>)`.
+    entries: Vec<VerifiedChunkEntry>,
+    bytes: usize,
+}
+
+impl VerifiedChunkCache {
+    fn contains(&self, key: (u64, usize)) -> bool {
+        self.entries.iter().any(|(k, _)| *k == key)
+    }
+
+    fn get(&mut self, key: (u64, usize)) -> Option<Rc<[u8]>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(pos);
+        let rc = Rc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(rc)
+    }
+
+    fn insert(&mut self, key: (u64, usize), data: Rc<[u8]>) {
+        let len = data.len();
+        if len == 0 || len > VERIFIED_CHUNK_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let removed = self.entries.remove(pos);
+            self.bytes = self.bytes.saturating_sub(removed.1.len());
+        }
+        while self.entries.len() >= VERIFIED_CHUNK_CACHE_MAX_CHUNKS
+            || self.bytes.saturating_add(len) > VERIFIED_CHUNK_CACHE_MAX_BYTES
+        {
+            if let Some((_, evicted)) = self.entries.first() {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+                self.entries.remove(0);
+            } else {
+                break;
+            }
+        }
+        self.bytes += len;
+        self.entries.push((key, data));
+    }
+}
+
 #[derive(Default)]
 struct RuntimeState {
     next_open: u64,
@@ -326,6 +380,7 @@ struct RuntimeState {
     locks: HashMap<u64, Vec<Lock>>,
     waiters: HashMap<u64, Waiter>,
     next_waiter: u64,
+    chunk_cache: VerifiedChunkCache,
 }
 
 pub struct ImageFs<B> {
@@ -962,6 +1017,7 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/share/gui/editor",
                 "/usr/share/gui/preview",
                 "/usr/share/gui/present",
+                "/usr/share/gui/sysmon",
             ] {
                 entries.push(ImageEntry {
                     path: path.into(),
@@ -985,6 +1041,7 @@ impl<B: BlobStore> ImageFs<B> {
                 "/usr/bin/editor",
                 "/usr/bin/preview",
                 "/usr/bin/present-app",
+                "/usr/bin/sysmon",
                 os_gui_proto::SAMPLE_BUNDLE,
                 os_gui_proto::TERMINAL_BUNDLE,
                 os_gui_proto::FILES_BUNDLE,
@@ -993,6 +1050,7 @@ impl<B: BlobStore> ImageFs<B> {
                 os_gui_proto::EDITOR_BUNDLE,
                 os_gui_proto::PREVIEW_BUNDLE,
                 os_gui_proto::PRESENT_BUNDLE,
+                os_gui_proto::SYSMON_BUNDLE,
                 "/usr/share/desktop/associations.json",
                 "/usr/share/os/config.json",
             ] {
@@ -1426,6 +1484,55 @@ impl<B: BlobStore> Filesystem for ImageFs<B> {
         })
     }
 
+    fn read_dir_page<'a>(
+        &'a self,
+        cred: &'a Cred,
+        dir: &'a Handle,
+        cookie: u64,
+        max_entries: usize,
+    ) -> BoxFuture<'a, DirPage> {
+        Box::pin(async move {
+            let node = self.check_handle(dir)?;
+            if !node.meta.directory {
+                return Err(Errno::ENOTDIR);
+            }
+            inode::require(&cred.identity, &node.meta, READ)?;
+            let total = node.children.len();
+            let start = usize::try_from(cookie).unwrap_or(total).min(total);
+            if max_entries == 0 {
+                let next_cookie = (start < total).then_some(start as u64);
+                return Ok(DirPage {
+                    entries: Vec::new(),
+                    next_cookie,
+                });
+            }
+            let limit = max_entries.min(DIR_PAGE_MAX);
+            let entries: Vec<DirEntry> = node
+                .children
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|(name, &child_ino)| {
+                    let child = &self.nodes[&child_ino];
+                    DirEntry {
+                        name: name.clone(),
+                        node: NodeId {
+                            ino: child_ino,
+                            generation: GENERATION,
+                        },
+                        file_type: child.file_type(),
+                    }
+                })
+                .collect();
+            let end = start.saturating_add(entries.len());
+            let next_cookie = (end < total).then_some(end as u64);
+            Ok(DirPage {
+                entries,
+                next_cookie,
+            })
+        })
+    }
+
     fn read_link<'a>(&'a self, _cred: &'a Cred, link: &'a Handle) -> BoxFuture<'a, String> {
         Box::pin(async move {
             let node = self.check_handle(link)?;
@@ -1736,14 +1843,167 @@ impl<B: BlobStore> Filesystem for ImageFs<B> {
                 usize::try_from(node.size - offset).map_or(buf.len(), |r| r.min(buf.len()));
             if node.chunk_manifest.is_none() && self.allow_unverified_assets {
                 self.blobs.read_at(blob_id, offset, &mut buf[..max_len]).await
+            } else if let Some(manifest) = node.chunk_manifest.as_ref() {
+                if max_len == 0 {
+                    return Ok(0);
+                }
+                let cs = u64::from(manifest.chunk_size);
+                if cs == 0
+                    || !manifest.chunk_size.is_power_of_two()
+                    || !(CHUNK_SIZE_MIN..=CHUNK_SIZE_MAX).contains(&manifest.chunk_size)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let end_off = offset
+                    .checked_add(max_len as u64)
+                    .ok_or(Errno::EINVAL)?
+                    .min(manifest.size);
+                if offset >= end_off {
+                    return Ok(0);
+                }
+                let first_chunk = usize::try_from(offset / cs).map_err(|_| Errno::EINVAL)?;
+                let last_chunk = usize::try_from((end_off - 1) / cs).map_err(|_| Errno::EINVAL)?;
+                if last_chunk >= manifest.chunks.len() {
+                    return Err(Errno::EINVAL);
+                }
+                let mut dst = 0usize;
+                let mut idx = first_chunk;
+                while idx <= last_chunk {
+                    let c_start = (idx as u64).checked_mul(cs).ok_or(Errno::EINVAL)?;
+                    let expected_len =
+                        usize::try_from(manifest.size.saturating_sub(c_start).min(cs))
+                            .map_err(|_| Errno::EINVAL)?;
+                    if let Some(hit) = self.state.borrow_mut().chunk_cache.get((ino, idx))
+                        && hit.len() == expected_len
+                    {
+                        let copy_start = offset.saturating_sub(c_start) as usize;
+                        let copy_end = (end_off - c_start).min(expected_len as u64) as usize;
+                        let take = copy_end - copy_start;
+                        buf[dst..dst + take].copy_from_slice(&hit[copy_start..copy_end]);
+                        dst += take;
+                        idx += 1;
+                        continue;
+                    }
+
+                    // Coalesce consecutive cache-missed chunks into a single `read_verified_at`
+                    // call so multi-chunk misses do 1 backend round-trip while populating the LRU.
+                    let run_first = idx;
+                    let mut run_last = idx;
+                    let mut run_bytes = expected_len;
+                    {
+                        let state = self.state.borrow();
+                        while run_last < last_chunk {
+                            let next_idx = run_last + 1;
+                            if state.chunk_cache.contains((ino, next_idx)) {
+                                break;
+                            }
+                            let next_start =
+                                (next_idx as u64).checked_mul(cs).ok_or(Errno::EINVAL)?;
+                            let next_len =
+                                usize::try_from(manifest.size.saturating_sub(next_start).min(cs))
+                                    .map_err(|_| Errno::EINVAL)?;
+                            run_bytes = run_bytes.saturating_add(next_len);
+                            run_last = next_idx;
+                        }
+                    }
+
+                    let run_start = (run_first as u64).checked_mul(cs).ok_or(Errno::EINVAL)?;
+                    let run_end_chunk_off = ((run_last as u64)
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(cs))
+                        .ok_or(Errno::EINVAL)?)
+                    .min(manifest.size);
+
+                    if run_bytes <= VERIFIED_CHUNK_CACHE_MAX_BYTES {
+                        let mut run_buf = vec![0u8; run_bytes];
+                        let mut filled = 0usize;
+                        while filled < run_bytes {
+                            let n = match self
+                                .blobs
+                                .read_verified_at(
+                                    blob_id,
+                                    Some(manifest),
+                                    run_start + filled as u64,
+                                    &mut run_buf[filled..],
+                                )
+                                .await
+                            {
+                                Ok(n) => n,
+                                Err(err) => {
+                                    buf[..max_len].fill(0);
+                                    return Err(err);
+                                }
+                            };
+                            if n == 0 {
+                                buf[..max_len].fill(0);
+                                return Err(Errno::EIO);
+                            }
+                            filled = filled.checked_add(n).ok_or(Errno::EIO)?;
+                            if filled > run_bytes {
+                                buf[..max_len].fill(0);
+                                return Err(Errno::EIO);
+                            }
+                        }
+                        let mut pos = 0usize;
+                        let mut state = self.state.borrow_mut();
+                        for c_idx in run_first..=run_last {
+                            let cs_off = (c_idx as u64).checked_mul(cs).ok_or(Errno::EINVAL)?;
+                            let c_len =
+                                usize::try_from(manifest.size.saturating_sub(cs_off).min(cs))
+                                    .map_err(|_| Errno::EINVAL)?;
+                            let slice = &run_buf[pos..pos + c_len];
+                            let rc: Rc<[u8]> = Rc::from(slice);
+                            state.chunk_cache.insert((ino, c_idx), rc);
+                            let copy_start = offset.saturating_sub(cs_off) as usize;
+                            let copy_end = (end_off - cs_off).min(c_len as u64) as usize;
+                            let take = copy_end - copy_start;
+                            buf[dst..dst + take].copy_from_slice(&slice[copy_start..copy_end]);
+                            dst += take;
+                            pos += c_len;
+                        }
+                    } else {
+                        // Oversized multi-chunk miss (> cache cap): stream directly into `buf`
+                        // without thrashing the verified-chunk cache.
+                        let seg_start = offset.max(run_start);
+                        let seg_end = end_off.min(run_end_chunk_off);
+                        let seg_len = usize::try_from(seg_end - seg_start)
+                            .map_err(|_| Errno::EINVAL)?;
+                        let mut filled = 0usize;
+                        while filled < seg_len {
+                            let n = match self
+                                .blobs
+                                .read_verified_at(
+                                    blob_id,
+                                    Some(manifest),
+                                    seg_start + filled as u64,
+                                    &mut buf[dst + filled..dst + seg_len],
+                                )
+                                .await
+                            {
+                                Ok(n) => n,
+                                Err(err) => {
+                                    buf[..max_len].fill(0);
+                                    return Err(err);
+                                }
+                            };
+                            if n == 0 {
+                                buf[..max_len].fill(0);
+                                return Err(Errno::EIO);
+                            }
+                            filled = filled.checked_add(n).ok_or(Errno::EIO)?;
+                            if filled > seg_len {
+                                buf[..max_len].fill(0);
+                                return Err(Errno::EIO);
+                            }
+                        }
+                        dst += seg_len;
+                    }
+                    idx = run_last + 1;
+                }
+                Ok(dst)
             } else {
                 self.blobs
-                    .read_verified_at(
-                        blob_id,
-                        node.chunk_manifest.as_ref(),
-                        offset,
-                        &mut buf[..max_len],
-                    )
+                    .read_verified_at(blob_id, None, offset, &mut buf[..max_len])
                     .await
             }
         })

@@ -93,25 +93,34 @@ fn parse_io_dev(tok: &str) -> Option<(u32, u32)> {
 }
 
 fn format_io_limits(limits: &BTreeMap<String, (Option<u64>, Option<u64>)>) -> Option<String> {
-    let mut entries: Vec<((u32, u32), &str, Option<u64>, Option<u64>)> = limits
+    struct IoLimitEntry<'a> {
+        key: (u32, u32),
+        dev: &'a str,
+        rbps: Option<u64>,
+        wbps: Option<u64>,
+    }
+    let mut entries: Vec<IoLimitEntry<'_>> = limits
         .iter()
         .filter(|(_, (r, w))| r.is_some() || w.is_some())
-        .map(|(dev, &(r, w))| {
-            let key = parse_io_dev(dev).unwrap_or((u32::MAX, u32::MAX));
-            (key, dev.as_str(), r, w)
+        .map(|(dev, &(rbps, wbps))| IoLimitEntry {
+            key: parse_io_dev(dev).unwrap_or((u32::MAX, u32::MAX)),
+            dev: dev.as_str(),
+            rbps,
+            wbps,
         })
         .collect();
     if entries.is_empty() {
         return None;
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    entries.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.dev.cmp(b.dev)));
     let lines: Vec<String> = entries
         .into_iter()
-        .map(|(_, dev, r, w)| {
+        .map(|entry| {
             format!(
-                "{dev} rbps={} wbps={}",
-                r.map_or_else(|| "max".into(), |v| v.to_string()),
-                w.map_or_else(|| "max".into(), |v| v.to_string()),
+                "{} rbps={} wbps={}",
+                entry.dev,
+                entry.rbps.map_or_else(|| "max".into(), |v| v.to_string()),
+                entry.wbps.map_or_else(|| "max".into(), |v| v.to_string()),
             )
         })
         .collect();

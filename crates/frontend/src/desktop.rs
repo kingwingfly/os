@@ -63,6 +63,7 @@ fn static_app_id(id: &str) -> Option<&'static str> {
         "files" => Some("files"),
         "mounts" => Some("mounts"),
         "settings" => Some("settings"),
+        "sysmon" => Some("sysmon"),
         "editor" => Some("editor"),
         "preview" => Some("preview"),
         "present" => Some("present"),

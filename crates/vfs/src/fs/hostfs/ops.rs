@@ -13,7 +13,7 @@ use os_core::acl::Entries;
 use os_core::inode;
 use os_core::permissions::{EXEC, Identity, Node, READ, WRITE, created};
 use os_core::xattr::{self, Space};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const PAGE_BYTES: u64 = 4096;
 const RW_MAX: usize = 0x7fff_f000;
@@ -706,27 +706,235 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         }
     }
 
-    /// Synchronize all direct children of `dir` with the host directory listing.
+    /// Synchronize all direct children of `dir` with the host directory listing in a single
+    /// batched pass, reusing `list_dir`'s `HostEntry` metadata instead of issuing N redundant
+    /// `stat_path` calls and N separate `meta.commit` transactions.
     async fn sync_directory_children(&self, dir: &mut InodeRecord) -> Result<Vec<InodeRecord>> {
         let Backing::Path(dir_path) = dir.backing.clone() else {
             return Err(Errno::ENOENT);
         };
         let host_entries = self.tree.list_dir(&dir_path).await?;
+        let mut host_map: HashMap<String, HostEntry> = HashMap::with_capacity(host_entries.len());
         let mut seen = BTreeSet::new();
-        for (name, _) in &host_entries {
+        for (name, entry) in host_entries {
+            seen.insert(name.clone());
+            host_map.insert(name, entry);
+        }
+        for name in dir.entries.keys() {
             seen.insert(name.clone());
         }
-        let existing_names: Vec<String> = dir.entries.keys().cloned().collect();
-        for name in existing_names {
-            seen.insert(name);
-        }
-        let mut children = Vec::new();
-        for name in seen {
-            if let Some(child) = self.resolve_child(dir, &name).await? {
-                children.push(child);
+
+        let mut children = Vec::with_capacity(seen.len());
+        let mut header: Option<StoreHeader> = None;
+        let mut modified: BTreeMap<u64, InodeRecord> = BTreeMap::new();
+        let mut delete_inodes: Vec<u64> = Vec::new();
+        let mut delete_locks: Vec<u64> = Vec::new();
+        let mut forgotten: Vec<u64> = Vec::new();
+        let mut dir_changed = false;
+
+        match self.kind {
+            HostKind::Opfs => {
+                let mut orphans_cache: Option<BTreeSet<u64>> = None;
+                for name in seen {
+                    let child_path = join_rel(&dir_path, &name);
+                    let host_opt = host_map.get(&name);
+                    let recorded_ino = dir.entries.get(&name).copied();
+                    let mut kept = false;
+
+                    if let Some(ino) = recorded_ino
+                        && let Some(child) = self.meta.get_inode(ino).await?
+                        && !child.stale
+                    {
+                        match &child.backing {
+                            Backing::MetaOnly | Backing::Orphan(_) => {
+                                children.push(child);
+                                kept = true;
+                            }
+                            Backing::Path(bp) if bp != &child_path => {
+                                children.push(child);
+                                kept = true;
+                            }
+                            Backing::Path(bp) => {
+                                if host_opt.is_some() {
+                                    children.push(child);
+                                    kept = true;
+                                } else {
+                                    let restored = if child.nlink > 0 {
+                                        let orphans = match orphans_cache.as_ref() {
+                                            Some(set) => set,
+                                            None => {
+                                                let list = self.tree.list_orphans().await?;
+                                                let set: BTreeSet<u64> = list.into_iter().collect();
+                                                orphans_cache.insert(set)
+                                            }
+                                        };
+                                        if orphans.contains(&ino) {
+                                            self.tree.restore_orphan(ino, bp).await?;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if restored {
+                                        children.push(child);
+                                        kept = true;
+                                    } else {
+                                        dir.entries.remove(&name);
+                                        if child.meta.directory {
+                                            dir.nlink = dir.nlink.saturating_sub(1);
+                                        }
+                                        dir_changed = true;
+                                        delete_inodes.push(ino);
+                                        delete_locks.push(ino);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !kept && let Some(host) = host_opt {
+                        let hdr = match header.as_mut() {
+                            Some(h) => h,
+                            None => header.insert(self.load_header().await?),
+                        };
+                        let ino = Self::alloc_ino(hdr)?;
+                        let child = Self::default_inode_from_host(
+                            &self.grant.owner,
+                            ino,
+                            dir.ino,
+                            &name,
+                            child_path,
+                            host,
+                        );
+                        dir.entries.insert(name, ino);
+                        if child.meta.directory {
+                            dir.nlink += 1;
+                        }
+                        dir_changed = true;
+                        modified.insert(child.ino, child.clone());
+                        children.push(child);
+                    }
+                }
+            }
+            HostKind::Directory => {
+                for name in seen {
+                    let child_path = join_rel(&dir_path, &name);
+                    let host_opt = host_map.get(&name);
+                    let recorded_ino = dir.entries.get(&name).copied();
+
+                    let Some(host) = host_opt else {
+                        if let Some(old_ino) = recorded_ino {
+                            dir.entries.remove(&name);
+                            dir_changed = true;
+                            if let Some(mut old) = self.meta.get_inode(old_ino).await? {
+                                if old.meta.directory {
+                                    dir.nlink = dir.nlink.saturating_sub(1);
+                                }
+                                old.stale = true;
+                                old.nlink = 0;
+                                forgotten.push(old.ino);
+                                self.collect_stale_descendants(&old, &mut modified, &mut forgotten)
+                                    .await?;
+                                modified.insert(old.ino, old);
+                            }
+                        }
+                        continue;
+                    };
+
+                    if let Some(ino) = recorded_ino
+                        && let Some(child) = self.meta.get_inode(ino).await?
+                        && !child.stale
+                        && child.file_type() == host.file_type
+                        && child.fingerprint == Some(host.fingerprint)
+                        && self
+                            .tree
+                            .verify_host_entry(ino, &child_path, host.file_type == FileType::Dir)
+                            .await?
+                    {
+                        children.push(child);
+                        continue;
+                    }
+
+                    let hdr = match header.as_mut() {
+                        Some(h) => h,
+                        None => header.insert(self.load_header().await?),
+                    };
+                    let new_ino = Self::alloc_ino(hdr)?;
+                    let new_child = Self::default_inode_from_host(
+                        &self.grant.owner,
+                        new_ino,
+                        dir.ino,
+                        &name,
+                        child_path.clone(),
+                        host,
+                    );
+                    if let Some(old_ino) = recorded_ino
+                        && let Some(mut old) = self.meta.get_inode(old_ino).await?
+                    {
+                        if old.meta.directory {
+                            dir.nlink = dir.nlink.saturating_sub(1);
+                        }
+                        old.stale = true;
+                        old.nlink = 0;
+                        forgotten.push(old.ino);
+                        self.collect_stale_descendants(&old, &mut modified, &mut forgotten)
+                            .await?;
+                        modified.insert(old.ino, old);
+                    }
+                    dir.entries.insert(name, new_ino);
+                    if new_child.meta.directory {
+                        dir.nlink += 1;
+                    }
+                    dir_changed = true;
+                    self.tree
+                        .retain_host_entry(new_ino, &child_path, new_child.meta.directory)
+                        .await?;
+                    modified.insert(new_child.ino, new_child.clone());
+                    children.push(new_child);
+                }
             }
         }
+
+        if dir_changed {
+            modified.insert(dir.ino, dir.clone());
+        }
+        if header.is_some()
+            || !modified.is_empty()
+            || !delete_inodes.is_empty()
+            || !delete_locks.is_empty()
+        {
+            self.meta
+                .commit(
+                    MetaBatch {
+                        header,
+                        put_inodes: modified.into_values().collect(),
+                        delete_inodes,
+                        delete_locks,
+                        ..MetaBatch::default()
+                    },
+                    false,
+                )
+                .await?;
+        }
+        for stale_ino in forgotten {
+            self.tree.forget_host_entry(stale_ino).await?;
+        }
         Ok(children)
+    }
+
+    async fn is_dir_empty(&self, dir: &mut InodeRecord) -> Result<bool> {
+        let Backing::Path(dir_path) = dir.backing.clone() else {
+            return Err(Errno::ENOENT);
+        };
+        if !self.tree.list_dir(&dir_path).await?.is_empty() {
+            return Ok(false);
+        }
+        if dir.entries.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.sync_directory_children(dir).await?.is_empty())
     }
 
     fn require_searchable(cred: &Cred, dir: &InodeRecord) -> Result<()> {
@@ -1226,19 +1434,8 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         if inode.removed() {
             return Err(Errno::ENOENT);
         }
-        let mut children = self.sync_directory_children(&mut inode).await?;
-        children.sort_by(|a, b| {
-            let a_name = inode
-                .entries
-                .iter()
-                .find_map(|(k, v)| (*v == a.ino).then_some(k));
-            let b_name = inode
-                .entries
-                .iter()
-                .find_map(|(k, v)| (*v == b.ino).then_some(k));
-            a_name.cmp(&b_name)
-        });
-        let by_ino: std::collections::HashMap<u64, &InodeRecord> =
+        let children = self.sync_directory_children(&mut inode).await?;
+        let by_ino: HashMap<u64, &InodeRecord> =
             children.iter().map(|c| (c.ino, c)).collect();
         let entries = inode
             .entries
@@ -1777,11 +1974,8 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
         match (directory, victim.meta.directory) {
             (false, true) => return Err(Errno::EISDIR),
             (true, false) => return Err(Errno::ENOTDIR),
-            (true, true) => {
-                let children = self.sync_directory_children(&mut victim).await?;
-                if !children.is_empty() {
-                    return Err(Errno::ENOTEMPTY);
-                }
+            (true, true) if !self.is_dir_empty(&mut victim).await? => {
+                return Err(Errno::ENOTEMPTY);
             }
             _ => {}
         }
@@ -1957,11 +2151,7 @@ impl<T: HostTree, M: MetaStore, L: ProfileLocks> HostFs<T, M, L> {
                 (false, true) => return Err(Errno::EISDIR),
                 (true, true) => {
                     let mut target_check = target.clone();
-                    if !self
-                        .sync_directory_children(&mut target_check)
-                        .await?
-                        .is_empty()
-                    {
+                    if !self.is_dir_empty(&mut target_check).await? {
                         return Err(Errno::ENOTEMPTY);
                     }
                 }

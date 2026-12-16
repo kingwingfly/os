@@ -11,18 +11,18 @@ use crate::wire::{
     self, AttestQuote, AuthCommand, MAX_POLICY_OR_DIGESTS, ParsedPublicArea, PcrSelection,
     TPM_ALG_HMAC, TPM_ALG_KEYEDHASH, TPM_ALG_NULL, TPM_ALG_SHA256, TPM_ALG_SHA384, TPM_CAP_PCRS,
     TPM_GENERATED_VALUE, TPM_PCR_COUNT, TPM_PCR_SELECT_BYTES, TPM_RC_ATTRIBUTES,
-    TPM_RC_COMMAND_CODE, TPM_RC_COMMAND_SIZE, TPM_RC_FAILURE, TPM_RC_HANDLE, TPM_RC_HASH,
-    TPM_RC_INTEGRITY, TPM_RC_POLICY_FAIL, TPM_RC_SIGNATURE, TPM_RC_SIZE, TPM_RC_SUCCESS,
-    TPM_RC_TICKET, TPM_RC_VALUE, TPM_RH_ENDORSEMENT, TPM_RH_NULL, TPM_RH_OWNER, TPM_RS_PW,
-    TPM_SE_HMAC, TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_ATTEST_QUOTE, TPM_ST_CREATION,
+    TPM_RC_BAD_AUTH, TPM_RC_COMMAND_CODE, TPM_RC_COMMAND_SIZE, TPM_RC_FAILURE, TPM_RC_HANDLE,
+    TPM_RC_HASH, TPM_RC_INTEGRITY, TPM_RC_POLICY_FAIL, TPM_RC_SIGNATURE, TPM_RC_SIZE,
+    TPM_RC_SUCCESS, TPM_RC_TICKET, TPM_RC_VALUE, TPM_RH_ENDORSEMENT, TPM_RH_NULL, TPM_RH_OWNER,
+    TPM_RS_PW, TPM_SE_HMAC, TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_ATTEST_QUOTE, TPM_ST_CREATION,
     TPM_ST_HASHCHECK, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS, TPM_ST_VERIFIED, TPM_SU_CLEAR,
     TPM_SU_STATE, TPM2_CC_CREATE, TPM2_CC_CREATE_PRIMARY, TPM2_CC_FLUSH_CONTEXT,
     TPM2_CC_GET_CAPABILITY, TPM2_CC_LOAD, TPM2_CC_PCR_EXTEND, TPM2_CC_PCR_READ,
     TPM2_CC_POLICY_AUTHORIZE, TPM2_CC_POLICY_GET_DIGEST, TPM2_CC_POLICY_OR, TPM2_CC_POLICY_PCR,
     TPM2_CC_QUOTE, TPM2_CC_SIGN, TPM2_CC_START_AUTH_SESSION, TPM2_CC_STARTUP, TPM2_CC_UNSEAL,
     TPM2_CC_VERIFY_SIGNATURE, TPMA_OBJECT_DECRYPT, TPMA_OBJECT_RESTRICTED,
-    TPMA_OBJECT_SIGN_ENCRYPT, TPMA_OBJECT_USERWITHAUTH, TpmClockInfo, TpmSignature,
-    VerifiedTicket, WireReader, WireWriter,
+    TPMA_OBJECT_SENSITIVEDATAORIGIN, TPMA_OBJECT_SIGN_ENCRYPT, TPMA_OBJECT_USERWITHAUTH,
+    TpmClockInfo, TpmSignature, VerifiedTicket, WireReader, WireWriter,
 };
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit as AesKeyInit, Nonce};
@@ -34,19 +34,20 @@ use os_abi::tpm_ctl::PcrBank;
 use serde::{Deserialize, Serialize};
 use sha2::{Sha256, Sha384};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha384 = Hmac<Sha384>;
 
 const SIM_SEED_LEN: usize = 48;
-const SIM_SEALED_VERSION: u8 = 1;
+const SIM_SEALED_VERSION_V1: u8 = 1;
+const SIM_SEALED_VERSION_V2: u8 = 2;
 const SIM_NONCE_LEN: usize = 12;
 const SIM_GCM_TAG_LEN: usize = 16;
 const SIM_STATE_VERSION: u32 = 1;
@@ -75,13 +76,16 @@ impl Default for SimTpm2Config {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct SimPersistentStateFile {
+    #[zeroize(skip)]
     version: u32,
     storage_seed_b64: String,
     endorsement_seed_b64: String,
+    #[zeroize(skip)]
     reset_count: u32,
+    #[zeroize(skip)]
     clock_ms: u64,
 }
 
@@ -90,6 +94,7 @@ struct LoadedObject {
     parsed: ParsedPublicArea,
     name: Vec<u8>,
     qualified_name: Vec<u8>,
+    user_auth: Zeroizing<Vec<u8>>,
     secret: Zeroizing<Vec<u8>>,
 }
 
@@ -702,11 +707,21 @@ impl SimTpm2Transport {
         }
         let primary_handle = r.read_u32().map_err(|_| TPM_RC_COMMAND_SIZE)?;
         let _auths = AuthCommand::read_area(r).map_err(|_| TPM_RC_SIZE)?;
-        let _in_sensitive = r.read_tpm2b(1024).map_err(|_| TPM_RC_SIZE)?;
+        let in_sensitive_bytes = r.read_tpm2b(1024).map_err(|_| TPM_RC_SIZE)?;
         let in_public = r.read_tpm2b(4096).map_err(|_| TPM_RC_SIZE)?.to_vec();
         let _outside_info = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?;
         let _creation_pcr = wire::read_pcr_selection_list(r).map_err(|_| TPM_RC_SIZE)?;
         r.ensure_eof().map_err(|_| TPM_RC_COMMAND_SIZE)?;
+
+        let primary_user_auth = if in_sensitive_bytes.is_empty() {
+            Zeroizing::new(Vec::new())
+        } else {
+            let mut sr = WireReader::new(in_sensitive_bytes);
+            let ua = Zeroizing::new(sr.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?.to_vec());
+            let _data = sr.read_tpm2b(1024).map_err(|_| TPM_RC_SIZE)?;
+            sr.ensure_eof().map_err(|_| TPM_RC_SIZE)?;
+            ua
+        };
 
         let (hierarchy_seed, hierarchy_tag): (&[u8; SIM_SEED_LEN], &[u8]) = match primary_handle {
             TPM_RH_OWNER => (&self.storage_seed, b"owner"),
@@ -755,6 +770,7 @@ impl SimTpm2Transport {
                 parsed: parsed_out,
                 name: name.clone(),
                 qualified_name,
+                user_auth: primary_user_auth,
                 secret: primary_secret,
             },
         );
@@ -798,12 +814,9 @@ impl SimTpm2Transport {
 
         // Parse TPMS_SENSITIVE_CREATE { userAuth, data }.
         let mut sr = WireReader::new(in_sensitive_bytes);
-        let _user_auth = sr.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?;
+        let user_auth = Zeroizing::new(sr.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?.to_vec());
         let sensitive_data = Zeroizing::new(sr.read_tpm2b(1024).map_err(|_| TPM_RC_SIZE)?.to_vec());
         sr.ensure_eof().map_err(|_| TPM_RC_SIZE)?;
-        if sensitive_data.is_empty() {
-            return Err(TPM_RC_SIZE);
-        }
 
         let parsed_pub = wire::parse_public_area(&in_public).map_err(|_| TPM_RC_VALUE)?;
         let name_bank = wire::pcr_bank_from_alg(parsed_pub.name_alg).ok_or(TPM_RC_HASH)?;
@@ -812,6 +825,41 @@ impl SimTpm2Transport {
         {
             return Err(TPM_RC_SIZE);
         }
+
+        // Support BOTH sealed-data objects (`SENSITIVEDATAORIGIN == 0`, caller supplies data)
+        // AND TPM-generated unrestricted keyed-hash HMAC signing keys (`SENSITIVEDATAORIGIN == 1`,
+        // `SIGN_ENCRYPT == 1`, `data` empty, TPM generates random key + random `unique`).
+        let is_tpm_generated_hmac_key = parsed_pub.obj_type == TPM_ALG_KEYEDHASH
+            && (parsed_pub.object_attributes & TPMA_OBJECT_SENSITIVEDATAORIGIN) != 0
+            && (parsed_pub.object_attributes & TPMA_OBJECT_SIGN_ENCRYPT) != 0
+            && (parsed_pub.object_attributes & TPMA_OBJECT_RESTRICTED) == 0
+            && parsed_pub.scheme_alg == TPM_ALG_HMAC;
+
+        let (object_secret, out_public) = if is_tpm_generated_hmac_key {
+            if !sensitive_data.is_empty() {
+                return Err(TPM_RC_SIZE);
+            }
+            let mut hmac_key = Zeroizing::new(vec![0u8; name_bank.digest_len()]);
+            getrandom::fill(&mut hmac_key).map_err(|_| TPM_RC_FAILURE)?;
+            let mut unique_seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *unique_seed).map_err(|_| TPM_RC_FAILURE)?;
+            let unique = wire::hash_chunks(name_bank, &[unique_seed.as_slice(), hmac_key.as_slice()]);
+            let out_pub = wire::with_public_unique(&in_public, &unique).map_err(|_| TPM_RC_VALUE)?;
+            (hmac_key, out_pub)
+        } else {
+            if sensitive_data.is_empty() {
+                return Err(TPM_RC_SIZE);
+            }
+            (sensitive_data, in_public)
+        };
+
+        let ua_len_u16 = u16::try_from(user_auth.len()).map_err(|_| TPM_RC_SIZE)?;
+        let mut packed_sensitive = Zeroizing::new(Vec::with_capacity(
+            2 + user_auth.len() + object_secret.len(),
+        ));
+        packed_sensitive.extend_from_slice(&ua_len_u16.to_be_bytes());
+        packed_sensitive.extend_from_slice(user_auth.as_slice());
+        packed_sensitive.extend_from_slice(object_secret.as_slice());
 
         let mut nonce_bytes = [0u8; SIM_NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|_| TPM_RC_FAILURE)?;
@@ -827,14 +875,14 @@ impl SimTpm2Transport {
             .encrypt(
                 &nonce,
                 Payload {
-                    msg: sensitive_data.as_slice(),
-                    aad: &in_public,
+                    msg: packed_sensitive.as_slice(),
+                    aad: &out_public,
                 },
             )
             .map_err(|_| TPM_RC_FAILURE)?;
 
         let mut out_private = Vec::with_capacity(1 + SIM_NONCE_LEN + ct.len());
-        out_private.push(SIM_SEALED_VERSION);
+        out_private.push(SIM_SEALED_VERSION_V2);
         out_private.extend_from_slice(&nonce_bytes);
         out_private.extend_from_slice(&ct);
 
@@ -842,7 +890,9 @@ impl SimTpm2Transport {
         params
             .write_tpm2b(&out_private)
             .map_err(|_| TPM_RC_FAILURE)?;
-        params.write_tpm2b(&in_public).map_err(|_| TPM_RC_FAILURE)?;
+        params
+            .write_tpm2b(&out_public)
+            .map_err(|_| TPM_RC_FAILURE)?;
         params.write_u16(0); // creationData
         params.write_u16(0); // creationHash
         params.write_u16(TPM_ST_CREATION);
@@ -875,10 +925,11 @@ impl SimTpm2Transport {
         }
 
         if in_private.len() < 1 + SIM_NONCE_LEN + SIM_GCM_TAG_LEN
-            || in_private[0] != SIM_SEALED_VERSION
+            || !matches!(in_private[0], SIM_SEALED_VERSION_V1 | SIM_SEALED_VERSION_V2)
         {
             return Err(TPM_RC_INTEGRITY);
         }
+        let private_ver = in_private[0];
         let parsed_pub = wire::parse_public_area(&in_public).map_err(|_| TPM_RC_INTEGRITY)?;
 
         let mut nonce_bytes = [0u8; SIM_NONCE_LEN];
@@ -893,11 +944,25 @@ impl SimTpm2Transport {
         )?;
         let cipher = <Aes256Gcm as AesKeyInit>::new((&*wrap_key).into());
         let nonce = Nonce::from(nonce_bytes);
-        let secret = Zeroizing::new(
+        let decrypted = Zeroizing::new(
             cipher
                 .decrypt(&nonce, Payload { msg: ct, aad: &in_public })
                 .map_err(|_| TPM_RC_INTEGRITY)?,
         );
+        let (user_auth, secret) = if private_ver == SIM_SEALED_VERSION_V2 {
+            if decrypted.len() < 2 {
+                return Err(TPM_RC_INTEGRITY);
+            }
+            let ua_len = usize::from(u16::from_be_bytes([decrypted[0], decrypted[1]]));
+            if ua_len > 64 || decrypted.len() < 2 + ua_len {
+                return Err(TPM_RC_INTEGRITY);
+            }
+            let ua = Zeroizing::new(decrypted[2..2 + ua_len].to_vec());
+            let sec = Zeroizing::new(decrypted[2 + ua_len..].to_vec());
+            (ua, sec)
+        } else {
+            (Zeroizing::new(Vec::new()), decrypted)
+        };
 
         let parent_hierarchy = parent.hierarchy;
         let parent_qualified_name = parent.qualified_name.clone();
@@ -917,6 +982,7 @@ impl SimTpm2Transport {
                 parsed: parsed_pub,
                 name: name.clone(),
                 qualified_name,
+                user_auth,
                 secret,
             },
         );
@@ -996,11 +1062,11 @@ impl SimTpm2Transport {
         params
             .write_tpm2b(&item_secret)
             .map_err(|_| TPM_RC_FAILURE)?;
-        let param_bytes = params.finish_raw();
+        let param_bytes = Zeroizing::new(params.finish_raw());
 
         let mut w = WireWriter::with_header_placeholder();
         w.write_u32(param_bytes.len() as u32);
-        w.write_bytes(&param_bytes);
+        w.write_bytes(param_bytes.as_slice());
         wire::write_empty_auth_response(&mut w);
         w.finish_packet(TPM_ST_SESSIONS, TPM_RC_SUCCESS)
             .map_err(|_| TPM_RC_FAILURE)
@@ -1082,7 +1148,7 @@ impl SimTpm2Transport {
             return Err(TPM_RC_VALUE);
         }
         let key_handle = r.read_u32().map_err(|_| TPM_RC_COMMAND_SIZE)?;
-        let _auths = AuthCommand::read_area(r).map_err(|_| TPM_RC_SIZE)?;
+        let mut auths = AuthCommand::read_area(r).map_err(|_| TPM_RC_SIZE)?;
         let digest = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?;
         let in_scheme = r.read_u16().map_err(|_| TPM_RC_COMMAND_SIZE)?;
         let in_scheme_hash = match in_scheme {
@@ -1095,16 +1161,32 @@ impl SimTpm2Transport {
         let _val_digest = r.read_tpm2b(64).map_err(|_| TPM_RC_SIZE)?;
         r.ensure_eof().map_err(|_| TPM_RC_COMMAND_SIZE)?;
         if val_tag != TPM_ST_HASHCHECK {
+            for a in &mut auths {
+                a.hmac.zeroize();
+            }
             return Err(TPM_RC_TICKET);
         }
+        if auths.len() != 1 || auths[0].session_handle != TPM_RS_PW {
+            for a in &mut auths {
+                a.hmac.zeroize();
+            }
+            return Err(TPM_RC_VALUE);
+        }
+        let supplied_auth = Zeroizing::new(std::mem::take(&mut auths[0].hmac));
 
         let key_obj = self.objects.get(&key_handle).ok_or(TPM_RC_HANDLE)?;
         if key_obj.parsed.obj_type != TPM_ALG_KEYEDHASH
             || (key_obj.parsed.object_attributes & TPMA_OBJECT_SIGN_ENCRYPT) == 0
             || (key_obj.parsed.object_attributes & TPMA_OBJECT_RESTRICTED) != 0
+            || (key_obj.parsed.object_attributes & TPMA_OBJECT_USERWITHAUTH) == 0
             || key_obj.parsed.scheme_alg != TPM_ALG_HMAC
         {
             return Err(TPM_RC_ATTRIBUTES);
+        }
+        if supplied_auth.len() != key_obj.user_auth.len()
+            || !bool::from(supplied_auth.as_slice().ct_eq(key_obj.user_auth.as_slice()))
+        {
+            return Err(TPM_RC_BAD_AUTH);
         }
         let sign_bank = wire::pcr_bank_from_alg(key_obj.parsed.name_alg).ok_or(TPM_RC_HASH)?;
         if let Some(req_hash) = in_scheme_hash
@@ -1276,7 +1358,7 @@ struct LoadedSimSeeds {
 
 fn load_or_init_persistent_state(path: &Path) -> io::Result<LoadedSimSeeds> {
     if path.exists() {
-        let raw = fs::read_to_string(path)?;
+        let raw = Zeroizing::new(fs::read_to_string(path)?);
         let parsed: SimPersistentStateFile = serde_json::from_str(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if parsed.version != SIM_STATE_VERSION {
@@ -1363,9 +1445,11 @@ fn persist_state_file(
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_path)?;
         io::Write::write_all(&mut f, json.as_bytes())?;
         f.sync_all()?;
     }

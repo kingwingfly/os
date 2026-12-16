@@ -6,9 +6,9 @@
 
 pub use abi::socket::PeerCred;
 
-use crate::framing::{RemoteAuthEnvelope, VarlinkError};
+use crate::framing::{REMOTE_AUTH_PARAM_KEY, RemoteAuthEnvelope, VarlinkError};
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use os_cloud_iam::iam::{
     CustomRoleRecord, IamBindingRecord, IamDenyPolicyRecord, IamEvalInput, IamExplainResult,
     PERM_VARLINK_BOOT_FACTORY_RESET, PERM_VARLINK_BOOT_MANAGE, PERM_VARLINK_BOOT_READ,
@@ -638,6 +638,18 @@ pub fn verify_jws_ml_dsa_87(pub_b64: &str, signing_input: &str, sig_b64: &str) -
     if signing_input.is_empty() || !signing_input.is_ascii() {
         return false;
     }
+    let Some(expected_pk_b64_len) = base64::encoded_len(ML_DSA_87_PUBLIC_KEY_LEN, false) else {
+        return false;
+    };
+    if pub_b64.len() != expected_pk_b64_len {
+        return false;
+    }
+    let Some(expected_sig_b64_len) = base64::encoded_len(ML_DSA_87_SIGNATURE_LEN, false) else {
+        return false;
+    };
+    if sig_b64.len() != expected_sig_b64_len {
+        return false;
+    }
     let Ok(pk) = URL_SAFE_NO_PAD.decode(pub_b64) else {
         return false;
     };
@@ -817,13 +829,63 @@ pub fn authorize_remote(
             ctx.host_org_id
         )));
     }
-    if let (Some(req_host), Some(actual_host)) =
-        (ctx.envelope.target_host.as_deref(), ctx.host_id)
-        && req_host != actual_host
-    {
-        return Err(VarlinkError::permission_denied(format!(
-            "target host mismatch: requested '{req_host}' != host '{actual_host}'"
-        )));
+    if let Some(req_host) = ctx.envelope.target_host.as_deref() {
+        let Some(actual_host) = ctx.host_id else {
+            return Err(VarlinkError::permission_denied(
+                "target host specified in envelope, but responder host identity is not configured",
+            ));
+        };
+        if req_host != actual_host {
+            return Err(VarlinkError::permission_denied(format!(
+                "target host mismatch: requested '{req_host}' != host '{actual_host}'"
+            )));
+        }
+    }
+    // M10 defense-in-depth: if inline `_auth` is still present in `params`, validate its syntax
+    // and enforce strict agreement with BOTH `ctx.envelope` AND `ctx.host_org_id` / `ctx.host_id`.
+    if let Some(raw_inline) = params.get(REMOTE_AUTH_PARAM_KEY) {
+        let inline_auth: RemoteAuthEnvelope = serde_json::from_value(raw_inline.clone())
+            .map_err(|_| VarlinkError::invalid_parameter(REMOTE_AUTH_PARAM_KEY))?;
+        inline_auth.validate()?;
+        if inline_auth.bearer_jwt != ctx.envelope.bearer_jwt {
+            return Err(VarlinkError::permission_denied(
+                "conflicting bearer_jwt between transport auth envelope and _auth parameter",
+            ));
+        }
+        if let Some(inline_org) = inline_auth.org_id.as_deref() {
+            if inline_org != ctx.host_org_id {
+                return Err(VarlinkError::permission_denied(format!(
+                    "cross-org inline _auth rejected: '{inline_org}' != host org '{}'",
+                    ctx.host_org_id
+                )));
+            }
+            if let Some(env_org) = ctx.envelope.org_id.as_deref()
+                && inline_org != env_org
+            {
+                return Err(VarlinkError::permission_denied(
+                    "conflicting org_id between transport auth envelope and _auth parameter",
+                ));
+            }
+        }
+        if let Some(inline_host) = inline_auth.target_host.as_deref() {
+            let Some(actual_host) = ctx.host_id else {
+                return Err(VarlinkError::permission_denied(
+                    "inline _auth.target_host specified, but responder host identity is not configured",
+                ));
+            };
+            if inline_host != actual_host {
+                return Err(VarlinkError::permission_denied(format!(
+                    "inline _auth.target_host mismatch: '{inline_host}' != host '{actual_host}'"
+                )));
+            }
+            if let Some(env_host) = ctx.envelope.target_host.as_deref()
+                && inline_host != env_host
+            {
+                return Err(VarlinkError::permission_denied(
+                    "conflicting target_host between transport auth envelope and _auth parameter",
+                ));
+            }
+        }
     }
 
     // 3. Parse compact JWT strictly (no dup keys, rejects `crit` / `b64: false`) and enforce ML-DSA-87.
@@ -833,6 +895,14 @@ pub fn authorize_remote(
         return Err(VarlinkError::permission_denied(format!(
             "unsupported JWT alg '{}': remote Varlink requires '{JWT_ALG_ML_DSA_87}'",
             parsed.header.alg
+        )));
+    }
+    if let Some(typ) = parsed.header.typ.as_deref()
+        && !typ.eq_ignore_ascii_case("JWT")
+        && !typ.eq_ignore_ascii_case("varlink+jwt")
+    {
+        return Err(VarlinkError::permission_denied(format!(
+            "unsupported JWT typ '{typ}': expected 'JWT' or 'varlink+jwt'"
         )));
     }
     let Some(kid) = parsed
@@ -930,7 +1000,7 @@ pub fn authorize_remote(
     //    if the JWT specifies `varlink_targets.hosts` and the responder has no verified `host_id`,
     //    `check_jwt_token_targets` fails closed with `PermissionDenied`!
     check_jwt_token_scopes(&parsed.claims, policy)?;
-    check_jwt_token_targets(&parsed.claims, policy, &target, ctx.host_id)?;
+    check_jwt_token_targets(&parsed.claims, policy, &target, ctx.host_id, params)?;
 
     // 9. Evaluate org IAM RBAC (Explicit Deny ALWAYS overrides Allow).
     let mut principals = BTreeSet::new();
@@ -985,6 +1055,7 @@ pub fn authorize_remote(
 
 fn valid_target_id(raw: &str) -> bool {
     !raw.is_empty()
+        && !raw.trim().is_empty()
         && raw.len() <= MAX_TARGET_ID_LEN
         && !raw.chars().any(|c| c == '\0' || c.is_control())
 }
@@ -1111,11 +1182,131 @@ fn parse_non_empty_string_list<'a>(
     Ok(out)
 }
 
+fn decode_b64_prefix(raw: &str, max_b64_chars: usize) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = if trimmed.len() > max_b64_chars {
+        let aligned = max_b64_chars - (max_b64_chars % 4);
+        &trimmed[..aligned]
+    } else {
+        trimmed
+    };
+    STANDARD
+        .decode(prefix)
+        .or_else(|_| STANDARD_NO_PAD.decode(prefix))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(prefix))
+        .ok()
+}
+
+/// H7 hardening: When a unit-scoped JWT (`varlink_targets.units`) invokes
+/// `io.systemd.Credentials.Decrypt`, inspect recognized credential formats (`OSCR` v1 and
+/// `OSTC1\0` TPM2 envelopes) and fail closed if the blob is unbound (host-wide) or bound to a
+/// different unit than `target_unit`.
+fn verify_unit_scoped_decrypt_ciphertext(
+    params: &Value,
+    target_unit: &str,
+) -> Result<(), VarlinkError> {
+    const OSCR_MAGIC: &[u8; 4] = b"OSCR";
+    const OSCR_VERSION_V1: u16 = 1;
+    const OSCR_FLAG_HAS_UNIT_BINDING: u16 = 1 << 1;
+    const OSCR_FIXED_HEADER_LEN: usize = 80;
+    const OSCR_MAX_UNIT_LEN: usize = 128;
+    const OSTC1_MAGIC: &[u8; 6] = b"OSTC1\0";
+    const MAX_OSTC1_B64_LEN: usize = 256 * 1024;
+
+    let Some(ct_val) = params.get("ciphertext_b64") else {
+        return Ok(());
+    };
+    let Some(ct_b64) = ct_val.as_str().filter(|s| !s.is_empty()) else {
+        return Err(VarlinkError::invalid_parameter("ciphertext_b64"));
+    };
+
+    // First 280 base64 chars decode to 210 bytes, covering OSCR fixed header (80 B) + max unit (128 B).
+    let Some(prefix) = decode_b64_prefix(ct_b64, 280) else {
+        return Ok(());
+    };
+
+    if prefix.starts_with(OSCR_MAGIC) {
+        if prefix.len() < OSCR_FIXED_HEADER_LEN {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt truncated OSCR credential",
+            ));
+        }
+        let version = u16::from_be_bytes([prefix[4], prefix[5]]);
+        let flags = u16::from_be_bytes([prefix[6], prefix[7]]);
+        let unit_len = u16::from_be_bytes([prefix[76], prefix[77]]) as usize;
+        if version != OSCR_VERSION_V1
+            || (flags & OSCR_FLAG_HAS_UNIT_BINDING) == 0
+            || unit_len == 0
+            || unit_len > OSCR_MAX_UNIT_LEN
+        {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt unbound host OSCR credential",
+            ));
+        }
+        let unit_end = OSCR_FIXED_HEADER_LEN + unit_len;
+        let Some(unit_bytes) = prefix.get(OSCR_FIXED_HEADER_LEN..unit_end) else {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt malformed OSCR credential header",
+            ));
+        };
+        let Ok(bound_unit) = std::str::from_utf8(unit_bytes) else {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt OSCR credential with invalid UTF-8 unit",
+            ));
+        };
+        if bound_unit != target_unit {
+            return Err(VarlinkError::permission_denied(format!(
+                "OSCR credential is bound to unit '{bound_unit}', not permitted target '{target_unit}'"
+            )));
+        }
+    } else if prefix.starts_with(OSTC1_MAGIC) {
+        if ct_b64.len() > MAX_OSTC1_B64_LEN {
+            return Err(VarlinkError::permission_denied(
+                "OSTC1 credential exceeds maximum inspectable size",
+            ));
+        }
+        let Some(full) = decode_b64_prefix(ct_b64, MAX_OSTC1_B64_LEN) else {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt invalid base64 OSTC1 credential",
+            ));
+        };
+        let Some(json_bytes) = full.strip_prefix(OSTC1_MAGIC) else {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt malformed OSTC1 credential",
+            ));
+        };
+        let Ok(env) = serde_json::from_slice::<Value>(json_bytes) else {
+            return Err(VarlinkError::permission_denied(
+                "unit-scoped JWT cannot decrypt corrupt OSTC1 credential envelope",
+            ));
+        };
+        match env.get("unit_name").and_then(Value::as_str) {
+            Some(bound_unit) if bound_unit == target_unit => {}
+            Some(bound_unit) => {
+                return Err(VarlinkError::permission_denied(format!(
+                    "TPM2 OSTC1 credential is bound to unit '{bound_unit}', not permitted target '{target_unit}'"
+                )));
+            }
+            None => {
+                return Err(VarlinkError::permission_denied(
+                    "unit-scoped JWT cannot decrypt unbound host TPM2 OSTC1 credential",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn check_jwt_token_targets(
     claims: &Value,
     policy: &MethodPolicy,
     target: &AuthorizedTarget,
     effective_host: Option<&str>,
+    params: &Value,
 ) -> Result<(), VarlinkError> {
     let Some(targets_val) = claims.get("varlink_targets") else {
         return Ok(());
@@ -1125,6 +1316,11 @@ fn check_jwt_token_targets(
             "JWT 'varlink_targets' claim must be a JSON object",
         ));
     };
+    if obj.is_empty() {
+        return Err(VarlinkError::permission_denied(
+            "JWT 'varlink_targets' claim must not be an empty object",
+        ));
+    }
 
     const RESOURCE_KEYS: &[&str] = &["units", "users", "volumes", "entries", "extensions"];
     const ALLOWED_KEYS: &[&str] = &[
@@ -1207,6 +1403,9 @@ fn check_jwt_token_targets(
                 target_value,
                 target.kind.as_str()
             )));
+        }
+        if policy.method == "io.systemd.Credentials.Decrypt" {
+            verify_unit_scoped_decrypt_ciphertext(params, target_value)?;
         }
     }
 

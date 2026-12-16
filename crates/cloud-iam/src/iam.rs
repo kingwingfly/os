@@ -33,6 +33,16 @@ pub const OSLOGIN_NOBODY_UID: u32 = 65_534;
 pub const OSLOGIN_NOBODY_GID: u32 = 65_534;
 /// Default synthetic writer GID on secondary `cloudfs` sysroots.
 pub const OSLOGIN_DEFAULT_WRITER_GID: u32 = 2_000;
+/// Minimum permitted explicit `fs_group` GID (excludes system GIDs `0..1000`).
+pub const OSLOGIN_FSGROUP_MIN: u32 = 1_000;
+/// Maximum permitted explicit `fs_group` GID (strictly below `OSLOGIN_NOBODY_GID = 65_534`,
+/// and disjoint from OS Login user `100_000+`, org-group `150_000+`, and SA `200_000+` ranges).
+pub const OSLOGIN_FSGROUP_MAX: u32 = OSLOGIN_NOBODY_GID - 1;
+
+/// Returns `true` iff `gid` is in the permitted non-reserved `fs_group` range (`1000..65534`).
+pub const fn valid_fs_group(gid: u32) -> bool {
+    gid >= OSLOGIN_FSGROUP_MIN && gid <= OSLOGIN_FSGROUP_MAX
+}
 
 // ---------------------------------------------------------------------------
 // Canonical Permissions Catalog
@@ -525,6 +535,72 @@ pub fn valid_username_seg(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Reserved POSIX/system usernames that OS Login users may NEVER claim via `posix_username`.
+pub const RESERVED_OSLOGIN_USERNAMES: &[&str] = &[
+    "root",
+    "admin",
+    "administrator",
+    "nobody",
+    "nogroup",
+    "guest",
+    "wheel",
+    "sudo",
+    "users",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "games",
+    "man",
+    "lp",
+    "mail",
+    "news",
+    "uucp",
+    "proxy",
+    "www-data",
+    "backup",
+    "list",
+    "irc",
+    "gnats",
+    "operator",
+    "staff",
+    "shadow",
+    "tty",
+    "disk",
+    "kmem",
+    "audio",
+    "video",
+    "plugdev",
+    "netdev",
+    "adm",
+    "sshd",
+    "messagebus",
+    "polkitd",
+    "docker",
+    "containerd",
+];
+
+/// Validate a user-chosen OS Login `posix_username`:
+/// - `[a-z][a-z0-9._-]{0,31}` (1..=32 ASCII bytes)
+/// - Not a reserved system/privilege name (`root`, `admin`, `nobody`, `wheel`, etc.)
+/// - Does not collide with Service Account (`sa-*`) or `systemd-*` NSS namespaces.
+pub fn valid_oslogin_posix_username(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 || !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    if raw.starts_with("sa-") || raw.starts_with("systemd-") {
+        return false;
+    }
+    !RESERVED_OSLOGIN_USERNAMES.contains(&raw)
 }
 
 /// Canonicalize and validate an IAM principal string within `org_slug`.
@@ -1715,7 +1791,7 @@ pub struct SysrootPosixConfig {
 pub struct UpdateSysrootPosixReq {
     #[serde(default)]
     pub root_squash: Option<bool>,
-    /// Set to `Some(gid)` to enable an explicit shared `fsGroup` (>= 1000), or `Some(0)` to clear.
+    /// Set to `Some(gid)` to enable an explicit shared `fsGroup` (`1000..65534`), or `Some(0)` to clear.
     #[serde(default)]
     pub fs_group: Option<u32>,
 }
@@ -1789,7 +1865,9 @@ pub fn resolve_posix_identity(
 ) -> ResolvedPosixIdentity {
     let _ = root_squash;
     let mut groups = BTreeSet::new();
-    let writer_gid = fs_group.unwrap_or(OSLOGIN_DEFAULT_WRITER_GID);
+    let writer_gid = fs_group
+        .filter(|&g| valid_fs_group(g))
+        .unwrap_or(OSLOGIN_DEFAULT_WRITER_GID);
     if cloud_uid == 0 {
         if has_posix_root {
             groups.insert(0);
@@ -2676,5 +2754,99 @@ mod tests {
         let op_mgr = eval_role(ROLE_CLUSTER_OPERATOR, PERM_VARLINK_MANAGER_MANAGE, &deny);
         assert!(op_mgr.allowed);
         assert_eq!(op_mgr.effect, IamEffect::Allow);
+    }
+
+    #[test]
+    fn h6_fs_group_bounds_and_resolve_posix_identity_reject_reserved_ranges() {
+        for bad in [
+            0,
+            1,
+            999,
+            OSLOGIN_NOBODY_GID,
+            OSLOGIN_NOBODY_GID + 1,
+            OSLOGIN_UID_BASE,
+            OSLOGIN_UID_BASE + 7,
+            OSLOGIN_GROUP_GID_BASE,
+            OSLOGIN_GROUP_GID_BASE + 12,
+            OSLOGIN_SA_UID_BASE,
+            OSLOGIN_SA_UID_BASE + 99,
+            u32::MAX,
+        ] {
+            assert!(!valid_fs_group(bad), "fs_group {bad} must be rejected");
+            let resolved = resolve_posix_identity(
+                5,
+                100_005,
+                100_005,
+                &[],
+                false,
+                false,
+                true,
+                Some(bad),
+            );
+            assert!(
+                !resolved.groups.contains(&bad),
+                "resolve_posix_identity must NOT inject reserved fs_group {bad} into groups={:?}",
+                resolved.groups
+            );
+            assert!(resolved.groups.contains(&OSLOGIN_DEFAULT_WRITER_GID));
+        }
+
+        for good in [OSLOGIN_FSGROUP_MIN, 2_000, 4_500, OSLOGIN_FSGROUP_MAX] {
+            assert!(valid_fs_group(good), "fs_group {good} must be allowed");
+            let resolved = resolve_posix_identity(
+                5,
+                100_005,
+                100_005,
+                &[],
+                false,
+                false,
+                true,
+                Some(good),
+            );
+            assert!(
+                resolved.groups.contains(&good),
+                "resolve_posix_identity must include valid fs_group {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn m6_valid_oslogin_posix_username_rejects_reserved_and_sa_prefixes() {
+        for bad in [
+            "",
+            "root",
+            "admin",
+            "administrator",
+            "nobody",
+            "nogroup",
+            "guest",
+            "wheel",
+            "sudo",
+            "daemon",
+            "bin",
+            "sys",
+            "sa-ops",
+            "sa-a",
+            "systemd-network",
+            "systemd-resolve",
+            "Alice",
+            "1alice",
+            "-alice",
+            ".alice",
+            "alice/bob",
+            "alice bob",
+            &"a".repeat(33),
+        ] {
+            assert!(
+                !valid_oslogin_posix_username(bad),
+                "reserved/invalid posix_username '{bad}' must be rejected"
+            );
+        }
+        for good in ["a", "alice", "alice.smith_1-2", &"a".repeat(32)] {
+            assert!(
+                valid_oslogin_posix_username(good),
+                "valid posix_username '{good}' must be accepted"
+            );
+        }
     }
 }

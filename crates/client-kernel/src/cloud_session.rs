@@ -294,6 +294,46 @@ pub(crate) fn validate_boot_cloud_scope(
     Ok(())
 }
 
+/// Resolve the underlying `(parent_mount_id, mountpoint_handle)` for `target` inside `ns`,
+/// crossing intermediate mountpoints (such as `/mnt` tmpfs under `#1338` #2) while stopping
+/// BEFORE any mount stacked on the final path component itself.
+async fn resolve_mountpoint_in_ns(
+    ns: &Rc<RefCell<vfs::MountNamespace>>,
+    cred: &Cred,
+    target: &str,
+) -> Option<(vfs::MountId, vfs::Handle)> {
+    let segs: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let (mut cur_mid, mut cur_fs, mut cur_handle) = {
+        let guard = ns.borrow();
+        let root = guard.root_entry();
+        (
+            guard.root_mount_id(),
+            Rc::clone(&root.slot.backing.fs),
+            root.root.clone(),
+        )
+    };
+    for (idx, seg) in segs.iter().enumerate() {
+        let ent = cur_fs.lookup(cred, &cur_handle, seg).await.ok()?;
+        if !ent.metadata.is_dir() {
+            return None;
+        }
+        if idx + 1 == segs.len() {
+            return Some((cur_mid, ent.handle));
+        }
+        if let Some((slot, child_root)) = ns.borrow().top_mount_at(cur_mid, ent.handle.node) {
+            cur_mid = slot.id;
+            cur_fs = Rc::clone(&slot.backing.fs);
+            cur_handle = child_root;
+        } else {
+            cur_handle = ent.handle;
+        }
+    }
+    None
+}
+
 pub(crate) async fn ensure_dir_vfs(vfs: &Vfs, path: &str, mode: u16) -> vfs::Result<()> {
     let mut cur = String::new();
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -2327,16 +2367,6 @@ impl Kernel {
         };
 
         let vfs = self.vfs_rt.borrow().vfs.clone();
-        // Ensure parent directory chain exists under writable `/mnt` tmpfs (NEVER swallow EROFS, `#1338` #2!).
-        let mut prefix = String::new();
-        for seg in target.split('/').filter(|s| !s.is_empty()) {
-            prefix.push('/');
-            prefix.push_str(seg);
-            ensure_dir_vfs(&vfs, &prefix, 0o755)
-                .await
-                .map_err(|e| Error::because(e, format!("mkdir {prefix}")))?;
-        }
-
         let base_ro = req.read_only || cs.scope.sysroot_ro;
         let (backing, fstype, source_label, mounted_ro) = match req.backing {
             SysrootBacking::Cloudfs => {
@@ -2552,6 +2582,49 @@ impl Kernel {
                 };
                 let remote_src = format!("remote:volume:{vol_id}");
                 let mount_ro = opts.ro;
+                // Reuse an already-mounted live `os-cowfs` backing at `target` when the requested
+                // read-only mode matches, avoiding a self-inflicted `EBUSY` against our own
+                // exclusive writer lease (e.g. clicking Attach then Make Bootable, or re-attaching).
+                let primary_ns = if let Some(pid) = caller_pid {
+                    vfs.process_namespace(pid).ok()
+                } else {
+                    Some(self.vfs_rt.borrow().vfs.system_namespace())
+                };
+                let existing_cowfs = if let Some(ref ns) = primary_ns {
+                    let mut lookup_cred = Cred::root();
+                    lookup_cred.umask = 0;
+                    resolve_mountpoint_in_ns(ns, &lookup_cred, &target)
+                        .await
+                        .and_then(|(parent_mid, tgt)| {
+                            ns.borrow().mounts().values().find_map(|m| {
+                                let same_mp = m.parent.as_ref().is_some_and(|att| {
+                                    att.parent_pin.id() == parent_mid && att.mountpoint == tgt
+                                });
+                                if same_mp
+                                    && m.source == remote_src
+                                    && m.slot.effective_flags().rdonly == mount_ro
+                                    && (!m.slot.backing.ceiling_rdonly || mount_ro)
+                                {
+                                    Some((
+                                        Rc::clone(&m.slot.backing),
+                                        mount_ro || m.slot.backing.ceiling_rdonly,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                if let Some((existing_backing, actual_ro)) = existing_cowfs {
+                    (
+                        existing_backing,
+                        FsType::Cowfs,
+                        remote_src,
+                        actual_ro,
+                    )
+                } else {
                 let opened = match crate::remote_volume_bridge::mount_remote_cowfs(
                     (&remote_src, None),
                     &opts,
@@ -2613,6 +2686,7 @@ impl Kernel {
                     format!("remote:volume:{vol_id}"),
                     actual_ro,
                 )
+                }
             }
         };
 
@@ -2671,6 +2745,19 @@ impl Kernel {
             return Err(Error::from(Errno::ENOTDIR));
         }
 
+        // Create the `/mnt/sysroots/...` mountpoint chain ONLY after scope authorization,
+        // backing open/format, and root-directory validation succeed so a failed attach
+        // never leaves behind an empty ghost directory under `/mnt/sysroots/` (NEVER swallow
+        // EROFS, `#1338` #2).
+        let mut prefix = String::new();
+        for seg in target.split('/').filter(|s| !s.is_empty()) {
+            prefix.push('/');
+            prefix.push_str(seg);
+            ensure_dir_vfs(&vfs, &prefix, 0o755)
+                .await
+                .map_err(|e| Error::because(e, format!("mkdir {prefix}")))?;
+        }
+
         let target_fs_id = backing.fs.id().clone();
         struct NsUndo {
             ns: Rc<RefCell<vfs::MountNamespace>>,
@@ -2693,33 +2780,19 @@ impl Kernel {
 
         for ns in &nss {
             let ns_id = ns.borrow().id();
-            // Resolve the underlying target directory handle on the namespace's root filesystem
-            // so deduplication checks exact mountpoint, driver generation (`fs.id()`), AND `rdonly`.
-            let underlying_target = {
-                let (root_fs, mut cur) = {
-                    let guard = ns.borrow();
-                    let root = guard.root_entry();
-                    (Rc::clone(&root.slot.backing.fs), root.root.clone())
-                };
-                let mut ok = true;
-                for seg in target.split('/').filter(|s| !s.is_empty()) {
-                    match root_fs.lookup(&root_cred, &cur, seg).await {
-                        Ok(ent) if ent.metadata.is_dir() => cur = ent.handle,
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                ok.then_some(cur)
-            };
+            // Resolve the underlying target directory handle on its parent mount (crossing
+            // intermediate mounts such as `/mnt` tmpfs under `#1338` #2) so deduplication checks
+            // exact `(parent_mount, mountpoint)`, driver generation (`fs.id()`), AND `rdonly`.
+            let underlying_target = resolve_mountpoint_in_ns(ns, &root_cred, &target).await;
 
             // Check for an existing mount of the exact same `(source, fs_id, mountpoint)`.
             // NEVER fall back to matching a different mountpoint when `underlying_target` is `None`.
             let exact_match: Option<(vfs::MountId, bool, MountFlags)> =
-                underlying_target.as_ref().and_then(|tgt| {
+                underlying_target.as_ref().and_then(|(parent_mid, tgt)| {
                     ns.borrow().mounts().iter().find_map(|(&id, m)| {
-                        let same_mp = m.parent.as_ref().is_some_and(|att| att.mountpoint == *tgt);
+                        let same_mp = m.parent.as_ref().is_some_and(|att| {
+                            att.parent_pin.id() == *parent_mid && att.mountpoint == *tgt
+                        });
                         let same_fs =
                             fstype != FsType::Cloud || m.slot.backing.fs.id() == &target_fs_id;
                         if m.source == source_label && same_fs && same_mp {
@@ -2784,9 +2857,11 @@ impl Kernel {
                             first_err = Some(Errno::EBUSY);
                             break;
                         }
-                        let at_tgt = underlying_target
-                            .as_ref()
-                            .is_some_and(|tgt| m.parent.as_ref().is_some_and(|a| a.mountpoint == *tgt));
+                        let at_tgt = underlying_target.as_ref().is_some_and(|(parent_mid, tgt)| {
+                            m.parent.as_ref().is_some_and(|a| {
+                                a.parent_pin.id() == *parent_mid && a.mountpoint == *tgt
+                            })
+                        });
                         if at_tgt {
                             stale_at_target.push(id);
                         } else {
@@ -5872,18 +5947,35 @@ impl Kernel {
                         });
                     }
                     Err(errno) => {
-                        let kind = match errno {
-                            Errno::ENOENT => abi::boot::Stage1FailureKind::VolumeMissing,
-                            Errno::EACCES | Errno::EPERM => {
-                                abi::boot::Stage1FailureKind::CloudAccessDenied
-                            }
-                            _ => abi::boot::Stage1FailureKind::CloudOffline,
+                        let (kind, msg) = match errno {
+                            Errno::ENOENT => (
+                                abi::boot::Stage1FailureKind::VolumeMissing,
+                                format!(
+                                    "Remote sysroot volume {org_slug}/{namespace_slug}/{slug} has not been formatted yet (ENOENT). Boot locally, sign in with Volumes enabled, and run Make Bootable (os-strap) first."
+                                ),
+                            ),
+                            Errno::EBUSY => (
+                                abi::boot::Stage1FailureKind::MountFailed,
+                                format!(
+                                    "Remote sysroot volume {org_slug}/{namespace_slug}/{slug} is locked by an active writer lease (EBUSY). If you refreshed without unmounting, wait up to 60s for the previous lease to expire and retry, or boot Read-only (ro)."
+                                ),
+                            ),
+                            Errno::EACCES | Errno::EPERM => (
+                                abi::boot::Stage1FailureKind::CloudAccessDenied,
+                                format!(
+                                    "Access denied mounting remote sysroot volume {org_slug}/{namespace_slug}/{slug} ({errno:?})."
+                                ),
+                            ),
+                            _ => (
+                                abi::boot::Stage1FailureKind::CloudOffline,
+                                format!(
+                                    "Cannot mount remote sysroot volume {org_slug}/{namespace_slug}/{slug} ({errno:?})."
+                                ),
+                            ),
                         };
                         return Ok(fail_to_stage0(
                             kind,
-                            format!(
-                                "Cannot mount remote sysroot volume {org_slug}/{namespace_slug}/{slug} ({errno:?})."
-                            ),
+                            msg,
                             Some(format!("mount_remote_cowfs failed: {errno:?}")),
                             Some(root_spec_str),
                             chosen_bls_entry.id.clone(),
@@ -7408,6 +7500,7 @@ impl Kernel {
                         ("/usr/bin/editor", "/usr/bin/editor.wasm"),
                         ("/usr/bin/preview", "/usr/bin/preview.wasm"),
                         ("/usr/bin/present-app", "/usr/bin/present-app.wasm"),
+                        ("/usr/bin/sysmon", "/usr/bin/sysmon.wasm"),
                         ("/usr/bin/supervise", "/usr/bin/supervise.wasm"),
                         ("/usr/bin/dash", "/usr/bin/dash.wasm"),
                         ("/usr/bin/coreutils", "/usr/bin/coreutils.wasm"),
@@ -7941,7 +8034,7 @@ impl Kernel {
                 stage1_entries_seeded = count;
                 let mut rt = self.vfs_rt.borrow_mut();
                 rt.usr_fs_id = usr_fs_id;
-                rt.usr_blob_paths = usr_blob_paths;
+                rt.usr_blob_paths = Rc::new(usr_blob_paths);
                 rt.trusted_service_digests = trusted_service_digests;
                 if let Some(active) = active_boot_entry_opt
                     && let Err(e) = rt.try_set_active_boot_entry(active)
@@ -8121,7 +8214,7 @@ impl Kernel {
                 let set_active_res = {
                     let mut rt = self.vfs_rt.borrow_mut();
                     rt.usr_fs_id = usr_fs_id;
-                    rt.usr_blob_paths = usr_blob_paths;
+                    rt.usr_blob_paths = Rc::new(usr_blob_paths);
                     rt.trusted_service_digests = trusted_service_digests;
                     if let Some(active) = active_boot_entry_opt {
                         rt.try_set_active_boot_entry(active)
@@ -8256,10 +8349,12 @@ impl Kernel {
                     .await;
             }
             if !handoff_stage1 {
+                self.vfs_rt.borrow_mut().clear_negative_account_caches();
                 self.with_page_scope(false, self.refresh_local_account_caches(&vfs))
                     .await;
             }
         } else if !handoff_stage1 {
+            self.vfs_rt.borrow_mut().clear_negative_account_caches();
             self.refresh_local_account_caches(&vfs).await;
         }
         if handoff_stage1 {
@@ -9246,7 +9341,7 @@ impl Kernel {
             .map_err(fail)?;
         {
             let mut rt = self.vfs_rt.borrow_mut();
-            rt.usr_blob_paths.clear();
+            rt.usr_blob_paths = Rc::new(HashMap::new());
             rt.stage1_reclaimed_entries = stage1_entry_count;
             rt.boot_stage = BootStage::Stage1;
             rt.recovery = None;
@@ -11098,7 +11193,7 @@ impl Kernel {
                         .unwrap_or("root")
                 ))
             };
-            rt.usr_blob_paths.clear();
+            rt.usr_blob_paths = Rc::new(HashMap::new());
             rt.trusted_service_digests = extract_service_digests_from_image(&base);
         }
         Ok(self.standalone_status_json().to_string())
@@ -11174,6 +11269,7 @@ impl Kernel {
             }
         };
         self.apply_account_update(account.clone());
+        self.vfs_rt.borrow_mut().clear_negative_account_caches();
         self.refresh_local_account_caches(&vfs).await;
 
         // Allocate a real local PTY `/dev/pts/0` and spawn a separate non-PID-1 login process!
@@ -13767,10 +13863,12 @@ mod stage1_validation_tests {
             Some("sr_acme_default_app"),
             Some("ddi:acme:app:1.0.0"),
         );
-        let mut vol_scope = RemoteScope::default();
-        vol_scope.volumes = true;
-        vol_scope.volumes_ro = true;
-        vol_scope.volume_ids = vec!["sr_acme_default_app".into()];
+        let vol_scope = RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["sr_acme_default_app".into()],
+            ..RemoteScope::default()
+        };
 
         // Materialized canonical (tenant, volume_id) + matching Volumes scope selects RemoteCowfs.
         assert_eq!(
@@ -13792,9 +13890,11 @@ mod stage1_validation_tests {
             }
         );
         // Missing Volumes scope fails closed with EACCES.
-        let mut reg_only = RemoteScope::default();
-        reg_only.registry_pull = true;
-        reg_only.registry_repos = vec!["acme/app".into()];
+        let reg_only = RemoteScope {
+            registry_pull: true,
+            registry_repos: vec!["acme/app".into()],
+            ..RemoteScope::default()
+        };
         assert_eq!(
             select_oci_sysroot_transport(&mat_rec, &cat_meta, &reg_only, true, Some(digest), None, None)
                 .unwrap_err()
@@ -14051,13 +14151,15 @@ mod stage1_validation_tests {
 
         // R2-H13: Unioned Stage 0 scope (distinct RW Cloud root + Cloud ESP) WITHOUT `ro_volume_ids`
         // (and `volumes_ro = false`) MUST be rejected fail-closed with EACCES!
-        let mut unioned_rw_esp = RemoteScope::default();
-        unioned_rw_esp.volumes = true;
-        unioned_rw_esp.volumes_ro = false;
-        unioned_rw_esp.volume_ids = vec![
-            "sr_acme_default_root".into(),
-            "sr_acme_default_esp".into(),
-        ];
+        let unioned_rw_esp = RemoteScope {
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec![
+                "sr_acme_default_root".into(),
+                "sr_acme_default_esp".into(),
+            ],
+            ..RemoteScope::default()
+        };
         assert_eq!(
             check_cloud_esp_ro_scope(&unioned_rw_esp, "sr_acme_default_esp")
                 .unwrap_err()
@@ -15580,8 +15682,10 @@ mod stage1_validation_tests {
             Some(&pinned_req_a),
             &volumeless_session,
         ));
-        let mut r8_account = LocalAccount::default();
-        r8_account.uid = 1000;
+        let r8_account = LocalAccount {
+            uid: 1000,
+            ..LocalAccount::default()
+        };
         let r8_id = r8_account.identity();
         let volumeless_cs = crate::CloudSession {
             cloud_user: "alice".into(),
@@ -15675,8 +15779,10 @@ mod stage1_validation_tests {
             Errno::EACCES
         );
 
-        let mut account = LocalAccount::default();
-        account.uid = 1000;
+        let account = LocalAccount {
+            uid: 1000,
+            ..LocalAccount::default()
+        };
         let cs = crate::CloudSession {
             cloud_user: "alice".into(),
             cloud_uid: 1000,

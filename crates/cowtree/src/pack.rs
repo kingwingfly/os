@@ -10,8 +10,8 @@
 //!   `trailer_len[4] (BE) || trailer_sha384[48] || footer_magic[4] ("COWP")`.
 
 use crate::crypto::{
-    LineageKeyring, PackEncryptionCtx, generate_pack_salt, open_encrypted_pack_block_verified,
-    seal_encrypted_pack_block,
+    LineageKeyring, PackEncryptionCtx, derive_pack_cipher, generate_pack_salt,
+    open_encrypted_pack_block_verified, seal_encrypted_pack_block_into,
 };
 use crate::store::{
     BlockLoc, CasDigest, Digest, KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KeyEpoch, LineageId,
@@ -20,6 +20,7 @@ use crate::store::{
 };
 use crate::{EXTENT_MAX_BYTES, PACK_MAGIC, PACK_MAX_BYTES, PACK_VERSION, digest_to_hex, sha384};
 use abi::Errno;
+use aes_gcm::Aes256Gcm;
 use std::collections::HashMap;
 use vfs::Result;
 
@@ -112,6 +113,7 @@ pub struct PackBuilder {
     streaming: bool,
     encryption: Option<PackEncryptionCtx>,
     current_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]>,
+    current_pack_cipher: Option<Aes256Gcm>,
 }
 
 impl PackBuilder {
@@ -222,11 +224,11 @@ impl PackBuilder {
     /// into a new pack, a fresh random 256-bit `pack_salt` is generated and `block_ordinal`
     /// resets to `0`.
     pub fn push_block(&mut self, plaintext: &[u8]) -> Result<Digest> {
-        let Some(ctx) = self.encryption.clone() else {
+        if self.encryption.is_none() {
             let digest = sha384(plaintext);
             self.push(digest, plaintext)?;
             return Ok(digest);
-        };
+        }
         if plaintext.is_empty() {
             return Err(Errno::EINVAL);
         }
@@ -252,21 +254,36 @@ impl PackBuilder {
         if self.current_encoded_size() + added > PACK_MAX_BYTES {
             return Err(Errno::EFBIG);
         }
+        let ctx = self.encryption.as_ref().expect("checked above");
         let salt = match self.current_salt {
             Some(s) => s,
             None => {
                 let s = generate_pack_salt()?;
+                let cipher = derive_pack_cipher(ctx, &s)?;
                 self.current_salt = Some(s);
+                self.current_pack_cipher = Some(cipher);
                 s
             }
         };
+        let cipher = match self.current_pack_cipher.as_ref() {
+            Some(c) => c,
+            None => {
+                let c = derive_pack_cipher(ctx, &salt)?;
+                self.current_pack_cipher.insert(c)
+            }
+        };
         let ordinal = u64::try_from(self.entries.len()).map_err(|_| Errno::EFBIG)?;
-        let (digest, stored, flags) =
-            seal_encrypted_pack_block(&ctx, &salt, ordinal, 0, plaintext)?;
-        debug_assert_eq!(stored.len(), stored_len);
         let offset = u32::try_from(self.payload.len()).map_err(|_| Errno::EFBIG)?;
-        let len = u32::try_from(stored.len()).map_err(|_| Errno::EFBIG)?;
-        self.payload.extend_from_slice(&stored);
+        let len = u32::try_from(stored_len).map_err(|_| Errno::EFBIG)?;
+        let (digest, flags) = seal_encrypted_pack_block_into(
+            ctx,
+            cipher,
+            &salt,
+            ordinal,
+            0,
+            plaintext,
+            &mut self.payload,
+        )?;
         let idx = self.entries.len();
         self.entries.push(PackIndexEntry {
             digest,
@@ -285,8 +302,10 @@ impl PackBuilder {
         }
         let payload = std::mem::take(&mut self.payload);
         let entries = std::mem::take(&mut self.entries);
-        // Always clear `current_salt` so the next pack generates a fresh random 256-bit salt.
+        // Always clear `current_salt` and cached pack cipher so the next pack generates a fresh
+        // random 256-bit salt and derived cipher.
         self.current_salt = None;
+        self.current_pack_cipher = None;
         if self.streaming {
             self.seen.clear();
         }
@@ -512,14 +531,26 @@ pub fn encode_encrypted_pack(ctx: &PackEncryptionCtx, blocks: &[&[u8]]) -> Resul
         return Err(Errno::EINVAL);
     }
     let pack_salt = generate_pack_salt()?;
-    let mut payload = Vec::new();
+    let cipher = derive_pack_cipher(ctx, &pack_salt)?;
+    let total_payload_est: usize = blocks
+        .iter()
+        .map(|b| b.len().saturating_add(PACK_ENC_FRAMING_BYTES as usize))
+        .sum();
+    let mut payload = Vec::with_capacity(total_payload_est.min(PACK_MAX_BYTES));
     let mut entries = Vec::with_capacity(blocks.len());
     for (i, plaintext) in blocks.iter().enumerate() {
         let ordinal = u64::try_from(i).map_err(|_| Errno::EFBIG)?;
-        let (digest, stored, flags) =
-            seal_encrypted_pack_block(ctx, &pack_salt, ordinal, 0, plaintext)?;
         let offset = u32::try_from(payload.len()).map_err(|_| Errno::EFBIG)?;
-        let len = u32::try_from(stored.len()).map_err(|_| Errno::EFBIG)?;
+        let (digest, flags) = seal_encrypted_pack_block_into(
+            ctx,
+            &cipher,
+            &pack_salt,
+            ordinal,
+            0,
+            plaintext,
+            &mut payload,
+        )?;
+        let len = u32::try_from(payload.len() - offset as usize).map_err(|_| Errno::EFBIG)?;
         let entry = PackIndexEntry {
             digest,
             offset,
@@ -528,7 +559,6 @@ pub fn encode_encrypted_pack(ctx: &PackEncryptionCtx, blocks: &[&[u8]]) -> Resul
             flags,
         };
         validate_v2_pack_entry(&entry, ctx.key_epoch, Errno::EFBIG, Errno::EINVAL)?;
-        payload.extend_from_slice(&stored);
         entries.push(entry);
     }
     encode_pack_parts(payload, entries, ctx.key_epoch, ctx.origin_lineage_id)

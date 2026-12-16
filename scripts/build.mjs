@@ -1,6 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { rm, mkdir, readFile, writeFile, readdir, stat, realpath, rename } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -37,6 +39,152 @@ const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' })
 const copy = async (from, to) => writeFile(to, await readFile(from));
 const fileSha384 = async relPath => createHash('sha384').update(await readFile(join(out, relPath))).digest('hex');
 const fileVersion = async relPath => (await fileSha384(relPath)).slice(0, 16);
+
+const wasmSectionDecoder = new TextDecoder('utf-8', { fatal: true });
+function readWasmLebU32(bytes, state) {
+  let value = 0;
+  let shift = 0;
+  for (;;) {
+    if (state.at >= bytes.length || shift > 28) throw new Error('Invalid WebAssembly LEB128 u32');
+    const byte = bytes[state.at++];
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return value >>> 0;
+    shift += 7;
+  }
+}
+
+// S1: Spec-compliant stripper removing `custom:name`, `producers`, `sourceMappingURL`, and
+// DWARF `.debug_*` custom sections from shipped WebAssembly binaries without touching code/data.
+function stripWasmCustomSections(bytes) {
+  if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+    throw new Error('Expected a valid WebAssembly binary header');
+  }
+  const kept = [bytes.subarray(0, 8)];
+  const state = { at: 8 };
+  let removed = 0;
+  while (state.at < bytes.length) {
+    const secStart = state.at;
+    const id = bytes[state.at++];
+    const len = readWasmLebU32(bytes, state);
+    const bodyStart = state.at;
+    const secEnd = bodyStart + len;
+    if (secEnd > bytes.length) throw new Error('Truncated WebAssembly section');
+    let drop = false;
+    if (id === 0) {
+      const nameState = { at: bodyStart };
+      const nameLen = readWasmLebU32(bytes, nameState);
+      if (nameState.at + nameLen <= secEnd) {
+        const name = wasmSectionDecoder.decode(bytes.subarray(nameState.at, nameState.at + nameLen));
+        if (name === 'name' || name === 'producers' || name === 'sourceMappingURL' || name.startsWith('.debug_')) {
+          drop = true;
+        }
+      }
+    }
+    if (drop) {
+      removed += secEnd - secStart;
+    } else {
+      kept.push(bytes.subarray(secStart, secEnd));
+    }
+    state.at = secEnd;
+  }
+  if (removed === 0) {
+    if (!WebAssembly.validate(bytes)) {
+      throw new Error('WebAssembly validation failed');
+    }
+    return bytes;
+  }
+  const stripped = new Uint8Array(bytes.byteLength - removed);
+  let off = 0;
+  for (const part of kept) {
+    stripped.set(part, off);
+    off += part.byteLength;
+  }
+  if (!WebAssembly.validate(stripped)) {
+    throw new Error('WebAssembly validation failed after custom section stripping');
+  }
+  return stripped;
+}
+
+async function stripWasmFile(filePath) {
+  const raw = new Uint8Array(await readFile(filePath));
+  const stripped = stripWasmCustomSections(raw);
+  if (stripped !== raw) {
+    await writeFile(filePath, stripped);
+  }
+}
+
+let resolvedWasmOptCache = undefined;
+function resolveWasmOpt() {
+  if (resolvedWasmOptCache !== undefined) return resolvedWasmOptCache;
+  const candidates = [join(root, 'node_modules/.bin/wasm-opt')];
+  try {
+    const req = createRequire(import.meta.url);
+    candidates.push(req.resolve('binaryen/bin/wasm-opt'));
+  } catch { /* check worktree parent or PATH */ }
+  try {
+    const gitPath = join(root, '.git');
+    if (existsSync(gitPath)) {
+      const gitText = readFileSync(gitPath, 'utf8').trim();
+      const match = /^gitdir:\s*(.+)$/.exec(gitText);
+      if (match) {
+        const commonParent = resolve(dirname(resolve(root, match[1])), '../..');
+        candidates.push(join(commonParent, 'node_modules/.bin/wasm-opt'));
+      }
+    }
+  } catch { /* ignore */ }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      // npm `binaryen` ships `wasm-opt` as a Node JS script (`#!/usr/bin/env node`).
+      let viaNode = false;
+      try {
+        const head = readFileSync(candidate, 'utf8').slice(0, 64);
+        viaNode = head.startsWith('#!') && head.includes('node');
+      } catch { /* assume native binary */ }
+      resolvedWasmOptCache = { command: viaNode ? process.execPath : candidate, prefixArgs: viaNode ? [candidate] : [] };
+      return resolvedWasmOptCache;
+    }
+  }
+  resolvedWasmOptCache = { command: 'wasm-opt', prefixArgs: [] };
+  return resolvedWasmOptCache;
+}
+
+// Standard WebAssembly 2.0 browser-supported features (avoid `--all-features`, which in
+// Binaryen >= 132 enables experimental `compact-imports` (`0x7f`) rejected by V8/browsers).
+const WASM_OPT_BROWSER_FEATURES = [
+  '--enable-bulk-memory',
+  '--enable-sign-ext',
+  '--enable-mutable-globals',
+  '--enable-nontrapping-float-to-int',
+  '--enable-reference-types',
+  '--enable-multivalue',
+  '--enable-simd',
+];
+
+function runWasmOpt(wasmPath, label, optFlags = ['-Oz']) {
+  const tool = resolveWasmOpt();
+  const args = [
+    ...tool.prefixArgs,
+    ...optFlags,
+    ...WASM_OPT_BROWSER_FEATURES,
+    '--strip-debug',
+    '--strip-producers',
+    '-o',
+    wasmPath,
+    wasmPath,
+  ];
+  const res = spawnSync(tool.command, args, { stdio: 'inherit' });
+  if (res.error) {
+    if (res.error.code === 'ENOENT' && tool.command === 'wasm-opt') return false;
+    throw res.error;
+  }
+  if (res.status !== 0) {
+    throw new Error(`wasm-opt failed on ${label} (status ${res.status})`);
+  }
+  if (!WebAssembly.validate(readFileSync(wasmPath))) {
+    throw new Error(`wasm-opt produced invalid WebAssembly for ${label}`);
+  }
+  return true;
+}
 async function copyTree(from, to) {
   await mkdir(to, { recursive: true });
   for (const item of await readdir(from, { withFileTypes: true })) {
@@ -45,7 +193,7 @@ async function copyTree(from, to) {
     else await copy(join(from, item.name), join(to, item.name));
   }
 }
-const serviceBins = ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app'];
+const serviceBins = ['supervise', 'init', 'early_init', 'mountd', 'exportd', 'kubelet', 'netd', 'compositor', 'desktop-shell', 'greeter', 'gui-sample-doc', 'gui-sample-pixel', 'osh', 'terminal', 'files', 'mounts', 'settings', 'editor', 'preview', 'present-app', 'sysmon'];
 const systemAssets = ['coreutils', 'utilities', 'dash', ...serviceBins.filter(name => name !== 'early_init')]
   .map(name => `/usr/bin/${name}.wasm`);
 const previews = [
@@ -156,7 +304,8 @@ if (webOnly) {
   const target = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })).target_directory;
   await mkdir(join(out, 'pkg'), { recursive: true });
   run('cargo', ['build', '--locked', '-p', 'os-ui', '--target', 'wasm32-unknown-unknown', '--release']);
-  run('wasm-bindgen', ['--target', 'web', '--out-dir', join(out, 'pkg'), '--out-name', 'frontend', join(target, 'wasm32-unknown-unknown/release/os_ui.wasm')]);
+  run('wasm-bindgen', ['--target', 'web', '--remove-name-section', '--out-dir', join(out, 'pkg'), '--out-name', 'frontend', join(target, 'wasm32-unknown-unknown/release/os_ui.wasm')]);
+  await stripWasmFile(join(out, 'pkg/frontend_bg.wasm'));
   // Pin frontend.js -> frontend_bg.wasm by content hash so a browser or proxy cache can never
   // pair a freshly fetched JS glue file with a stale cached Wasm binary (WebAssembly.LinkError).
   const frontendWasmV = await fileVersion('pkg/frontend_bg.wasm');
@@ -174,7 +323,8 @@ if (webOnly) {
   for (const [feature, profile, bins] of previews) {
     run('cargo', ['build', '--locked', '-p', 'os-preview', '--target', 'wasm32-unknown-unknown', '--profile', profile, '--features', feature + ',worker', ...bins.flatMap(bin => ['--bin', bin])]);
     for (const bin of bins) {
-      run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', bin, join(target, 'wasm32-unknown-unknown', profile, bin + '.wasm')]);
+      run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', bin, join(target, 'wasm32-unknown-unknown', profile, bin + '.wasm')]);
+      await stripWasmFile(join(out, bin + '_bg.wasm'));
     }
   }
   run('cargo', ['build', '--locked', '--release', '--target', 'wasm32-wasip1', '--manifest-path', 'crates/coreutils/Cargo.toml', '--target-dir', join(target, 'coreutils')]);
@@ -189,40 +339,38 @@ if (webOnly) {
   run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
   run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
   run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/size/os_client_kernel.wasm')]);
+  await stripWasmFile(join(out, 'client_kernel_bg.wasm'));
   run('cargo', ['build', '--locked', '-p', 'pqc-verify', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
-  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_verify', join(target, 'wasm32-unknown-unknown/size/pqc_verify.wasm')]);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', 'pqc_verify', join(target, 'wasm32-unknown-unknown/size/pqc_verify.wasm')]);
   const pqcVerifyWasmPath = join(out, 'pqc_verify_bg.wasm');
-  const wasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcVerifyWasmPath, pqcVerifyWasmPath], { stdio: 'inherit' });
-  if (wasmOpt.error && wasmOpt.error.code !== 'ENOENT') throw wasmOpt.error;
-  if (!wasmOpt.error && wasmOpt.status !== 0) {
-    throw new Error(`wasm-opt failed on pqc_verify_bg.wasm (status ${wasmOpt.status})`);
-  }
+  runWasmOpt(pqcVerifyWasmPath, 'pqc_verify_bg.wasm', ['-Oz']);
+  await stripWasmFile(pqcVerifyWasmPath);
   await rename(join(out, 'pqc_verify.js'), join(out, 'pqc-verify.js'));
   run('cargo', ['build', '--locked', '-p', 'pqc-auth', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
-  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_auth', join(target, 'wasm32-unknown-unknown/size/pqc_auth.wasm')]);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', 'pqc_auth', join(target, 'wasm32-unknown-unknown/size/pqc_auth.wasm')]);
   const pqcAuthWasmPath = join(out, 'pqc_auth_bg.wasm');
-  const pqcAuthWasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcAuthWasmPath, pqcAuthWasmPath], { stdio: 'inherit' });
-  if (pqcAuthWasmOpt.error && pqcAuthWasmOpt.error.code !== 'ENOENT') throw pqcAuthWasmOpt.error;
-  if (!pqcAuthWasmOpt.error && pqcAuthWasmOpt.status !== 0) {
-    throw new Error(`wasm-opt failed on pqc_auth_bg.wasm (status ${pqcAuthWasmOpt.status})`);
-  }
+  runWasmOpt(pqcAuthWasmPath, 'pqc_auth_bg.wasm', ['-Oz']);
+  await stripWasmFile(pqcAuthWasmPath);
   await rename(join(out, 'pqc_auth.js'), join(out, 'pqc-auth.js'));
   run('cargo', ['build', '--locked', '-p', 'pqc-tunnel', '--target', 'wasm32-unknown-unknown', '--profile', 'size', '--features', 'wasm']);
-  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_tunnel', join(target, 'wasm32-unknown-unknown/size/pqc_tunnel.wasm')]);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', 'pqc_tunnel', join(target, 'wasm32-unknown-unknown/size/pqc_tunnel.wasm')]);
   const pqcTunnelWasmPath = join(out, 'pqc_tunnel_bg.wasm');
-  const pqcTunnelWasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcTunnelWasmPath, pqcTunnelWasmPath], { stdio: 'inherit' });
-  if (pqcTunnelWasmOpt.error && pqcTunnelWasmOpt.error.code !== 'ENOENT') throw pqcTunnelWasmOpt.error;
-  if (!pqcTunnelWasmOpt.error && pqcTunnelWasmOpt.status !== 0) {
-    throw new Error(`wasm-opt failed on pqc_tunnel_bg.wasm (status ${pqcTunnelWasmOpt.status})`);
-  }
+  runWasmOpt(pqcTunnelWasmPath, 'pqc_tunnel_bg.wasm', ['-Oz']);
+  await stripWasmFile(pqcTunnelWasmPath);
   await rename(join(out, 'pqc_tunnel.js'), join(out, 'pqc-tunnel.js'));
 
   const { default: binaryen } = await import('binaryen');
   for (const asset of systemAssets) {
-    const raw = new Uint8Array(await readFile(join(out, asset)));
-    const rv1 = await transformImage(binaryen, raw, 'resources-v1');
-    await writeFile(join(out, asset + '.rv1'), rv1);
+    const assetPath = join(out, asset);
+    const raw = new Uint8Array(await readFile(assetPath));
+    const rv1 = stripWasmCustomSections(await transformImage(binaryen, raw, 'resources-v1'));
+    await writeFile(assetPath + '.rv1', rv1);
+    const strippedRaw = stripWasmCustomSections(raw);
+    if (strippedRaw !== raw) {
+      await writeFile(assetPath, strippedRaw);
+    }
   }
+  await stripWasmFile(join(out, 'usr/bin/early_init.wasm'));
 }
 const frontendJsV = await fileVersion('pkg/frontend.js');
 for (const [, , bins] of previews) {
@@ -378,6 +526,13 @@ await writeFile(join(out, presentAsset), JSON.stringify({
   css: tooltipCss + '\n' + (await readFile('web/gui/present/present.css', 'utf8')),
   js: tooltipJs + '\n' + (await readFile('web/gui/present/present.js', 'utf8')),
 }));
+const sysmonAsset = '/usr/share/gui/sysmon/sysmon.json';
+await mkdir(dirname(join(out, sysmonAsset)), { recursive: true });
+await writeFile(join(out, sysmonAsset), JSON.stringify({
+  html: await readFile('web/gui/sysmon/index.html', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/sysmon/sysmon.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/sysmon/sysmon.js', 'utf8')),
+}));
 const osConfigAsset = '/usr/share/os/config.json';
 await mkdir(dirname(join(out, osConfigAsset)), { recursive: true });
 await writeFile(join(out, osConfigAsset), JSON.stringify({ version: 1, games }));
@@ -388,7 +543,7 @@ const transformed = { format: LOCAL_FORMAT, digests: transformedDigests };
 // What the kernel's /usr says of its binaries (crates/worker/src/usr.rs), which it cannot ask the
 // assets: their sizes, plus pre-transformed sidecar integrity metadata.
 const sizes = {};
-for (const asset of [...systemAssets, docAsset, terminalAsset, filesAsset, mountsAsset, settingsAsset, editorAsset, previewAsset, presentAsset, osConfigAsset, associationsAsset, '/pkg/frontend_bg.wasm']) sizes[asset] = (await stat(join(out, asset))).size;
+for (const asset of [...systemAssets, docAsset, terminalAsset, filesAsset, mountsAsset, settingsAsset, editorAsset, previewAsset, presentAsset, sysmonAsset, osConfigAsset, associationsAsset, '/pkg/frontend_bg.wasm']) sizes[asset] = (await stat(join(out, asset))).size;
 await writeFile(join(out, 'usr/manifest.json'), JSON.stringify({ ...sizes, transformed }));
 await build({
   absWorkingDir: root,
@@ -463,9 +618,20 @@ const pageWorkerDefine = {
   ...pqcAuthDefine,
   ...pqcTunnelDefine,
 };
-await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
-  splitting: true,
+const bridgeBuild = await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
+  splitting: true, metafile: true,
   chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
+const bridgeStaticPreloads = [];
+for (const [outputRel, info] of Object.entries(bridgeBuild.metafile?.outputs ?? {})) {
+  if (!outputRel.endsWith('/bridge.js') && outputRel !== 'bridge.js') continue;
+  for (const imp of info.imports ?? []) {
+    if (imp.kind !== 'import-statement') continue;
+    const relChunk = relative(out, resolve(root, imp.path)).split(sep).join('/');
+    if (relChunk.startsWith('chunks/') && relChunk.endsWith('.js')) {
+      bridgeStaticPreloads.push(`./${relChunk}`);
+    }
+  }
+}
 await build({ absWorkingDir: root, entryPoints: { 'console-window': 'web/console-window.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
 await build({ absWorkingDir: root, entryPoints: { 'gui-session': 'web/gui/session.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
 for (const name of ['greeter', 'shell-session']) await build({ absWorkingDir: root, entryPoints: { [name]: 'web/' + name + '.js' }, external: ['./pkg/*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });
@@ -495,6 +661,12 @@ for (const name of ['index.html', 'console.html', 'login.html', 'shell.html', 'g
   let html = await readFile('web/' + name, 'utf8');
   for (const [ref, version] of Object.entries(assetVersions)) {
     html = html.replaceAll(`"${ref}"`, `"${ref}?v=${version}"`).replaceAll(`'${ref}'`, `'${ref}?v=${version}'`);
+  }
+  if (name === 'index.html' && bridgeStaticPreloads.length > 0) {
+    const chunkPreloadTags = bridgeStaticPreloads
+      .map(href => `<link rel="modulepreload" href="${href}">`)
+      .join('');
+    html = html.replace('</head>', `${chunkPreloadTags}</head>`);
   }
   await writeFile(join(out, name), html);
 }

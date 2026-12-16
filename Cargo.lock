@@ -3506,6 +3506,7 @@ dependencies = [
  "os-net-policy",
  "os-posix",
  "os-preview",
+ "os-varlink",
  "pqc-auth",
  "pulldown-cmark",
  "pulldown-latex",

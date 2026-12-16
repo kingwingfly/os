@@ -640,19 +640,25 @@ async function loadPinnedPqcArtifact({
     throw new Error(`Pinned ${filename} SHA-384 mismatch.`);
   }
   if (cachesApi?.open) {
-    try {
-      const cache = await cachesApi.open(PQC_VERIFY_CACHE_NAME);
-      const headers = new Headers({
-        'Content-Type': mime,
-        'Cross-Origin-Opener-Policy': 'same-origin',
-        'Cross-Origin-Embedder-Policy': 'require-corp',
-        'Cross-Origin-Resource-Policy': 'same-origin',
-        'Cache-Control': 'no-cache',
-        ETag: `"${expectedSha}"`,
-      });
-      await cache.put(`/${filename}?sha384=${expectedSha}`, new Response(bytes.slice(), { status: 200, headers }));
-      await cache.put(`/${filename}`, new Response(bytes.slice(), { status: 200, headers }));
-    } catch { /* best-effort cache */ }
+    // W3/W4: Best-effort cache population runs non-blocking after SHA-384 verification so cold
+    // boot never stalls on Cache Storage writes (durable offline installs await their own writes).
+    const cacheHeaders = new Headers({
+      'Content-Type': mime,
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cache-Control': 'no-cache',
+      ETag: `"${expectedSha}"`,
+    });
+    const byHashBytes = bytes.slice();
+    const byNameBytes = bytes.slice();
+    void Promise.resolve()
+      .then(() => cachesApi.open(PQC_VERIFY_CACHE_NAME))
+      .then(cache => Promise.all([
+        cache.put(`/${filename}?sha384=${expectedSha}`, new Response(byHashBytes, { status: 200, headers: cacheHeaders })),
+        cache.put(`/${filename}`, new Response(byNameBytes, { status: 200, headers: cacheHeaders })),
+      ]))
+      .catch(() => { /* best-effort cache */ });
   }
   return bytes;
 }
@@ -2456,7 +2462,6 @@ export async function authenticateOnlineReleaseV4(targetReleaseId, options = {})
   const nowSec = resolveNowSec(options);
   const fetchFn = options.fetch ?? globalThis.fetch;
   const idb = options.indexedDB !== undefined ? options.indexedDB : globalThis.indexedDB;
-  const pqc = await loadPqcVerify(options);
 
   const fetchCapped = async (path, label) => {
     const response = await fetchFn(path, { cache: 'no-store' });
@@ -2464,9 +2469,11 @@ export async function authenticateOnlineReleaseV4(targetReleaseId, options = {})
     return readResponseBytesCapped(response, MANIFEST_MAX, label);
   };
 
-  // Fetch all online artifacts BEFORE reading/reconciling IDB trust so concurrent commits
-  // during network I/O are observed cleanly in the post-await trust verification loop!
+  // W3/W4: Parallelize `loadPqcVerify()` alongside all 7 independent online metadata fetches
+  // BEFORE reading/reconciling IDB trust so concurrent commits during network I/O are observed
+  // cleanly in the post-await trust verification loop!
   const [
+    pqc,
     entriesBytes,
     manifestBytes,
     sigBytes,
@@ -2475,6 +2482,7 @@ export async function authenticateOnlineReleaseV4(targetReleaseId, options = {})
     initramfsDescBytes,
     initramfsSigBytes,
   ] = await Promise.all([
+    loadPqcVerify(options),
     fetchCapped('/boot/entries', '/boot/entries'),
     fetchCapped(`/boot/releases/${targetReleaseId}/manifest.json`, 'release manifest'),
     fetchCapped(`/boot/releases/${targetReleaseId}/signature.json`, 'release signature'),
@@ -2635,11 +2643,15 @@ export function verifyRelease(options = {}) {
   let pending;
   pending = (async () => {
     const nowSec = resolveNowSec(options);
-    const initialState = await readOfflineState();
-    const local = await readLocalPinned(releaseId, initialState);
-
-    // B1: NEVER derive the verifier digest from an unverified manifest or mutable IDB generation metadata!
-    const pqc = await loadPqcVerify(options);
+    // B1 + W3/W4: NEVER derive the verifier digest from an unverified manifest or mutable IDB
+    // generation metadata; load compile-time-pinned `pqc-verify` concurrently with local state/OPFS probe!
+    const [{ initialState, local }, pqc] = await Promise.all([
+      readOfflineState().then(async state => ({
+        initialState: state,
+        local: await readLocalPinned(releaseId, state),
+      })),
+      loadPqcVerify(options),
+    ]);
 
     if (local) {
       const { bytes, signature, manifest: release } = local;
@@ -2693,20 +2705,20 @@ export function verifyRelease(options = {}) {
       return;
     }
 
-    // Online path: perform ALL network fetches FIRST so B3 checks against the latest committed IDB
-    // trust head AFTER awaiting network I/O (never authorizing against a pre-await stale head!).
+    // Online path: perform ALL network fetches concurrently FIRST so B3 checks against the latest
+    // committed IDB trust head AFTER awaiting network I/O (never authorizing against a stale head!).
     const get = async path => {
       const response = await fetch(path, { cache: 'no-store' });
       if (!response.ok) throw new Error('The release is unavailable. Open recovery.');
       return response;
     };
-    const entriesBytes = await readResponseBytesCapped(await get('/boot/entries'), MANIFEST_MAX, '/boot/entries');
-    const entries = parseStrictJsonBytes(entriesBytes, '/boot/entries');
-    validateBootEntriesHeader(entries);
-    const [bytes, sigBytes] = await Promise.all([
+    const [entriesBytes, bytes, sigBytes] = await Promise.all([
+      get('/boot/entries').then(r => readResponseBytesCapped(r, MANIFEST_MAX, '/boot/entries')),
       get(`/boot/releases/${releaseId}/manifest.json`).then(r => readResponseBytesCapped(r, MANIFEST_MAX, 'release manifest')),
       get(`/boot/releases/${releaseId}/signature.json`).then(r => readResponseBytesCapped(r, MANIFEST_MAX, 'release signature')),
     ]);
+    const entries = parseStrictJsonBytes(entriesBytes, '/boot/entries');
+    validateBootEntriesHeader(entries);
     const signature = parseStrictJsonBytes(sigBytes, 'release signature');
     if (await sha384Hex(bytes) !== releaseId) {
       throw new Error('Release digest mismatch.');

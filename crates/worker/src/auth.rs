@@ -1105,7 +1105,7 @@ mod tests {
             handoff_sha384_hex: item_none.clone(),
         };
         assert_eq!(
-            rotate_identity_staged_digests_sha384(&[d_none.clone()]).unwrap(),
+            rotate_identity_staged_digests_sha384(std::slice::from_ref(&d_none)).unwrap(),
             rotate_identity_staged_digests_sha384(&[d_empty]).unwrap(),
         );
         let d_u10 = StagedHandoffDigest {

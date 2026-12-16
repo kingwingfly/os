@@ -7251,3 +7251,267 @@ test('Phase 3 R2 H13/H14/H15/H16: strict outer-vs-manifest parity, scope_org_id 
   }
 });
 
+// ---------------------------------------------------------------------------
+// Wave 2A Security Regression Tests: vault-host.js H3 (browser Worker origin
+// pinning & header stripping), M4 (server PK pinning when persistReload:false
+// or strictVolatile:true), and pqc-auth-client.js F9 (redirect: 'error').
+// ---------------------------------------------------------------------------
+test('Wave 2A H3, M4 & F9: vault-host pins browser Worker origin/headers, enforces server PK pin on persistReload:false/strictVolatile, and pqc-auth-client sets redirect:error', async () => {
+  const mod = await loadPqcAuth();
+  const hub = createMockBroadcastHub();
+  const idb = createMockIdbFactory();
+  const storage = createMockStorage();
+  const server = createMockCloudAuthServer(mod);
+
+  // 1. Register & unlock victim Alice cleanly first.
+  const kernel = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: idb,
+    BroadcastChannel: hub.BroadcastChannel,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice_w2a', cloud_uid: 1000 }),
+  });
+  try {
+    const reg = await pqcCloudRegister('alice_w2a', 'Alice-Wave2A-Pass-2026!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    });
+    assert.equal(reg.vault.unlocked, true);
+
+    // M4-a: Compromised page JS attempts `vault_prepare_enrollment` + `vault_commit_staged`
+    // with forged attacker PKs & `persistReload: false` (and `origin: server.origin`).
+    // Worker MUST verify `/api/cloud-auth/status`, reject with `share_metadata_mismatch`, and
+    // leave custody LOCKED!
+    const forgedPrep = await kernel.request('vault_prepare_enrollment', {
+      userId: reg.user_id,
+      password: 'Attacker-Forged-Pass-2026!',
+    });
+    await assert.rejects(
+      () => kernel.request('vault_commit_staged', {
+        stageId: forgedPrep.stageId,
+        expectedEpoch: forgedPrep.epoch,
+        expectedLockEpoch: forgedPrep.lockEpoch,
+        serverEcho: forgedPrep.enrollment,
+        persistReload: false,
+        origin: server.origin,
+      }),
+      err => err?.code === 'share_metadata_mismatch',
+      'M4: forged vault_commit_staged with persistReload:false MUST fail closed against /api/cloud-auth/status',
+    );
+    assert.equal(kernel.getBundleSnapshot(), null, 'M4: rejected commit must leave Worker custody locked');
+
+    // M4-b: Forged `vault_commit_staged` when `strictVolatile: true` MUST ALSO fail closed!
+    await kernel.request('vault_set_strict_volatile', { enabled: true, broadcast: false });
+    const forgedStrictPrep = await kernel.request('vault_prepare_enrollment', {
+      userId: reg.user_id,
+      password: 'Attacker-Strict-Pass-2026!',
+    });
+    await assert.rejects(
+      () => kernel.request('vault_commit_staged', {
+        stageId: forgedStrictPrep.stageId,
+        expectedEpoch: forgedStrictPrep.epoch,
+        expectedLockEpoch: forgedStrictPrep.lockEpoch,
+        serverEcho: forgedStrictPrep.enrollment,
+        persistReload: true,
+        strictVolatile: true,
+        origin: server.origin,
+      }),
+      err => err?.code === 'share_metadata_mismatch',
+      'M4: forged vault_commit_staged under strictVolatile:true MUST fail closed against /api/cloud-auth/status',
+    );
+    assert.equal(kernel.getBundleSnapshot(), null);
+
+    // M4-c: `vault_unwrap_and_install` with `persistReload: false` and mismatched user/PKs
+    // (valid bundle for a different user than currently signed-in server session) MUST fail closed!
+    const forgedUnwrap = mod.wasm_generate_user_enrollment_with_bundle_bytes(reg.user_id, 'Other-Bundle-Pass-1!');
+    forgedUnwrap.bundle_bytes.fill(0);
+    const forgedPub = JSON.parse(forgedUnwrap.public_json);
+    await assert.rejects(
+      () => kernel.request('vault_unwrap_and_install', {
+        password: 'Other-Bundle-Pass-1!',
+        userId: reg.user_id,
+        kdfParamsJson: JSON.stringify(forgedPub.kdf_params),
+        pwWrappedJson: JSON.stringify(forgedPub.pw_wrapped_keys),
+        keyVersion: forgedPub.key_version,
+        expectedKemPkB64: forgedPub.ml_kem_1024_pk_b64,
+        expectedDsaPkB64: forgedPub.ml_dsa_87_pk_b64,
+        persistReload: false,
+        origin: server.origin,
+      }),
+      err => err?.code === 'share_metadata_mismatch',
+      'M4: vault_unwrap_and_install with persistReload:false MUST verify PKs against /api/cloud-auth/status',
+    );
+    assert.equal(kernel.getBundleSnapshot(), null);
+
+    // M4-d: Legitimate `vault_unwrap_and_install` with `persistReload: false` matching server PKs SUCCEEDS!
+    const aliceUser = server.users.get('alice_w2a');
+    const legitUnlock = await kernel.request('vault_unwrap_and_install', {
+      password: 'Alice-Wave2A-Pass-2026!',
+      userId: aliceUser.user_id,
+      kdfParamsJson: JSON.stringify(aliceUser.kdf),
+      pwWrappedJson: JSON.stringify(aliceUser.pw_wrapped_keys),
+      keyVersion: aliceUser.key_version,
+      expectedKemPkB64: aliceUser.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: aliceUser.ml_dsa_87_pk_b64,
+      persistReload: false,
+      origin: server.origin,
+    });
+    assert.equal(legitUnlock.unlocked, true);
+    assert.equal(legitUnlock.userId, aliceUser.user_id);
+
+    // H3 (BroadcastChannel monotonicity): remote BroadcastChannel message with `enabled: false`
+    // MUST NOT disable `strictVolatile` once enabled!
+    assert.equal(kernel.host.isStrictVolatile(), true);
+    const spoofChan = new hub.BroadcastChannel('os-vault-sync');
+    spoofChan.postMessage({ type: 'vault-strict-volatile', enabled: false, senderId: 'attacker-page' });
+    spoofChan.close();
+    assert.equal(
+      kernel.host.isStrictVolatile(),
+      true,
+      'H3: untrusted BroadcastChannel vault-strict-volatile(false) MUST NOT disable strictVolatile',
+    );
+  } finally {
+    kernel.close();
+  }
+
+  // 2. H3 & M4 in simulated browser Worker runtime (`self.location.origin` set, no Node fetchImpl):
+  //    - `workerFetchJson` pins strictly to `self.location.origin`
+  //    - rejects cross-origin `args.origin` with `forbidden_origin` (ZERO outbound fetch)
+  //    - ignores untrusted caller `args.headers` overrides (e.g. Authorization / X-Spoof)
+  //    - sets `redirect: 'error'` and `credentials: 'same-origin'`
+  //    - enforces M4 PK check even when `args.origin` is omitted AND `persistReload: false`!
+  const savedSelf = globalThis.self;
+  const savedFetch = globalThis.fetch;
+  const capturedWorkerFetches = [];
+  const workerOrigin = 'https://os.worker.test';
+  try {
+    globalThis.self = { location: { origin: workerOrigin } };
+    globalThis.fetch = async (url, init) => {
+      const hdrs = {};
+      if (init?.headers instanceof Headers) {
+        for (const [k, v] of init.headers.entries()) hdrs[k.toLowerCase()] = v;
+      } else if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers)) hdrs[k.toLowerCase()] = v;
+      }
+      capturedWorkerFetches.push({
+        url: String(url),
+        method: init?.method ?? 'GET',
+        redirect: init?.redirect,
+        credentials: init?.credentials,
+        headers: hdrs,
+      });
+      // Delegate same-origin API requests to our mock Cloud Auth server (rewriting origin).
+      const parsed = new URL(String(url));
+      assert.equal(parsed.origin, workerOrigin, 'H3: browser Worker fetch MUST stay strictly on self.location.origin');
+      return server.fetchFn(`${server.origin}${parsed.pathname}${parsed.search}`, init);
+    };
+
+    const workerIdb = createMockIdbFactory();
+    const aliceUser = server.users.get('alice_w2a');
+    const browserHost = createVaultHost({
+      wasmModule: mod,
+      idbFactory: workerIdb,
+      getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice_w2a', cloud_uid: aliceUser.uid }),
+    });
+    try {
+      // M4 inside browser Worker WITHOUT args.origin and WITH persistReload: false -> STILL rejects forged PKs!
+      const forgedBrowserPrep = await browserHost.handleRpc('vault_prepare_enrollment', {
+        userId: aliceUser.user_id,
+        password: 'Browser-Forged-Pass-2026!',
+      });
+      await assert.rejects(
+        () => browserHost.handleRpc('vault_commit_staged', {
+          stageId: forgedBrowserPrep.stageId,
+          expectedEpoch: forgedBrowserPrep.epoch,
+          expectedLockEpoch: forgedBrowserPrep.lockEpoch,
+          serverEcho: forgedBrowserPrep.enrollment,
+          persistReload: false,
+        }),
+        err => err?.code === 'share_metadata_mismatch',
+        'M4: browser Worker MUST enforce server PK pin on persistReload:false even without args.origin',
+      );
+      assert.equal(browserHost._debugGetBundleCopyForTests(), null);
+
+      // Legit unlock in browser Worker succeeds cleanly.
+      const unlocked = await browserHost.handleRpc('vault_unwrap_and_install', {
+        password: 'Alice-Wave2A-Pass-2026!',
+        userId: aliceUser.user_id,
+        kdfParamsJson: JSON.stringify(aliceUser.kdf),
+        pwWrappedJson: JSON.stringify(aliceUser.pw_wrapped_keys),
+        keyVersion: aliceUser.key_version,
+        expectedKemPkB64: aliceUser.ml_kem_1024_pk_b64,
+        expectedDsaPkB64: aliceUser.ml_dsa_87_pk_b64,
+        persistReload: false,
+      });
+      assert.equal(unlocked.unlocked, true);
+
+      // H3: Cross-origin `vault_rebind_reload` MUST fail closed with `forbidden_origin` and ZERO fetches!
+      const fetchesBeforeRebind = capturedWorkerFetches.length;
+      await assert.rejects(
+        () => browserHost.handleRpc('vault_rebind_reload', {
+          origin: 'https://attacker.example',
+          headers: { Authorization: 'Bearer stolen', 'X-Evil': '1' },
+        }),
+        err => err?.code === 'forbidden_origin' && err?.errno === 'EACCES',
+        'H3: cross-origin vault_rebind_reload MUST be rejected inside browser Worker',
+      );
+      assert.equal(capturedWorkerFetches.length, fetchesBeforeRebind, 'H3: cross-origin request must issue ZERO fetches');
+
+      // H3: Cross-origin `vault_restore_reload` MUST also fail closed with `forbidden_origin`!
+      await assert.rejects(
+        () => browserHost.handleRpc('vault_restore_reload', {
+          expectedUserId: aliceUser.user_id,
+          expectedCloudUser: 'alice_w2a',
+          expectedUid: aliceUser.uid,
+          origin: 'https://attacker.example',
+        }),
+        err => err?.code === 'forbidden_origin' && err?.errno === 'EACCES',
+      );
+      assert.equal(capturedWorkerFetches.length, fetchesBeforeRebind, 'H3: cross-origin restore must issue ZERO fetches');
+
+      // H3: Same-origin `vault_rebind_reload` succeeds on `self.location.origin` while IGNORING untrusted caller headers!
+      const rebindRes = await browserHost.handleRpc('vault_rebind_reload', {
+        origin: workerOrigin,
+        headers: { Authorization: 'Bearer attacker-injected', 'X-Spoof-Header': 'pwned' },
+      });
+      assert.equal(rebindRes.persisted, true);
+      const lastFetch = capturedWorkerFetches.at(-1);
+      assert.equal(lastFetch.url, `${workerOrigin}/api/cloud-auth/unlock-share`);
+      assert.equal(lastFetch.redirect, 'error');
+      assert.equal(lastFetch.credentials, 'same-origin');
+      assert.equal(lastFetch.headers.authorization, undefined, 'H3: untrusted caller Authorization header MUST be ignored');
+      assert.equal(lastFetch.headers['x-spoof-header'], undefined, 'H3: untrusted caller custom header MUST be ignored');
+    } finally {
+      browserHost.close();
+    }
+  } finally {
+    if (savedSelf === undefined) delete globalThis.self;
+    else globalThis.self = savedSelf;
+    globalThis.fetch = savedFetch;
+  }
+
+  // 3. F9 (`web/pqc-auth-client.js`): Auth API fetches MUST set `redirect: 'error'` & `credentials: 'same-origin'`
+  //    and reject HTTP 307 redirects fail-closed!
+  const authFetchInits = [];
+  await assert.rejects(
+    () => pqcCloudLogin('alice_w2a', 'Alice-Wave2A-Pass-2026!', {
+      origin: server.origin,
+      fetchFn: async (url, init) => {
+        authFetchInits.push({ url: String(url), redirect: init?.redirect, credentials: init?.credentials });
+        return new Response(null, { status: 307, headers: { Location: 'https://evil.example/steal' } });
+      },
+      storage,
+      idleLockMs: 0,
+    }),
+    /redirected|307/i,
+    'F9: auth API fetch MUST fail closed on HTTP 3xx redirect',
+  );
+  assert.equal(authFetchInits.length, 1);
+  assert.equal(authFetchInits[0].redirect, 'error');
+  assert.equal(authFetchInits[0].credentials, 'same-origin');
+});
+
+

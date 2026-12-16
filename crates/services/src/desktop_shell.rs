@@ -88,6 +88,7 @@ pub fn app_label<'a>(app_id: &str, fallback: &'a str) -> &'a str {
         "editor" => "Editor",
         "mounts" => "Mounts",
         "settings" => "Settings",
+        "sysmon" => "System Monitor",
         _ => fallback,
     }
 }
@@ -113,6 +114,11 @@ pub fn default_launcher_items() -> Vec<LauncherEntry> {
             app_id: "settings".into(),
             label: "Settings".into(),
             description: "Accounts, cloud credentials, and appearance".into(),
+        },
+        LauncherEntry {
+            app_id: "sysmon".into(),
+            label: "System Monitor".into(),
+            description: "Services, boot health, storage, and Varlink API".into(),
         },
         LauncherEntry {
             app_id: "present".into(),

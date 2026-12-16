@@ -2013,6 +2013,7 @@ pub(crate) fn canonical_verified_service_path(path: &str) -> Option<(&'static st
         "editor" => Some(("/usr/bin/editor", "editor")),
         "preview" => Some(("/usr/bin/preview", "preview")),
         "present-app" => Some(("/usr/bin/present-app", "present-app")),
+        "sysmon" => Some(("/usr/bin/sysmon", "sysmon")),
         _ => None,
     }
 }
@@ -2026,6 +2027,7 @@ pub(crate) fn builtin_app_id_for_verified_service(service: &str) -> Option<&'sta
         "editor" => Some("editor"),
         "preview" => Some("preview"),
         "present-app" => Some("present"),
+        "sysmon" => Some("sysmon"),
         _ => None,
     }
 }
@@ -2061,7 +2063,8 @@ fn system_usr_asset(path: &str) -> Option<String> {
         | "/usr/bin/settings"
         | "/usr/bin/editor"
         | "/usr/bin/preview"
-        | "/usr/bin/present-app" => Some(format!("{path}.wasm")),
+        | "/usr/bin/present-app"
+        | "/usr/bin/sysmon" => Some(format!("{path}.wasm")),
         "/usr/bin/init" => Some("/usr/bin/init.wasm".into()),
         "/usr/bin/supervise" => Some("/usr/bin/supervise.wasm".into()),
         "/usr/bin/dash" | "/usr/bin/sh" | "/bin/sh" => Some("/usr/bin/dash.wasm".into()),
@@ -3268,6 +3271,7 @@ impl Kernel {
                 == Some("init")
         {
             let vfs = self.vfs_rt.borrow().vfs.clone();
+            self.vfs_rt.borrow_mut().clear_negative_account_caches();
             self.refresh_local_account_caches(&vfs).await;
         }
         to_json(&exec)
@@ -4637,9 +4641,11 @@ impl Kernel {
             let mut rt = self.vfs_rt.borrow_mut();
             if !user.is_empty() {
                 rt.uid_names.insert(uid, user);
+                rt.remove_negative_uid(uid);
             }
             if !group.is_empty() {
                 rt.gid_names.insert(gid, group);
+                rt.remove_negative_gid(gid);
             }
         }
         for pid in hydrated_pids {

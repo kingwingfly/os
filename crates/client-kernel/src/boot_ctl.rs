@@ -1761,6 +1761,7 @@ const VERIFIED_SERVICE_BINS: &[&str] = &[
     "editor",
     "preview",
     "present-app",
+    "sysmon",
 ];
 
 async fn read_fs_handle_bounded(
@@ -3709,7 +3710,7 @@ impl Kernel {
                     pe,
                     ouf,
                     rt.usr_fs_id.clone(),
-                    rt.usr_blob_paths.clone(),
+                    Rc::clone(&rt.usr_blob_paths),
                     rt.trusted_service_digests.clone(),
                 )
             };
@@ -3847,10 +3848,10 @@ impl Kernel {
                     {
                         digests = old_trusted_service_digests;
                     }
-                    (new_id, HashMap::new(), digests)
+                    (new_id, Rc::new(HashMap::new()), digests)
                 }
             } else {
-                (old_usr_fs_id, HashMap::new(), HashMap::new())
+                (old_usr_fs_id, Rc::new(HashMap::new()), HashMap::new())
             };
 
         // Reload base `/etc/os/homed-keys` + pinned `/boot/homed-keys` for the newly pivoted root.
@@ -3944,6 +3945,7 @@ impl Kernel {
                 rt.boot_ctl.boot_state.clone(),
             )
         };
+        self.vfs_rt.borrow_mut().clear_negative_account_caches();
         self.refresh_local_account_caches(&vfs).await;
 
         // 9. Rewrite `/run/os/{boot-policy,boot-entry,boot-attempt,security-state}.json`,
@@ -5812,7 +5814,7 @@ mod tests {
                     11,
                 );
                 rt.boot_policy.lock(policy).unwrap();
-                rt.usr_blob_paths.insert(999, "/usr/bin/init.wasm".into());
+                Rc::make_mut(&mut rt.usr_blob_paths).insert(999, "/usr/bin/init.wasm".into());
                 rt.trusted_service_digests
                     .insert("/usr/bin/init".into(), v1_init_sha.clone());
                 rt.trusted_service_digests

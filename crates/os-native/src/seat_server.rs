@@ -2056,13 +2056,13 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
     }
     let is_control = opcode >= 0x8;
     if is_control {
-        if !matches!(opcode, 0x8 | 0x9 | 0xA) {
+        if !matches!(opcode, 0x8..=0xA) {
             return Err(format!("unsupported ws control opcode 0x{opcode:x}"));
         }
         if !fin {
             return Err("RFC 6455 violation: fragmented ws control frame".into());
         }
-    } else if !matches!(opcode, 0x0 | 0x1 | 0x2) {
+    } else if !matches!(opcode, 0x0..=0x2) {
         return Err(format!("unsupported ws opcode 0x{opcode:x}"));
     }
     let len_code = hdr[1] & 0x7f;
@@ -2516,11 +2516,11 @@ async fn seat_ws_allows_125b_ping_during_49b_client_finished_and_rejects_nonmini
         .unwrap();
     let mut r2 = BufReader::new(s2);
     let mut frag2 = None;
-    let mut sink: Option<&mut tokio::io::DuplexStream> = None;
+    let sink: Option<&mut tokio::io::DuplexStream> = None;
     assert!(
         read_ws_binary_record(
             &mut r2,
-            sink.as_deref_mut(),
+            sink,
             true,
             &mut frag2,
             CLIENT_FINISHED_LEN,
@@ -2555,7 +2555,7 @@ async fn seat_ws_allows_125b_ping_during_49b_client_finished_and_rejects_nonmini
     assert!(err_msb.contains("MSB"), "got: {err_msb}");
 
     // 6. Control frame using 16-bit extended length (even for len=10) rejected per RFC 6455 §5.5!
-    let ctrl_ext = vec![0x89u8, 0x80 | 126, 0x00, 10, 0, 0, 0, 0];
+    let ctrl_ext = [0x89u8, 0x80 | 126, 0x00, 10, 0, 0, 0, 0];
     assert!(
         ws_read_raw_frame_bounded(&mut &ctrl_ext[..], true, 1024)
             .await

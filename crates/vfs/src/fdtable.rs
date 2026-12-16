@@ -60,6 +60,7 @@ impl Drop for FdTable {
                 item.push();
             }
         }
+        crate::locks::clear_posix_owner(owner);
     }
 }
 

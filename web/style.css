@@ -845,6 +845,12 @@ button.primary:hover:not(:disabled) {
   flex-shrink: 0;
 }
 
+.dock-apps {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .dock-item {
   position: relative;
   display: inline-flex;
@@ -914,6 +920,7 @@ button.primary:hover:not(:disabled) {
 .dock-tile-editor   { background: linear-gradient(145deg, #60a5fa, #3b82f6 60%, #2563eb); }
 .dock-tile-preview  { background: linear-gradient(145deg, #fb923c, #f97316 52%, #f43f5e); }
 .dock-tile-present  { background: linear-gradient(145deg, #38bdf8, #0284c7 52%, #6366f1); }
+.dock-tile-sysmon   { background: linear-gradient(145deg, #10b981, #059669 55%, #0f766e); }
 .dock-tile-manual   { background: linear-gradient(145deg, #34d399, #10b981 60%, #059669); }
 .dock-tile-upload   { background: linear-gradient(145deg, #c084fc, #a855f7 60%, #7c3aed); }
 .dock-tile-cloud    { background: linear-gradient(145deg, #38bdf8, #0ea5e9 52%, #2563eb); }
@@ -1467,12 +1474,22 @@ button.primary:hover:not(:disabled) {
   background: rgba(140, 150, 166, 0.36);
   border-color: rgba(15, 23, 42, 0.10);
 }
+.surface > .titlebar .tl:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .surface > .titlebar > .traffic-lights:hover .tl-close,
 .surface > .titlebar .tl-close:focus-visible { background: #ff5f57; color: rgba(70, 0, 0, 0.80); }
 .surface > .titlebar > .traffic-lights:hover .tl-minimize,
 .surface > .titlebar .tl-minimize:focus-visible { background: #febc2e; color: rgba(90, 52, 0, 0.80); }
 .surface > .titlebar > .traffic-lights:hover .tl-maximize,
 .surface > .titlebar .tl-maximize:focus-visible { background: #28c840; color: rgba(0, 62, 12, 0.80); }
+
+@media (pointer: coarse) {
+  .surface > .titlebar .tl::after {
+    inset: -10px;
+  }
+}
 
 .surface > .content {
   position: relative;
@@ -3786,6 +3803,7 @@ select.os-select-native {
     opacity: 1 !important;
     pointer-events: auto !important;
     width: 100%;
+    max-width: 100%;
     border-radius: 0;
     border-left: 0;
     border-right: 0;
@@ -3793,6 +3811,26 @@ select.os-select-native {
     padding: 6px 8px 11px;
     gap: 4px;
     box-shadow: inset 0 1px 0 var(--glass-border);
+    flex-shrink: 0;
+  }
+  .dock-launcher-group,
+  .dock-app-settings {
+    flex-shrink: 0;
+  }
+  .dock-apps {
+    display: flex;
+    align-items: center;
+    justify-content: safe center;
+    gap: 4px;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 6px;
+    margin-bottom: -6px;
+  }
+  .dock-apps::-webkit-scrollbar { display: none; }
+  .dock-apps .dock-item {
     flex-shrink: 0;
   }
   .dock-item {

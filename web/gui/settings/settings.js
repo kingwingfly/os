@@ -11,6 +11,7 @@
   let noticeTimer = null;
   let lastNoticeText = '';
   let lastErrorText = '';
+  let lastFeedbackSeq = -1;
   let selectedOrgSlug = null;
   let selectedNsSlug = null;
   let selectedSrSlug = null;
@@ -551,15 +552,19 @@
       tab.setAttribute('aria-selected', String(active));
       tab.tabIndex = active ? 0 : -1;
     }
-    for (const pane of root.querySelectorAll('[role="tabpanel"]')) {
+    for (const pane of root.querySelectorAll('[role="tabpanel"][data-view]')) {
       pane.hidden = pane.dataset.view !== section;
     }
+
+    const nextFeedbackSeq = Number.isFinite(Number(state.feedback_seq)) ? Number(state.feedback_seq) : -1;
+    const feedbackFresh = nextFeedbackSeq !== lastFeedbackSeq;
+    lastFeedbackSeq = nextFeedbackSeq;
 
     const errToast = root.querySelector('[data-error-toast]');
     const errEl = root.querySelector('[data-error]');
     const nextErr = state.error ? String(state.error) : '';
     if (nextErr) {
-      if (nextErr !== lastErrorText) {
+      if (nextErr !== lastErrorText || feedbackFresh) {
         lastErrorText = nextErr;
         errEl.textContent = nextErr;
         if (errToast) errToast.hidden = false;
@@ -574,13 +579,14 @@
     const noticeEl = root.querySelector('[data-notice]');
     const nextNotice = state.notice ? String(state.notice) : '';
     if (nextNotice) {
-      if (nextNotice !== lastNoticeText) {
+      if (nextNotice !== lastNoticeText || feedbackFresh) {
         lastNoticeText = nextNotice;
         noticeEl.textContent = nextNotice;
         if (noticeToast) noticeToast.hidden = false;
         if (noticeTimer) clearTimeout(noticeTimer);
         noticeTimer = setTimeout(() => {
           if (noticeToast) noticeToast.hidden = true;
+          lastNoticeText = '';
         }, 4200);
       }
     } else {
@@ -622,13 +628,17 @@
 
     const signinForm = root.querySelector('[data-signin-form]');
     const connectedBox = root.querySelector('[data-connected-box]');
-    if (signinForm) signinForm.hidden = signedIn;
+    if (signinForm) {
+      signinForm.hidden = signedIn;
+      signinForm.dataset.authMode = isRegisterTab ? 'register' : 'signin';
+    }
     if (connectedBox) connectedBox.hidden = !signedIn;
 
     for (const tabBtn of root.querySelectorAll('[data-cloud-tab]')) {
       const active = tabBtn.dataset.cloudTab === cloudAuthTab;
       tabBtn.classList.toggle('active', active);
       tabBtn.setAttribute('aria-selected', String(active));
+      tabBtn.tabIndex = active ? 0 : -1;
       tabBtn.disabled = busy;
     }
     const userLabel = root.querySelector('[data-cloud-user-label]');
@@ -2552,7 +2562,10 @@
     populateIamDatalists(ctx, org);
 
     for (const pill of root.querySelectorAll('[data-iam-tab]')) {
-      pill.classList.toggle('active', pill.dataset.iamTab === iamActiveTab);
+      const active = pill.dataset.iamTab === iamActiveTab;
+      pill.classList.toggle('active', active);
+      pill.setAttribute('aria-selected', String(active));
+      pill.tabIndex = active ? 0 : -1;
     }
     for (const panel of root.querySelectorAll('[data-iam-panel]')) {
       panel.hidden = panel.dataset.iamPanel !== iamActiveTab;
@@ -4157,6 +4170,32 @@
         }
 
         const mp = `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
+        const mountedMode = state?.mounted_sysroots && typeof state.mounted_sysroots === 'object'
+          ? state.mounted_sysroots[mp] || null
+          : null;
+        if (mountedMode) {
+          const mountedChip = el('span', 'chip chip-ok', `Mounted (${mountedMode})`);
+          mountedChip.tabIndex = 0;
+          setTooltip(mountedChip, `Currently mounted at ${mp}`);
+          metaChips.append(mountedChip);
+        }
+        const activeScope = state?.cloud?.scope || {};
+        if (sr.backing === 'cowfs' && !activeScope.volumes) {
+          const warnChip = el('span', 'chip chip-warn', 'Volumes scope off');
+          warnChip.tabIndex = 0;
+          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Volumes" checked to attach or bootstrap os-cowfs claims.');
+          metaChips.append(warnChip);
+        } else if (sr.backing === 'cloudfs' && !activeScope.cloud_fs) {
+          const warnChip = el('span', 'chip chip-warn', 'Cloud FS scope off');
+          warnChip.tabIndex = 0;
+          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Cloud filesystem (cloudfs)" checked to attach or bootstrap cloudfs claims.');
+          metaChips.append(warnChip);
+        } else if (isSysrootForcedRo(sr, activeScope)) {
+          const roChip = el('span', 'chip chip-warn', 'Session read-only');
+          roChip.tabIndex = 0;
+          setTooltip(roChip, 'This Cloud session is pinned read-only for this claim. Sign out and sign back in with write access to modify or delete it.');
+          metaChips.append(roChip);
+        }
         const detailLines = [`ID: ${sr.id}`];
         if (sr.volume_id) detailLines.push(`Volume: ${sr.volume_id}`);
         if (sr.catalog_id) detailLines.push(`Catalog: ${sr.catalog_id}`);
@@ -4187,6 +4226,7 @@
 
     const canWrite = !membership || membership.role !== 'viewer';
     const attachBtn = root.querySelector('[data-sr-attach]');
+    const unmountBtn = root.querySelector('[data-sr-unmount]');
     const forkToggleBtn = root.querySelector('[data-sr-toggle-fork]');
     const deleteBtn = root.querySelector('[data-sr-delete]');
     const bootstrapBtn = root.querySelector('[data-sr-bootstrap]');
@@ -4196,8 +4236,18 @@
     const selectedIsOci = sel?.sr?.backing === 'oci';
     const selectedForcedRo = isSysrootForcedRo(sel?.sr, state?.cloud?.scope);
     const selectedCloudfsMissingGen = sel?.sr?.backing === 'cloudfs' && !(Number(sel.sr.claim_generation) >= 1);
+    const selectedMountpoint = sel?.sr
+      ? `/mnt/sysroots/${sel.sr.org_slug}/${sel.sr.namespace_slug}/${sel.sr.slug}`
+      : null;
+    const selectedMountedMode = selectedMountpoint && state?.mounted_sysroots && typeof state.mounted_sysroots === 'object'
+      ? state.mounted_sysroots[selectedMountpoint] || null
+      : null;
     if (attachBtn) {
       attachBtn.disabled = busy || !sel?.sr || selectedCloudfsMissingGen;
+    }
+    if (unmountBtn) {
+      unmountBtn.hidden = !selectedMountedMode;
+      unmountBtn.disabled = busy || !selectedMountedMode;
     }
     if (forkToggleBtn) {
       forkToggleBtn.hidden = !sel?.sr || !canWrite || (sel.sr.backing !== 'cowfs' && sel.sr.backing !== 'oci');
@@ -4320,9 +4370,11 @@
       if (which === 'error') {
         const el = root.querySelector('[data-error-toast]');
         if (el) el.hidden = true;
+        lastErrorText = '';
       } else if (which === 'notice') {
         const el = root.querySelector('[data-notice-toast]');
         if (el) el.hidden = true;
+        lastNoticeText = '';
         if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
       }
       return;
@@ -4476,6 +4528,17 @@
       });
       return;
     }
+    if (e.target.closest('[data-sr-unmount]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
+      if (!sel?.sr) return;
+      send({
+        t: 'unmount_sysroot',
+        org_slug: sel.sr.org_slug,
+        namespace_slug: sel.sr.namespace_slug,
+        slug: sel.sr.slug,
+      });
+      return;
+    }
     if (e.target.closest('[data-sr-bootstrap]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
@@ -4502,7 +4565,7 @@
       return;
     }
     if (e.target.closest('[data-sr-add-boot]') && state?.cloud?.context) {
-      const sel = getSelectedSysrootRecord(state.cloud.context);
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
       const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
       send({
@@ -4861,8 +4924,59 @@
     }
   });
 
+  function handleTablistKeydown(e, selector, vertical, onActivate) {
+    const tab = e.target.closest(selector);
+    if (!tab) return false;
+    const tabs = [...root.querySelectorAll(selector)].filter(t => !t.hidden && !t.disabled);
+    const idx = tabs.indexOf(tab);
+    if (idx < 0 || tabs.length === 0) return false;
+    const nextKeys = vertical ? ['ArrowDown', 'ArrowRight'] : ['ArrowRight', 'ArrowDown'];
+    const prevKeys = vertical ? ['ArrowUp', 'ArrowLeft'] : ['ArrowLeft', 'ArrowUp'];
+    let next = null;
+    if (nextKeys.includes(e.key)) next = (idx + 1) % tabs.length;
+    else if (prevKeys.includes(e.key)) next = (idx + tabs.length - 1) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabs.length - 1;
+    if (next === null) return false;
+    e.preventDefault();
+    const target = tabs[next];
+    onActivate(target);
+    target.focus();
+    return true;
+  }
+
   root.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (handleTablistKeydown(e, '.settings-nav [role="tab"]', true, target => {
+      const sec = target.dataset.section;
+      if (!sec) return;
+      if (sec === 'security') {
+        localSection = 'security';
+        render();
+      } else {
+        localSection = null;
+        if (state) state.section = sec;
+        render();
+        send({ t: 'select_section', section: sec });
+      }
+    })) return;
+    if (handleTablistKeydown(e, '.cloud-auth-tabs [role="tab"][data-cloud-tab]', false, target => {
+      const nextTab = target.dataset.cloudTab;
+      if ((nextTab === 'signin' || nextTab === 'register') && cloudAuthTab !== nextTab) {
+        cloudAuthTab = nextTab;
+        const confirmInput = root.querySelector('#cloud-auth-pass-confirm');
+        if (confirmInput) confirmInput.value = '';
+        render();
+      }
+    })) return;
+    if (handleTablistKeydown(e, '.iam-pill-tabs [role="tab"][data-iam-tab]', false, target => {
+      const nextTab = target.dataset.iamTab;
+      if (nextTab && iamActiveTab !== nextTab) {
+        iamActiveTab = nextTab;
+        renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
+      }
+    })) return;
+    if (e.key !== 'Enter') return;
     if (!(e.target instanceof HTMLInputElement)) return;
     const inline = e.target.closest('.iam-inline-form, .sysroot-create-form');
     if (!inline) return;

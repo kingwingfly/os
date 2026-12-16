@@ -3264,10 +3264,11 @@ impl NativeSignalQueue {
             self.pending
                 .retain(|e| !(e.to_endpoint_id == to_endpoint_id && e.signal_kind.as_deref() == Some(k.as_str())));
         }
-        if self.pending.len() >= self.max_len && is_pqc {
-            if let Some(drop_pos) = self.pending.iter().position(|e| !e.is_pqc) {
-                self.pending.remove(drop_pos);
-            }
+        if self.pending.len() >= self.max_len
+            && is_pqc
+            && let Some(drop_pos) = self.pending.iter().position(|e| !e.is_pqc)
+        {
+            self.pending.remove(drop_pos);
         }
         if self.pending.len() >= self.max_len {
             if is_pqc && let Some(ref k) = signal_kind {

@@ -110,12 +110,18 @@ let localCompilation = Promise.resolve();
 const TRANSFORM_CACHE_DB = 'os-wasm-transform-cache-v2';
 const TRANSFORM_CACHE_STORE = 'modules';
 let transformDbPromise = null;
+let transformDbIdb = null;
 
 function openTransformCacheDb() {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  const idb = globalThis.indexedDB;
+  if (!idb) return Promise.resolve(null);
+  if (transformDbIdb !== idb) {
+    transformDbIdb = idb;
+    transformDbPromise = null;
+  }
   transformDbPromise ??= new Promise(resolve => {
     try {
-      const req = indexedDB.open(TRANSFORM_CACHE_DB, 1);
+      const req = idb.open(TRANSFORM_CACHE_DB, 1);
       req.onupgradeneeded = () => {
         if (!req.result.objectStoreNames.contains(TRANSFORM_CACHE_STORE)) {
           req.result.createObjectStore(TRANSFORM_CACHE_STORE);
@@ -184,13 +190,34 @@ async function tryLoadPretransformedAsset(assetPath) {
   try {
     const response = await fetch(`${assetPath}.rv1`);
     if (!response.ok) return null;
-    const transformed = new Uint8Array(await response.arrayBuffer());
-    const [actual, module, header] = await Promise.all([
-      sha384Hex(transformed),
-      WebAssembly.compile(transformed),
-      heading(transformed),
-    ]);
-    if (actual.toLowerCase() !== expected.toLowerCase()) return null;
+    const contentType = (response.headers?.get?.('Content-Type') ?? '').trim().toLowerCase();
+    const canStream = typeof WebAssembly.compileStreaming === 'function'
+      && contentType.startsWith('application/wasm')
+      && typeof response.clone === 'function';
+    let actual, module, header;
+    if (canStream) {
+      const streamResponse = response.clone();
+      const streamedPromise = WebAssembly.compileStreaming(streamResponse).catch(() => null);
+      const transformed = new Uint8Array(await response.arrayBuffer());
+      const [digestHex, parsedHeader, streamedModule] = await Promise.all([
+        sha384Hex(transformed),
+        heading(transformed),
+        streamedPromise,
+      ]);
+      actual = digestHex;
+      header = parsedHeader;
+      // Strictly verify SHA-384 BEFORE returning, caching, or falling back to buffered compile.
+      if (actual.toLowerCase() !== expected.toLowerCase()) return null;
+      module = streamedModule ?? await WebAssembly.compile(transformed);
+    } else {
+      const transformed = new Uint8Array(await response.arrayBuffer());
+      [actual, module, header] = await Promise.all([
+        sha384Hex(transformed),
+        WebAssembly.compile(transformed),
+        heading(transformed),
+      ]);
+      if (actual.toLowerCase() !== expected.toLowerCase()) return null;
+    }
     const { memory, memories } = header;
     const imported = WebAssembly.Module.imports(module).some(
       entry => entry.kind === 'memory' && entry.module === MEMORY.module && entry.name === MEMORY.name,
@@ -231,28 +258,59 @@ export async function loadLocalBytes(digest, bytes, check = async () => {}) {
 
 async function compileLocal(bytes, knownDigest = null) {
   try {
+    if (
+      bytes.byteLength < 8
+      || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d
+      || bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00
+    ) {
+      fail('not a wasm module');
+    }
+    let cacheKey = null;
+    let transformed = null;
+    if (knownDigest || globalThis.crypto?.subtle) {
+      try {
+        const digest = knownDigest ?? await sha384Hex(bytes);
+        if (digest) {
+          cacheKey = `${LOCAL_FORMAT}:${digest}`;
+          transformed = await readTransformCache(cacheKey);
+        }
+      } catch {
+        transformed = null;
+      }
+    }
+    if (transformed) {
+      // Cache hit: avoid compiling the untransformed Wasm binary; validate cached transformed module.
+      try {
+        const [module, { memory, memories }] = await Promise.all([
+          WebAssembly.compile(transformed),
+          heading(transformed),
+        ]);
+        const imported = validateTransformedImports(WebAssembly.Module.imports(module));
+        validateTransformedExports(module, imported);
+        if (imported && !memory) fail('no env.memory type');
+        stats.compiled++;
+        return Object.freeze({
+          module,
+          memory: imported ? Object.freeze(memory) : undefined,
+          memoryBytes: memories.reduce((sum, value) => sum + value.initial * 65536, 0),
+          startSection: false,
+        });
+      } catch {
+        // Corrupted or incompatible cache entry: fall through to validate & re-transform.
+        transformed = null;
+      }
+    }
     const original = await WebAssembly.compile(bytes);
     const imported = validateImports(WebAssembly.Module.imports(original));
     validateExports(original, imported);
     const { memory } = await heading(bytes);
     if (imported && !memory) fail('no env.memory type');
-    let cacheKey = null;
-    let transformed = null;
-    if (globalThis.crypto?.subtle) {
-      try {
-        const digest = knownDigest ?? await sha384Hex(bytes);
-        cacheKey = `${LOCAL_FORMAT}:${digest}`;
-        transformed = await readTransformCache(cacheKey);
-      } catch {
-        transformed = null;
-      }
-    }
-    if (!transformed) {
-      transformed = await transformLocal(bytes);
-      if (cacheKey) void writeTransformCache(cacheKey, transformed);
-    }
-    const module = await WebAssembly.compile(transformed);
-    const { memories } = await heading(transformed);
+    transformed = await transformLocal(bytes);
+    if (cacheKey) void writeTransformCache(cacheKey, transformed);
+    const [module, { memories }] = await Promise.all([
+      WebAssembly.compile(transformed),
+      heading(transformed),
+    ]);
     stats.compiled++;
     return Object.freeze({ module, memory: imported ? Object.freeze(memory) : undefined,
       memoryBytes: memories.reduce((sum, value) => sum + value.initial * 65536, 0), startSection: false });
@@ -372,6 +430,31 @@ function validateImports(imports) {
     fail(`unknown import ${entry.module}.${entry.name}`);
   }
   return memory;
+}
+
+const RUNTIME_IMPORTS = new Set(['memory_grow_pre', 'memory_grow_post']);
+
+function validateTransformedImports(imports) {
+  let memory = false;
+  for (const entry of imports) {
+    if (entry.kind === 'function' && NAMESPACES.has(entry.module)) continue;
+    if (entry.kind === 'function' && entry.module === 'os_runtime' && RUNTIME_IMPORTS.has(entry.name)) continue;
+    if (entry.kind === 'memory' && entry.module === MEMORY.module && entry.name === MEMORY.name) {
+      if (memory) fail(`duplicate import ${entry.module}.${entry.name}`);
+      memory = true;
+      continue;
+    }
+    fail(`unknown import ${entry.module}.${entry.name}`);
+  }
+  return memory;
+}
+
+function validateTransformedExports(module, memoryImport) {
+  const exports = WebAssembly.Module.exports(module);
+  if (!exports.some(entry => entry.name === '_start' && entry.kind === 'function')) fail('no _start');
+  if (!memoryImport && !exports.some(entry => entry.name === 'memory' && entry.kind === 'memory')) {
+    fail('no memory');
+  }
 }
 
 function validateExports(module, memoryImport) {

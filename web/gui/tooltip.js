@@ -5,12 +5,15 @@
   if (document.documentElement.dataset.osTooltipsJs === '1') return;
   document.documentElement.dataset.osTooltipsJs = '1';
 
+  const PORTAL_ID = 'os-tooltip-portal';
   let portal = null;
   let active = null;
+  let describedEl = null;
 
   function ensurePortal(anchor) {
     if (!portal) {
       portal = document.createElement('div');
+      portal.id = PORTAL_ID;
       portal.className = 'os-tooltip-portal';
       portal.setAttribute('role', 'tooltip');
       portal.setAttribute('aria-hidden', 'true');
@@ -22,6 +25,27 @@
     return portal;
   }
 
+  function detachDescribedBy(el) {
+    if (!el) return;
+    const cur = (el.getAttribute('aria-describedby') || '').trim();
+    if (!cur) return;
+    const tokens = cur.split(/\s+/).filter(t => t && t !== PORTAL_ID);
+    if (tokens.length > 0) el.setAttribute('aria-describedby', tokens.join(' '));
+    else el.removeAttribute('aria-describedby');
+  }
+
+  function attachDescribedBy(el) {
+    if (describedEl && describedEl !== el) detachDescribedBy(describedEl);
+    describedEl = el || null;
+    if (!el) return;
+    const cur = (el.getAttribute('aria-describedby') || '').trim();
+    const tokens = cur ? cur.split(/\s+/).filter(Boolean) : [];
+    if (!tokens.includes(PORTAL_ID)) {
+      tokens.push(PORTAL_ID);
+      el.setAttribute('aria-describedby', tokens.join(' '));
+    }
+  }
+
   function findTrigger(node) {
     if (!node) return null;
     const el = node.nodeType === 1 ? node : node.parentElement;
@@ -29,6 +53,10 @@
   }
 
   function hide() {
+    if (describedEl) {
+      detachDescribedBy(describedEl);
+      describedEl = null;
+    }
     active = null;
     if (!portal) return;
     portal.classList.remove('is-visible');
@@ -41,6 +69,7 @@
     if (!text) { hide(); return; }
     const tip = ensurePortal(el);
     active = el;
+    attachDescribedBy(el);
     tip.textContent = text;
     tip.setAttribute('aria-hidden', 'false');
     tip.style.left = '0px';
@@ -98,6 +127,11 @@
   }, true);
 
   document.addEventListener('pointerdown', e => {
+    const el = findTrigger(e.target);
+    if (el && el.getAttribute('aria-disabled') === 'true') {
+      show(el);
+      return;
+    }
     if (active && (!e.target || typeof active.contains !== 'function' || !active.contains(e.target))) hide();
   }, true);
 

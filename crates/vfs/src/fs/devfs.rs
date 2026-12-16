@@ -685,7 +685,8 @@ impl<D: DeviceBackend> Filesystem for DevTmpFs<D> {
                         let _ = self.inner.release(&open).await;
                         return Err(Errno::ENOTCONN);
                     }
-                    if let Some(hook) = self.remote_open_hook.borrow().clone()
+                    let hook = self.remote_open_hook.borrow().clone();
+                    if let Some(hook) = hook
                         && let Err(err) = hook(cred, driver)
                     {
                         let _ = self.inner.release(&open).await;

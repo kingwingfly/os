@@ -17,18 +17,18 @@ use crate::node::{
 };
 use crate::store::{
     BlockLoc, CasDigest, KEY_EPOCH_INITIAL, KeyEpoch, LineageId, PACK_ENC_FRAMING_BYTES,
-    PACK_ENC_HEADER_BYTES, PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_ENC_TAG_BYTES,
-    PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM, PACK_KNOWN_FLAGS, VolumeEncryptionMode,
+    PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM,
+    PACK_KNOWN_FLAGS, VolumeEncryptionMode,
 };
 use crate::{COWFS_FORMAT_VERSION, EXTENT_MAX_BYTES, INLINE_MAX_BYTES, NODE_MAX_BYTES, sha384};
 use abi::Errno;
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload},
 };
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 use vfs::Result;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -338,6 +338,71 @@ pub fn pack_block_aad(
     ])
 }
 
+/// Derive the per-pack AES-256-GCM cipher for `(ctx, pack_salt)` so pack builders can reuse
+/// key expansion & GHASH tables across all blocks sharing a pack salt.
+pub(crate) fn derive_pack_cipher(
+    ctx: &PackEncryptionCtx,
+    pack_salt: &[u8; PACK_ENC_SALT_BYTES as usize],
+) -> Result<Aes256Gcm> {
+    let k_pack = derive_pack_key(&ctx.dek, ctx.origin_lineage_id, ctx.key_epoch, pack_salt)?;
+    Ok(<Aes256Gcm as KeyInit>::new((&*k_pack).into()))
+}
+
+/// Encrypt one non-empty data block directly into `dst` using a pre-derived `cipher` for
+/// `(ctx, pack_salt)`, avoiding intermediate ciphertext/stored-payload allocations and copies.
+///
+/// Returns `(ciphertext_digest, effective_flags)` and leaves `dst` unchanged on error.
+pub(crate) fn seal_encrypted_pack_block_into(
+    ctx: &PackEncryptionCtx,
+    cipher: &Aes256Gcm,
+    pack_salt: &[u8; PACK_ENC_SALT_BYTES as usize],
+    block_ordinal: u64,
+    flags: u16,
+    plaintext: &[u8],
+    dst: &mut Vec<u8>,
+) -> Result<(CasDigest, u16)> {
+    if ctx.key_epoch < KEY_EPOCH_INITIAL {
+        return Err(Errno::EINVAL);
+    }
+    if plaintext.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    if plaintext.len() > EXTENT_MAX_BYTES as usize {
+        return Err(Errno::EFBIG);
+    }
+    if flags & !PACK_KNOWN_FLAGS != 0 || flags & PACK_FLAG_COMPRESSED != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let effective_flags = flags | PACK_FLAG_ENC_AES256GCM;
+    let nonce_bytes = pack_block_nonce(block_ordinal);
+    let aad = pack_block_aad(
+        ctx.origin_lineage_id,
+        ctx.key_epoch,
+        pack_salt,
+        block_ordinal,
+        effective_flags,
+    );
+    let nonce = Nonce::from(nonce_bytes);
+    let stored_len = PACK_ENC_FRAMING_BYTES as usize + plaintext.len();
+    let start = dst.len();
+    dst.reserve(stored_len);
+    dst.extend_from_slice(pack_salt);
+    dst.extend_from_slice(&block_ordinal.to_be_bytes());
+    let ct_start = dst.len();
+    dst.extend_from_slice(plaintext);
+    let tag = match cipher.encrypt_inout_detached(&nonce, &aad, (&mut dst[ct_start..]).into()) {
+        Ok(tag) => tag,
+        Err(_) => {
+            dst.truncate(start);
+            return Err(Errno::EIO);
+        }
+    };
+    dst.extend_from_slice(tag.as_slice());
+    debug_assert_eq!(dst.len() - start, stored_len);
+    let digest = sha384(&dst[start..]);
+    Ok((digest, effective_flags))
+}
+
 /// Encrypt one non-empty data block (`1 <= plaintext.len() <= EXTENT_MAX_BYTES`) into the
 /// canonical IND-CPA `COWP` v2 stored payload `[pack_salt: 32B][block_ordinal: 8B][ct || tag_16B]`.
 ///
@@ -366,34 +431,17 @@ pub fn seal_encrypted_pack_block(
     if flags & !PACK_KNOWN_FLAGS != 0 || flags & PACK_FLAG_COMPRESSED != 0 {
         return Err(Errno::EINVAL);
     }
-    let effective_flags = flags | PACK_FLAG_ENC_AES256GCM;
-    let k_pack = derive_pack_key(&ctx.dek, ctx.origin_lineage_id, ctx.key_epoch, pack_salt)?;
-    let nonce_bytes = pack_block_nonce(block_ordinal);
-    let aad = pack_block_aad(
-        ctx.origin_lineage_id,
-        ctx.key_epoch,
+    let cipher = derive_pack_cipher(ctx, pack_salt)?;
+    let mut stored = Vec::with_capacity(PACK_ENC_FRAMING_BYTES as usize + plaintext.len());
+    let (digest, effective_flags) = seal_encrypted_pack_block_into(
+        ctx,
+        &cipher,
         pack_salt,
         block_ordinal,
-        effective_flags,
-    );
-    let cipher = <Aes256Gcm as KeyInit>::new((&*k_pack).into());
-    let nonce = Nonce::from(nonce_bytes);
-    let ct = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: plaintext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| Errno::EIO)?;
-    debug_assert_eq!(ct.len(), plaintext.len() + PACK_ENC_TAG_BYTES as usize);
-
-    let mut stored = Vec::with_capacity(PACK_ENC_HEADER_BYTES as usize + ct.len());
-    stored.extend_from_slice(pack_salt);
-    stored.extend_from_slice(&block_ordinal.to_be_bytes());
-    stored.extend_from_slice(&ct);
-    let digest = sha384(&stored);
+        flags,
+        plaintext,
+        &mut stored,
+    )?;
     Ok((digest, stored, effective_flags))
 }
 
@@ -555,8 +603,17 @@ pub fn open_encrypted_pack_block_with_keyring(
     let nonce = Nonce::from(pack_block_nonce(stored_ordinal));
     let ct = &stored_payload[ord_end..];
     let try_one = |lineage: LineageId, epoch: KeyEpoch, dek: &VolumeDek| -> Option<Vec<u8>> {
-        let k_pack = derive_pack_key(dek, lineage, epoch, &pack_salt).ok()?;
         let aad = pack_block_aad(lineage, epoch, &pack_salt, stored_ordinal, flags);
+        if let Some(cached) = keyring.get_cached_pack_cipher(lineage, epoch, &pack_salt) {
+            let pt = cached
+                .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+                .ok()?;
+            if pt.is_empty() || pt.len() > EXTENT_MAX_BYTES as usize {
+                return None;
+            }
+            return Some(pt);
+        }
+        let k_pack = derive_pack_key(dek, lineage, epoch, &pack_salt).ok()?;
         let cipher = <Aes256Gcm as KeyInit>::new((&*k_pack).into());
         let pt = cipher
             .decrypt(&nonce, Payload { msg: ct, aad: &aad })
@@ -564,6 +621,7 @@ pub fn open_encrypted_pack_block_with_keyring(
         if pt.is_empty() || pt.len() > EXTENT_MAX_BYTES as usize {
             return None;
         }
+        keyring.cache_pack_cipher(lineage, epoch, pack_salt, Arc::new(cipher));
         Some(pt)
     };
 
@@ -636,10 +694,7 @@ pub fn open_encrypted_pack_block_exact(
     {
         return Err(Errno::EIO);
     }
-    let dek = keyring
-        .get(&expected_lineage, expected_epoch)
-        .ok_or(Errno::EACCES)?;
-    let k_pack = derive_pack_key(dek, expected_lineage, expected_epoch, &pack_salt)?;
+    let cipher = keyring.pack_cipher_or_init(expected_lineage, expected_epoch, &pack_salt)?;
     let aad = pack_block_aad(
         expected_lineage,
         expected_epoch,
@@ -649,7 +704,6 @@ pub fn open_encrypted_pack_block_exact(
     );
     let nonce = Nonce::from(pack_block_nonce(stored_ordinal));
     let ct = &stored_payload[ord_end..];
-    let cipher = <Aes256Gcm as KeyInit>::new((&*k_pack).into());
     let pt = cipher
         .decrypt(&nonce, Payload { msg: ct, aad: &aad })
         .map_err(|_| Errno::EIO)?;
@@ -761,9 +815,14 @@ impl VolumeCryptoContext {
 
     /// Encode a B+tree [`Node`] according to `self.mode`.
     pub fn encode_node(&self, node: &Node) -> Result<(CasDigest, Vec<u8>)> {
-        match self.active_pack_ctx()? {
-            None => node.encode(),
-            Some(ctx) => ctx.seal_node(node),
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => node.encode(),
+            VolumeEncryptionMode::Encrypted => {
+                let (lineage, epoch) = self.active_write.ok_or(Errno::EACCES)?;
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let cipher = kr.node_cipher(lineage, epoch)?;
+                EncryptedNodeEnvelope::seal_node_with_cipher(node, lineage, epoch, &cipher)
+            }
         }
     }
 
@@ -785,9 +844,14 @@ impl VolumeCryptoContext {
 
     /// Encode a volume [`RootObject`] according to `self.mode`.
     pub fn encode_root(&self, root: &RootObject) -> Result<(CasDigest, Vec<u8>)> {
-        match self.active_pack_ctx()? {
-            None => root.encode(),
-            Some(ctx) => ctx.seal_root(root),
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => root.encode(),
+            VolumeEncryptionMode::Encrypted => {
+                let (lineage, epoch) = self.active_write.ok_or(Errno::EACCES)?;
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let cipher = kr.node_cipher(lineage, epoch)?;
+                EncryptedRootEnvelope::seal_root_with_cipher(root, None, lineage, epoch, &cipher)
+            }
         }
     }
 
@@ -797,9 +861,20 @@ impl VolumeCryptoContext {
         root: &RootObject,
         subvol_levels: &BTreeMap<String, u8>,
     ) -> Result<(CasDigest, Vec<u8>)> {
-        match self.active_pack_ctx()? {
-            None => root.encode(),
-            Some(ctx) => ctx.seal_root_with_levels(root, subvol_levels),
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => root.encode(),
+            VolumeEncryptionMode::Encrypted => {
+                let (lineage, epoch) = self.active_write.ok_or(Errno::EACCES)?;
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let cipher = kr.node_cipher(lineage, epoch)?;
+                EncryptedRootEnvelope::seal_root_with_cipher(
+                    root,
+                    Some(subvol_levels),
+                    lineage,
+                    epoch,
+                    &cipher,
+                )
+            }
         }
     }
 
@@ -911,16 +986,49 @@ pub const ENVELOPE_INTERNAL_ENTRY_MAX_DELTA: usize = 3;
 // LineageKeyring
 // ---------------------------------------------------------------------------
 
+const PACK_CIPHER_CACHE_MAX: usize = 4;
+
+type PackCipherCacheKey = (LineageId, KeyEpoch, [u8; PACK_ENC_SALT_BYTES as usize]);
+
 /// In-memory map of `(LineageId, KeyEpoch) -> VolumeDek` supporting historical rotated epochs
-/// AND forked parent lineages. Zeroizes every stored DEK automatically on drop.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// AND forked parent lineages. Zeroizes every stored DEK and cached cipher automatically on drop.
+#[derive(Default)]
 pub struct LineageKeyring {
     entries: BTreeMap<(LineageId, KeyEpoch), VolumeDek>,
+    /// Per-`(LineageId, KeyEpoch)` cached `Aes256Gcm` node ciphers (zeroized on drop via `aes-gcm`
+    /// `zeroize` feature) so node/root seal/open avoids repeated HKDF + key schedule expansion.
+    node_ciphers: Mutex<BTreeMap<(LineageId, KeyEpoch), Arc<Aes256Gcm>>>,
+    /// Small MRU cache of derived per-pack `Aes256Gcm` ciphers for reads (wiped on remove/drop).
+    pack_ciphers: Mutex<Vec<(PackCipherCacheKey, Arc<Aes256Gcm>)>>,
 }
+
+impl Clone for LineageKeyring {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            node_ciphers: Mutex::new(BTreeMap::new()),
+            pack_ciphers: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl PartialEq for LineageKeyring {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for LineageKeyring {}
 
 impl Drop for LineageKeyring {
     fn drop(&mut self) {
         self.entries.clear();
+        if let Ok(mut nc) = self.node_ciphers.lock() {
+            nc.clear();
+        }
+        if let Ok(mut pc) = self.pack_ciphers.lock() {
+            pc.clear();
+        }
     }
 }
 
@@ -980,6 +1088,86 @@ impl LineageKeyring {
         self.entries.is_empty()
     }
 
+    fn invalidate_cached_ciphers(&self, lineage: LineageId, epoch: KeyEpoch) {
+        if let Ok(mut nc) = self.node_ciphers.lock() {
+            nc.remove(&(lineage, epoch));
+        }
+        if let Ok(mut pc) = self.pack_ciphers.lock() {
+            pc.retain(|((l, e, _), _)| !(*l == lineage && *e == epoch));
+        }
+    }
+
+    pub(crate) fn node_cipher(
+        &self,
+        lineage: LineageId,
+        epoch: KeyEpoch,
+    ) -> Result<Arc<Aes256Gcm>> {
+        let dek = self.get(&lineage, epoch).ok_or(Errno::EACCES)?;
+        if let Ok(nc) = self.node_ciphers.lock()
+            && let Some(cipher) = nc.get(&(lineage, epoch))
+        {
+            return Ok(Arc::clone(cipher));
+        }
+        let k_node = derive_node_key(dek, lineage, epoch)?;
+        let cipher = Arc::new(<Aes256Gcm as KeyInit>::new((&*k_node).into()));
+        if let Ok(mut nc) = self.node_ciphers.lock() {
+            nc.insert((lineage, epoch), Arc::clone(&cipher));
+        }
+        Ok(cipher)
+    }
+
+    fn get_cached_pack_cipher(
+        &self,
+        lineage: LineageId,
+        epoch: KeyEpoch,
+        pack_salt: &[u8; PACK_ENC_SALT_BYTES as usize],
+    ) -> Option<Arc<Aes256Gcm>> {
+        let mut pc = self.pack_ciphers.lock().ok()?;
+        let pos = pc
+            .iter()
+            .position(|((l, e, s), _)| *l == lineage && *e == epoch && s == pack_salt)?;
+        let entry = pc.remove(pos);
+        let cipher = Arc::clone(&entry.1);
+        pc.push(entry);
+        Some(cipher)
+    }
+
+    fn cache_pack_cipher(
+        &self,
+        lineage: LineageId,
+        epoch: KeyEpoch,
+        pack_salt: [u8; PACK_ENC_SALT_BYTES as usize],
+        cipher: Arc<Aes256Gcm>,
+    ) {
+        if let Ok(mut pc) = self.pack_ciphers.lock() {
+            if let Some(pos) = pc
+                .iter()
+                .position(|((l, e, s), _)| *l == lineage && *e == epoch && s == &pack_salt)
+            {
+                pc.remove(pos);
+            } else if pc.len() >= PACK_CIPHER_CACHE_MAX {
+                pc.remove(0);
+            }
+            pc.push(((lineage, epoch, pack_salt), cipher));
+        }
+    }
+
+    fn pack_cipher_or_init(
+        &self,
+        lineage: LineageId,
+        epoch: KeyEpoch,
+        pack_salt: &[u8; PACK_ENC_SALT_BYTES as usize],
+    ) -> Result<Arc<Aes256Gcm>> {
+        let dek = self.get(&lineage, epoch).ok_or(Errno::EACCES)?;
+        if let Some(cached) = self.get_cached_pack_cipher(lineage, epoch, pack_salt) {
+            return Ok(cached);
+        }
+        let k_pack = derive_pack_key(dek, lineage, epoch, pack_salt)?;
+        let cipher = Arc::new(<Aes256Gcm as KeyInit>::new((&*k_pack).into()));
+        self.cache_pack_cipher(lineage, epoch, *pack_salt, Arc::clone(&cipher));
+        Ok(cipher)
+    }
+
     /// Insert or replace a DEK for `(lineage, epoch)`. Rejects `LineageId::ZERO` or `epoch == 0`
     /// with `Errno::EINVAL` and growth beyond [`KEYRING_MAX_ENTRIES`] with `Errno::ENOSPC`.
     pub fn insert(
@@ -995,6 +1183,7 @@ impl LineageKeyring {
         if !self.entries.contains_key(&key) && self.entries.len() >= KEYRING_MAX_ENTRIES {
             return Err(Errno::ENOSPC);
         }
+        self.invalidate_cached_ciphers(lineage, epoch);
         Ok(self.entries.insert(key, dek))
     }
 
@@ -1011,6 +1200,7 @@ impl LineageKeyring {
     }
 
     pub fn remove(&mut self, lineage: &LineageId, epoch: KeyEpoch) -> Option<VolumeDek> {
+        self.invalidate_cached_ciphers(*lineage, epoch);
         self.entries.remove(&(*lineage, epoch))
     }
 
@@ -1208,7 +1398,11 @@ impl LineageKeyring {
             entries.insert(key, VolumeDek::from_zeroizing(raw_dek));
         }
         debug_assert_eq!(cursor, pt.len());
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            node_ciphers: Mutex::new(BTreeMap::new()),
+            pack_ciphers: Mutex::new(Vec::new()),
+        })
     }
 }
 
@@ -1710,17 +1904,11 @@ impl EncryptedNodeEnvelope {
             + ENVELOPE_TAG_BYTES)
     }
 
-    /// Seal a B+tree [`Node`] into a canonical Option 2 `COWE` v2 envelope with a fresh random
-    /// 96-bit nonce. Replaces every child and outline-extent `CasDigest` inside `enc_payload` with
-    /// a `u16` index into the canonically sorted, deduplicated `outer_edges` / `outer_blocks`.
-    ///
-    /// Returns `(node_digest, canonical_envelope_bytes)` where
-    /// `node_digest = SHA-384(canonical_envelope_bytes)`.
-    pub fn seal_node(
+    pub(crate) fn seal_node_with_cipher(
         node: &Node,
         origin_lineage_id: LineageId,
         key_epoch: KeyEpoch,
-        dek: &VolumeDek,
+        cipher: &Aes256Gcm,
     ) -> Result<(CasDigest, Vec<u8>)> {
         if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
@@ -1736,17 +1924,37 @@ impl EncryptedNodeEnvelope {
         }
         let mut nonce = [0u8; ENVELOPE_NONCE_BYTES];
         fill_random(&mut nonce)?;
-        seal_envelope_parts(
+        seal_envelope_parts_with_cipher(
             EnvelopeKind::Node,
             origin_lineage_id,
             key_epoch,
             node_level,
-            outer_edges,
-            outer_blocks,
+            &outer_edges,
+            &outer_blocks,
             nonce,
             &pt,
-            dek,
+            cipher,
         )
+    }
+
+    /// Seal a B+tree [`Node`] into a canonical Option 2 `COWE` v2 envelope with a fresh random
+    /// 96-bit nonce. Replaces every child and outline-extent `CasDigest` inside `enc_payload` with
+    /// a `u16` index into the canonically sorted, deduplicated `outer_edges` / `outer_blocks`.
+    ///
+    /// Returns `(node_digest, canonical_envelope_bytes)` where
+    /// `node_digest = SHA-384(canonical_envelope_bytes)`.
+    pub fn seal_node(
+        node: &Node,
+        origin_lineage_id: LineageId,
+        key_epoch: KeyEpoch,
+        dek: &VolumeDek,
+    ) -> Result<(CasDigest, Vec<u8>)> {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
+            return Err(Errno::EINVAL);
+        }
+        let k_node = derive_node_key(dek, origin_lineage_id, key_epoch)?;
+        let cipher = <Aes256Gcm as KeyInit>::new((&*k_node).into());
+        Self::seal_node_with_cipher(node, origin_lineage_id, key_epoch, &cipher)
     }
 
     /// Verify `SHA-384(bytes) == expected`, authenticate the outer header & AAD, decrypt, and
@@ -1833,10 +2041,9 @@ impl EncryptedNodeEnvelope {
         if parsed.meta.kind != EnvelopeKind::Node {
             return Err(Errno::EIO);
         }
-        let dek = keyring
-            .get(&parsed.meta.origin_lineage_id, parsed.meta.key_epoch)
-            .ok_or(Errno::EACCES)?;
-        let pt = decrypt_envelope_ref(&parsed, dek)?;
+        let cipher =
+            keyring.node_cipher(parsed.meta.origin_lineage_id, parsed.meta.key_epoch)?;
+        let pt = decrypt_envelope_ref_with_cipher(&parsed, &cipher)?;
         let node = decode_inner_node(
             &pt,
             parsed.meta.node_level,
@@ -1894,6 +2101,39 @@ impl EncryptedRootEnvelope {
             + ENVELOPE_TAG_BYTES)
     }
 
+    pub(crate) fn seal_root_with_cipher(
+        root: &RootObject,
+        subvol_levels: Option<&BTreeMap<String, u8>>,
+        origin_lineage_id: LineageId,
+        key_epoch: KeyEpoch,
+        cipher: &Aes256Gcm,
+    ) -> Result<(CasDigest, Vec<u8>)> {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
+            return Err(Errno::EINVAL);
+        }
+        let (outer_edges, pt) = encode_inner_root(root, subvol_levels)?;
+        let total = ENVELOPE_FIXED_HEADER_BYTES
+            + outer_edges.len() * ENVELOPE_EDGE_BYTES
+            + pt.len()
+            + ENVELOPE_TAG_BYTES;
+        if total > ENVELOPE_MAX_BYTES {
+            return Err(Errno::ENOSPC);
+        }
+        let mut nonce = [0u8; ENVELOPE_NONCE_BYTES];
+        fill_random(&mut nonce)?;
+        seal_envelope_parts_with_cipher(
+            EnvelopeKind::RootObject,
+            origin_lineage_id,
+            key_epoch,
+            ENVELOPE_ROOT_NODE_LEVEL,
+            &outer_edges,
+            &[],
+            nonce,
+            &pt,
+            cipher,
+        )
+    }
+
     /// Seal a [`RootObject`] using [`ENVELOPE_EDGE_LEVEL_ANY`] (`0xFF`) for subvolume root edge
     /// levels (matching plaintext `RootObject` verification where the server checks `kind >= 0`).
     pub fn seal_root(
@@ -1906,7 +2146,7 @@ impl EncryptedRootEnvelope {
             return Err(Errno::EINVAL);
         }
         let (outer_edges, pt) = encode_inner_root(root, None)?;
-        seal_root_inner(outer_edges, &pt, origin_lineage_id, key_epoch, dek)
+        seal_root_inner(&outer_edges, &pt, origin_lineage_id, key_epoch, dek)
     }
 
     /// Seal a [`RootObject`] declaring explicit child tree levels (`0..=254` or `0xFF`) for
@@ -1924,7 +2164,7 @@ impl EncryptedRootEnvelope {
             return Err(Errno::EINVAL);
         }
         let (outer_edges, pt) = encode_inner_root(root, Some(subvol_levels))?;
-        seal_root_inner(outer_edges, &pt, origin_lineage_id, key_epoch, dek)
+        seal_root_inner(&outer_edges, &pt, origin_lineage_id, key_epoch, dek)
     }
 
     /// Verify `SHA-384(bytes) == expected`, decrypt, and strictly validate a [`RootObject`].
@@ -1981,10 +2221,9 @@ impl EncryptedRootEnvelope {
         if parsed.meta.kind != EnvelopeKind::RootObject {
             return Err(Errno::EIO);
         }
-        let dek = keyring
-            .get(&parsed.meta.origin_lineage_id, parsed.meta.key_epoch)
-            .ok_or(Errno::EACCES)?;
-        let pt = decrypt_envelope_ref(&parsed, dek)?;
+        let cipher =
+            keyring.node_cipher(parsed.meta.origin_lineage_id, parsed.meta.key_epoch)?;
+        let pt = decrypt_envelope_ref_with_cipher(&parsed, &cipher)?;
         let (root, _) =
             decode_inner_root(&pt, &parsed.meta.outer_edges, &parsed.meta.outer_blocks)?;
         Ok((root, parsed.meta))
@@ -1992,7 +2231,7 @@ impl EncryptedRootEnvelope {
 }
 
 fn seal_root_inner(
-    outer_edges: Vec<(CasDigest, u8)>,
+    outer_edges: &[(CasDigest, u8)],
     pt: &[u8],
     origin_lineage_id: LineageId,
     key_epoch: KeyEpoch,
@@ -2007,33 +2246,61 @@ fn seal_root_inner(
     }
     let mut nonce = [0u8; ENVELOPE_NONCE_BYTES];
     fill_random(&mut nonce)?;
-    seal_envelope_parts(
+    let k_node = derive_node_key(dek, origin_lineage_id, key_epoch)?;
+    let cipher = <Aes256Gcm as KeyInit>::new((&*k_node).into());
+    seal_envelope_parts_with_cipher(
         EnvelopeKind::RootObject,
         origin_lineage_id,
         key_epoch,
         ENVELOPE_ROOT_NODE_LEVEL,
         outer_edges,
-        Vec::new(),
+        &[],
         nonce,
         pt,
-        dek,
+        &cipher,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seal_envelope_parts(
+fn seal_envelope_parts_with_cipher(
     kind: EnvelopeKind,
     origin_lineage_id: LineageId,
     key_epoch: KeyEpoch,
     node_level: u8,
-    outer_edges: Vec<(CasDigest, u8)>,
-    outer_blocks: Vec<CasDigest>,
+    outer_edges: &[(CasDigest, u8)],
+    outer_blocks: &[CasDigest],
     nonce: [u8; ENVELOPE_NONCE_BYTES],
     pt: &[u8],
-    dek: &VolumeDek,
+    cipher: &Aes256Gcm,
 ) -> Result<(CasDigest, Vec<u8>)> {
-    let edges_wire = encode_outer_edges(&outer_edges)?;
-    let blocks_wire = encode_outer_blocks(&outer_blocks)?;
+    if origin_lineage_id.is_zero() {
+        return Err(Errno::EIO);
+    }
+    let enc_payload_len = pt
+        .len()
+        .checked_add(ENVELOPE_TAG_BYTES)
+        .ok_or(Errno::EIO)?;
+    validate_outer_invariants(
+        kind,
+        key_epoch,
+        node_level,
+        outer_edges,
+        outer_blocks,
+        enc_payload_len,
+    )?;
+    let edges_wire = encode_outer_edges(outer_edges)?;
+    let blocks_wire = encode_outer_blocks(outer_blocks)?;
+    let total = ENVELOPE_FIXED_HEADER_BYTES
+        + outer_edges.len() * ENVELOPE_EDGE_BYTES
+        + outer_blocks.len() * CasDigest::LEN
+        + enc_payload_len;
+    if total > ENVELOPE_MAX_BYTES {
+        return Err(match kind {
+            EnvelopeKind::RootObject => Errno::ENOSPC,
+            EnvelopeKind::Node => Errno::EIO,
+        });
+    }
+    let enc_len = u32::try_from(enc_payload_len).map_err(|_| Errno::EIO)?;
     let aad = envelope_aad(
         kind,
         origin_lineage_id,
@@ -2042,31 +2309,33 @@ fn seal_envelope_parts(
         &edges_wire,
         &blocks_wire,
     );
-    let k_node = derive_node_key(dek, origin_lineage_id, key_epoch)?;
-    let cipher = <Aes256Gcm as KeyInit>::new((&*k_node).into());
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&ENVELOPE_MAGIC);
+    out.push(ENVELOPE_VERSION);
+    out.push(kind as u8);
+    out.extend_from_slice(origin_lineage_id.as_slice());
+    out.extend_from_slice(&key_epoch.to_be_bytes());
+    out.push(node_level);
+    out.extend_from_slice(&edges_wire);
+    out.extend_from_slice(&blocks_wire);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&enc_len.to_be_bytes());
+    let ct_start = out.len();
+    out.extend_from_slice(pt);
     let gcm_nonce = Nonce::from(nonce);
-    let enc_payload = cipher
-        .encrypt(&gcm_nonce, Payload { msg: pt, aad: &aad })
+    let tag = cipher
+        .encrypt_inout_detached(&gcm_nonce, &aad, (&mut out[ct_start..]).into())
         .map_err(|_| Errno::EIO)?;
-    let env = EncryptedNodeEnvelope {
-        version: ENVELOPE_VERSION,
-        kind,
-        origin_lineage_id,
-        key_epoch,
-        node_level,
-        outer_edges,
-        outer_blocks,
-        nonce,
-        enc_payload,
-    };
-    env.encode()
+    out.extend_from_slice(tag.as_slice());
+    debug_assert_eq!(out.len(), total);
+    let digest = sha384(&out);
+    Ok((digest, out))
 }
 
-fn decrypt_envelope_ref(
+fn decrypt_envelope_ref_with_cipher(
     parsed: &ParsedEnvelopeRef<'_>,
-    dek: &VolumeDek,
+    cipher: &Aes256Gcm,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let k_node = derive_node_key(dek, parsed.meta.origin_lineage_id, parsed.meta.key_epoch)?;
     let aad = envelope_aad(
         parsed.meta.kind,
         parsed.meta.origin_lineage_id,
@@ -2075,7 +2344,6 @@ fn decrypt_envelope_ref(
         parsed.edges_wire,
         parsed.blocks_wire,
     );
-    let cipher = <Aes256Gcm as KeyInit>::new((&*k_node).into());
     let gcm_nonce = Nonce::from(parsed.meta.nonce);
     let pt = cipher
         .decrypt(
@@ -2087,6 +2355,15 @@ fn decrypt_envelope_ref(
         )
         .map_err(|_| Errno::EIO)?;
     Ok(Zeroizing::new(pt))
+}
+
+fn decrypt_envelope_ref(
+    parsed: &ParsedEnvelopeRef<'_>,
+    dek: &VolumeDek,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let k_node = derive_node_key(dek, parsed.meta.origin_lineage_id, parsed.meta.key_epoch)?;
+    let cipher = <Aes256Gcm as KeyInit>::new((&*k_node).into());
+    decrypt_envelope_ref_with_cipher(parsed, &cipher)
 }
 
 // ---------------------------------------------------------------------------

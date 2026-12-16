@@ -77,9 +77,23 @@ const reap = async (pid, { status, signal }, forked = false) => {
 let exits = 0;
 const exited = new Set();
 function wakeChildren() { exits++; for (const wake of [...exited]) wake(); exited.clear(); }
+function hasDeliverableSignal(proc) {
+  const ctl = proc?.control;
+  if (!ctl) return false;
+  if (Atomics.load(ctl, 0) !== 0) return true;
+  const pending = Atomics.load(ctl, 1);
+  const mask = Atomics.load(ctl, 2);
+  return (pending & ~mask) !== 0;
+}
+function wakeSignalWaiters(proc) {
+  const waiters = proc?.signalWaiters;
+  if (!waiters || waiters.size === 0) return;
+  for (const wake of [...waiters]) wake();
+}
 // wait4(2) of the process `ppid` for its child `pid`, or any: its status once it ends, or,
-// with `nohang`, none if none ended yet.
+// with `nohang`, none if none ended yet. Wakes event-driven on child exit/stop OR deliverable signal.
 async function join(ppid, pid, nohang, options = 0) {
+  const parent = hosted.get(ppid);
   for (;;) {
     const seen = exits;
     try {
@@ -97,7 +111,23 @@ async function join(ppid, pid, nohang, options = 0) {
       if (error.errno !== 'EAGAIN') return { errno: error.errno ?? 'EIO' };
       if (nohang) return { nothing: true };
     }
-    if (exits === seen) await new Promise(resolve => exited.add(resolve));
+    if (parent?.ended || hasDeliverableSignal(parent)) {
+      return { nothing: true, interrupted: true };
+    }
+    if (exits === seen) {
+      await new Promise(resolve => {
+        const wake = () => {
+          exited.delete(wake);
+          parent?.signalWaiters?.delete(wake);
+          resolve();
+        };
+        exited.add(wake);
+        parent?.signalWaiters?.add(wake);
+      });
+      if (exits === seen && (parent?.ended || hasDeliverableSignal(parent))) {
+        return { nothing: true, interrupted: true };
+      }
+    }
   }
 }
 // The pipes this page's processes hold: what a process it ends held of them, it lets go, as a
@@ -267,25 +297,54 @@ function release(pid) {
     if (pipe.writerGone && pipe.readerGone) pipes.delete(buffer);
   }
 }
-// What a process's waiting call is answered with, in the memory it waits on: a JSON reply.
+// What a process's waiting call is answered with, in the memory it waits on:
+// tag 1 = UTF-8 JSON reply, tag 2 = raw binary bytes (zero Base64/JSON for VFS reads).
 const CHANNEL = 1024 * 1024;
-function respond(channel, reply) {
-  const data = new TextEncoder().encode(JSON.stringify(reply ?? {}));
+export const CHANNEL_REPLY_JSON = 1;
+export const CHANNEL_REPLY_BINARY = 2;
+const encoder = new TextEncoder();
+const E2BIG_REPLY_BYTES = encoder.encode('{"errno":"E2BIG"}');
+export function respond(channel, reply) {
   const state = new Int32Array(channel, 0, 2);
   const payload = new Uint8Array(channel, 8);
-  const bytes = data.length <= payload.length ? data : encoder.encode('{"errno":"E2BIG"}');
+  if (reply instanceof Uint8Array) {
+    if (reply.byteLength <= payload.length) {
+      payload.set(reply);
+      Atomics.store(state, 1, reply.byteLength);
+      Atomics.store(state, 0, CHANNEL_REPLY_BINARY);
+      Atomics.notify(state, 0);
+      return;
+    }
+    // Oversized binary reply falls back cleanly to JSON E2BIG error path.
+    payload.set(E2BIG_REPLY_BYTES);
+    Atomics.store(state, 1, E2BIG_REPLY_BYTES.length);
+    Atomics.store(state, 0, CHANNEL_REPLY_JSON);
+    Atomics.notify(state, 0);
+    return;
+  }
+  const data = encoder.encode(JSON.stringify(reply ?? {}));
+  const bytes = data.length <= payload.length ? data : E2BIG_REPLY_BYTES;
   payload.set(bytes);
   Atomics.store(state, 1, bytes.length);
-  Atomics.store(state, 0, 1);
+  Atomics.store(state, 0, CHANNEL_REPLY_JSON);
   Atomics.notify(state, 0);
 }
-const encoder = new TextEncoder();
 const toBase64 = data => {
   let text = '';
   for (let i = 0; i < data.length; i += 0x8000) text += String.fromCharCode(...data.subarray(i, i + 0x8000));
   return btoa(text);
 };
 const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+const toUint8Array = data => data instanceof Uint8Array
+  ? data
+  : ArrayBuffer.isView(data)
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : new Uint8Array(data ?? 0);
+export const decodeVfsWriteData = data => typeof data === 'string'
+  ? fromBase64(data)
+  : toUint8Array(data);
 // One request and one acknowledgement per pipe chunk. The kernel cannot advance
 // while the process worker is blocked on its pipe or terminal.
 export function beginStorageTransfer(start) {
@@ -383,6 +442,7 @@ const completing = new Map();
 export const deliverSignal = async ({ pid }) => {
   if (pid && !hosted.has(pid)) {
     await drainPendingSockCleanup();
+    wakeChildren();
     return;
   }
   await reconciling;
@@ -1038,7 +1098,7 @@ export async function exec(stages, options = {}) {
     }
     const channel = isolated ? new SharedArrayBuffer(8 + CHANNEL) : null;
     const ids = new Int32Array(isolated ? new SharedArrayBuffer(12) : new ArrayBuffer(12));
-    const process = { worker, uid: (membership ?? memberships.get(pid)).uid, received: new Map(), pid, ppid, token, files, stopped: false, ended: false, forked, exited, membershipVersion: 0,
+    const process = { worker, uid: (membership ?? memberships.get(pid)).uid, received: new Map(), pid, ppid, token, files, control, signalWaiters: new Set(), stopped: false, ended: false, forked, exited, membershipVersion: 0,
       get pgid() { return Atomics.load(ids, 0); }, get sid() { return Atomics.load(ids, 1); },
       get ctty() { return Atomics.load(ids, 2); }, set ctty(value) { Atomics.store(ids, 2, value); },
       membership(row) {
@@ -1065,6 +1125,7 @@ export async function exec(stages, options = {}) {
       status = code;
       clearTimeout(killing);
       process.ended = true;
+      wakeSignalWaiters(process);
       storageTransfer?.cancel();
       completing.set(pid, exited);
       hosted.delete(pid);
@@ -1106,6 +1167,7 @@ export async function exec(stages, options = {}) {
       if (!control || signal === SIG.KILL) return end(killedBy(signal), true);
       Atomics.store(control, 0, KILLED | signal);
       Atomics.notify(control, 0);
+      wakeSignalWaiters(process);
       killing = setTimeout(() => end(killedBy(signal), true), GRACE);
     };
     // A call it waits on: answered in its channel.
@@ -1144,10 +1206,16 @@ export async function exec(stages, options = {}) {
           storageTransfer = null;
           return {};
         case 'sys': return await kernelCall('proc_sys', { pid, batch: args.batch });
-        case 'read': return { data: toBase64(await kernelCall('kfd_read', { pid, kfd: args.kfd, len: args.len })) };
-        case 'write': return { written: await kernelCall('kfd_write', { pid, kfd: args.kfd, data: fromBase64(args.data) }) };
-        case 'pread': return { data: toBase64(await kernelCall('kfd_pread', { pid, kfd: args.kfd, len: args.len, offset: args.offset })) };
-        case 'pwrite': return { written: await kernelCall('kfd_pwrite', { pid, kfd: args.kfd, data: fromBase64(args.data), offset: args.offset }) };
+        case 'read': {
+          const data = toUint8Array(await kernelCall('kfd_read', { pid, kfd: args.kfd, len: args.len }));
+          return args.binary ? data : { data: toBase64(data) };
+        }
+        case 'write': return { written: await kernelCall('kfd_write', { pid, kfd: args.kfd, data: decodeVfsWriteData(args.data) }) };
+        case 'pread': {
+          const data = toUint8Array(await kernelCall('kfd_pread', { pid, kfd: args.kfd, len: args.len, offset: args.offset }));
+          return args.binary ? data : { data: toBase64(data) };
+        }
+        case 'pwrite': return { written: await kernelCall('kfd_pwrite', { pid, kfd: args.kfd, data: decodeVfsWriteData(args.data), offset: args.offset }) };
         case 'seek': return { pos: await kernelCall('kfd_seek', { pid, kfd: args.kfd, offset: args.offset, whence: args.whence }) };
         case 'readdir': return { entries: await kernelCall('kfd_readdir', { pid, kfd: args.kfd }) };
         case 'fstat': return await kernelCall('kfd_fstat', { pid, kfd: args.kfd });
@@ -1526,6 +1594,7 @@ export async function exec(stages, options = {}) {
       if (number === SIG.STOP) Atomics.compareExchange(control, 0, 0, 1);
       else if (!(Atomics.load(control, 3) & flag)) Atomics.or(control, 1, flag);
       Atomics.notify(control, 0);
+      wakeSignalWaiters(process);
       if (!ignoredByDefault.has(number) && number !== SIG.CONT && !stoppedByDefault.has(number)) {
         setTimeout(() => {
           if (status == null && Atomics.load(control, 0) === 0 && Atomics.load(control, 1) & flag &&
@@ -1541,7 +1610,7 @@ export async function exec(stages, options = {}) {
     void (async () => {
       await reconciling; await reconcile();
       await kernelCall('proc_set_umask', { pid, umask }).catch(() => {});
-      if (!process.ended) worker.postMessage({ ...start, module, memory, memoryBytes, startSection, argv, umask, sudo, pid, ppid, proc: token, stderr: { tty: !!terminal }, pty: terminal?.transferable, control: control?.buffer, outputCredit: outputCredit?.buffer, channel, membership: ids.buffer, shares: files?.shares.buffer, sockArena, sockNotify: sockNotify?.buffer }, transfer);
+      if (!process.ended) worker.postMessage({ ...start, module, memory, memoryBytes, startSection, argv, umask, sudo, pid, ppid, proc: token, stderr: { tty: !!terminal }, pty: terminal?.transferable, control: control?.buffer, outputCredit: outputCredit?.buffer, channel, vfsBinary: !!channel, membership: ids.buffer, shares: files?.shares.buffer, sockArena, sockNotify: sockNotify?.buffer }, transfer);
     })().catch(() => end({ code: 126 }, true));
     return process;
   };

@@ -2709,6 +2709,7 @@ pub fn builtin_window_bundle(app_id: &str) -> Option<&'static str> {
         "editor" => Some(EDITOR_BUNDLE),
         "preview" => Some(PREVIEW_BUNDLE),
         "present" => Some(PRESENT_BUNDLE),
+        "sysmon" => Some(SYSMON_BUNDLE),
         _ => None,
     }
 }
@@ -2739,6 +2740,7 @@ pub fn builtin_app_for_bundle_path(bundle_path: &str) -> Option<&'static str> {
         EDITOR_BUNDLE => return Some("editor"),
         PREVIEW_BUNDLE => return Some("preview"),
         PRESENT_BUNDLE => return Some("present"),
+        SYSMON_BUNDLE => return Some("sysmon"),
         _ => {}
     }
     let mut norm = Vec::new();
@@ -2760,6 +2762,7 @@ pub fn builtin_app_for_bundle_path(bundle_path: &str) -> Option<&'static str> {
             "editor" => Some("editor"),
             "preview" => Some("preview"),
             "present" => Some("present"),
+            "sysmon" => Some("sysmon"),
             _ => None,
         }
     } else {
@@ -3544,6 +3547,19 @@ fn default_app_rect(app_id: Option<&str>, b: Rect) -> Rect {
             let h = ((usable_h as f64) * 0.82)
                 .round()
                 .clamp(240.0, 640.0)
+                .min(max_h) as u32;
+            centered(w, h)
+        }
+        Some("sysmon") => {
+            let max_w = b.width.saturating_sub(20).max(320) as f64;
+            let max_h = usable_h.saturating_sub(24).max(260) as f64;
+            let w = ((b.width as f64) * 0.72)
+                .round()
+                .clamp(340.0, 980.0)
+                .min(max_w) as u32;
+            let h = ((usable_h as f64) * 0.84)
+                .round()
+                .clamp(260.0, 680.0)
                 .min(max_h) as u32;
             centered(w, h)
         }
@@ -6321,6 +6337,7 @@ mod tests {
             "editor",
             "preview",
             "present",
+            "sysmon",
         ] {
             assert_eq!(
                 s.req(

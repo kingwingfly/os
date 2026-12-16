@@ -1023,7 +1023,7 @@ impl NativeSqliteHeadStore {
                 .db
                 .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
             ins.bind_str(1, &volume.0)?;
-            ins.bind_blob(2, &digest)?;
+            ins.bind_blob(2, digest)?;
             ins.step_done()?;
             if is_encrypted_envelope(&data) {
                 let env = inspect_outer_envelope_verified(&digest, &data)?;
@@ -1453,7 +1453,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 ins.bind_u64(3, head.incarnation)?;
                 ins.bind_u64(4, head.fence)?;
                 ins.bind_u64(5, head.epoch)?;
-                ins.bind_blob(6, &head.root)?;
+                ins.bind_blob(6, head.root)?;
                 ins.bind_opt_str(7, head.parent_volume.as_ref().map(|v| v.0.as_str()))?;
                 ins.bind_i64(8, i64::from(head.ephemeral_if_unmodified))?;
                 ins.bind_i64(9, i64::from(head.modified))?;
@@ -1540,7 +1540,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 let rec = self
                     .db
                     .prepare("SELECT root, head_json FROM receipts WHERE op_id = ?1")?;
-                rec.bind_blob(1, &req.op_id)?;
+                rec.bind_blob(1, req.op_id)?;
                 if rec.step_row()? {
                     let rec_root = rec.col_digest(0)?;
                     if rec_root != req.new_root {
@@ -1579,7 +1579,7 @@ impl HeadStore for NativeSqliteHeadStore {
                                  VALUES (?1, ?2, ?3, ?4)",
                             )?;
                             pin.bind_str(1, &req.volume.0)?;
-                            pin.bind_blob(2, &cur.root)?;
+                            pin.bind_blob(2, cur.root)?;
                             pin.bind_u64(3, req.committed_at.sec.saturating_add(grace))?;
                             pin.bind_u64(4, u64::from(req.committed_at.nsec))?;
                             pin.step_done()?;
@@ -1637,7 +1637,7 @@ impl HeadStore for NativeSqliteHeadStore {
                          updated_sec = ?3, updated_nsec = ?4 WHERE volume = ?5",
                     )?;
                     upd.bind_u64(1, next_head.epoch)?;
-                    upd.bind_blob(2, &next_head.root)?;
+                    upd.bind_blob(2, next_head.root)?;
                     upd.bind_u64(3, next_head.updated_at.sec)?;
                     upd.bind_u64(4, u64::from(next_head.updated_at.nsec))?;
                     upd.bind_str(5, &req.volume.0)?;
@@ -1653,7 +1653,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ins.bind_u64(3, next_head.incarnation)?;
                     ins.bind_u64(4, next_head.fence)?;
                     ins.bind_u64(5, next_head.epoch)?;
-                    ins.bind_blob(6, &next_head.root)?;
+                    ins.bind_blob(6, next_head.root)?;
                     ins.bind_u64(7, next_head.updated_at.sec)?;
                     ins.bind_u64(8, u64::from(next_head.updated_at.nsec))?;
                     ins.step_done()?;
@@ -1671,7 +1671,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     )?;
                     s.bind_str(1, &req.volume.0)?;
                     s.bind_str(2, snap)?;
-                    s.bind_blob(3, &next_head.root)?;
+                    s.bind_blob(3, next_head.root)?;
                     s.bind_u64(4, next_head.epoch)?;
                     s.bind_u64(5, req.committed_at.sec)?;
                     s.bind_u64(6, u64::from(req.committed_at.nsec))?;
@@ -1683,10 +1683,10 @@ impl HeadStore for NativeSqliteHeadStore {
                     "INSERT INTO receipts (op_id, volume, epoch, root, head_json, created_sec) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
-                rec_ins.bind_blob(1, &req.op_id)?;
+                rec_ins.bind_blob(1, req.op_id)?;
                 rec_ins.bind_str(2, &req.volume.0)?;
                 rec_ins.bind_u64(3, next_head.epoch)?;
-                rec_ins.bind_blob(4, &next_head.root)?;
+                rec_ins.bind_blob(4, next_head.root)?;
                 rec_ins.bind_str(5, &head_json)?;
                 rec_ins.bind_u64(6, req.committed_at.sec)?;
                 rec_ins.step_done()?;
@@ -1730,7 +1730,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     };
                 }
                 let check = self.db.prepare("SELECT 1 FROM nodes WHERE digest = ?1")?;
-                check.bind_blob(1, &head.root)?;
+                check.bind_blob(1, head.root)?;
                 if !check.step_row()? {
                     return Err(Errno::ENOENT);
                 }
@@ -1740,7 +1740,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     .prepare("INSERT INTO ro_pins (pin_id, volume, root) VALUES (?1, ?2, ?3)")?;
                 ins.bind_str(1, &pin_id)?;
                 ins.bind_str(2, &volume.0)?;
-                ins.bind_blob(3, &head.root)?;
+                ins.bind_blob(3, head.root)?;
                 ins.step_done()?;
                 Ok(head)
             });
@@ -1822,7 +1822,7 @@ impl HeadStore for NativeSqliteHeadStore {
                                 let latest = self.read_head_sync(volume)?;
                                 let check =
                                     self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-                                check.bind_blob(1, &latest.root)?;
+                                check.bind_blob(1, latest.root)?;
                                 if !check.step_row()? {
                                     return Err(Errno::ENOENT);
                                 }
@@ -1856,7 +1856,7 @@ impl HeadStore for NativeSqliteHeadStore {
                                 ins.bind_u64(3, fh.incarnation)?;
                                 ins.bind_u64(4, fh.fence)?;
                                 ins.bind_u64(5, fh.epoch)?;
-                                ins.bind_blob(6, &fh.root)?;
+                                ins.bind_blob(6, fh.root)?;
                                 ins.bind_str(7, &volume.0)?;
                                 ins.bind_u64(8, fh.updated_at.sec)?;
                                 ins.bind_u64(9, u64::from(fh.updated_at.nsec))?;
@@ -1992,7 +1992,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 let rec = self
                     .db
                     .prepare("SELECT root, head_json FROM receipts WHERE op_id = ?1")?;
-                rec.bind_blob(1, &req.op_id)?;
+                rec.bind_blob(1, req.op_id)?;
                 if rec.step_row()? {
                     let rec_root = rec.col_digest(0)?;
                     if rec_root != req.new_root {
@@ -2078,7 +2078,7 @@ impl HeadStore for NativeSqliteHeadStore {
                          VALUES (?1, ?2, ?3, ?4)",
                     )?;
                     pin.bind_str(1, &req.volume.0)?;
-                    pin.bind_blob(2, &cur.root)?;
+                    pin.bind_blob(2, cur.root)?;
                     pin.bind_u64(3, req.committed_at.sec.saturating_add(grace))?;
                     pin.bind_u64(4, u64::from(req.committed_at.nsec))?;
                     pin.step_done()?;
@@ -2103,7 +2103,7 @@ impl HeadStore for NativeSqliteHeadStore {
                      updated_sec = ?3, updated_nsec = ?4 WHERE volume = ?5",
                 )?;
                 upd.bind_u64(1, next_head.epoch)?;
-                upd.bind_blob(2, &next_head.root)?;
+                upd.bind_blob(2, next_head.root)?;
                 upd.bind_u64(3, next_head.updated_at.sec)?;
                 upd.bind_u64(4, u64::from(next_head.updated_at.nsec))?;
                 upd.bind_str(5, &req.volume.0)?;
@@ -2123,10 +2123,10 @@ impl HeadStore for NativeSqliteHeadStore {
                     "INSERT INTO receipts (op_id, volume, epoch, root, head_json, created_sec) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
-                rec_ins.bind_blob(1, &req.op_id)?;
+                rec_ins.bind_blob(1, req.op_id)?;
                 rec_ins.bind_str(2, &req.volume.0)?;
                 rec_ins.bind_u64(3, next_head.epoch)?;
-                rec_ins.bind_blob(4, &next_head.root)?;
+                rec_ins.bind_blob(4, next_head.root)?;
                 rec_ins.bind_str(5, &head_json)?;
                 rec_ins.bind_u64(6, req.committed_at.sec)?;
                 rec_ins.step_done()?;
@@ -2157,7 +2157,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 )?;
                 s.bind_str(1, &volume.0)?;
                 s.bind_str(2, name)?;
-                s.bind_blob(3, &head.root)?;
+                s.bind_blob(3, head.root)?;
                 s.bind_u64(4, head.epoch)?;
                 s.bind_u64(5, now.sec)?;
                 s.bind_u64(6, u64::from(now.nsec))?;
@@ -2278,7 +2278,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     )?;
                     s.bind_str(1, &req.source_volume.0)?;
                     s.bind_str(2, snap)?;
-                    s.bind_blob(3, &req.source_root)?;
+                    s.bind_blob(3, req.source_root)?;
                     s.step_row()?
                 } else {
                     let s = self.db.prepare(
@@ -2290,14 +2290,14 @@ impl HeadStore for NativeSqliteHeadStore {
                          LIMIT 1",
                     )?;
                     s.bind_str(1, &req.source_volume.0)?;
-                    s.bind_blob(2, &req.source_root)?;
+                    s.bind_blob(2, req.source_root)?;
                     s.step_row()?
                 };
                 if !root_authorized {
                     return Err(Errno::ENOENT);
                 }
                 let check = self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-                check.bind_blob(1, &req.source_root)?;
+                check.bind_blob(1, req.source_root)?;
                 if !check.step_row()? {
                     return Err(Errno::ENOENT);
                 }
@@ -2328,7 +2328,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 )?;
                 ins.bind_str(1, &head.volume.0)?;
                 ins.bind_u64(2, u64::from(head.format_version))?;
-                ins.bind_blob(3, &head.root)?;
+                ins.bind_blob(3, head.root)?;
                 ins.bind_str(4, &req.source_volume.0)?;
                 ins.bind_i64(5, i64::from(head.ephemeral_if_unmodified))?;
                 ins.bind_u64(6, head.updated_at.sec)?;
@@ -2446,7 +2446,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 )?;
                 upd.bind_u64(1, u64::from(replaced.format_version))?;
                 upd.bind_u64(2, replaced.incarnation)?;
-                upd.bind_blob(3, &replaced.root)?;
+                upd.bind_blob(3, replaced.root)?;
                 upd.bind_u64(4, replaced.updated_at.sec)?;
                 upd.bind_u64(5, u64::from(replaced.updated_at.nsec))?;
                 upd.bind_str(6, &replaced.volume.0)?;
@@ -3875,7 +3875,7 @@ mod tests {
             hs.with_txn(|| {
                 hs.invalidate_volume_node_index_in_txn(&child_vol)?;
                 let del = hs.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
-                del.bind_blob(1, &inherited_leaf_digest)?;
+                del.bind_blob(1, inherited_leaf_digest)?;
                 del.step_done()
             })
             .unwrap();

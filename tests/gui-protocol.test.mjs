@@ -424,7 +424,7 @@ test('G-08 a lost GPU context receives a fresh software canvas and stale loss is
 
 test('packaged service modules expose only their own GUI entry points', async () => {
   const guests = (await readdir(new URL('../dist/usr/bin/', import.meta.url))).filter(name => name.endsWith('.wasm')).map(name => name.slice(0, -5));
-  for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','editor','preview','present-app','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
+  for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','sysmon','editor','preview','present-app','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
   for (const name of guests) {
     const module = await WebAssembly.compile(await readFile(new URL('../dist/usr/bin/' + name + '.wasm', import.meta.url)));
     const imports = WebAssembly.Module.imports(module).filter(i => i.name.startsWith('gui_') || i.module.startsWith('gui')).map(i => i.module + '.' + i.name).sort();
@@ -481,6 +481,13 @@ test('packaged service modules expose only their own GUI entry points', async ()
   assert.equal(typeof presentBundle.js, 'string');
   const presentHtml = await documentSource({ bundle: presentBundle, script_sha384: sha(presentBundle.js), style_sha384: sha(presentBundle.css) }, '48'.repeat(16));
   assert.ok(presentHtml.includes('present-app'));
+  const sysmonBundleRaw = await readFile(new URL('../dist/usr/share/gui/sysmon/sysmon.json', import.meta.url));
+  const sysmonBundle = JSON.parse(sysmonBundleRaw.toString('utf8'));
+  assert.equal(typeof sysmonBundle.html, 'string');
+  assert.equal(typeof sysmonBundle.css, 'string');
+  assert.equal(typeof sysmonBundle.js, 'string');
+  const sysmonHtml = await documentSource({ bundle: sysmonBundle, script_sha384: sha(sysmonBundle.js), style_sha384: sha(sysmonBundle.css) }, '49'.repeat(16));
+  assert.ok(sysmonHtml.includes('sysmon-app'));
 });
 
 test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private events and recover', { timeout: 60000 }, async t => {
@@ -3860,4 +3867,54 @@ self.__r6Test = {
   assert.equal(stage0Events.length, 1, 'R6-M28: malformed cloudImageRef must pause at stage0_menu');
   assert.equal(stage0Events[0]?.failure?.errno, 'EINVAL');
   assert.equal(signInCalls.length, 0);
+});
+
+test('Settings sysroot feedback, unmount action, and Stage 0 RO scope rollback contracts', async () => {
+  const settingsHtml = await readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8');
+  const settingsJs = await readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8');
+  const clientJs = await readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8');
+
+  // 1. Settings exposes Unmount button, tracks mounted_sysroots + feedback_seq, resets toast dedup on dismiss,
+  //    warns when Volumes/Cloud FS scope is off, and uses effectiveCloudContext for Set as Boot Default.
+  assert.match(settingsHtml, /data-sr-unmount/);
+  assert.match(settingsJs, /lastFeedbackSeq/);
+  assert.match(settingsJs, /state\.feedback_seq/);
+  assert.match(settingsJs, /mounted_sysroots/);
+  assert.match(settingsJs, /Volumes scope off/);
+  assert.match(settingsJs, /Cloud FS scope off/);
+  assert.match(settingsJs, /Session read-only/);
+  assert.match(settingsJs, /t:\s*'unmount_sysroot'/);
+  assert.match(
+    settingsJs,
+    /\[data-sr-add-boot\][\s\S]{0,160}getSelectedSysrootRecord\(effectiveCloudContext\(state\.cloud\)\)/,
+  );
+  assert.match(
+    settingsJs,
+    /which === 'error'[\s\S]{0,140}lastErrorText = ''/,
+  );
+
+  // 2. client.js uses keepalive for small /api/volumes/rpc control calls (e.g. DetachRw on pagehide),
+  //    rolls back transient RO sign-in on failed stage0_inspect_cloud_esp, and clears transient Stage 0
+  //    narrow scope on purely local boot fallback.
+  assert.match(clientJs, /path === '\/api\/volumes\/rpc'[\s\S]{0,260}keepalive:\s*true/);
+  assert.match(clientJs, /stage0TransientBootSignInSeq/);
+  assert.match(
+    clientJs,
+    /stage0_inspect_cloud_esp\([\s\S]{0,700}await rollbackStaleEspSignIn\(\);\s*throw err;/,
+  );
+});
+
+test('Mounts Host folder UI offers opt-in Local helper toggle, copyable command, and blocked-path error', async () => {
+  const mountsHtml = await readFile(new URL('../web/gui/mounts/index.html', import.meta.url), 'utf8');
+  const mountsJs = await readFile(new URL('../web/gui/mounts/mounts.js', import.meta.url), 'utf8');
+  const compatJs = await readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8');
+
+  assert.match(mountsHtml, /data-host-method-bar/);
+  assert.match(mountsHtml, /data-host-method="picker"/);
+  assert.match(mountsHtml, /data-host-method="helper"/);
+  assert.match(mountsHtml, /data-copy-helper-cmd/);
+  assert.match(mountsJs, /preferLocalHelper/);
+  assert.match(mountsJs, /data-copy-helper-cmd/);
+  assert.match(mountsJs, /const useHelper = Boolean\(state\.helper_mode\) \|\| preferLocalHelper;/);
+  assert.match(compatJs, /err\?\.name === 'SecurityError'[\s\S]{0,220}Local helper/);
 });

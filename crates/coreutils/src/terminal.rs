@@ -1,12 +1,64 @@
 //! tty/stty are user-space programs over the client kernel's ioctl calls.
-use os_core::cli::{self, terminal::Stty};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::ffi::OsString;
+
+const STTY_HELP: &str = "\
+stty — show or change terminal settings
+
+Usage: stty [OPTIONS] [SETTING]...
+
+Without settings, shows the terminal's modes and size. Supports sane, raw, cooked, echo, icanon, isig, tostop, opost and onlcr (prefix a mode with - to disable it), size, and min N, time N, rows N or cols N. Settings belong to this terminal tab.
+
+Options:
+  -a, --all  show all supported settings
+
+Examples:
+  stty -a     # show modes
+  stty sane   # restore canonical input and echo
+
+See also: tty. man stty opens the manual page.";
+
+struct SttyArgs<'a> {
+    all: bool,
+    settings: Vec<&'a str>,
+}
+
+/// `stty`'s arguments, as `os_core::cli::terminal::Stty` defines them and clap parsed them:
+/// `-a`/`--all` (repeatable, as `-aa`) and `--` count only before the first SETTING; from
+/// there on everything is a SETTING (`allow_hyphen_values`), as are words starting with `-`
+/// that are not `-a` (`-echo`) or that clap did not know (`--al`).
+fn parse_stty_args(args: &[String]) -> Result<SttyArgs<'_>, String> {
+    let mut all = false;
+    let mut settings = Vec::new();
+    let mut positional_only = false;
+    for arg in args {
+        if !positional_only && settings.is_empty() {
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if arg == "--all"
+                || (arg.len() >= 2 && arg.starts_with('-') && arg[1..].bytes().all(|b| b == b'a'))
+            {
+                all = true;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix("--all=") {
+                return Err(format!(
+                    "unexpected value '{rest}' for '--all' found; no more were expected; stty -h shows how to use it"
+                ));
+            }
+        }
+        settings.push(arg.as_str());
+    }
+    Ok(SttyArgs { all, settings })
+}
 
 fn ioctl(request: u32, arg: Value) -> Result<Value, String> {
     #[cfg(target_os = "wasi")]
     {
-        let calls = json!([{"ioctl": {"fd": 0, "request": request, "arg": arg}}]).to_string();
+        let calls =
+            serde_json::json!([{"ioctl": {"fd": 0, "request": request, "arg": arg}}]).to_string();
         // SAFETY: the engine reads this string and writes the returned length to our buffer.
         let len = unsafe { super::sys(calls.as_ptr(), calls.len()) };
         if len > 65536 {
@@ -70,11 +122,11 @@ pub fn stty(args: impl Iterator<Item = OsString>) -> i32 {
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{}", cli::help("stty").unwrap_or_default());
+        println!("{STTY_HELP}");
         return 0;
     }
     let result = (|| -> Result<(), String> {
-        let opts = cli::parse::<Stty>(&args)?;
+        let opts = parse_stty_args(&args)?;
         let mut modes = ioctl(0x5401, Value::Null)?;
         let mut size = ioctl(0x5413, Value::Null)?;
         if opts.settings.is_empty() || opts.all {
@@ -106,11 +158,11 @@ pub fn stty(args: impl Iterator<Item = OsString>) -> i32 {
                 modes["cc"][5]
             );
         }
-        let mut iter = opts.settings.iter();
+        let mut iter = opts.settings.iter().copied();
         let mut changed = false;
         let mut resized = false;
         while let Some(setting) = iter.next() {
-            match setting.as_str() {
+            match setting {
                 "size" => println!("{} {}", size["rows"], size["columns"]),
                 "min" | "time" | "rows" | "cols" => {
                     let value: u32 = iter
@@ -179,5 +231,79 @@ pub fn stty(args: impl Iterator<Item = OsString>) -> i32 {
             eprintln!("stty: {error}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn stty_help_flag_exits_zero() {
+        assert_eq!(stty(["stty", "-h"].into_iter().map(OsString::from)), 0);
+        assert_eq!(stty(["stty", "--help"].into_iter().map(OsString::from)), 0);
+    }
+
+    /// The help is `os_core::cli`'s for stty, written out so that `coreutils.wasm` does not link
+    /// every command's clap definition for it; the tests (not the binary) check they agree.
+    #[test]
+    fn stty_help_is_the_manuals() {
+        assert_eq!(Some(STTY_HELP.to_string()), os_core::cli::help("stty"));
+    }
+
+    /// And the parser accepts what clap did, as the definition says.
+    #[test]
+    fn stty_parses_as_clap_did() {
+        use os_core::cli::{parse, terminal::Stty};
+        for line in [
+            &[][..],
+            &["-a"],
+            &["--all"],
+            &["-aa", "sane"],
+            &["-echo", "-a"],
+            &["sane", "--all"],
+            &["--", "-a"],
+            &["rows", "24", "cols", "80"],
+            &["--al"],
+            &["-a", "--", "--all"],
+        ] {
+            let args = strings(line);
+            let ours = parse_stty_args(&args).unwrap();
+            let clap = parse::<Stty>(&args).unwrap();
+            assert_eq!(ours.all, clap.all, "{line:?}");
+            assert_eq!(ours.settings, clap.settings, "{line:?}");
+        }
+        assert!(parse_stty_args(&strings(&["--all=yes"])).is_err());
+        assert!(parse::<Stty>(&strings(&["--all=yes"])).is_err());
+    }
+
+    #[test]
+    fn stty_parses_all_flag_and_hyphenated_modes() {
+        let a = strings(&["-a", "-echo", "rows", "24"]);
+        let parsed = parse_stty_args(&a).unwrap();
+        assert!(parsed.all);
+        assert_eq!(parsed.settings, vec!["-echo", "rows", "24"]);
+
+        let b = strings(&["--all", "-aa", "sane"]);
+        let parsed = parse_stty_args(&b).unwrap();
+        assert!(parsed.all);
+        assert_eq!(parsed.settings, vec!["sane"]);
+
+        // After the first SETTING, clap took everything as a SETTING.
+        let c = strings(&["sane", "--all", "-a", "--"]);
+        let parsed = parse_stty_args(&c).unwrap();
+        assert!(!parsed.all);
+        assert_eq!(parsed.settings, vec!["sane", "--all", "-a", "--"]);
+
+        let d = strings(&["--", "-a"]);
+        let parsed = parse_stty_args(&d).unwrap();
+        assert!(!parsed.all);
+        assert_eq!(parsed.settings, vec!["-a"]);
+
+        assert!(parse_stty_args(&strings(&["--all=yes"])).is_err());
     }
 }

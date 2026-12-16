@@ -1593,6 +1593,10 @@ fn handle_credentials<B: VarlinkBackend>(
             let mut args = vec!["decrypt".to_owned()];
             if let Some(u) = unit {
                 args.push(format!("--unit={u}"));
+                // H7 hardening: whenever `unit` is supplied, require strict unit binding so a
+                // unit-scoped caller can never use `Credentials.Decrypt` as a decrypt oracle on
+                // unbound host OSCR v1 or TPM2 OSTC1 credentials.
+                args.push("--require-unit-binding".to_owned());
             }
             if let Some(n) = name {
                 args.push(format!("--name={n}"));
@@ -3479,5 +3483,229 @@ mod tests {
                 .unwrap(),
             b"still-valid-secret"
         );
+    }
+
+    #[test]
+    fn credentials_decrypt_with_unit_rejects_unbound_oscr_and_tpm2_credentials() {
+        let mut backend = MockVarlinkBackend::new(MockTpmCtlBackend::hardware_sha384());
+
+        // Seal unbound + unit-bound TPM2 OSTC1 credentials against the same mock TPM backend.
+        let (unbound_tpm2_out, unbound_tpm2_err, unbound_tpm2_code) = backend.creds_exec(
+            &[
+                "encrypt".to_owned(),
+                "--with-key=tpm2".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+            ],
+            Some(b"tpm2-host-wide-secret"),
+        );
+        assert_eq!((unbound_tpm2_err, unbound_tpm2_code), (None, 0));
+        let unbound_tpm2_b64 = BASE64.encode(unbound_tpm2_out.unwrap());
+
+        let (bound_tpm2_out, bound_tpm2_err, bound_tpm2_code) = backend.creds_exec(
+            &[
+                "encrypt".to_owned(),
+                "--with-key=tpm2".to_owned(),
+                "--unit=foo.service".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+            ],
+            Some(b"tpm2-foo-unit-secret"),
+        );
+        assert_eq!((bound_tpm2_err, bound_tpm2_code), (None, 0));
+        let bound_tpm2_b64 = BASE64.encode(bound_tpm2_out.unwrap());
+
+        let hub = VarlinkDaemonHub::new(backend);
+
+        // Seal unbound + unit-bound OSCR v1 credentials via Varlink `Credentials.Encrypt`.
+        let unbound_oscr_b64 = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Encrypt",
+                    json!({
+                        "plaintext_b64": BASE64.encode(b"oscr-host-wide-secret"),
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap()
+            .parameters["ciphertext_b64"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let bound_oscr_b64 = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Encrypt",
+                    json!({
+                        "plaintext_b64": BASE64.encode(b"oscr-foo-unit-secret"),
+                        "unit": "foo.service",
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap()
+            .parameters["ciphertext_b64"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // H7: Passing `unit: "foo.service"` against an unbound OSCR v1 credential MUST fail closed!
+        let err_oscr = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Decrypt",
+                    json!({
+                        "ciphertext_b64": unbound_oscr_b64,
+                        "unit": "foo.service",
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap_err();
+        assert_eq!(err_oscr.error, "io.systemd.Credentials.CredentialCryptoFailed");
+        assert!(
+            err_oscr.parameters["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unit binding mismatch")),
+            "unbound OSCR v1 must fail closed when unit is passed to Credentials.Decrypt: {}",
+            err_oscr.parameters
+        );
+
+        // H7: Passing `unit: "foo.service"` against an unbound TPM2 OSTC1 credential MUST fail closed!
+        let err_tpm2 = hub
+            .dispatch_local(
+                "io.systemd.Credentials",
+                root_peer(),
+                &VarlinkCall::new(
+                    "io.systemd.Credentials.Decrypt",
+                    json!({
+                        "ciphertext_b64": unbound_tpm2_b64,
+                        "unit": "foo.service",
+                    }),
+                ),
+            )
+            .into_result()
+            .unwrap_err();
+        assert_eq!(err_tpm2.error, "io.systemd.Credentials.CredentialCryptoFailed");
+        assert!(
+            err_tpm2.parameters["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unit binding mismatch")),
+            "unbound TPM2 OSTC1 must fail closed when unit is passed to Credentials.Decrypt: {}",
+            err_tpm2.parameters
+        );
+
+        // Unit-bound OSCR v1 and TPM2 OSTC1 credentials succeed for their matching unit,
+        // and fail closed for mismatched or omitted units.
+        for (label, ct_b64, expected_pt) in [
+            ("OSCR v1", &bound_oscr_b64, b"oscr-foo-unit-secret".as_slice()),
+            (
+                "TPM2 OSTC1",
+                &bound_tpm2_b64,
+                b"tpm2-foo-unit-secret".as_slice(),
+            ),
+        ] {
+            let dec = hub
+                .dispatch_local(
+                    "io.systemd.Credentials",
+                    root_peer(),
+                    &VarlinkCall::new(
+                        "io.systemd.Credentials.Decrypt",
+                        json!({
+                            "ciphertext_b64": ct_b64,
+                            "unit": "foo.service",
+                        }),
+                    ),
+                )
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                BASE64
+                    .decode(dec.parameters["plaintext_b64"].as_str().unwrap())
+                    .unwrap(),
+                expected_pt,
+                "{label} decrypt matching unit"
+            );
+
+            let mismatch = hub
+                .dispatch_local(
+                    "io.systemd.Credentials",
+                    root_peer(),
+                    &VarlinkCall::new(
+                        "io.systemd.Credentials.Decrypt",
+                        json!({
+                            "ciphertext_b64": ct_b64,
+                            "unit": "other.service",
+                        }),
+                    ),
+                )
+                .into_result()
+                .unwrap_err();
+            assert_eq!(
+                mismatch.error, "io.systemd.Credentials.CredentialCryptoFailed",
+                "{label} mismatch must fail closed"
+            );
+
+            let omitted = hub
+                .dispatch_local(
+                    "io.systemd.Credentials",
+                    root_peer(),
+                    &VarlinkCall::new(
+                        "io.systemd.Credentials.Decrypt",
+                        json!({
+                            "ciphertext_b64": ct_b64,
+                        }),
+                    ),
+                )
+                .into_result()
+                .unwrap_err();
+            assert_eq!(
+                omitted.error, "io.systemd.Credentials.CredentialCryptoFailed",
+                "{label} omitted unit on bound blob must fail closed"
+            );
+        }
+
+        // Host-scoped decrypt (omitting `unit`) still decrypts unbound host OSCR v1 & TPM2 OSTC1 blobs.
+        for (label, ct_b64, expected_pt) in [
+            (
+                "unbound OSCR v1",
+                &unbound_oscr_b64,
+                b"oscr-host-wide-secret".as_slice(),
+            ),
+            (
+                "unbound TPM2 OSTC1",
+                &unbound_tpm2_b64,
+                b"tpm2-host-wide-secret".as_slice(),
+            ),
+        ] {
+            let dec = hub
+                .dispatch_local(
+                    "io.systemd.Credentials",
+                    root_peer(),
+                    &VarlinkCall::new(
+                        "io.systemd.Credentials.Decrypt",
+                        json!({
+                            "ciphertext_b64": ct_b64,
+                        }),
+                    ),
+                )
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                BASE64
+                    .decode(dec.parameters["plaintext_b64"].as_str().unwrap())
+                    .unwrap(),
+                expected_pt,
+                "{label} host-scoped decrypt without unit"
+            );
+        }
     }
 }

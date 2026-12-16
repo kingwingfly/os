@@ -458,6 +458,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
         "/usr/share/gui/editor",
         "/usr/share/gui/preview",
         "/usr/share/gui/present",
+        "/usr/share/gui/sysmon",
         "/usr/src",
     ]
     .into_iter()
@@ -486,6 +487,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
         "editor",
         "preview",
         "present-app",
+        "sysmon",
     ] {
         entries.push(Entry {
             path: format!("/usr/bin/{bin}"),
@@ -507,6 +509,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
         "/usr/share/gui/editor/editor.json",
         "/usr/share/gui/preview/preview.json",
         "/usr/share/gui/present/present.json",
+        "/usr/share/gui/sysmon/sysmon.json",
         "/usr/share/os/config.json",
         "/usr/share/desktop/associations.json",
     ] {

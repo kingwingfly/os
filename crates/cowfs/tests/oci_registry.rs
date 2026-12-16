@@ -2396,16 +2396,18 @@ fn wave_e_h8_ioctl_pull_forwards_initial_epoch_and_adopts_lineage() {
         .await
         .unwrap();
         assert_eq!(pull_resp.manifest_digest, pushed.manifest_digest);
-        let ops = hs_ok.ops.borrow();
-        let adopt_idx = ops.iter().position(|&o| o == "adopt_receive_initial_epoch").unwrap();
-        let reserve_idx = ops.iter().position(|&o| o == "reserve_receive").unwrap();
-        let stage_idx = ops.iter().position(|&o| o == "stage_objects").unwrap();
-        let commit_idx = ops.iter().position(|&o| o == "commit_received_root").unwrap();
-        assert!(
-            adopt_idx < reserve_idx && reserve_idx < stage_idx && stage_idx < commit_idx,
-            "unexpected op order: {ops:?}"
-        );
-        drop(ops);
+        {
+            // Scoped so the `RefCell` borrow is released before the next `.await`.
+            let ops = hs_ok.ops.borrow();
+            let adopt_idx = ops.iter().position(|&o| o == "adopt_receive_initial_epoch").unwrap();
+            let reserve_idx = ops.iter().position(|&o| o == "reserve_receive").unwrap();
+            let stage_idx = ops.iter().position(|&o| o == "stage_objects").unwrap();
+            let commit_idx = ops.iter().position(|&o| o == "commit_received_root").unwrap();
+            assert!(
+                adopt_idx < reserve_idx && reserve_idx < stage_idx && stage_idx < commit_idx,
+                "unexpected op order: {ops:?}"
+            );
+        }
         let restored_fs = CowFs::open(
             hs_ok,
             ps_ok,

@@ -17,13 +17,17 @@ use crate::{
         all_org_bindings, list_custom_roles, list_deny_policies, list_org_tag_bindings,
         org_policy_epoch,
     },
-    identity::{get_service_account_by_id, record_audit},
+    identity::{
+        get_service_account_by_id, insert_jti_bounded, jti_exists_in_domain,
+        prune_expired_jti_bounded, record_audit, validate_jwt_bounded_lifetime,
+    },
 };
 use futures_util::StreamExt;
 use os_cloud_iam::{
     iam::valid_resource_id_for_org,
     identity::{
-        JWT_ALG_ML_DSA_87, parse_jwt_unverified, valid_akp_ml_dsa_87_pub, validate_jwt_claims,
+        JWT_ALG_ML_DSA_87, SA_TOKEN_MAX_TTL_SECS, parse_jwt_unverified, valid_akp_ml_dsa_87_pub,
+        validate_jwt_claims,
     },
 };
 use os_varlink::{
@@ -234,6 +238,18 @@ pub fn evaluate_varlink_authorize(
             false,
         );
     }
+    if let Some(typ) = parsed.header.typ.as_deref()
+        && !typ.eq_ignore_ascii_case("JWT")
+        && !typ.eq_ignore_ascii_case("varlink+jwt")
+    {
+        return (
+            401,
+            denied_body(format!(
+                "unsupported JWT typ '{typ}': expected 'JWT' or 'varlink+jwt'"
+            )),
+            false,
+        );
+    }
     let Some(kid) = parsed
         .header
         .kid
@@ -264,6 +280,20 @@ pub fn evaluate_varlink_authorize(
                 false,
             );
         }
+    };
+    if let Err(msg) = validate_jwt_bounded_lifetime(&validated, SA_TOKEN_MAX_TTL_SECS, now_sec) {
+        return (401, denied_body(msg), false);
+    }
+    let Some(jti) = validated
+        .jti
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c == '\0' || c.is_control()))
+    else {
+        return (
+            401,
+            denied_body("Varlink JWT requires a non-empty 'jti' claim"),
+            false,
+        );
     };
     if validated.iss != validated.sub {
         return (
@@ -344,6 +374,47 @@ pub fn evaluate_varlink_authorize(
     }
     if !verify_jws_ml_dsa_87(pub_b64, &parsed.signing_input, &parsed.signature_b64) {
         return (401, denied_body("invalid ML-DSA-87 JWT signature"), false);
+    }
+
+    // 2b. H2 + M9: Cross-endpoint & per-call JTI replay isolation with bounded pruning.
+    //     Reject any JTI already consumed at `/api/cloud/auth/sa-token` (401) or already
+    //     authorized at `/api/varlink/authorize` (403 PermissionDenied).
+    prune_expired_jti_bounded(db, now_sec);
+    let sa_trust_domain = format!("sa-key:{}", sa.org_id);
+    if jti_exists_in_domain(db, &sa_trust_domain, &validated.iss, jti) {
+        record_audit(
+            db,
+            &sa.org_id,
+            sa.posix_uid,
+            &sa.principal,
+            "varlink.authorize",
+            &sa.id,
+            "deny",
+            "reason=replayed_sa_token_jti",
+        );
+        return (
+            401,
+            denied_body("JWT assertion jti was already consumed at /api/cloud/auth/sa-token"),
+            true,
+        );
+    }
+    let varlink_trust_domain = format!("varlink:{}", sa.org_id);
+    if jti_exists_in_domain(db, &varlink_trust_domain, &validated.iss, jti) {
+        record_audit(
+            db,
+            &sa.org_id,
+            sa.posix_uid,
+            &sa.principal,
+            "varlink.authorize",
+            &sa.id,
+            "deny",
+            "reason=replayed_varlink_jti",
+        );
+        return (
+            403,
+            denied_body("Replayed Varlink JWT assertion (jti already consumed)"),
+            true,
+        );
     }
 
     // 3. Authenticated SA: enforce disabled state (403) and validate request shape.
@@ -566,6 +637,30 @@ pub fn evaluate_varlink_authorize(
 
     match authorize_remote(&auth_ctx, method, &params) {
         Ok(verified) => {
+            if !insert_jti_bounded(
+                db,
+                &varlink_trust_domain,
+                &validated.iss,
+                jti,
+                validated.exp,
+                now_sec,
+            ) {
+                record_audit(
+                    db,
+                    &sa.org_id,
+                    sa.posix_uid,
+                    &sa.principal,
+                    "varlink.authorize",
+                    effective_resource_id,
+                    "deny",
+                    &format!("method={method} reason=replayed_varlink_jti"),
+                );
+                return (
+                    403,
+                    denied_body("Replayed Varlink JWT assertion (jti already consumed)"),
+                    true,
+                );
+            }
             let effective_target = verified
                 .target
                 .value
@@ -641,18 +736,42 @@ pub fn evaluate_varlink_authorize(
     }
 }
 
-fn resolve_expected_audience(env: &Env, req: &Request) -> Result<String> {
-    for var_name in ["VARLINK_JWT_AUDIENCE", "SA_TOKEN_AUDIENCE"] {
-        if let Some(val) = env
-            .var(var_name)
-            .ok()
-            .map(|v| v.to_string())
-            .filter(|v| !v.trim().is_empty())
-        {
-            return Ok(val);
+fn resolve_expected_audience_from_values(
+    varlink_aud: Option<&str>,
+    sa_aud: Option<&str>,
+    request_origin: Option<&str>,
+) -> std::result::Result<String, &'static str> {
+    let varlink = varlink_aud.map(str::trim).filter(|v| !v.is_empty());
+    let sa = sa_aud.map(str::trim).filter(|v| !v.is_empty());
+    let origin = request_origin.map(str::trim).filter(|v| !v.is_empty());
+
+    if let Some(va) = varlink {
+        if sa.is_some_and(|s| s == va) {
+            return Err("VARLINK_JWT_AUDIENCE must be distinct from SA_TOKEN_AUDIENCE");
         }
+        return Ok(va.to_owned());
     }
-    Ok(req.url()?.origin().ascii_serialization())
+    if let Some(s) = sa {
+        return Ok(s.to_owned());
+    }
+    if let Some(o) = origin {
+        return Ok(o.to_owned());
+    }
+    Err("Varlink JWT audience is not configured")
+}
+
+fn resolve_expected_audience(env: &Env, req: &Request) -> std::result::Result<String, &'static str> {
+    let varlink_aud = env.var("VARLINK_JWT_AUDIENCE").ok().map(|v| v.to_string());
+    let sa_aud = env.var("SA_TOKEN_AUDIENCE").ok().map(|v| v.to_string());
+    let origin = req
+        .url()
+        .ok()
+        .map(|u| u.origin().ascii_serialization());
+    resolve_expected_audience_from_values(
+        varlink_aud.as_deref(),
+        sa_aud.as_deref(),
+        origin.as_deref(),
+    )
 }
 
 /// Primary `OsAuthority` Durable Object handler for `POST /api/varlink/authorize`.
@@ -702,7 +821,12 @@ pub async fn handle_authorize(req: &mut Request, env: &Env, state: &State) -> Re
         }
     };
     let auth_header = req.headers().get("Authorization")?;
-    let expected_audience = resolve_expected_audience(env, req)?;
+    let expected_audience = match resolve_expected_audience(env, req) {
+        Ok(aud) => aud,
+        Err(msg) => {
+            return Ok(Response::from_json(&denied_body(msg))?.with_status(503));
+        }
+    };
     let now_sec = auth::now();
 
     let (status, body) = transact(state, move |db| {
@@ -803,6 +927,9 @@ mod tests {
     }
 
     fn sign_jwt(sa: &TestSaFixture, extra_claims: Value, iat: u64, exp: u64, aud: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_JTI: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT_JTI.fetch_add(1, Ordering::Relaxed);
         let header = json!({
             "alg": "ML-DSA-87",
             "typ": "JWT",
@@ -814,6 +941,7 @@ mod tests {
             "aud": aud,
             "iat": iat,
             "exp": exp,
+            "jti": format!("varlink-test-jti-{seq}"),
         });
         if let (Some(dst), Some(src)) = (claims.as_object_mut(), extra_claims.as_object()) {
             for (k, v) in src {
@@ -1284,5 +1412,183 @@ mod tests {
         assert_eq!(st, 200, "matching parameters.unit and target must succeed: {body}");
         assert_eq!(body["allowed"], true);
         assert_eq!(body["target"], "app.service");
+    }
+
+    #[test]
+    fn h2_m9_varlink_jti_replay_cross_endpoint_isolation_and_audience_separation() {
+        // 1. Audience separation: explicit VARLINK_JWT_AUDIENCE works when distinct from
+        //    SA_TOKEN_AUDIENCE, fails closed when identical, and fails closed when all unset.
+        assert_eq!(
+            resolve_expected_audience_from_values(
+                Some("https://varlink.example"),
+                Some("https://sa.example"),
+                Some("https://origin.example"),
+            ),
+            Ok("https://varlink.example".to_owned())
+        );
+        assert!(
+            resolve_expected_audience_from_values(
+                Some("https://same.example"),
+                Some("https://same.example"),
+                Some("https://origin.example"),
+            )
+            .is_err(),
+            "VARLINK_JWT_AUDIENCE == SA_TOKEN_AUDIENCE must fail closed"
+        );
+        assert!(
+            resolve_expected_audience_from_values(None, None, None).is_err(),
+            "missing audience must fail closed"
+        );
+        // Local dev fallback preserves compatibility when VARLINK_JWT_AUDIENCE is unset.
+        assert_eq!(
+            resolve_expected_audience_from_values(None, Some("http://localhost"), None),
+            Ok("http://localhost".to_owned())
+        );
+        assert_eq!(
+            resolve_expected_audience_from_values(None, None, Some("http://localhost")),
+            Ok("http://localhost".to_owned())
+        );
+
+        let mut db = Db::test_authority();
+        let now = 1_700_000_500u64;
+        let owner_sa = mint_sa(&mut db, "acme", "h2-bot", 200_020, 0x66, Some(ROLE_OWNER));
+
+        // 2. Missing `jti` claim MUST be rejected (401).
+        let header = json!({ "alg": "ML-DSA-87", "typ": "varlink+jwt", "kid": owner_sa.kid });
+        let no_jti_claims = json!({
+            "iss": owner_sa.sa_email,
+            "sub": owner_sa.sa_email,
+            "aud": TEST_AUD,
+            "iat": now,
+            "exp": now + 300,
+        });
+        let h_b64 = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
+        let p_b64 = URL_SAFE_NO_PAD.encode(no_jti_claims.to_string().as_bytes());
+        let sig_b64 = pqc_auth::sign_jws_ml_dsa_87(
+            &URL_SAFE_NO_PAD.encode(owner_sa.seed),
+            &h_b64,
+            &p_b64,
+        )
+        .unwrap();
+        let no_jti_jwt = format!("{h_b64}.{p_b64}.{sig_b64}");
+        let (st, _, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(no_jti_jwt),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Boot.GetStatus".into(),
+                target: None,
+                parameters: None,
+                host: Some("node-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st, 401, "Varlink JWT without jti must fail 401");
+
+        // 3. Same-endpoint JTI replay: first authorized call succeeds (200), replay fails closed (403)!
+        let one_shot_jwt = sign_jwt(
+            &owner_sa,
+            json!({ "jti": "jti-varlink-once" }),
+            now,
+            now + 300,
+            TEST_AUD,
+        );
+        let req = AuthorizeRequest {
+            bearer_jwt: Some(one_shot_jwt),
+            org_id: "org:acme".into(),
+            method: "io.systemd.Boot.FactoryReset".into(),
+            target: None,
+            parameters: Some(json!({ "confirm": "FACTORY-RESET" })),
+            host: Some("node-1".into()),
+            resource_id: None,
+        };
+        let (st1, body1, commit1) =
+            evaluate_varlink_authorize(&mut db, &req, None, TEST_AUD, now);
+        assert_eq!(st1, 200, "first use must succeed: {body1}");
+        assert!(commit1);
+        assert!(jti_exists_in_domain(
+            &db,
+            "varlink:org:acme",
+            &owner_sa.sa_email,
+            "jti-varlink-once"
+        ));
+
+        let (st2, body2, _) = evaluate_varlink_authorize(&mut db, &req, None, TEST_AUD, now);
+        assert_eq!(st2, 403, "replayed Varlink JTI must be rejected: {body2}");
+        assert_eq!(body2["error"], ERR_PERMISSION_DENIED);
+
+        // 4. Cross-endpoint isolation: JTI already consumed at `/api/cloud/auth/sa-token`
+        //    (`sa-key:org:acme`) MUST be rejected (401) at `/api/varlink/authorize`!
+        assert!(insert_jti_bounded(
+            &mut db,
+            "sa-key:org:acme",
+            &owner_sa.sa_email,
+            "jti-from-sa-token",
+            now + 300,
+            now,
+        ));
+        let replayed_sa_jwt = sign_jwt(
+            &owner_sa,
+            json!({ "jti": "jti-from-sa-token" }),
+            now,
+            now + 300,
+            TEST_AUD,
+        );
+        let (st_cross, body_cross, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(replayed_sa_jwt),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Boot.GetStatus".into(),
+                target: None,
+                parameters: None,
+                host: Some("node-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(
+            st_cross, 401,
+            "consumed sa-token assertion must be rejected 401 on /api/varlink/authorize: {body_cross}"
+        );
+
+        // 5. M9 bounded lifetime: excessive `exp` (> SA_TOKEN_MAX_TTL_SECS) rejected 401!
+        let huge_exp_jwt = sign_jwt(
+            &owner_sa,
+            json!({ "jti": "jti-huge-exp" }),
+            now,
+            now + 86_400 * 30,
+            TEST_AUD,
+        );
+        let (st_ttl, body_ttl, _) = evaluate_varlink_authorize(
+            &mut db,
+            &AuthorizeRequest {
+                bearer_jwt: Some(huge_exp_jwt),
+                org_id: "org:acme".into(),
+                method: "io.systemd.Boot.GetStatus".into(),
+                target: None,
+                parameters: None,
+                host: Some("node-1".into()),
+                resource_id: None,
+            },
+            None,
+            TEST_AUD,
+            now,
+        );
+        assert_eq!(st_ttl, 401, "excessive JWT TTL must be rejected 401: {body_ttl}");
+
+        // 6. Bounded pruning removes expired `jwt_replay_jti` rows once `now` advances past `exp + skew`.
+        prune_expired_jti_bounded(&mut db, now + 500);
+        assert!(!jti_exists_in_domain(
+            &db,
+            "varlink:org:acme",
+            &owner_sa.sa_email,
+            "jti-varlink-once"
+        ));
     }
 }
