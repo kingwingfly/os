@@ -18,7 +18,7 @@ use crate::control::{
 };
 use crate::graph::{GraphError, UnitGraph};
 use crate::unit::{FailurePolicy, MountUnitSpec, Readiness, RestartPolicy, UnitKind, UnitSpec};
-use abi::{Errno, Error, SIGKILL, SIGTERM};
+use abi::{Errno, Error, SIGHUP, SIGKILL, SIGTERM};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Lifecycle state of a single unit.
@@ -1279,6 +1279,89 @@ impl ServiceManager {
                     actions,
                 )
             }
+            ControlRequest::Reload { unit } => {
+                if self.shutdown_mode != ShutdownMode::None {
+                    return (
+                        ControlResponse::Error {
+                            errno: Errno::EBUSY,
+                            message: "system shutdown is in progress".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if let Err((errno, message)) = self.ensure_template_instance(&unit) {
+                    return (ControlResponse::Error { errno, message }, Vec::new());
+                }
+                let Some(spec) = self.graph.unit(&unit).cloned() else {
+                    return (
+                        ControlResponse::Error {
+                            errno: Errno::ENOENT,
+                            message: format!("unknown unit '{unit}'"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if spec.kind != UnitKind::Service {
+                    return (
+                        ControlResponse::Error {
+                            errno: Errno::EOPNOTSUPP,
+                            message: format!("unit '{unit}' does not support reload"),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let Some(rt) = self.units.get(&unit) else {
+                    return (
+                        ControlResponse::Error {
+                            errno: Errno::ENOENT,
+                            message: format!("unknown unit '{unit}'"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                match rt.state {
+                    UnitState::Active => {
+                        let Some(pid) = rt.pid else {
+                            return (
+                                ControlResponse::Error {
+                                    errno: Errno::EINVAL,
+                                    message: format!(
+                                        "unit '{unit}' has no active process to reload"
+                                    ),
+                                },
+                                Vec::new(),
+                            );
+                        };
+                        (
+                            ControlResponse::Ok {
+                                message: Some(format!("reloading {unit}")),
+                            },
+                            vec![ManagerAction::SignalUnit {
+                                unit,
+                                pid,
+                                signal: SIGHUP,
+                            }],
+                        )
+                    }
+                    UnitState::Starting | UnitState::Stopping => (
+                        ControlResponse::Error {
+                            errno: Errno::EBUSY,
+                            message: format!(
+                                "unit '{unit}' is currently {}; cannot reload",
+                                rt.state.as_str()
+                            ),
+                        },
+                        Vec::new(),
+                    ),
+                    UnitState::Inactive | UnitState::Backoff | UnitState::Failed => (
+                        ControlResponse::Error {
+                            errno: Errno::EINVAL,
+                            message: format!("unit '{unit}' is not active"),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
             ControlRequest::Enable { unit } => {
                 if let Err((errno, message)) = self.ensure_template_instance(&unit) {
                     return (ControlResponse::Error { errno, message }, Vec::new());
@@ -2417,5 +2500,167 @@ mod tests {
                 .any(|a| matches!(a, ManagerAction::CloseCleanRoot { .. }))
         );
         assert!(mgr.is_shutdown_complete());
+    }
+
+    #[test]
+    fn reload_sends_sighup_to_active_service_and_enforces_state_and_authz() {
+        let svc = make_service("cfgd.service", vec![], vec![], vec![]);
+        let target = UnitSpec {
+            version: UNIT_MANIFEST_VERSION,
+            name: "app.target".into(),
+            kind: UnitKind::Target,
+            description: String::new(),
+            after: Vec::new(),
+            wants: Vec::new(),
+            requires: Vec::new(),
+            wanted_by: Vec::new(),
+            failure_policy: FailurePolicy::Required,
+            readiness: Readiness::Immediate,
+            ready_timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            stop_timeout_ms: 1_500,
+            restart: RestartPolicy::Never,
+            exec_start: None,
+            exec_stop: None,
+            cwd: None,
+            environment: BTreeMap::new(),
+            load_credential_encrypted: Vec::new(),
+            mount: None,
+            grant: CapabilityGrant::default(),
+            enabled: true,
+        };
+        let mut mgr = ServiceManager::new_system(UnitGraph::build(vec![svc, target]).unwrap()).unwrap();
+        let non_root = PeerCred {
+            pid: 55,
+            uid: 1000,
+            gid: 1000,
+        };
+
+        // Non-root cannot reload on system manager (EPERM).
+        let (resp, actions) = mgr.handle_control(
+            non_root,
+            ControlRequest::Reload {
+                unit: "cfgd.service".into(),
+            },
+            0,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::EPERM,
+                ..
+            }
+        ));
+        assert!(actions.is_empty());
+
+        // Inactive service fails closed with EINVAL; unknown -> ENOENT; target -> EOPNOTSUPP.
+        let (resp, _) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Reload {
+                unit: "cfgd.service".into(),
+            },
+            10,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::EINVAL,
+                ..
+            }
+        ));
+        let (resp, _) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Reload {
+                unit: "missing.service".into(),
+            },
+            10,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::ENOENT,
+                ..
+            }
+        ));
+        let (resp, _) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Reload {
+                unit: "app.target".into(),
+            },
+            10,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::EOPNOTSUPP,
+                ..
+            }
+        ));
+
+        // Starting service rejects reload with EBUSY until READY=1.
+        mgr.boot_target("cfgd.service").unwrap();
+        let _ = mgr.tick(20);
+        mgr.on_spawned("cfgd.service", 77, 25).unwrap();
+        let (resp, actions) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Reload {
+                unit: "cfgd.service".into(),
+            },
+            30,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::EBUSY,
+                ..
+            }
+        ));
+        assert!(actions.is_empty());
+
+        // Active service receives SIGHUP and stays Active.
+        mgr.on_notify(
+            PeerCred {
+                pid: 77,
+                uid: 0,
+                gid: 0,
+            },
+            b"READY=1\n",
+            40,
+        )
+        .unwrap();
+        let (resp, actions) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Reload {
+                unit: "cfgd.service".into(),
+            },
+            50,
+        );
+        assert!(matches!(resp, ControlResponse::Ok { .. }));
+        assert_eq!(
+            actions,
+            vec![ManagerAction::SignalUnit {
+                unit: "cfgd.service".into(),
+                pid: 77,
+                signal: SIGHUP,
+            }]
+        );
+        assert_eq!(mgr.unit_state("cfgd.service"), Some(UnitState::Active));
+
+        // During active shutdown, Reload returns EBUSY.
+        let _ = mgr.handle_control(root_cred(), ControlRequest::Poweroff, 60);
+        let (resp, actions) = mgr.handle_control(
+            root_cred(),
+            ControlRequest::Reload {
+                unit: "cfgd.service".into(),
+            },
+            70,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                errno: Errno::EBUSY,
+                ..
+            }
+        ));
+        assert!(actions.is_empty());
     }
 }

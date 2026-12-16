@@ -544,6 +544,7 @@ pub struct KernelActor {
     pub ext: crate::ext_ctl::NativeExtController,
     pub homed: crate::homed_ctl::NativeHomedController,
     pub boot_ctl: crate::boot_ctl::NativeBootCtlController,
+    pub tpm_ctl: crate::tpm_ctl::NativeTpmCtlController,
     pub homed_sudo_timestamps: HashMap<(u32, u32), u64>,
     pub stage2_amutable_applied: bool,
     pub boot_volatile_mode: bool,
@@ -3487,9 +3488,12 @@ impl KernelActor {
         ptys: Arc<PtyTable>,
         netd_config: crate::netd::NativeNetdConfig,
         overlay_config: NativeOverlayConfig,
+        tpm2_device: String,
     ) -> Result<(Self, Arc<SignalControl>, LoadedImage), String> {
         fs::create_dir_all(&state_dir)
             .map_err(|e| format!("create state dir {}: {e}", state_dir.display()))?;
+        let mut tpm_ctl =
+            crate::tpm_ctl::NativeTpmCtlController::open(&tpm2_device, state_dir.clone())?;
 
         boot_profile = load_boot_profile(&state_dir, boot_profile, writer_override)?;
 
@@ -5280,6 +5284,92 @@ impl KernelActor {
             let _ = crate::boot_ctl::project_soft_reboot_count(&vfs, 0).await;
         }
 
+        // 7c. Phase 6 (#137): Pre-unlock TPM2 measured boot (PCR 11 UKI/release/initramfs,
+        //     PCR 12 effective cmdline + security trust anchor, PCR 13 sorted `.extra.d/`
+        //     sidecars) strictly BEFORE `early_init` unlocks/mounts `/var`, and publish
+        //     `/run/log/systemd/tpm2-measure.log` (`0444`, NDJSON).
+        let pre_unlock_input = if let Some(ref policy) = initial_locked_policy {
+            crate::tpm_ctl::PreUnlockMeasurementInput {
+                uki_sha384: policy.uki_sha384.clone(),
+                release_id: release.release_id.clone(),
+                initramfs_sha384: policy
+                    .initrd_sha384
+                    .clone()
+                    .unwrap_or_else(|| release.initramfs_sha384.clone()),
+                effective_cmdline: policy.effective_cmdline.clone(),
+                committed_trust_sha384: boot_ctl.security_state.committed_trust_sha384.clone(),
+                extra_sidecars: policy
+                    .extra_sidecars
+                    .iter()
+                    .map(crate::tpm_ctl::PreUnlockExtraSidecar::from)
+                    .collect(),
+                stage1_early_confexts: Vec::new(),
+            }
+        } else {
+            crate::tpm_ctl::PreUnlockMeasurementInput {
+                uki_sha384: release.release.kernel_descriptor_sha384.clone(),
+                release_id: release.release_id.clone(),
+                initramfs_sha384: release.initramfs_sha384.clone(),
+                effective_cmdline: "recovery".to_string(),
+                committed_trust_sha384: boot_ctl.security_state.committed_trust_sha384.clone(),
+                extra_sidecars: Vec::new(),
+                stage1_early_confexts: Vec::new(),
+            }
+        };
+        if let Err(e) = tpm_ctl.measure_pre_unlock(&pre_unlock_input) {
+            let mounts = cowfs_mounts.borrow().clone();
+            for mount in mounts {
+                let _ = mount.close_clean().await;
+            }
+            return Err(format!("pre-unlock TPM2 measurement failed: {e:?}"));
+        }
+        // B2: On fresh TPM2 hosts with 0 pcrlock policies yet, automatically seed
+        // `$STATE/tpm2-pcrlock.json` with this active boot's live pre-unlock PCR 11–13 values
+        // keyed by the active boot entry ID so sealing commands never fail with ENOENT.
+        if tpm_ctl.has_tpm2() {
+            let active_entry_id = initial_locked_policy
+                .as_ref()
+                .map(|p| p.qualified_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    initial_locked_policy
+                        .as_ref()
+                        .map(|p| p.entry_id.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    boot_ctl
+                        .boot_state
+                        .active_attempt
+                        .as_ref()
+                        .map(|a| a.qualified_id.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("boot-current");
+            if let Err(e) = tpm_ctl.seed_pcrlock_if_empty(active_entry_id) {
+                let mounts = cowfs_mounts.borrow().clone();
+                for mount in mounts {
+                    let _ = mount.close_clean().await;
+                }
+                return Err(format!("seed initial TPM2 pcrlock failed: {e:?}"));
+            }
+        }
+        if let Err(e) = crate::tpm_ctl::project_tpm2_measure_log(
+            &vfs,
+            &tpm_ctl.render_event_log_ndjson(),
+        )
+        .await
+        {
+            let mounts = cowfs_mounts.borrow().clone();
+            for mount in mounts {
+                let _ = mount.close_clean().await;
+            }
+            return Err(format!(
+                "write {}: {e:?}",
+                abi::tpm_ctl::TPM_MEASURE_LOG_PATH
+            ));
+        }
+
         let pid1_sig = SignalControl::new();
         let mut sig_ctrls = HashMap::new();
         sig_ctrls.insert(1, Arc::clone(&pid1_sig));
@@ -5343,6 +5433,7 @@ impl KernelActor {
             ext: ext_ctl,
             homed: homed_ctl,
             boot_ctl,
+            tpm_ctl,
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: false,
             boot_volatile_mode: boot_volatile_flag.get(),
@@ -7000,7 +7091,17 @@ impl KernelActor {
             0o444,
         )
         .await?;
+        let measured_early = active_infos.clone();
         self.ext.record_stage1_early_confexts(active_infos);
+        if self.tpm_ctl.has_tpm2() && !measured_early.is_empty() {
+            self.tpm_ctl
+                .measure_stage1_early_confexts(&measured_early)?;
+            crate::tpm_ctl::project_tpm2_measure_log(
+                &self.vfs,
+                &self.tpm_ctl.render_event_log_ndjson(),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -10868,7 +10969,33 @@ impl KernelActor {
                 )
                 .await
             {
-                Ok(v) => ret_ok(v),
+                Ok(v) => {
+                    if let Some(op_name) = match request {
+                        abi::ext_ctl::EXT_IOC_STAGE2_AUTO_MERGE => Some("stage2-auto-merge"),
+                        abi::ext_ctl::EXT_IOC_MERGE => Some("merge"),
+                        abi::ext_ctl::EXT_IOC_UNMERGE => Some("unmerge"),
+                        abi::ext_ctl::EXT_IOC_REFRESH => Some("refresh"),
+                        _ => None,
+                    } && self.tpm_ctl.has_tpm2()
+                    {
+                        if let Err(e) = self.tpm_ctl.measure_stage2_extensions(
+                            op_name,
+                            &self.ext.active_sysext,
+                            &self.ext.active_confext,
+                        ) {
+                            return ret_err(e);
+                        }
+                        if let Err(e) = crate::tpm_ctl::project_tpm2_measure_log(
+                            &self.vfs,
+                            &self.tpm_ctl.render_event_log_ndjson(),
+                        )
+                        .await
+                        {
+                            return ret_err(e);
+                        }
+                    }
+                    ret_ok(v)
+                }
                 Err(e) => ret_err(e),
             };
         }
@@ -10918,6 +11045,20 @@ impl KernelActor {
             || stat.rdev.as_deref() == Some(crate::boot_ctl::BOOT_CTL_RDEV)
         {
             return match self.handle_boot_ctl_ioctl(pid, kfd, request, arg).await {
+                Ok(v) => ret_ok(v),
+                Err(e) => ret_err(e),
+            };
+        }
+
+        // Check `/dev/tpm-ctl` (`TPM_IOC_*`, `rdev == "tpm-ctl"`, Phase 6 #137).
+        if crate::tpm_ctl::NativeTpmCtlController::is_tpm_ctl_request(request)
+            || stat.rdev.as_deref() == Some(crate::tpm_ctl::TPM_CTL_RDEV)
+        {
+            return match self
+                .tpm_ctl
+                .handle_ioctl(&self.vfs, pid, kfd, request, arg)
+                .await
+            {
                 Ok(v) => ret_ok(v),
                 Err(e) => ret_err(e),
             };
@@ -14942,6 +15083,7 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 ext: crate::ext_ctl::NativeExtController::default(),
                 homed: crate::homed_ctl::NativeHomedController::default(),
                 boot_ctl: crate::boot_ctl::NativeBootCtlController::new(dir.clone()),
+                tpm_ctl: crate::tpm_ctl::NativeTpmCtlController::software_only(dir.clone()),
                 homed_sudo_timestamps: HashMap::new(),
                 stage2_amutable_applied: false,
                 boot_volatile_mode: false,
@@ -16484,6 +16626,7 @@ mod phase4_r2_tests {
             ext: crate::ext_ctl::NativeExtController::default(),
             homed: crate::homed_ctl::NativeHomedController::default(),
             boot_ctl: crate::boot_ctl::NativeBootCtlController::new(dir.to_path_buf()),
+            tpm_ctl: crate::tpm_ctl::NativeTpmCtlController::software_only(dir.to_path_buf()),
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: false,
             boot_volatile_mode: false,
@@ -22567,6 +22710,7 @@ mod phase5_native_tests {
             ext: crate::ext_ctl::NativeExtController::default(),
             homed: crate::homed_ctl::NativeHomedController::default(),
             boot_ctl: crate::boot_ctl::NativeBootCtlController::new(dir.to_path_buf()),
+            tpm_ctl: crate::tpm_ctl::NativeTpmCtlController::software_only(dir.to_path_buf()),
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: false,
             boot_volatile_mode: false,
@@ -24623,6 +24767,745 @@ mod phase5_native_tests {
             actor.vfs.close(1, vd0_kfd).await.unwrap();
             actor.vfs.close(1, dm_kfd2).await.unwrap();
             dm_reg.remove_mapping(&rcred, "repartvar").await.unwrap();
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase6_kernel_actor_tpm_ctl_stage2_sysext_pcr14_and_guest_varlink_tls_e2e() {
+        use abi::tpm_ctl::{
+            PCR_EXTRA_SIDECARS, PCR_UKI, PRE_UNLOCK_PCRS, PcrBank, STAGE2_EXT_PCR, TPM_CTL_DEVICE,
+            TPM_IOC_EVENT_LOG, TPM_IOC_MEASURE, TPM_IOC_READ_PCRS, TPM_IOC_SEAL, TPM_IOC_STATUS,
+            TPM_IOC_UNSEAL, TPM_MEASURE_LOG_PATH, TpmEventLogEntry, TpmEventLogResp,
+            TpmReadPcrsResp, TpmSealResp, TpmStatusResp, TpmUnsealResp,
+        };
+        use crate::kernel_rpc::KernelClient;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
+        use ml_dsa::Keypair;
+        use os_cloud_iam::iam::{IamBindingRecord, ROLE_SYSROOT_READER};
+        use os_cloud_iam::identity::{JWT_ALG_ML_DSA_87, ML_DSA_87_PUBLIC_KEY_LEN};
+        use os_cowfs::{CowPackEntry, CowPackEntryKind, CowPackOptions, pack_entries_to_cowpack_vec};
+        use os_image::{CatalogDdiManifestV4, CatalogScope, DdiKind, PublisherPin};
+        use os_varlink::authz::SaKeyEntry;
+        use os_varlink::dispatch::ServiceMeta;
+        use os_varlink::framing::{
+            RemoteAuthEnvelope, VarlinkReply, VarlinkResponse, decode_call_frame,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let dir = unique_p5_dir("p6-kernel-tpm-varlink");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let (mut actor, _hs, _ps) = build_p5_actor(&dir, "p6-actor").await;
+            // Attach real `SimTpm2Transport` via `NativeTpmCtlController::open("sim", ...)`.
+            actor.tpm_ctl =
+                crate::tpm_ctl::NativeTpmCtlController::open("sim", dir.clone()).unwrap();
+            assert!(actor.tpm_ctl.has_tpm2());
+
+            // 1. Measure pre-unlock PCR 11-13 and project `/run/log/systemd/tpm2-measure.log` (0444).
+            let pre_input = crate::tpm_ctl::PreUnlockMeasurementInput {
+                uki_sha384: "55".repeat(48),
+                release_id: "rel-phase6-actor".into(),
+                initramfs_sha384: "66".repeat(48),
+                effective_cmdline: "root=cowfs:var os.usr=image:base".into(),
+                committed_trust_sha384: Some("77".repeat(48)),
+                extra_sidecars: Vec::new(),
+                stage1_early_confexts: Vec::new(),
+            };
+            actor.tpm_ctl.measure_pre_unlock(&pre_input).unwrap();
+            crate::tpm_ctl::project_tpm2_measure_log(
+                &actor.vfs,
+                &actor.tpm_ctl.render_event_log_ndjson(),
+            )
+            .await
+            .unwrap();
+
+            let guest_fds = BTreeMap::new();
+            let opened_kfds = HashMap::new();
+
+            // 2. Open `/dev/tpm-ctl` via `KernelActor::eval_ioctl` and verify STATUS + SEAL to PCR 11-13.
+            let tpm_kfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, TPM_CTL_DEVICE, abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            let st: TpmStatusResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_STATUS,
+                        Value::Null,
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(st.has_tpm2);
+            assert_eq!(st.active_bank, Some(PcrBank::Sha384));
+
+            let pcrs_before: TpmReadPcrsResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_READ_PCRS,
+                        json!({ "pcrs": [11, 12, 13, 14] }),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(pcrs_before.pcrs[&STAGE2_EXT_PCR], "00".repeat(48));
+
+            let var_key = b"kernel-actor-var-luks2-key-phase6";
+            let sealed: TpmSealResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_SEAL,
+                        json!({
+                            "pcrs": [11, 12, 13],
+                            "pre_unlock_only": true,
+                            "purpose": "var-luks2",
+                            "plaintext_b64": B64.encode(var_key)
+                        }),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+
+            // 3. Stage a real dual-signed Stage 2 `sysext` under `/var/lib/extensions/` and merge
+            //    it via `KernelActor::eval_ioctl` (`EXT_IOC_MERGE`) -> MUST automatically extend
+            //    PCR 14 AND refresh `/run/log/systemd/tpm2-measure.log` WITHOUT altering PCR 11-13!
+            let mldsa_seed = [0x44u8; os_image::ML_DSA_87_SEED_LEN];
+            let slh_sk: [u8; os_image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN] = os_image::unhex::<128>(
+                "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f\
+                 61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d\
+                 6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970b\
+                 a60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b",
+            )
+            .unwrap();
+            let pin = PublisherPin {
+                key_id: "p6-pub-k1".into(),
+                mldsa_87_pk_b64: os_image::b64url_encode(
+                    &os_image::mldsa87_public_key_from_seed(&mldsa_seed),
+                ),
+                slh_dsa_sha2_256s_pk_b64: os_image::b64url_encode(
+                    &os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap(),
+                ),
+                scope: CatalogScope::Private,
+                publisher: "p6-pub".into(),
+                revoked: false,
+            };
+            for d in [
+                "/etc/os-trust",
+                "/usr/lib",
+                "/opt",
+                "/var/lib",
+                "/var/lib/extensions",
+            ] {
+                let _ = actor.vfs.mkdirat(1, StartAnchor::Root, d, 0o755).await;
+            }
+            write_file_on_vfs(
+                &actor.vfs,
+                "/etc/os-release",
+                crate::ext_ctl::UNIFIED_HOST_OS_RELEASE.as_bytes(),
+                0o444,
+            )
+            .await
+            .unwrap();
+            write_file_on_vfs(
+                &actor.vfs,
+                "/etc/os-trust/publisher-pins.json",
+                &serde_json::to_vec(&vec![pin]).unwrap(),
+                0o644,
+            )
+            .await
+            .unwrap();
+            // Capture unlayered `/usr` and `/opt` bases on `actor.ext` for Stage 2 overlay merge.
+            for (slot, path) in [("usr", "/usr"), ("opt", "/opt")] {
+                let fd = actor
+                    .vfs
+                    .openat(
+                        1,
+                        StartAnchor::Root,
+                        path,
+                        abi::O_PATH | abi::O_DIRECTORY,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let file = actor.vfs.get_file(1, fd).unwrap();
+                let layer = vfs::OverlayLayer {
+                    fs: Rc::clone(file.fs()),
+                    root: file.handle().clone(),
+                    label: format!("base:{path}"),
+                };
+                if slot == "usr" {
+                    actor.ext.base_usr = Some(layer);
+                } else {
+                    actor.ext.base_opt = Some(layer);
+                }
+                actor.vfs.close(1, fd).await.unwrap();
+            }
+            let etc_fd = actor
+                .vfs
+                .openat(
+                    1,
+                    StartAnchor::Root,
+                    "/etc",
+                    abi::O_PATH | abi::O_DIRECTORY,
+                    0,
+                )
+                .await
+                .unwrap();
+            let etc_file = actor.vfs.get_file(1, etc_fd).unwrap();
+            actor.ext.base_etc = Some(vfs::OverlayLayer {
+                fs: Rc::clone(etc_file.fs()),
+                root: etc_file.handle().clone(),
+                label: "base:/etc".into(),
+            });
+            actor.vfs.close(1, etc_fd).await.unwrap();
+            actor.ext.boot_esp_publisher_pins =
+                Some(crate::ext_ctl::BootEspPublisherPinsState::Absent);
+
+            let mk_file = |path: &str, mode: u16, data: &[u8]| CowPackEntry {
+                path: path.into(),
+                kind: CowPackEntryKind::File(data.to_vec()),
+                mode,
+                uid: 0,
+                gid: 0,
+                mtime: Timespec { sec: 0, nsec: 0 },
+                xattrs: BTreeMap::new(),
+            };
+            let (sys_raw, res) = pack_entries_to_cowpack_vec(
+                &[
+                    mk_file(
+                        "/usr/lib/extension-release.d/extension-release.p6ext",
+                        0o644,
+                        b"ID=os\nVERSION_ID=3\nSYSEXT_SCOPE=system\nARCHITECTURE=wasm32\n",
+                    ),
+                    mk_file("/usr/bin/p6-tool", 0o755, b"#!/bin/sh\necho p6\n"),
+                ],
+                &CowPackOptions::default(),
+            )
+            .unwrap();
+            let man = CatalogDdiManifestV4 {
+                schema_version: os_image::CATALOG_DDI_VERSION,
+                publisher: "p6-pub".into(),
+                scope: CatalogScope::Private,
+                kind: DdiKind::Sysext,
+                slug: "p6ext".into(),
+                version: "1.0.0".into(),
+                publisher_key_id: "p6-pub-k1".into(),
+                key_epoch: 1,
+                root_digest_sha384: res.root_digest.to_hex(),
+                encryption_mode: None,
+                oci_ref: None,
+                volume_id: None,
+                tenant: None,
+                description: None,
+                architecture: Some("wasm32".into()),
+                size_bytes: Some(sys_raw.len() as u64),
+                created_at: Some(now_secs()),
+                release_seq: None,
+            };
+            let man_json = serde_json::to_vec(&man).unwrap();
+            let sig_json = serde_json::to_vec(
+                &os_image::sign_catalog_ddi_v4(&man_json, &mldsa_seed, &slh_sk).unwrap(),
+            )
+            .unwrap();
+            for (p, data) in [
+                ("/var/lib/extensions/p6ext_1.0.0.raw", &sys_raw),
+                ("/var/lib/extensions/p6ext_1.0.0.manifest.json", &man_json),
+                ("/var/lib/extensions/p6ext_1.0.0.sig.json", &sig_json),
+            ] {
+                write_file_on_vfs(&actor.vfs, p, data, 0o644).await.unwrap();
+            }
+
+            let ext_kfd = actor
+                .vfs
+                .openat(1, StartAnchor::Root, "/dev/ext-ctl", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+            actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ext_kfd + SYS_KFD_OFFSET),
+                    abi::ext_ctl::EXT_IOC_MERGE,
+                    json!({ "class": "sysext" }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("Stage 2 EXT_IOC_MERGE must succeed and extend PCR 14");
+
+            // Assert PCR 14 changed, PCR 11-13 stayed identical, and `/var` secret STILL unseals!
+            let pcrs_after_merge: TpmReadPcrsResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_READ_PCRS,
+                        json!({ "pcrs": [11, 12, 13, 14] }),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            for pcr in PRE_UNLOCK_PCRS {
+                assert_eq!(pcrs_after_merge.pcrs[&pcr], pcrs_before.pcrs[&pcr]);
+            }
+            assert_ne!(
+                pcrs_after_merge.pcrs[&STAGE2_EXT_PCR],
+                pcrs_before.pcrs[&STAGE2_EXT_PCR],
+                "EXT_IOC_MERGE MUST extend PCR 14"
+            );
+
+            let log_bytes = read_vfs_file_as_root(&actor.vfs, TPM_MEASURE_LOG_PATH)
+                .await
+                .unwrap();
+            let log_text = String::from_utf8(log_bytes).unwrap();
+            let log_entries: Vec<TpmEventLogEntry> = log_text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(log_entries.iter().any(|e| {
+                e.pcr == STAGE2_EXT_PCR
+                    && e.event_type == "stage2-ext-merge"
+                    && e.description.contains("p6ext@1.0.0")
+            }));
+
+            let unsealed: TpmUnsealResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_UNSEAL,
+                        json!({
+                            "blob_b64": sealed.blob_b64,
+                            "pcrs": [11, 12, 13],
+                            "purpose": "var-luks2"
+                        }),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .expect("/var secret sealed to PCR 11-13 must still unseal after EXT_IOC_MERGE"),
+            )
+            .unwrap();
+            assert_eq!(B64.decode(&unsealed.plaintext_b64).unwrap(), var_key);
+
+            // EXT_IOC_UNMERGE MUST ALSO extend PCR 14 and refresh `/run/log/systemd/tpm2-measure.log`!
+            actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(ext_kfd + SYS_KFD_OFFSET),
+                    abi::ext_ctl::EXT_IOC_UNMERGE,
+                    json!({ "class": "sysext" }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .expect("EXT_IOC_UNMERGE must succeed and extend PCR 14");
+            let pcrs_after_unmerge: TpmReadPcrsResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_READ_PCRS,
+                        json!({ "pcrs": [14] }),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_ne!(
+                pcrs_after_unmerge.pcrs[&STAGE2_EXT_PCR],
+                pcrs_after_merge.pcrs[&STAGE2_EXT_PCR]
+            );
+
+            // TPM_IOC_MEASURE MUST refresh `/run/log/systemd/tpm2-measure.log`!
+            actor
+                .eval_ioctl(
+                    1,
+                    FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                    TPM_IOC_MEASURE,
+                    json!({
+                        "pcr": 15,
+                        "event_type": "kernel-test",
+                        "description": "refreshed-by-ioctl",
+                        "data_b64": B64.encode(b"ok")
+                    }),
+                    &guest_fds,
+                    &opened_kfds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let ev_resp: TpmEventLogResp = serde_json::from_value(
+                actor
+                    .eval_ioctl(
+                        1,
+                        FdRef::Fd(tpm_kfd + SYS_KFD_OFFSET),
+                        TPM_IOC_EVENT_LOG,
+                        json!({}),
+                        &guest_fds,
+                        &opened_kfds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            let refreshed = String::from_utf8(
+                read_vfs_file_as_root(&actor.vfs, TPM_MEASURE_LOG_PATH)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(refreshed, ev_resp.to_ndjson().unwrap());
+            assert!(refreshed.contains("refreshed-by-ioctl"));
+            assert!(refreshed.contains("stage2-ext-unmerge"));
+            assert!(ev_resp.events.iter().any(|e| e.pcr == PCR_UKI));
+            assert!(ev_resp.events.iter().any(|e| e.pcr == PCR_EXTRA_SIDECARS));
+
+            actor.vfs.close(1, ext_kfd).await.unwrap();
+            actor.vfs.close(1, tpm_kfd).await.unwrap();
+
+            // 4. Live `VarlinkBridgeTarget::GuestKernel` forwarding over Wave F `os_strict` TLS 1.3
+            //    into a guest `/run/systemd/io.systemd.Boot` AF_UNIX socket inside `KernelActor`!
+            actor
+                .vfs
+                .mkdirat(1, StartAnchor::Root, "/run/systemd", 0o755)
+                .await
+                .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let kernel_client = KernelClient {
+                tx,
+                wake: Arc::clone(&actor.wake),
+                ptys: Arc::clone(&actor.ptys),
+            };
+            let actor_task = tokio::task::spawn_local(async move {
+                actor.run_loop(rx).await;
+            });
+
+            // Bind and listen on guest `/run/systemd/io.systemd.Boot` inside `KernelActor`.
+            let srv_sock = kernel_client
+                .call_async(|reply| KernelCmd::SockCreate {
+                    pid: 1,
+                    sock_type: abi::socket::SOCK_STREAM,
+                    nonblock: true,
+                    reply,
+                })
+                .await
+                .unwrap();
+            kernel_client
+                .call_async(|reply| KernelCmd::SockBind {
+                    pid: 1,
+                    sock_id: srv_sock,
+                    path: "/run/systemd/io.systemd.Boot".into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            kernel_client
+                .call_async(|reply| KernelCmd::SockListen {
+                    pid: 1,
+                    sock_id: srv_sock,
+                    backlog: 8,
+                    reply,
+                })
+                .await
+                .unwrap();
+
+            let guest_daemon_kc = kernel_client.clone();
+            let guest_daemon = tokio::task::spawn_local(async move {
+                let mut boot_svc = os_varlink::VarlinkService::new(ServiceMeta::default());
+                boot_svc.register_builtin_interface("io.systemd.Boot").unwrap();
+                let root = abi::socket::PeerCred {
+                    pid: 1,
+                    uid: 0,
+                    gid: 0,
+                };
+                // Handle 2 calls on `/run/systemd/io.systemd.Boot`:
+                // 1) `io.systemd.Boot.GetStatus`
+                // 2) `org.varlink.service.GetInterfaceDescription({ "interface": "io.systemd.Boot" })`
+                for expected_method in [
+                    "io.systemd.Boot.GetStatus",
+                    "org.varlink.service.GetInterfaceDescription",
+                ] {
+                    let conn_sock = loop {
+                        if let Some((sid, _cred)) = guest_daemon_kc
+                            .call_async(|reply| KernelCmd::SockAccept {
+                                pid: 1,
+                                sock_id: srv_sock,
+                                nonblock_new: true,
+                                reply,
+                            })
+                            .await
+                            .unwrap()
+                        {
+                            break sid;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    };
+                    let mut buf = Vec::new();
+                    loop {
+                        match guest_daemon_kc
+                            .call_async(|reply| KernelCmd::SockRecvMsg {
+                                pid: 1,
+                                sock_id: conn_sock,
+                                max_bytes: 4096,
+                                max_fds: 0,
+                                flags: 0,
+                                reply,
+                            })
+                            .await
+                        {
+                            Ok(r) if !r.data.is_empty() => {
+                                buf.extend_from_slice(&r.data);
+                                if buf.contains(&0) {
+                                    break;
+                                }
+                            }
+                            Err(Errno::EAGAIN) => {
+                                tokio::time::sleep(Duration::from_millis(2)).await
+                            }
+                            Ok(_) => panic!("unexpected EOF on guest sock recv"),
+                            Err(e) => panic!("unexpected guest sock recv err: {e:?}"),
+                        }
+                    }
+                    let call = decode_call_frame(&buf).unwrap();
+                    assert_eq!(call.method, expected_method);
+                    assert!(call.parameters.get("_auth").is_none());
+                    let resp: VarlinkResponse = if expected_method == "io.systemd.Boot.GetStatus" {
+                        VarlinkResponse::Reply(VarlinkReply::ok(json!({
+                            "active_entry": "guest-kernel-varlinkd",
+                            "soft_reboot_count": 0
+                        })))
+                    } else {
+                        boot_svc.dispatch_local(root, &call, |_| None).into()
+                    };
+                    let reply_wire = resp.encode_frame().unwrap();
+                    guest_daemon_kc
+                        .call_async(|reply| KernelCmd::SockSendMsg {
+                            pid: 1,
+                            sock_id: conn_sock,
+                            data: reply_wire,
+                            fds: Vec::new(),
+                            addr: None,
+                            flags: 0,
+                            reply,
+                        })
+                        .await
+                        .unwrap();
+                    let _ = guest_daemon_kc
+                        .call_async(|reply| KernelCmd::SockClose {
+                            pid: 1,
+                            sock_id: conn_sock,
+                            reply,
+                        })
+                        .await;
+                }
+                let _ = guest_daemon_kc
+                    .call_async(|reply| KernelCmd::SockClose {
+                        pid: 1,
+                        sock_id: srv_sock,
+                        reply,
+                    })
+                    .await;
+            });
+
+            // Spin up real `NativeVarlinkTlsServer` forwarding into `VarlinkBridgeTarget::GuestKernel`.
+            let now = 1_760_000_000u64;
+            let aud = "varlink.guest-kernel.test";
+            let seed = [0x61u8; 32];
+            let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(seed));
+            let pk = sk.verifying_key().encode();
+            assert_eq!(pk.len(), ML_DSA_87_PUBLIC_KEY_LEN);
+            let sa_entry = SaKeyEntry {
+                kid: "kid-guest-ro".into(),
+                sa_id: "sa:acme:ro".into(),
+                sa_email: "ro@acme.sa.os".into(),
+                principal: "serviceAccount:acme:ro".into(),
+                org_id: "org:acme".into(),
+                ml_dsa_87_pub_b64: URL_SAFE_NO_PAD.encode(pk.as_slice()),
+                extra_principals: Vec::new(),
+                revoked: false,
+                expires_at: None,
+                sa_disabled: false,
+            };
+            let hdr_b64 = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "alg": JWT_ALG_ML_DSA_87,
+                    "typ": "JWT",
+                    "kid": "kid-guest-ro"
+                }))
+                .unwrap(),
+            );
+            let pay_b64 = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "iss": "ro@acme.sa.os",
+                    "sub": "ro@acme.sa.os",
+                    "aud": aud,
+                    "org_id": "org:acme",
+                    "iat": now - 5,
+                    "nbf": now - 5,
+                    "exp": now + 300
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{hdr_b64}.{pay_b64}");
+            let sig = sk
+                .expanded_key()
+                .sign_deterministic(signing_input.as_bytes(), b"")
+                .unwrap()
+                .encode();
+            let jwt = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_slice()));
+
+            let mut sa_keys = BTreeMap::new();
+            sa_keys.insert(sa_entry.kid.clone(), sa_entry.clone());
+            let iam = crate::varlink_bridge::VarlinkIamConfig {
+                expected_audience: aud.into(),
+                expected_issuer: None,
+                resource_id: "org:acme".into(),
+                host_org_id: "org:acme".into(),
+                host_id: Some("guest-node".into()),
+                resource_kind: None,
+                policy_epoch: 1,
+                sa_keys,
+                bindings: vec![IamBindingRecord {
+                    id: "b-ro".into(),
+                    org_id: "org:acme".into(),
+                    resource_id: "org:acme".into(),
+                    role: ROLE_SYSROOT_READER.into(),
+                    principal: sa_entry.principal.clone(),
+                    condition: None,
+                    synthetic: false,
+                    created_by: 1,
+                    created_at: 1_700_000_000,
+                }],
+                deny_policies: Vec::new(),
+                custom_roles: Vec::new(),
+                tag_bindings: Vec::new(),
+            };
+            let bundle = crate::tls::test_certs::loopback_ml_dsa_87_bundle();
+            let mut srv_cfg = crate::varlink_bridge::NativeVarlinkTlsServerConfig::os_strict(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                bundle.leaf_chain.clone(),
+                bundle.clone_key(),
+                iam,
+                crate::varlink_bridge::VarlinkBridgeTarget::GuestKernel {
+                    kernel: kernel_client.clone(),
+                    service_meta: ServiceMeta::default(),
+                },
+            )
+            .unwrap();
+            srv_cfg.now_sec_override = Some(Arc::new(move || now));
+            let v_srv = crate::varlink_bridge::NativeVarlinkTlsServer::start(srv_cfg)
+                .await
+                .unwrap();
+
+            let v_client = crate::varlink_bridge::NativeVarlinkTlsClient::from_ca_pem(
+                v_srv.local_addr(),
+                "localhost",
+                &bundle.ca_cert_pem,
+            )
+            .unwrap();
+            let guest_auth = RemoteAuthEnvelope {
+                bearer_jwt: jwt,
+                org_id: Some("org:acme".into()),
+                target_host: Some("guest-node".into()),
+            };
+            let reply = v_client
+                .call("io.systemd.Boot.GetStatus", json!({}), guest_auth.clone())
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            assert_eq!(reply.parameters["active_entry"], "guest-kernel-varlinkd");
+
+            // H3: GuestKernel `org.varlink.service.GetInfo` lists all 8 `io.systemd.*` interfaces,
+            // `GetInterfaceDescription({ "interface": "io.systemd.Boot" })` routes directly to
+            // guest `/run/systemd/io.systemd.Boot`, and unknown interfaces return InterfaceNotFound!
+            let info_reply = v_client
+                .call("org.varlink.service.GetInfo", json!({}), guest_auth.clone())
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let guest_ifaces: Vec<&str> = info_reply.parameters["interfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            for &expected in os_varlink::ALL_SYSTEMD_INTERFACES {
+                assert!(guest_ifaces.contains(&expected));
+            }
+
+            let boot_idl = v_client
+                .call(
+                    "org.varlink.service.GetInterfaceDescription",
+                    json!({ "interface": "io.systemd.Boot" }),
+                    guest_auth.clone(),
+                )
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            assert!(
+                boot_idl.parameters["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("interface io.systemd.Boot")
+            );
+
+            let unknown_iface = v_client
+                .call(
+                    "org.varlink.service.GetInterfaceDescription",
+                    json!({ "interface": "com.evil.Unknown" }),
+                    guest_auth,
+                )
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap_err();
+            assert_eq!(unknown_iface.error, os_varlink::ERR_INTERFACE_NOT_FOUND);
+
+            guest_daemon.await.unwrap();
+            v_srv.shutdown().await;
+            let _ = kernel_client
+                .call_async(|reply| KernelCmd::Shutdown { reply })
+                .await;
+            actor_task.await.unwrap();
         }));
         let _ = fs::remove_dir_all(&dir);
     }

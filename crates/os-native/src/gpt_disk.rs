@@ -223,12 +223,33 @@ impl NativeGptImage {
     }
 
     /// Apply declarative [`RepartDefinition`] entries (optionally growing the image file first),
-    /// rejecting unsupported `Encrypt=tpm2` with `Errno::EOPNOTSUPP`, and atomically persisting
-    /// Primary + Backup GPT tables with `sync_all()`.
+    /// checking runtime TPM2 availability whenever `Encrypt=tpm2` is requested, and atomically
+    /// persisting Primary + Backup GPT tables with `sync_all()`.
     pub fn apply_repart_definitions(
         &mut self,
         defs: &[RepartDefinition],
         new_disk_size_bytes: Option<u64>,
+    ) -> Result<Vec<GptPlanEntry>, abi::Error> {
+        let needs_tpm2 = defs
+            .iter()
+            .any(|d| d.encrypt == abi::repart::RepartEncryptMode::Tpm2);
+        let has_tpm2 = if needs_tpm2 {
+            crate::tpm_ctl::probe_runtime_tpm2_available()
+        } else {
+            false
+        };
+        self.apply_repart_definitions_with_tpm2(defs, new_disk_size_bytes, has_tpm2)
+    }
+
+    /// Apply declarative [`RepartDefinition`] entries with an explicit runtime `has_tpm2` probe
+    /// result (allowing `Encrypt=tpm2` when `has_tpm2 == true`, or rejecting it fail-closed with
+    /// `Errno::EOPNOTSUPP` when `has_tpm2 == false`), and atomically persisting Primary + Backup
+    /// GPT tables with `sync_all()`.
+    pub fn apply_repart_definitions_with_tpm2(
+        &mut self,
+        defs: &[RepartDefinition],
+        new_disk_size_bytes: Option<u64>,
+        has_tpm2: bool,
     ) -> Result<Vec<GptPlanEntry>, abi::Error> {
         if self.read_only {
             return Err(abi::Error::new(Errno::EROFS));
@@ -236,7 +257,7 @@ impl NativeGptImage {
         for def in defs {
             def.validate()
                 .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
-            def.ensure_supported()?;
+            def.ensure_supported_with_tpm2(has_tpm2)?;
         }
 
         let mut working = self.disk.clone();
@@ -603,16 +624,38 @@ mod tests {
                     .unwrap();
                 assert!(second_plan.iter().all(|e| e.action == GptPlanAction::Unchanged));
 
-                // Reject Encrypt=tpm2 with explicit EOPNOTSUPP diagnostic.
+                // Runtime TPM2 gate on `Encrypt=tpm2`: fails closed with `EOPNOTSUPP` when
+                // `has_tpm2 == false`, and succeeds cleanly when `has_tpm2 == true` (Phase 6 #137).
                 let tpm_def = parse_repart_conf(
                     Some("30-tpm.conf"),
                     "[Partition]\nType=home\nEncrypt=tpm2\nSizeMinBytes=4M\n",
                 )
                 .unwrap();
                 let err = reopened
-                    .apply_repart_definitions(&[tpm_def], None)
+                    .apply_repart_definitions_with_tpm2(std::slice::from_ref(&tpm_def), None, false)
                     .unwrap_err();
                 assert_eq!(err.errno, Errno::EOPNOTSUPP);
+                assert_eq!(
+                    err.detail.as_deref(),
+                    Some(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC)
+                );
+
+                // Verify `Encrypt=tpm2` succeeds cleanly when runtime `has_tpm2 == true`.
+                {
+                    let (tpm_dir, tpm_img_path) = temp_img_path("tpm2-allowed");
+                    let tpm_disk_guid =
+                        GptGuid::parse("44444444-5555-4666-8777-888888888888").unwrap();
+                    let mut tpm_img =
+                        NativeGptImage::create(&tpm_img_path, 16 * 1024 * 1024, tpm_disk_guid)
+                            .unwrap();
+                    let tpm_plan = tpm_img
+                        .apply_repart_definitions_with_tpm2(&[tpm_def], None, true)
+                        .expect("Encrypt=tpm2 must succeed when has_tpm2 == true");
+                    assert_eq!(tpm_plan.len(), 1);
+                    assert_eq!(tpm_plan[0].action, GptPlanAction::Create);
+                    assert_eq!(tpm_img.find_dps(RepartPartitionType::Home).len(), 1);
+                    let _ = fs::remove_dir_all(&tpm_dir);
+                }
 
                 // Format DPS var partition as CowFs, write payload, then grow disk + partition + BlockStore!
                 let var_guid = dps[1].partition.unique_guid;

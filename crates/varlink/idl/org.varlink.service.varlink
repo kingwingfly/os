@@ -1,0 +1,32 @@
+# The Varlink Service interface is provided by every service implementing
+# Varlink interfaces. It provides service metadata, runtime interface
+# introspection, and standard Varlink protocol errors.
+interface org.varlink.service
+
+# Get a list of all interfaces implemented by this service along with
+# vendor and version metadata.
+method GetInfo() -> (
+  vendor: string,
+  product: string,
+  version: string,
+  url: string,
+  interfaces: []string
+)
+
+# Get the Varlink IDL description of an interface implemented by this service.
+method GetInterfaceDescription(interface: string) -> (description: string)
+
+# The requested interface was not found on this service.
+error InterfaceNotFound (interface: string)
+
+# The requested method was not found on the target interface.
+error MethodNotFound (method: string)
+
+# The interface defines the requested method, but the service does not implement it.
+error MethodNotImplemented (method: string)
+
+# One of the passed parameters is invalid.
+error InvalidParameter (parameter: string)
+
+# The caller is not authorized to invoke the requested method or target.
+error PermissionDenied (reason: ?string)

@@ -305,6 +305,8 @@ await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-
 await build({ absWorkingDir: root, entryPoints: { 'ws-host': 'web/kernel/ws-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 const wsHostV = await fileVersion('ws-host.js');
 await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pqcTunnelDefine });
+await build({ absWorkingDir: root, entryPoints: { 'varlink-bridge': 'web/kernel/varlink-bridge.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pqcTunnelDefine });
+const varlinkBridgeV = await fileVersion('varlink-bridge.js');
 // Digest the actual sidecars in both full and web-only builds.
 const transformedDigests = {};
 for (const asset of systemAssets) {
@@ -415,6 +417,7 @@ await build({
     __OS_EXECUTOR_HOST_V__: JSON.stringify(executorHostV),
     __OS_WS_HOST_V__: JSON.stringify(wsHostV),
     __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),
+    __OS_VARLINK_BRIDGE_V__: JSON.stringify(varlinkBridgeV),
     'import.meta.url': 'self.location.href',
     ...pqcVerifyDefine,
     ...pqcAuthDefine,

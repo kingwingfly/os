@@ -2347,6 +2347,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
     pub(crate) boot_policy: crate::linux_boot::BootPolicyCell,
     pub(crate) boot_ctl: crate::boot_ctl::BootCtlState,
+    pub(crate) tpm_ctl: crate::tpm_ctl::BrowserTpmCtl,
     pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
     pub(crate) stage1_failure_errno: Option<String>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
@@ -3806,6 +3807,7 @@ impl VfsRuntime {
             active_boot_entry: None,
             boot_policy: crate::linux_boot::BootPolicyCell::new(),
             boot_ctl: crate::boot_ctl::BootCtlState::new(),
+            tpm_ctl: crate::tpm_ctl::BrowserTpmCtl::new(),
             stage1_failure: None,
             stage1_failure_errno: None,
             mounted_root: None,
@@ -15839,6 +15841,9 @@ impl Kernel {
         }
         if abi::boot_ctl::is_boot_ctl_ioctl(request) {
             return Box::pin(self.boot_ctl_ioctl(vfs, pid, raw_fd, request, arg)).await;
+        }
+        if abi::tpm_ctl::is_tpm_ctl_ioctl(request) {
+            return Box::pin(self.tpm_ctl_ioctl(vfs, pid, raw_fd, request, arg)).await;
         }
         if matches!(
             request,

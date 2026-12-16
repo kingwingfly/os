@@ -2251,7 +2251,7 @@ export function installDesktopCompatBridge({
         });
       });
       const bootInitialWithRetry = async () => {
-        const deadline = Date.now() + 12_000;
+        let deadline = null;
         let delayMs = 50;
         for (let attempt = 0; ; attempt++) {
           const seqBefore = bootSeq;
@@ -2264,8 +2264,15 @@ export function installDesktopCompatBridge({
               || systemPoweredOff
               || powerActionInFlight
               || !isTransientBootControlError(err)
-              || Date.now() >= deadline
             ) {
+              throw err;
+            }
+            // Start the 12s post-boot transient retry window on the first transient failure so
+            // long Stage 0 pauses / Cloud sign-ins never burn the post-boot retry budget.
+            if (deadline === null) {
+              deadline = Date.now() + 12_000;
+            }
+            if (Date.now() >= deadline) {
               throw err;
             }
             console.warn(

@@ -1,0 +1,64 @@
+# PID 1 service manager control-plane interface (/run/systemd/io.systemd.Manager).
+# Exposes unit inspection, lifecycle transitions, reload, soft-reboot, and manager state.
+interface io.systemd.Manager
+
+# Supported service manager unit kinds.
+type UnitKind (service, target, socket, mount, timer)
+
+# Runtime status view for a single managed unit.
+type UnitStatus (
+  name: string,
+  kind: UnitKind,
+  state: string,
+  enabled: bool,
+  pid: ?int,
+  attempts: int,
+  status_text: ?string,
+  last_error: ?string
+)
+
+# High-level description of the active service manager instance.
+type ManagerDescription (
+  version: string,
+  protocol_version: int,
+  control_socket: string,
+  notify_socket: string,
+  soft_reboot_count: int,
+  unit_count: int,
+  active_units: int,
+  failed_units: int,
+  environment: [string]string
+)
+
+# List all known units managed by the service manager.
+method ListUnits() -> (units: []UnitStatus)
+
+# Query current runtime status of a specific unit.
+method GetUnitStatus(unit: string) -> (status: UnitStatus)
+
+# Start a managed unit and its required dependencies (root / varlink.manager.manage).
+method StartUnit(unit: string) -> (status: UnitStatus)
+
+# Stop a running unit cleanly (root / varlink.manager.manage).
+method StopUnit(unit: string) -> (status: UnitStatus)
+
+# Restart a unit cleanly (root / varlink.manager.manage).
+method RestartUnit(unit: string) -> (status: UnitStatus)
+
+# Reload a unit's configuration without full process replacement when supported.
+method ReloadUnit(unit: string) -> (status: UnitStatus)
+
+# Trigger a Stage 2 userspace soft-reboot cutover into /run/nextroot.
+method SoftReboot(confirm: ?bool) -> (accepted: bool, message: ?string)
+
+# Return manager metadata, counters, and active runtime paths.
+method Describe() -> (description: ManagerDescription)
+
+# The requested unit does not exist.
+error NoSuchUnit (unit: string)
+
+# A unit lifecycle transition failed.
+error UnitOperationFailed (unit: string, message: string)
+
+# Generic systemd control-plane error.
+error Error (code: string, message: string)

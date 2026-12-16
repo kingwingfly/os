@@ -35,3 +35,4 @@ os-vfs = { path = "../vfs" }
 cowtree = { package = "os-cowtree", path = "../cowtree" }
 os-cluster-state = { path = "../cluster-state" }
 os-cloud-iam = { path = "../cloud-iam" }
+os-varlink = { path = "../varlink" }

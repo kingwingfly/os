@@ -39,6 +39,8 @@ pub struct NativeBootConfig {
     pub spawn_console_shell: bool,
     pub netd: NativeNetdConfig,
     pub overlay: NativeOverlayConfig,
+    /// TPM 2.0 device specification (`auto`, `/dev/tpmrm0`, `swtpm:...`, `sim`, `sim:<state-file>`).
+    pub tpm2_device: String,
 }
 
 impl NativeBootConfig {
@@ -60,6 +62,7 @@ impl NativeBootConfig {
             spawn_console_shell: true,
             netd: NativeNetdConfig::default(),
             overlay: NativeOverlayConfig::default(),
+            tpm2_device: crate::tpm_ctl::DEFAULT_TPM2_DEVICE_SPEC.to_string(),
         }
     }
 }
@@ -169,6 +172,7 @@ impl NativeOsHost {
         let actor_ptys = Arc::clone(&ptys);
         let actor_netd = cfg.netd.clone();
         let actor_overlay = cfg.overlay.clone();
+        let actor_tpm2_device = cfg.tpm2_device.clone();
 
         let actor_thread = std::thread::Builder::new()
             .name("os-kernel-actor".to_string())
@@ -196,6 +200,7 @@ impl NativeOsHost {
                         actor_ptys,
                         actor_netd,
                         actor_overlay,
+                        actor_tpm2_device,
                     )
                     .await
                     {

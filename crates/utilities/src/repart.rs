@@ -1,15 +1,21 @@
 #![forbid(unsafe_code)]
 //! `systemd-repart` CLI applet — declarative `/usr/lib/repart.d/*.conf` provisioning for both
 //! logical `os-cowfs` volumes (`COWFS_IOC_REPART_{LIST,GROW}` + `COWFS_IOC_MKFS` + LUKS2
-//! `Encrypt=key-file|pqc`) and raw UEFI GPT block images (`--image FILE`, `cowfs::gpt::GptDisk` +
-//! `SliceBlockBacking` + `BlockStore::grow_to`) (Phase 5 #136).
+//! `Encrypt=key-file|pqc|tpm2`) and raw UEFI GPT block images (`--image FILE`, `cowfs::gpt::GptDisk`
+//! + `SliceBlockBacking` + `BlockStore::grow_to`) (Phase 5 #136 / Phase 6 #137).
 //!
-//! `Encrypt=tpm2` (and `tpm2+*`) fails closed with `abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC`
-//! (`EOPNOTSUPP`) until Phase 6 native TPM2 integration.
+//! `Encrypt=tpm2` probes `/dev/tpm-ctl` (`TPM_IOC_STATUS`) at runtime: when `has_tpm2 == true`,
+//! it seals a 32-byte LUKS2 passphrase to `PRE_UNLOCK_PCRS` (`11+12+13`, never PCR 14) with
+//! `pcrlock` enabled and stores a `"systemd-tpm2"` token; when `has_tpm2 == false` (browser
+//! `SoftwareVault`), it fails closed with `abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC` (`EOPNOTSUPP`).
 
 use crate::bless_boot::{JsonMode, abi_err_io, errno_io};
 use crate::systemd_creds::{
     load_host_keypair_for_id, load_recipient_public_key, write_file_atomic_mode,
+};
+use crate::tpm_ctl_client::{
+    OsTpmCtlBackend, TpmCtlBackend, format_tpm_ctl_err, query_status_or_software_vault,
+    seal_secret_bytes, unseal_secret_bytes,
 };
 use abi::Errno;
 use abi::boot::DEV_MAPPER_CONTROL;
@@ -20,6 +26,7 @@ use abi::repart::{
     RepartDefinition, RepartEncryptMode, RepartFormat, RepartPartitionType, align_up_sector,
     is_repart_masked, parse_repart_bytes, parse_repart_conf,
 };
+use abi::tpm_ctl::{LUKS2_TPM2_TOKEN_TYPE, Luks2Tpm2Token, PRE_UNLOCK_PCRS};
 use abi::volume::{CowfsInfoResp, CowfsMkfsReq, RepartGrowReq, RepartGrowResp, RepartListResp, RepartVolumeInfo};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -61,7 +68,7 @@ const MAX_VBLK_SCAN: u32 = 16;
 pub const USAGE: &str = "\
 Usage: systemd-repart [OPTIONS]
 
-Declaratively create, role-tag, encrypt (key-file|pqc), and grow logical os-cowfs volumes
+Declaratively create, role-tag, encrypt (key-file|pqc|tpm2), and grow logical os-cowfs volumes
 or raw UEFI GPT disk images from /usr/lib/repart.d/*.conf.
 
 Options:
@@ -203,7 +210,7 @@ pub trait RepartVolumeBackend {
     ) -> io::Result<()>;
 }
 
-struct OsRepartVolumeBackend;
+pub(crate) struct OsRepartVolumeBackend;
 
 impl OsRepartVolumeBackend {
     fn call_one(call: abi::Call) -> io::Result<Value> {
@@ -816,10 +823,12 @@ pub fn parse_args(args: &[String]) -> Result<RepartAction, (String, i32)> {
 }
 
 /// Discover, override, mask, parse, and validate `*.conf` definitions from `definitions_dir`
-/// (or standard precedence-ordered `REPART_SEARCH_DIRS`).
-pub fn load_repart_definitions(
+/// (or standard precedence-ordered `REPART_SEARCH_DIRS`), enforcing runtime TPM2 availability
+/// when any definition requests `Encrypt=tpm2`.
+pub fn load_repart_definitions_with_tpm2(
     definitions_dir: Option<&Path>,
     factory_reset_only: bool,
+    has_tpm2: bool,
 ) -> Result<Vec<RepartDefinition>, (String, i32)> {
     let dirs: Vec<PathBuf> = match definitions_dir {
         Some(dir) => vec![dir.to_path_buf()],
@@ -869,8 +878,8 @@ pub fn load_repart_definitions(
                     1,
                 )
             })?;
-            // Explicitly fail closed on Encrypt=tpm2 with Phase-5 diagnostic before touching anything!
-            if let Err(err) = def.ensure_supported() {
+            // Enforce runtime TPM2 availability before touching any disk or volume!
+            if let Err(err) = def.ensure_supported_with_tpm2(has_tpm2) {
                 let detail = err
                     .detail
                     .as_deref()
@@ -893,6 +902,15 @@ pub fn load_repart_definitions(
             .then_with(|| a.filename.cmp(&b.filename))
     });
     Ok(defs)
+}
+
+/// Discover, override, mask, parse, and validate `*.conf` definitions from `definitions_dir`
+/// (or standard precedence-ordered `REPART_SEARCH_DIRS`) assuming no TPM2 hardware.
+pub fn load_repart_definitions(
+    definitions_dir: Option<&Path>,
+    factory_reset_only: bool,
+) -> Result<Vec<RepartDefinition>, (String, i32)> {
+    load_repart_definitions_with_tpm2(definitions_dir, factory_reset_only, false)
 }
 
 fn derive_repart_uuid(def: &RepartDefinition) -> String {
@@ -985,6 +1003,7 @@ fn build_luks2_format_options(
     uuid: &str,
     device_size: u64,
     opts: &RepartCliOptions,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> Result<(Zeroizing<Vec<u8>>, FormatOptions), String> {
     let mut initial_tokens: BTreeMap<String, Value> = BTreeMap::new();
     let repart_token = json!({
@@ -1020,7 +1039,28 @@ fn build_luks2_format_options(
             pass
         }
         RepartEncryptMode::Tpm2 => {
-            return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
+            let tpm_status = query_status_or_software_vault(tpm)
+                .map_err(|e| format_tpm_ctl_err("systemd-repart", &e))?;
+            if !tpm_status.has_tpm2 {
+                return Err(format!(
+                    "{} (EOPNOTSUPP)",
+                    abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC
+                ));
+            }
+            let mut pass = Zeroizing::new(vec![0u8; 32]);
+            getrandom::fill(&mut pass).map_err(|e| format!("getrandom TPM2 passphrase: {e}"))?;
+            let purpose = format!("luks2:repart:{uuid}");
+            let seal_resp =
+                seal_secret_bytes(tpm, &PRE_UNLOCK_PCRS, true, &purpose, &pass, true)
+                    .map_err(|e| format_tpm_ctl_err("systemd-repart", &e))?;
+            let tok = Luks2Tpm2Token::from_seal_resp(0, &seal_resp);
+            tok.validate(true)
+                .map_err(|e| format!("invalid TPM2 LUKS2 token: {}", e.text()))?;
+            let tok_val = serde_json::to_value(&tok)
+                .map_err(|e| format!("serialize TPM2 LUKS2 token: {e}"))?;
+            initial_tokens.insert("0".to_owned(), tok_val);
+            initial_tokens.insert("1".to_owned(), repart_token);
+            pass
         }
         RepartEncryptMode::Off => {
             return Err("internal error: build_luks2_format_options called with Encrypt=off".into());
@@ -1117,6 +1157,7 @@ fn run_logical_mode(
     defs: &[RepartDefinition],
     opts: &RepartCliOptions,
     backend: &mut impl RepartVolumeBackend,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> Result<RepartReport, String> {
     if !opts.dry_run && opts.volume_dir.is_none() {
         let uid = backend
@@ -1231,7 +1272,7 @@ fn run_logical_mode(
                     });
                 }
             }
-            RepartEncryptMode::KeyFile | RepartEncryptMode::Pqc => {
+            RepartEncryptMode::KeyFile | RepartEncryptMode::Pqc | RepartEncryptMode::Tpm2 => {
                 let img_path = encrypted_backing_path(def, &label, opts);
                 let target_bytes = align_up_sector(
                     def.size_min_bytes
@@ -1265,8 +1306,9 @@ fn run_logical_mode(
                             // backing file length on failure so the inner filesystem is never stranded!
                             if def.format == RepartFormat::Cowfs {
                                 let grow_res = (|| -> Result<(), String> {
-                                    let unlocked =
-                                        unlock_luks2_repart_reader(&mut f, def, &label, opts)?;
+                                    let unlocked = unlock_luks2_repart_reader(
+                                        &mut f, def, &label, opts, tpm,
+                                    )?;
                                     let new_data_size = align_down_4k(
                                         new_len.saturating_sub(unlocked.info.data_offset),
                                     );
@@ -1333,8 +1375,14 @@ fn run_logical_mode(
                             fs::create_dir_all(parent)
                                 .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
                         }
-                        let (passphrase, fmt_opts) =
-                            build_luks2_format_options(def, &label, &uuid, target_bytes, opts)?;
+                        let (passphrase, fmt_opts) = build_luks2_format_options(
+                            def,
+                            &label,
+                            &uuid,
+                            target_bytes,
+                            opts,
+                            tpm,
+                        )?;
                         let mut file = OpenOptions::new()
                             .read(true)
                             .write(true)
@@ -1415,9 +1463,6 @@ fn run_logical_mode(
                         target: Some(img_path.display().to_string()),
                     });
                 }
-            }
-            RepartEncryptMode::Tpm2 => {
-                return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
             }
         }
     }
@@ -1644,6 +1689,7 @@ fn unlock_luks2_repart_reader<R: io::Read + io::Seek>(
     def: &RepartDefinition,
     label: &str,
     opts: &RepartCliOptions,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> Result<UnlockedVolume, String> {
     let passphrase: Zeroizing<Vec<u8>> = match def.encrypt {
         RepartEncryptMode::KeyFile => read_existing_keyfile(def, label, opts)?,
@@ -1671,7 +1717,29 @@ fn unlock_luks2_repart_reader<R: io::Read + io::Seek>(
                 .map_err(|e| format!("unseal LUKS2 PQC token for '{label}': {e}"))?
         }
         RepartEncryptMode::Tpm2 => {
-            return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek LUKS2 header: {e}"))?;
+            let tokens =
+                read_tokens(reader).map_err(|e| format!("read LUKS2 tokens for '{label}': {e}"))?;
+            let tpm2_tok_val = tokens
+                .values()
+                .find(|t| t.get("type").and_then(Value::as_str) == Some(LUKS2_TPM2_TOKEN_TYPE))
+                .ok_or_else(|| {
+                    format!(
+                        "encrypted partition '{label}' missing {LUKS2_TPM2_TOKEN_TYPE} token for TPM2 unlock"
+                    )
+                })?;
+            let tok: Luks2Tpm2Token = serde_json::from_value(tpm2_tok_val.clone())
+                .map_err(|e| format!("parse {LUKS2_TPM2_TOKEN_TYPE} token for '{label}': {e}"))?;
+            tok.validate(true).map_err(|e| {
+                format!(
+                    "invalid {LUKS2_TPM2_TOKEN_TYPE} token for '{label}': {}",
+                    e.text()
+                )
+            })?;
+            unseal_secret_bytes(tpm, &tok.to_unseal_req(None))
+                .map_err(|e| format_tpm_ctl_err("systemd-repart", &e))?
         }
         RepartEncryptMode::Off => {
             return Err("internal error: unlock_luks2_repart_reader called with Encrypt=off".into());
@@ -1974,6 +2042,7 @@ fn grow_cowfs_on_gpt_partition(
 
 /// H8 + H9: Format LUKS2 on a GPT partition slice, and when `Format=cowfs`, format the inner
 /// encrypted `os-cowfs` `BlockStore` and populate `CopyFiles=` via streaming `Luks2BlockBacking`.
+#[allow(clippy::too_many_arguments)]
 fn format_luks2_on_gpt_partition(
     img_path: &Path,
     start_byte: u64,
@@ -1982,9 +2051,10 @@ fn format_luks2_on_gpt_partition(
     label: &str,
     uuid: &str,
     opts: &RepartCliOptions,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> Result<(), String> {
     let slice_len = end_byte.saturating_sub(start_byte);
-    let (passphrase, fmt_opts) = build_luks2_format_options(def, label, uuid, slice_len, opts)?;
+    let (passphrase, fmt_opts) = build_luks2_format_options(def, label, uuid, slice_len, opts, tpm)?;
     let handle = open_independent_file(img_path, false)?;
     let mut slice = SliceBlockBacking::new(
         handle,
@@ -2031,6 +2101,7 @@ fn grow_encrypted_cowfs_on_gpt_partition(
     def: &RepartDefinition,
     label: &str,
     opts: &RepartCliOptions,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> Result<(), String> {
     let unlocked = {
         let handle = open_independent_file(img_path, true)?;
@@ -2042,7 +2113,7 @@ fn grow_encrypted_cowfs_on_gpt_partition(
             true,
         )
         .map_err(|e| format!("partition slice: {e:?}"))?;
-        unlock_luks2_repart_reader(&mut slice, def, label, opts)?
+        unlock_luks2_repart_reader(&mut slice, def, label, opts, tpm)?
     };
     let luks_backing =
         open_luks2_block_backing(img_path, start_byte, end_byte, &unlocked, false)?;
@@ -2089,6 +2160,7 @@ fn run_gpt_image_mode(
     img_path: &Path,
     defs: &[RepartDefinition],
     opts: &RepartCliOptions,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> Result<RepartReport, String> {
     let exists = img_path.exists();
     let existing_len = if exists {
@@ -2294,7 +2366,7 @@ fn run_gpt_image_mode(
                             )?;
                         }
                     }
-                    RepartEncryptMode::KeyFile | RepartEncryptMode::Pqc => {
+                    RepartEncryptMode::KeyFile | RepartEncryptMode::Pqc | RepartEncryptMode::Tpm2 => {
                         format_luks2_on_gpt_partition(
                             img_path,
                             p.partition.start_byte(),
@@ -2303,10 +2375,8 @@ fn run_gpt_image_mode(
                             &label,
                             &uuid,
                             opts,
+                            tpm,
                         )?;
-                    }
-                    RepartEncryptMode::Tpm2 => {
-                        return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
                     }
                 },
                 GptPlanAction::Grow => {
@@ -2319,7 +2389,9 @@ fn run_gpt_image_mode(
                                     p.partition.end_byte(),
                                 )?;
                             }
-                            RepartEncryptMode::KeyFile | RepartEncryptMode::Pqc => {
+                            RepartEncryptMode::KeyFile
+                            | RepartEncryptMode::Pqc
+                            | RepartEncryptMode::Tpm2 => {
                                 grow_encrypted_cowfs_on_gpt_partition(
                                     img_path,
                                     p.partition.start_byte(),
@@ -2327,10 +2399,8 @@ fn run_gpt_image_mode(
                                     def,
                                     &label,
                                     opts,
+                                    tpm,
                                 )?;
-                            }
-                            RepartEncryptMode::Tpm2 => {
-                                return Err(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC.to_owned());
                             }
                         }
                     }
@@ -2390,9 +2460,10 @@ fn format_report_text(report: &RepartReport) -> String {
     lines.join("\n")
 }
 
-pub fn run_with(
+pub fn run_with_tpm(
     args: &[String],
     backend: &mut impl RepartVolumeBackend,
+    tpm: &mut dyn TpmCtlBackend,
 ) -> (Option<String>, Option<String>, i32) {
     let opts = match parse_args(args) {
         Ok(RepartAction::Help(h)) => return (Some(h), None, 0),
@@ -2400,15 +2471,44 @@ pub fn run_with(
         Err((msg, code)) => return (None, Some(msg), code),
     };
 
-    let defs = match load_repart_definitions(opts.definitions_dir.as_deref(), opts.factory_reset_only)
-    {
+    // Load definitions statically first; probe `/dev/tpm-ctl` ONLY if any definition uses
+    // `Encrypt=tpm2`, then fail closed with `TPM2_UNSUPPORTED_DIAGNOSTIC` if `has_tpm2 == false`!
+    let defs = match load_repart_definitions_with_tpm2(
+        opts.definitions_dir.as_deref(),
+        opts.factory_reset_only,
+        true,
+    ) {
         Ok(d) => d,
         Err((msg, code)) => return (None, Some(msg), code),
     };
 
+    if defs.iter().any(|d| d.encrypt == RepartEncryptMode::Tpm2) {
+        let has_tpm2 = match query_status_or_software_vault(tpm) {
+            Ok(st) => st.has_tpm2,
+            Err(e) => return (None, Some(format_tpm_ctl_err("systemd-repart", &e)), 1),
+        };
+        for def in &defs {
+            if let Err(err) = def.ensure_supported_with_tpm2(has_tpm2) {
+                let detail = err
+                    .detail
+                    .as_deref()
+                    .unwrap_or(abi::repart::TPM2_UNSUPPORTED_DIAGNOSTIC);
+                let label = def
+                    .filename
+                    .as_deref()
+                    .unwrap_or(def.partition_type.as_str());
+                return (
+                    None,
+                    Some(format!("systemd-repart: {label}: {detail} (EOPNOTSUPP)")),
+                    1,
+                );
+            }
+        }
+    }
+
     let report_res = match opts.image_path.as_deref() {
-        Some(img) => run_gpt_image_mode(img, &defs, &opts),
-        None => run_logical_mode(&defs, &opts, backend),
+        Some(img) => run_gpt_image_mode(img, &defs, &opts, tpm),
+        None => run_logical_mode(&defs, &opts, backend, tpm),
     };
 
     match report_res {
@@ -2422,6 +2522,14 @@ pub fn run_with(
         }
         Err(msg) => (None, Some(format!("systemd-repart: {msg}")), 1),
     }
+}
+
+pub fn run_with(
+    args: &[String],
+    backend: &mut impl RepartVolumeBackend,
+) -> (Option<String>, Option<String>, i32) {
+    let mut tpm = OsTpmCtlBackend::new();
+    run_with_tpm(args, backend, &mut tpm)
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -3491,6 +3599,124 @@ mod tests {
                 assert!(st.total_bytes() > init_enc_cap);
             });
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repart_encrypt_tpm2_seals_pre_unlock_pcrs_grows_after_pcr14_and_fails_closed_on_software_vault()
+    {
+        use crate::tpm_ctl_client::test_support::MockTpmCtlBackend;
+        use abi::tpm_ctl::STAGE2_EXT_PCR;
+
+        let root = temp_dir("tpm2-e2e");
+        let defs = root.join("repart.d");
+        let vols = root.join("volumes");
+        let img = root.join("disk-tpm2.raw");
+        fs::create_dir_all(&defs).unwrap();
+        fs::create_dir_all(&vols).unwrap();
+
+        fs::write(
+            defs.join("20-var-tpm2.conf"),
+            "[Partition]\nType=var\nLabel=os-var-tpm2\nFormat=cowfs\nEncrypt=tpm2\nSizeMinBytes=4M\nGrowFileSystem=yes\nFactoryReset=yes\n",
+        )
+        .unwrap();
+
+        // 1. SoftwareVault (`has_tpm2 == false`) MUST fail closed with EOPNOTSUPP diagnostic!
+        let mut mock = MockRepartBackend::default();
+        let mut sw_tpm = MockTpmCtlBackend::software_vault();
+        let (_, sw_err, sw_code) = run_with_tpm(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--volume-dir",
+                vols.to_str().unwrap(),
+            ]),
+            &mut mock,
+            &mut sw_tpm,
+        );
+        assert_eq!(sw_code, 1);
+        assert!(sw_err.unwrap().contains(TPM2_UNSUPPORTED_DIAGNOSTIC));
+        assert!(!vols.join("os-var-tpm2.img").exists());
+
+        // 2. Active hardware TPM2 seals 32B passphrase to PRE_UNLOCK_PCRS (11+12+13), writes
+        //    `"systemd-tpm2"` token, and unlocks + grows cleanly even after Stage 2 extends PCR 14!
+        let mut hw_tpm = MockTpmCtlBackend::hardware_sha384();
+        let (out1, err1, code1) = run_with_tpm(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--volume-dir",
+                vols.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut mock,
+            &mut hw_tpm,
+        );
+        assert_eq!((err1, code1), (None, 0));
+        let rep1: Value = serde_json::from_str(&out1.unwrap()).unwrap();
+        assert_eq!(rep1["entries"][0]["action"], "create");
+        assert_eq!(rep1["entries"][0]["encrypt"], "tpm2");
+        assert_eq!(hw_tpm.seal_calls, 1);
+
+        let vol_img = vols.join("os-var-tpm2.img");
+        {
+            let mut f = fs::File::open(&vol_img).unwrap();
+            let tokens = read_tokens(&mut f).unwrap();
+            let tpm_tok_val = tokens
+                .values()
+                .find(|t| t["type"] == LUKS2_TPM2_TOKEN_TYPE)
+                .expect("systemd-tpm2 token present");
+            let tok: Luks2Tpm2Token = serde_json::from_value(tpm_tok_val.clone()).unwrap();
+            assert_eq!(tok.tpm2_pcrs, PRE_UNLOCK_PCRS.to_vec());
+            assert!(tok.tpm2_pcrlock);
+            assert!(tok.validate(true).is_ok());
+        }
+
+        // Extend PCR 14 (Stage 2 sysext/confext) — grow must STILL unseal & grow inner BlockStore!
+        hw_tpm.extend_pcr(STAGE2_EXT_PCR, b"sysext-merge-after-unlock");
+        fs::write(
+            defs.join("20-var-tpm2.conf"),
+            "[Partition]\nType=var\nLabel=os-var-tpm2\nFormat=cowfs\nEncrypt=tpm2\nSizeMinBytes=8M\nGrowFileSystem=yes\nFactoryReset=yes\n",
+        )
+        .unwrap();
+        let (out2, err2, code2) = run_with_tpm(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--volume-dir",
+                vols.to_str().unwrap(),
+                "--json=short",
+            ]),
+            &mut mock,
+            &mut hw_tpm,
+        );
+        assert_eq!((err2, code2), (None, 0));
+        let rep2: Value = serde_json::from_str(&out2.unwrap()).unwrap();
+        assert_eq!(rep2["entries"][0]["action"], "grow");
+        assert_eq!(hw_tpm.unseal_calls, 1);
+
+        // 3. Raw GPT image mode with `Encrypt=tpm2` also creates and grows cleanly!
+        fs::write(
+            defs.join("20-var-tpm2.conf"),
+            "[Partition]\nType=var\nLabel=os-var-tpm2\nFormat=cowfs\nEncrypt=tpm2\nSizeMinBytes=4M\nGrowFileSystem=yes\n",
+        )
+        .unwrap();
+        let (_, gpt_err, gpt_code) = run_with_tpm(
+            &s(&[
+                "--definitions",
+                defs.to_str().unwrap(),
+                "--image",
+                img.to_str().unwrap(),
+                "--size=12M",
+                "--empty=create",
+                "--json=short",
+            ]),
+            &mut mock,
+            &mut hw_tpm,
+        );
+        assert_eq!((gpt_err, gpt_code), (None, 0));
+        assert_eq!(hw_tpm.seal_calls, 2);
 
         let _ = fs::remove_dir_all(&root);
     }

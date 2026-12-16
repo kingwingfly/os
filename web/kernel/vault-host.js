@@ -48,6 +48,10 @@ export const VAULT_IDB_NAME = 'os-pqc-vault-v3';
 export const VAULT_IDB_STORE = 'vault';
 export const RELOAD_WRAP_DOMAIN = 'os.reload-wrap.v3';
 export const VAULT_SYNC_CHANNEL = 'os-vault-sync';
+export const BROWSER_VAULT_ATTESTATION = Object.freeze({
+  has_tpm2: false,
+  backend: 'software-vault',
+});
 
 export const VAULT_HOST_RPCS = new Set([
   'vault_status',
@@ -1437,6 +1441,10 @@ export function createVaultHost(options = {}) {
   installSyncChannel();
 
   function publicStatus() {
+    const attestation = {
+      has_tpm2: BROWSER_VAULT_ATTESTATION.has_tpm2,
+      backend: BROWSER_VAULT_ATTESTATION.backend,
+    };
     const compErr = lastCompensatingDeleteError
       ? { serverCleared: false, serverError: lastCompensatingDeleteError }
       : {};
@@ -1453,6 +1461,7 @@ export function createVaultHost(options = {}) {
         mlKem1024PkB64: null,
         mlDsa87PkB64: null,
         unlockedAt: null,
+        attestation,
         ...compErr,
       };
     }
@@ -1468,6 +1477,7 @@ export function createVaultHost(options = {}) {
       mlKem1024PkB64: custody.mlKem1024PkB64,
       mlDsa87PkB64: custody.mlDsa87PkB64,
       unlockedAt: custody.unlockedAt,
+      attestation,
       ...compErr,
     };
   }

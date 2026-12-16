@@ -752,6 +752,12 @@ impl DurableObject for OsAuthority {
         if req.path() == "/api/ws" || req.path().starts_with("/api/ws/") {
             return crate::ws_channels::handle(&mut req, &self.state).await;
         }
+        if req.path() == "/api/varlink/authorize" {
+            if is_secondary {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            return crate::varlink::handle_authorize(&mut req, &self.env, &self.state).await;
+        }
         let maybe_fs_mut = req.method() != Method::Get
             && req.method() != Method::Head
             && req.path().starts_with("/api/fs");

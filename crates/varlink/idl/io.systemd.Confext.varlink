@@ -1,0 +1,50 @@
+# Dual-signed read-only configuration extension (/etc) overlay manager
+# (/run/systemd/io.systemd.Confext).
+interface io.systemd.Confext
+
+# Valid CONFEXT_SCOPE targets declared in extension-release metadata.
+type ExtensionScope (initrd, system, portable)
+
+# Metadata for a discovered or active confext DDI image.
+type ExtensionEntry (
+  name: string,
+  version: ?string,
+  path: string,
+  architecture: string,
+  scopes: []ExtensionScope,
+  verified: bool,
+  active: bool,
+  sha384: ?string
+)
+
+# Current merge status for /etc confext overlays.
+type ExtensionStatus (
+  merged: bool,
+  hierarchies: []string,
+  active_extensions: []string,
+  pcr14_extended: bool
+)
+
+# Query current confext merge status and active extension stack.
+method Status() -> (status: ExtensionStatus)
+
+# List all discovered confext DDI candidates and their verification status.
+method List() -> (extensions: []ExtensionEntry)
+
+# Verify dual PQC signatures and merge confext overlays onto /etc.
+method Merge(extension: ?string, force_refresh: ?bool) -> (status: ExtensionStatus)
+
+# Unmerge active confext overlays and restore base /etc mounts.
+method Unmerge(extension: ?string) -> (status: ExtensionStatus)
+
+# Atomically re-discover, verify, and swap active confext overlays.
+method Refresh(extension: ?string) -> (status: ExtensionStatus)
+
+# Extension image failed dual PQC signature or extension-release validation.
+error ExtensionVerificationFailed (extension: string, message: string)
+
+# Extension overlay merge/unmerge/refresh operation failed.
+error ExtensionOperationFailed (message: string)
+
+# Generic systemd control-plane error.
+error Error (code: string, message: string)

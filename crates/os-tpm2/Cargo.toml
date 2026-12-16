@@ -1,0 +1,23 @@
+[package]
+name = "os-tpm2"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "os_tpm2"
+path = "src/lib.rs"
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+base64 = "0.23"
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+os-abi = { path = "../abi" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["derive"] }

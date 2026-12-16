@@ -892,7 +892,28 @@ fn hostfs_browser_locks(ctx: &SuiteContext<'_>) -> Result<()> {
     ctx.page.navigate(&format!("{}/", ctx.base_url))?;
     ctx.page
         .wait_for(READY, POLL, "Boolean(window.os?.mountLocal)")?;
-    wait_for_user_services(ctx.page)?;
+    wait_for_desktop_ready(ctx.page)?;
+    // Phase 4 (#135): Fresh boot is root-only (`uid=0`), while `exportd` Publish strictly
+    // requires a non-root session. Provision and switch to an unprivileged `homed` user
+    // before invoking `mountLocal`/`shareMount`.
+    let lock_user = format!("hlck{}", &unique_suffix()[..4]);
+    let lock_pass = "hostfs-lock-pass-1";
+    let _ = crate::e2e::common::provision_homed_user(
+        ctx.page,
+        "/var/tmp/e2e-hostfs-homed.key",
+        &lock_user,
+        lock_pass,
+        Some(60003),
+        &["wheel"],
+    )?;
+    ctx.page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(lock_user),
+        json!(lock_pass)
+    ))?;
+    wait_for_desktop_ready(ctx.page)?;
+    let uid = wait_for_user_services(ctx.page)?;
+    assert_eq_val(&uid, &60003u64, "hostfs-browser-locks non-root homed uid")?;
     let ipc_res = ctx.page.evaluate_async(
         r#"(async () => {
             const local = await window.os.mountLocal({ name: 'hostfs-export', storage: true, writable: true, cloud: false });
@@ -2402,7 +2423,28 @@ fn init_relay_peer<'c>(
         "Boolean(window.os?.shareMount && window.os?.sharedMounts)",
     )?;
     wait_for_desktop_ready(&page)?;
+    // Phase 4 (#135): Fresh boot is root-only (`uid=0`), while `exportd` Publish strictly
+    // requires a non-root session. Provision and switch to an unprivileged `homed` user
+    // BEFORE `wait_for_user_services` and `cloud_sign_in` so `exportd` and `relay_credential`
+    // bind cleanly to the non-root `local_uid`.
+    let homed_user = format!("rly{}", &unique_suffix()[..5]);
+    let homed_pass = "relay-homed-pass-1";
+    let _ = crate::e2e::common::provision_homed_user(
+        &page,
+        "/var/tmp/e2e-relay-homed.key",
+        &homed_user,
+        homed_pass,
+        Some(60003),
+        &["wheel"],
+    )?;
+    page.evaluate_async(&format!(
+        "window.osDesktop.switchLocalUser({}, {})",
+        json!(homed_user),
+        json!(homed_pass)
+    ))?;
+    wait_for_desktop_ready(&page)?;
     let local_uid = wait_for_user_services(&page)?;
+    assert_eq_val(&local_uid, &60003u64, "relay peer non-root homed uid")?;
 
     let username = format!("share{}", unique_suffix());
     let password = format!("pw-{}-{}", unique_suffix(), unique_suffix());

@@ -1,4 +1,5 @@
-//! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, and `inspect`.
+//! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, `inspect`, `kubelet`, and
+//! `varlink-call`.
 
 use os_native::attach_cli::{
     SeatConnectOptions, run_attach_cli_with_options, run_exec_cli_with_options,
@@ -9,6 +10,12 @@ use os_native::kubelet::{
     NativeKubeletRunOptions, enroll_native_node_with_tls, enrollment_path, run_native_kubelet_loop,
 };
 use os_native::tls::parse_cli_tls_config;
+use os_native::tpm_ctl::resolve_tpm2_device_spec;
+use os_native::varlink_bridge::{
+    DEFAULT_MAX_VARLINK_CONNECTIONS, DEFAULT_VARLINK_IO_TIMEOUT, NativeVarlinkTlsServer,
+    NativeVarlinkTlsServerConfig, VarlinkBridgeTarget, VarlinkIamConfig, execute_varlink_call,
+    load_os_strict_server_config_from_files, parse_varlink_call_cli_args,
+};
 use os_native::{
     ControlReply, ControlRequest, NativeBootConfig, NativeOsHost, NativeRootSpec, NativeWriterMode,
     SeatServerConfig, SeatServerHandle,
@@ -24,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 fn usage() -> &'static str {
     "os-native — Standalone headless native OS host (Contract v2 / HostAdapter v2)\n\n\
      USAGE:\n\
-       os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [OPTIONS]\n\
+       os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--tpm2-device <auto|/dev/tpmrm0|swtpm:...|sim|sim:FILE>] [--varlink-tls-listen <ADDR> --varlink-tls-cert <PEM> --varlink-tls-key <PEM> --varlink-iam-config <JSON>] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [OPTIONS]\n\
        os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--seat <N>] [--spawn]\n\
        os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--cwd <DIR>] -- <CMD> [ARGS...]\n\
        os-native token create --state <DIR> [--uid <N>] [--label <STR>] [--seats <0,1>] [--no-exec] [--ttl <SECS>] [--json]\n\
@@ -36,7 +43,8 @@ fn usage() -> &'static str {
        os-native kubelet submit --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] --spec <FILE> [--wait] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
        os-native kubelet cancel --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] <WORKLOAD_ID> [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
        os-native kubelet status --state <DIR> [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
-       os-native kubelet revoke-node --url <URL> --cookie <COOKIE> --instance <ID> --host-proof <HEX> --node <NODE_ID> [--enrollment <ID>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n"
+       os-native kubelet revoke-node --url <URL> --cookie <COOKIE> --instance <ID> --host-proof <HEX> --node <NODE_ID> [--enrollment <ID>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
+       os-native varlink-call --addr <host:port> --ca-cert <pem> [--server-name <name>] --bearer-jwt <jwt> --org-id <org:slug> [--target-host <host>] <INTERFACE.METHOD> [PARAMETERS_JSON]\n"
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -95,6 +103,7 @@ async fn async_main(args: Vec<String>) -> i32 {
         "token" => cmd_token(rest).await,
         "inspect" => cmd_inspect(rest).await,
         "kubelet" => cmd_kubelet(rest).await,
+        "varlink-call" => cmd_varlink_call(rest).await,
         other => Err(format!("unknown subcommand '{other}'\n\n{}", usage())),
     };
     match res {
@@ -138,6 +147,11 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut cni_container_id: Option<String> = None;
     let mut tls_profile: Option<String> = None;
     let mut ca_cert: Option<PathBuf> = None;
+    let mut tpm2_device_flag: Option<String> = None;
+    let mut varlink_tls_listen: Option<SocketAddr> = None;
+    let mut varlink_tls_cert: Option<PathBuf> = None;
+    let mut varlink_tls_key: Option<PathBuf> = None;
+    let mut varlink_iam_config_path: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -253,6 +267,33 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--ca-cert" => {
                 ca_cert = Some(PathBuf::from(next_arg(args, &mut i, "--ca-cert")?));
             }
+            "--tpm2-device" => {
+                tpm2_device_flag = Some(next_arg(args, &mut i, "--tpm2-device")?);
+            }
+            "--varlink-tls-listen" => {
+                let s = next_arg(args, &mut i, "--varlink-tls-listen")?;
+                varlink_tls_listen = Some(
+                    s.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --varlink-tls-listen '{s}': {e}"))?,
+                );
+            }
+            "--varlink-tls-cert" => {
+                varlink_tls_cert = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--varlink-tls-cert",
+                )?));
+            }
+            "--varlink-tls-key" => {
+                varlink_tls_key = Some(PathBuf::from(next_arg(args, &mut i, "--varlink-tls-key")?));
+            }
+            "--varlink-iam-config" => {
+                varlink_iam_config_path = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--varlink-iam-config",
+                )?));
+            }
             other => return Err(format!("unknown flag for run: {other}")),
         }
         i += 1;
@@ -261,7 +302,36 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let bundle_dir = bundle_dir.ok_or("missing required --bundle <DIR>")?;
     let state_dir = state_dir.ok_or("missing required --state <DIR>")?;
 
+    // Validate & preload optional Remote Varlink over `os_strict` TLS 1.3 config fail-closed
+    // before booting the OS.
+    let varlink_tls_setup = match (
+        varlink_tls_listen,
+        varlink_tls_cert,
+        varlink_tls_key,
+        varlink_iam_config_path,
+    ) {
+        (None, None, None, None) => None,
+        (Some(listen_addr), Some(cert_path), Some(key_path), Some(iam_path)) => {
+            let server_tls = load_os_strict_server_config_from_files(&cert_path, &key_path)?;
+            let iam_cfg = Arc::new(VarlinkIamConfig::load_from_path(&iam_path)?);
+            Some((listen_addr, server_tls, iam_cfg))
+        }
+        (Some(_), _, _, _) => {
+            return Err(
+                "--varlink-tls-listen requires --varlink-tls-cert, --varlink-tls-key, and --varlink-iam-config"
+                    .into(),
+            );
+        }
+        (None, _, _, _) => {
+            return Err(
+                "--varlink-tls-cert, --varlink-tls-key, and --varlink-iam-config require --varlink-tls-listen"
+                    .into(),
+            );
+        }
+    };
+
     let mut boot_cfg = NativeBootConfig::new(bundle_dir, state_dir.clone());
+    boot_cfg.tpm2_device = resolve_tpm2_device_spec(tpm2_device_flag.as_deref());
     boot_cfg.trust_path = trust_path;
     boot_cfg.allow_unsigned_dev = allow_unsigned_dev;
     boot_cfg.default_user = default_user;
@@ -327,9 +397,37 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         }
     };
 
+    let varlink_server = if let Some((v_addr, v_tls, v_iam)) = varlink_tls_setup {
+        let v_cfg = NativeVarlinkTlsServerConfig {
+            listen_addr: v_addr,
+            tls_server_config: v_tls,
+            iam_config: v_iam,
+            target: VarlinkBridgeTarget::GuestKernel {
+                kernel: host.kernel.clone(),
+                service_meta: os_varlink::ServiceMeta::default(),
+            },
+            max_connections: DEFAULT_MAX_VARLINK_CONNECTIONS,
+            io_timeout: DEFAULT_VARLINK_IO_TIMEOUT,
+            now_sec_override: None,
+        };
+        match NativeVarlinkTlsServer::start(v_cfg).await {
+            Ok(srv) => Some(srv),
+            Err(e) => {
+                server.stop();
+                let _ = host.shutdown().await;
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(ref tok_path) = bootstrap_token_file
         && let Err(error) = write_bootstrap_token(&server.tokens, tok_path)
     {
+        if let Some(v_srv) = varlink_server {
+            v_srv.shutdown().await;
+        }
         server.stop();
         return match host.shutdown().await {
             Ok(true) => Err(error),
@@ -342,13 +440,14 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         let _ = std::fs::write(rf, serde_json::to_vec_pretty(&info).unwrap_or_default());
     }
     eprintln!(
-        "os-native: ready instance={} release={} root={:?} boot_healthy={} ctl={} tcp={:?} host_key_id={}",
+        "os-native: ready instance={} release={} root={:?} boot_healthy={} ctl={} tcp={:?} varlink_tls={:?} host_key_id={}",
         info.instance_id,
         info.release_id,
         info.root_volume,
         info.boot_healthy,
         server.ctl_sock_path.display(),
         server.tcp_addr,
+        varlink_server.as_ref().map(|v| v.local_addr()),
         server.host_key_id_hex()
     );
 
@@ -361,6 +460,9 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     }
 
     eprintln!("os-native: shutting down cleanly...");
+    if let Some(v_srv) = varlink_server {
+        v_srv.shutdown().await;
+    }
     server.stop();
     match host.shutdown().await {
         Ok(clean) => {
@@ -1171,6 +1273,28 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
     }
 }
 
+async fn cmd_varlink_call(args: &[String]) -> Result<i32, String> {
+    let opts = parse_varlink_call_cli_args(args)?;
+    let result = execute_varlink_call(&opts).await?;
+    match result.response {
+        os_varlink::VarlinkResponse::Reply(reply) => {
+            let rendered = if opts.compact_json {
+                serde_json::to_string(&reply.parameters)
+            } else {
+                serde_json::to_string_pretty(&reply.parameters)
+            }
+            .map_err(|e| format!("format Varlink reply JSON: {e}"))?;
+            println!("{rendered}");
+            Ok(0)
+        }
+        os_varlink::VarlinkResponse::Error(err) => {
+            let params_json =
+                serde_json::to_string(&err.parameters).unwrap_or_else(|_| "{}".to_owned());
+            Err(format!("varlink error {}: {params_json}", err.error))
+        }
+    }
+}
+
 fn write_bootstrap_token(
     store: &os_native::TokenStore,
     path: &std::path::Path,
@@ -1229,4 +1353,79 @@ fn bootstrap_token_exclusive_creation_and_revocation() {
     assert!(store.list_tokens().unwrap()[0].revoked);
     assert!(store.authenticate(&token).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_varlink_tls_flags_fail_closed_when_incomplete() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(os_native::dev_backend::new_uuid_v4());
+    let args: Vec<String> = vec![
+        "--bundle".into(),
+        dir.display().to_string(),
+        "--state".into(),
+        dir.display().to_string(),
+        "--varlink-tls-listen".into(),
+        "127.0.0.1:0".into(),
+    ];
+    let err = rt.block_on(cmd_run(&args)).unwrap_err();
+    assert!(err.contains("--varlink-tls-cert"));
+
+    let args2: Vec<String> = vec![
+        "--bundle".into(),
+        dir.display().to_string(),
+        "--state".into(),
+        dir.display().to_string(),
+        "--varlink-iam-config".into(),
+        "/nonexistent/iam.json".into(),
+    ];
+    let err2 = rt.block_on(cmd_run(&args2)).unwrap_err();
+    assert!(err2.contains("--varlink-tls-listen"));
+
+    assert_eq!(resolve_tpm2_device_spec(Some("sim")), "sim");
+    assert_eq!(
+        resolve_tpm2_device_spec(Some("swtpm:127.0.0.1:2321")),
+        "swtpm:127.0.0.1:2321"
+    );
+}
+
+#[test]
+fn cli_varlink_call_subcommand_parses_and_rejects_incomplete_flags() {
+    assert!(usage().contains("os-native varlink-call"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let missing_addr: Vec<String> = vec!["io.systemd.Boot.GetStatus".into()];
+    let err1 = rt.block_on(cmd_varlink_call(&missing_addr)).unwrap_err();
+    assert!(err1.contains("--addr"));
+
+    let missing_jwt: Vec<String> = vec![
+        "--addr".into(),
+        "127.0.0.1:8443".into(),
+        "--ca-cert".into(),
+        "/nonexistent/ca.pem".into(),
+        "--org-id".into(),
+        "org:acme".into(),
+        "io.systemd.Boot.GetStatus".into(),
+    ];
+    let err2 = rt.block_on(cmd_varlink_call(&missing_jwt)).unwrap_err();
+    assert!(err2.contains("--bearer-jwt"));
+
+    let bad_method: Vec<String> = vec![
+        "--addr".into(),
+        "127.0.0.1:8443".into(),
+        "--ca-cert".into(),
+        "/nonexistent/ca.pem".into(),
+        "--bearer-jwt".into(),
+        "a.b.c".into(),
+        "--org-id".into(),
+        "org:acme".into(),
+        "NotQualified".into(),
+    ];
+    let err3 = rt.block_on(cmd_varlink_call(&bad_method)).unwrap_err();
+    assert!(err3.contains("INTERFACE.METHOD"));
 }

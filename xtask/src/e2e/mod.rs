@@ -1,5 +1,6 @@
 mod amutable;
 mod amutable_p5;
+mod amutable_p6;
 mod audio_e2ee;
 mod boot_storage;
 mod cloud_iam;
@@ -28,6 +29,7 @@ fn all_suites() -> Vec<suites::Suite> {
     let mut all = suites::ALL.to_vec();
     all.extend(amutable::suites());
     all.extend(amutable_p5::suites());
+    all.extend(amutable_p6::suites());
     all.extend(audio_e2ee::suites());
     all.extend(boot_storage::suites());
     all.extend(cloud_iam::suites());
@@ -321,10 +323,11 @@ mod tests {
     #[test]
     fn registered_suites_are_complete_and_uniquely_named() {
         let all = all_suites();
-        assert_eq!(all.len(), 33);
+        assert_eq!(all.len(), 34);
         let names: HashSet<&str> = all.iter().map(|s| s.name).collect();
         assert_eq!(names.len(), all.len(), "duplicate suite name registered");
         assert!(names.contains("phase4-amutable-immutable-and-homed"));
         assert!(names.contains("phase5-amutable-resilience-and-updates"));
+        assert!(names.contains("phase6-varlink-and-tpm2-boundary"));
     }
 }

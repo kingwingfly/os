@@ -12,6 +12,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 pub mod bless_boot;
+pub mod cryptenroll;
 pub mod desktop_actions;
 pub mod factory_reset;
 pub mod homectl;
@@ -25,6 +26,9 @@ pub mod sudo;
 pub mod sysext;
 pub mod systemd_creds;
 pub mod sysupdate;
+pub mod tpm_ctl_client;
+pub mod varlinkctl;
+pub mod varlinkd;
 
 const IOCTL_TCGETS: u32 = 0x5401;
 const IOCTL_TCSETS: u32 = 0x5402;

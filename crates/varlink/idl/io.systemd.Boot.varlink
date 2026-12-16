@@ -1,0 +1,89 @@
+# Boot attempt state, out-of-/var anti-rollback security floor, cryptographic
+# factory reset, and Stage 2 soft-reboot staging (/run/systemd/io.systemd.Boot).
+interface io.systemd.Boot
+
+# Lifecycle status of a tracked boot attempt.
+type BootAttemptStatus (good, bad, indeterminate, unblessed)
+
+# Explicit blessing actions permitted on the active boot attempt.
+type BootBlessAction (good, bad, indeterminate)
+
+# Per-entry boot-attempt counter tracked outside /var.
+type BootEntryCounter (
+  entry_id: string,
+  tries_left: int,
+  tries_done: int,
+  status: BootAttemptStatus
+)
+
+# Current host boot status and tracked BLS entry counters.
+type BootStatus (
+  active_attempt_id: int,
+  active_entry_id: string,
+  active_status: BootAttemptStatus,
+  soft_reboot_count: int,
+  factory_reset_pending: bool,
+  entries: []BootEntryCounter
+)
+
+# Out-of-/var anti-rollback and trust security floor state.
+type SecurityState (
+  version: int,
+  trust_epoch: int,
+  min_release_seq: int,
+  committed_trust_sha384: string,
+  revoked_key_ids: []string,
+  updated_at: int
+)
+
+# Result of checking whether a candidate entry is eligible for Stage 2 soft-reboot.
+type SoftRebootCheckResult (
+  eligible: bool,
+  candidate_entry: string,
+  kernel_digest_matches: bool,
+  initrd_digest_matches: bool,
+  reason: ?string
+)
+
+# Staged Stage 2 soft-reboot rootfs plan at /run/nextroot.
+type SoftRebootPlan (
+  candidate_entry: string,
+  staging_root: string,
+  release_seq: int,
+  ready: bool
+)
+
+# Query active boot attempt, per-entry counters, and soft-reboot count.
+method GetStatus() -> (status: BootStatus)
+
+# Bless the active boot attempt as good, bad, or indeterminate.
+method Bless(action: BootBlessAction, attempt_id: ?int) -> (status: BootStatus)
+
+# Query the effective out-of-/var anti-rollback security floor.
+method GetSecurityState() -> (security_state: SecurityState)
+
+# Verify dual-signed Trust (+ optional TrustRotation) and advance security state.
+method SyncSecurityState(trust_json: string, trust_rotation_json: ?string) -> (
+  security_state: SecurityState
+)
+
+# Execute cryptographic /var factory reset while preserving out-of-/var security floor.
+method FactoryReset(confirm: string, include_cloud: ?bool, volume: ?string) -> (
+  reset_completed: bool,
+  preserved_security_epoch: int
+)
+
+# Check whether a candidate entry satisfies kernel/initrd digest equality for soft-reboot.
+method SoftRebootCheck(entry: ?string) -> (result: SoftRebootCheckResult)
+
+# Stage a dual-verified next immutable rootfs at /run/nextroot for Stage 2 soft-reboot.
+method SoftRebootPrepare(entry: ?string, staging_root: ?string) -> (plan: SoftRebootPlan)
+
+# Boot control operation failed.
+error BootOperationFailed (message: string)
+
+# Requested operation violated the out-of-/var anti-rollback security floor.
+error SecurityFloorViolation (message: string)
+
+# Generic systemd control-plane error.
+error Error (code: string, message: string)
