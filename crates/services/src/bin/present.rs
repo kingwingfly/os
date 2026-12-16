@@ -455,13 +455,26 @@ fn scan_available_decks(home_dir: &str, cloud_user: Option<&str>) -> Vec<String>
     if !home_dir.is_empty() {
         collect_decks_in(home_dir, 2, &mut slides, &mut md);
     }
-    if let Some(user) = cloud_user.filter(|u| !u.is_empty() && !u.contains('/'))
-        && let Ok(sfs) = os_posix::statfs(std::path::Path::new("/mnt/cloud"))
-        && sfs.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC
-    {
-        collect_decks_in(&format!("/mnt/cloud/home/{user}"), 1, &mut slides, &mut md);
+    let mounts = live_mounted_cloudfs_mounts();
+    for m in &mounts {
+        if m.mountpoint == "/" {
+            continue;
+        }
+        if let Some(user) = cloud_user.filter(|u| !u.is_empty() && !u.contains('/')) {
+            collect_decks_in(
+                &format!("{}/home/{user}", m.mountpoint),
+                1,
+                &mut slides,
+                &mut md,
+            );
+        }
+        if m.mountpoint.starts_with("/mnt/sysroots/") {
+            collect_decks_in(&m.mountpoint, 1, &mut slides, &mut md);
+        }
     }
     slides.extend(md);
+    slides.sort();
+    slides.dedup();
     slides.truncate(24);
     slides
 }
@@ -633,37 +646,128 @@ struct PresentApp {
     closing: bool,
 }
 
-fn is_cloud_mounted() -> bool {
-    os_posix::statfs(Path::new("/mnt/cloud"))
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountedCloudFs {
+    mountpoint: String,
+    sysroot_id: String,
+    read_only: bool,
+}
+
+impl MountedCloudFs {
+    fn srv_present_dir(&self, room_name: &str) -> String {
+        if self.mountpoint == "/" {
+            format!("/srv/present/{room_name}")
+        } else {
+            format!("{}/srv/present/{room_name}", self.mountpoint)
+        }
+    }
+
+    fn srv_rel_path(&self, rel: &str) -> String {
+        if self.mountpoint == "/" {
+            format!("/srv/{rel}")
+        } else {
+            format!("{}/srv/{rel}", self.mountpoint)
+        }
+    }
+}
+
+fn is_cloudfs_path(path: &str) -> bool {
+    os_posix::statfs(Path::new(path))
         .is_ok_and(|s| s.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC)
 }
 
-/// Return the explicit `cloudfs` sysroot ID (`sr:<org>:<ns>:<slug>`) mounted on `/mnt/cloud`,
-/// if any, parsed from `/proc/mounts` (excluding the retired default sysroot).
-fn mounted_cloud_sysroot_id() -> Option<String> {
-    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
-    parse_mounted_cloud_sysroot(&mounts)
+fn is_cloud_mounted() -> bool {
+    is_cloudfs_path("/mnt/cloud")
 }
 
-fn parse_mounted_cloud_sysroot(mounts: &str) -> Option<String> {
-    let mut matched = None;
+/// Parse `/proc/mounts` for all explicit `cloudfs` (`fstype == "cloud"`) sysroot mounts
+/// (excluding the retired `sr:default:default:default` claim and `/mnt/public`), keeping the
+/// latest mount entry per mountpoint.
+fn parse_mounted_cloudfs_mounts(mounts: &str) -> Vec<MountedCloudFs> {
+    let mut by_mp: BTreeMap<String, MountedCloudFs> = BTreeMap::new();
     for line in mounts.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(source), Some(target), Some(fstype)) = (parts.next(), parts.next(), parts.next())
+        let (Some(source), Some(target), Some(fstype), opts) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        if target == "/mnt/cloud" && fstype == "cloud" {
-            let sr = source.strip_prefix("cloud:")?;
-            let sr = sr.split_once('@').map_or(sr, |(base, _)| base);
-            if sr.starts_with("sr:") && sr != abi::sysroot::DEFAULT_SYSROOT_ID {
-                matched = Some(sr.to_owned());
-            } else {
-                matched = None;
-            }
+        if fstype != "cloud" {
+            continue;
+        }
+        let eligible_target = target == "/mnt/cloud"
+            || target.starts_with("/mnt/sysroots/")
+            || target == "/";
+        if !eligible_target {
+            continue;
+        }
+        let Some(sr) = source.strip_prefix("cloud:") else {
+            continue;
+        };
+        let sr = sr.split_once('@').map_or(sr, |(base, _)| base);
+        if sr.starts_with("sr:") && sr != abi::sysroot::DEFAULT_SYSROOT_ID {
+            let read_only = opts.is_some_and(|o| o.split(',').any(|flag| flag == "ro"));
+            by_mp.insert(
+                target.to_owned(),
+                MountedCloudFs {
+                    mountpoint: target.to_owned(),
+                    sysroot_id: sr.to_owned(),
+                    read_only,
+                },
+            );
+        } else {
+            by_mp.remove(target);
         }
     }
-    matched
+    let mut out: Vec<MountedCloudFs> = by_mp.into_values().collect();
+    // Prioritize `/mnt/cloud`, then `/mnt/sysroots/...`, then `/` (CloudFS root boot).
+    out.sort_by(|a, b| {
+        let rank = |mp: &str| {
+            if mp == "/mnt/cloud" {
+                0u8
+            } else if mp.starts_with("/mnt/sysroots/") {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        rank(&a.mountpoint)
+            .cmp(&rank(&b.mountpoint))
+            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
+    });
+    out
+}
+
+fn live_mounted_cloudfs_mounts() -> Vec<MountedCloudFs> {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    parse_mounted_cloudfs_mounts(&mounts)
+        .into_iter()
+        .filter(|m| is_cloudfs_path(&m.mountpoint))
+        .collect()
+}
+
+fn select_writable_cloudfs_mount(mounts: &[MountedCloudFs]) -> Result<&MountedCloudFs, String> {
+    if let Some(rw) = mounts.iter().find(|m| !m.read_only) {
+        return Ok(rw);
+    }
+    if !mounts.is_empty() {
+        return Err(
+            "Mounted CloudFS (cloudfs) claim is read-only. Re-attach a writable 'cloudfs' claim in Settings → Cloud Storage & Sysroots to host a presentation."
+                .into(),
+        );
+    }
+    Err(
+        "No writable CloudFS (cloudfs) claim is mounted. Sign in with 'Cloud filesystem' enabled, then create and Attach a 'cloudfs' claim in Settings → Cloud Storage & Sysroots (or run 'sudo sysrootctl attach <org> <ns> <slug>')."
+            .into(),
+    )
+}
+
+#[cfg(test)]
+fn parse_mounted_cloud_sysroot(mounts: &str) -> Option<String> {
+    let parsed = parse_mounted_cloudfs_mounts(mounts);
+    parsed.first().map(|m| m.sysroot_id.clone())
 }
 
 fn set_posix_acl(path: &str, entries: &AclEntries) -> Result<(), String> {
@@ -726,43 +830,68 @@ fn build_acl_entries(is_dir: bool, access: &str, writer_uids: &[u32]) -> AclEntr
 }
 
 fn apply_staged_permissions(room_name: &str, access: &str, writers: &[WriterInfo]) {
-    if !is_cloud_mounted() || !valid_channel_name(room_name) {
-        return;
-    }
-    let dir = format!("/mnt/cloud/srv/present/{room_name}");
-    if !Path::new(&dir).is_dir() {
+    if !valid_channel_name(room_name) {
         return;
     }
     let writer_uids: Vec<u32> = writers.iter().map(|w| w.uid).collect();
     let dir_acl = build_acl_entries(true, access, &writer_uids);
-    let _ = set_posix_acl(&dir, &dir_acl);
     let file_acl = build_acl_entries(false, access, &writer_uids);
-    for fname in ["deck.pdf", "deck.slides.md"] {
-        let fpath = format!("{dir}/{fname}");
-        if Path::new(&fpath).is_file() {
-            let _ = set_posix_acl(&fpath, &file_acl);
+    for mount in live_mounted_cloudfs_mounts()
+        .into_iter()
+        .filter(|m| !m.read_only)
+    {
+        let dir = mount.srv_present_dir(room_name);
+        if !Path::new(&dir).is_dir() {
+            continue;
+        }
+        let _ = set_posix_acl(&dir, &dir_acl);
+        for fname in ["deck.pdf", "deck.slides.md"] {
+            let fpath = format!("{dir}/{fname}");
+            if Path::new(&fpath).is_file() {
+                let _ = set_posix_acl(&fpath, &file_acl);
+            }
         }
     }
 }
 
 fn cleanup_staged_deck(room_name: &str) {
-    if !is_cloud_mounted() || !valid_channel_name(room_name) {
+    if !valid_channel_name(room_name) {
         return;
     }
-    let dir = format!("/mnt/cloud/srv/present/{room_name}");
-    let _ = std::fs::remove_file(format!("{dir}/deck.pdf"));
-    let _ = std::fs::remove_file(format!("{dir}/deck.slides.md"));
-    let _ = std::fs::remove_dir(&dir);
+    for mount in live_mounted_cloudfs_mounts()
+        .into_iter()
+        .filter(|m| !m.read_only)
+    {
+        let dir = mount.srv_present_dir(room_name);
+        if !Path::new(&dir).is_dir() {
+            continue;
+        }
+        let _ = std::fs::remove_file(format!("{dir}/deck.pdf"));
+        let _ = std::fs::remove_file(format!("{dir}/deck.slides.md"));
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
-fn stage_deck_in_cloudfs(room_name: &str, deck: &LoadedDeck) -> Result<String, String> {
-    if !is_cloud_mounted() {
-        return Err(
-            "Cloud filesystem (/mnt/cloud) is not mounted; sign in with Cloud filesystem enabled."
-                .into(),
-        );
+fn stage_deck_in_cloudfs(room_name: &str, deck: &LoadedDeck) -> Result<(String, String), String> {
+    let mounts = live_mounted_cloudfs_mounts();
+    let target = select_writable_cloudfs_mount(&mounts)?;
+    let srv_root = if target.mountpoint == "/" {
+        "/srv".to_owned()
+    } else {
+        format!("{}/srv", target.mountpoint)
+    };
+    let present_root = format!("{srv_root}/present");
+    if let Err(e) = std::fs::create_dir(&srv_root)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(format!("failed to create {srv_root}: {e}"));
     }
-    let dir = format!("/mnt/cloud/srv/present/{room_name}");
+    if let Err(e) = std::fs::create_dir(&present_root)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(format!("failed to create {present_root}: {e}"));
+    }
+    let dir = target.srv_present_dir(room_name);
     if let Err(e) = std::fs::create_dir(&dir)
         && e.kind() != io::ErrorKind::AlreadyExists
     {
@@ -779,7 +908,10 @@ fn stage_deck_in_cloudfs(room_name: &str, deck: &LoadedDeck) -> Result<String, S
     let dest = format!("{dir}/{fname}");
     std::fs::write(&dest, payload).map_err(|e| format!("failed to stage deck to {dest}: {e}"))?;
     let _ = set_posix_acl(&dest, &build_acl_entries(false, "private", &[]));
-    Ok(format!("/srv/present/{room_name}/{fname}"))
+    Ok((
+        format!("/srv/present/{room_name}/{fname}"),
+        target.sysroot_id.clone(),
+    ))
 }
 
 fn resolve_staged_deck_path_with(srv_path: &str, cloud_mounted: bool) -> Option<String> {
@@ -794,13 +926,33 @@ fn resolve_staged_deck_path_with(srv_path: &str, cloud_mounted: bool) -> Option<
     }
 }
 
-fn resolve_staged_deck_path(srv_path: &str) -> Option<String> {
-    let cloud_mounted = is_cloud_mounted();
-    let primary = resolve_staged_deck_path_with(srv_path, cloud_mounted)?;
-    if cloud_mounted && !Path::new(&primary).exists() {
-        return resolve_staged_deck_path_with(srv_path, false);
+fn resolve_staged_deck_path(srv_path: &str, deck_sysroot: Option<&str>) -> Option<String> {
+    let rel = srv_path.strip_prefix("/srv/")?;
+    if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
+        return None;
     }
-    Some(primary)
+    let mounts = live_mounted_cloudfs_mounts();
+    if let Some(sr) = deck_sysroot {
+        for m in mounts.iter().filter(|m| m.sysroot_id == sr) {
+            let candidate = m.srv_rel_path(rel);
+            if Path::new(&candidate).exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    for m in &mounts {
+        let candidate = m.srv_rel_path(rel);
+        if Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    if is_cloud_mounted() {
+        let primary = resolve_staged_deck_path_with(srv_path, true)?;
+        if Path::new(&primary).exists() {
+            return Some(primary);
+        }
+    }
+    resolve_staged_deck_path_with(srv_path, false)
 }
 
 impl PresentApp {
@@ -1245,9 +1397,10 @@ impl PresentApp {
             return Err("Sign in to open a channel; guests may only join public channels".into());
         }
 
-        // Stage the deck ONCE in the Cloud filesystem (`/mnt/cloud/srv/present/<room>/deck.*`).
-        // The WebSocket channel carries only a lightweight file reference & slide-turn sync state.
-        let srv_deck = stage_deck_in_cloudfs(&room_name, &deck)?;
+        // Stage the deck ONCE in a mounted writable `cloudfs` claim (`/mnt/cloud` or
+        // `/mnt/sysroots/<org>/<ns>/<slug>`). The WebSocket channel carries only a lightweight
+        // file reference (`deck`, `deck_sysroot`) & slide-turn sync state.
+        let (srv_deck, deck_sysroot) = stage_deck_in_cloudfs(&room_name, &deck)?;
         let mut meta = match &deck {
             LoadedDeck::Pdf { path, title, bytes } => json!({
                 "title": title,
@@ -1271,10 +1424,8 @@ impl PresentApp {
                 "size": content.len(),
             }),
         };
-        if let Some(sr_id) = mounted_cloud_sysroot_id()
-            && let Some(obj) = meta.as_object_mut()
-        {
-            obj.insert("deck_sysroot".into(), json!(sr_id));
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("deck_sysroot".into(), json!(deck_sysroot));
         }
 
         let body = json!({
@@ -1369,13 +1520,17 @@ impl PresentApp {
             .and_then(|m| m.get("deck"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let deck_sysroot = meta
+            .and_then(|m| m.get("deck_sysroot"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
 
         let mut pdf_vfs_path: Option<String> = None;
         let slides = if format_str == "pdf" {
             if let Some(LoadedDeck::Pdf { path: local_p, .. }) = preloaded {
                 pdf_vfs_path = Some(local_p);
             } else if let Some(ref srv) = staged_srv_path {
-                let vfs_path = resolve_staged_deck_path(srv)
+                let vfs_path = resolve_staged_deck_path(srv, deck_sysroot.as_deref())
                     .ok_or_else(|| format!("invalid deck path '{srv}'"))?;
                 pdf_vfs_path = Some(vfs_path);
             } else {
@@ -1385,7 +1540,7 @@ impl PresentApp {
         } else if let Some(LoadedDeck::Markdown { slides, .. }) = preloaded {
             slides
         } else if let Some(ref srv) = staged_srv_path {
-            let vfs_path = resolve_staged_deck_path(srv)
+            let vfs_path = resolve_staged_deck_path(srv, deck_sysroot.as_deref())
                 .ok_or_else(|| format!("invalid deck path '{srv}'"))?;
             let content = std::fs::read_to_string(&vfs_path)
                 .map_err(|e| format!("failed to read presentation deck ({vfs_path}): {e}"))?;
@@ -2574,5 +2729,42 @@ cloud:public-srv /mnt/public cloud ro 0 0
                 .as_deref(),
             Some("sr:acme:default:decks")
         );
+
+        // Phase 2 (#133): explicit `cloudfs` claims mounted under `/mnt/sysroots/...` are
+        // discovered automatically, prioritizing writable `/mnt/cloud` over `/mnt/sysroots/...`.
+        let sysroot_mounts = parse_mounted_cloudfs_mounts(
+            "\
+cowfs:root / cowfs ro 0 0
+cloud:sr:personal-0:default:decks@1 /mnt/sysroots/personal-0/default/decks cloud rw,nosuid,nodev 0 0
+cloud:public-srv /mnt/public cloud ro 0 0
+",
+        );
+        assert_eq!(sysroot_mounts.len(), 1);
+        let chosen = select_writable_cloudfs_mount(&sysroot_mounts).expect("select sysroot mount");
+        assert_eq!(chosen.mountpoint, "/mnt/sysroots/personal-0/default/decks");
+        assert_eq!(chosen.sysroot_id, "sr:personal-0:default:decks");
+        assert_eq!(
+            chosen.srv_present_dir("q4"),
+            "/mnt/sysroots/personal-0/default/decks/srv/present/q4"
+        );
+
+        // Read-only cloudfs mount produces an explicit read-only error.
+        let ro_mounts = parse_mounted_cloudfs_mounts(
+            "cloud:sr:personal-0:default:decks /mnt/sysroots/personal-0/default/decks cloud ro 0 0\n",
+        );
+        let ro_err = select_writable_cloudfs_mount(&ro_mounts).unwrap_err();
+        assert!(ro_err.contains("read-only"), "unexpected ro err: {ro_err}");
+
+        // No cloudfs mount tells the user to attach a cloudfs claim in Settings.
+        let empty_err = select_writable_cloudfs_mount(&[]).unwrap_err();
+        assert!(empty_err.contains("cloudfs"), "unexpected empty err: {empty_err}");
+        assert!(empty_err.contains("Settings"), "unexpected empty err: {empty_err}");
+
+        // Booted directly into a CloudFS root (`/`) stages under `/srv/present/<room>`.
+        let root_mounts = parse_mounted_cloudfs_mounts(
+            "cloud:sr:personal-0:default:os@1 / cloud rw,nosuid,nodev 0 0\n",
+        );
+        let root_chosen = select_writable_cloudfs_mount(&root_mounts).expect("select root cloudfs");
+        assert_eq!(root_chosen.srv_present_dir("demo"), "/srv/present/demo");
     }
 }

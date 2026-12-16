@@ -4188,7 +4188,7 @@
         } else if (sr.backing === 'cloudfs' && !activeScope.cloud_fs) {
           const warnChip = el('span', 'chip chip-warn', 'Cloud FS scope off');
           warnChip.tabIndex = 0;
-          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Cloud filesystem (/mnt/cloud)" checked to attach or bootstrap cloudfs claims.');
+          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Cloud filesystem (cloudfs)" checked to attach or bootstrap cloudfs claims.');
           metaChips.append(warnChip);
         } else if (isSysrootForcedRo(sr, activeScope)) {
           const roChip = el('span', 'chip chip-warn', 'Session read-only');

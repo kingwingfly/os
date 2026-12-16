@@ -2770,7 +2770,7 @@ fn format_cloud_attach_ioctl_error(
                     return "Cloud session does not include the 'Volumes' scope. Sign out of Cloud and sign back in with 'Volumes' checked.".into();
                 }
                 if matches!(req.backing, SysrootBacking::Cloudfs) && !sc.cloud_fs {
-                    return "Cloud session does not include the 'Cloud filesystem' scope. Sign out of Cloud and sign back in with 'Cloud filesystem (/mnt/cloud)' checked.".into();
+                    return "Cloud session does not include the 'Cloud filesystem' scope. Sign out of Cloud and sign back in with 'Cloud filesystem (cloudfs)' checked.".into();
                 }
                 let vol_forced_ro = matches!(req.backing, SysrootBacking::Cowfs)
                     && (sc.volumes_ro
