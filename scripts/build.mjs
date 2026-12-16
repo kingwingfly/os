@@ -312,36 +312,42 @@ const transformedDigests = {};
 for (const asset of systemAssets) {
   transformedDigests[asset] = createHash('sha384').update(await readFile(join(out, asset + '.rv1'))).digest('hex');
 }
+const tooltipCss = await readFile('web/gui/tooltip.css', 'utf8');
+const tooltipJs = await readFile('web/gui/tooltip.js', 'utf8');
 const docAsset = '/usr/share/gui/samples/doc-view.json';
 await mkdir(dirname(join(out, docAsset)), { recursive: true });
-await writeFile(join(out, docAsset), JSON.stringify({ html: '', css: await readFile('web/gui/samples/doc-view.css', 'utf8'), js: await readFile('web/gui/samples/doc-view.js', 'utf8') }));
+await writeFile(join(out, docAsset), JSON.stringify({
+  html: '',
+  css: tooltipCss + '\n' + (await readFile('web/gui/samples/doc-view.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/samples/doc-view.js', 'utf8')),
+}));
 const terminalAsset = '/usr/share/gui/terminal/terminal.json';
 await mkdir(dirname(join(out, terminalAsset)), { recursive: true });
 await writeFile(join(out, terminalAsset), JSON.stringify({
   html: await readFile('web/gui/terminal/index.html', 'utf8'),
-  css: await readFile('web/gui/terminal/terminal.css', 'utf8'),
-  js: await readFile('web/gui/terminal/terminal.js', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/terminal/terminal.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/terminal/terminal.js', 'utf8')),
 }));
 const filesAsset = '/usr/share/gui/files/files.json';
 await mkdir(dirname(join(out, filesAsset)), { recursive: true });
 await writeFile(join(out, filesAsset), JSON.stringify({
   html: await readFile('web/gui/files/index.html', 'utf8'),
-  css: await readFile('web/gui/files/files.css', 'utf8'),
-  js: await readFile('web/gui/files/files.js', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/files/files.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/files/files.js', 'utf8')),
 }));
 const mountsAsset = '/usr/share/gui/mounts/mounts.json';
 await mkdir(dirname(join(out, mountsAsset)), { recursive: true });
 await writeFile(join(out, mountsAsset), JSON.stringify({
   html: await readFile('web/gui/mounts/index.html', 'utf8'),
-  css: await readFile('web/gui/mounts/mounts.css', 'utf8'),
-  js: await readFile('web/gui/mounts/mounts.js', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/mounts/mounts.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/mounts/mounts.js', 'utf8')),
 }));
 const settingsAsset = '/usr/share/gui/settings/settings.json';
 await mkdir(dirname(join(out, settingsAsset)), { recursive: true });
 await writeFile(join(out, settingsAsset), JSON.stringify({
   html: await readFile('web/gui/settings/index.html', 'utf8'),
-  css: await readFile('web/gui/settings/settings.css', 'utf8'),
-  js: await readFile('web/gui/settings/settings.js', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/settings/settings.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/settings/settings.js', 'utf8')),
 }));
 const editorAsset = '/usr/share/gui/editor/editor.json';
 const editorJsBuild = await build({
@@ -355,22 +361,22 @@ const editorJsBuild = await build({
 await mkdir(dirname(join(out, editorAsset)), { recursive: true });
 await writeFile(join(out, editorAsset), JSON.stringify({
   html: await readFile('web/gui/editor/index.html', 'utf8'),
-  css: await readFile('web/gui/editor/editor.css', 'utf8'),
-  js: editorJsBuild.outputFiles[0].text,
+  css: tooltipCss + '\n' + (await readFile('web/gui/editor/editor.css', 'utf8')),
+  js: tooltipJs + '\n' + editorJsBuild.outputFiles[0].text,
 }));
 const previewAsset = '/usr/share/gui/preview/preview.json';
 await mkdir(dirname(join(out, previewAsset)), { recursive: true });
 await writeFile(join(out, previewAsset), JSON.stringify({
   html: await readFile('web/gui/preview/index.html', 'utf8'),
-  css: await readFile('web/gui/preview/preview.css', 'utf8'),
-  js: await readFile('web/gui/preview/preview.js', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/preview/preview.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/preview/preview.js', 'utf8')),
 }));
 const presentAsset = '/usr/share/gui/present/present.json';
 await mkdir(dirname(join(out, presentAsset)), { recursive: true });
 await writeFile(join(out, presentAsset), JSON.stringify({
   html: await readFile('web/gui/present/index.html', 'utf8'),
-  css: await readFile('web/gui/present/present.css', 'utf8'),
-  js: await readFile('web/gui/present/present.js', 'utf8'),
+  css: tooltipCss + '\n' + (await readFile('web/gui/present/present.css', 'utf8')),
+  js: tooltipJs + '\n' + (await readFile('web/gui/present/present.js', 'utf8')),
 }));
 const osConfigAsset = '/usr/share/os/config.json';
 await mkdir(dirname(join(out, osConfigAsset)), { recursive: true });
@@ -470,8 +476,13 @@ for (const name of ['console-window.js', 'greeter.js', 'shell-session.js']) {
   if (pinned === src) throw new Error(`Expected ${name} to reference ./pkg/frontend.js`);
   await writeFile(bundlePath, pinned);
 }
+await mkdir(join(out, 'gui'), { recursive: true });
+await copy('web/gui/tooltip.css', join(out, 'gui/tooltip.css'));
+await copy('web/gui/tooltip.js', join(out, 'gui/tooltip.js'));
 for (const name of ['style.css', '_headers']) await copy('web/' + name, join(out, name));
 const assetVersions = {
+  './gui/tooltip.css': await fileVersion('gui/tooltip.css'),
+  './gui/tooltip.js': await fileVersion('gui/tooltip.js'),
   './style.css': await fileVersion('style.css'),
   './bridge.js': await fileVersion('bridge.js'),
   './pkg/frontend.js': frontendJsV,

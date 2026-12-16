@@ -215,7 +215,7 @@ function requestSave(opts = {}) {
   if (!state.view || state.saving || (state.readOnly && !opts.saveAsCopy) || state.loadError) return;
   const content = state.view.state.doc.toString();
   if (utf8.encode(content).byteLength > 2_000_000) {
-    statusEl.textContent = 'The editor can save up to 2 MB of text. Download your draft first.';
+    statusEl.textContent = 'File exceeds 2 MB save limit — download your draft instead.';
     return;
   }
   state.saving = true;
@@ -319,7 +319,7 @@ function handleMessage(msg) {
       state.submittedText = null;
       state.dirty = editedWhileSaving;
       statusEl.textContent = editedWhileSaving
-        ? 'Submitted content saved; newer edits remain unsaved.'
+        ? 'Saved earlier changes; newer edits unsaved.'
         : (msg.status || 'Saved');
       if (editedWhileSaving) {
         send({ t: 'dirty', dirty: true });

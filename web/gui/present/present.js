@@ -152,7 +152,7 @@
         const chip = el('button', 'deck-chip');
         chip.type = 'button';
         chip.dataset.deckPath = p;
-        chip.title = p;
+        chip.setAttribute('data-tooltip', p);
         if (currentVal && currentVal === p) chip.classList.add('selected');
         const kind = deckKindLabel(p);
         chip.append(

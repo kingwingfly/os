@@ -1027,7 +1027,7 @@ export function installDesktopCompatBridge({
             status: 'state',
             local,
             cloud,
-            notice: 'Cloud credentials active; local OS account unchanged.',
+            notice: 'Signed in to Cloud.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1054,7 +1054,7 @@ export function installDesktopCompatBridge({
             status: 'state',
             local,
             cloud,
-            notice: 'Cloud account created and signed in; recovery key verified locally.',
+            notice: 'Cloud account created and recovery key verified.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1092,7 +1092,7 @@ export function installDesktopCompatBridge({
             status: 'state',
             local,
             cloud,
-            notice: 'Signed out of Cloud; local processes unaffected.',
+            notice: 'Signed out of Cloud.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1337,7 +1337,7 @@ export function installDesktopCompatBridge({
           }
           await sendOutcome({
             status: 'action_done',
-            notice: result?.notice ?? 'Published dual-signed catalog DDI.',
+            notice: result?.notice ?? 'Published signed catalog item.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1361,7 +1361,7 @@ export function installDesktopCompatBridge({
           }
           await sendOutcome({
             status: 'action_done',
-            notice: result?.notice ?? 'DEK access request approved.',
+            notice: result?.notice ?? 'Volume key access approved.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1385,7 +1385,7 @@ export function installDesktopCompatBridge({
           }
           await sendOutcome({
             status: 'action_done',
-            notice: result?.notice ?? 'Volume DEK rotated to approved holders.',
+            notice: result?.notice ?? 'Volume encryption key rotated.',
           });
         } catch (err) {
           await sendOutcome({

@@ -337,8 +337,18 @@ fn run<const PIXEL: bool>() -> Result<()> {
     } else {
         let bytes = serde_json::to_vec(&DocumentBundle {
             html: String::new(),
-            css: include_str!("../../../web/gui/samples/doc-view.css").into(),
-            js: include_str!("../../../web/gui/samples/doc-view.js").into(),
+            css: concat!(
+                include_str!("../../../web/gui/tooltip.css"),
+                "\n",
+                include_str!("../../../web/gui/samples/doc-view.css"),
+            )
+            .into(),
+            js: concat!(
+                include_str!("../../../web/gui/tooltip.js"),
+                "\n",
+                include_str!("../../../web/gui/samples/doc-view.js"),
+            )
+            .into(),
         })
         .unwrap();
         let digest = if args

@@ -6,18 +6,18 @@
     </div>
   </div>
   <div id="editor-draft-banner" class="editor-banner" role="region" aria-label="Recovery draft" hidden>
-    <span>An unsaved recovery draft was found for this file.</span>
+    <span>Unsaved recovery draft available.</span>
     <div class="editor-banner-actions">
-      <button id="editor-restore-draft" type="button" class="primary">Restore draft</button>
-      <button id="editor-discard-draft" type="button">Discard draft</button>
+      <button id="editor-restore-draft" type="button" class="primary" data-tooltip="Restore the saved recovery draft" data-tooltip-pos="bottom">Restore draft</button>
+      <button id="editor-discard-draft" type="button" data-tooltip="Delete the recovery draft" data-tooltip-pos="bottom" data-tooltip-align="end">Discard draft</button>
     </div>
   </div>
   <div id="editor-conflict-bar" class="editor-banner conflict" role="region" aria-label="Save conflict" hidden>
     <span id="editor-conflict-label">Conflict detected while saving.</span>
     <div class="editor-banner-actions">
-      <button id="editor-reload" type="button">Reload from disk</button>
-      <button id="editor-save-copy" type="button">Save as copy</button>
-      <button id="editor-overwrite" type="button">Overwrite anyway</button>
+      <button id="editor-reload" type="button" data-tooltip="Reload the latest contents from disk" data-tooltip-pos="bottom">Reload from disk</button>
+      <button id="editor-save-copy" type="button" data-tooltip="Save your changes to a new copy" data-tooltip-pos="bottom">Save as copy</button>
+      <button id="editor-overwrite" type="button" data-tooltip="Overwrite the file on disk" data-tooltip-pos="bottom" data-tooltip-align="end">Overwrite anyway</button>
     </div>
   </div>
   <div id="editor-body">
@@ -29,9 +29,9 @@
   <div class="editor-footer">
     <span id="editor-status" role="status">Loading...</span>
     <div class="editor-footer-actions">
-      <button id="editor-discard" type="button" hidden>Discard changes</button>
-      <button id="editor-download" type="button">Download draft</button>
-      <button id="editor-save" type="button" class="primary" title="Save (Ctrl+S / Cmd+S)" disabled>Save</button>
+      <button id="editor-discard" type="button" data-tooltip="Close without saving" data-tooltip-pos="top" hidden>Discard changes</button>
+      <button id="editor-download" type="button" data-tooltip="Download current text" data-tooltip-pos="top">Download draft</button>
+      <button id="editor-save" type="button" class="primary" data-tooltip="Save (Ctrl/Cmd+S)" data-tooltip-pos="top" data-tooltip-align="end" disabled>Save</button>
     </div>
   </div>
 </div>

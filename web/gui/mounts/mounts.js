@@ -445,21 +445,24 @@
     if (text) send({ t: 'copy_text', text });
   }
 
-  function makeButton(label, onClick, className, title) {
+  function makeButton(label, onClick, className, tooltip) {
     const el = document.createElement('button');
     el.type = 'button';
     el.textContent = label;
     if (className) el.className = className;
-    if (title) el.title = title;
+    if (tooltip) el.setAttribute('data-tooltip', tooltip);
     el.addEventListener('click', onClick);
     return el;
   }
 
-  function makePill(label, className, title) {
+  function makePill(label, className, tooltip) {
     const el = document.createElement('span');
     el.className = className ? `pill ${className}` : 'pill';
     el.textContent = label;
-    if (title) el.title = title;
+    if (tooltip) {
+      el.setAttribute('data-tooltip', tooltip);
+      el.tabIndex = 0;
+    }
     return el;
   }
 
@@ -573,26 +576,28 @@
     const t = String(fstype || '').toLowerCase();
     if (t === 'cowfs' || t === 'os-cowfs') {
       return {
-        label: 'os-cowfs · ZK RWO/ROX',
-        cls: 'pill-rw',
+        label: 'Encrypted',
+        cls: 'pill-encrypted',
         gen: 0,
-        title: 'Client-side zero-knowledge encrypted os-cowfs volume (RWO/ROX)',
+        tooltip: 'os-cowfs · ZK RWO/ROX — Client-side zero-knowledge encrypted volume',
       };
     }
     if (t === 'cloudfs' || t === 'cloud') {
+      const gen = extractClaimGeneration(m);
+      const genText = gen > 0 ? ` · gen #${gen}` : '';
       return {
-        label: 'cloudfs · Non-ZK RWX',
+        label: 'CloudFS RWX',
         cls: 'pill-warn',
-        gen: extractClaimGeneration(m),
-        title: 'Non-ZK server-mediated concurrent RWX Filestore / NFS claim',
+        gen,
+        tooltip: `cloudfs · Non-ZK RWX${genText} — Server-mediated concurrent Filestore / NFS claim`,
       };
     }
     if (t === 'sharefs' || t === 'shared' || t === 'osfs') {
       return {
-        label: 'ShareFs (osfs:) · P2P E2EE RWX',
+        label: 'ShareFs · E2EE',
         cls: 'pill-accent',
         gen: 0,
-        title: 'Live-host peer-to-peer E2EE RWX ShareFs mount',
+        tooltip: 'ShareFs (osfs:) · P2P E2EE RWX — Live-host peer-to-peer encrypted folder mount',
       };
     }
     return null;
@@ -653,10 +658,7 @@
       pills.className = 'mount-pills';
       const storageClass = classifyStorageClass(m.fstype, m);
       if (storageClass) {
-        pills.append(makePill(storageClass.label, storageClass.cls, storageClass.title));
-        if (storageClass.gen > 0) {
-          pills.append(makePill(`gen #${storageClass.gen}`, 'pill-mono', `Monotonic cloudfs claim generation #${storageClass.gen}`));
-        }
+        pills.append(makePill(storageClass.label, storageClass.cls, storageClass.tooltip));
       }
       pills.append(makePill(m.read_only ? 'RO' : 'RW', m.read_only ? 'pill-ro' : 'pill-rw'));
       if (m.allow_other) pills.append(makePill('allow_other', 'pill-accent'));
@@ -754,16 +756,13 @@
       srcCell.append(document.createTextNode(m.kind_label || m.fstype));
       const rowClass = classifyStorageClass(m.fstype, m);
       if (rowClass) {
-        srcCell.append(document.createTextNode(' '), makePill(rowClass.label, rowClass.cls, rowClass.title));
-        if (rowClass.gen > 0) {
-          srcCell.append(document.createTextNode(' '), makePill(`gen #${rowClass.gen}`, 'pill-mono', `Monotonic cloudfs claim generation #${rowClass.gen}`));
-        }
+        srcCell.append(document.createTextNode(' '), makePill(rowClass.label, rowClass.cls, rowClass.tooltip));
       }
       row.insertCell().textContent = (m.options || []).join(',');
       row.insertCell().textContent = m.mode_str || '—';
       const busyCell = row.insertCell();
       busyCell.textContent = m.busy_summary || '';
-      if (m.busy_summary) busyCell.title = m.busy_summary;
+      if (m.busy_summary) busyCell.setAttribute('data-tooltip', m.busy_summary);
     }
 
     const fsList = query('[data-filesystems]');
@@ -773,15 +772,18 @@
       li.className = 'fs-item';
       const meta = document.createElement('div');
       meta.className = 'fs-meta';
+      const fsHead = document.createElement('div');
+      fsHead.className = 'fs-head';
       const strong = document.createElement('strong');
       strong.textContent = f.label || f.fstype;
-      const sub = document.createElement('small');
+      fsHead.append(strong);
       const fsClass = classifyStorageClass(f.fstype, f);
-      const classNote = fsClass
-        ? ` · ${fsClass.label}${fsClass.gen > 0 ? ` · gen #${fsClass.gen}` : ''}`
-        : '';
-      sub.textContent = `${f.fstype}${classNote} · ${f.bfree} of ${f.blocks} blocks free`;
-      meta.append(strong, sub);
+      if (fsClass) {
+        fsHead.append(makePill(fsClass.label, fsClass.cls, fsClass.tooltip));
+      }
+      const sub = document.createElement('small');
+      sub.textContent = `${f.fstype} · ${f.bfree} of ${f.blocks} blocks free`;
+      meta.append(fsHead, sub);
 
       const barWrap = document.createElement('div');
       barWrap.className = 'fs-bar-wrap';

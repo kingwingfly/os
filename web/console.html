@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><meta name="color-scheme" content="light dark"><title>Attached terminal · OS</title><link rel="icon" href="data:,"><script>(function(){try{var t=localStorage.getItem('os-theme');if(t==='dark'||t==='light'){document.documentElement.dataset.theme=t;return;}}catch(e){}try{if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches){document.documentElement.dataset.theme='dark';}}catch(e){}})();</script><link rel="stylesheet" href="./style.css"><style>
+<html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><meta name="color-scheme" content="light dark"><title>Attached terminal · OS</title><link rel="icon" href="data:,"><script>(function(){try{var t=localStorage.getItem('os-theme');if(t==='dark'||t==='light'){document.documentElement.dataset.theme=t;return;}}catch(e){}try{if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches){document.documentElement.dataset.theme='dark';}}catch(e){}})();</script><link rel="stylesheet" href="./gui/tooltip.css"><link rel="stylesheet" href="./style.css"><script defer src="./gui/tooltip.js"></script><style>
 :root,:root[data-theme="light"]{
   --sc-bg:#eef3f9;--sc-panel:#ffffff;--sc-surface:#f4f7fb;--sc-border:#cbd5e1;--sc-border-strong:#94a3b8;
   --sc-text:#0f172a;--sc-muted:#475569;--sc-btn-bg:#f1f5f9;--sc-btn-hover:#e2e8f0;--sc-btn-text:#0f172a;
@@ -41,6 +41,9 @@
 .standalone-badge.ro{background:var(--sc-fork-bg);border-color:var(--sc-fork-border);color:var(--sc-fork-text);font-size:11px;font-weight:600}
 .standalone-banner{padding:8px 12px;border:1px solid var(--sc-fork-border);border-radius:6px;background:var(--sc-fork-bg);color:var(--sc-fork-text);font-size:13px}
 .standalone-recovery{padding:14px;border:1px solid var(--sc-rec-border);border-radius:8px;background:var(--sc-rec-bg);color:var(--sc-rec-text);display:flex;flex-direction:column;gap:10px}
+.standalone-recovery-details{margin-top:6px;font-size:12px;line-height:1.45}
+.standalone-recovery-details summary{cursor:pointer;font-weight:600;user-select:none}
+.standalone-recovery-details > div{margin-top:4px;opacity:0.9}
 .standalone-actions{display:flex;flex-wrap:wrap;gap:8px}
 button.standalone-btn{padding:6px 12px;border-radius:6px;border:1px solid var(--sc-border);background:var(--sc-btn-bg);color:var(--sc-btn-text);cursor:pointer;font:inherit;font-size:13px;font-weight:550;transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease}
 button.standalone-btn:hover:not(:disabled){background:var(--sc-btn-hover);border-color:var(--sc-border-strong);color:var(--sc-text)}

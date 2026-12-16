@@ -1,6 +1,7 @@
 import { verifyRelease } from './release.js';
 import init from './pkg/frontend.js';
 import './session-viewport.js';
+import './gui/tooltip.js';
 import { kernelCall, kernelPort } from './kernel/protocol.js';
 import { enterSession, sessionTarget } from './session-targets.js';
 import {
@@ -105,7 +106,9 @@ async function greeterCall(op, args, scope) {
         await showOneTimeSecretDialog({
           kind: 'root-recovery-key',
           title: 'Save Your One-Time Root Recovery Key',
-          subtitle: 'Your root account is now bootstrapped with CNSA 2.0 keys. Store this 256-bit recovery key offline before continuing — it will NOT be shown again and is required if you lose your root passphrase.',
+          subtitle: 'Root account ready. Save this one-time recovery key offline — it will not be shown again.',
+          badgeLabel: 'PQC',
+          badgeTooltip: '256-bit CNSA 2.0 recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
           secretText: recovery_key_display,
           filename: 'os-root-recovery-key.txt',
           username: 'root',
@@ -150,7 +153,9 @@ async function greeterCall(op, args, scope) {
         await showOneTimeSecretDialog({
           kind: 'recovery-key',
           title: 'Save Your Account Recovery Key',
-          subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline before continuing — it will not be shown again.',
+          subtitle: 'Your encrypted vault is ready. Save this one-time recovery key offline before continuing — it will not be shown again.',
+          badgeLabel: 'PQC',
+          badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
           secretText: formatRecoveryKeyDisplay(enrolled.recovery_key_display),
           filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
           username: body.username ?? body.user ?? username,
@@ -196,7 +201,9 @@ async function greeterCall(op, args, scope) {
         await showOneTimeSecretDialog({
           kind: 'recovery-key',
           title: 'Save & Verify Your One-Time Recovery Key',
-          subtitle: 'Your Pure-PQC Cloud account is now registered. Copy or download this 256-bit recovery key offline and complete the 2-group spot-check before continuing — it will NOT be shown again.',
+          subtitle: 'Account created. Copy or download this recovery key offline and verify two groups below — it will not be shown again.',
+          badgeLabel: 'PQC',
+          badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
           secretText: displayKey,
           filename: `os-recovery-key-${user_id || cleanUser}.txt`,
           username: regBody?.username ?? cleanUser,

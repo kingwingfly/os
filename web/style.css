@@ -1160,6 +1160,11 @@ button.primary:hover:not(:disabled) {
   padding: 6px 11px;
   border-radius: 9px;
 }
+.cloud-panel-heading strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
 .cloud-auth-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1169,12 +1174,13 @@ button.primary:hover:not(:disabled) {
   background: var(--card-bg);
   border: 1px solid var(--card-border);
 }
-button.cloud-auth-tab {
+.cloud-auth-tabs button.cloud-auth-tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   padding: 7px 10px;
+  margin: 0;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -1184,34 +1190,34 @@ button.cloud-auth-tab {
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
-button.cloud-auth-tab:hover:not(:disabled) {
+.cloud-auth-tabs button.cloud-auth-tab:hover:not(:disabled) {
   background: var(--btn-hover);
   border-color: var(--line);
   color: var(--text);
 }
-button.cloud-auth-tab.active {
+.cloud-auth-tabs button.cloud-auth-tab.active {
   background: var(--panel);
   border-color: rgba(0, 122, 255, 0.32);
   color: var(--accent);
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.09);
 }
-button.cloud-auth-tab.active:hover:not(:disabled) {
+.cloud-auth-tabs button.cloud-auth-tab.active:hover:not(:disabled) {
   background: var(--panel);
   border-color: var(--accent);
   color: var(--accent-hover);
   box-shadow: 0 2px 10px rgba(0, 122, 255, 0.16);
 }
-button.cloud-auth-tab:focus-visible {
+.cloud-auth-tabs button.cloud-auth-tab:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-:root[data-theme="dark"] button.cloud-auth-tab.active {
+:root[data-theme="dark"] .cloud-auth-tabs button.cloud-auth-tab.active {
   background: rgba(59, 158, 255, 0.22);
   border-color: rgba(92, 176, 255, 0.48);
   color: #e6f2ff;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30);
 }
-:root[data-theme="dark"] button.cloud-auth-tab.active:hover:not(:disabled) {
+:root[data-theme="dark"] .cloud-auth-tabs button.cloud-auth-tab.active:hover:not(:disabled) {
   background: rgba(59, 158, 255, 0.32);
   border-color: var(--accent-hover);
   color: #ffffff;
@@ -1239,6 +1245,8 @@ button.cloud-auth-tab:focus-visible {
   gap: 7px;
 }
 .cloud-signin-form > label {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
@@ -1803,6 +1811,25 @@ button.cloud-auth-tab:focus-visible {
   --s0-badge-def-text: #ffffff;
   --s0-badge-oneshot-bg: #fef3c7;
   --s0-badge-oneshot-text: #92400e;
+  --s0-badge-blessed-bg: #dcfce7;
+  --s0-badge-blessed-border: rgba(22, 163, 74, 0.38);
+  --s0-badge-blessed-text: #166534;
+  --s0-badge-tries-bg: #fef3c7;
+  --s0-badge-tries-border: rgba(217, 119, 6, 0.42);
+  --s0-badge-tries-text: #92400e;
+  --s0-badge-bad-bg: #fee2e2;
+  --s0-badge-bad-border: rgba(220, 38, 38, 0.42);
+  --s0-badge-bad-text: #991b1b;
+  --s0-autofallback-bg: #fffbeb;
+  --s0-autofallback-border: rgba(217, 119, 6, 0.45);
+  --s0-autofallback-text: #78350f;
+  --s0-danger-border: rgba(220, 38, 38, 0.45);
+  --s0-danger-text: #b91c1c;
+  --s0-danger-hover-bg: rgba(220, 38, 38, 0.10);
+  --s0-reset-bg: #fef2f2;
+  --s0-reset-border: rgba(220, 38, 38, 0.45);
+  --s0-reset-title: #991b1b;
+  --s0-reset-error: #b91c1c;
   --s0-cmd-bg: #f1f5f9;
   --s0-cmd-border: rgba(15, 23, 42, 0.14);
   --s0-cmd-label: #475569;
@@ -1933,6 +1960,25 @@ button.cloud-auth-tab:focus-visible {
   --s0-badge-def-text: #eff6ff;
   --s0-badge-oneshot-bg: rgba(234, 179, 8, 0.28);
   --s0-badge-oneshot-text: #fde047;
+  --s0-badge-blessed-bg: rgba(34, 197, 94, 0.16);
+  --s0-badge-blessed-border: rgba(34, 197, 94, 0.38);
+  --s0-badge-blessed-text: #4ade80;
+  --s0-badge-tries-bg: rgba(245, 158, 11, 0.16);
+  --s0-badge-tries-border: rgba(245, 158, 11, 0.40);
+  --s0-badge-tries-text: #fbbf24;
+  --s0-badge-bad-bg: rgba(239, 68, 68, 0.18);
+  --s0-badge-bad-border: rgba(239, 68, 68, 0.44);
+  --s0-badge-bad-text: #f87171;
+  --s0-autofallback-bg: rgba(245, 158, 11, 0.14);
+  --s0-autofallback-border: rgba(245, 158, 11, 0.45);
+  --s0-autofallback-text: #fef3c7;
+  --s0-danger-border: rgba(248, 113, 113, 0.50);
+  --s0-danger-text: #fca5a5;
+  --s0-danger-hover-bg: rgba(239, 68, 68, 0.16);
+  --s0-reset-bg: rgba(127, 29, 29, 0.24);
+  --s0-reset-border: rgba(248, 113, 113, 0.52);
+  --s0-reset-title: #fecaca;
+  --s0-reset-error: #fca5a5;
   --s0-cmd-bg: rgba(2, 6, 23, 0.68);
   --s0-cmd-border: rgba(148, 163, 184, 0.22);
   --s0-cmd-label: #94a3b8;
@@ -1988,12 +2034,14 @@ button.cloud-auth-tab:focus-visible {
   flex-wrap: wrap;
 }
 .stage0-eyebrow {
+  display: inline-block;
   font-family: var(--font-mono, monospace);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--s0-eyebrow);
   margin-bottom: 4px;
+  cursor: help;
 }
 .stage0-header h1 {
   margin: 0;
@@ -2112,6 +2160,9 @@ button.cloud-auth-tab:focus-visible {
   gap: 8px;
 }
 .stage0-signin-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 13px;
   font-weight: 600;
   color: var(--s0-signin-title);
@@ -2229,48 +2280,50 @@ button.cloud-auth-tab:focus-visible {
 .stage0-badge.def { background: var(--s0-badge-def-bg); color: var(--s0-badge-def-text); }
 .stage0-badge.oneshot { background: var(--s0-badge-oneshot-bg); color: var(--s0-badge-oneshot-text); }
 .stage0-badge.blessed {
-  background: rgba(34, 197, 94, 0.16);
-  color: #4ade80;
-  border: 1px solid rgba(34, 197, 94, 0.35);
+  background: var(--s0-badge-blessed-bg);
+  color: var(--s0-badge-blessed-text);
+  border: 1px solid var(--s0-badge-blessed-border);
 }
 .stage0-badge.tries {
-  background: rgba(245, 158, 11, 0.16);
-  color: #fbbf24;
-  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: var(--s0-badge-tries-bg);
+  color: var(--s0-badge-tries-text);
+  border: 1px solid var(--s0-badge-tries-border);
 }
 .stage0-badge.bad {
-  background: rgba(239, 68, 68, 0.18);
-  color: #f87171;
-  border: 1px solid rgba(239, 68, 68, 0.42);
+  background: var(--s0-badge-bad-bg);
+  color: var(--s0-badge-bad-text);
+  border: 1px solid var(--s0-badge-bad-border);
 }
 .stage0-autofallback-banner {
   padding: 10px 12px;
   border-radius: 9px;
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--s0-text);
+  border: 1px solid var(--s0-autofallback-border);
+  background: var(--s0-autofallback-bg);
+  color: var(--s0-autofallback-text);
   font-size: 12.5px;
 }
 .stage0-danger-btn {
-  border-color: rgba(239, 68, 68, 0.5) !important;
-  color: #f87171 !important;
+  border-color: var(--s0-danger-border) !important;
+  color: var(--s0-danger-text) !important;
 }
 .stage0-danger-btn:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.14) !important;
+  background: var(--s0-danger-hover-bg) !important;
 }
 .stage0-factory-reset-modal {
   padding: 14px 16px;
   border-radius: 10px;
-  border: 1.5px solid rgba(239, 68, 68, 0.55);
-  background: rgba(127, 29, 29, 0.16);
+  border: 1.5px solid var(--s0-reset-border);
+  background: var(--s0-reset-bg);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 .stage0-factory-reset-title {
+  display: inline-flex;
+  align-items: center;
   font-size: 14px;
   font-weight: 700;
-  color: #fca5a5;
+  color: var(--s0-reset-title);
 }
 .stage0-factory-reset-desc {
   font-size: 12.5px;
@@ -2285,7 +2338,7 @@ button.cloud-auth-tab:focus-visible {
 .stage0-factory-reset-confirm-row input[type="text"] {
   padding: 8px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(239, 68, 68, 0.45);
+  border: 1px solid var(--s0-reset-border);
   background: var(--s0-input-bg);
   color: var(--s0-input-text);
   font-family: var(--font-mono, monospace);
@@ -2314,7 +2367,7 @@ button.cloud-auth-tab:focus-visible {
 }
 .stage0-factory-reset-error {
   font-size: 12px;
-  color: #f87171;
+  color: var(--s0-reset-error);
   font-weight: 600;
 }
 .stage0-factory-reset-actions {
@@ -2568,6 +2621,8 @@ button.cloud-auth-tab:focus-visible {
   flex-wrap: wrap;
 }
 .stage0-cloud-esp-title {
+  display: inline-flex;
+  align-items: center;
   font-size: 13px;
   font-weight: 650;
   color: var(--s0-cloud-esp-title);
@@ -2700,6 +2755,8 @@ button.cloud-auth-tab:focus-visible {
   gap: 8px;
 }
 .stage0-crypttab-label {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
   font-weight: 600;
   color: var(--s0-text-muted);
@@ -3079,6 +3136,8 @@ select.os-select-native {
   box-shadow: 0 0 0 3px rgba(48, 209, 88, 0.20);
 }
 .greeter-account {
+  display: inline-flex;
+  align-items: center;
   font-size: 12.5px !important;
   font-weight: 550;
   color: var(--text) !important;
@@ -3111,6 +3170,12 @@ select.os-select-native {
   flex-direction: column;
   gap: 2px;
 }
+.greeter-form-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .greeter-form-hint {
   font-size: 12px !important;
   color: var(--muted) !important;
@@ -3122,6 +3187,8 @@ select.os-select-native {
   gap: 4px;
 }
 .greeter-field label {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
@@ -3347,6 +3414,9 @@ select.os-select-native {
   font-weight: 600;
 }
 .greeter-lock-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   margin: 2px 0 0;
   font-size: 11.5px;
   line-height: 1.45;
@@ -3795,4 +3865,237 @@ select.os-select-native {
   .console-window { padding: 8px; }
   .console-window header { font-size: 13px; }
   .console-window .console-surface { --term-row-h: 26px; font-size: 16px; }
+}
+
+/* ============================================================================
+ * Theme-Aware PQC Bootstrap, Recovery Key & Spot-Check Modals
+ * ============================================================================ */
+dialog.pqc-modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  z-index: 2147483100;
+  max-width: 540px;
+  width: calc(100vw - 36px);
+  max-height: calc(100vh - 36px);
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 20px 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--glass-shadow);
+  font-family: var(--font-ui);
+}
+dialog.pqc-modal::backdrop {
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(4px);
+}
+:root[data-theme="dark"] dialog.pqc-modal::backdrop {
+  background: rgba(2, 6, 23, 0.72);
+}
+dialog.pqc-modal.pqc-modal-secret {
+  max-width: 580px;
+}
+dialog.pqc-modal.pqc-modal-toast {
+  inset: auto 20px 20px auto;
+  margin: 0;
+  z-index: 2147483000;
+  max-width: 560px;
+  padding: 16px 18px;
+}
+.pqc-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 6px;
+}
+.pqc-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text);
+}
+.pqc-modal-subtitle {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+.pqc-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pqc-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pqc-modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+.pqc-modal-input:focus-visible,
+.pqc-spotcheck-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.pqc-modal-error {
+  min-height: 16px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--danger);
+}
+.pqc-modal-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.pqc-modal-btn {
+  padding: 7px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-subtle);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+.pqc-modal-btn:hover:not(:disabled) {
+  background: var(--btn-hover);
+  border-color: var(--accent);
+}
+.pqc-modal-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.pqc-modal-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.pqc-modal-btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+.pqc-modal-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.pqc-secret-pre {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-subtle);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.03em;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.pqc-secret-groups {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0 0 12px;
+}
+.pqc-secret-group {
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel-subtle);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.pqc-spotcheck-box {
+  margin: 0 0 12px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pqc-spotcheck-hint {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--warm);
+}
+.pqc-spotcheck-hint[data-state="done"] {
+  color: var(--success);
+}
+.pqc-spotcheck-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pqc-spotcheck-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pqc-spotcheck-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pqc-spotcheck-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-transform: uppercase;
+}
+.pqc-secret-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--text);
+  cursor: pointer;
+}
+.pqc-secret-ack input[type="checkbox"] {
+  margin-top: 2px;
+}
+@media (max-width: 540px) {
+  .pqc-secret-groups {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pqc-spotcheck-row {
+    grid-template-columns: 1fr;
+  }
 }

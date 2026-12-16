@@ -1,17 +1,23 @@
 <div id="present-app" class="present-app" data-view="lobby">
-  <div class="present-toast present-toast-error" data-error-toast hidden role="alert">
-    <span data-error></span>
-    <button type="button" class="toast-close" data-dismiss-error aria-label="Dismiss">&times;</button>
-  </div>
-  <div class="present-toast present-toast-notice" data-notice-toast hidden role="status">
-    <span data-notice></span>
+  <div class="toast-stack" aria-live="polite">
+    <div class="present-toast present-toast-error" data-error-toast hidden role="alert">
+      <span class="toast-dot" aria-hidden="true"></span>
+      <span class="present-toast-text" data-error></span>
+      <button type="button" class="toast-close" data-dismiss-error aria-label="Dismiss">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="present-toast present-toast-notice" data-notice-toast hidden role="status">
+      <span class="toast-dot" aria-hidden="true"></span>
+      <span class="present-toast-text" data-notice></span>
+    </div>
   </div>
 
   <section class="present-lobby" data-lobby>
     <header class="lobby-header">
       <div class="lobby-brand">
         <h1>Present</h1>
-        <p class="lobby-sub">Live Markdown &amp; PDF slide rooms over WebSocket channels</p>
+        <p class="lobby-sub">Share live Markdown and PDF slide rooms.</p>
       </div>
       <div class="lobby-actions">
         <span class="auth-badge" data-auth-badge>Guest</span>
@@ -39,7 +45,7 @@
           <span class="pill pill-muted">Markdown &amp; PDF</span>
         </div>
         <div class="auth-hint" data-auth-hint hidden role="status">
-          Sign in to Cloud (top bar or Settings &rarr; Cloud) to host a room. Guests can still join public rooms.
+          Sign in to Cloud (top bar or Settings &rarr; Accounts &amp; Cloud) to host a room. Guests can still join public rooms.
         </div>
         <div class="deck-picker" data-deck-picker hidden>
           <div class="deck-picker-label">Quick-pick a deck</div>
@@ -81,11 +87,11 @@
       </div>
       <div class="stage-bar-center">
         <div class="stepper-pill">
-          <button type="button" class="stepper-btn" data-prev-slide aria-label="Previous slide" hidden>&lsaquo;</button>
+          <button type="button" class="stepper-btn" data-prev-slide aria-label="Previous slide" data-tooltip="Previous slide" data-tooltip-pos="bottom" hidden>&lsaquo;</button>
           <span class="slide-counter" data-slide-counter>1 / 1</span>
-          <button type="button" class="stepper-btn" data-next-slide aria-label="Next slide" hidden>&rsaquo;</button>
-          <button type="button" class="stepper-btn" data-up-slide aria-label="Slide up" hidden>&uarr;</button>
-          <button type="button" class="stepper-btn" data-down-slide aria-label="Slide down" hidden>&darr;</button>
+          <button type="button" class="stepper-btn" data-next-slide aria-label="Next slide" data-tooltip="Next slide" data-tooltip-pos="bottom" hidden>&rsaquo;</button>
+          <button type="button" class="stepper-btn" data-up-slide aria-label="Slide up" data-tooltip="Slide up" data-tooltip-pos="bottom" hidden>&uarr;</button>
+          <button type="button" class="stepper-btn" data-down-slide aria-label="Slide down" data-tooltip="Slide down" data-tooltip-pos="bottom" hidden>&darr;</button>
         </div>
         <button type="button" class="btn btn-sm btn-sync" data-follow-host hidden>Back to host</button>
       </div>
@@ -96,7 +102,7 @@
             <button type="button" role="menuitem" data-live-only>Go live</button>
             <button type="button" role="menuitem" data-live-record>Live + record</button>
           </div>
-          <button type="button" class="btn btn-sm btn-live-active" data-stop-live aria-label="Stop the live sound" hidden>● 00:00</button>
+          <button type="button" class="btn btn-sm btn-live-active" data-stop-live aria-label="Stop live audio" data-tooltip="Stop live audio" data-tooltip-pos="bottom" hidden>● 00:00</button>
           <span class="live-note" data-live-note hidden role="status"></span>
         </div>
         <button type="button" class="btn btn-sm" data-listen-btn hidden>Listen live</button>
@@ -149,7 +155,7 @@
           <ul class="chip-list" data-cohost-list></ul>
         </div>
         <div class="drawer-section">
-          <h3>Connected Peers</h3>
+          <h3>Participants</h3>
           <ul class="people-list" data-peers-list></ul>
         </div>
       </aside>

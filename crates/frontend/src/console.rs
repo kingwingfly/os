@@ -156,7 +156,7 @@ pub fn ConsoleWindow(#[prop(default = false)] local: bool) -> impl IntoView {
                 <button type="button" on:click=move |_| detach() disabled=move || !live.get()>{if local { "End shell" } else { "Disconnect" }}</button>
             </header>
             <p class="console-connection" role="status">{move || status.get()}</p>
-            <Show when=move || !local><p class="console-note">"Live output starts here. Keep the original window open."</p></Show>
+            <Show when=move || !local><p class="console-note">"Live session · Keep the original window open."</p></Show>
             <section class="terminal-panel" data-pty="true" data-terminal=local.then_some("session-shell") aria-label=if local { "Shell terminal" } else { "Attached terminal" }>
                 <div class="transcript" role="log" aria-live="polite" node_ref=transcript
                     on:scroll=move |_| {

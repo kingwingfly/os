@@ -150,7 +150,17 @@ a { text-underline-offset: 3px; }
   font-size: 13.5px;
   font-weight: 500;
 }
-#viewer-back { padding: 5px 10px; flex-shrink: 0; }
+#viewer-back,
+#viewer-search {
+  width: 32px;
+  padding: 0;
+  flex-shrink: 0;
+}
+.viewer-bar .preview-icon {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
 .viewer-bar > .viewer-actions {
   display: flex;
   align-items: center;

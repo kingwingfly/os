@@ -1,4 +1,5 @@
 import { asset, verifyRelease, resolveOfflineInstalledRelease } from './release.js';
+import './gui/tooltip.js';
 import { attachConsole, dimensions } from './kernel/page.js';
 import { createBootProfileStore, provisionedCowfsTransition } from './kernel/boot-profile.js';
 import { createCowfsStore } from './kernel/cowfs-store.js';
@@ -1509,7 +1510,7 @@ async function runStandaloneOfflineBoot(params) {
       autocomplete: 'off',
       spellcheck: 'false',
       required: 'required',
-      placeholder: 'Enter LUKS2 passphrase',
+      placeholder: 'Enter volume passphrase',
       'data-crypttab-input': '1',
     });
     const metaRow = (label, value, attr) => el('div', { className: 'standalone-crypttab-row' },
@@ -1530,7 +1531,16 @@ async function runStandaloneOfflineBoot(params) {
         void submitCrypttabPassphrase(input);
       },
     },
-      el('label', { for: inputId, className: 'standalone-boot-hint' }, 'LUKS2 Passphrase'),
+      el('label', { for: inputId, className: 'standalone-boot-hint' },
+        'Volume Passphrase',
+        el('span', {
+          className: 'info-tip',
+          tabindex: '0',
+          role: 'img',
+          'aria-label': 'More info',
+          'data-tooltip': 'LUKS2 encrypted volume passphrase',
+        }, 'i'),
+      ),
       input,
       el('div', { className: 'standalone-crypttab-actions' },
         el('button', {
@@ -1542,12 +1552,18 @@ async function runStandaloneOfflineBoot(params) {
           className: 'standalone-btn',
           type: 'button',
           'data-crypttab-cancel': '1',
+          'data-tooltip': 'Cancel unlock (Esc)',
           onClick: () => { void cancelCrypttabPrompt(input); },
-        }, 'Cancel (Esc)'),
+        }, 'Cancel'),
       ),
     );
     const head = el('div', { className: 'standalone-crypttab-head' },
-      el('h2', { id: titleId, className: 'standalone-crypttab-title' }, 'Unlock Encrypted Volume (crypttab)'),
+      el('h2', {
+        id: titleId,
+        className: 'standalone-crypttab-title',
+        'data-tooltip': 'Stage 1 crypttab volume unlock',
+        'data-tooltip-align': 'start',
+      }, 'Unlock Encrypted Volume'),
       prompt.readonly ? el('span', { className: 'standalone-badge ro', 'data-crypttab-readonly': '1' }, 'Read-Only') : null,
     );
     const errBox = prompt.error
@@ -1837,7 +1853,11 @@ async function runStandaloneOfflineBoot(params) {
       const activeQid = bootMenuData?.active ? entryQualifiedId(bootMenuData.active) : null;
       menuBox.append(
         el('div', { className: 'standalone-boot-menu-head' },
-          el('strong', {}, 'Stage 0 · systemd-boot (/boot/loader/entries/*.conf)'),
+          el('strong', {
+            tabindex: '0',
+            'data-tooltip': 'Stage 0 systemd-boot (/boot/loader/entries/*.conf)',
+            'data-tooltip-align': 'start',
+          }, 'Boot Menu'),
           el('span', {}, `Active: ${activeQid ?? '(none)'} · Default: ${localDefaultQid ?? '(auto)'}`),
         ),
       );
@@ -1963,24 +1983,28 @@ async function runStandaloneOfflineBoot(params) {
           className: 'standalone-btn primary',
           type: 'button',
           'data-boot-menu-boot': '1',
+          'data-tooltip': 'Boot selected entry (Enter)',
           ...(bootMenuBusy || !selected ? { disabled: 'disabled' } : {}),
           onClick: () => { void bootSelectedEntry(bootMenuCmdlineDraft); },
-        }, bootMenuBusy ? 'Rebooting…' : 'Boot Selected (Enter)'),
+        }, bootMenuBusy ? 'Rebooting…' : 'Boot'),
         el('button', {
           className: 'standalone-btn',
           type: 'button',
           'data-boot-menu-set-default': '1',
+          'data-tooltip': selectedIsCloud
+            ? 'Local /boot ESP default only accepts local entries'
+            : 'Set as default boot entry (d)',
           ...(bootMenuBusy || !selected || selectedIsCloud ? { disabled: 'disabled' } : {}),
-          ...(selectedIsCloud ? { title: 'Local /boot ESP default only accepts local: entries' } : {}),
           onClick: () => { void setSelectedAsDefault(); },
-        }, 'Set Default (d)'),
+        }, 'Set Default'),
         el('button', {
           className: 'standalone-btn',
           type: 'button',
           'data-boot-menu-close': '1',
+          'data-tooltip': 'Close boot menu (Esc)',
           ...(stage === 'stage0_menu' ? { disabled: 'disabled' } : {}),
           onClick: () => { bootMenuVisible = false; render(); },
-        }, 'Close (Esc)'),
+        }, 'Close'),
         ...(typeof api.stage0FactoryReset === 'function' ? [
           el('button', {
             className: 'standalone-btn stage0-danger-btn',
@@ -2026,7 +2050,15 @@ async function runStandaloneOfflineBoot(params) {
         recBox.append(el(
           'div',
           { 'data-recovery-guidance': 'amutable_legacy_etc_reset_required' },
-          `Greenfield cutover required: detected layout "${foundLayout}" (expected "${expectedLayout}"). Reset the legacy mutable /etc root volume to provision a clean immutable root-only OS (create human accounts via homectl and /etc overrides via signed confext DDIs, or boot with systemd.volatile=yes for ephemeral testing).`,
+          'This root volume uses an older layout and needs to be reset before booting.',
+          el('details', { className: 'standalone-recovery-details' },
+            el('summary', {}, 'Technical details'),
+            el(
+              'div',
+              {},
+              `Detected layout "${foundLayout}" (expected "${expectedLayout}"). Resetting provisions a clean immutable root (create user accounts via homectl and /etc overrides via signed confext images, or boot with systemd.volatile=yes for ephemeral testing).`,
+            ),
+          ),
         ));
         recActions.append(el('button', {
           className: 'standalone-btn',
@@ -2133,7 +2165,7 @@ async function runStandaloneOfflineBoot(params) {
     const overrideRecovery = params.get('recovery') === '1';
     if (overrideRecovery) bootProfile.recovery = true;
 
-    transcriptLines.push('[stage0] Verifying installed Release v4 offline (zero network)...');
+    transcriptLines.push('[boot] Verifying installed OS release offline...');
     render();
     const boot = await installer.resolveInstalledForBoot({
       generation: bootProfile.generation,

@@ -95,7 +95,7 @@ export function buildEmergencyKitHtml({
 <body>
 <main class="kit">
   <h1>${escapeHtml(title)}</h1>
-  <p class="warn"><strong>Store offline in a safe place.</strong> This 256-bit CNSA 2.0 recovery key is shown only once and is never transmitted to or stored by the server. Anyone with this key can recover your account passphrase.</p>
+  <p class="warn"><strong>Store offline in a safe place.</strong> This 256-bit post-quantum recovery key is shown only once and is never transmitted to or stored by the server. Anyone with this key can recover your account passphrase.</p>
   <table><tbody>${metaHtml}</tbody></table>
   <div class="full-key">${escapeHtml(displayKey)}</div>
   ${groupCells ? `<div class="grid">${groupCells}</div>` : ''}
@@ -141,8 +141,10 @@ export function dismissOneTimeSecretDialogs({ kinds = null } = {}) {
  */
 export function promptRootBootstrapCredentials({
   initialBootstrapSecret = '',
-  heading = 'Bootstrap Root Account (CNSA 2.0)',
-  subtitle = 'First-time deployment bootstrap requires the one-time Deployment Bootstrap Secret (to authorize enrollment) AND a separate New Root Passphrase (used to derive root PQC authentication and vault keys). The bootstrap secret will never work as a root password afterwards.',
+  heading = 'Set Up Root Account',
+  subtitle = 'Enter your one-time deployment bootstrap secret and choose an independent root passphrase.',
+  badgeLabel = 'PQC',
+  badgeTooltip = 'CNSA 2.0 post-quantum authentication & vault keys (ML-KEM-1024 + ML-DSA-87 + Argon2id + AES-256-GCM)',
 } = {}) {
   if (typeof document === 'undefined' || !document.body) {
     return Promise.reject(new Error('Root bootstrap requires both a deployment bootstrap secret and an independent new root passphrase.'));
@@ -151,34 +153,58 @@ export function promptRootBootstrapCredentials({
 
   return new Promise((resolve, reject) => {
     const dialog = document.createElement('dialog');
+    dialog.className = 'pqc-modal';
     dialog.dataset.pqcBootstrapModal = '1';
     dialog.setAttribute('aria-label', heading);
-    dialog.style.cssText = 'position:fixed;inset:0;margin:auto;z-index:2147483100;max-width:520px;width:calc(100vw - 40px);padding:18px 20px;border:1px solid #444;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 20px 50px rgba(0,0,0,0.6);font-family:system-ui,sans-serif;';
+
+    const headRow = document.createElement('div');
+    headRow.className = 'pqc-modal-head';
 
     const titleEl = document.createElement('h3');
+    titleEl.className = 'pqc-modal-title';
     titleEl.textContent = heading;
-    titleEl.style.cssText = 'margin:0 0 6px;font-size:16px;';
+    headRow.append(titleEl);
+
+    if (badgeLabel) {
+      const badge = document.createElement('span');
+      badge.className = 'pqc-badge';
+      badge.setAttribute('tabindex', '0');
+      if (badgeTooltip) badge.setAttribute('data-tooltip', badgeTooltip);
+      badge.textContent = badgeLabel;
+      headRow.append(badge);
+    }
 
     const descEl = document.createElement('p');
+    descEl.className = 'pqc-modal-subtitle';
     descEl.textContent = subtitle;
-    descEl.style.cssText = 'margin:0 0 12px;font-size:12px;line-height:1.45;color:#b8c0cc;';
+    const infoTip = document.createElement('span');
+    infoTip.className = 'info-tip';
+    infoTip.setAttribute('tabindex', '0');
+    infoTip.setAttribute('role', 'img');
+    infoTip.setAttribute('aria-label', 'More info');
+    infoTip.setAttribute(
+      'data-tooltip',
+      'The deployment bootstrap secret authorizes first-time setup only and is permanently disabled afterwards.',
+    );
+    infoTip.textContent = 'i';
+    descEl.append(infoTip);
 
     const form = document.createElement('form');
-    form.style.cssText = 'display:flex;flex-direction:column;gap:10px;';
+    form.className = 'pqc-modal-form';
 
     const makeField = (labelText, name, attr, autocomplete, value = '') => {
       const wrap = document.createElement('label');
-      wrap.style.cssText = 'display:flex;flex-direction:column;gap:4px;font-size:12px;color:#d1d5db;';
+      wrap.className = 'pqc-modal-field';
       const span = document.createElement('span');
       span.textContent = labelText;
       const input = document.createElement('input');
+      input.className = 'pqc-modal-input';
       input.type = 'password';
       input.name = name;
       input.required = true;
       input.autocomplete = autocomplete;
       input.value = value;
       input.setAttribute(attr, '1');
-      input.style.cssText = 'padding:8px 10px;border-radius:6px;border:1px solid #3f4451;background:#0e1014;color:#f3f4f6;font-size:13px;';
       wrap.append(span, input);
       return { wrap, input };
     };
@@ -204,24 +230,24 @@ export function promptRootBootstrapCredentials({
     );
 
     const errEl = document.createElement('div');
+    errEl.className = 'pqc-modal-error';
     errEl.setAttribute('role', 'alert');
     errEl.dataset.pqcBootstrapError = '1';
-    errEl.style.cssText = 'min-height:16px;font-size:12px;color:#f87171;';
 
     const actions = document.createElement('div');
-    actions.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:4px;';
+    actions.className = 'pqc-modal-actions';
 
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
+    cancelBtn.className = 'pqc-modal-btn';
     cancelBtn.dataset.pqcBootstrapCancel = '1';
     cancelBtn.textContent = 'Cancel';
-    cancelBtn.style.cssText = 'padding:7px 14px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
 
     const submitBtn = document.createElement('button');
     submitBtn.type = 'submit';
+    submitBtn.className = 'pqc-modal-btn pqc-modal-btn-primary';
     submitBtn.dataset.pqcBootstrapSubmit = '1';
-    submitBtn.textContent = 'Bootstrap Root Account';
-    submitBtn.style.cssText = 'padding:7px 14px;border-radius:6px;border:1px solid #3b82f6;background:#2563eb;color:#ffffff;font-weight:600;cursor:pointer;';
+    submitBtn.textContent = 'Set Up Root Account';
 
     let settled = false;
     const cleanup = () => {
@@ -277,7 +303,7 @@ export function promptRootBootstrapCredentials({
 
     actions.append(cancelBtn, submitBtn);
     form.append(bsField.wrap, rpField.wrap, confirmField.wrap, errEl, actions);
-    dialog.append(titleEl, descEl, form);
+    dialog.append(headRow, descEl, form);
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === 'function') {
       try { dialog.showModal(); } catch { dialog.show(); }
@@ -303,6 +329,8 @@ export function showOneTimeSecretDialog({
   subtitle,
   secretText,
   filename,
+  badgeLabel = null,
+  badgeTooltip = null,
   requireAck = false,
   requireSpotCheck = false,
   spotCheckCount = 2,
@@ -373,36 +401,57 @@ export function showOneTimeSecretDialog({
     };
 
     const overlay = document.createElement('dialog');
+    overlay.className = blocking ? 'pqc-modal pqc-modal-secret' : 'pqc-modal pqc-modal-secret pqc-modal-toast';
     overlay.dataset.pqcSecretModal = kind;
     overlay.setAttribute('data-pqc-secret-modal', String(kind ?? ''));
     overlay.setAttribute('aria-label', title);
-    overlay.style.cssText = blocking
-      ? 'position:fixed;inset:0;margin:auto;z-index:2147483100;max-width:580px;width:calc(100vw - 40px);padding:18px 20px;border:1px solid #444;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 20px 50px rgba(0,0,0,0.6);font-family:system-ui,sans-serif;'
-      : 'position:fixed;inset:auto 20px 20px auto;z-index:2147483000;max-width:560px;width:calc(100vw - 40px);padding:16px 18px;border:1px solid #444;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 16px 40px rgba(0,0,0,0.45);font-family:system-ui,sans-serif;';
+
+    const headRow = document.createElement('div');
+    headRow.className = 'pqc-modal-head';
 
     const heading = document.createElement('h3');
+    heading.className = 'pqc-modal-title';
     heading.textContent = title;
-    heading.style.cssText = 'margin:0 0 6px;font-size:15px;';
+    headRow.append(heading);
+
+    const resolvedBadgeLabel = badgeLabel ?? (
+      kind === 'publisher-key' ? 'Dual-Signed' : 'PQC'
+    );
+    const resolvedBadgeTooltip = badgeTooltip ?? (
+      kind === 'publisher-key'
+        ? 'ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle'
+        : kind === 'sa-key'
+          ? 'ML-DSA-87 + ML-KEM-1024 generated locally; only public keys uploaded'
+          : 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM'
+    );
+    if (resolvedBadgeLabel) {
+      const badge = document.createElement('span');
+      badge.className = 'pqc-badge';
+      badge.setAttribute('tabindex', '0');
+      if (resolvedBadgeTooltip) badge.setAttribute('data-tooltip', resolvedBadgeTooltip);
+      badge.textContent = resolvedBadgeLabel;
+      headRow.append(badge);
+    }
 
     const desc = document.createElement('p');
+    desc.className = 'pqc-modal-subtitle';
     desc.textContent = subtitle;
-    desc.style.cssText = 'margin:0 0 10px;font-size:12px;line-height:1.45;color:#b8c0cc;';
 
     const pre = document.createElement('pre');
+    pre.className = 'pqc-secret-pre';
     pre.dataset.pqcSecretValue = '1';
     pre.setAttribute('data-pqc-secret-value', '1');
     pre.textContent = secretValue;
-    pre.style.cssText = 'margin:0 0 10px;padding:10px;max-height:220px;overflow:auto;background:#0e1014;color:#e5e7eb;border-radius:6px;font-size:12px;letter-spacing:0.03em;white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;';
 
     let groupsGrid = null;
     if (requireSpotCheck && initialGroups.length > 0) {
       groupsGrid = document.createElement('div');
+      groupsGrid.className = 'pqc-secret-groups';
       groupsGrid.dataset.pqcSecretGroups = '1';
       groupsGrid.setAttribute('data-pqc-secret-groups', '1');
-      groupsGrid.style.cssText = 'display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:0 0 12px;';
       for (let i = 0; i < initialGroups.length; i++) {
         const cell = document.createElement('div');
-        cell.style.cssText = 'padding:5px 7px;border-radius:5px;background:#11141a;border:1px solid #2b313e;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:#e5e7eb;';
+        cell.className = 'pqc-secret-group';
         cell.textContent = `#${i + 1}: ${initialGroups[i]}`;
         groupsGrid.append(cell);
       }
@@ -416,28 +465,30 @@ export function showOneTimeSecretDialog({
 
     if (requireSpotCheck) {
       spotCheckBox = document.createElement('div');
+      spotCheckBox.className = 'pqc-spotcheck-box';
       spotCheckBox.dataset.pqcSpotcheckBox = '1';
       spotCheckBox.setAttribute('data-pqc-spotcheck-box', '1');
-      spotCheckBox.style.cssText = 'margin:0 0 12px;padding:10px 12px;border-radius:7px;border:1px solid #374151;background:#111318;display:flex;flex-direction:column;gap:8px;';
 
       spotCheckSavedHint = document.createElement('div');
+      spotCheckSavedHint.className = 'pqc-spotcheck-hint';
       spotCheckSavedHint.dataset.pqcSpotcheckSavedHint = '1';
+      spotCheckSavedHint.dataset.state = 'pending';
       spotCheckSavedHint.textContent = 'Step 1: Click Copy or Download to save your recovery key offline.';
-      spotCheckSavedHint.style.cssText = 'font-size:11.5px;color:#fbbf24;';
 
       const step2Title = document.createElement('div');
+      step2Title.className = 'pqc-spotcheck-title';
       step2Title.textContent = `Step 2: Confirm you saved it by re-entering Group #${chosenIndices.map(i => i + 1).join(' and Group #')} below:`;
-      step2Title.style.cssText = 'font-size:12px;color:#e5e7eb;font-weight:500;';
 
       const inputsRow = document.createElement('div');
-      inputsRow.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;';
+      inputsRow.className = 'pqc-spotcheck-row';
 
       chosenIndices.forEach((groupIdx, slot) => {
         const lbl = document.createElement('label');
-        lbl.style.cssText = 'display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:#cbd5e1;';
+        lbl.className = 'pqc-spotcheck-field';
         const span = document.createElement('span');
         span.textContent = `Group #${groupIdx + 1}`;
         const input = document.createElement('input');
+        input.className = 'pqc-spotcheck-input';
         input.type = 'text';
         input.value = '';
         input.autocomplete = 'off';
@@ -449,17 +500,16 @@ export function showOneTimeSecretDialog({
         input.setAttribute('data-pqc-spotcheck-idx', String(groupIdx));
         input.setAttribute('autocapitalize', 'characters');
         input.setAttribute('aria-label', `Recovery key group ${groupIdx + 1}`);
-        input.style.cssText = 'padding:7px 9px;border-radius:6px;border:1px solid #3f4451;background:#0b0d11;color:#f3f4f6;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-transform:uppercase;';
         lbl.append(span, input);
         inputsRow.append(lbl);
         spotCheckFields.push({ slot, index: groupIdx, input, expectedLen: initialGroups[groupIdx].length });
       });
 
       spotCheckErr = document.createElement('div');
+      spotCheckErr.className = 'pqc-modal-error';
       spotCheckErr.setAttribute('role', 'alert');
       spotCheckErr.dataset.pqcSpotcheckError = '1';
       spotCheckErr.setAttribute('data-pqc-spotcheck-error', '1');
-      spotCheckErr.style.cssText = 'min-height:15px;font-size:11.5px;color:#f87171;';
 
       spotCheckBox.append(spotCheckSavedHint, step2Title, inputsRow, spotCheckErr);
     }
@@ -468,21 +518,21 @@ export function showOneTimeSecretDialog({
     let ackWrap = null;
     if (requireAck) {
       ackWrap = document.createElement('label');
-      ackWrap.style.cssText = 'display:flex;align-items:flex-start;gap:8px;margin:0 0 12px;font-size:12px;color:#e5e7eb;cursor:pointer;';
+      ackWrap.className = 'pqc-secret-ack';
       ackCheckbox = document.createElement('input');
       ackCheckbox.type = 'checkbox';
       ackCheckbox.dataset.pqcSecretAck = '1';
-      ackCheckbox.style.cssText = 'margin-top:2px;';
       const ackSpan = document.createElement('span');
       ackSpan.textContent = ackLabel;
       ackWrap.append(ackCheckbox, ackSpan);
     }
 
     const bar = document.createElement('div');
-    bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;';
+    bar.className = 'pqc-modal-actions';
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
+    closeBtn.className = 'pqc-modal-btn pqc-modal-btn-primary';
     closeBtn.dataset.pqcSecretClose = '1';
     closeBtn.textContent = confirmLabel || (
       requireSpotCheck
@@ -490,7 +540,6 @@ export function showOneTimeSecretDialog({
         : (requireAck ? 'I Saved This — Continue' : 'I Saved This — Dismiss')
     );
     closeBtn.disabled = blocking;
-    closeBtn.style.cssText = 'padding:7px 14px;border-radius:6px;border:1px solid #3b82f6;background:#2563eb;color:#ffffff;font-weight:600;cursor:pointer;';
 
     const buildSpotChecks = () => spotCheckFields.map(f => ({
       index: f.index,
@@ -511,10 +560,10 @@ export function showOneTimeSecretDialog({
       if (spotCheckSavedHint) {
         if (hasSavedSecret) {
           spotCheckSavedHint.textContent = 'Step 1 complete: recovery key copied or downloaded.';
-          spotCheckSavedHint.style.color = '#34d399';
+          spotCheckSavedHint.dataset.state = 'done';
         } else {
           spotCheckSavedHint.textContent = 'Step 1: Click Copy or Download to save your recovery key offline.';
-          spotCheckSavedHint.style.color = '#fbbf24';
+          spotCheckSavedHint.dataset.state = 'pending';
         }
       }
       if (showLiveMismatch && spotCheckErr) {
@@ -543,9 +592,9 @@ export function showOneTimeSecretDialog({
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
+    copyBtn.className = 'pqc-modal-btn';
     copyBtn.dataset.pqcSecretCopy = '1';
     copyBtn.textContent = 'Copy';
-    copyBtn.style.cssText = 'padding:7px 12px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
     copyBtn.onclick = () => {
       if (!secretValue) return;
       markSecretSaved();
@@ -561,9 +610,9 @@ export function showOneTimeSecretDialog({
 
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
+    dlBtn.className = 'pqc-modal-btn';
     dlBtn.dataset.pqcSecretDownload = '1';
     dlBtn.textContent = 'Download';
-    dlBtn.style.cssText = 'padding:7px 12px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
     dlBtn.onclick = () => {
       if (!secretValue) return;
       markSecretSaved();
@@ -584,9 +633,9 @@ export function showOneTimeSecretDialog({
     if (showPrint) {
       printBtn = document.createElement('button');
       printBtn.type = 'button';
+      printBtn.className = 'pqc-modal-btn';
       printBtn.dataset.pqcSecretPrint = '1';
       printBtn.textContent = 'Print Emergency Kit';
-      printBtn.style.cssText = 'padding:7px 12px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
       printBtn.onclick = () => {
         if (!secretValue) return;
         const html = buildEmergencyKitHtml({
@@ -747,7 +796,7 @@ export function showOneTimeSecretDialog({
 
     if (printBtn) bar.append(copyBtn, dlBtn, printBtn, closeBtn);
     else bar.append(copyBtn, dlBtn, closeBtn);
-    overlay.append(heading, desc, pre);
+    overlay.append(headRow, desc, pre);
     if (groupsGrid) overlay.append(groupsGrid);
     if (spotCheckBox) overlay.append(spotCheckBox);
     if (ackWrap) overlay.append(ackWrap);

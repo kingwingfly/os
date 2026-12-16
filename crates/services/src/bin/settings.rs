@@ -1583,7 +1583,7 @@ impl SettingsApp {
                         &p.sysroot_slug,
                         p.backing.as_str(),
                         p.read_only,
-                        "2.0.0-os",
+                        "1.0.0-os",
                     );
                     run_bootctl_cmd(
                         self.uid,
@@ -1597,7 +1597,7 @@ impl SettingsApp {
                             "--initrd".into(),
                             "/initramfs-os.img".into(),
                             "--version".into(),
-                            "2.0.0-os".into(),
+                            "1.0.0-os".into(),
                             "--sort-key".into(),
                             "os-cloud".into(),
                             "--options".into(),
@@ -1821,7 +1821,7 @@ impl SettingsApp {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("3.0.0-os")
+                    .unwrap_or("1.0.0-os")
                     .to_owned();
                 let linux_clean = linux
                     .as_deref()

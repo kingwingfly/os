@@ -179,7 +179,7 @@
   }
 
   const CATALOG_TAR_IDLE_HINT =
-    'No archive selected. Safety pre-check inspects .tar/.tar.gz (preserves ELF binaries & rejects unsafe paths/quotas) and computes archive_sha384 only — import & push COWP packs via importctl, then enter the committed os-cowfs Merkle root SHA-384 below.';
+    'No archive selected. Optional pre-check validates archive safety before importing.';
 
   function resetCatalogSessionState() {
     catalogLoadSeq += 1;
@@ -462,13 +462,46 @@
     return node;
   }
 
+  function setTooltip(node, text, pos, align) {
+    if (!node) return node;
+    if (text) {
+      node.setAttribute('data-tooltip', text);
+      if (pos) node.setAttribute('data-tooltip-pos', pos);
+      if (align) node.setAttribute('data-tooltip-align', align);
+    } else {
+      node.removeAttribute('data-tooltip');
+      node.removeAttribute('data-tooltip-pos');
+      node.removeAttribute('data-tooltip-align');
+    }
+    return node;
+  }
+
+  function makePqcBadge(label, tooltip) {
+    const b = el('span', 'pqc-badge', label);
+    b.tabIndex = 0;
+    if (tooltip) setTooltip(b, tooltip);
+    return b;
+  }
+
+  function makeInfoTip(tooltip, ariaLabel = 'More info') {
+    const tip = el('span', 'info-tip', 'i');
+    tip.tabIndex = 0;
+    tip.setAttribute('role', 'img');
+    tip.setAttribute('aria-label', ariaLabel);
+    if (tooltip) setTooltip(tip, tooltip);
+    return tip;
+  }
+
   function renderMeta(dl, rows) {
     dl.replaceChildren();
-    for (const [label, value, title] of rows) {
+    for (const [label, value, tip] of rows) {
       const wrap = el('div', 'meta-item');
       wrap.append(el('dt', null, label));
       const dd = el('dd', null, value);
-      if (title) dd.title = title;
+      if (tip) {
+        dd.tabIndex = 0;
+        setTooltip(dd, tip);
+      }
       wrap.append(dd);
       dl.append(wrap);
     }
@@ -575,8 +608,11 @@
 
     const cloudBadge = root.querySelector('[data-cloud-badge]');
     if (cloudBadge) {
-      cloudBadge.textContent = signedIn ? 'ServiceAuth v2' : 'Offline / Signed out';
+      cloudBadge.textContent = signedIn ? 'Signed in' : 'Offline / Signed out';
       cloudBadge.classList.toggle('badge-online', signedIn);
+      setTooltip(cloudBadge, signedIn ? 'Authenticated Cloud session' : '');
+      if (signedIn) cloudBadge.tabIndex = 0;
+      else cloudBadge.removeAttribute('tabindex');
     }
 
     if (signedIn && cloudAuthTab !== 'signin') cloudAuthTab = 'signin';
@@ -656,9 +692,16 @@
     if (forkBadge) {
       forkBadge.hidden = !local.forked_from;
       if (local.forked_from) {
-        forkBadge.title = local.ephemeral_if_unmodified
-          ? `O(1) fork of ${local.forked_from} (pruned on clean shutdown if unmodified)`
-          : `Modified O(1) fork of ${local.forked_from} (retained)`;
+        forkBadge.tabIndex = 0;
+        setTooltip(
+          forkBadge,
+          local.ephemeral_if_unmodified
+            ? `Copy-on-write fork of ${local.forked_from} (pruned on clean shutdown if unmodified)`
+            : `Modified copy-on-write fork of ${local.forked_from} (retained)`,
+        );
+      } else {
+        setTooltip(forkBadge, '');
+        forkBadge.removeAttribute('tabindex');
       }
     }
 
@@ -1392,8 +1435,12 @@
       if (statusEl) {
         statusEl.dataset.archiveSha384 = info.archive_sha384;
         statusEl.className = 'catalog-tar-status card-sub is-ok';
-        const elfNote = info.elfCount > 0 ? ` (${info.elfCount} ELF binary file(s) preserved faithfully)` : '';
-        statusEl.textContent = `Archive safety pre-check passed: ${info.entries} entry(s)${elfNote}, ${formatCatalogBytes(info.totalBytes)} · archive_sha384 ${info.archive_sha384.slice(0, 20)}… (NOT a cowtree root_digest_sha384 — import into os-cowfs & push COWP packs via importctl, then paste the committed Merkle root SHA-384 below).`;
+        const elfNote = info.elfCount > 0 ? ` (${info.elfCount} ELF preserved)` : '';
+        statusEl.textContent = `Archive OK: ${info.entries} entr${info.entries === 1 ? 'y' : 'ies'}${elfNote}, ${formatCatalogBytes(info.totalBytes)} · archive ${info.archive_sha384.slice(0, 16)}…`;
+        setTooltip(
+          statusEl,
+          'Raw archive_sha384 is NOT the committed cowtree root_digest_sha384 — import into os-cowfs via importctl and paste the committed Merkle root SHA-384 below.',
+        );
       }
     } catch (err) {
       if (catalogLoadSeq !== startSeq) return;
@@ -1539,7 +1586,7 @@
     for (const k of wrapped) {
       const o = document.createElement('option');
       o.value = k.id;
-      const rotTag = k.rotation_required ? ' · ROTATION REQUIRED' : '';
+      const rotTag = k.rotation_required ? ' · Rotation required' : '';
       o.textContent = `${k.slug || k.id} (${k.id} · v${k.key_version}${rotTag})`;
       if (k.rotation_required) o.disabled = true;
       keySel.append(o);
@@ -1632,7 +1679,7 @@
     if (togglePubBtn) {
       togglePubBtn.hidden = !signedIn;
       togglePubBtn.disabled = busy;
-      togglePubBtn.textContent = catalogPublishOpen ? 'Hide Import & Publish' : 'Import & Publish DDI';
+      togglePubBtn.textContent = catalogPublishOpen ? 'Hide Publish' : 'Import & Publish';
     }
     if (refreshBtn) refreshBtn.disabled = busy || !signedIn || catalogLoading;
     if (!signedIn) return;
@@ -1641,18 +1688,20 @@
     if (drawer) drawer.hidden = !catalogPublishOpen;
     const digestInp = root.querySelector('[data-catalog-pub-digest]');
     if (digestInp) {
-      digestInp.placeholder = '96-hex os-cowfs cowtree Merkle root SHA-384 (from imported volume / COWP snapshot — NOT raw .tar archive_sha384)';
+      digestInp.placeholder = '96-char SHA-384 Merkle root';
+      setTooltip(digestInp, 'Committed os-cowfs cowtree Merkle root SHA-384 (from imported volume or COWP snapshot — NOT raw .tar archive_sha384)');
     }
     const ociPubInp = root.querySelector('[data-catalog-pub-oci]');
     if (ociPubInp) {
-      ociPubInp.placeholder = 'acme/my-rootfs@sha256:<64 lowercase hex> (digest-pinned; tag-only rejected)';
+      ociPubInp.placeholder = 'org/image@sha256:<64 hex>';
+      setTooltip(ociPubInp, 'Digest-pinned OCI reference (tag-only references are rejected)');
     }
 
     const vaultNote = root.querySelector('[data-catalog-pub-vault-note]');
     if (vaultNote) {
       if (!cloud.vault_unlocked) {
         vaultNote.hidden = false;
-        vaultNote.textContent = 'Vault is currently locked — unlock your PQC vault in Security before dual-signing a catalog DDI.';
+        vaultNote.textContent = 'Vault is locked — unlock your Key Vault in Accounts & Cloud before signing.';
       } else {
         vaultNote.hidden = true;
         vaultNote.textContent = '';
@@ -1747,18 +1796,22 @@
       const epochNote = Number.isInteger(catalogMeta.trust_epoch) ? ` (epoch ${catalogMeta.trust_epoch})` : '';
       const trustTag = activeSha
         ? `trust ${activeSha.slice(0, 12)}…${epochNote}`
-        : 'no local OS_IMAGE_TRUST_SHA384 pin loaded';
+        : 'no local root trust pin loaded';
       const scopeNote = catalogMeta.target_scope_org
-        ? ` · verifying pins for claim target org:${catalogMeta.target_scope_org}`
+        ? ` · scope org:${catalogMeta.target_scope_org}`
         : '';
       const delWarn = catalogMeta.delegations_error
-        ? ` · official_public revocation check failed closed (${catalogMeta.delegations_error})`
+        ? ` · revocation check failed closed (${catalogMeta.delegations_error})`
         : '';
-      summaryEl.textContent = `Independent client-side verification (ML-DSA-87 + SLH-DSA-SHA2-256s): ${catalogMeta.pins_count} active publisher pin(s) loaded${scopeNote} · ${trustTag}${delWarn}. Raw metadata pubkeys are never trusted.`;
+      summaryEl.textContent = `Verified locally · ${catalogMeta.pins_count} pin${catalogMeta.pins_count === 1 ? '' : 's'}${scopeNote}${delWarn}`;
+      setTooltip(
+        summaryEl,
+        `ML-DSA-87 + SLH-DSA-SHA2-256s · ${trustTag}. Verified independently against publisher pins; raw metadata pubkeys are never trusted.`,
+      );
     }
     listEl.replaceChildren();
     if (catalogLoading) {
-      listEl.append(el('div', 'iam-empty', 'Loading catalog and verifying dual ML-DSA-87 + SLH-DSA-SHA2-256s signatures via pqc_verify_bg.wasm…'));
+      listEl.append(el('div', 'iam-empty', 'Loading and verifying catalog…'));
       return;
     }
     if (catalogError) {
@@ -1789,8 +1842,15 @@
       const vBadgeClass = v.status === 'verified'
         ? 'badge badge-verified'
         : (v.status === 'unpinned' ? 'badge badge-unpinned' : 'badge badge-tampered');
-      const vBadge = el('span', vBadgeClass, v.badge || 'Invalid Signature / Tampered');
-      vBadge.title = v.reason || '';
+      const vBadgeText = v.status === 'verified'
+        ? (v.badge && /dual/i.test(v.badge) ? 'Dual-Signed' : 'Verified')
+        : (v.status === 'unpinned' ? 'Unpinned' : 'Invalid');
+      const vBadge = el('span', vBadgeClass, vBadgeText);
+      vBadge.tabIndex = 0;
+      const vTip = v.status === 'verified'
+        ? `${v.reason || v.badge || 'Verified locally'} · ML-DSA-87 + SLH-DSA-SHA2-256s`
+        : (v.reason || v.badge || 'Invalid signature or tampered image');
+      setTooltip(vBadge, vTip);
       vBadge.dataset.catalogVerifyStatus = v.status;
       titleBox.append(vBadge);
 
@@ -2009,7 +2069,7 @@
         const vInp = document.createElement('input');
         vInp.type = 'text';
         vInp.maxLength = 128;
-        vInp.value = item.version || '3.0.0-os';
+        vInp.value = item.version || '1.0.0-os';
         vInp.dataset.catalogBootVersion = item.id;
         vLbl.append(vInp);
         grid.append(idLbl, tLbl, vLbl);
@@ -2274,7 +2334,7 @@
       const esc = CSS.escape(item.id);
       const entry_id = (root.querySelector(`[data-catalog-boot-id="${esc}"]`)?.value || '').trim();
       const title = (root.querySelector(`[data-catalog-boot-title="${esc}"]`)?.value || '').trim();
-      const version = (root.querySelector(`[data-catalog-boot-version="${esc}"]`)?.value || '').trim() || '3.0.0-os';
+      const version = (root.querySelector(`[data-catalog-boot-version="${esc}"]`)?.value || '').trim() || '1.0.0-os';
       const options = (root.querySelector(`[data-catalog-boot-opts="${esc}"]`)?.value || '').trim();
       const set_default = Boolean(root.querySelector(`[data-catalog-boot-default="${esc}"]`)?.checked);
       if (!entry_id || !title || !options) {
@@ -2984,20 +3044,29 @@
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
           const title = el('div', 'iam-row-title');
+          const algBadge = makePqcBadge(
+            p.allow_classical_rsa ? 'PQC + RSA' : 'PQC Only',
+            p.allow_classical_rsa
+              ? 'ML-DSA-87 + classical RSA fallback (PS384 / RS384 / RS256)'
+              : 'ML-DSA-87 only (classical RSA disabled)',
+          );
+          if (!p.allow_classical_rsa) algBadge.classList.add('pqc-badge-strong');
           title.append(
             el('strong', null, `${p.display_name || p.slug} (${p.slug})`),
-            el(
-              'span',
-              p.allow_classical_rsa ? 'badge badge-accent' : 'badge badge-online',
-              p.allow_classical_rsa ? 'ML-DSA-87 + RSA opt-in' : 'Pure ML-DSA-87',
-            ),
+            algBadge,
           );
           main.append(title);
           main.append(el('span', 'iam-row-sub', `${p.issuer}${p.verified_domain ? ` · domain=${p.verified_domain}` : ''}`));
           const acts = el('div', 'iam-row-actions');
-          const rsaBtn = el('button', 'btn-secondary', p.allow_classical_rsa ? 'Enforce ML-DSA-87 Only' : 'Allow Classical RSA');
+          const rsaBtn = el('button', 'btn-secondary', p.allow_classical_rsa ? 'Enforce PQC Only' : 'Allow RSA Fallback');
           rsaBtn.type = 'button';
           rsaBtn.dataset.iamOidcToggleRsa = p.slug;
+          setTooltip(
+            rsaBtn,
+            p.allow_classical_rsa
+              ? 'Restrict provider tokens to ML-DSA-87 signatures only'
+              : 'Allow classical RSA (PS384/RS384/RS256) fallback alongside ML-DSA-87',
+          );
           acts.append(
             rsaBtn,
             el('span', p.enabled ? 'badge badge-online' : 'badge', p.enabled ? 'enabled' : 'disabled'),
@@ -3147,7 +3216,7 @@
           );
           main.append(title);
           const by = inv.invited_by_username ? `Invited by ${inv.invited_by_username}` : `Invited by uid=${inv.invited_by ?? '?'}`;
-          main.append(el('span', 'iam-row-sub', `${by} · expires ${formatEpochTs(inv.expires_at)} · Joining exchanges zero volume DEKs`));
+          main.append(el('span', 'iam-row-sub', `${by} · expires ${formatEpochTs(inv.expires_at)}`));
           const acts = el('div', 'iam-row-actions');
           const acc = el('button', 'btn-primary', 'Accept');
           acc.type = 'button';
@@ -3335,24 +3404,38 @@
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
           const title = el('div', 'iam-row-title');
+          const custodyBadge = el('span', isOffline ? 'badge' : 'badge badge-online', isOffline ? 'Offline CI' : 'Wrapped');
+          custodyBadge.tabIndex = 0;
+          setTooltip(
+            custodyBadge,
+            isOffline
+              ? 'Public keys only · 0 server wraps · signs offline in CI'
+              : 'Private seed wrapped to active org owners\' ML-KEM-1024 keys',
+          );
           title.append(
             el('strong', null, k.slug || k.id),
-            el('span', isOffline ? 'badge' : 'badge badge-online', isOffline ? 'Offline CI (Pubkey Only)' : 'Wrapped (ZK Owners)'),
+            custodyBadge,
             el('span', 'badge badge-accent', `v${k.key_version || 1}`),
           );
           if (needsRot) {
-            title.append(el('span', 'badge badge-warn', 'rotation_required'));
+            const rotBadge = el('span', 'badge badge-warn', 'Rotation required');
+            rotBadge.tabIndex = 0;
+            setTooltip(rotBadge, 'Key requires rotation before signing new images');
+            title.append(rotBadge);
           }
           if (isRevoked) {
             title.append(el('span', 'badge badge-danger', 'revoked'));
           }
           main.append(title);
-          const sub = el(
-            'span',
-            'iam-row-sub',
-            `id=${k.id} · ML-DSA-87 ${shortHex(k.dsa_kid_hex)} · SLH-DSA ${shortHex(k.slh_kid_hex)}${isOffline ? ' · 0 server wraps' : ` · ${k.wrap_count ?? 0} owner wrap(s)`}`,
+          const sub = el('div', 'iam-row-sub iam-row-sub-inline');
+          sub.append(el('span', null, `${k.id} · ${isOffline ? '0 server wraps' : `${k.wrap_count ?? 0} owner wrap${k.wrap_count === 1 ? '' : 's'}`}`));
+          const fpChip = el('span', 'chip chip-mono', `fp ${shortHex(k.dsa_kid_hex, 8)}`);
+          fpChip.tabIndex = 0;
+          setTooltip(
+            fpChip,
+            `ML-DSA-87 KID: ${k.dsa_kid_hex || '—'} · SLH-DSA-SHA2-256s KID: ${k.slh_kid_hex || '—'}`,
           );
-          sub.title = `dsa_kid=${k.dsa_kid_hex || ''}\nslh_kid=${k.slh_kid_hex || ''}`;
+          sub.append(fpChip);
           main.append(sub);
           const acts = el('div', 'iam-row-actions');
           if (!isRevoked) {
@@ -3394,11 +3477,15 @@
           );
           if (p.revoked_at) title.append(el('span', 'badge badge-danger', 'revoked'));
           main.append(title);
-          const sub = el(
-            'span',
-            'iam-row-sub',
-            `key=${p.publisher_key_id} · ML-DSA-87 ${shortHex(p.dsa_kid_hex)} · SLH-DSA ${shortHex(p.slh_kid_hex)} · pinned by ${p.pinned_by_username || `uid=${p.pinned_by ?? '?'}`}`,
+          const sub = el('div', 'iam-row-sub iam-row-sub-inline');
+          sub.append(el('span', null, `${p.publisher_key_id} · pinned by ${p.pinned_by_username || `uid=${p.pinned_by ?? '?'}`}`));
+          const fpChip = el('span', 'chip chip-mono', `fp ${shortHex(p.dsa_kid_hex, 8)}`);
+          fpChip.tabIndex = 0;
+          setTooltip(
+            fpChip,
+            `ML-DSA-87 KID: ${p.dsa_kid_hex || '—'} · SLH-DSA-SHA2-256s KID: ${p.slh_kid_hex || '—'}`,
           );
+          sub.append(fpChip);
           main.append(sub);
           const acts = el('div', 'iam-row-actions');
           const rmBtn = el('button', 'btn-danger', 'Unpin');
@@ -3496,11 +3583,12 @@
             main.append(el('span', 'iam-row-sub', `KEM ${shortHex(r.requester_kem_kid_hex)} · requested ${formatEpochTs(r.created_at)} · id=${r.id}`));
             const acts = el('div', 'iam-row-actions');
             if (st === 'pending' && data.caller_can_approve) {
-              const appBtn = el('button', 'btn-primary', 'Approve (Wrap DEK in Vault)');
+              const appBtn = el('button', 'btn-primary', 'Approve');
               appBtn.type = 'button';
               appBtn.disabled = busy || Boolean(data.rekey_required) || Boolean(r.key_stale) || !r.requester_kem_pk_b64;
-              if (data.rekey_required) appBtn.title = 'Rotate DEK before approving new requests (rekey_required).';
-              else if (r.key_stale || !r.requester_kem_pk_b64) appBtn.title = 'Requester active KEM key does not match request.';
+              if (data.rekey_required) setTooltip(appBtn, 'Rotate DEK before approving new requests.');
+              else if (r.key_stale || !r.requester_kem_pk_b64) setTooltip(appBtn, 'Requester active KEM key does not match request.');
+              else setTooltip(appBtn, 'Wraps volume DEK in local vault');
               appBtn.dataset.iamDekApprove = r.id;
               appBtn.dataset.iamDekKid = r.requester_kem_kid_hex || '';
               appBtn.dataset.iamDekPk = r.requester_kem_pk_b64 || '';
@@ -3529,9 +3617,14 @@
 
     const head = el('header', 'card-head');
     const titleWrap = el('div');
+    const titleH2 = el('h2', 'title-with-meta');
+    titleH2.append(
+      document.createTextNode('Key Vault '),
+      makePqcBadge('PQC Encrypted', 'CNSA 2.0 · ML-KEM-1024 + ML-DSA-87 held in isolated Worker memory'),
+    );
     titleWrap.append(
-      el('h2', null, 'Post-Quantum Vault Custody (CNSA 2.0)'),
-      el('p', 'card-sub', 'ML-KEM-1024 + ML-DSA-87 user secrets stay in dedicated kernel Worker memory; optional split-share reload wrapping protects against storage-only or server-only compromise.'),
+      titleH2,
+      el('p', 'card-sub', 'User secrets stay isolated in memory with optional reload unlock wrapping.'),
     );
     const badge = el('span', 'badge', 'Signed out');
     badge.dataset.vaultBadge = '1';
@@ -3552,12 +3645,11 @@
     const reminderRow = el('div', 'sysroot-admin-row');
     reminderRow.dataset.vaultRecoveryReminder = '1';
     reminderRow.hidden = true;
-    const remText = el('div');
+    const remText = el('div', 'vault-rem-text');
     const remBadge = el('span', 'badge badge-accent', 'Recovery key unverified');
-    remBadge.style.marginRight = '8px';
     remText.append(
       remBadge,
-      el('span', 'card-sub', 'Confirm your saved offline recovery key with a quick client-side check.'),
+      el('span', 'card-sub', 'Confirm your saved offline recovery key locally.'),
     );
     const remBtn = el('button', 'btn-secondary', 'Verify in Security…');
     remBtn.type = 'button';
@@ -3566,7 +3658,7 @@
     card.append(reminderRow);
 
     // Enroll vault (shown when signedIn && keyless)
-    const enrollBox = el('div', 'iam-inline-form');
+    const enrollBox = el('div', 'iam-inline-form mt-10');
     enrollBox.dataset.vaultEnrollBox = '1';
     enrollBox.hidden = true;
     const enrollPass = document.createElement('input');
@@ -3581,7 +3673,7 @@
     card.append(enrollBox);
 
     // Unlock vault (shown when signedIn && !keyless && !vault_unlocked)
-    const unlockBox = el('div', 'iam-inline-form');
+    const unlockBox = el('div', 'iam-inline-form mt-10');
     unlockBox.dataset.vaultUnlockBox = '1';
     unlockBox.hidden = true;
     const unlockPass = document.createElement('input');
@@ -3599,9 +3691,10 @@
     const lockBox = el('div', 'card-actions');
     lockBox.dataset.vaultLockBox = '1';
     lockBox.hidden = true;
-    const lockBtn = el('button', 'btn-secondary', 'Lock Vault & Zeroize Memory');
+    const lockBtn = el('button', 'btn-secondary', 'Lock Vault');
     lockBtn.type = 'button';
     lockBtn.dataset.vaultLockBtn = '1';
+    setTooltip(lockBtn, 'Zeroizes secret key material from Worker memory');
     lockBox.append(lockBtn);
     card.append(lockBox);
 
@@ -3610,8 +3703,8 @@
     const prefRow = el('div', 'pref-row');
     const prefText = el('div');
     prefText.append(
-      el('strong', null, 'Strict volatile-only key custody'),
-      el('p', 'pref-desc', 'Clears server unlock share and IndexedDB wrap blob immediately. Requires vault passphrase re-entry after every page reload.'),
+      el('strong', null, 'Strict volatile-only custody'),
+      el('p', 'pref-desc', 'Clears cached unlock share immediately; requires vault passphrase after every reload.'),
     );
     const volSwitch = el('button', 'switch');
     volSwitch.type = 'button';
@@ -3628,7 +3721,8 @@
     const pwDetails = el('details', 'vault-details');
     pwDetails.dataset.vaultPwSection = '1';
     const pwSummary = el('summary', 'vault-summary');
-    pwSummary.append(el('span', null, 'Change Cloud Password (Signed Re-Auth)'));
+    pwSummary.append(el('span', null, 'Change Cloud Password'));
+    setTooltip(pwSummary, 'Signed re-authentication');
     pwDetails.append(pwSummary);
     const pwForm = el('div', 'iam-inline-form');
     const pwOld = document.createElement('input');
@@ -3662,7 +3756,8 @@
     recUser.dataset.vaultRecUser = '1';
     const recKey = document.createElement('input');
     recKey.type = 'text';
-    recKey.placeholder = 'Recovery key (XXXXXXXX-XXXXXXXX-…)';
+    recKey.className = 'input-mono';
+    recKey.placeholder = 'Recovery key';
     recKey.autocomplete = 'off';
     recKey.dataset.vaultRecKey = '1';
     const recNewPw = document.createElement('input');
@@ -3677,29 +3772,16 @@
     recDetails.append(recForm);
     card.append(recDetails);
 
-    // Identity Key Rotation form
-    const rotDetails = el('details', 'vault-details');
-    rotDetails.dataset.vaultRotSection = '1';
-    const rotSummary = el('summary', 'vault-summary');
-    rotSummary.append(el('span', null, 'Rotate Identity Keys (ML-KEM-1024 + ML-DSA-87)'));
-    rotDetails.append(rotSummary);
-    const rotForm = el('div', 'iam-inline-form');
-    const rotPass = document.createElement('input');
-    rotPass.type = 'password';
-    rotPass.placeholder = 'Current password';
-    rotPass.autocomplete = 'current-password';
-    rotPass.dataset.vaultRotPass = '1';
-    const rotRk = document.createElement('input');
-    rotRk.type = 'text';
-    rotRk.placeholder = 'Recovery key';
-    rotRk.autocomplete = 'off';
-    rotRk.dataset.vaultRotRk = '1';
-    const rotBtn = el('button', 'btn-secondary', 'Rotate Identity');
-    rotBtn.type = 'button';
-    rotBtn.dataset.vaultRotSubmit = '1';
-    rotForm.append(rotPass, rotRk, rotBtn);
-    rotDetails.append(rotForm);
-    card.append(rotDetails);
+    // Single link to Security tab for recovery verification & identity key rotation
+    const secRow = el('div', 'vault-security-row');
+    secRow.dataset.vaultSecurityLinkRow = '1';
+    secRow.hidden = true;
+    secRow.append(el('span', null, 'Recovery key verification & identity key rotation'));
+    const secLinkBtn = el('button', 'link-btn', 'Open Security →');
+    secLinkBtn.type = 'button';
+    secLinkBtn.dataset.vaultOpenSecurity = '1';
+    secRow.append(secLinkBtn);
+    card.append(secRow);
 
     const sysrootsCard = accountsPane.querySelector('[data-sysroots-card]');
     if (sysrootsCard) accountsPane.insertBefore(card, sysrootsCard);
@@ -3739,18 +3821,28 @@
       if (!signedIn) {
         badge.textContent = 'Signed out';
         badge.className = 'badge';
+        setTooltip(badge, '');
+        badge.removeAttribute('tabindex');
       } else if (statusError) {
         badge.textContent = isIntegrityError ? 'Storage Integrity Error' : 'Vault Status Error';
         badge.className = 'badge badge-danger';
+        setTooltip(badge, statusError);
+        badge.tabIndex = 0;
       } else if (keyless) {
         badge.textContent = 'Keyless — Enroll Required';
         badge.className = 'badge badge-accent';
+        setTooltip(badge, '');
+        badge.removeAttribute('tabindex');
       } else if (unlocked) {
-        badge.textContent = 'Unlocked in Kernel';
+        badge.textContent = 'Unlocked';
         badge.className = 'badge badge-online';
+        setTooltip(badge, 'Unlocked in isolated kernel Worker memory');
+        badge.tabIndex = 0;
       } else {
         badge.textContent = 'Locked';
         badge.className = 'badge';
+        setTooltip(badge, '');
+        badge.removeAttribute('tabindex');
       }
     }
 
@@ -3759,7 +3851,13 @@
       const rows = [
         ['Vault User ID', cloud?.user_id || '—'],
         ['Key Version', cloud?.key_version ? `v${cloud.key_version}` : '—'],
-        ['Reload Custody', strictVolatile ? 'Strict volatile-only (re-enter passphrase on reload)' : 'Split-share IDB wrap (30 min idle auto-lock)'],
+        [
+          'Reload Custody',
+          strictVolatile ? 'Volatile only' : 'Auto-unlock across reloads',
+          strictVolatile
+            ? 'Strict volatile-only: re-enter passphrase on every reload'
+            : 'Split-share IndexedDB wrap · 30 min idle auto-lock',
+        ],
       ];
       if (signedIn && statusError) {
         rows.push(['Server Vault Status', statusCode || 'error']);
@@ -3781,12 +3879,12 @@
     const unlockBox = card.querySelector('[data-vault-unlock-box]');
     const lockBox = card.querySelector('[data-vault-lock-box]');
     const pwSection = card.querySelector('[data-vault-pw-section]');
-    const rotSection = card.querySelector('[data-vault-rot-section]');
+    const secLinkRow = card.querySelector('[data-vault-security-link-row]');
     if (enrollBox) enrollBox.hidden = !(signedIn && keyless);
     if (unlockBox) unlockBox.hidden = !(signedIn && !keyless && !unlocked);
     if (lockBox) lockBox.hidden = !(signedIn && !keyless && unlocked);
     if (pwSection) pwSection.hidden = !(signedIn && !keyless);
-    if (rotSection) rotSection.hidden = !(signedIn && !keyless);
+    if (secLinkRow) secLinkRow.hidden = !(signedIn && !keyless);
 
     const volSwitch = card.querySelector('[data-vault-strict-volatile]');
     if (volSwitch) {
@@ -3828,14 +3926,15 @@
 
     const remBadge = root.querySelector('[data-recovery-reminder-badge]');
     if (remBadge) {
+      remBadge.tabIndex = 0;
       if (verifiedAt) {
         remBadge.textContent = 'Verified locally';
         remBadge.className = 'badge badge-online';
-        remBadge.title = `Verified on this device at ${verifiedAt}`;
+        setTooltip(remBadge, `Verified on this device at ${verifiedAt}`);
       } else {
         remBadge.textContent = 'Not yet verified locally';
         remBadge.className = 'badge badge-accent';
-        remBadge.title = 'Run a client-side dry-run check to confirm your saved recovery key.';
+        setTooltip(remBadge, 'Run a client-side dry-run check to confirm your saved recovery key.');
       }
     }
 
@@ -3859,10 +3958,12 @@
       if (recoveryVerifyFeedback && recoveryVerifyFeedback.text) {
         statusEl.hidden = false;
         statusEl.textContent = recoveryVerifyFeedback.text;
-        statusEl.style.color = recoveryVerifyFeedback.ok ? 'var(--success)' : 'var(--danger)';
+        statusEl.classList.toggle('recovery-status-ok', Boolean(recoveryVerifyFeedback.ok));
+        statusEl.classList.toggle('recovery-status-err', !recoveryVerifyFeedback.ok);
       } else {
         statusEl.hidden = true;
         statusEl.textContent = '';
+        statusEl.classList.remove('recovery-status-ok', 'recovery-status-err');
       }
     }
 
@@ -3920,7 +4021,11 @@
     rsaChk.type = 'checkbox';
     rsaChk.checked = false;
     rsaChk.dataset.iamOidcAllowRsa = '1';
-    rsaLabel.append(rsaChk, el('span', null, 'Allow classical RSA (PS384/RS384/RS256 opt-in; default ML-DSA-87 only)'));
+    rsaLabel.append(
+      rsaChk,
+      el('span', null, 'Allow RSA fallback'),
+      makeInfoTip('Allow classical RSA (PS384/RS384/RS256) opt-in; default is ML-DSA-87 only.'),
+    );
     const saveBtn = el('button', 'btn-primary', '+ Save OIDC Provider');
     saveBtn.type = 'button';
     saveBtn.dataset.iamOidcSave = '1';
@@ -4026,29 +4131,45 @@
         const sr = sel.sr;
         const claimGen = Number(sr.claim_generation || 0);
         metaChips.append(el('span', selectedIsBootable ? 'chip chip-ok' : 'chip', selectedIsBootable ? 'Bootable OS' : 'Data Volume'));
+
         if (sr.backing === 'cowfs') {
-          metaChips.append(el('span', 'chip chip-ok', 'os-cowfs · ZK Encrypted · RWO/ROX'));
+          const engChip = el('span', 'chip chip-ok', 'os-cowfs · Encrypted');
+          engChip.tabIndex = 0;
+          setTooltip(engChip, 'Client-side zero-knowledge encrypted os-cowfs volume (RWO/ROX)');
+          metaChips.append(engChip);
         } else if (sr.backing === 'cloudfs') {
-          metaChips.append(el('span', claimGen > 0 ? 'chip chip-gen' : 'chip chip-warn', claimGen > 0 ? `gen #${claimGen}` : 'gen unavailable'));
-          metaChips.append(el('span', 'chip chip-warn', 'Non-ZK server-mediated concurrent RWX'));
+          const engChip = el(
+            'span',
+            claimGen > 0 ? 'chip chip-gen' : 'chip chip-warn',
+            claimGen > 0 ? `cloudfs · gen #${claimGen}` : 'cloudfs · gen unavailable',
+          );
+          engChip.tabIndex = 0;
+          setTooltip(engChip, 'Non-ZK server-mediated concurrent RWX filestore / NFS claim');
+          metaChips.append(engChip);
         } else if (sr.backing === 'oci') {
           const pub = sr.storage_class === 'os-cowfs-ddi-public' || sr.zk_encrypted === false;
-          metaChips.append(el('span', 'chip chip-ok', pub ? 'os-cowfs DDI · Official Public · RO' : 'os-cowfs DDI · ZK Encrypted · RO'));
+          const engChip = el('span', 'chip chip-ok', pub ? 'DDI · Official' : 'DDI · Encrypted');
+          engChip.tabIndex = 0;
+          setTooltip(engChip, pub ? 'os-cowfs DDI · Official Public · RO · dual-signed' : 'os-cowfs DDI · ZK Encrypted · RO · dual-signed');
+          metaChips.append(engChip);
         } else {
           metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
         }
-        metaChips.append(el('span', 'chip', sr.id));
+
         const mp = `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
-        metaChips.append(el('span', 'chip', `attach: ${mp}`));
-        if (sr.volume_id) metaChips.append(el('span', 'chip', `volume: ${sr.volume_id}`));
-        if (sr.catalog_id) metaChips.append(el('span', 'chip chip-ok', `catalog: ${sr.catalog_id}`));
-        if (sr.expected_root_sha384) metaChips.append(el('span', 'chip', `sha384: ${String(sr.expected_root_sha384).slice(0, 16)}…`));
-        if (sr.image_ref) metaChips.append(el('span', 'chip', `image: ${sr.image_ref}`));
+        const detailLines = [`ID: ${sr.id}`];
+        if (sr.volume_id) detailLines.push(`Volume: ${sr.volume_id}`);
+        if (sr.catalog_id) detailLines.push(`Catalog: ${sr.catalog_id}`);
+        if (sr.expected_root_sha384) detailLines.push(`SHA-384: ${String(sr.expected_root_sha384).slice(0, 24)}…`);
+        if (sr.image_ref) detailLines.push(`Image: ${sr.image_ref}`);
         if (sr.labels && typeof sr.labels === 'object') {
-          for (const [k, v] of Object.entries(sr.labels)) {
-            metaChips.append(el('span', 'chip', `${k}=${v}`));
-          }
+          const labelPairs = Object.entries(sr.labels).map(([k, v]) => `${k}=${v}`);
+          if (labelPairs.length) detailLines.push(`Labels: ${labelPairs.join(', ')}`);
         }
+        const mpChip = el('span', 'chip chip-mono', mp);
+        mpChip.tabIndex = 0;
+        setTooltip(mpChip, detailLines.join(' · '));
+        metaChips.append(mpChip);
       } else {
         metaChips.append(el('span', 'chip', 'Create an explicit os-cowfs volume or cloudfs filestore claim in this namespace.'));
       }
@@ -4085,7 +4206,7 @@
     if (deleteBtn) {
       deleteBtn.hidden = !sel?.sr || !canWrite;
       deleteBtn.disabled = busy || !sel?.sr || selectedForcedRo;
-      deleteBtn.title = selectedForcedRo ? 'Volume is pinned read-only in this Cloud session.' : '';
+      setTooltip(deleteBtn, selectedForcedRo ? 'Volume is pinned read-only in this Cloud session.' : '');
       deleteBtn.textContent = sel?.sr && pendingDeleteClaimId === sel.sr.id ? 'Confirm Delete' : 'Delete Claim';
     }
     if (bootstrapBtn) {
@@ -4459,7 +4580,7 @@
     if (e.target.closest('[data-boot-add-submit]')) {
       const entryId = (root.querySelector('[data-boot-add-id]')?.value || '').trim();
       const title = (root.querySelector('[data-boot-add-title]')?.value || '').trim();
-      const version = (root.querySelector('[data-boot-add-version]')?.value || '').trim() || '3.0.0-os';
+      const version = (root.querySelector('[data-boot-add-version]')?.value || '').trim() || '1.0.0-os';
       const options = (root.querySelector('[data-boot-add-options]')?.value || '').trim();
       const setDefault = Boolean(root.querySelector('[data-boot-add-default]')?.checked);
       if (!entryId || !title || !options) {
@@ -4530,21 +4651,6 @@
       if (kInp) kInp.value = '';
       if (pInp) pInp.value = '';
       send({ t: 'vault_action', op: 'recover', username, recovery_key, new_password });
-      return;
-    }
-    if (e.target.closest('[data-vault-rot-submit]')) {
-      const pInp = root.querySelector('[data-vault-rot-pass]');
-      const kInp = root.querySelector('[data-vault-rot-rk]');
-      const password = pInp?.value || '';
-      const recovery_key = (kInp?.value || '').trim();
-      if (!password || !recovery_key) { showToast('error', 'Enter current password and recovery key.'); return; }
-      if (pInp) pInp.value = '';
-      if (kInp) kInp.value = '';
-      pendingRecoveryRotate = {
-        userId: state?.cloud?.user_id || null,
-        oldKeyVersion: state?.cloud?.key_version ?? null,
-      };
-      send({ t: 'vault_action', op: 'rotate_identity', password, recovery_key, username: state?.cloud?.cloud_user || undefined });
       return;
     }
     if (e.target.closest('[data-recovery-verify-btn]')) {
@@ -5577,7 +5683,7 @@
         allow_classical_rsa,
       });
       if (resp.status >= 200 && resp.status < 300) {
-        showToast('notice', `Saved OIDC provider ${slug} (${allow_classical_rsa ? 'ML-DSA-87 + RSA opt-in' : 'Pure ML-DSA-87'})`);
+        showToast('notice', `Saved OIDC provider ${slug} (${allow_classical_rsa ? 'PQC + RSA' : 'PQC Only'})`);
         loadIamOrgData(iamOrgSlug);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);
@@ -5597,7 +5703,7 @@
         { allow_classical_rsa: nextRsa },
       );
       if (resp.status >= 200 && resp.status < 300) {
-        showToast('notice', `OIDC provider ${slug}: ${nextRsa ? 'Classical RSA opt-in enabled' : 'Enforcing pure ML-DSA-87 only'}`);
+        showToast('notice', `OIDC provider ${slug}: ${nextRsa ? 'RSA fallback enabled (PQC + RSA)' : 'Enforcing PQC Only (ML-DSA-87)'}`);
         loadIamOrgData(iamOrgSlug);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);

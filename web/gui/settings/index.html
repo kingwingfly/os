@@ -14,7 +14,7 @@
           <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>
         </svg>
         <span>Security</span>
-        <span class="badge badge-accent" data-security-nav-badge hidden title="Recovery key has not been verified on this device yet" style="margin-left:auto;font-size:10px;padding:1px 6px;">Verify</span>
+        <span class="badge badge-accent nav-badge" data-security-nav-badge hidden data-tooltip="Recovery key has not been verified on this device yet">Verify</span>
       </button>
       <button type="button" role="tab" id="settings-tab-iam" aria-controls="settings-pane-iam" data-section="iam" aria-selected="false" tabindex="-1">
         <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -108,7 +108,7 @@
 
           <fieldset class="scope-box" data-scope-fieldset>
             <legend>Requested scopes</legend>
-            <p class="card-sub cloud-scope-note" style="margin:0 0 8px;">Cloud sign-in authenticates your account only; mount storage explicitly.</p>
+            <p class="card-sub cloud-scope-note">Cloud sign-in authenticates your account only; mount storage explicitly.</p>
             <div class="scope-grid">
               <label class="check-row"><input type="checkbox" name="cloud_fs"><span>Cloud filesystem (<code>/mnt/cloud</code>)</span></label>
               <label class="check-row"><input type="checkbox" name="dev_archive" checked><span>Device: <code>/dev/archive</code></span></label>
@@ -147,34 +147,18 @@
       <article class="card" data-sysroots-card hidden>
         <header class="card-head">
           <div>
-            <h2>Cloud Storage Claims &amp; Sysroots</h2>
-            <p class="card-sub">Create, clone, or attach explicit storage claims under <code>/mnt/sysroots/</code> or bootstrap bootable OS sysroots into <code>/boot</code>. Nothing is auto-mounted on login.</p>
+            <h2 class="title-with-meta">Cloud Storage &amp; Sysroots <span class="info-tip" tabindex="0" role="img" aria-label="More info" data-tooltip="Create, clone, or attach storage claims under /mnt/sysroots/ or add bootable OS sysroots to /boot. Nothing is auto-mounted on login.">i</span></h2>
+            <p class="card-sub">Attach claims under <code>/mnt/sysroots/</code> or boot from a verified sysroot.</p>
           </div>
           <span class="badge" data-sr-role-badge>member</span>
         </header>
 
-        <div class="storage-class-grid" data-storage-class-legend>
-          <div class="storage-class-item storage-class-zk">
-            <div class="storage-class-head">
-              <strong><code>os-cowfs</code> Volume</strong>
-              <span class="badge badge-online">ZK Encrypted · RWO/ROX</span>
-            </div>
-            <p class="storage-class-desc">Client-side zero-knowledge encrypted volume. Create empty or snapshot-clone / fork.</p>
-          </div>
-          <div class="storage-class-item storage-class-rwx">
-            <div class="storage-class-head">
-              <strong><code>cloudfs</code> Filestore / NFS</strong>
-              <span class="badge badge-warn">Non-ZK Server-Mediated · RWX</span>
-            </div>
-            <p class="storage-class-desc">Named concurrent multi-writer filestore bound to monotonic generation (<code>gen #N</code>).</p>
-          </div>
-          <div class="storage-class-item storage-class-p2p">
-            <div class="storage-class-head">
-              <strong><code>ShareFs</code> (<code>osfs:</code>)</strong>
-              <span class="badge badge-accent">P2P E2EE · RWX</span>
-            </div>
-            <p class="storage-class-desc">Live-host peer-to-peer encrypted folder sharing. <button type="button" class="link-btn" data-action="open-mounts">Open Mounts &rarr;</button></p>
-          </div>
+        <div class="storage-class-bar" data-storage-class-legend aria-label="Storage classes">
+          <span class="iam-quick-label">Classes:</span>
+          <span class="badge badge-online storage-pill" tabindex="0" data-tooltip="Client-side zero-knowledge encrypted volume (RWO/ROX). Create empty or snapshot-clone / fork."><code>os-cowfs</code> · Encrypted</span>
+          <span class="badge badge-warn storage-pill" tabindex="0" data-tooltip="Non-ZK server-mediated concurrent multi-writer filestore / NFS bound to monotonic generation (gen #N)."><code>cloudfs</code> · RWX</span>
+          <span class="badge badge-accent storage-pill" tabindex="0" data-tooltip="Live-host peer-to-peer E2EE encrypted folder sharing (osfs: · RWX)."><code>ShareFs</code> · P2P</span>
+          <button type="button" class="link-btn storage-mounts-link" data-action="open-mounts">Mounts &rarr;</button>
         </div>
 
         <div class="sysroot-picker-grid">
@@ -197,12 +181,12 @@
         <div class="sysroot-action-bar">
           <label class="check-row"><input type="checkbox" id="cloud-sr-ro" data-sr-ro><span>Read-only</span></label>
           <div class="sysroot-action-btns">
-            <button type="button" class="btn-primary" data-sr-attach>Attach (/mnt/…)</button>
-            <button type="button" class="btn-secondary" data-sr-toggle-fork hidden>Clone / Fork</button>
-            <button type="button" class="btn-secondary" data-sr-bootstrap hidden>Make Bootable (os-strap)</button>
-            <button type="button" class="btn-secondary" data-sr-add-boot hidden>Add to /boot &amp; Set Default</button>
+            <button type="button" class="btn-primary" data-sr-attach data-tooltip="Attach claim under /mnt/sysroots/">Attach</button>
+            <button type="button" class="btn-secondary" data-sr-toggle-fork hidden data-tooltip="Create an instant copy-on-write clone">Clone / Fork</button>
+            <button type="button" class="btn-secondary" data-sr-bootstrap hidden data-tooltip="Runs os-strap to initialize a bootable OS">Make Bootable</button>
+            <button type="button" class="btn-secondary" data-sr-add-boot hidden data-tooltip="Adds entry to /boot and sets it as default">Set as Boot Default</button>
             <button type="button" class="btn-secondary" data-sr-reset-local-boot hidden>Restore Local Default</button>
-            <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Claim / Sysroot</button>
+            <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Claim</button>
             <button type="button" class="btn-danger" data-sr-delete hidden>Delete Claim</button>
           </div>
         </div>
@@ -220,7 +204,7 @@
               <input id="cloud-sr-fork-snap" name="sr_fork_snap" placeholder="e.g. snap-2026-12" maxlength="128" autocomplete="off" data-sr-fork-snap>
             </label>
           </div>
-          <p class="card-sub" style="margin:0;">Creates a fresh ZK-encrypted <code>os-cowfs</code> lineage clone (O(1) snapshot-clone / fork).</p>
+          <p class="card-sub mt-0">Creates a fresh encrypted <code>os-cowfs</code> copy-on-write clone.</p>
           <div class="card-actions">
             <button type="button" class="btn-primary" data-sr-fork-btn>Clone / Fork Volume</button>
             <button type="button" class="btn-secondary" data-sr-cancel-fork>Cancel</button>
@@ -236,19 +220,19 @@
             <label for="cloud-sr-new-backing">
               <span>Storage class / backing engine</span>
               <select id="cloud-sr-new-backing" name="sr_backing">
-                <option value="cowfs" selected>os-cowfs Volume (ZK Encrypted · RWO/ROX, empty)</option>
-                <option value="cloudfs">cloudfs Filestore / NFS (Non-ZK Server-Mediated · RWX)</option>
-                <option value="oci">Image-backed DDI (os-cowfs · Dual-Sig Verified)</option>
+                <option value="cowfs" selected>os-cowfs Volume (Encrypted · RWO/ROX)</option>
+                <option value="cloudfs">cloudfs Filestore / NFS (Shared RWX · Non-ZK)</option>
+                <option value="oci">Image-backed DDI (Dual-Sig Verified)</option>
               </select>
             </label>
           </div>
           <div class="iam-warn-banner" data-sr-cloudfs-warn hidden>
-            <strong>Non-ZK server-mediated concurrent RWX:</strong> <code>cloudfs</code> Filestore / NFS claims are server-mediated (not zero-knowledge encrypted) and bound to a monotonic claim generation (<code>gen #N</code>).
+            <strong>Shared RWX (Non-ZK):</strong> <code>cloudfs</code> Filestore / NFS claims are server-mediated (not zero-knowledge encrypted) and bound to a monotonic claim generation (<code>gen #N</code>).
           </div>
-          <p class="card-sub" style="margin:0;">Empty <code>os-cowfs</code> volumes are ZK-encrypted (use <strong>Clone / Fork</strong> to clone from a snapshot). Image-backed DDIs require a v4 dual-signed (<code>ML-DSA-87 + SLH-DSA-SHA2-256s</code>) catalog entry verified against independent pins or cold-root delegation.</p>
+          <p class="card-sub mt-0">Empty <code>os-cowfs</code> volumes are encrypted; image-backed claims require a verified dual-signed catalog entry. <span class="info-tip" tabindex="0" role="img" aria-label="Image verification details" data-tooltip="Dual-signed (ML-DSA-87 + SLH-DSA-SHA2-256s) catalog entries are verified locally against independent publisher pins or official cold-root delegation.">i</span></p>
           <label class="check-row" for="cloud-sr-new-bootable">
             <input type="checkbox" id="cloud-sr-new-bootable" name="sr_bootable" data-sr-new-bootable>
-            <span>Initialize as bootable OS (<code>os-strap</code> for writable claims, or mark verified <code>rootfs</code> DDI bootable; unchecked = Data Volume)</span>
+            <span>Initialize as bootable OS <span class="info-tip" tabindex="0" role="img" aria-label="Bootable option details" data-tooltip="Runs os-strap for writable claims, or marks a verified rootfs DDI bootable. Leave unchecked for a Data Volume.">i</span></span>
           </label>
           <div class="field-stack" data-sr-image-wrap hidden>
             <label class="field-stack" for="cloud-sr-new-catalog">
@@ -259,7 +243,7 @@
             </label>
             <label class="field-stack" for="cloud-sr-new-catalog-manual">
               <span>Catalog ID (<code>ddi:&lt;org|official_public&gt;:&lt;slug&gt;:&lt;version&gt;</code>)</span>
-              <input id="cloud-sr-new-catalog-manual" name="sr_catalog_manual" placeholder="ddi:official_public:os-base:3.0.0" maxlength="256" autocomplete="off" data-sr-catalog-manual>
+              <input id="cloud-sr-new-catalog-manual" name="sr_catalog_manual" placeholder="ddi:official_public:os-base:1.0.0" maxlength="256" autocomplete="off" data-sr-catalog-manual>
             </label>
             <label class="field-stack" for="cloud-sr-new-image">
               <span>OCI image reference (optional if <code>catalog_id</code> is set)</span>
@@ -286,7 +270,7 @@
           <div>
             <h2>Local OS Identity</h2>
           </div>
-          <span class="badge badge-accent" data-fork-badge hidden>O(1) Fork</span>
+          <span class="badge badge-accent" data-fork-badge hidden>Fork</span>
         </header>
         <dl class="meta-grid" data-local-summary></dl>
         <div class="card-actions">
@@ -298,8 +282,8 @@
     <section role="tabpanel" id="settings-pane-security" aria-labelledby="settings-tab-security" data-view="security" hidden>
       <div class="pane-head">
         <div>
-          <h1>Security &amp; Recovery Key</h1>
-          <p class="pane-sub">Verify your offline CNSA 2.0 recovery key locally (zero network upload) or rotate your identity keys.</p>
+          <h1 class="title-with-meta">Security &amp; Recovery Key <span class="pqc-badge" tabindex="0" data-tooltip="CNSA 2.0 · ML-KEM-1024 + ML-DSA-87 · local verification">PQC</span></h1>
+          <p class="pane-sub">Verify your offline recovery key or rotate identity keys.</p>
         </div>
         <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
       </div>
@@ -308,7 +292,7 @@
         <header class="card-head">
           <div>
             <h2>Sign in to Cloud Required</h2>
-            <p class="card-sub">Sign in under <strong>Accounts &amp; Cloud</strong> to verify your Post-Quantum recovery key or rotate identity keys.</p>
+            <p class="card-sub">Sign in under <strong>Accounts &amp; Cloud</strong> to verify your recovery key or rotate identity keys.</p>
           </div>
         </header>
         <div class="card-actions">
@@ -320,7 +304,7 @@
         <header class="card-head">
           <div>
             <h2>Vault Enrollment Required</h2>
-            <p class="card-sub">Your Cloud account does not have an enrolled CNSA 2.0 vault recovery key yet. Enroll your vault passphrase under <strong>Accounts &amp; Cloud</strong> first.</p>
+            <p class="card-sub">Your Cloud account does not have an enrolled vault recovery key yet. Enroll your vault passphrase under <strong>Accounts &amp; Cloud</strong> first.</p>
           </div>
           <span class="badge badge-accent">Keyless</span>
         </header>
@@ -332,13 +316,13 @@
       <article class="card" data-security-recovery-card hidden>
         <header class="card-head">
           <div>
-            <h2>Recovery Key Backup Status</h2>
-            <p class="card-sub">Your 256-bit recovery key (8 hyphenated uppercase hex groups) is never stored by the server. Verification state is stored locally per <code>(user_id, key_version)</code>.</p>
+            <h2 class="title-with-meta">Recovery Key Backup Status <span class="info-tip" tabindex="0" role="img" aria-label="Recovery key format" data-tooltip="256-bit recovery key (8 hyphenated uppercase hex groups or 43-char base64url). Never stored by the server; verification state is stored locally per (user_id, key_version).">i</span></h2>
+            <p class="card-sub">Never stored by the server — verified locally on this device.</p>
           </div>
           <span class="badge badge-accent" data-recovery-reminder-badge>Not yet verified locally</span>
         </header>
         <dl class="meta-grid" data-recovery-meta></dl>
-        <p class="card-sub" data-recovery-reminder-note style="margin:8px 0 0;">
+        <p class="card-sub mt-8" data-recovery-reminder-note>
           Reminder: run a quick offline dry-run check below to confirm your saved recovery key matches your active key version.
         </p>
       </article>
@@ -346,35 +330,36 @@
       <article class="card" data-recovery-verify-panel hidden>
         <header class="card-head">
           <div>
-            <h2>Verify my recovery key</h2>
-            <p class="card-sub">100% client-side dry-run using local <code>pqc-auth</code> WASM. Your recovery key is <strong>never</strong> transmitted to the server.</p>
+            <h2 class="title-with-meta">Verify my recovery key <span class="info-tip" tabindex="0" role="img" aria-label="Local verification details" data-tooltip="100% client-side dry-run using local pqc-auth WASM. Your recovery key is never transmitted to the server.">i</span></h2>
+            <p class="card-sub">Checked locally — never sent to the server.</p>
           </div>
         </header>
         <div class="iam-inline-form">
           <input
             type="text"
+            class="input-mono"
             autocomplete="off"
             spellcheck="false"
-            placeholder="XXXXXXXX-XXXXXXXX-XXXXXXXX-… (or 43-char base64url)"
+            placeholder="Recovery key"
             aria-label="Recovery key to verify locally"
+            data-tooltip="8 hyphenated uppercase hex groups (XXXXXXXX-…) or 43-char base64url"
             data-recovery-verify-input
-            style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;"
           >
           <button type="button" class="btn-primary" data-recovery-verify-btn>Verify my recovery key</button>
         </div>
-        <p class="card-sub" role="status" data-recovery-verify-status hidden style="margin:8px 0 0;"></p>
+        <p class="card-sub mt-8" role="status" data-recovery-verify-status hidden></p>
       </article>
 
       <article class="card" data-recovery-rotate-panel hidden>
         <header class="card-head">
           <div>
-            <h2>Rotate identity keys &amp; confirm recovery key</h2>
-            <p class="card-sub">Rotates your ML-KEM-1024 + ML-DSA-87 identity bundle to the next key version (re-wrapped under your existing 256-bit recovery key), clears prior-version verification state, and opens the mandatory 2-group recovery-key spot-check.</p>
+            <h2 class="title-with-meta">Rotate identity keys <span class="pqc-badge" tabindex="0" data-tooltip="ML-KEM-1024 + ML-DSA-87 · re-wrapped under your existing 256-bit recovery key">PQC</span></h2>
+            <p class="card-sub">Generates a new identity key version and re-verifies your recovery key.</p>
           </div>
         </header>
         <div class="iam-inline-form">
           <input type="password" autocomplete="current-password" placeholder="Current Cloud password" aria-label="Current Cloud password" data-recovery-rotate-pass>
-          <input type="text" autocomplete="off" spellcheck="false" placeholder="Current recovery key (XXXXXXXX-…)" aria-label="Current recovery key" data-recovery-rotate-rk style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">
+          <input type="text" class="input-mono" autocomplete="off" spellcheck="false" placeholder="Current recovery key" aria-label="Current recovery key" data-tooltip="8 hyphenated uppercase hex groups (XXXXXXXX-…) or 43-char base64url" data-recovery-rotate-rk>
           <button type="button" class="btn-secondary" data-recovery-rotate-btn>Rotate identity keys</button>
         </div>
       </article>
@@ -382,8 +367,8 @@
       <article class="card" data-cloud-sudo-panel hidden>
         <header class="card-head">
           <div>
-            <h2>Step-Up Re-Authentication (<code>pqcSudo</code>)</h2>
-            <p class="card-sub">Sign a fresh Pure-PQC challenge for your own Cloud account before sensitive actions. Never grants cross-tenant or root elevation.</p>
+            <h2 class="title-with-meta">Step-Up Verification <span class="pqc-badge" tabindex="0" data-tooltip="pqcSudo · fresh ML-DSA-87 challenge for sensitive actions">PQC</span></h2>
+            <p class="card-sub">Confirm your Cloud password before sensitive actions. Never grants cross-tenant or root elevation.</p>
           </div>
         </header>
         <div class="iam-inline-form">
@@ -440,7 +425,7 @@
             <div class="iam-breadcrumb" data-iam-breadcrumb></div>
             <div class="iam-scope-meta">
               <code class="iam-scope-code" data-iam-scope-id>—</code>
-              <button type="button" class="iam-mini-btn" data-iam-copy-scope title="Copy canonical resource ID">Copy ID</button>
+              <button type="button" class="iam-mini-btn" data-iam-copy-scope data-tooltip="Copy canonical resource ID">Copy ID</button>
               <span class="badge" data-iam-org-kind-badge hidden>Personal</span>
               <span class="badge" data-iam-epoch-badge>Epoch 1</span>
             </div>
@@ -526,7 +511,7 @@
                 <label class="check-row"><input type="checkbox" data-iam-org-edit-discoverable><span>Discoverable (allow join requests)</span></label>
                 <button type="button" class="btn-secondary" data-iam-org-save-btn>Save Settings</button>
               </div>
-              <div class="iam-inline-form" style="margin-top:8px;" data-iam-org-transfer-row>
+              <div class="iam-inline-form mt-8" data-iam-org-transfer-row>
                 <select data-iam-org-transfer-target aria-label="Transfer ownership to member"></select>
                 <button type="button" class="btn-secondary" data-iam-org-transfer-btn>Transfer Ownership</button>
               </div>
@@ -550,15 +535,11 @@
         </div>
 
         <div data-iam-panel="invites" hidden>
-          <div class="iam-info-banner" style="margin-bottom:12px;">
-            <strong>Zero DEKs on join:</strong> Joining an org exchanges zero encrypted volume DEKs. Request encrypted <code>os-cowfs</code> volume access separately under <strong>Volume DEK Requests</strong>.
-          </div>
-
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>Pending Invite Inbox</h2>
-                <p class="card-sub">Direct invitations sent to your Cloud account across all organizations. Joining an org exchanges zero encrypted volume DEKs.</p>
+                <h2 class="title-with-meta">Pending Invite Inbox <span class="info-tip" tabindex="0" role="img" aria-label="Volume key policy" data-tooltip="Joining an org exchanges zero encrypted volume DEKs. Request encrypted os-cowfs volume access separately under Volume DEK Requests.">i</span></h2>
+                <p class="card-sub">Direct invitations sent to your Cloud account across all organizations.</p>
               </div>
               <span class="badge badge-accent" data-iam-inbox-badge>0 pending</span>
             </header>
@@ -604,8 +585,8 @@
           <article class="card" data-iam-links-card>
             <header class="card-head">
               <div>
-                <h2>Revocable Invite Links (<code data-iam-links-org-label></code>)</h2>
-                <p class="card-sub">Server stores only the SHA-384 hash of each token. Copy the one-time token right after creation (owner role disallowed on links).</p>
+                <h2 class="title-with-meta">Revocable Invite Links (<code data-iam-links-org-label></code>) <span class="info-tip" tabindex="0" role="img" aria-label="Invite link security" data-tooltip="Server stores only the SHA-384 hash of each token. Owner role is disallowed on links.">i</span></h2>
+                <p class="card-sub">Copy the one-time token right after creation — it is only shown once.</p>
               </div>
             </header>
             <div data-iam-links-org-body>
@@ -620,7 +601,7 @@
                   <option value="86400" selected>24 hours</option>
                   <option value="604800">7 days</option>
                 </select>
-                <input type="number" min="1" max="1000" value="5" aria-label="Max uses" placeholder="Max uses" data-iam-link-max-uses style="max-width:110px;">
+                <input type="number" class="input-max-uses" min="1" max="1000" value="5" aria-label="Max uses" placeholder="Max uses" data-iam-link-max-uses>
                 <button type="button" class="btn-primary" data-iam-link-create>+ Create Invite Link</button>
               </div>
               <div class="iam-invite-token-box" data-iam-link-token-box hidden>
@@ -665,23 +646,22 @@
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>Dual Publisher Keys (<code>ML-DSA-87 + SLH-DSA-SHA2-256s</code>)</h2>
-                <p class="card-sub">Separate from your 96 B personal login vault so published images/DDIs stay continuously trusted when members depart. Signing stays strictly in lazy-loaded <code>pqc_auth_bg.wasm</code>.</p>
+                <h2 class="title-with-meta">Publisher Keys <span class="pqc-badge" tabindex="0" data-tooltip="ML-DSA-87 + SLH-DSA-SHA2-256s · owner ML-KEM-1024 wrapped or offline CI · signed in isolated vault Worker">Dual-Signed</span></h2>
+                <p class="card-sub">Separate from personal login keys so published images stay trusted when members depart.</p>
               </div>
             </header>
             <div class="iam-inline-form">
               <input type="text" placeholder="Key label / slug (e.g. release-prod)" maxlength="32" autocomplete="off" data-iam-pk-label>
-              <button type="button" class="btn-primary" data-iam-pk-gen-wrapped>Generate Wrapped Org Key</button>
-              <button type="button" class="btn-secondary" data-iam-pk-gen-offline>Generate Offline CI Key</button>
+              <button type="button" class="btn-primary" data-iam-pk-gen-wrapped data-tooltip="Private seed bundle wrapped to active org owners' ML-KEM-1024 keys">Generate Wrapped Org Key</button>
+              <button type="button" class="btn-secondary" data-iam-pk-gen-offline data-tooltip="Downloads a one-time local bundle and uploads public keys only">Generate Offline CI Key</button>
             </div>
-            <p class="card-sub" style="margin:6px 0 0;"><strong>Wrapped (ZK Owners):</strong> private seed bundle is ZK-wrapped to active unlocked org owners' <code>ML-KEM-1024</code> public keys. <strong>Offline CI (Pubkey Only):</strong> triggers a one-time local bundle download and uploads public keys only.</p>
 
-            <details class="iam-catalog-details" style="margin-top:10px;">
+            <details class="iam-catalog-details mt-10">
               <summary class="iam-catalog-summary">
                 <span>Register Existing Offline CI Public Keys</span>
                 <span class="badge">Pubkeys Only</span>
               </summary>
-              <div class="iam-grant-panel iam-inline-form" style="margin-top:8px;">
+              <div class="iam-grant-panel iam-inline-form mt-8">
                 <input type="text" placeholder="Key slug (e.g. github-ci)" maxlength="32" autocomplete="off" data-iam-pk-reg-slug>
                 <textarea rows="2" spellcheck="false" placeholder="ML-DSA-87 public key (base64url, 2592 B decoded)" data-iam-pk-reg-dsa></textarea>
                 <textarea rows="2" spellcheck="false" placeholder="SLH-DSA-SHA2-256s public key (base64url, 64 B decoded)" data-iam-pk-reg-slh></textarea>
@@ -689,16 +669,16 @@
               </div>
             </details>
 
-            <div class="iam-list" style="margin-top:12px;" data-iam-pk-list></div>
+            <div class="iam-list mt-12" data-iam-pk-list></div>
           </article>
 
           <article class="card">
             <header class="card-head">
               <div>
                 <h2>Pinned Publisher Keys</h2>
-                <p class="card-sub">Dedicated trust store for verified publisher keys — <strong>Pinned independently of catalog metadata</strong>.</p>
+                <p class="card-sub">Dedicated trust store for verified publisher keys.</p>
               </div>
-              <span class="badge badge-online">Pinned independently of catalog metadata</span>
+              <span class="badge badge-online" tabindex="0" data-tooltip="Pinned independently of catalog metadata">Independent Pins</span>
             </header>
             <div class="iam-grant-panel iam-inline-form">
               <div class="iam-form-grid iam-form-grid-3">
@@ -718,8 +698,8 @@
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>Volume DEK Access Requests &amp; Approved-Only Rotation</h2>
-                <p class="card-sub">Org membership is decoupled from encrypted <code>os-cowfs</code> volume keys. <strong>Unapproved org members never receive wraps.</strong></p>
+                <h2 class="title-with-meta">Volume DEK Access &amp; Rotation <span class="info-tip" tabindex="0" role="img" aria-label="DEK rotation policy" data-tooltip="Unapproved org members never receive wraps. Rotating re-wraps strictly to existing approved, non-revoked holders who retain IAM access.">i</span></h2>
+                <p class="card-sub">Org membership is decoupled from encrypted <code>os-cowfs</code> volume keys.</p>
               </div>
               <span class="badge" data-iam-dek-epoch-badge>Epoch —</span>
             </header>
@@ -738,18 +718,15 @@
                 <input type="text" placeholder="e.g. org-acme" autocomplete="off" data-iam-dek-tenant>
               </label>
             </div>
-            <div class="iam-quick-row" style="margin-top:8px;">
+            <div class="iam-quick-row mt-8">
               <button type="button" class="btn-secondary" data-iam-dek-load>Load Requests</button>
               <span class="badge" data-iam-dek-holder-badge hidden>—</span>
               <span class="badge" data-iam-dek-approved-count hidden>0 approved holders</span>
-              <button type="button" class="btn-primary iam-quick-submit" data-iam-dek-rotate disabled>Rotate DEK (Approved Holders Only)</button>
+              <button type="button" class="btn-primary iam-quick-submit" data-iam-dek-rotate disabled data-tooltip="Re-wraps only to approved, non-revoked holders">Rotate DEK</button>
             </div>
 
             <div class="iam-warn-banner" data-iam-dek-rekey-banner hidden>
-              <strong>Rotation required (<code>rekey_required</code>):</strong> A previous wrap holder was revoked. Rotate the DEK to <code>epoch + 1</code> before approving new access requests. Unapproved org members will NOT receive wraps.
-            </div>
-            <div class="iam-info-banner" style="margin-top:8px;">
-              Rotating re-wraps strictly to <code>(existing approved wrap holders &minus; revoked) &cap; IAM-allowed</code>. Unapproved org members never receive wraps automatically.
+              <strong>Rotation required:</strong> A previous wrap holder was revoked. Rotate the DEK to <code>epoch + 1</code> before approving new access requests.
             </div>
 
             <h3 class="iam-subhead">Apply for DEK Access</h3>
@@ -861,11 +838,10 @@
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>Explicit Deny Guardrails</h2>
-                <p class="card-sub">Explicit Deny rules always override every Allow binding — including Organization Owners — on the target resource and all its descendants.</p>
+                <h2 class="title-with-meta">Explicit Deny Guardrails <span class="info-tip" tabindex="0" role="img" aria-label="Explicit deny examples" data-tooltip="Use Explicit Deny for hard safety rails, such as blocking sysroot.roots.delete on production namespaces.">i</span></h2>
+                <p class="card-sub">Always overrides every Allow binding — including Organization Owners — on the target resource and all its descendants.</p>
               </div>
             </header>
-            <div class="iam-deny-banner">Use Explicit Deny for hard safety rails (for example, blocking <code>sysroot.roots.delete</code> on production namespaces).</div>
             <div class="iam-grant-panel iam-inline-form">
               <div class="iam-form-grid iam-form-grid-2">
                 <label class="field-stack">
@@ -928,8 +904,8 @@
           <article class="card">
             <header class="card-head">
               <div>
-                <h2>Service Accounts</h2>
-                <p class="card-sub">Non-human workload identities (POSIX UID <code>200,000+</code>) with client-generated ML-DSA-87 + ML-KEM-1024 keys (RFC 9964), <code>actAs</code> impersonation, and Workload Identity.</p>
+                <h2 class="title-with-meta">Service Accounts <span class="pqc-badge" tabindex="0" data-tooltip="POSIX UID 200,000+ · RFC 9964 · ML-DSA-87 + ML-KEM-1024 · actAs &amp; Workload Identity">PQC</span></h2>
+                <p class="card-sub">Workload identities for automation and CI.</p>
               </div>
             </header>
             <div class="iam-inline-form">
@@ -993,22 +969,18 @@
     <section role="tabpanel" id="settings-pane-catalog" aria-labelledby="settings-tab-catalog" data-view="catalog" hidden>
       <div class="pane-head">
         <div>
-          <h1>Image &amp; DDI Catalog</h1>
-          <p class="card-sub">v4 dual-signed (<code>ML-DSA-87</code> + <code>SLH-DSA-SHA2-256s</code>) Discoverable Disk Images verified independently client-side via <code>pqc_verify_bg.wasm</code>.</p>
+          <h1 class="title-with-meta">Image Catalog <span class="pqc-badge" tabindex="0" data-tooltip="ML-DSA-87 + SLH-DSA-SHA2-256s verified locally in pqc_verify_bg.wasm">Dual-Signed</span></h1>
+          <p class="pane-sub">Dual-signed disk images verified locally. <span class="info-tip" tabindex="0" role="img" aria-label="Catalog policy" data-catalog-policy-note data-tooltip="Only Official (root with cold-root delegation) and Private / Org encrypted images are allowed; 3rd-party public community images are disabled.">i</span></p>
         </div>
         <div class="pane-head-actions">
-          <button type="button" class="btn-primary" data-catalog-toggle-publish hidden>Import &amp; Publish DDI</button>
+          <button type="button" class="btn-primary" data-catalog-toggle-publish hidden>Import &amp; Publish</button>
           <button type="button" class="btn-secondary" data-catalog-refresh>Refresh &amp; Verify</button>
         </div>
       </div>
 
-      <div class="catalog-policy-note" role="note" data-catalog-policy-note>
-        Only Official (<code>root</code> with cold-root delegation) and Private / Org ZK-encrypted DDIs are allowed; 3rd-party public community images are disabled.
-      </div>
-
       <article class="card" data-catalog-signedout>
-        <h2>Sign in to Cloud to browse the DDI Catalog</h2>
-        <p class="card-sub">Connect your Cloud account in <strong>Accounts &amp; Cloud</strong> to browse, independently verify, claim, pull, or dual-sign publish v4 DDIs.</p>
+        <h2>Sign in to Cloud to browse the Image Catalog</h2>
+        <p class="card-sub">Connect your Cloud account in <strong>Accounts &amp; Cloud</strong> to browse, verify, claim, pull, or publish verified images.</p>
         <div class="card-actions">
           <button type="button" class="btn-primary" data-action="go-accounts">Go to Accounts &amp; Cloud</button>
         </div>
@@ -1018,8 +990,8 @@
         <article class="card catalog-publish-card" data-catalog-publish-drawer hidden>
           <header class="card-head">
             <div>
-              <h2>Import <code>.tar</code> / <code>.tar.gz</code> &amp; Dual-Sign Publish (v4)</h2>
-              <p class="card-sub">Preserves ELF binaries &amp; arbitrary files; enforces archive safety &amp; quotas only. Dual-signs strictly inside the isolated vault Worker (<code>vault_sign_publisher_dual</code>).</p>
+              <h2 class="title-with-meta">Import &amp; Publish Image <span class="pqc-badge" tabindex="0" data-tooltip="Dual-signed inside the isolated vault Worker (ML-DSA-87 + SLH-DSA-SHA2-256s)">Dual-Signed</span></h2>
+              <p class="card-sub">Validate a source archive or enter a committed snapshot digest to sign and publish. <span class="info-tip" tabindex="0" role="img" aria-label="Archive safety rules" data-tooltip="Preserves ELF binaries &amp; arbitrary files; enforces archive safety &amp; quotas only. Rejects path traversal, NUL bytes, and truncated headers.">i</span></p>
             </div>
             <button type="button" class="btn-secondary" data-catalog-close-publish>Close</button>
           </header>
@@ -1027,10 +999,10 @@
           <form class="catalog-publish-form" data-catalog-publish-form>
             <div class="catalog-upload-box">
               <label class="field-stack" for="catalog-tar-file">
-                <span>Source archive (optional <code>.tar</code> / <code>.tar.gz</code> / <code>.tgz</code> — or enter snapshot SHA-384 below)</span>
+                <span>Source archive (optional <code>.tar</code> / <code>.tar.gz</code> / <code>.tgz</code>)</span>
                 <input id="catalog-tar-file" type="file" accept=".tar,.tar.gz,.tgz,application/x-tar,application/gzip" data-catalog-tar-input>
               </label>
-              <div class="catalog-tar-status card-sub" data-catalog-tar-status role="status">No archive selected. Preserves ELF binaries &amp; arbitrary files; enforces archive safety (no <code>..</code> traversal, NUL bytes, or truncated headers) &amp; quotas only.</div>
+              <div class="catalog-tar-status card-sub" data-catalog-tar-status role="status">No archive selected. Optional pre-check validates archive safety before importing.</div>
             </div>
 
             <div class="iam-form-grid-3">
@@ -1076,8 +1048,8 @@
             </div>
 
             <label class="field-stack" for="catalog-pub-digest">
-              <span>Root digest SHA-384 (96 lowercase hex chars)</span>
-              <input id="catalog-pub-digest" data-catalog-pub-digest placeholder="96-character lowercase SHA-384 hex (auto-filled from .tar/.tar.gz or snapshot)" maxlength="96" autocomplete="off" required>
+              <span>Root digest SHA-384 <span class="info-tip" tabindex="0" role="img" aria-label="Digest format" data-tooltip="96 lowercase hex chars — committed os-cowfs cowtree Merkle root SHA-384 (from imported volume or COWP snapshot, NOT raw .tar archive_sha384).">i</span></span>
+              <input id="catalog-pub-digest" class="input-mono" data-catalog-pub-digest placeholder="96-char SHA-384 Merkle root" maxlength="96" autocomplete="off" required>
             </label>
 
             <div class="iam-form-grid-3">
@@ -1112,7 +1084,7 @@
 
             <div class="card-sub" data-catalog-pub-vault-note hidden></div>
             <div class="card-actions">
-              <button type="button" class="btn-primary" data-catalog-pub-submit>Dual-Sign &amp; Publish v4 DDI</button>
+              <button type="button" class="btn-primary" data-catalog-pub-submit>Sign &amp; Publish Image</button>
               <button type="button" class="btn-secondary" data-catalog-pub-reset>Reset</button>
             </div>
           </form>
@@ -1121,8 +1093,8 @@
         <article class="card">
           <header class="card-head">
             <div>
-              <h2>Catalog Filter &amp; Trust Summary</h2>
-              <p class="card-sub" data-catalog-trust-summary>Signatures are checked independently against <code>/api/cloud/trust/publisher-pins</code> (Private / Org) or pinned <code>OS_IMAGE_TRUST_SHA384</code> + <code>ColdRootDelegationV4</code> (Official) — never trusting raw metadata keys.</p>
+              <h2 class="title-with-meta">Catalog &amp; Trust <span class="info-tip" tabindex="0" role="img" aria-label="Trust model" data-tooltip="Signatures are checked independently against /api/cloud/trust/publisher-pins (Private / Org) or pinned official root trust delegation (Official) — raw catalog metadata keys are never trusted.">i</span></h2>
+              <p class="card-sub" data-catalog-trust-summary>Verified locally against independent publisher pins and official root trust.</p>
             </div>
             <span class="badge" data-catalog-count-badge>0 DDIs</span>
           </header>
@@ -1187,13 +1159,13 @@
       <article class="card" data-boot-card>
         <header class="card-head">
           <div>
-            <h2>Boot Loader (<code>/boot</code> · systemd-boot BLS)</h2>
-            <p class="card-sub">Manage declarative Boot Loader Specification entries in <code>/boot/loader/entries/*.conf</code>, kernel command lines, and menu timeout.</p>
+            <h2 class="title-with-meta">Boot Loader <span class="info-tip" tabindex="0" role="img" aria-label="Boot loader details" data-tooltip="/boot · systemd-boot BLS entries in /boot/loader/entries/*.conf, kernel command lines, and menu timeout.">i</span></h2>
+            <p class="card-sub">Manage boot entries, kernel options, and menu timeout.</p>
           </div>
           <span class="badge" data-boot-timeout-badge>timeout: 0s</span>
         </header>
 
-        <div class="iam-scope-strip" style="margin-bottom: 10px;">
+        <div class="iam-scope-strip mb-10">
           <span class="iam-quick-label">Active <code>/proc/cmdline</code></span>
           <code class="iam-scope-code" data-boot-cmdline>—</code>
         </div>
@@ -1222,7 +1194,7 @@
             </label>
             <label class="field-stack" for="boot-add-version">
               <span>Version</span>
-              <input id="boot-add-version" data-boot-add-version value="3.0.0-os" maxlength="128" autocomplete="off">
+              <input id="boot-add-version" data-boot-add-version value="1.0.0-os" maxlength="128" autocomplete="off">
             </label>
           </div>
           <label class="field-stack" for="boot-add-options">
@@ -1245,8 +1217,8 @@
       <article class="card" data-fstab-card>
         <header class="card-head">
           <div>
-            <h2>Static Filesystems (<code>/etc/fstab</code>) &amp; Encrypted Volumes (<code>/etc/crypttab</code>)</h2>
-            <p class="card-sub">Mounted automatically by Stage 2 PID 1 (respecting <code>noauto</code>, <code>nofail</code>, and <code>_netdev</code>). Edit with <code>sudo vim /etc/fstab</code> or run <code>mount -a</code> / <code>findmnt --fstab</code>.</p>
+            <h2 class="title-with-meta">Static Mounts &amp; Encrypted Volumes <span class="info-tip" tabindex="0" role="img" aria-label="Mount configuration details" data-tooltip="/etc/fstab &amp; /etc/crypttab (respecting noauto, nofail, and _netdev). Edit with sudo vim /etc/fstab or run mount -a / findmnt --fstab.">i</span></h2>
+            <p class="card-sub">Mounted automatically at boot.</p>
           </div>
         </header>
         <h3 class="iam-subhead"><code>/etc/fstab</code> Entries</h3>

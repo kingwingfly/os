@@ -502,21 +502,33 @@ pub fn CloudSignInPanel(
                 >
                     <div class="cloud-panel-section cloud-panel-local">
                         <header class="cloud-panel-heading">
-                            <strong>"Local OS Identity"</strong>
+                            <strong>
+                                "Local OS Identity"
+                                <span
+                                    class="info-tip"
+                                    tabindex="0"
+                                    role="img"
+                                    aria-label="More info"
+                                    data-tooltip="Local accounts live in /etc/passwd on this instance's root volume. Cloud sign-in never changes your local UID."
+                                >
+                                    "i"
+                                </span>
+                            </strong>
                             <Show when=move || local.get().is_fork()>
                                 <span
                                     class="cloud-badge cloud-badge-fork"
-                                    title=move || {
+                                    tabindex="0"
+                                    data-tooltip=move || {
                                         let info = local.get();
                                         let base = info.forked_from.unwrap_or_default();
                                         if info.ephemeral_if_unmodified {
-                                            format!("O(1) fork of {base} (pruned on clean shutdown if unmodified)")
+                                            format!("Copy-on-write fork of {base} (discarded on clean shutdown if unchanged)")
                                         } else {
-                                            format!("Modified O(1) fork of {base} (retained)")
+                                            format!("Modified fork of {base} (saved)")
                                         }
                                     }
                                 >
-                                    "O(1) Fork"
+                                    "Fork"
                                 </span>
                             </Show>
                         </header>
@@ -535,7 +547,7 @@ pub fn CloudSignInPanel(
                             <Show when=move || local.get().root_volume_uuid.is_some()>
                                 <div>
                                     <dt>"Root volume"</dt>
-                                    <dd title=move || local.get().root_volume_uuid.unwrap_or_default()>
+                                    <dd data-tooltip=move || local.get().root_volume_uuid.unwrap_or_default()>
                                         {move || {
                                             local
                                                 .get()
@@ -548,9 +560,6 @@ pub fn CloudSignInPanel(
                                 </div>
                             </Show>
                         </dl>
-                        <p class="cloud-panel-note">
-                            "Local accounts live in /etc/passwd on this instance's root volume. Cloud sign-in never changes your local UID or /etc/passwd."
-                        </p>
                         <div class="cloud-panel-actions">
                             {on_switch_local_user.map(|cb| {
                                 view! {
@@ -585,9 +594,16 @@ pub fn CloudSignInPanel(
 
                     <div class="cloud-panel-section cloud-panel-remote">
                         <header class="cloud-panel-heading">
-                            <strong>"Cloud / Cluster Credentials"</strong>
-                            <span class="cloud-badge">
-                                {move || if cloud.get().signed_in { "ServiceAuth v2" } else { "Offline / Signed out" }}
+                            <strong>"Cloud Account"</strong>
+                            <span
+                                class="cloud-badge"
+                                data-tooltip=move || if cloud.get().signed_in {
+                                    "Authenticated Cloud session"
+                                } else {
+                                    ""
+                                }
+                            >
+                                {move || if cloud.get().signed_in { "Connected" } else { "Offline / Signed out" }}
                             </span>
                         </header>
 
@@ -599,7 +615,6 @@ pub fn CloudSignInPanel(
                                         class="cloud-auth-tabs"
                                         role="tablist"
                                         aria-label="Cloud authentication mode"
-                                        style="display:flex;gap:6px;margin:0 0 10px;"
                                     >
                                         <button
                                             type="button"
@@ -609,11 +624,6 @@ pub fn CloudSignInPanel(
                                             aria-selected=move || (auth_tab.get() == "signin").to_string()
                                             data-cloud-tab="signin"
                                             disabled=move || cloud.get().busy
-                                            style=move || if auth_tab.get() == "signin" {
-                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
-                                            } else {
-                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
-                                            }
                                             on:click=move |_| {
                                                 auth_tab.set("signin");
                                                 confirm_password.set(String::new());
@@ -630,11 +640,6 @@ pub fn CloudSignInPanel(
                                             aria-selected=move || (auth_tab.get() == "register").to_string()
                                             data-cloud-tab="register"
                                             disabled=move || cloud.get().busy
-                                            style=move || if auth_tab.get() == "register" {
-                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
-                                            } else {
-                                                "flex:1;padding:6px 10px;border-radius:7px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
-                                            }
                                             on:click=move |_| {
                                                 auth_tab.set("register");
                                                 password.set(String::new());
@@ -661,7 +666,6 @@ pub fn CloudSignInPanel(
                                             <p
                                                 class="cloud-panel-note cloud-register-disabled-note"
                                                 role="status"
-                                                style="margin:0 0 6px;padding:7px 9px;border-radius:6px;border:1px solid var(--line-strong);background:var(--panel-subtle);color:var(--text-secondary);"
                                             >
                                                 {move || reg_policy().disabled_note()}
                                             </p>
@@ -670,7 +674,7 @@ pub fn CloudSignInPanel(
                                         <Show
                                             when=move || auth_tab.get() == "register"
                                             fallback=move || view! {
-                                                <label for="cloud-auth-user">"Cloud username"</label>
+                                                <label for="cloud-auth-user">"Username"</label>
                                                 <input
                                                     id="cloud-auth-user"
                                                     name="cloud_username"
@@ -681,7 +685,7 @@ pub fn CloudSignInPanel(
                                                     prop:value=move || username.get()
                                                     on:input=move |e| username.set(event_target_value(&e))
                                                 />
-                                                <label for="cloud-auth-pass">"Cloud password"</label>
+                                                <label for="cloud-auth-pass">"Password"</label>
                                                 <input
                                                     id="cloud-auth-pass"
                                                     name="cloud_password"
@@ -694,7 +698,18 @@ pub fn CloudSignInPanel(
                                                 />
                                             }
                                         >
-                                            <label for="cloud-reg-user">"Choose username"</label>
+                                            <label for="cloud-reg-user">
+                                                "Username"
+                                                <span
+                                                    class="info-tip"
+                                                    tabindex="0"
+                                                    role="img"
+                                                    aria-label="More info"
+                                                    data-tooltip="Lowercase letter followed by up to 31 lowercase letters, digits, _ or -. Reserved names (root, admin, system, guest, root-*) are disallowed."
+                                                >
+                                                    "i"
+                                                </span>
+                                            </label>
                                             <input
                                                 id="cloud-reg-user"
                                                 name="cloud_reg_username"
@@ -710,15 +725,12 @@ pub fn CloudSignInPanel(
                                                     validation_error.set(None);
                                                 }
                                             />
-                                            <p class="cloud-panel-note cloud-register-hint">
-                                                "Lowercase letter followed by up to 31 lowercase letters, digits, _ or - (reserved names such as root, admin, system, guest, and root-* are disallowed)."
-                                            </p>
                                             <Show when=move || username_register_hint().is_some()>
                                                 <p class="cloud-panel-error" role="alert">
                                                     {move || username_register_hint().unwrap_or_default()}
                                                 </p>
                                             </Show>
-                                            <label for="cloud-reg-pass">"Cloud password"</label>
+                                            <label for="cloud-reg-pass">"Password"</label>
                                             <input
                                                 id="cloud-reg-pass"
                                                 name="cloud_reg_password"
@@ -726,7 +738,7 @@ pub fn CloudSignInPanel(
                                                 autocomplete="new-password"
                                                 required
                                                 maxlength="512"
-                                                placeholder="Derives local CNSA 2.0 keys (never sent)"
+                                                placeholder="Create passphrase (stays on device)"
                                                 disabled=move || cloud.get().busy
                                                 prop:value=move || password.get()
                                                 on:input=move |e| {
@@ -742,7 +754,7 @@ pub fn CloudSignInPanel(
                                                 autocomplete="new-password"
                                                 required
                                                 maxlength="512"
-                                                placeholder="Re-enter Cloud password"
+                                                placeholder="Re-enter password"
                                                 disabled=move || cloud.get().busy
                                                 prop:value=move || confirm_password.get()
                                                 on:input=move |e| {
@@ -756,7 +768,15 @@ pub fn CloudSignInPanel(
                                                 </p>
                                             </Show>
                                             <p class="cloud-panel-note">
-                                                "Pure-PQC enrollment derives ML-KEM-1024 + ML-DSA-87 keys locally and shows a one-time recovery key with mandatory spot-check verification."
+                                                "Keys are generated locally "
+                                                <span
+                                                    class="pqc-badge"
+                                                    tabindex="0"
+                                                    data-tooltip="CNSA 2.0: ML-KEM-1024 + ML-DSA-87 via Argon2id"
+                                                >
+                                                    "PQC"
+                                                </span>
+                                                ". You'll verify a one-time recovery key next."
                                             </p>
                                         </Show>
 
@@ -816,8 +836,8 @@ pub fn CloudSignInPanel(
                                             </label>
                                             <label><input type="checkbox" prop:checked=move || volumes.get()
                                                 on:change=move |e| volumes.set(event_target_checked(&e))/>"Volumes"</label>
-                                            <label class="cloud-scope-text">"Volume IDs (optional, comma or space separated)"
-                                                <input type="text" disabled=move || !volumes.get() prop:value=move || volume_ids.get()
+                                            <label class="cloud-scope-text">"Volume IDs (optional)"
+                                                <input type="text" placeholder="vol-1, vol-2" disabled=move || !volumes.get() prop:value=move || volume_ids.get()
                                                     on:input=move |e| volume_ids.set(event_target_value(&e))/>
                                             </label>
                                             <label><input type="checkbox" disabled=move || !volumes.get() prop:checked=move || volumes_ro.get()
@@ -894,7 +914,7 @@ pub fn CloudSignInPanel(
                                     }}
                                 </p>
                                 <p class="cloud-panel-note">
-                                    "Signing out unmounts /mnt/cloud and revokes ServiceAuth v2 tokens without stopping local processes."
+                                    "Signing out unmounts /mnt/cloud and revokes Cloud tokens without stopping local apps."
                                 </p>
                                 <button
                                     type="button"
