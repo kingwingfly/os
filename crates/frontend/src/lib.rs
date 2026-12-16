@@ -134,7 +134,26 @@ fn write_storage(key: &str, value: &str) {
     }
 }
 
-fn apply_theme_to_dom(mode: &str) {
+fn prefers_dark_color_scheme() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let Ok(func) = js_sys::Reflect::get(&win, &JsValue::from_str("matchMedia")) else {
+        return false;
+    };
+    let Some(f) = func.dyn_ref::<js_sys::Function>() else {
+        return false;
+    };
+    let Ok(mql) = f.call1(&win, &JsValue::from_str("(prefers-color-scheme: dark)")) else {
+        return false;
+    };
+    js_sys::Reflect::get(&mql, &JsValue::from_str("matches"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn apply_theme_to_dom(mode: &str, persist: bool) {
     let resolved = if mode == "dark" { "dark" } else { "light" };
     if let Some(win) = web_sys::window() {
         if let Some(doc) = win.document()
@@ -142,11 +161,80 @@ fn apply_theme_to_dom(mode: &str) {
         {
             let _ = root.set_attribute("data-theme", resolved);
         }
-        write_storage("os-theme", resolved);
+        if persist {
+            write_storage("os-theme", resolved);
+        }
         if let Ok(ev) = web_sys::Event::new("os:theme") {
             let _ = win.dispatch_event(&ev);
         }
     }
+}
+
+fn build_power_on_href(
+    pathname: &str,
+    search: &str,
+    hash: &str,
+    open_boot_menu: bool,
+    stored_menu_flag: bool,
+) -> Option<String> {
+    let trimmed = search.strip_prefix('?').unwrap_or(search);
+    let mut pairs: Vec<(String, String)> = trimmed
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (k.to_owned(), v.to_owned()),
+            None => (part.to_owned(), String::new()),
+        })
+        .collect();
+    if open_boot_menu && !stored_menu_flag {
+        pairs.retain(|(k, _)| k != "boot_menu");
+        pairs.push(("boot_menu".to_owned(), "1".to_owned()));
+    } else if !open_boot_menu {
+        let before = pairs.len();
+        pairs.retain(|(k, _)| k != "boot_menu");
+        if pairs.len() == before {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let query = if pairs.is_empty() {
+        String::new()
+    } else {
+        let joined = pairs
+            .into_iter()
+            .map(|(k, v)| if v.is_empty() { k } else { format!("{k}={v}") })
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("?{joined}")
+    };
+    Some(format!("{pathname}{query}{hash}"))
+}
+
+fn reload_for_power_on(open_boot_menu: bool) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let mut stored_menu_flag = false;
+    if open_boot_menu
+        && let Ok(Some(ss)) = win.session_storage()
+        && ss.set_item("os-open-boot-menu", "1").is_ok()
+    {
+        stored_menu_flag = ss.get_item("os-open-boot-menu").ok().flatten().as_deref() == Some("1");
+    }
+    let loc = win.location();
+    let pathname = loc.pathname().unwrap_or_else(|_| "/".to_owned());
+    let search = loc.search().unwrap_or_default();
+    let hash = loc.hash().unwrap_or_default();
+    if let Some(target) = build_power_on_href(&pathname, &search, &hash, open_boot_menu, stored_menu_flag) {
+        if open_boot_menu {
+            let _ = loc.assign(&target);
+        } else {
+            let _ = loc.replace(&target);
+        }
+        return;
+    }
+    let _ = loc.reload();
 }
 
 fn dispatch_chrome_preferences(theme: &str, dock_autohide: bool) {
@@ -304,16 +392,22 @@ fn App() -> impl IntoView {
     let local_identity = RwSignal::new(cloud_panel::LocalIdentityInfo::default());
     let cloud_auth = RwSignal::new(cloud_panel::CloudAuthState::default());
 
-    let initial_theme = read_storage("os-theme")
-        .filter(|t| t == "dark" || t == "light")
-        .unwrap_or_else(|| "light".to_owned());
-    apply_theme_to_dom(&initial_theme);
+    let stored_theme = read_storage("os-theme").filter(|t| t == "dark" || t == "light");
+    let has_explicit_theme = stored_theme.is_some();
+    let initial_theme = stored_theme.unwrap_or_else(|| {
+        if prefers_dark_color_scheme() {
+            "dark".to_owned()
+        } else {
+            "light".to_owned()
+        }
+    });
+    apply_theme_to_dom(&initial_theme, has_explicit_theme);
     let theme = RwSignal::new(initial_theme);
     let dock_autohide_pref =
         RwSignal::new(read_storage("os-dock-autohide").as_deref() == Some("true"));
     let set_theme = move |next: &'static str| {
         theme.set(next.to_owned());
-        apply_theme_to_dom(next);
+        apply_theme_to_dom(next, true);
         dispatch_chrome_preferences(next, dock_autohide_pref.get_untracked());
     };
     let is_fullscreen = RwSignal::new(check_fullscreen());
@@ -524,10 +618,10 @@ fn App() -> impl IntoView {
                         theme.set(resolved.to_owned());
                     }
                 }
-                if let Some(auto) = parsed.get("dock_autohide").and_then(|v| v.as_bool()) {
-                    if dock_autohide_pref.get_untracked() != auto {
-                        dock_autohide_pref.set(auto);
-                    }
+                if let Some(auto) = parsed.get("dock_autohide").and_then(|v| v.as_bool())
+                    && dock_autohide_pref.get_untracked() != auto
+                {
+                    dock_autohide_pref.set(auto);
                 }
             }
         });
@@ -749,6 +843,7 @@ fn App() -> impl IntoView {
                                     type="button"
                                     role="menuitem"
                                     class="sys-menu-item"
+                                    data-sys-menu-action="reboot"
                                     disabled=move || desktop.power_pending.get().is_some()
                                     on:click=move |_| {
                                         sys_menu_open.set(false);
@@ -761,6 +856,7 @@ fn App() -> impl IntoView {
                                     type="button"
                                     role="menuitem"
                                     class="sys-menu-item"
+                                    data-sys-menu-action="reboot-boot-menu"
                                     disabled=move || desktop.power_pending.get().is_some()
                                     on:click=move |_| {
                                         sys_menu_open.set(false);
@@ -773,6 +869,7 @@ fn App() -> impl IntoView {
                                     type="button"
                                     role="menuitem"
                                     class="sys-menu-item"
+                                    data-sys-menu-action="poweroff"
                                     disabled=move || desktop.power_pending.get().is_some()
                                     on:click=move |_| {
                                         sys_menu_open.set(false);
@@ -1075,6 +1172,24 @@ fn App() -> impl IntoView {
                 </div>
             </header>
 
+            <Show when=move || desktop.power_pending.get().is_some()>
+                <aside class="power-status-banner" role="status" data-power-pending="1">
+                    <span class="power-status-spinner" aria-hidden="true"></span>
+                    <span>{move || desktop.power_pending.get().unwrap_or("")}</span>
+                </aside>
+            </Show>
+
+            <Show when=move || desktop.power_error.get().is_some()>
+                <aside class="graphical-ended-banner power-error-banner" role="alert" data-power-error="1">
+                    <span>{move || format!("Power action failed: {}", desktop.power_error.get().unwrap_or_default())}</span>
+                    <div class="graphical-ended-actions">
+                        <button type="button" on:click=move |_| desktop.power_error.set(None)>
+                            "Dismiss"
+                        </button>
+                    </div>
+                </aside>
+            </Show>
+
             <Show when=move || desktop.graphical_ended.get()>
                 <aside class="graphical-ended-banner" role="alert">
                     <span>"Graphical session ended. Background services and your terminal remain running."</span>
@@ -1088,7 +1203,7 @@ fn App() -> impl IntoView {
             </Show>
 
             <Show when=move || desktop.powered_off.get()>
-                <section class="system-poweroff-overlay" role="dialog" aria-modal="true" aria-label="System powered off">
+                <section class="system-poweroff-overlay" role="dialog" aria-modal="true" aria-label="System powered off" data-poweroff-overlay="1">
                     <div class="system-poweroff-card">
                         <span class="signal" aria-hidden="true"></span>
                         <h2>"System powered off"</h2>
@@ -1097,24 +1212,15 @@ fn App() -> impl IntoView {
                             <button
                                 type="button"
                                 class="primary"
-                                on:click=move |_| {
-                                    if let Some(w) = web_sys::window() {
-                                        let _ = w.location().reload();
-                                    }
-                                }
+                                data-power-on-btn="1"
+                                on:click=move |_| reload_for_power_on(false)
                             >
                                 "Power On"
                             </button>
                             <button
                                 type="button"
-                                on:click=move |_| {
-                                    if let Some(w) = web_sys::window() {
-                                        if let Ok(Some(ss)) = w.session_storage() {
-                                            let _ = ss.set_item("os-open-boot-menu", "1");
-                                        }
-                                        let _ = w.location().reload();
-                                    }
-                                }
+                                data-power-on-boot-menu-btn="1"
+                                on:click=move |_| reload_for_power_on(true)
                             >
                                 "Power On to Boot Menu"
                             </button>
@@ -1394,5 +1500,31 @@ pub fn start() {
     leptos::mount::mount_to(root.unchecked_into(), App).forget();
     if let Some(desktop) = desktop::desktop() {
         desktop::run(desktop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_power_on_href;
+
+    #[test]
+    fn power_on_href_strips_boot_menu_only_on_normal_boot() {
+        assert_eq!(build_power_on_href("/", "", "", false, false), None);
+        assert_eq!(
+            build_power_on_href("/", "?boot_menu=1", "", false, false).as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            build_power_on_href("/", "?foo=bar&boot_menu=1#top", "#top", false, false).as_deref(),
+            Some("/?foo=bar#top")
+        );
+        assert_eq!(
+            build_power_on_href("/", "?foo=bar", "", true, true),
+            None
+        );
+        assert_eq!(
+            build_power_on_href("/", "?foo=bar", "#x", true, false).as_deref(),
+            Some("/?foo=bar&boot_menu=1#x")
+        );
     }
 }

@@ -8,7 +8,7 @@ import { createHostMediaBroker } from './media-broker.js';
 import { inspectFaststart } from '../faststart.mjs';
 import { uploadFile, Cancelled } from '../upload.mjs';
 import { savedSourceStore } from '../kernel/source-registry.js';
-import { isStrictVolatileMode } from '../pqc-auth-client.js';
+import { getRecoveryKeyVerifiedAt, isStrictVolatileMode } from '../pqc-auth-client.js';
 import { dismissOneTimeSecretDialogs } from '../pqc-bootstrap-modal.js';
 
 const FILES_SAVED_KEY = 'os-files';
@@ -55,6 +55,7 @@ export function installDesktopCompatBridge({
   onSessionEnded,
   onChanged,
   onCloudSignIn,
+  onCloudRegister,
   onCloudSignOut,
   onCreateSaKey,
   onFinalizeSaKey,
@@ -81,6 +82,36 @@ export function installDesktopCompatBridge({
   let sessionEpoch = 0;
   let bootSeq = 0;
   let restartingGraphical = false;
+  let powerActionInFlight = false;
+  let systemPoweredOff = false;
+  let reloadScheduled = false;
+
+  function reloadPageForReboot(openBootMenu) {
+    if (reloadScheduled) return;
+    reloadScheduled = true;
+    const wantBootMenu = Boolean(openBootMenu);
+    let storedMenuFlag = false;
+    if (wantBootMenu) {
+      try {
+        sessionStorage.setItem('os-open-boot-menu', '1');
+        storedMenuFlag = sessionStorage.getItem('os-open-boot-menu') === '1';
+      } catch {}
+    }
+    try {
+      const url = new URL(window.location.href);
+      if (wantBootMenu && !storedMenuFlag) {
+        url.searchParams.set('boot_menu', '1');
+        window.location.assign(url.toString());
+        return;
+      }
+      if (!wantBootMenu && url.searchParams.has('boot_menu')) {
+        url.searchParams.delete('boot_menu');
+        window.location.replace(url.toString());
+        return;
+      }
+    } catch {}
+    window.location.reload();
+  }
   const bootPendingApps = new Set();
   const pendingAppLaunches = new Map();
   const optimisticLaunchingApps = new Map(); // appId -> { label, timer }
@@ -639,6 +670,36 @@ export function installDesktopCompatBridge({
           : `Cloud vault status check failed (HTTP ${authRes.status}).`;
       }
     }
+    let regStatus = null;
+    if (!signedIn && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      // Best-effort read of server-advertised `registration_mode` while signed out so
+      // Settings → Accounts & Cloud reflects `open` / `invite` / `closed` accurately
+      // (failing closed to `closed` offline or on non-2xx without polluting vault error
+      // state or populating signed-in `authStatus` identity fields from ambient cookies).
+      const opts = { cache: 'no-store' };
+      if (typeof AbortSignal?.timeout === 'function') opts.signal = AbortSignal.timeout(3000);
+      const pubRes = await fetch('/api/cloud-auth/status', opts).catch(() => null);
+      if (pubRes?.ok) {
+        try {
+          const parsed = await pubRes.json();
+          if (parsed && typeof parsed === 'object') regStatus = parsed;
+        } catch { /* fail closed */ }
+      }
+    }
+    const regSource = signedIn ? authStatus : regStatus;
+    const rawRegMode = typeof regSource?.registration_mode === 'string'
+      ? regSource.registration_mode.trim().toLowerCase()
+      : 'closed';
+    const registrationMode = (rawRegMode === 'open' || rawRegMode === 'invite' || rawRegMode === 'closed')
+      ? rawRegMode
+      : 'closed';
+    const registrationEnabled = registrationMode === 'open' && regSource?.registration_enabled === true;
+    const rawVerifiedAt = (!authStatus?.keyless && typeof authStatus?.user_id === 'string' && typeof authStatus?.key_version === 'number')
+      ? getRecoveryKeyVerifiedAt(authStatus.user_id, authStatus.key_version)
+      : null;
+    const recoveryKeyVerifiedAt = (typeof rawVerifiedAt === 'string' && rawVerifiedAt.length > 0 && rawVerifiedAt.length <= 64 && !/[\x00-\x1f\x7f]/.test(rawVerifiedAt))
+      ? rawVerifiedAt
+      : null;
     const bootPref = null;
     const cloud = {
       signed_in: signedIn,
@@ -677,6 +738,9 @@ export function installDesktopCompatBridge({
       strict_volatile: isStrictVolatileMode(),
       ...(vaultStatusError ? { vault_status_error: vaultStatusError } : {}),
       ...(vaultStatusCode ? { vault_status_code: vaultStatusCode } : {}),
+      ...(recoveryKeyVerifiedAt ? { recovery_key_verified_at: recoveryKeyVerifiedAt } : {}),
+      registration_mode: registrationMode,
+      registration_enabled: registrationEnabled,
       ...(context ? { context } : {}),
       ...(bootPref ? { boot_pref: bootPref } : {}),
     };
@@ -879,6 +943,33 @@ export function installDesktopCompatBridge({
             local,
             cloud,
             notice: 'Cloud credentials active; local OS account unchanged.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'cloud_register') {
+        if (typeof onCloudRegister !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Cloud account registration is unavailable.' });
+          return;
+        }
+        try {
+          const status = await onCloudRegister(action.username, action.password, action.scope);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState(status);
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: 'Cloud account created and signed in; recovery key verified locally.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1286,7 +1377,9 @@ export function installDesktopCompatBridge({
         callbacks.onGreeterModal?.(false);
       }
       adapter?.display(cmd);
-      if (wasActive && !restartingGraphical) callbacks.onGraphicalEnded?.(true);
+      if (wasActive && !restartingGraphical && !powerActionInFlight && !systemPoweredOff) {
+        callbacks.onGraphicalEnded?.(true);
+      }
       return;
     }
     if (cmd.op === 'shell_state') {
@@ -1650,13 +1743,15 @@ export function installDesktopCompatBridge({
       }
       port.on('gui-display', handleDisplayCmd);
       port.on('system-reboot', info => {
-        if (info?.bootMenu) {
-          try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
-        }
-        window.location.reload();
+        powerActionInFlight = false;
+        desktopActive = false;
+        reloadPageForReboot(Boolean(info?.bootMenu));
       });
       port.on('system-poweroff', () => {
+        powerActionInFlight = false;
+        systemPoweredOff = true;
         desktopActive = false;
+        dismissOneTimeSecretDialogs();
         callbacks.onGraphicalEnded?.(false);
         callbacks.onSystemPoweroff?.(true);
       });
@@ -1753,28 +1848,46 @@ export function installDesktopCompatBridge({
       return bootPromise;
     },
     async rebootSystem(openBootMenu = false) {
-      if (!port) {
+      const activePort = port ?? kernelPort();
+      if (!activePort) {
         throw new Error('Kernel connection is unavailable for ordered reboot.');
       }
-      const res = await port.request('system_power_action', {
-        action: 'reboot',
-        bootMenu: Boolean(openBootMenu),
-      });
-      if (!res?.ok || res?.clean === false) {
-        throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
+      port = activePort;
+      powerActionInFlight = true;
+      try {
+        const res = await activePort.request('system_power_action', {
+          action: 'reboot',
+          bootMenu: Boolean(openBootMenu),
+        });
+        if (!res?.ok || res?.clean === false) {
+          throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
+        }
+        desktopActive = false;
+        reloadPageForReboot(Boolean(openBootMenu || res?.bootMenu));
+      } catch (err) {
+        powerActionInFlight = false;
+        throw err;
       }
-      if (openBootMenu) {
-        try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
-      }
-      window.location.reload();
     },
     async poweroffSystem() {
-      if (port) {
-        await port.request('system_power_action', { action: 'poweroff' });
+      powerActionInFlight = true;
+      try {
+        const activePort = port ?? (window.crossOriginIsolated ? kernelPort() : null);
+        if (activePort) {
+          port = activePort;
+          const res = await activePort.request('system_power_action', { action: 'poweroff' });
+          if (res && (!res.ok || res.clean === false)) {
+            throw new Error(res.detail || 'Ordered poweroff did not complete cleanly.');
+          }
+        }
+        systemPoweredOff = true;
+        desktopActive = false;
+        dismissOneTimeSecretDialogs();
+        callbacks.onGraphicalEnded?.(false);
+        callbacks.onSystemPoweroff?.(true);
+      } finally {
+        powerActionInFlight = false;
       }
-      desktopActive = false;
-      callbacks.onGraphicalEnded?.(false);
-      callbacks.onSystemPoweroff?.(true);
     },
     async greeterStatus() {
       if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };

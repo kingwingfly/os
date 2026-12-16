@@ -5,6 +5,7 @@ import { uploadFile, Cancelled } from './upload.mjs';
 import { exec, closeConsole, grantConsole, revokeConsole, attachConsole, loginSession, configureSeatSharing, configureLoginServices, startLoginServices, signalLoginServices, endLoginSession, restartLoginSession, rebootMachine, machineInit, seatStatus, setSeatActive, bootStatus, bootMenuInspect, closeCleanRoot, cloudStatus, cloudSignInKernel, cloudSignOutKernel, revokeCloudTokensOnly, attachCloudSysroot, overlayDebugState, installDefaultMountSasConfirm, dismissMountSasDialogs } from './kernel/page.js';
 import { kernelCall, kernelPort, vaultStatus, vaultLock } from './kernel/protocol.js';
 import {
+  CLOUD_USERNAME_RE,
   pqcCloudStatus,
   pqcCloudLogin,
   pqcCloudRegister,
@@ -19,6 +20,12 @@ import {
   pqcRotateIdentity,
   pqcGenerateSaKeypair,
   pqcSignSaJwt,
+  pqcVerifyRecoveryKeyDryRun,
+  formatRecoveryKeyDisplay,
+  isReservedCloudUsername,
+  getRecoveryKeyVerifiedAt,
+  markRecoveryKeyVerified,
+  clearRecoveryKeyVerified,
   restoreVaultOnReload,
   setStrictVolatileMode,
   isStrictVolatileMode,
@@ -42,6 +49,7 @@ const desktopBridge = installDesktopCompatBridge({
   onSessionEnded: () => { void identityChanged('ended'); },
   onChanged: () => changed(),
   onCloudSignIn: (username, password, scope) => cloudSignIn(username, password, scope),
+  onCloudRegister: (username, password, scope) => cloudRegister(username, password, scope),
   onCloudSignOut: () => cloudSignOut(),
   onCreateSaKey: (action, ctx) => handleCreateSaKey(action, ctx),
   onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
@@ -504,12 +512,34 @@ async function handleVaultAction(action) {
         kind: 'recovery-key',
         title: 'Save Your Account Recovery Key',
         subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline — it is shown only once and is required to recover your vault if you forget your passphrase.',
-        secretText: enrolled.recovery_key_display,
+        secretText: formatRecoveryKeyDisplay(enrolled.recovery_key_display),
         filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
+        username: kernelCloud.cloud_user,
+        userId: enrolled.user_id || expectedUserId,
+        keyVersion: enrolled.key_version ?? 1,
         requireAck: true,
       });
     }
     return { notice: 'Vault enrolled (ML-KEM-1024 + ML-DSA-87). Recovery key acknowledged.' };
+  }
+  if (op === 'verify_recovery_key') {
+    const res = await pqcVerifyRecoveryKeyDryRun(action?.recovery_key, {
+      origin,
+      storage: window.localStorage,
+    });
+    if (!res.valid) {
+      if (res.reason === 'invalid_format') {
+        throw new Error('Invalid recovery key format. Enter the 8 hyphenated hex groups or 43-character base64url key.');
+      }
+      throw new Error('Recovery key does not match your enrolled account recovery key.');
+    }
+    return {
+      notice: `Recovery key verified locally for key version v${res.key_version ?? 1} (never sent to server).`,
+      verified: true,
+      user_id: res.user_id,
+      key_version: res.key_version,
+      verified_at: res.verified_at,
+    };
   }
   if (op === 'change_password') {
     await pqcChangePassword(action?.username, action?.password, action?.new_password, {
@@ -528,12 +558,45 @@ async function handleVaultAction(action) {
     return { notice: 'Account recovered with new password and previous sessions revoked. Sign in with your new password.' };
   }
   if (op === 'rotate_identity') {
+    const priorStatus = await pqcCloudStatus({ origin }).catch(() => null);
     const res = await pqcRotateIdentity(action?.username, action?.password, action?.recovery_key, {
       origin,
       kernelPort: port,
       onSessionRotated: handleSessionRotated,
     });
-    return { notice: `Identity keys rotated to key version ${res.new_key_version} and session credentials refreshed.` };
+    const uid = (typeof res?.user_id === 'string' && res.user_id) || priorStatus?.user_id || null;
+    const oldVer = Number(priorStatus?.key_version);
+    if (uid && Number.isInteger(oldVer) && oldVer >= 1) {
+      clearRecoveryKeyVerified(uid, oldVer, window.localStorage);
+    }
+    const newVer = Number(res?.new_key_version ?? res?.key_version);
+    const displayKey = typeof res?.recovery_key_display === 'string' && res.recovery_key_display
+      ? formatRecoveryKeyDisplay(res.recovery_key_display)
+      : (typeof action?.recovery_key === 'string' && action.recovery_key.trim()
+        ? formatRecoveryKeyDisplay(action.recovery_key)
+        : '');
+    if (displayKey) {
+      await showOneTimeSecretDialog({
+        kind: 'recovery-key',
+        title: typeof res?.recovery_key_display === 'string' && res.recovery_key_display
+          ? 'Save & Verify Your New Recovery Key'
+          : `Confirm Your Recovery Key (Key Version v${newVer || ''})`,
+        subtitle: typeof res?.recovery_key_display === 'string' && res.recovery_key_display
+          ? 'Your recovery key has been rotated. Save this new 256-bit key offline and complete the 2-group spot-check before continuing.'
+          : 'Your ML-KEM-1024 + ML-DSA-87 identity keys were rotated and re-wrapped under this 256-bit recovery key. Save an offline copy and complete the 2-group spot-check to confirm backup.',
+        secretText: displayKey,
+        filename: `os-recovery-key-${uid || 'account'}-v${newVer || 'rotated'}.txt`,
+        username: action?.username || priorStatus?.cloud_user || null,
+        userId: uid,
+        keyVersion: Number.isInteger(newVer) && newVer >= 1 ? newVer : null,
+        requireAck: true,
+        requireSpotCheck: true,
+      });
+      if (uid && Number.isInteger(newVer) && newVer >= 1) {
+        markRecoveryKeyVerified(uid, newVer, window.localStorage);
+      }
+    }
+    return { notice: `Identity keys rotated to key version ${res.new_key_version}, recovery key verified, and session credentials refreshed.` };
   }
   throw new Error(`Unsupported vault action: ${op}`);
 }
@@ -592,6 +655,9 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
           subtitle: 'Root PQC vault bootstrap succeeded with your independent root passphrase. Save this 256-bit recovery key offline before continuing — it will NOT be shown again, and the deployment bootstrap secret is now permanently disabled.',
           secretText: recovery_key_display,
           filename: `os-root-recovery-key-${user_id || 'root'}.txt`,
+          username: 'root',
+          userId: user_id || 'u-root-0000000000000000000000000000',
+          keyVersion: 1,
           requireAck: true,
         });
       }
@@ -638,6 +704,113 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
   }
   const status = await cloudSignInKernel({
     cloudUser: payload.username ?? payload.user ?? username,
+    cloudUid: payload.uid,
+    cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : payload.uid,
+    cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
+    scope: checkedScope,
+  });
+  pendingCloudLogout = false;
+  cloudSignedIn = !!status?.signed_in;
+  desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
+  window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
+  changed();
+  return status;
+}
+
+async function cloudRegister(username, password, scope, extraOpts = {}) {
+  const checkedScope = validateExplicitCloudScope(scope);
+  const cleanUser = typeof username === 'string' ? username.trim() : '';
+  if (!cleanUser) {
+    throw new Error('Cloud username is required.');
+  }
+  if (isReservedCloudUsername(cleanUser)) {
+    throw new Error('That username is reserved and cannot be registered.');
+  }
+  if (!CLOUD_USERNAME_RE.test(cleanUser)) {
+    throw new Error('Username must start with a lowercase letter and use up to 32 lowercase letters, digits, underscores, or hyphens.');
+  }
+  if (typeof password !== 'string' || !password) {
+    throw new Error('Cloud passphrase is required.');
+  }
+  purgeAllPendingSaKeys();
+  if (pendingCloudLogout) {
+    await flushPendingCloudSignOut().catch(() => {});
+  }
+  const port = kernelPort();
+  // Preserve the exact same lock-epoch & local_uid fencing guards as `cloudSignIn` (Codex H5).
+  const [vaultBefore, kernelBefore] = await Promise.all([
+    port?.request?.('vault_status', {}).catch(() => null),
+    cloudStatus().catch(() => null),
+  ]);
+  const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+  if (port && startLockEpoch === null) {
+    throw new Error('Vault status unavailable before Cloud registration; aborted to preserve lock-epoch fencing.');
+  }
+  const startLocalUid = typeof kernelBefore?.local_uid === 'number' ? kernelBefore.local_uid : null;
+
+  let recoveryModalShown = false;
+  const presentRecoveryKey = async ({ user_id, recovery_key_display, body }) => {
+    if (recoveryModalShown || !recovery_key_display) return;
+    recoveryModalShown = true;
+    const displayKey = formatRecoveryKeyDisplay(recovery_key_display);
+    const keyVer = Number.isInteger(Number(body?.key_version)) && Number(body?.key_version) >= 1
+      ? Number(body.key_version)
+      : 1;
+    window.dispatchEvent(new CustomEvent('os:pqc-recovery-key', {
+      detail: { user_id, key_version: keyVer, recovery_key_display: displayKey },
+    }));
+    if (extraOpts?.skipRecoveryModal !== true) {
+      await showOneTimeSecretDialog({
+        kind: 'recovery-key',
+        title: 'Save & Verify Your One-Time Recovery Key',
+        subtitle: 'Your Pure-PQC Cloud account is now registered. Copy or download this 256-bit recovery key offline and complete the 2-group spot-check before continuing — it will NOT be shown again.',
+        secretText: displayKey,
+        filename: `os-recovery-key-${user_id || cleanUser}.txt`,
+        username: body?.username ?? cleanUser,
+        userId: user_id,
+        keyVersion: keyVer,
+        requireAck: true,
+        requireSpotCheck: true,
+      });
+      markRecoveryKeyVerified(user_id, keyVer, window.localStorage);
+    }
+  };
+
+  const payload = await pqcCloudRegister(cleanUser, password, {
+    origin: location.origin,
+    kernelPort: port,
+    ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+    ...(extraOpts?.createHome !== undefined ? { createHome: Boolean(extraOpts.createHome) } : {}),
+    onRecoveryKeyCommitted: presentRecoveryKey,
+  });
+
+  if (payload?.switchedOrLocked === true || payload?.recovery_key_suppressed === true) {
+    throw Object.assign(
+      new Error('Local session changed or vault locked during Cloud registration; aborted kernel credential attachment.'),
+      { errno: 'ECANCELED' },
+    );
+  }
+  if (payload?.recovery_key_display && !recoveryModalShown) {
+    await presentRecoveryKey({
+      user_id: payload.user_id,
+      recovery_key_display: payload.recovery_key_display,
+      body: payload,
+    });
+  }
+  if (startLocalUid !== null) {
+    const kernelNow = await cloudStatus().catch(() => null);
+    if (typeof kernelNow?.local_uid !== 'number' || kernelNow.local_uid !== startLocalUid) {
+      throw Object.assign(
+        new Error('Local user changed or became unavailable during Cloud registration; aborted kernel credential attachment.'),
+        { errno: 'ECANCELED' },
+      );
+    }
+  }
+  if (typeof payload?.uid !== 'number' || !Number.isInteger(payload.uid) || payload.uid < 0) {
+    throw new Error('Cloud registration response omitted authenticated numeric uid.');
+  }
+  const status = await cloudSignInKernel({
+    cloudUser: payload.username ?? payload.user ?? cleanUser,
     cloudUid: payload.uid,
     cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : payload.uid,
     cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
@@ -1074,10 +1247,16 @@ window.os = {
   closeCleanRoot,
   refreshTrustRoot: () => syncOnlineTrustRootToKernel(),
   cloudSignIn,
+  cloudRegister,
   cloudSignOut,
   cloudStatus,
   pqcCloudLogin: (u, p, opts = {}) => pqcCloudLogin(u, p, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
   pqcCloudRegister: (u, p, opts = {}) => pqcCloudRegister(u, p, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcVerifyRecoveryKeyDryRun: (rk, opts = {}) => pqcVerifyRecoveryKeyDryRun(rk, { origin: location.origin, storage: window.localStorage, ...opts }),
+  isReservedCloudUsername,
+  getRecoveryKeyVerifiedAt: (uid, ver) => getRecoveryKeyVerifiedAt(uid, ver, window.localStorage),
+  markRecoveryKeyVerified: (uid, ver) => markRecoveryKeyVerified(uid, ver, window.localStorage),
+  clearRecoveryKeyVerified: (uid, ver) => clearRecoveryKeyVerified(uid, ver, window.localStorage),
   pqcBootstrapRoot: (bs, rp, opts = {}) => pqcBootstrapRoot(bs, rp, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
   pqcSudo: (pw, opts = {}) => pqcSudo(pw, { origin: location.origin, ...opts }),
   pqcEnrollVault: (uid, pw, opts = {}) => pqcEnrollVault(uid, pw, { origin: location.origin, kernelPort: kernelPort(), ...opts }),

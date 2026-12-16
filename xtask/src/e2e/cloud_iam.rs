@@ -1078,6 +1078,18 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         frame_wait_enabled(&sframe, ".cloud-btn-signin")?;
         frame_set_value(&sframe, "#cloud-auth-user", &cloud_user)?;
         frame_set_value(&sframe, "#cloud-auth-pass", &cloud_pass)?;
+        // Phase 1 (#132): `cloud_fs` is opt-in (unchecked by default); explicitly tick before
+        // signing in so `/mnt/cloud` is mounted for the S-07/S-08 checks below.
+        let cloud_fs_default = sframe.evaluate(
+            r#"document.querySelector('[data-scope-fieldset] input[name="cloud_fs"]')?.checked"#,
+        )?;
+        ensure_val(&cloud_fs_default, json!(false), "Settings cloud_fs unchecked by default")?;
+        sframe.click_selector(r#"[data-scope-fieldset] input[name="cloud_fs"]"#)?;
+        sframe.wait_for(
+            READY,
+            POLL,
+            r#"document.querySelector('[data-scope-fieldset] input[name="cloud_fs"]')?.checked === true"#,
+        )?;
         sframe.click_selector(".cloud-btn-signin")?;
 
         if let Err(err) = page_wait_text(
@@ -2398,6 +2410,13 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         frame_wait_enabled(&frame, "[data-signin-btn]")?;
         frame_set_value(&frame, "#cloud-auth-user", "root")?;
         frame_set_value(&frame, "#cloud-auth-pass", &root_pw)?;
+        // Phase 1 (#132): explicitly opt into `cloud_fs` before attaching a `cloudfs` sysroot.
+        frame.click_selector(r#"[data-scope-fieldset] input[name="cloud_fs"]"#)?;
+        frame.wait_for(
+            READY,
+            POLL,
+            r#"document.querySelector('[data-scope-fieldset] input[name="cloud_fs"]')?.checked === true"#,
+        )?;
         frame.click_selector("[data-signin-btn]")?;
 
         frame_wait_visible(&frame, "[data-connected-box]")?;

@@ -32,8 +32,25 @@ export const ROTATE_HANDOFFS_DIGEST_PREFIX = 'os.pqc.rotate-handoffs.v1\0';
 export const ROTATE_HANDOFF_ITEM_DIGEST_PREFIX = 'os.pqc.rotate-handoff-item.v1\0';
 export const ROTATE_STAGED_DIGESTS_PREFIX = 'os.pqc.rotate-staged-digests.v1\0';
 export const ROTATE_PAYLOAD_BOUND_PREFIX = 'os.pqc.rotate-payload-bound.v3\0';
+export const RECOVERY_KEY_VERIFIED_STORAGE_PREFIX = 'os-pqc-recovery-verified:';
+export const CLOUD_USERNAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+export const RESERVED_CLOUD_USERNAMES = Object.freeze([
+  'root',
+  'admin',
+  'administrator',
+  'system',
+  'sysadmin',
+  'operator',
+  'official',
+  'support',
+  'security',
+  'guest',
+  'nobody',
+]);
+const RESERVED_CLOUD_USERNAMES_SET = new Set(RESERVED_CLOUD_USERNAMES);
 
 const HEX32_LOWER = /^[0-9a-f]{32}$/;
+const HEX64_ANY = /^[0-9a-fA-F]{64}$/;
 const HEX96 = /^[a-f0-9]{96}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]*$/;
 const utf8 = new TextEncoder();
@@ -758,6 +775,303 @@ export function generateUserId(cryptoApi) {
   const rand = new Uint8Array(16);
   api.getRandomValues(rand);
   return `u-${bytesToHex(rand)}`;
+}
+
+/**
+ * Constant-time equality over UTF-8 encoded strings (length-independent loop over max byte length).
+ */
+function constantTimeEqualString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const encA = utf8.encode(a);
+  const encB = utf8.encode(b);
+  const maxLen = Math.max(encA.byteLength, encB.byteLength);
+  let diff = encA.byteLength ^ encB.byteLength;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (encA[i] ?? 0) ^ (encB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Check whether a Cloud username is reserved (`root`, `admin`, `administrator`, `system`,
+ * `sysadmin`, `operator`, `official`, `support`, `security`, `guest`, `nobody`, or `root-*`),
+ * matching case-insensitively after trimming surrounding whitespace.
+ */
+export function isReservedCloudUsername(username) {
+  if (typeof username !== 'string') return false;
+  const norm = username.trim().toLowerCase();
+  if (!norm) return false;
+  return RESERVED_CLOUD_USERNAMES_SET.has(norm) || norm.startsWith('root-');
+}
+
+/**
+ * Split a 256-bit recovery key (canonical `pqc-auth` 8×8 uppercase hex, ungrouped 64-hex,
+ * whitespace/case-variant hex, or canonical 43-char unpadded base64url) into normalized uppercase
+ * groups matching `pqc_auth::format_recovery_key` with zero loss of fidelity.
+ *
+ * Non-256-bit hyphen/whitespace-delimited tokens fall back to uppercased delimiter-split groups.
+ */
+export function splitRecoveryKeyGroups(recoveryKey) {
+  if (typeof recoveryKey !== 'string') return [];
+  const trimmed = recoveryKey.trim();
+  if (!trimmed) return [];
+  if (trimmed.length === 43 && !/\s/.test(trimmed)) {
+    try {
+      const decoded = decodeBase64Url(trimmed);
+      if (decoded.byteLength === 32) {
+        const hex = bytesToHex(decoded).toUpperCase();
+        const groups = [];
+        for (let i = 0; i < 64; i += 8) groups.push(hex.slice(i, i + 8));
+        return groups;
+      }
+    } catch { /* fall through to hex / token parsing */ }
+  }
+  const compact = trimmed.replace(/[-\s]+/g, '');
+  if (HEX64_ANY.test(compact)) {
+    const upper = compact.toUpperCase();
+    const groups = [];
+    for (let i = 0; i < 64; i += 8) groups.push(upper.slice(i, i + 8));
+    return groups;
+  }
+  return trimmed
+    .split(/[-\s]+/)
+    .map(g => g.trim().toUpperCase())
+    .filter(Boolean);
+}
+
+/**
+ * Format a recovery key into readable hyphen-separated uppercase groups (`XXXXXXXX-XXXXXXXX-...`
+ * for canonical 256-bit keys) with zero loss of fidelity.
+ */
+export function formatRecoveryKeyDisplay(recoveryKey) {
+  if (typeof recoveryKey !== 'string') return '';
+  const groups = splitRecoveryKeyGroups(recoveryKey);
+  return groups.length > 0 ? groups.join('-') : recoveryKey.trim();
+}
+
+function randomIntBelow(bound, cryptoApi) {
+  const api = getCrypto(cryptoApi);
+  const limit = Math.floor(0x100000000 / bound) * bound;
+  const buf = new Uint32Array(1);
+  while (true) {
+    api.getRandomValues(buf);
+    if (buf[0] < limit) return buf[0] % bound;
+  }
+}
+
+/**
+ * Select `count` distinct 0-based recovery-key group indices uniformly at random using CSPRNG
+ * rejection sampling, returned in ascending order for natural display.
+ */
+export function pickSpotCheckIndices(groupCount, count = 2, cryptoApi = undefined) {
+  if (!Number.isInteger(groupCount) || groupCount < 1) {
+    throw new RangeError('groupCount must be a positive integer.');
+  }
+  if (!Number.isInteger(count) || count < 1 || count > groupCount) {
+    throw new RangeError(`count (${count}) must be an integer between 1 and groupCount (${groupCount}).`);
+  }
+  const pool = Array.from({ length: groupCount }, (_, i) => i);
+  for (let i = 0; i < count; i++) {
+    const j = i + randomIntBelow(groupCount - i, cryptoApi);
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  return pool.slice(0, count).sort((a, b) => a - b);
+}
+
+/**
+ * Verify user-supplied spot-check entries (`Array<{ index: number, value: string }>`) against
+ * `recoveryKey` using normalized uppercase comparisons without short-circuiting.
+ */
+export function verifyRecoveryKeySpotCheck(recoveryKey, checks) {
+  const groups = splitRecoveryKeyGroups(recoveryKey);
+  if (groups.length === 0 || !Array.isArray(checks) || checks.length === 0) {
+    return false;
+  }
+  const seen = new Set();
+  let allOk = true;
+  for (const entry of checks) {
+    const idx = entry?.index;
+    const validIdx = Number.isInteger(idx) && idx >= 0 && idx < groups.length && !seen.has(idx);
+    if (validIdx) seen.add(idx);
+    const expected = validIdx ? groups[idx] : '';
+    const entered = typeof entry?.value === 'string'
+      ? entry.value.replace(/[-\s]+/g, '').toUpperCase()
+      : '';
+    const eq = constantTimeEqualString(expected, entered);
+    if (!validIdx || entered.length === 0 || !eq) {
+      allOk = false;
+    }
+  }
+  return allOk;
+}
+
+function resolveBrowserStorage(storageOverride) {
+  if (storageOverride !== undefined) return storageOverride;
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function recoveryKeyVerifiedStorageKey(userId, keyVersion) {
+  const uid = typeof userId === 'string' ? userId.trim() : '';
+  const ver = Number(keyVersion);
+  if (!uid || !Number.isInteger(ver) || ver < 1) return null;
+  return `${RECOVERY_KEY_VERIFIED_STORAGE_PREFIX}${uid}:v${ver}`;
+}
+
+export function getRecoveryKeyVerifiedAt(userId, keyVersion, storage = undefined) {
+  const key = recoveryKeyVerifiedStorageKey(userId, keyVersion);
+  if (!key) return null;
+  const store = resolveBrowserStorage(storage);
+  if (!store || typeof store.getItem !== 'function') return null;
+  try {
+    const val = store.getItem(key);
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function markRecoveryKeyVerified(userId, keyVersion, storage = undefined, now = undefined) {
+  const key = recoveryKeyVerifiedStorageKey(userId, keyVersion);
+  if (!key) return null;
+  const iso = typeof now === 'string' && now.trim()
+    ? now.trim()
+    : (now instanceof Date ? now.toISOString() : new Date().toISOString());
+  const store = resolveBrowserStorage(storage);
+  if (store && typeof store.setItem === 'function') {
+    try { store.setItem(key, iso); } catch { /* ignore opaque/quota storage failures */ }
+  }
+  return iso;
+}
+
+export function clearRecoveryKeyVerified(userId, keyVersion, storage = undefined) {
+  const key = recoveryKeyVerifiedStorageKey(userId, keyVersion);
+  if (!key) return false;
+  const store = resolveBrowserStorage(storage);
+  if (!store || typeof store.removeItem !== 'function') return false;
+  try {
+    store.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 100% client-side dry-run recovery-key verification.
+ *
+ * Fetches ONLY non-secret public metadata (`GET /api/cloud-auth/status`) when `userId`,
+ * `recoverySaltB64`, and `recoveryPkB64` are not explicitly supplied, then uses `pqc-auth` WASM
+ * locally to confirm `recoveryKey` derives the enrolled `recovery_pk_b64`.
+ * NEVER sends `recoveryKey` over the network and NEVER issues any POST request.
+ */
+export async function pqcVerifyRecoveryKeyDryRun(recoveryKey, options = {}) {
+  if (typeof recoveryKey !== 'string' || !recoveryKey.trim()) {
+    throw new Error('Recovery key is required.');
+  }
+  let userId = typeof options.userId === 'string' ? options.userId.trim() : '';
+  let recoverySaltB64 = typeof options.recoverySaltB64 === 'string' ? options.recoverySaltB64.trim() : '';
+  let recoveryPkB64 = typeof options.recoveryPkB64 === 'string' ? options.recoveryPkB64.trim() : '';
+  let keyVersion = Number.isInteger(Number(options.keyVersion)) && Number(options.keyVersion) >= 1
+    ? Number(options.keyVersion)
+    : null;
+
+  const needStatus = !userId || !recoverySaltB64 || !recoveryPkB64;
+  if (needStatus) {
+    const resolvedOrigin = resolveOrigin(options.origin);
+    const status = await pqcCloudStatus({
+      origin: resolvedOrigin,
+      fetchFn: options.fetchFn,
+      headers: options.headers,
+    });
+    if (!status?.signed_in) {
+      throw new Error('Sign in to Cloud before verifying your recovery key.');
+    }
+    if (status.keyless === true) {
+      throw new Error('Account has no enrolled PQC vault recovery key yet.');
+    }
+    if (!userId && typeof status.user_id === 'string') userId = status.user_id.trim();
+    if (!recoverySaltB64 && typeof status.recovery_salt_b64 === 'string') {
+      recoverySaltB64 = status.recovery_salt_b64.trim();
+    }
+    if (!recoveryPkB64 && typeof status.recovery_pk_b64 === 'string') {
+      recoveryPkB64 = status.recovery_pk_b64.trim();
+    }
+    if (keyVersion === null && Number.isInteger(Number(status.key_version)) && Number(status.key_version) >= 1) {
+      keyVersion = Number(status.key_version);
+    }
+  }
+
+  if (!userId) {
+    throw Object.assign(
+      new Error('Authenticated account status omitted user_id; cannot verify recovery key.'),
+      { code: 'missing_user_id' },
+    );
+  }
+  if (!recoverySaltB64) {
+    throw Object.assign(
+      new Error('Authenticated account status omitted recovery_salt_b64; cannot verify recovery key.'),
+      { code: 'missing_recovery_salt' },
+    );
+  }
+  if (!recoveryPkB64) {
+    throw Object.assign(
+      new Error('Authenticated /api/cloud-auth/status omitted recovery_pk_b64; client-side recovery key dry-run requires server recovery_pk_b64.'),
+      { code: 'missing_recovery_pk' },
+    );
+  }
+
+  const mod = await loadPqcAuth(options);
+  const api = getCrypto(options.cryptoApi);
+  const localNonce = new Uint8Array(32);
+  api.getRandomValues(localNonce);
+  const localNonceB64 = encodeBase64Url(localNonce);
+  const localOrigin = typeof options.origin === 'string' && options.origin.trim()
+    ? options.origin.trim().replace(/\/+$/, '')
+    : (typeof globalThis.location?.origin === 'string' && globalThis.location.origin !== 'null'
+      ? globalThis.location.origin
+      : 'https://local.dry-run');
+
+  let derivedPkB64 = '';
+  try {
+    // Derive ML-DSA-87 recovery public key purely locally; discard the ephemeral dummy signature.
+    const derived = JSON.parse(mod.wasm_sign_recovery_unlock_challenge(
+      recoveryKey,
+      userId,
+      recoverySaltB64,
+      localOrigin,
+      'dry-run-local',
+      localNonceB64,
+    ));
+    derivedPkB64 = typeof derived?.recovery_pk_b64 === 'string' ? derived.recovery_pk_b64 : '';
+  } catch (err) {
+    return {
+      valid: false,
+      reason: 'invalid_format',
+      error: String(err?.message ?? err),
+      user_id: userId,
+      key_version: keyVersion,
+      verified_at: null,
+    };
+  }
+
+  const valid = Boolean(derivedPkB64) && constantTimeEqualString(derivedPkB64, recoveryPkB64);
+  let verifiedAt = null;
+  if (valid && options.recordVerified !== false && keyVersion !== null) {
+    verifiedAt = markRecoveryKeyVerified(userId, keyVersion, options.storage, options.now);
+  }
+  return {
+    valid,
+    reason: valid ? 'matched' : 'mismatch',
+    user_id: userId,
+    key_version: keyVersion,
+    verified_at: verifiedAt,
+  };
 }
 
 function resolveOrigin(origin) {
@@ -1833,13 +2147,16 @@ export async function pqcCloudRegister(username, password, options = {}) {
   const resolvedOrigin = resolveOrigin(options.origin);
   const strict = isStrictVolatileMode(options.storage);
   const startClientEpoch = clientCustodyEpoch;
+  const initialKernelLockEpoch = typeof options.startLockEpoch === 'number'
+    ? options.startLockEpoch
+    : (options.kernelPort ? (await queryWorkerEpochs(options.kernelPort)).lockEpoch : null);
   const userId = options.userId ?? generateUserId(options.cryptoApi);
 
   return withVaultWorkerPort(options, async (port, { ephemeral }) => {
     let enrolled;
     let stageId = null;
     let stagedEpoch = null;
-    let stagedLockEpoch = null;
+    let stagedLockEpoch = initialKernelLockEpoch;
     if (port) {
       const prep = await port.request('vault_prepare_enrollment', {
         userId,
@@ -1848,7 +2165,9 @@ export async function pqcCloudRegister(username, password, options = {}) {
       enrolled = prep.enrollment;
       stageId = prep.stageId;
       stagedEpoch = prep.epoch;
-      stagedLockEpoch = typeof prep.lockEpoch === 'number' ? prep.lockEpoch : null;
+      if (stagedLockEpoch === null && typeof prep.lockEpoch === 'number') {
+        stagedLockEpoch = prep.lockEpoch;
+      }
     } else {
       const mod = await loadPqcAuth(options);
       enrolled = JSON.parse(mod.wasm_generate_enrollment(userId, password));
@@ -1884,6 +2203,14 @@ export async function pqcCloudRegister(username, password, options = {}) {
       if (port && stageId) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
       }
+      if (err && typeof err === 'object' && err.body && typeof err.body === 'object') {
+        if (typeof err.body.code === 'string' && err.body.code && !err.code) {
+          err.code = err.body.code;
+        }
+        if (typeof err.body.registration_mode === 'string' && err.body.registration_mode) {
+          err.registration_mode = err.body.registration_mode;
+        }
+      }
       throw err;
     }
 
@@ -1914,17 +2241,61 @@ export async function pqcCloudRegister(username, password, options = {}) {
           broadcast: true,
         });
         wipedSelf = Boolean(replaceRes?.workerAck === true);
-        if (stagedLockEpoch !== null && typeof replaceRes?.lockEpoch === 'number' && replaceRes.lockEpoch !== stagedLockEpoch) {
+        if (stagedLockEpoch !== null && (typeof replaceRes?.lockEpoch !== 'number' || replaceRes.lockEpoch !== stagedLockEpoch)) {
           lockedDuringRegister = true;
         } else if (typeof replaceRes?.epoch === 'number') {
           stagedEpoch = replaceRes.epoch;
         }
-      } catch { /* fall back to broadcast below */ }
+      } catch {
+        if (stagedLockEpoch !== null) {
+          lockedDuringRegister = true;
+        }
+      }
       if (!wipedSelf) {
         broadcastVaultSync({ type: 'vault-session-replaced', ...regSyncMeta }, options);
+        if (stagedLockEpoch !== null) {
+          lockedDuringRegister = true;
+        }
       }
     } else {
       broadcastVaultSync({ type: 'vault-session-replaced', ...regSyncMeta }, options);
+    }
+
+    if (lockedDuringRegister || clientCustodyEpoch !== startClientEpoch) {
+      if (port && stageId) {
+        await port.request('vault_discard_staged', { stageId }).catch(() => {});
+      }
+      return {
+        ...body,
+        response: res,
+        user_id: userId,
+        recovery_key_suppressed: true,
+        switchedOrLocked: true,
+        vault: { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false },
+      };
+    }
+
+    // Hand off the one-time recovery key (e.g. mandatory spot-check modal) immediately after the
+    // server commits HTTP 201 so browser callers never lose the key if a later step fails.
+    if (typeof options.onRecoveryKeyCommitted === 'function') {
+      try {
+        await options.onRecoveryKeyCommitted({
+          user_id: userId,
+          recovery_key_display: enrolled.recovery_key_display,
+          recovery_key_b64: enrolled.recovery_key_b64,
+          response: res,
+          body,
+        });
+      } catch (err) {
+        if (err && typeof err === 'object') {
+          err.registerHttpCommitted = true;
+          err.user_id = userId;
+        }
+        if (port && stageId) {
+          await port.request('vault_discard_staged', { stageId }).catch(() => {});
+        }
+        throw err;
+      }
     }
 
     const expectedMeta = {
@@ -1937,6 +2308,10 @@ export async function pqcCloudRegister(username, password, options = {}) {
     try {
       assertServerEchoMatchesLocal(body, expectedMeta);
     } catch (err) {
+      if (err && typeof err === 'object') {
+        err.registerHttpCommitted = true;
+        err.user_id = userId;
+      }
       if (port && stageId) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
       }
@@ -1944,39 +2319,79 @@ export async function pqcCloudRegister(username, password, options = {}) {
     }
 
     let vault = { unlocked: false, workerAck: false, reason: 'no_kernel_port', reload_persisted: false };
+    let switchedOrLocked = false;
     if (port && stageId) {
       if (lockedDuringRegister || clientCustodyEpoch !== startClientEpoch) {
         await port.request('vault_discard_staged', { stageId }).catch(() => {});
+        switchedOrLocked = true;
         vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
       } else {
-        const committed = await port.request('vault_commit_staged', {
-          stageId,
-          expectedEpoch: stagedEpoch,
-          ...(stagedLockEpoch !== null ? { expectedLockEpoch: stagedLockEpoch } : {}),
-          serverEcho: body,
-          persistReload: options.persistReload !== false,
-          strictVolatile: strict,
-          origin: resolvedOrigin,
-          headers: plainHeadersObject(options.headers),
-          broadcastSessionReplaced: false,
-        });
-        const committedOk = Boolean(committed?.unlocked === true && committed?.workerAck === true);
-        if (ephemeral) {
-          vault = {
-            unlocked: false,
-            workerAck: false,
-            reason: committedOk ? 'ephemeral_vault_worker_terminated' : (committed?.reason ?? 'worker_ack_missing'),
-            reload_persisted: Boolean(committed?.reload_persisted),
-          };
-        } else {
-          vault = {
-            unlocked: committedOk,
-            workerAck: committedOk,
-            reload_persisted: Boolean(committed?.reload_persisted),
-            kernel_status: committed,
-            ...(!committedOk && committed?.reason ? { reason: committed.reason } : {}),
-          };
-          armIdleLockIfUnlocked(vault, options, resolvedOrigin);
+        try {
+          const committed = await port.request('vault_commit_staged', {
+            stageId,
+            expectedEpoch: stagedEpoch,
+            ...(stagedLockEpoch !== null ? { expectedLockEpoch: stagedLockEpoch } : {}),
+            serverEcho: body,
+            persistReload: options.persistReload !== false,
+            strictVolatile: strict,
+            origin: resolvedOrigin,
+            headers: plainHeadersObject(options.headers),
+            broadcastSessionReplaced: false,
+          });
+          const committedOk = Boolean(committed?.unlocked === true && committed?.workerAck === true);
+          if (clientCustodyEpoch !== startClientEpoch) {
+            if (committedOk) {
+              await port.request('vault_lock', { reason: 'lock', wipeIdb: true, broadcast: false }).catch(() => {});
+            }
+            switchedOrLocked = true;
+            vault = { unlocked: false, workerAck: false, reason: 'stale_epoch', reload_persisted: false };
+          } else if (committed?.reason === 'stale_epoch' || committed?.reason === 'lock_epoch_changed') {
+            switchedOrLocked = true;
+            vault = {
+              unlocked: false,
+              workerAck: false,
+              reason: committed.reason,
+              reload_persisted: false,
+              kernel_status: committed,
+            };
+          } else if (ephemeral) {
+            vault = {
+              unlocked: false,
+              workerAck: false,
+              reason: committedOk ? 'ephemeral_vault_worker_terminated' : (committed?.reason ?? 'worker_ack_missing'),
+              reload_persisted: Boolean(committed?.reload_persisted),
+            };
+          } else {
+            vault = {
+              unlocked: committedOk,
+              workerAck: committedOk,
+              reload_persisted: Boolean(committed?.reload_persisted),
+              kernel_status: committed,
+              ...(!committedOk && committed?.reason ? { reason: committed.reason } : {}),
+            };
+            armIdleLockIfUnlocked(vault, options, resolvedOrigin);
+          }
+        } catch (commitErr) {
+          if (
+            commitErr?.code === 'lock_epoch_changed'
+            || commitErr?.code === 'stale_epoch'
+            || clientCustodyEpoch !== startClientEpoch
+          ) {
+            switchedOrLocked = true;
+            vault = {
+              unlocked: false,
+              workerAck: false,
+              reason: commitErr?.code || 'stale_epoch',
+              error: String(commitErr?.message ?? commitErr),
+              reload_persisted: false,
+            };
+          } else {
+            if (commitErr && typeof commitErr === 'object') {
+              commitErr.registerHttpCommitted = true;
+              commitErr.user_id = userId;
+            }
+            throw commitErr;
+          }
         }
       }
     }
@@ -1987,6 +2402,7 @@ export async function pqcCloudRegister(username, password, options = {}) {
       user_id: userId,
       recovery_key_display: enrolled.recovery_key_display,
       recovery_key_b64: enrolled.recovery_key_b64,
+      ...(switchedOrLocked ? { switchedOrLocked: true } : {}),
       vault,
     };
   });

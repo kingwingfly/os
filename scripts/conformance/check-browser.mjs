@@ -1,16 +1,88 @@
 // Explicit CDP integration: real directory drop, no OS/server state required, plus PQC / CNSA 2.0
-// dependency-isolation checks for browser/wasm targets and Cargo.lock.
+// dependency-isolation checks for browser/wasm targets and Cargo.lock, and raw dist/*.wasm < 25 MiB gate.
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, relative, posix, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchBrowser } from './cdp.mjs';
 import { run } from './common.mjs';
 import { mountHandle, browserOptions, directoryProfile } from './fixtures.mjs';
 import { ShutdownScope } from '../process.mjs';
 const repoRoot=fileURLToPath(new URL('../..',import.meta.url));
+export const MAX_RAW_WASM_BYTES=25*1024*1024; // 26,214,400 bytes
+function formatMiB(bytes) {
+  return (bytes/(1024*1024)).toFixed(2)+' MiB';
+}
+function formatBytesAndHeadroom(bytes,limit=MAX_RAW_WASM_BYTES) {
+  const headroom=limit-bytes;
+  const headroomLabel=headroom>=0
+    ? `headroom ${headroom} bytes (${formatMiB(headroom)})`
+    : `over by ${-headroom} bytes (${formatMiB(-headroom)})`;
+  return `${bytes} bytes (${formatMiB(bytes)}, ${headroomLabel})`;
+}
+async function collectWasmFiles(distDir,dir=distDir,out=[]) {
+  const entries=await readdir(dir,{withFileTypes:true});
+  for(const entry of entries) {
+    const full=join(dir,entry.name);
+    if(entry.isDirectory()) {
+      await collectWasmFiles(distDir,full,out);
+    } else if(entry.name.toLowerCase().endsWith('.wasm')) {
+      const info=await stat(full);
+      if(info.isFile()) {
+        const rel=relative(distDir,full).split(sep).join(posix.sep);
+        out.push({rel:`dist/${rel}`,bytes:info.size});
+      }
+    }
+  }
+  return out;
+}
+export async function checkWasmAssetSizes({
+  distDir=join(repoRoot,'dist'),
+  requireDist=process.env.REQUIRE_DIST==='1'||process.argv.includes('--require-dist'),
+  maxBytes=MAX_RAW_WASM_BYTES,
+}={}) {
+  let distInfo;
+  try {
+    distInfo=await stat(distDir);
+  } catch(error) {
+    if(error?.code==='ENOENT') {
+      if(requireDist) {
+        assert.fail(`WASM size gate failed: ${distDir} is missing (required by REQUIRE_DIST=1 / --require-dist). Build dist/ first.`);
+      }
+      console.log('WASM size gate skipped: dist/ is absent in this fresh worktree (pass --require-dist or REQUIRE_DIST=1 to require built assets).');
+      return {skipped:true,reason:'dist-missing',files:[]};
+    }
+    throw error;
+  }
+  assert(distInfo.isDirectory(),`WASM size gate failed: ${distDir} is not a directory`);
+  const wasmFiles=(await collectWasmFiles(distDir)).sort((a,b)=>a.rel.localeCompare(b.rel));
+  if(wasmFiles.length===0) {
+    if(requireDist) {
+      assert.fail(`WASM size gate failed: ${distDir} contains no .wasm files (required by REQUIRE_DIST=1 / --require-dist).`);
+    }
+    console.log('WASM size gate skipped: dist/ contains no .wasm files (pass --require-dist or REQUIRE_DIST=1 to require built assets).');
+    return {skipped:true,reason:'no-wasm-files',files:[]};
+  }
+  let largest=wasmFiles[0];
+  for(const file of wasmFiles) {
+    if(file.bytes>largest.bytes)largest=file;
+  }
+  const clientKernel=wasmFiles.find(file=>file.rel==='dist/client_kernel_bg.wasm')??null;
+  const kernelSummary=clientKernel
+    ? formatBytesAndHeadroom(clientKernel.bytes,maxBytes)
+    : 'absent';
+  const summary=`largest=${largest.rel}=${formatBytesAndHeadroom(largest.bytes,maxBytes)}; dist/client_kernel_bg.wasm=${kernelSummary}`;
+  const oversized=wasmFiles.filter(file=>file.bytes>maxBytes);
+  if(oversized.length>0) {
+    const details=oversized.map(file=>`${file.rel}: ${formatBytesAndHeadroom(file.bytes,maxBytes)}`).join('; ');
+    assert.fail(`Raw WASM asset(s) exceed ${maxBytes} bytes (25 MiB): ${details} [${summary}]`);
+  }
+  console.log(`Raw WASM size gate verified (${wasmFiles.length} .wasm file(s) <= ${maxBytes} bytes / 25 MiB): ${summary}.`);
+  return {skipped:false,files:wasmFiles,largest,clientKernel};
+}
 function cargoTreePackages(args) {
   const out=run('cargo',['tree','--offline',...args,'--prefix','none','-f','{p}'],{cwd:repoRoot});
   const names=new Set();
@@ -50,26 +122,30 @@ async function checkPqcDependencyIsolation() {
   assert.deepEqual(ed25519Hits,[],`forbidden ed25519 crate(s) found in Cargo.lock: ${ed25519Hits.join(', ')}`);
   console.log('PQC / CNSA 2.0 dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, os-client-kernel ml-kem=0 & normal pqc-auth=0, Cargo.lock ed25519=0).');
 }
-const scope=new ShutdownScope();
-let failure;
-try {
-  await checkPqcDependencyIsolation();
-  const dir=await mkdtemp(join(tmpdir(),'conformance-drop-'));scope.add('fixture',()=>rm(dir,{recursive:true,force:true}));
-  const source=join(dir,'source');await mkdir(source);
-  await writeFile(join(source,'source.txt'),'unchanged');
-  const server=await scope.acquire('HTTP listener',()=>new Promise(resolve=>{const s=createServer((_req,res)=>res.end('<!doctype html><title>Drop fixture</title>'));s.listen(0,'127.0.0.1',()=>resolve(s));}),s=>new Promise(resolve=>s.close(resolve)));
-  const profile=await directoryProfile(join(dir,'profile'));
-  const browser=await scope.acquire('browser',()=>launchBrowser(browserOptions({userDataDir:profile})),b=>b.close());
-  const page=await browser.newPage();await page.navigate('http://127.0.0.1:'+server.address().port);
-  await page.evaluate(()=>{
-    window.uploads=0;window.bubbled=0;
-    // Register the application-style listener before the fixture, as in OS.
-    addEventListener('drop',event=>{window.bubbled++;if(event.dataTransfer.files.length)dispatchEvent(new Event('os-files'));});
-    addEventListener('os-files',()=>{window.uploads++;});
-  });
-  await mountHandle(page,source);
-  const result=await page.evaluate(async()=>({kind:window.conformanceHandle.kind,permission:await window.conformanceHandle.queryPermission({mode:'readwrite'}),uploads:window.uploads,bubbled:window.bubbled}));
-  assert.deepEqual(result,{kind:'directory',permission:'granted',uploads:0,bubbled:0});
-  assert.equal(await readFile(join(source,'source.txt'),'utf8'),'unchanged');
-  console.log('Chromium CDP drop acquired a real directory handle without triggering upload or bubbling handlers.');
-} catch(error) {failure=error;throw error;} finally {const errors=await scope.close();if(errors.length&&!failure)throw new AggregateError(errors.map(e=>e.error),'browser gate cleanup');}
+const isMain=Boolean(process.argv[1])&&realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));
+if(isMain) {
+  const scope=new ShutdownScope();
+  let failure;
+  try {
+    await checkPqcDependencyIsolation();
+    await checkWasmAssetSizes();
+    const dir=await mkdtemp(join(tmpdir(),'conformance-drop-'));scope.add('fixture',()=>rm(dir,{recursive:true,force:true}));
+    const source=join(dir,'source');await mkdir(source);
+    await writeFile(join(source,'source.txt'),'unchanged');
+    const server=await scope.acquire('HTTP listener',()=>new Promise(resolve=>{const s=createServer((_req,res)=>res.end('<!doctype html><title>Drop fixture</title>'));s.listen(0,'127.0.0.1',()=>resolve(s));}),s=>new Promise(resolve=>s.close(resolve)));
+    const profile=await directoryProfile(join(dir,'profile'));
+    const browser=await scope.acquire('browser',()=>launchBrowser(browserOptions({userDataDir:profile})),b=>b.close());
+    const page=await browser.newPage();await page.navigate('http://127.0.0.1:'+server.address().port);
+    await page.evaluate(()=>{
+      window.uploads=0;window.bubbled=0;
+      // Register the application-style listener before the fixture, as in OS.
+      addEventListener('drop',event=>{window.bubbled++;if(event.dataTransfer.files.length)dispatchEvent(new Event('os-files'));});
+      addEventListener('os-files',()=>{window.uploads++;});
+    });
+    await mountHandle(page,source);
+    const result=await page.evaluate(async()=>({kind:window.conformanceHandle.kind,permission:await window.conformanceHandle.queryPermission({mode:'readwrite'}),uploads:window.uploads,bubbled:window.bubbled}));
+    assert.deepEqual(result,{kind:'directory',permission:'granted',uploads:0,bubbled:0});
+    assert.equal(await readFile(join(source,'source.txt'),'utf8'),'unchanged');
+    console.log('Chromium CDP drop acquired a real directory handle without triggering upload or bubbling handlers.');
+  } catch(error) {failure=error;throw error;} finally {const errors=await scope.close();if(errors.length&&!failure)throw new AggregateError(errors.map(e=>e.error),'browser gate cleanup');}
+}

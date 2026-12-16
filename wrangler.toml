@@ -6,6 +6,11 @@ compatibility_date = "2026-10-24"
 workers_dev = true
 preview_urls = false
 
+[vars]
+# Cloud self-registration policy: "closed" (default / fail-closed), "invite", or "open".
+# Pass `--var REGISTRATION_MODE:open` to `wrangler dev` for E2E suites that register test users.
+REGISTRATION_MODE = "closed"
+
 [[durable_objects.bindings]]
 name = "MOUNTS"
 class_name = "MountRelay"

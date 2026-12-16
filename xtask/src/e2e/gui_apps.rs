@@ -3034,14 +3034,59 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
             r#"Boolean((document.querySelector('[role="alert"]')?.textContent || '').trim()) && document.querySelector('#login-password')?.value === ''"#,
         )?;
 
-        // Open scopes disclosure, uncheck dev_snd, sign in with real root password.
+        // Phase 1 (#132): default `cloud_fs` is unchecked — sign in without ticking it and verify
+        // `/mnt/cloud` is NOT auto-mounted (`cloud.mount` stays inactive).
         login_page.click_selector(".greeter-scopes > summary")?;
+        wait_visible(&login_page, r#".greeter-scopes input[name="cloud_fs"]"#)?;
+        let cloud_fs_default = login_page
+            .evaluate(r#"document.querySelector('.greeter-scopes input[name="cloud_fs"]')?.checked"#)?;
+        ensure(
+            cloud_fs_default == json!(false),
+            format!("expected /login.html cloud_fs unchecked by default, got {cloud_fs_default}"),
+        )?;
+        page_fill_input(&login_page, "#login-password", &pw)?;
+        click_page_text(&login_page, "button", "Sign in to Cloud & start", true)?;
+        wait_visible(&login_page, r#".surface[data-app-id="terminal"]"#)?;
+        login_page.wait_for(
+            READY,
+            POLL,
+            "window.os?.cloudStatus && window.os.cloudStatus().then(s => s?.signed_in === true)",
+        )?;
+        let st_default = login_page.evaluate_async("window.os.cloudStatus()")?;
+        ensure(
+            st_default["scope"]["cloud_fs"] == false && st_default["cloud_mounted"] == false,
+            format!("expected cloud_fs=false and /mnt/cloud unmounted by default: {st_default}"),
+        )?;
+        let mounts_default = exec_sh(&login_page, "cat /proc/mounts", ExecOpts::default())?.stdout;
+        ensure(
+            !mounts_default.contains(" /mnt/cloud cloud "),
+            format!("unexpected /mnt/cloud auto-mount when cloud_fs unchecked: {mounts_default}"),
+        )?;
+        cloud_sign_out(&login_page)?;
+        login_page.wait_for(
+            READY,
+            POLL,
+            "window.os?.cloudStatus && window.os.cloudStatus().then(s => s?.signed_in === false)",
+        )?;
+
+        // Open scopes disclosure, explicitly check `cloud_fs` & uncheck `dev_snd`, sign in as root.
+        login_page.navigate(&format!("{url}/login.html"))?;
+        wait_visible(&login_page, "#login-user")?;
+        login_page.wait_for(
+            READY,
+            POLL,
+            "document.querySelector('.greeter-target-fieldset')?.disabled === false",
+        )?;
+        page_fill_input(&login_page, "#login-user", "root")?;
+        login_page.click_selector(".greeter-scopes > summary")?;
+        wait_visible(&login_page, r#".greeter-scopes input[name="cloud_fs"]"#)?;
         wait_visible(&login_page, r#".greeter-scopes input[name="dev_snd"]"#)?;
+        login_page.click_selector(r#".greeter-scopes input[name="cloud_fs"]"#)?;
         login_page.click_selector(r#".greeter-scopes input[name="dev_snd"]"#)?;
         login_page.wait_for(
             READY,
             POLL,
-            r#"document.querySelector('.greeter-scopes input[name="dev_snd"]')?.checked === false"#,
+            r#"document.querySelector('.greeter-scopes input[name="cloud_fs"]')?.checked === true && document.querySelector('.greeter-scopes input[name="dev_snd"]')?.checked === false"#,
         )?;
         page_fill_input(&login_page, "#login-password", &pw)?;
         click_page_text(&login_page, "button", "Sign in to Cloud & start", true)?;
@@ -3087,6 +3132,204 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
                 } catch { return false; }
             })()"#,
         )?;
+
+        // Phase 1 (#132): REGISTRATION_MODE gating, reserved usernames (403), Create Account tab,
+        // mandatory 2-group recovery-key spot-check modal, local verification badge, and relogin.
+        let mut status_http = ctx.http_client()?;
+        let status_resp = status_http.get("/api/cloud-auth/status", &[])?;
+        ensure(
+            status_resp.ok(),
+            format!("GET /api/cloud-auth/status failed: {} {}", status_resp.status(), status_resp.text()),
+        )?;
+        let status_json: Value = status_resp.json()?;
+        let reg_mode = status_json["registration_mode"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let reg_enabled = status_json["registration_enabled"]
+            .as_bool()
+            .unwrap_or(false);
+        ensure(
+            matches!(reg_mode.as_str(), "open" | "invite" | "closed")
+                && reg_enabled == (reg_mode == "open"),
+            format!("unexpected registration status fields: {status_json}"),
+        )?;
+
+        login_page.navigate(&format!("{url}/login.html"))?;
+        wait_visible(&login_page, r#"[data-cloud-tab="register"]"#)?;
+        login_page.wait_for(
+            READY,
+            POLL,
+            "document.querySelector('.greeter-target-fieldset')?.disabled === false",
+        )?;
+        login_page.click_selector(r#"[data-cloud-tab="register"]"#)?;
+        wait_visible(&login_page, "#register-user")?;
+
+        if !reg_enabled {
+            // Closed / invite mode: Create Account submit disabled, policy note shown, POST returns 403.
+            wait_visible(&login_page, ".cloud-register-disabled-note")?;
+            let reg_btn_disabled = login_page
+                .evaluate("Boolean(document.querySelector('.cloud-btn-register')?.disabled)")?;
+            ensure(
+                reg_btn_disabled == json!(true),
+                format!("expected .cloud-btn-register disabled when registration_mode={reg_mode}"),
+            )?;
+            let mut closed_http = ctx.http_client()?;
+            let denied = api_register_user(
+                &mut closed_http,
+                &format!("closed{suffix}"),
+                "closed-mode-pass-123",
+                false,
+            )?;
+            ensure(
+                denied.status() == 403,
+                format!(
+                    "expected 403 for register under mode={reg_mode}, got {}: {}",
+                    denied.status(),
+                    denied.text()
+                ),
+            )?;
+        } else {
+            // Open mode: reserved usernames must be rejected with HTTP 403 before allocation.
+            for reserved in ["admin", "official", "root-ops"] {
+                let mut res_http = ctx.http_client()?;
+                let r = api_register_user(&mut res_http, reserved, "reserved-pass-1234", false)?;
+                let body = r.text();
+                ensure(
+                    r.status() == 403 && body.to_lowercase().contains("reserved"),
+                    format!("expected 403 reserved for {reserved:?}, got {}: {body}", r.status()),
+                )?;
+            }
+
+            // Register a brand-new Pure-PQC account via `/login.html` Create Account tab.
+            let new_user = format!("regu{}", unique_suffix());
+            let new_pass = format!("pqc-reg-pass-{suffix}!");
+            page_fill_input(&login_page, "#register-user", &new_user)?;
+            page_fill_input(&login_page, "#register-password", &new_pass)?;
+            page_fill_input(&login_page, "#register-password-confirm", &new_pass)?;
+            login_page.click_selector(".cloud-btn-register")?;
+
+            // Mandatory recovery-key modal with 2-group spot-check blocks Escape & empty submit.
+            wait_visible(&login_page, r#"[data-pqc-secret-modal="recovery-key"]"#)?;
+            login_page.press_key("Escape", "Escape", 27)?;
+            wait_visible(&login_page, r#"[data-pqc-secret-modal="recovery-key"]"#)?;
+            let initially_disabled = login_page
+                .evaluate("Boolean(document.querySelector('[data-pqc-secret-close]')?.disabled)")?;
+            ensure(
+                initially_disabled == json!(true),
+                "recovery spot-check Verify & Continue must start disabled",
+            )?;
+
+            let secret_text = login_page
+                .evaluate("document.querySelector('[data-pqc-secret-value]')?.textContent?.trim() || ''")?
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let groups: Vec<&str> = secret_text.split('-').filter(|g| !g.is_empty()).collect();
+            ensure(
+                groups.len() == 8 && groups.iter().all(|g| g.len() == 8),
+                format!("expected 8x8 recovery key groups, got count={}", groups.len()),
+            )?;
+            let idxs = login_page.evaluate(
+                "[...document.querySelectorAll('[data-pqc-spotcheck-input]')].map(el => Number(el.getAttribute('data-pqc-spotcheck-idx')))",
+            )?;
+            let idx_list: Vec<usize> = idxs
+                .as_array()
+                .ok_or_else(|| CdpError::Message(format!("missing spotcheck indices: {idxs}")))?
+                .iter()
+                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                .collect();
+            ensure(
+                idx_list.len() == 2 && idx_list[0] != idx_list[1] && idx_list.iter().all(|&i| i < 8),
+                format!("expected 2 distinct spotcheck indices < 8, got {idx_list:?}"),
+            )?;
+
+            // Wrong group value surfaces inline mismatch error without closing modal.
+            let wrong = if groups[idx_list[0]] == "00000000" { "FFFFFFFF" } else { "00000000" };
+            page_fill_input(&login_page, r#"[data-pqc-spotcheck-input="0"]"#, wrong)?;
+            page_fill_input(&login_page, r#"[data-pqc-spotcheck-input="1"]"#, groups[idx_list[1]])?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                "Boolean((document.querySelector('[data-pqc-spotcheck-error]')?.textContent || '').trim())",
+            )?;
+
+            // Copy + enter exact 2 requested groups + check acknowledgement -> Verify & Continue.
+            login_page.click_selector("[data-pqc-secret-copy]")?;
+            page_fill_input(&login_page, r#"[data-pqc-spotcheck-input="0"]"#, groups[idx_list[0]])?;
+            page_fill_input(&login_page, r#"[data-pqc-spotcheck-input="1"]"#, groups[idx_list[1]])?;
+            login_page.click_selector("[data-pqc-secret-ack]")?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                "document.querySelector('[data-pqc-secret-close]')?.disabled === false",
+            )?;
+            login_page.click_selector("[data-pqc-secret-close]")?;
+
+            // Transitions to desktop signed in as the newly registered account with cloud_fs=false.
+            wait_visible(&login_page, r#".surface[data-app-id="terminal"]"#)?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                &format!(
+                    "window.os?.cloudStatus && window.os.cloudStatus().then(s => s?.signed_in === true && s?.cloud_user === {})",
+                    json!(new_user)
+                ),
+            )?;
+            let reg_st = login_page.evaluate_async("window.os.cloudStatus()")?;
+            ensure(
+                reg_st["scope"]["cloud_fs"] == false && reg_st["cloud_mounted"] == false,
+                format!("new registration should keep cloud_fs=false by default: {reg_st}"),
+            )?;
+
+            // Authenticated `/api/cloud-auth/status` exposes `recovery_pk_b64` for local dry-run.
+            let enrolled_pk = login_page.evaluate_async(
+                "fetch('/api/cloud-auth/status', { cache: 'no-store' }).then(r => r.json()).then(d => typeof d?.recovery_pk_b64 === 'string' && d.recovery_pk_b64.length > 0)",
+            )?;
+            ensure(
+                enrolled_pk == json!(true),
+                format!("expected non-empty recovery_pk_b64 for enrolled account, got {enrolled_pk}"),
+            )?;
+
+            // Settings -> Security reflects local verification recorded during signup spot-check.
+            open_app(&login_page, "settings")?;
+            let reg_sf = settings_frame(&login_page)?;
+            reg_sf.click_selector("#settings-tab-security")?;
+            wait_frame_text(&reg_sf, "[data-recovery-reminder-badge]", "Verified locally")?;
+
+            // Sign out and verify relogin with the newly registered account password works cleanly.
+            cloud_sign_out(&login_page)?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                "window.os?.cloudStatus && window.os.cloudStatus().then(s => s?.signed_in === false)",
+            )?;
+            login_page.navigate(&format!("{url}/login.html"))?;
+            wait_visible(&login_page, "#login-user")?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                "document.querySelector('.greeter-target-fieldset')?.disabled === false",
+            )?;
+            page_fill_input(&login_page, "#login-user", &new_user)?;
+            page_fill_input(&login_page, "#login-password", &new_pass)?;
+            click_page_text(&login_page, "button", "Sign in to Cloud & start", true)?;
+            wait_visible(&login_page, r#".surface[data-app-id="terminal"]"#)?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                &format!(
+                    "window.os?.cloudStatus && window.os.cloudStatus().then(s => s?.signed_in === true && s?.cloud_user === {})",
+                    json!(new_user)
+                ),
+            )?;
+            cloud_sign_out(&login_page)?;
+            login_page.wait_for(
+                READY,
+                POLL,
+                "window.os?.cloudStatus && window.os.cloudStatus().then(s => s?.signed_in === false)",
+            )?;
+        }
     }
     no_exceptions(&login_page)?;
     drop(login_page);

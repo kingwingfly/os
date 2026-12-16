@@ -46,6 +46,16 @@ import {
   setStrictVolatileMode,
   isStrictVolatileMode,
   handleVaultSessionInvalidatedEvent,
+  RESERVED_CLOUD_USERNAMES,
+  isReservedCloudUsername,
+  splitRecoveryKeyGroups,
+  formatRecoveryKeyDisplay,
+  pickSpotCheckIndices,
+  verifyRecoveryKeySpotCheck,
+  pqcVerifyRecoveryKeyDryRun,
+  getRecoveryKeyVerifiedAt,
+  markRecoveryKeyVerified,
+  clearRecoveryKeyVerified,
 } from '../web/pqc-auth-client.js';
 import {
   createVaultHost,
@@ -55,6 +65,7 @@ import {
   sealLineageKeyringV2,
 } from '../web/kernel/vault-host.js';
 import {
+  buildEmergencyKitHtml,
   showOneTimeSecretDialog,
   dismissOneTimeSecretDialogs,
 } from '../web/pqc-bootstrap-modal.js';
@@ -318,6 +329,8 @@ function createMockCloudAuthServer(wasmMod, {
   onUnlockSharePost = null,
   failDeleteUnlockShare = false,
   omitStatusRecoverySalt = false,
+  omitStatusRecoveryPk = false,
+  registrationMode = 'open',
 } = {}) {
   const users = new Map();
   const challenges = new Map();
@@ -372,8 +385,13 @@ function createMockCloudAuthServer(wasmMod, {
         pw_wrapped_keys: user && !user.keyless ? user.pw_wrapped_keys : null,
         strict_volatile: Boolean(currentSession?.strict_volatile),
         strict_volatile_ver: currentSession?.strict_volatile_ver ?? 0,
+        registration_mode: registrationMode,
+        registration_enabled: registrationMode === 'open',
         ...(user && !user.keyless && !omitStatusRecoverySalt
           ? { recovery_salt_b64: user.recovery_salt_b64 }
+          : {}),
+        ...(user && !user.keyless && !omitStatusRecoveryPk
+          ? { recovery_pk_b64: user.recovery_pk_b64 }
           : {}),
       });
     }
@@ -421,6 +439,16 @@ function createMockCloudAuthServer(wasmMod, {
     }
 
     if (method === 'POST' && path === '/api/cloud-auth/register') {
+      if (registrationMode !== 'open') {
+        const msg = registrationMode === 'invite'
+          ? 'Account registration requires an invitation.'
+          : 'Account registration is currently disabled by server policy.';
+        return makeResponse(403, {
+          error: msg,
+          code: registrationMode === 'invite' ? 'registration_invite_required' : 'registration_closed',
+          registration_mode: registrationMode,
+        });
+      }
       assert.equal(parsedBody.password, undefined, 'raw password MUST NEVER be sent on register');
       assert.equal(parsedBody.recovery_key_b64, undefined, 'recovery_key MUST NEVER be sent on register');
       assert.match(parsedBody.user_id, /^u-[0-9a-f]{32}$/);
@@ -5721,5 +5749,461 @@ test('Wave E Round-4b (#1 & #2): pqcSubmitRotationHandoffs accepts recovery appl
     );
   }
   assert.equal(fetchCalled, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1 (#132): Reserved usernames, recovery key grouping & spot-check,
+// 100% client-side dry-run verification, Print Emergency Kit, & 403 gate.
+// ---------------------------------------------------------------------------
+test('Phase 1 (#132): isReservedCloudUsername rejects exact, case-insensitive, and root-* names', () => {
+  for (const reserved of RESERVED_CLOUD_USERNAMES) {
+    assert.equal(isReservedCloudUsername(reserved), true, `expected ${reserved} reserved`);
+    assert.equal(isReservedCloudUsername(reserved.toUpperCase()), true, `expected ${reserved.toUpperCase()} reserved`);
+    assert.equal(isReservedCloudUsername(`  ${reserved[0].toUpperCase()}${reserved.slice(1)}  `), true);
+  }
+  for (const prefixed of ['root-0', 'root-admin', 'ROOT-backup', ' root-service ']) {
+    assert.equal(isReservedCloudUsername(prefixed), true, `expected ${prefixed} reserved`);
+  }
+  for (const allowed of ['alice', 'bob_42', 'charlie-1', 'rooter', 'my-root', 'adminuser', 'guest1', '', '   ', null, undefined, 123]) {
+    assert.equal(isReservedCloudUsername(allowed), false, `expected ${String(allowed)} allowed/false`);
+  }
+});
+
+test('Phase 1 (#132): splitRecoveryKeyGroups, pickSpotCheckIndices, and verifyRecoveryKeySpotCheck', async () => {
+  const mod = await loadPqcAuth();
+  const enrolled = JSON.parse(mod.wasm_generate_enrollment('u-0123456789abcdef0123456789abcdef', 'SpotCheck-Pass-1!'));
+  const display = enrolled.recovery_key_display;
+  const b64 = enrolled.recovery_key_b64;
+
+  const groups = splitRecoveryKeyGroups(display);
+  assert.equal(groups.length, 8);
+  for (const g of groups) assert.match(g, /^[0-9A-F]{8}$/);
+  assert.equal(formatRecoveryKeyDisplay(display), display);
+
+  // Lossless parse from lowercase/whitespace hex, ungrouped 64-hex, and 43-char base64url.
+  assert.deepEqual(splitRecoveryKeyGroups(display.toLowerCase().replaceAll('-', '   ')), groups);
+  assert.deepEqual(splitRecoveryKeyGroups(display.replaceAll('-', '').toLowerCase()), groups);
+  assert.deepEqual(splitRecoveryKeyGroups(b64), groups);
+  assert.equal(formatRecoveryKeyDisplay(b64), display);
+  assert.deepEqual(splitRecoveryKeyGroups('aaaa-bbbb-cccc-dddd'), ['AAAA', 'BBBB', 'CCCC', 'DDDD']);
+  assert.deepEqual(splitRecoveryKeyGroups('   '), []);
+  assert.deepEqual(splitRecoveryKeyGroups(null), []);
+
+  // pickSpotCheckIndices returns distinct sorted indices within bounds.
+  for (let i = 0; i < 40; i++) {
+    const picked = pickSpotCheckIndices(groups.length, 2);
+    assert.equal(picked.length, 2);
+    assert.notEqual(picked[0], picked[1]);
+    assert.ok(picked[0] >= 0 && picked[0] < picked[1] && picked[1] < groups.length);
+  }
+  assert.throws(() => pickSpotCheckIndices(1, 2), RangeError);
+  assert.throws(() => pickSpotCheckIndices(0, 1), RangeError);
+  assert.throws(() => pickSpotCheckIndices(8, 0), RangeError);
+
+  // Deterministic CSPRNG override: i=0 picks j=0+5 (5), i=1 picks j=1+1 (2) -> sorted [2, 5].
+  let call = 0;
+  const detCrypto = {
+    getRandomValues(arr) {
+      arr[0] = call++ === 0 ? 5 : 1;
+      return arr;
+    },
+  };
+  assert.deepEqual(pickSpotCheckIndices(8, 2, detCrypto), [2, 5]);
+
+  // verifyRecoveryKeySpotCheck: exact, whitespace/case-normalized, and failure cases.
+  assert.equal(
+    verifyRecoveryKeySpotCheck(display, [
+      { index: 1, value: groups[1] },
+      { index: 6, value: groups[6] },
+    ]),
+    true,
+  );
+  assert.equal(
+    verifyRecoveryKeySpotCheck(display, [
+      { index: 1, value: `  ${groups[1].slice(0, 4).toLowerCase()}-${groups[1].slice(4).toLowerCase()}  ` },
+      { index: 6, value: ` ${groups[6].toLowerCase()} ` },
+    ]),
+    true,
+  );
+  // Flip one hex character in group 6 -> rejected.
+  const badChar = groups[6][0] === '0' ? '1' : '0';
+  const wrongGroup = badChar + groups[6].slice(1);
+  assert.equal(
+    verifyRecoveryKeySpotCheck(display, [
+      { index: 1, value: groups[1] },
+      { index: 6, value: wrongGroup },
+    ]),
+    false,
+  );
+  // Duplicate indices, out-of-range indices, empty values, empty check list -> rejected.
+  assert.equal(
+    verifyRecoveryKeySpotCheck(display, [
+      { index: 2, value: groups[2] },
+      { index: 2, value: groups[2] },
+    ]),
+    false,
+  );
+  assert.equal(verifyRecoveryKeySpotCheck(display, [{ index: -1, value: groups[0] }]), false);
+  assert.equal(verifyRecoveryKeySpotCheck(display, [{ index: 8, value: groups[0] }]), false);
+  assert.equal(verifyRecoveryKeySpotCheck(display, [{ index: 0, value: '   ' }]), false);
+  assert.equal(verifyRecoveryKeySpotCheck(display, []), false);
+});
+
+test('Phase 1 (#132): pqcVerifyRecoveryKeyDryRun validates locally with ZERO POSTs carrying the recovery key', async () => {
+  const mod = await loadPqcAuth();
+  const server = createMockCloudAuthServer(mod);
+  const storage = createMockStorage();
+  const idbFactory = createMockIdbFactory();
+  const kernel = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory,
+  });
+  try {
+    const reg = await pqcCloudRegister('dryrun_alice', 'DryRun-Pass-2026!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    });
+    const rkDisplay = reg.recovery_key_display;
+    const rkB64 = reg.recovery_key_b64;
+    const rkCompact = rkDisplay.replaceAll('-', '').toLowerCase();
+
+    // Initially unverified in localStorage for `(user_id, key_version)`.
+    assert.equal(getRecoveryKeyVerifiedAt(reg.user_id, 1, storage), null);
+
+    // Record EVERY fetch performed during dry-run verification (URL, method, headers, body).
+    const wireLog = [];
+    const spyFetch = async (url, init = {}) => {
+      wireLog.push({
+        url: String(url),
+        method: String(init.method || 'GET').toUpperCase(),
+        body: init.body != null ? String(init.body) : '',
+        headers: init.headers ? JSON.stringify([...new Headers(init.headers).entries()]) : '',
+      });
+      return server.fetchFn(url, init);
+    };
+
+    // 1. Valid canonical recovery key succeeds and marks `(user_id, 1)` verified locally.
+    const okRes = await pqcVerifyRecoveryKeyDryRun(rkDisplay, {
+      origin: server.origin,
+      fetchFn: spyFetch,
+      storage,
+      now: '2026-12-07T10:00:00.000Z',
+    });
+    assert.equal(okRes.valid, true);
+    assert.equal(okRes.reason, 'matched');
+    assert.equal(okRes.user_id, reg.user_id);
+    assert.equal(okRes.key_version, 1);
+    assert.equal(okRes.verified_at, '2026-12-07T10:00:00.000Z');
+    assert.equal(getRecoveryKeyVerifiedAt(reg.user_id, 1, storage), '2026-12-07T10:00:00.000Z');
+    assert.equal(getRecoveryKeyVerifiedAt(reg.user_id, 2, storage), null, 'verification badge must be scoped per key_version');
+
+    // 2. Lowercase / whitespace and 43-char base64url forms also validate cleanly.
+    const okLower = await pqcVerifyRecoveryKeyDryRun(
+      `  ${rkDisplay.toLowerCase().replaceAll('-', ' ')}  `,
+      { origin: server.origin, fetchFn: spyFetch, storage, recordVerified: false },
+    );
+    assert.equal(okLower.valid, true);
+
+    const okB64 = await pqcVerifyRecoveryKeyDryRun(rkB64, {
+      origin: server.origin,
+      fetchFn: spyFetch,
+      storage,
+      recordVerified: false,
+    });
+    assert.equal(okB64.valid, true);
+
+    // 3. Wrong recovery key fails cleanly and does NOT record verification!
+    clearRecoveryKeyVerified(reg.user_id, 1, storage);
+    assert.equal(getRecoveryKeyVerifiedAt(reg.user_id, 1, storage), null);
+    const flipped = (rkDisplay[0] === '0' ? 'F' : '0') + rkDisplay.slice(1);
+    const badRes = await pqcVerifyRecoveryKeyDryRun(flipped, {
+      origin: server.origin,
+      fetchFn: spyFetch,
+      storage,
+    });
+    assert.equal(badRes.valid, false);
+    assert.equal(badRes.reason, 'mismatch');
+    assert.equal(getRecoveryKeyVerifiedAt(reg.user_id, 1, storage), null);
+
+    // 4. Malformed recovery key returns `invalid_format` without throwing.
+    const malformedRes = await pqcVerifyRecoveryKeyDryRun('not-a-valid-recovery-key', {
+      origin: server.origin,
+      fetchFn: spyFetch,
+      storage,
+    });
+    assert.equal(malformedRes.valid, false);
+    assert.equal(malformedRes.reason, 'invalid_format');
+
+    // 5. Security invariant: ZERO POST requests and ZERO recovery-key material anywhere on the wire!
+    assert.ok(wireLog.length > 0);
+    for (const req of wireLog) {
+      assert.equal(req.method, 'GET', `dry-run MUST only issue GET requests, saw ${req.method} ${req.url}`);
+      assert.ok(req.url.endsWith('/api/cloud-auth/status'), `unexpected endpoint ${req.url}`);
+      const serialized = `${req.url}\n${req.headers}\n${req.body}`.toLowerCase();
+      assert.equal(serialized.includes(rkDisplay.toLowerCase()), false, 'recovery_key_display leaked on wire');
+      assert.equal(serialized.includes(rkCompact), false, 'compact hex recovery key leaked on wire');
+      assert.equal(serialized.includes(rkB64.toLowerCase()), false, 'recovery_key_b64 leaked on wire');
+      assert.equal(serialized.includes(flipped.toLowerCase()), false, 'entered wrong recovery key leaked on wire');
+    }
+
+    // 6. Fail closed with `code: 'missing_recovery_pk'` when server status omits `recovery_pk_b64`.
+    await assert.rejects(
+      () => pqcVerifyRecoveryKeyDryRun(rkDisplay, {
+        origin: server.origin,
+        fetchFn: async (url, init) => {
+          const resp = await server.fetchFn(url, init);
+          const data = await resp.json();
+          delete data.recovery_pk_b64;
+          return makeResponse(200, data);
+        },
+        storage,
+      }),
+      err => err?.code === 'missing_recovery_pk',
+    );
+  } finally {
+    kernel.close();
+  }
+});
+
+test('Phase 1 (#132): pqcCloudRegister handles HTTP 403 for REGISTRATION_MODE=closed and invite cleanly', async () => {
+  const mod = await loadPqcAuth();
+  for (const [mode, expectedCode] of [
+    ['closed', 'registration_closed'],
+    ['invite', 'registration_invite_required'],
+  ]) {
+    const server = createMockCloudAuthServer(mod, { registrationMode: mode });
+    const storage = createMockStorage();
+    const idbFactory = createMockIdbFactory();
+    const kernel = createRealVaultKernelPort({
+      wasmModule: mod,
+      fetchFn: server.fetchFn,
+      idbFactory,
+    });
+    try {
+      await assert.rejects(
+        () => pqcCloudRegister(`blocked_${mode}`, 'Blocked-Pass-123!', {
+          origin: server.origin,
+          fetchFn: server.fetchFn,
+          kernelPort: kernel,
+          storage,
+          idleLockMs: 0,
+        }),
+        err => (
+          err?.status === 403
+          && err?.code === expectedCode
+          && err?.registration_mode === mode
+        ),
+      );
+      assert.equal(kernel.host.publicStatus().unlocked, false, `403 (${mode}) must leave vault locked`);
+      assert.equal(kernel.getBundleSnapshot(), null, `403 (${mode}) must leave zero resident seed bundle`);
+      assert.ok(
+        kernel.calls.some(c => c.type === 'vault_discard_staged'),
+        `403 (${mode}) must discard staged Worker enrollment`,
+      );
+    } finally {
+      kernel.close();
+    }
+  }
+});
+
+test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Download, 2-group verification, Escape/backdrop blocking, and Print Emergency Kit cleanup', async () => {
+  const key = '01234567-89ABCDEF-FEDCBA98-76543210-11223344-55667788-99AABBCC-DDEEFF00';
+  const groups = splitRecoveryKeyGroups(key);
+  const kitHtml = buildEmergencyKitHtml({
+    title: 'Recovery Kit <script>alert(1)</script>',
+    username: 'alice&co',
+    userId: 'u-0123456789abcdef0123456789abcdef',
+    keyVersion: 1,
+    timestamp: '2026-12-07T10:00:00.000Z',
+    secretText: key,
+  });
+  assert.ok(kitHtml.includes("default-src 'none'"), 'Emergency Kit must embed strict zero-network CSP');
+  assert.ok(kitHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'Emergency Kit must HTML-escape title');
+  assert.ok(kitHtml.includes('alice&amp;co'), 'Emergency Kit must HTML-escape username');
+  assert.ok(kitHtml.includes(key), 'Emergency Kit must display canonical grouped recovery key');
+  assert.equal(/https?:\/\//i.test(kitHtml), false, 'Emergency Kit must contain zero external URLs');
+
+  const origDocument = globalThis.document;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  const origOpen = globalThis.open;
+  const created = [];
+  const revoked = [];
+  let blobSeq = 0;
+  let printWinClosed = false;
+  let printCalled = false;
+
+  const makeEl = tag => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: {},
+      children: [],
+      attrs: {},
+      textContent: '',
+      value: '',
+      open: false,
+      isConnected: false,
+      checked: false,
+      disabled: false,
+      listeners: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      append(...kids) { this.children.push(...kids); },
+      appendChild(k) { this.children.push(k); k.isConnected = true; return k; },
+      addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+      dispatchEvent(ev) {
+        for (const fn of this.listeners[ev.type] || []) fn(ev);
+        return !ev.defaultPrevented;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = n => {
+          if (sel === '[data-pqc-secret-modal]' && n.dataset?.pqcSecretModal) res.push(n);
+          if (sel === '[data-pqc-secret-value]' && n.dataset?.pqcSecretValue) res.push(n);
+          if (sel === '[data-pqc-secret-groups]' && n.dataset?.pqcSecretGroups) res.push(n);
+          if (sel === '[data-pqc-spotcheck-input]' && n.dataset?.pqcSpotcheckInput != null) res.push(n);
+          for (const c of n.children || []) walk(c);
+        };
+        walk(this);
+        return res;
+      },
+      focus() {},
+      click() {},
+      show() { this.open = true; },
+      showModal() { this.open = true; },
+      close() {
+        this.open = false;
+        this.dispatchEvent({ type: 'close', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+      },
+      remove() {
+        this.isConnected = false;
+        const idx = body.children.indexOf(this);
+        if (idx >= 0) body.children.splice(idx, 1);
+      },
+    };
+    created.push(el);
+    return el;
+  };
+  const body = makeEl('body');
+  globalThis.document = {
+    body,
+    createElement: makeEl,
+    querySelectorAll: sel => body.querySelectorAll(sel),
+  };
+  URL.createObjectURL = () => `blob:spotcheck-${++blobSeq}`;
+  URL.revokeObjectURL = u => revoked.push(u);
+  const printListeners = {};
+  globalThis.open = () => ({
+    opener: globalThis,
+    addEventListener(ev, fn) { printListeners[ev] = fn; },
+    focus() {},
+    print() { printCalled = true; },
+    close() { printWinClosed = true; },
+  });
+
+  try {
+    let settled = false;
+    const modalPromise = showOneTimeSecretDialog({
+      kind: 'recovery-key',
+      title: 'Save & Verify Recovery Key',
+      subtitle: 'Store offline',
+      secretText: key.toLowerCase(),
+      filename: 'rk.txt',
+      username: 'alice',
+      userId: 'u-0123456789abcdef0123456789abcdef',
+      keyVersion: 1,
+      requireAck: true,
+      requireSpotCheck: true,
+      spotCheckIndices: [2, 6],
+    });
+    modalPromise.then(() => { settled = true; }, () => { settled = true; });
+
+    const dialog = body.children[0];
+    const pre = created.find(e => e.dataset.pqcSecretValue === '1');
+    assert.equal(pre.textContent, key, 'canonical recovery key should be formatted uppercase hyphenated');
+
+    const inp0 = created.find(e => e.dataset.pqcSpotcheckInput === '0');
+    const inp1 = created.find(e => e.dataset.pqcSpotcheckInput === '1');
+    const errEl = created.find(e => e.dataset.pqcSpotcheckError === '1');
+    const ack = created.find(e => e.dataset.pqcSecretAck === '1');
+    const copyBtn = created.find(e => e.dataset.pqcSecretCopy === '1');
+    const printBtn = created.find(e => e.dataset.pqcSecretPrint === '1');
+    const closeBtn = created.find(e => e.dataset.pqcSecretClose === '1');
+    assert.equal(inp0.dataset.pqcSpotcheckIdx, '2');
+    assert.equal(inp1.dataset.pqcSpotcheckIdx, '6');
+    assert.equal(closeBtn.disabled, true);
+
+    // Escape & backdrop click & forced close() MUST NOT close or resolve.
+    const cancelEv = { type: 'cancel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    dialog.dispatchEvent(cancelEv);
+    assert.equal(cancelEv.defaultPrevented, true);
+    const backdropEv = { type: 'click', target: dialog, defaultPrevented: false, stopped: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
+    dialog.dispatchEvent(backdropEv);
+    assert.equal(backdropEv.defaultPrevented, true);
+    dialog.close();
+    assert.equal(dialog.open, true);
+
+    // Print Emergency Kit opens blob URL, triggers print on load, and cleans up on afterprint.
+    printBtn.onclick();
+    assert.equal(blobSeq, 1);
+    printListeners.load?.();
+    assert.equal(printCalled, true);
+    printListeners.afterprint?.();
+    assert.equal(printWinClosed, true);
+    assert.ok(revoked.includes('blob:spotcheck-1'));
+
+    // Checking ack + entering correct groups WITHOUT clicking Copy or Download keeps button disabled!
+    ack.checked = true;
+    ack.dispatchEvent({ type: 'change' });
+    inp0.value = groups[2];
+    inp0.dispatchEvent({ type: 'input' });
+    inp1.value = '00000000';
+    inp1.dispatchEvent({ type: 'input' });
+    assert.equal(closeBtn.disabled, true, 'must require Copy or Download click first');
+    assert.ok(errEl.textContent.length > 0, 'mismatch should populate inline error');
+
+    // Click Copy -> button enables, but wrong group refuses to resolve and keeps inline error!
+    copyBtn.onclick();
+    assert.equal(closeBtn.disabled, false);
+    closeBtn.onclick();
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.ok(errEl.textContent.includes('mismatch'));
+
+    // Enter normalized lowercase + whitespace for both selected groups -> resolves & wipes DOM!
+    inp0.value = ` ${groups[2].toLowerCase()} `;
+    inp0.dispatchEvent({ type: 'input' });
+    inp1.value = `${groups[6].slice(0, 4).toLowerCase()}-${groups[6].slice(4).toLowerCase()}`;
+    inp1.dispatchEvent({ type: 'input' });
+    assert.equal(errEl.textContent, '');
+    closeBtn.onclick();
+    const res = await modalPromise;
+    assert.deepEqual(res, { verified: true, indices: [2, 6] });
+    assert.equal(pre.textContent, '', 'secret DOM text must be wiped on close');
+    assert.equal(inp0.value, '', 'spot-check input 0 must be wiped on close');
+    assert.equal(inp1.value, '', 'spot-check input 1 must be wiped on close');
+    assert.equal(body.children.length, 0);
+
+    // Forced dismissal of a spot-check modal MUST reject with SECRET_ACK_ABORTED.
+    const abortedPromise = showOneTimeSecretDialog({
+      kind: 'recovery-key',
+      title: 'Aborted',
+      subtitle: 'Store offline',
+      secretText: key,
+      filename: 'rk.txt',
+      requireSpotCheck: true,
+    });
+    dismissOneTimeSecretDialogs();
+    await assert.rejects(() => abortedPromise, err => err?.code === 'SECRET_ACK_ABORTED');
+  } finally {
+    globalThis.document = origDocument;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    globalThis.open = origOpen;
+  }
 });
 
