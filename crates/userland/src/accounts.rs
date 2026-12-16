@@ -17,9 +17,18 @@ struct Account {
     home: String,
 }
 
+async fn read_optional_userdb(sys: &impl Sys, path: &str) -> String {
+    match sys.read(path).await {
+        Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+        Err(err) if matches!(err.errno, abi::Errno::ENOENT | abi::Errno::ENOTDIR) => String::new(),
+        Err(_) => String::new(),
+    }
+}
+
 async fn accounts(sys: &impl Sys) -> Vec<Account> {
-    String::from_utf8(sys.read("/etc/passwd").await.unwrap_or_default())
-        .unwrap_or_default()
+    let static_etc = read_optional_userdb(sys, "/etc/passwd").await;
+    let dynamic_userdb = read_optional_userdb(sys, abi::homed::HOMED_USERDB_PASSWD).await;
+    os_core::userdb::merge_passwd(&static_etc, &dynamic_userdb)
         .lines()
         .filter_map(parse_passwd_line)
         .map(|rec| Account {
@@ -31,14 +40,79 @@ async fn accounts(sys: &impl Sys) -> Vec<Account> {
         .collect()
 }
 
-/// Each group of /etc/group: its name, gid and members.
+/// Merge static `/etc/group` with `/run/systemd/userdb/group`, preserving static supplementary
+/// group memberships (such as `wheel`) projected by `HomedRegistry::render_userdb_group` for
+/// active dynamic `homed` users (`60001..=60513`) without allowing reserved system groups or
+/// GID spoofing.
+fn merge_groups_with_supplementary(
+    static_group: &str,
+    dynamic_group: &str,
+    static_passwd: &str,
+    dynamic_passwd: &str,
+) -> Vec<(String, u32, Vec<String>)> {
+    let mut merged: Vec<(String, u32, Vec<String>)> =
+        os_core::userdb::merge_group(static_group, dynamic_group)
+            .lines()
+            .filter_map(parse_group_line)
+            .map(|rec| (rec.name, rec.gid, rec.members))
+            .collect();
+
+    if dynamic_group.is_empty() || dynamic_passwd.is_empty() {
+        return merged;
+    }
+
+    let static_users: std::collections::BTreeSet<String> = os_core::userdb::parse_passwd(static_passwd)
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    let active_homed_users: std::collections::BTreeSet<String> =
+        os_core::userdb::merge_passwd(static_passwd, dynamic_passwd)
+            .lines()
+            .filter_map(parse_passwd_line)
+            .filter(|u| {
+                abi::homed::valid_homed_uid(u.uid) && !static_users.contains(&u.name)
+            })
+            .map(|u| u.name)
+            .collect();
+    if active_homed_users.is_empty() {
+        return merged;
+    }
+
+    let static_groups: std::collections::BTreeSet<(String, u32)> =
+        os_core::userdb::parse_group(static_group)
+            .into_iter()
+            .filter(|g| abi::homed::valid_homed_group_name(&g.name))
+            .map(|g| (g.name, g.gid))
+            .collect();
+
+    for dyn_row in os_core::userdb::parse_group(dynamic_group) {
+        if !abi::homed::valid_homed_group_name(&dyn_row.name)
+            || !static_groups.contains(&(dyn_row.name.clone(), dyn_row.gid))
+        {
+            continue;
+        }
+        if let Some((_, _, members)) = merged
+            .iter_mut()
+            .find(|(name, gid, _)| *name == dyn_row.name && *gid == dyn_row.gid)
+        {
+            for member in dyn_row.members {
+                if active_homed_users.contains(&member) && !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+    }
+
+    merged
+}
+
+/// Each group of merged `/etc/group` and optional `/run/systemd/userdb/group`: its name, gid and members.
 async fn groups(sys: &impl Sys) -> Vec<(String, u32, Vec<String>)> {
-    String::from_utf8(sys.read("/etc/group").await.unwrap_or_default())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(parse_group_line)
-        .map(|rec| (rec.name, rec.gid, rec.members))
-        .collect()
+    let static_group = read_optional_userdb(sys, "/etc/group").await;
+    let dynamic_group = read_optional_userdb(sys, abi::homed::HOMED_USERDB_GROUP).await;
+    let static_passwd = read_optional_userdb(sys, "/etc/passwd").await;
+    let dynamic_passwd = read_optional_userdb(sys, abi::homed::HOMED_USERDB_PASSWD).await;
+    merge_groups_with_supplementary(&static_group, &dynamic_group, &static_passwd, &dynamic_passwd)
 }
 
 /// Who `user` names, or the process: its uid and name, login group, and every group it is in
@@ -407,5 +481,151 @@ mod local_etc_tests {
             ..g
         };
         assert!(format_group_line(&bad_g).is_err());
+    }
+
+    #[test]
+    fn dynamic_userdb_merges_valid_homed_records_and_ignores_enoent() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        struct FakeSys {
+            passwd: &'static str,
+            group: &'static str,
+            dyn_passwd: Option<&'static str>,
+            dyn_group: Option<&'static str>,
+        }
+        impl Sys for FakeSys {
+            async fn batch(&self, calls: Vec<Call>) -> Vec<Result<Value, abi::Error>> {
+                calls
+                    .into_iter()
+                    .map(|c| match c {
+                        Call::Getcreds => Ok(serde_json::to_value(Creds {
+                            uid: 0,
+                            gid: 0,
+                            user: "root".into(),
+                            group: "root".into(),
+                            groups: vec![0],
+                            group_names: vec!["root".into()],
+                            home: "/root".into(),
+                            signed_in: false,
+                            can_sudo: true,
+                            sudo_active: false,
+                        })
+                        .unwrap()),
+                        _ => Err(abi::Errno::ENOSYS.into()),
+                    })
+                    .collect()
+            }
+            async fn read(&self, path: &str) -> Result<Vec<u8>, abi::Error> {
+                match path {
+                    "/etc/passwd" => Ok(self.passwd.as_bytes().to_vec()),
+                    "/etc/group" => Ok(self.group.as_bytes().to_vec()),
+                    p if p == abi::homed::HOMED_USERDB_PASSWD => self
+                        .dyn_passwd
+                        .map(|s| s.as_bytes().to_vec())
+                        .ok_or_else(|| abi::Errno::ENOENT.into()),
+                    p if p == abi::homed::HOMED_USERDB_GROUP => self
+                        .dyn_group
+                        .map(|s| s.as_bytes().to_vec())
+                        .ok_or_else(|| abi::Errno::ENOENT.into()),
+                    _ => Err(abi::Errno::ENOENT.into()),
+                }
+            }
+            async fn write(&self, _path: &str, _bytes: &[u8]) -> Result<(), abi::Error> {
+                Err(abi::Errno::EROFS.into())
+            }
+        }
+        fn run_fut<F: Future>(fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("unexpected pending"),
+            }
+        }
+
+        // Missing /run/systemd/userdb files (ENOENT) fall back cleanly to static /etc.
+        let no_dyn = FakeSys {
+            passwd: "root:x:0:0:root:/root:/bin/sh\n",
+            group: "root:x:0:\nwheel:x:10:\n",
+            dyn_passwd: None,
+            dyn_group: None,
+        };
+        let accts = run_fut(accounts(&no_dyn));
+        assert_eq!(accts.len(), 1);
+        assert_eq!(accts[0].name, "root");
+
+        // Dynamic homed account merges, strips hashes, and drops out-of-range/reserved/colliding rows.
+        let with_dyn = FakeSys {
+            passwd: "root:x:0:0:root:/root:/bin/sh\n",
+            group: "root:x:0:\nwheel:x:10:\n",
+            dyn_passwd: Some(
+                "alice:$argon2id$SECRET:60001:60001:Alice:/home/alice:/bin/sh\n\
+                 root:x:60002:60002:Spoof:/home/root:/bin/sh\n\
+                 low:x:1000:1000:Low:/home/low:/bin/sh\n",
+            ),
+            dyn_group: Some(
+                "alice:x:60001:alice\n\
+                 wheel:x:10:alice,ghost\n\
+                 root:x:0:alice\n\
+                 wheel:x:99:alice\n\
+                 bad:x:500:\n",
+            ),
+        };
+        let names = run_fut(crate::names::Names::read(&with_dyn));
+        assert_eq!(names.uid("alice"), Some(60001));
+        assert_eq!(names.user(60001), "alice");
+        assert_eq!(names.gid("alice"), Some(60001));
+        assert_eq!(names.group(60001), "alice");
+        assert_eq!(names.login_group(60001), Some(60001));
+        assert_eq!(names.uid("low"), None);
+        assert_eq!(names.gid("bad"), None);
+
+        let ask = |_: String| -> std::pin::Pin<Box<dyn Future<Output = Option<String>>>> {
+            Box::pin(async { None })
+        };
+        let mut io = Io {
+            args: vec!["id".into(), "alice".into()],
+            cwd: "/".into(),
+            home: "/root".into(),
+            now: 0,
+            stdin: None,
+            out: String::new(),
+            err: Vec::new(),
+            found: Vec::new(),
+            cancelled: &|| false,
+            ask: &ask,
+        };
+        let code = run_fut(id(&with_dyn, &mut io));
+        assert_eq!(code, 0, "err={:?}", io.err);
+        assert_eq!(
+            io.out.trim(),
+            "uid=60001(alice) gid=60001(alice) groups=10(wheel),60001(alice)"
+        );
+        assert!(!io.out.contains("SECRET"));
+
+        // `groups <user>` also preserves static supplementary groups (`wheel`), while rejecting
+        // reserved system groups (`root`), GID mismatches (`wheel:99`), and unknown users (`ghost`).
+        let mut gio = Io {
+            args: vec!["groups".into(), "alice".into()],
+            cwd: "/".into(),
+            home: "/root".into(),
+            now: 0,
+            stdin: None,
+            out: String::new(),
+            err: Vec::new(),
+            found: Vec::new(),
+            cancelled: &|| false,
+            ask: &ask,
+        };
+        let gcode = run_fut(groups_program(&with_dyn, &mut gio));
+        assert_eq!(gcode, 0, "err={:?}", gio.err);
+        assert_eq!(gio.out.trim(), "wheel alice");
+        let merged_groups = run_fut(groups(&with_dyn));
+        let wheel = merged_groups.iter().find(|(n, _, _)| n == "wheel").unwrap();
+        assert_eq!(wheel.2, vec!["alice".to_owned()]);
+        let root_grp = merged_groups.iter().find(|(n, _, _)| n == "root").unwrap();
+        assert!(root_grp.2.is_empty());
     }
 }

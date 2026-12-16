@@ -362,16 +362,10 @@ fn try_forward_to_existing(uid: u32, req: &PresentControlReq) -> Result<Option<P
 }
 
 fn lookup_home_dir(uid: u32) -> String {
-    if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
-        for line in text.lines() {
-            let fields: Vec<&str> = line.trim().split(':').collect();
-            if fields.len() == 7
-                && fields[2].parse::<u32>().ok() == Some(uid)
-                && !fields[5].is_empty()
-            {
-                return fields[5].to_owned();
-            }
-        }
+    if let Some((_name, home)) = os_services::userdb::lookup_passwd_by_uid(uid)
+        && !home.is_empty()
+    {
+        return home;
     }
     std::env::var("HOME")
         .ok()

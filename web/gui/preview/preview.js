@@ -53,19 +53,40 @@
       const next = sendQueue[0];
       const err = window.gui.send(next);
       if (err === 'EAGAIN') {
-        sendTimer = setTimeout(pumpSend, 8);
+        sendTimer = setTimeout(pumpSend, 4);
         return;
       }
       sendQueue.shift();
     }
   }
 
+  function flushSendQueue() {
+    if (sendTimer !== null) {
+      clearTimeout(sendTimer);
+      sendTimer = null;
+    }
+    pumpSend();
+  }
+
   function sendRaw(str) {
     sendQueue.push(str);
-    if (!sendTimer) pumpSend();
+    flushSendQueue();
   }
 
   function sendMsg(obj) {
+    if (obj && obj.t === 'save_place' && typeof obj.path === 'string' && obj.patch && typeof obj.patch === 'object') {
+      // Coalesce any still-queued `save_place` frames for the same path so rapid slide/scroll
+      // turns never backlog behind stale intermediate positions on `EAGAIN`.
+      for (let idx = sendQueue.length - 1; idx >= 0; idx--) {
+        try {
+          const prev = JSON.parse(sendQueue[idx]);
+          if (prev && prev.t === 'save_place' && prev.path === obj.path && prev.patch && typeof prev.patch === 'object') {
+            obj = { t: 'save_place', path: obj.path, patch: { ...prev.patch, ...obj.patch } };
+            sendQueue.splice(idx, 1);
+          }
+        } catch {}
+      }
+    }
     const json = JSON.stringify(obj);
     if (utf8Enc.encode(json).length <= 4000) {
       sendRaw(json);
@@ -463,10 +484,15 @@
     });
   }
 
+  function flushOnUnload() {
+    flushScrollSave();
+    flushSendQueue();
+  }
+
   contentEl.addEventListener('scroll', scheduleScrollSave, { passive: true });
   contentEl.addEventListener('scrollend', flushScrollSave, { passive: true });
-  window.addEventListener('pagehide', flushScrollSave);
-  window.addEventListener('beforeunload', flushScrollSave);
+  window.addEventListener('pagehide', flushOnUnload);
+  window.addEventListener('beforeunload', flushOnUnload);
 
   function cleanupView(keepAssetId = null) {
     flushScrollSave();
@@ -2530,6 +2556,7 @@
     }
     e.preventDefault();
     flushScrollSave();
+    flushSendQueue();
     sendMsg({ t: 'close' });
   });
 

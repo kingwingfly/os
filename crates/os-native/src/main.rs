@@ -114,11 +114,12 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut listen: Option<SocketAddr> = None;
     let mut unix_seat: Option<PathBuf> = None;
     let mut no_unix_seat = false;
-    let mut default_user = "user".to_string();
+    let mut default_user = "root".to_string();
     let mut ephemeral = false;
     let mut volume_uuid: Option<String> = None;
     let mut writer_mode = None;
     let mut recovery = false;
+    let mut volatile = false;
     let mut spawn_console_shell = true;
     let mut boot_timeout_secs = 30u64;
     let mut bootstrap_token_file: Option<PathBuf> =
@@ -177,6 +178,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
                 });
             }
             "--recovery" => recovery = true,
+            "--volatile" => volatile = true,
             "--no-console-shell" => spawn_console_shell = false,
             "--boot-timeout" => {
                 let v = next_arg(args, &mut i, "--boot-timeout")?;
@@ -264,6 +266,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     boot_cfg.allow_unsigned_dev = allow_unsigned_dev;
     boot_cfg.default_user = default_user;
     boot_cfg.recovery = recovery;
+    boot_cfg.volatile = volatile;
     boot_cfg.spawn_console_shell = spawn_console_shell;
     boot_cfg.boot_timeout = Duration::from_secs(boot_timeout_secs);
     let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;

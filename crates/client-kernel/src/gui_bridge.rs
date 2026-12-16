@@ -34,6 +34,61 @@ pub(crate) struct PinnedGuiFd {
     pub(crate) size: u64,
 }
 
+fn is_local_bundle_file(
+    vfs: &Vfs,
+    pid: u32,
+    rt: &crate::vfs_engine::VfsRuntime,
+    f: &vfs::FileRef,
+) -> bool {
+    let Some(pin) = f.mount_pin() else {
+        return false;
+    };
+    match pin.fstype() {
+        vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs => true,
+        vfs::FsType::Overlay => {
+            // `R6-H8`: NEVER blindly trust `managed_ext_fs_ids` — on CloudFS-root boot, `/etc` and
+            // volatile `/opt` overlays sit over a `CloudFS` base layer! Strictly inspect the file's
+            // unmodified `underlying_lower_origin` and admit ONLY files originating from:
+            //   1. `rt.usr_fs_id` (immutable local `/usr` Image/CowFS),
+            //   2. an active verified local extension layer (`active_sysext` / `active_confext`),
+            //   3. a locally mounted `Image | TmpFs | Cowfs` filesystem in the caller's or system
+            //      mount namespace.
+            // Remote `Cloud`, `HostFs`, `HelperFs`, `ShareFs`, `Opfs`, and copied-up upper files
+            // (where `underlying_lower_origin` returns `None`) are strictly rejected (`EACCES`).
+            let Some((origin_fs, _)) = pin.fs().underlying_lower_origin(f.handle().node) else {
+                return false;
+            };
+            if origin_fs == rt.usr_fs_id {
+                return true;
+            }
+            {
+                let ext = rt.ext_state.borrow();
+                if ext.active_sysext.iter().any(|l| l.fs.id() == &origin_fs)
+                    || ext.active_confext.iter().any(|l| l.fs.id() == &origin_fs)
+                {
+                    return true;
+                }
+            }
+            let check_ns = |ns: &Rc<RefCell<vfs::MountNamespace>>| {
+                ns.borrow().mounts().values().any(|m| {
+                    m.slot.backing.fs.id() == &origin_fs
+                        && matches!(
+                            m.slot.backing.fstype,
+                            vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs
+                        )
+                })
+            };
+            if let Ok(proc_ns) = vfs.process_namespace(pid)
+                && check_ns(&proc_ns)
+            {
+                return true;
+            }
+            check_ns(&vfs.system_namespace())
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn compute_peer_grants(
     live: bool,
     unit_image: Option<&str>,
@@ -225,11 +280,14 @@ impl GuiHostSink for BrowserGuiSink {
             }
             _ => {}
         }
+        #[cfg(target_arch = "wasm32")]
         if let Ok((global, sink)) = crate::cloudfs::installed("onGuiDisplayCmd")
             && let Ok(raw) = serde_json::to_string(&cmd)
         {
             let _ = sink.call1(&global, &raw.into());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = cmd;
     }
 }
 impl Kernel {
@@ -424,12 +482,11 @@ impl Kernel {
                     (fd, Some(offset))
                 };
                 let f = vfs.get_file(pid, fd)?;
-                if f.access() != Access::Read
-                    || !matches!(
-                        f.mount_pin().map(|p| p.fstype()),
-                        Some(vfs::FsType::Image | vfs::FsType::TmpFs | vfs::FsType::Cowfs)
-                    )
-                {
+                let bundle_allowed = {
+                    let rt = self.vfs_rt.borrow();
+                    is_local_bundle_file(vfs, pid, &rt, &f)
+                };
+                if f.access() != Access::Read || !bundle_allowed {
                     return Err(Errno::EACCES);
                 }
                 // Poll a single local page per client per seat tick. Even a cold image
@@ -621,86 +678,7 @@ impl Kernel {
     /// Unprivileged session-scoped helper PID in the active login session (`PeerGrants::default()`,
     /// zero seat privileges) used for `/run/user/<uid>/desktop-actions.sock` and per-app control sockets.
     pub fn gui_session_helper(&self, session_id: &str) -> Result<u32, JsValue> {
-        let mut state = self.state.borrow_mut();
-        let mut rt = self.vfs_rt.borrow_mut();
-        if state.login_session.shutdown.is_some()
-            || state.login_session.id != session_id
-            || rt.active_session_id.as_deref() != Some(session_id)
-        {
-            return Err(map_errno(Errno::EACCES));
-        }
-        let vfs = rt.vfs.clone();
-        let cloud_root = rt
-            .mounted_root
-            .as_ref()
-            .is_some_and(|m| m.fstype == "cloudfs");
-        let sess = rt
-            .sessions
-            .get_mut(session_id)
-            .ok_or_else(|| map_errno(Errno::EACCES))?;
-        let identity = state.account.identity();
-        if sess.uid != identity.id
-            || sess.gid != identity.group
-            || state.login_session.uid != sess.uid
-        {
-            return Err(map_errno(Errno::EACCES));
-        }
-        let login_gen = state.login_session.generation();
-        if let Some(pid) = sess.gui_session_helper
-            && state
-                .table
-                .proc(pid)
-                .is_some_and(|p| p.state != abi::ProcState::Zombie)
-        {
-            if let Some(meta) = rt.proc_meta.get_mut(&pid) {
-                meta.login_generation = Some(login_gen);
-            }
-            return Ok(pid);
-        }
-        let mut spec = kernel::proc_table::SpawnSpec::new(
-            "gui-session-helper",
-            kernel::proc_table::LocalCred {
-                identity: identity.clone(),
-                umask: 0o022,
-                remote: None,
-                cloud_access: cloud_root,
-                allowed_remote_scope: None,
-            },
-            "gui-session-helper",
-        );
-        spec.login_scope = Some(session_id.into());
-        spec.initial_state = abi::ProcState::Running;
-        let pid = state
-            .table
-            .spawn(spec, crate::now_secs())
-            .map_err(|e| map_errno(e.errno))?
-            .pid;
-        let ep = state.account_epoch;
-        state.proc_account_epoch.insert(pid, ep);
-        let cred = vfs::Cred::new(identity);
-        if let Err(e) = vfs.spawn_process(
-            pid,
-            crate::INIT,
-            cred.clone(),
-            Some(sess.mnt_ns.clone()),
-            None,
-            None,
-        ) {
-            let _ = state
-                .table
-                .exit("gui-session-helper", pid, 1, None, crate::now_secs());
-            return Err(map_errno(e));
-        }
-        sess.gui_session_helper = Some(pid);
-        rt.cloud_mount.set_cloud_access(pid, cloud_root);
-        let mut meta = crate::vfs_engine::ProcessVfsMeta::with_cred(
-            Some(session_id.into()),
-            cloud_root,
-            cred,
-        );
-        meta.login_generation = Some(login_gen);
-        rt.proc_meta.insert(pid, meta);
-        Ok(pid)
+        self.gui_session_helper_core(session_id).map_err(map_errno)
     }
 
     /// Ensure the per-user service manager `user-session@<uid>.service` is running on system PID 1
@@ -711,6 +689,12 @@ impl Kernel {
         session_id: String,
         socket_op: Function,
     ) -> Result<JsValue, JsValue> {
+        // Materialize & activate the VFS session namespace for `session_id` before starting the
+        // user manager so immediate `gui_service_control_rpc(false, session_id, ...)` calls after
+        // a local user switch (`gui_local_switch_user` / `login_refresh`) never hit `EACCES`.
+        self.ensure_active_login_session_core(&session_id)
+            .await
+            .map_err(map_errno)?;
         let uid = {
             let st = self.state.borrow();
             if st.login_session.shutdown.is_some() || st.login_session.id != session_id {
@@ -948,15 +932,25 @@ impl Kernel {
     /// Return `{ username, uid, has_password, accounts }` for the active local user and all
     /// login-eligible local POSIX accounts so the in-session lock screen can unlock or switch users.
     pub async fn gui_local_lock_status(&self) -> Result<JsValue, JsValue> {
-        let (vfs, uid, fallback_user) = {
+        let (vfs, uid, fallback_user, homed) = {
             let st = self.state.borrow();
-            let vfs = self.vfs_rt.borrow().vfs.clone();
-            (vfs, st.account.uid, st.account.user.clone())
+            let rt = self.vfs_rt.borrow();
+            (
+                rt.vfs.clone(),
+                st.account.uid,
+                st.account.user.clone(),
+                rt.homed_state.borrow().registry.clone(),
+            )
         };
         let (username, uid, has_password, accounts) =
-            crate::local_accounts::local_lock_status_vfs(&vfs, uid, &fallback_user)
-                .await
-                .map_err(map_errno)?;
+            crate::local_accounts::local_lock_status_with_homed(
+                &vfs,
+                uid,
+                &fallback_user,
+                Some(&homed),
+            )
+            .await
+            .map_err(map_errno)?;
         json_to_js(&json!({
             "username": username,
             "uid": uid,
@@ -995,19 +989,33 @@ impl Kernel {
     /// (stopping `greeter.service`). Succeeds passwordlessly when the user has not set a local
     /// password via `passwd`, and rejects with `EACCES` when a password is set and does not match.
     pub async fn gui_local_unlock_verify(&self, password: String) -> Result<bool, JsValue> {
-        let (vfs, uid, fallback_user) = {
+        let (vfs, uid, fallback_user, homed) = {
             let st = self.state.borrow();
-            let vfs = self.vfs_rt.borrow().vfs.clone();
-            (vfs, st.account.uid, st.account.user.clone())
+            let rt = self.vfs_rt.borrow();
+            (
+                rt.vfs.clone(),
+                st.account.uid,
+                st.account.user.clone(),
+                rt.homed_state.borrow().registry.clone(),
+            )
         };
-        crate::local_accounts::local_unlock_verify_vfs(&vfs, uid, &fallback_user, &password)
-            .await
-            .map_err(map_errno)?;
+        crate::local_accounts::local_unlock_verify_with_homed(
+            &vfs,
+            uid,
+            &fallback_user,
+            &password,
+            Some(&homed),
+        )
+        .await
+        .map_err(map_errno)?;
         Ok(true)
     }
 
     /// Read the active user's `$HOME/.config/os/settings.json` via the unprivileged session helper.
     pub async fn gui_read_user_settings(&self, session_id: String) -> Result<String, JsValue> {
+        self.ensure_active_login_session_core(&session_id)
+            .await
+            .map_err(map_errno)?;
         let helper_pid = self.gui_session_helper(&session_id)?;
         let (vfs, home) = {
             let st = self.state.borrow();
@@ -1049,6 +1057,9 @@ impl Kernel {
         if !matches!(theme.as_str(), "light" | "dark") {
             return Err(map_errno(Errno::EINVAL));
         }
+        self.ensure_active_login_session_core(&session_id)
+            .await
+            .map_err(map_errno)?;
         let helper_pid = self.gui_session_helper(&session_id)?;
         let (vfs, home) = {
             let st = self.state.borrow();
@@ -1113,6 +1124,146 @@ impl Kernel {
 }
 
 impl Kernel {
+    pub(crate) fn gui_session_helper_core(&self, session_id: &str) -> Result<u32, Errno> {
+        let mut state = self.state.borrow_mut();
+        let mut rt = self.vfs_rt.borrow_mut();
+        if state.login_session.shutdown.is_some()
+            || state.login_session.id != session_id
+            || rt.active_session_id.as_deref() != Some(session_id)
+        {
+            return Err(Errno::EACCES);
+        }
+        let vfs = rt.vfs.clone();
+        let cloud_root = rt
+            .mounted_root
+            .as_ref()
+            .is_some_and(|m| m.fstype == "cloudfs");
+        let sess = rt.sessions.get_mut(session_id).ok_or(Errno::EACCES)?;
+        let identity = state.account.identity();
+        if sess.uid != identity.id
+            || sess.gid != identity.group
+            || state.login_session.uid != sess.uid
+        {
+            return Err(Errno::EACCES);
+        }
+        let login_gen = state.login_session.generation();
+        if let Some(pid) = sess.gui_session_helper
+            && state
+                .table
+                .proc(pid)
+                .is_some_and(|p| p.state != abi::ProcState::Zombie)
+        {
+            if let Some(meta) = rt.proc_meta.get_mut(&pid) {
+                meta.login_generation = Some(login_gen);
+            }
+            return Ok(pid);
+        }
+        let mut spec = kernel::proc_table::SpawnSpec::new(
+            "gui-session-helper",
+            kernel::proc_table::LocalCred {
+                identity: identity.clone(),
+                umask: 0o022,
+                remote: None,
+                cloud_access: cloud_root,
+                allowed_remote_scope: None,
+            },
+            "gui-session-helper",
+        );
+        spec.login_scope = Some(session_id.into());
+        spec.initial_state = abi::ProcState::Running;
+        let pid = state
+            .table
+            .spawn(spec, crate::now_secs())
+            .map_err(|e| e.errno)?
+            .pid;
+        let ep = state.account_epoch;
+        state.proc_account_epoch.insert(pid, ep);
+        let cred = vfs::Cred::new(identity);
+        if let Err(e) = vfs.spawn_process(
+            pid,
+            crate::INIT,
+            cred.clone(),
+            Some(sess.mnt_ns.clone()),
+            None,
+            None,
+        ) {
+            let _ = state
+                .table
+                .exit("gui-session-helper", pid, 1, None, crate::now_secs());
+            return Err(e);
+        }
+        sess.gui_session_helper = Some(pid);
+        rt.cloud_mount.set_cloud_access(pid, cloud_root);
+        let mut meta = crate::vfs_engine::ProcessVfsMeta::with_cred(
+            Some(session_id.into()),
+            cloud_root,
+            cred,
+        );
+        meta.login_generation = Some(login_gen);
+        rt.proc_meta.insert(pid, meta);
+        Ok(pid)
+    }
+
+    /// Idempotently materialize and activate `rt.sessions[session_id]` for the currently active
+    /// login session (`state.login_session.id == session_id` and `state.login_session.uid ==
+    /// state.account.uid`). Prevents `EACCES` when `gui_service_control_rpc(false, nextSid, ...)`
+    /// runs after a local user switch (`gui_local_switch_user` / `login_refresh`) before a
+    /// deferred `currentWorkspace()` calls `session_begin(nextSid, ...)`.
+    pub(crate) async fn ensure_active_login_session_core(
+        &self,
+        session_id: &str,
+    ) -> Result<(), Errno> {
+        let identity = {
+            let st = self.state.borrow();
+            if st.login_session.shutdown.is_some() || st.login_session.id != session_id {
+                return Err(Errno::EACCES);
+            }
+            let id = st.account.identity();
+            if st.login_session.uid != id.id {
+                return Err(Errno::EACCES);
+            }
+            id
+        };
+        let needs_begin = {
+            let mut rt = self.vfs_rt.borrow_mut();
+            if let Some(sess) = rt.sessions.get_mut(session_id) {
+                if sess.uid != identity.id {
+                    return Err(Errno::EACCES);
+                }
+                sess.gid = identity.group;
+                sess.groups = identity.groups.clone();
+                sess.groups.insert(identity.group);
+                rt.active_session_id = Some(session_id.to_owned());
+                false
+            } else {
+                true
+            }
+        };
+        if needs_begin {
+            let groups: Vec<u32> = identity.groups.iter().copied().collect();
+            Box::pin(self.session_begin_core(
+                session_id.to_owned(),
+                identity.id,
+                identity.group,
+                groups,
+            ))
+            .await?;
+            // Re-verify login session did not rotate or shut down across the await.
+            let still_active = {
+                let st = self.state.borrow();
+                st.login_session.shutdown.is_none()
+                    && st.login_session.id == session_id
+                    && st.login_session.uid == identity.id
+                    && st.account.uid == identity.id
+            };
+            if !still_active {
+                self.session_end_core(session_id.to_owned()).await;
+                return Err(Errno::EACCES);
+            }
+        }
+        Ok(())
+    }
+
     async fn send_init_control_rpc(
         &self,
         is_system: bool,
@@ -1124,6 +1275,9 @@ impl Kernel {
             (crate::INIT, "/run/init/control.sock".to_owned(), 0u32)
         } else {
             let sid = session_id.ok_or_else(|| map_errno(Errno::EACCES))?;
+            self.ensure_active_login_session_core(sid)
+                .await
+                .map_err(map_errno)?;
             let helper = self.gui_session_helper(sid)?;
             let uid = self.state.borrow().login_session.uid;
             (helper, format!("/run/user/{uid}/manager.sock"), uid)
@@ -1387,5 +1541,778 @@ mod tests {
             validate_cloud_control_request(r#"{"op":"poweroff","unit":"cloud-online.target"}"#),
             Err(Errno::EPERM)
         );
+    }
+
+    #[test]
+    fn ensure_active_login_session_allows_homed_user_switch_before_session_begin() {
+        let kernel = Kernel::new("boot-gui-switch", "inst-gui-switch").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        vfs::now_or_never(async {
+            for dir in ["/run", "/run/user", "/mnt", "/mnt/local", "/mnt/shared", "/opt", "/opt/private"] {
+                let _ = vfs.mkdirat(crate::INIT, vfs::StartAnchor::Root, dir, 0o755).await;
+            }
+            // Start in root (uid 0) login session and initialize its VFS session namespace.
+            let root_sid = kernel.state.borrow().login_session.id.clone();
+            kernel
+                .apply_account_update(crate::LocalAccount {
+                    uid: 0,
+                    gid: 0,
+                    groups: vec![0],
+                    user: "root".into(),
+                    group: "root".into(),
+                    home: "/root".into(),
+                    shell: "/bin/sh".into(),
+                    signed_in: true,
+                });
+            let root_sid_after = kernel.state.borrow().login_session.id.clone();
+            let _ = root_sid;
+            kernel
+                .session_begin_core(root_sid_after.clone(), 0, 0, vec![0])
+                .await
+                .unwrap();
+
+            // Simulate local greeter switch to dynamic `homed` user `alice` (uid 60001).
+            // `apply_account_update` rotates `state.login_session.id` to `alice_sid`, while
+            // `rt.active_session_id` is still `root_sid_after` and `rt.sessions` lacks `alice_sid`.
+            kernel.apply_account_update(crate::LocalAccount {
+                uid: 60_001,
+                gid: 60_001,
+                groups: vec![60_001, 10],
+                user: "alice".into(),
+                group: "alice".into(),
+                home: "/home/alice".into(),
+                shell: "/bin/sh".into(),
+                signed_in: true,
+            });
+            let alice_sid = kernel.state.borrow().login_session.id.clone();
+            assert_ne!(alice_sid, root_sid_after);
+
+            // Before `ensure_active_login_session_core`, raw `gui_session_helper_core` rejects
+            // with EACCES (the exact regression observed in `local-isolation`).
+            assert_eq!(
+                kernel.gui_session_helper_core(&alice_sid),
+                Err(Errno::EACCES)
+            );
+            // Stale / wrong session IDs must stay rejected with EACCES.
+            assert_eq!(
+                kernel.ensure_active_login_session_core(&root_sid_after).await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                kernel.ensure_active_login_session_core("bogus-sid").await,
+                Err(Errno::EACCES)
+            );
+
+            // Materialize the active login session for `alice` (as `ensure_user_session_rpc` and
+            // `send_init_control_rpc` now do) and verify `gui_session_helper_core` succeeds and
+            // spawns an unprivileged helper with uid 60001 + gid 60001.
+            kernel
+                .ensure_active_login_session_core(&alice_sid)
+                .await
+                .unwrap();
+            let helper_pid = kernel.gui_session_helper_core(&alice_sid).unwrap();
+            let helper_cred = vfs.process_cred(helper_pid).unwrap();
+            assert_eq!(helper_cred.identity.id, 60_001);
+            assert_eq!(helper_cred.identity.group, 60_001);
+            assert!(helper_cred.identity.groups.contains(&10));
+
+            // Subsequent `session_end_core` of the old root session must NOT clear `alice_sid`.
+            kernel.session_end_core(root_sid_after).await;
+            assert_eq!(
+                kernel.vfs_rt.borrow().active_session_id.as_deref(),
+                Some(alice_sid.as_str())
+            );
+            assert_eq!(kernel.gui_session_helper_core(&alice_sid), Ok(helper_pid));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r5_e2e4_concurrent_homed_switch_session_begin_and_login_inspect_no_borrow_panic() {
+        let kernel = Kernel::new("boot-r5-e2e4", "inst-r5-e2e4").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        vfs::now_or_never(async {
+            for dir in [
+                "/etc",
+                "/home",
+                "/home/svcuser",
+                "/run",
+                "/run/user",
+                "/mnt",
+                "/mnt/local",
+                "/mnt/shared",
+                "/opt",
+                "/opt/private",
+            ] {
+                let _ = vfs
+                    .mkdirat(crate::INIT, vfs::StartAnchor::Root, dir, 0o755)
+                    .await;
+            }
+            // Seed minimal `/etc/{passwd,group,shadow}` so `local_switch_desktop_user` &
+            // `local_lock_status_with_homed` run the full VFS snapshot path.
+            for (path, content, mode) in [
+                ("/etc/passwd", kernel::accounts::DEFAULT_PASSWD, 0o644u16),
+                ("/etc/group", kernel::accounts::DEFAULT_GROUP, 0o644u16),
+                ("/etc/shadow", kernel::accounts::DEFAULT_SHADOW, 0o600u16),
+            ] {
+                let fd = vfs
+                    .openat(
+                        crate::INIT,
+                        vfs::StartAnchor::Root,
+                        path,
+                        abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                        mode,
+                    )
+                    .await
+                    .unwrap();
+                let _ = vfs.write(crate::INIT, fd, content.as_bytes()).await.unwrap();
+                let _ = vfs.close(crate::INIT, fd).await;
+            }
+
+            // Register an active `homed` user (`svcuser`, uid 60001) + mounted `/home/svcuser`.
+            let pw = "svc-homed-pass-r5";
+            let pw_hash = kernel::accounts::hash_password(pw, [0xCCu8; 16]);
+            let priv_rec = abi::homed::HomedPrivileged {
+                hashed_password: vec![pw_hash],
+            };
+            let priv_sha = image::digest(&abi::homed::encode_homed_privileged(&priv_rec).unwrap());
+            let rec = abi::homed::HomedRecord {
+                format: abi::homed::HOMED_RECORD_FORMAT.to_string(),
+                version: abi::homed::HOMED_RECORD_VERSION,
+                user_name: "svcuser".to_string(),
+                uid: 60_001,
+                gid: 60_001,
+                real_name: "Service User".to_string(),
+                home_directory: "/home/svcuser".to_string(),
+                shell: "/bin/sh".to_string(),
+                member_of: vec![],
+                environment: vec![],
+                quota_bytes: None,
+                storage: abi::homed::HomedStorage::Luks2 {
+                    image_path: "/home/svcuser.home".to_string(),
+                    luks_uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                    luks_cipher: abi::homed::HOMED_LUKS_CIPHER.to_string(),
+                    luks_volume_key_size: abi::homed::HOMED_LUKS_VOLUME_KEY_SIZE,
+                },
+                pqc_pubkey_b64: None,
+                privileged_hash_sha384: priv_sha,
+                revision: 1,
+                last_change_usec: 1_735_000_000_000_000,
+            };
+            let signed = abi::homed::SignedHomedRecord {
+                record: rec,
+                signature: abi::homed::HomedSignature {
+                    alg: abi::homed::HOMED_SIG_ALG_ML_DSA_87.to_string(),
+                    signer_key_id: "a".repeat(96),
+                    sig_b64: image::b64url_encode(&[0u8; 4627]),
+                },
+                privileged: Some(priv_rec),
+            };
+            let home_mem = Rc::new(MemFs::new(
+                FsId("homed:svcuser".into()),
+                77,
+                60_001,
+                60_001,
+                0o700,
+                Box::new(|| (0, 0)),
+            ));
+            let home_backing = Rc::new(vfs::MountBacking::new(
+                home_mem.clone() as Rc<dyn Filesystem>,
+                vfs::FsType::TmpFs,
+            ));
+            let sys_ns = vfs.system_namespace();
+            let mnt_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &Cred::root(),
+                    Rc::clone(&home_backing),
+                    None,
+                    "/dev/mapper/home-svcuser",
+                    "/home/svcuser",
+                    vfs::MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        ..vfs::MountFlags::default()
+                    },
+                    abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .unwrap();
+            {
+                let static_pw = kernel::accounts::parse_passwd(kernel::accounts::DEFAULT_PASSWD).unwrap();
+                let static_gr = kernel::accounts::parse_group(kernel::accounts::DEFAULT_GROUP).unwrap();
+                let rt = kernel.vfs_rt.borrow();
+                let mut hst = rt.homed_state.borrow_mut();
+                hst.registry
+                    .register_active(signed, &static_pw, &static_gr, "/home/svcuser")
+                    .unwrap();
+                hst.active_mounts.insert(
+                    "svcuser".to_string(),
+                    crate::homed_bridge::ActiveHomedMount {
+                        mount_point: "/home/svcuser".to_string(),
+                        mount_id: mnt_id,
+                        source_label: "/dev/mapper/home-svcuser".to_string(),
+                        mflags: vfs::MountFlags {
+                            nosuid: true,
+                            nodev: true,
+                            ..vfs::MountFlags::default()
+                        },
+                        locked_flags: abi::mount_flags::MS_NOSUID | abi::mount_flags::MS_NODEV,
+                        backing: home_backing,
+                        mapper_name: Some("home-svcuser".to_string()),
+                        fs: crate::homed_bridge::ActiveHomedFs::Mem {
+                            fs: home_mem as Rc<dyn Filesystem>,
+                        },
+                    },
+                );
+                hst.mount_gen = hst.mount_gen.wrapping_add(1);
+            }
+
+            // Start in root session.
+            kernel.apply_account_update(crate::LocalAccount {
+                uid: 0,
+                gid: 0,
+                groups: vec![0],
+                user: "root".into(),
+                group: "root".into(),
+                home: "/root".into(),
+                shell: "/bin/sh".into(),
+                signed_in: true,
+            });
+            let root_sid = kernel.state.borrow().login_session.id.clone();
+            kernel
+                .session_begin_core(root_sid.clone(), 0, 0, vec![0])
+                .await
+                .unwrap();
+
+            // Concurrently run `local_switch_desktop_user("svcuser")` while polling
+            // `login_session` inspect and `local_lock_status_with_homed`, mirroring
+            // `svc-lifecycle-policies` (`switch_local_user` + `os:login-changed` + `loginSession()`).
+            let inspect_req = r#"{"op":"inspect"}"#;
+            let (switch_res, lock_res, inspect_res1) = futures_util::future::join3(
+                kernel.local_switch_desktop_user(&vfs, "svcuser", pw),
+                async {
+                    let (uid, user, homed) = {
+                        let st = kernel.state.borrow();
+                        let rt = kernel.vfs_rt.borrow();
+                        (
+                            st.account.uid,
+                            st.account.user.clone(),
+                            rt.homed_state.borrow().registry.clone(),
+                        )
+                    };
+                    crate::local_accounts::local_lock_status_with_homed(
+                        &vfs,
+                        uid,
+                        &user,
+                        Some(&homed),
+                    )
+                    .await
+                },
+                kernel.login_session_action(inspect_req, "tab-1"),
+            )
+            .await;
+            let switched = switch_res.expect("switch to active homed svcuser must succeed");
+            assert_eq!(switched.uid, 60_001);
+            assert!(lock_res.is_ok());
+            assert!(inspect_res1.is_ok());
+
+            let svc_sid = kernel.state.borrow().login_session.id.clone();
+            assert_ne!(svc_sid, root_sid);
+
+            // Race concurrent `session_begin_core` + `ensure_active_login_session_core` +
+            // `login_session_action(inspect)` for the newly rotated `svcuser` session.
+            let (b1, b2, e1, e2, i2) = futures_util::future::join5(
+                kernel.session_begin_core(svc_sid.clone(), 60_001, 60_001, vec![60_001]),
+                kernel.session_begin_core(svc_sid.clone(), 60_001, 60_001, vec![60_001]),
+                kernel.ensure_active_login_session_core(&svc_sid),
+                kernel.ensure_active_login_session_core(&svc_sid),
+                kernel.login_session_action(inspect_req, "tab-1"),
+            )
+            .await;
+            assert!(b1.is_ok(), "session_begin_core #1: {b1:?}");
+            assert!(b2.is_ok(), "session_begin_core #2: {b2:?}");
+            assert!(e1.is_ok(), "ensure_active_login_session_core #1: {e1:?}");
+            assert!(e2.is_ok(), "ensure_active_login_session_core #2: {e2:?}");
+            let view_str = i2.expect("login_session inspect must succeed");
+            let view: serde_json::Value = serde_json::from_str(&view_str).unwrap();
+            assert_eq!(view["uid"], 60_001);
+            assert_eq!(view["id"], svc_sid);
+
+            // Verify `/home/svcuser` was reconciled into the session mount namespace.
+            let helper_pid = kernel.gui_session_helper_core(&svc_sid).unwrap();
+            let sess_ns = vfs.process_namespace(helper_pid).unwrap();
+            let has_home = sess_ns
+                .borrow()
+                .mounts()
+                .values()
+                .any(|m| m.source == "/dev/mapper/home-svcuser");
+            assert!(has_home, "svcuser session namespace must mount /home/svcuser");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r6_e2e1_overlay_usr_allows_check_and_read_bundle_rejects_cloud_overlay() {
+        let kernel = Kernel::new("boot-r6-e2e1", "inst-r6-e2e1").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            let sys_ns = vfs.system_namespace();
+            for d in ["/usr", "/mnt", "/mnt/cloud-base", "/mnt/cloud-ov"] {
+                let _ = vfs
+                    .mkdirat(crate::INIT, vfs::StartAnchor::Root, d, 0o755)
+                    .await;
+            }
+
+            // 1. Mount a base `/usr` `FsType::Image` with a terminal HTML bundle.
+            let base_usr_id = FsId("image:usr-r6-e2e1".into());
+            let base_usr = Rc::new(MemFs::new(
+                base_usr_id.clone(),
+                301,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let bundle_bytes = b"<!doctype html><title>terminal</title>";
+            let mut wo = OpenOptions::new();
+            wo.write(true);
+            let (_, fh) = base_usr
+                .create(&root_cred, &base_usr.root(), "index.html", 0o644, &wo)
+                .await
+                .unwrap();
+            base_usr
+                .write_at(&fh, bundle_bytes, vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            base_usr.release(&fh).await.unwrap();
+            kernel.vfs_rt.borrow_mut().usr_fs_id = base_usr_id;
+
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(
+                    Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                    vfs::FsType::Image,
+                )),
+                None,
+                "image:usr",
+                "/usr",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+
+            // 2. Mount an `OverlayFs` over base `/usr` `ImageFs` with volatile upper
+            //    (`systemd.volatile=yes` + `sysext`) AND register in `ext_state.managed_ext_fs_ids`.
+            let vol_upper = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "usr-r6-e2e1",
+                Box::new(|| (1, 0)),
+            )
+            .await
+            .unwrap();
+            let (ov_backing, ov_flags, ov_locked) = crate::ext_bridge::build_hierarchy_overlay(
+                "/usr",
+                vec![vfs::overlayfs::OverlayLayer {
+                    fs: Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                    root: base_usr.root(),
+                    label: "base:/usr".to_string(),
+                }],
+                Some(vol_upper),
+            )
+            .unwrap();
+            let ov_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&ov_backing),
+                    None,
+                    "overlay",
+                    "/usr",
+                    ov_flags,
+                    ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .record_overlay_mount("/usr", ov_id, ov_backing);
+
+            kernel
+                .gui_registry()
+                .grant(crate::INIT, &["display".to_string()]);
+            let display_fd = kernel
+                .with_proc_scope(
+                    crate::INIT,
+                    vfs.openat(
+                        crate::INIT,
+                        vfs::StartAnchor::Root,
+                        "/dev/display",
+                        abi::O_WRONLY,
+                        0,
+                    ),
+                )
+                .await
+                .unwrap();
+
+            // CHECK_BUNDLE + READ_BUNDLE MUST succeed on `/usr` OverlayFs over ImageFs!
+            let bundle_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/usr/index.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            let size_val = kernel
+                .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(bundle_fd))
+                .await
+                .expect("LIVE E2E #1: CHECK_BUNDLE must succeed on /usr OverlayFs over ImageFs");
+            assert_eq!(size_val, json!(bundle_bytes.len()));
+            let read_val = kernel
+                .gui_ioctl(
+                    &vfs,
+                    crate::INIT,
+                    display_fd,
+                    ioc::READ_BUNDLE,
+                    json!([bundle_fd, 0u64]),
+                )
+                .await
+                .expect("LIVE E2E #1: READ_BUNDLE must succeed on /usr OverlayFs over ImageFs");
+            let read_bytes: Bytes = serde_json::from_value(read_val).unwrap();
+            assert_eq!(read_bytes.0, bundle_bytes);
+            let _ = vfs.close(crate::INIT, bundle_fd).await;
+
+            // 3. Also test an UNMANAGED OverlayFs over `FsType::Cloud`: MUST be rejected `EACCES`!
+            let cloud_fs = Rc::new(MemFs::new(
+                FsId("cloud:r6-e2e1".into()),
+                302,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (_, cfh) = cloud_fs
+                .create(&root_cred, &cloud_fs.root(), "evil.html", 0o644, &wo)
+                .await
+                .unwrap();
+            cloud_fs
+                .write_at(&cfh, b"remote-cloud", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            cloud_fs.release(&cfh).await.unwrap();
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(
+                    Rc::clone(&cloud_fs) as Rc<dyn Filesystem>,
+                    vfs::FsType::Cloud,
+                )),
+                None,
+                "cloud",
+                "/mnt/cloud-base",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let cloud_ov = Rc::new(
+                vfs::overlayfs::OverlayFs::new_ro(
+                    vec![vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&cloud_fs) as Rc<dyn Filesystem>,
+                        root: cloud_fs.root(),
+                        label: "cloud-lower".to_string(),
+                    }],
+                    vfs::overlayfs::OverlayConfig::default(),
+                )
+                .unwrap(),
+            );
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(cloud_ov, vfs::FsType::Overlay)),
+                None,
+                "overlay",
+                "/mnt/cloud-ov",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let cloud_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/mnt/cloud-ov/evil.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(cloud_fd))
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "OverlayFs backed by remote CloudFs MUST be rejected with EACCES"
+            );
+            assert_eq!(
+                kernel
+                    .gui_ioctl(
+                        &vfs,
+                        crate::INIT,
+                        display_fd,
+                        ioc::READ_BUNDLE,
+                        json!([cloud_fd, 0u64]),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "READ_BUNDLE on OverlayFs backed by remote CloudFs MUST be rejected with EACCES"
+            );
+            let _ = vfs.close(crate::INIT, cloud_fd).await;
+            let _ = vfs.close(crate::INIT, display_fd).await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r7_h8_managed_cloudfs_etc_overlay_rejected_while_local_usr_overlay_allowed() {
+        let kernel = Kernel::new("boot-r7-h8", "inst-r7-h8").unwrap();
+        let vfs = kernel.vfs_rt.borrow().vfs.clone();
+        let sys_ns = vfs.system_namespace();
+        now_or_never(async {
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            for dir in ["/usr", "/etc", "/mnt", "/mnt/cloud-root"] {
+                let _ = vfs.mkdirat(crate::INIT, vfs::StartAnchor::Root, dir, 0o755).await;
+            }
+            let mut wo = OpenOptions::new();
+            wo.write(true);
+
+            // 1. Local `/usr` ImageFs under a volatile OverlayFs registered in `managed_ext_fs_ids`.
+            let base_usr_id = FsId("image:usr-r7-h8".into());
+            let base_usr = Rc::new(MemFs::new(
+                base_usr_id.clone(),
+                311,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let (_, fh) = base_usr
+                .create(&root_cred, &base_usr.root(), "app.html", 0o644, &wo)
+                .await
+                .unwrap();
+            base_usr
+                .write_at(&fh, b"<html>local-usr</html>", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            base_usr.release(&fh).await.unwrap();
+            kernel.vfs_rt.borrow_mut().usr_fs_id = base_usr_id;
+
+            let vol_usr_upper = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "usr-r7-h8",
+                Box::new(|| (1, 0)),
+            )
+            .await
+            .unwrap();
+            let (usr_ov_backing, usr_ov_flags, usr_ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay(
+                    "/usr",
+                    vec![vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&base_usr) as Rc<dyn Filesystem>,
+                        root: base_usr.root(),
+                        label: "base:/usr".to_string(),
+                    }],
+                    Some(vol_usr_upper),
+                )
+                .unwrap();
+            let usr_ov_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&usr_ov_backing),
+                    None,
+                    "overlay",
+                    "/usr",
+                    usr_ov_flags,
+                    usr_ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .record_overlay_mount("/usr", usr_ov_id, usr_ov_backing);
+
+            // 2. CloudFS-root `/etc` overlay REGISTERED in `ext_state.managed_ext_fs_ids`
+            //    (exact R6-H8 scenario on CloudFS-root boot!).
+            let cloud_root_fs = Rc::new(MemFs::new(
+                FsId("cloud:root-r7-h8".into()),
+                312,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            let etc_dir = cloud_root_fs
+                .mkdir(&root_cred, &cloud_root_fs.root(), "etc", 0o755)
+                .await
+                .unwrap();
+            let (_, cfh) = cloud_root_fs
+                .create(&root_cred, &etc_dir.handle, "remote.html", 0o644, &wo)
+                .await
+                .unwrap();
+            cloud_root_fs
+                .write_at(&cfh, b"<html>cloud-etc</html>", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            cloud_root_fs.release(&cfh).await.unwrap();
+            vfs.mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(vfs::MountBacking::new(
+                    Rc::clone(&cloud_root_fs) as Rc<dyn Filesystem>,
+                    vfs::FsType::Cloud,
+                )),
+                None,
+                "cloud",
+                "/mnt/cloud-root",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+            let vol_etc_upper = crate::ext_bridge::make_ephemeral_volatile_upper(
+                "etc-r7-h8",
+                Box::new(|| (1, 0)),
+            )
+            .await
+            .unwrap();
+            let (etc_ov_backing, etc_ov_flags, etc_ov_locked) =
+                crate::ext_bridge::build_hierarchy_overlay(
+                    "/etc",
+                    vec![vfs::overlayfs::OverlayLayer {
+                        fs: Rc::clone(&cloud_root_fs) as Rc<dyn Filesystem>,
+                        root: etc_dir.handle,
+                        label: "base:/etc".to_string(),
+                    }],
+                    Some(vol_etc_upper),
+                )
+                .unwrap();
+            let etc_ov_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    Rc::clone(&etc_ov_backing),
+                    None,
+                    "overlay",
+                    "/etc",
+                    etc_ov_flags,
+                    etc_ov_locked,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .vfs_rt
+                .borrow()
+                .ext_state
+                .borrow_mut()
+                .record_overlay_mount("/etc", etc_ov_id, etc_ov_backing);
+
+            kernel
+                .gui_registry()
+                .grant(crate::INIT, &["display".to_string()]);
+            let display_fd = kernel
+                .with_proc_scope(
+                    crate::INIT,
+                    vfs.openat(
+                        crate::INIT,
+                        vfs::StartAnchor::Root,
+                        "/dev/display",
+                        abi::O_WRONLY,
+                        0,
+                    ),
+                )
+                .await
+                .unwrap();
+
+            // Local `/usr` overlay over ImageFs -> ALLOWED!
+            let usr_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/usr/app.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(usr_fd))
+                    .await
+                    .expect("R6-H8: local /usr overlay over ImageFs must be allowed"),
+                json!(b"<html>local-usr</html>".len())
+            );
+            let _ = vfs.close(crate::INIT, usr_fd).await;
+
+            // Managed CloudFS-backed `/etc` overlay -> REJECTED `EACCES`!
+            let etc_fd = vfs
+                .openat(
+                    crate::INIT,
+                    vfs::StartAnchor::Root,
+                    "/etc/remote.html",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .gui_ioctl(&vfs, crate::INIT, display_fd, ioc::CHECK_BUNDLE, json!(etc_fd))
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "R6-H8: CloudFS-backed managed /etc overlay MUST be rejected with EACCES!"
+            );
+            assert_eq!(
+                kernel
+                    .gui_ioctl(
+                        &vfs,
+                        crate::INIT,
+                        display_fd,
+                        ioc::READ_BUNDLE,
+                        json!([etc_fd, 0u64]),
+                    )
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES,
+                "R6-H8: READ_BUNDLE on CloudFS-backed managed /etc overlay MUST be rejected EACCES!"
+            );
+            let _ = vfs.close(crate::INIT, etc_fd).await;
+            let _ = vfs.close(crate::INIT, display_fd).await;
+        })
+        .unwrap();
     }
 }

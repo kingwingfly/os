@@ -290,39 +290,22 @@ fn lstat_path(path: &str) -> io::Result<Stat> {
 
 fn load_uid_gid_tables() -> (HashMap<u32, String>, HashMap<u32, String>) {
     let mut users = HashMap::new();
-    if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
-        for line in text.lines() {
-            let fields: Vec<&str> = line.trim().split(':').collect();
-            if fields.len() == 7
-                && let Ok(uid) = fields[2].parse::<u32>()
-            {
-                users.insert(uid, fields[0].to_owned());
-            }
+    if let Ok(entries) = os_services::userdb::read_merged_passwd_entries() {
+        for entry in entries {
+            users.insert(entry.uid, entry.name);
         }
     }
     let mut groups = HashMap::new();
-    if let Ok(text) = std::fs::read_to_string("/etc/group") {
-        for line in text.lines() {
-            let fields: Vec<&str> = line.trim().split(':').collect();
-            if fields.len() >= 3
-                && let Ok(gid) = fields[2].parse::<u32>()
-            {
-                groups.insert(gid, fields[0].to_owned());
-            }
+    if let Ok(entries) = os_services::userdb::read_merged_group_entries() {
+        for entry in entries {
+            groups.insert(entry.gid, entry.name);
         }
     }
     (users, groups)
 }
 
 fn lookup_passwd_by_uid(uid: u32) -> Option<(String, String)> {
-    let text = std::fs::read_to_string("/etc/passwd").ok()?;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.trim().split(':').collect();
-        if fields.len() == 7 && fields[2].parse::<u32>().ok() == Some(uid) {
-            return Some((fields[0].to_owned(), fields[5].to_owned()));
-        }
-    }
-    None
+    os_services::userdb::lookup_passwd_by_uid(uid)
 }
 
 fn check_enterable(path: &str) -> Result<(), String> {

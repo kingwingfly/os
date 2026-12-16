@@ -23,6 +23,74 @@ pub(crate) mod state_io;
 pub mod terminal;
 pub mod unit;
 
+/// Dynamic NSS / `userdb` readers combining read-only `/etc/{passwd,group}` with optional
+/// `/run/systemd/userdb/{passwd,group}` projections (ignoring `ENOENT`, Phase 4 #135).
+pub mod userdb {
+    use abi::Errno;
+    use abi::homed::{HOMED_USERDB_GROUP, HOMED_USERDB_PASSWD};
+    pub use os_core::userdb::{GroupEntry, PasswdEntry};
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    fn is_not_found(err: &io::Error) -> bool {
+        err.kind() == io::ErrorKind::NotFound || os_posix::errno_of(err) == Some(Errno::ENOENT)
+    }
+
+    fn read_optional(path: &Path) -> io::Result<String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(text),
+            Err(err) if is_not_found(&err) => Ok(String::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Merge static `passwd` at `static_path` with optional dynamic `userdb` at `dynamic_path`
+    /// (ignoring `ENOENT` on `dynamic_path`).
+    pub fn read_merged_passwd_from(static_path: &Path, dynamic_path: &Path) -> io::Result<String> {
+        let static_etc = fs::read_to_string(static_path)?;
+        let dynamic = read_optional(dynamic_path)?;
+        Ok(os_core::userdb::merge_passwd(&static_etc, &dynamic))
+    }
+
+    /// Merge static `group` at `static_path` with optional dynamic `userdb` at `dynamic_path`
+    /// (ignoring `ENOENT` on `dynamic_path`).
+    pub fn read_merged_group_from(static_path: &Path, dynamic_path: &Path) -> io::Result<String> {
+        let static_etc = fs::read_to_string(static_path)?;
+        let dynamic = read_optional(dynamic_path)?;
+        Ok(os_core::userdb::merge_group(&static_etc, &dynamic))
+    }
+
+    /// Read and merge `/etc/passwd` + optional `/run/systemd/userdb/passwd` (`ENOENT` ignored).
+    pub fn read_merged_passwd() -> io::Result<String> {
+        read_merged_passwd_from(Path::new("/etc/passwd"), Path::new(HOMED_USERDB_PASSWD))
+    }
+
+    /// Read and merge `/etc/group` + optional `/run/systemd/userdb/group` (`ENOENT` ignored).
+    pub fn read_merged_group() -> io::Result<String> {
+        read_merged_group_from(Path::new("/etc/group"), Path::new(HOMED_USERDB_GROUP))
+    }
+
+    /// Read and parse merged `passwd` entries (`x`-redacted, validated `60001..=60513` dynamic).
+    pub fn read_merged_passwd_entries() -> io::Result<Vec<PasswdEntry>> {
+        Ok(os_core::userdb::parse_passwd(&read_merged_passwd()?))
+    }
+
+    /// Read and parse merged `group` entries (`x`-redacted, validated `60001..=60513` dynamic).
+    pub fn read_merged_group_entries() -> io::Result<Vec<GroupEntry>> {
+        Ok(os_core::userdb::parse_group(&read_merged_group()?))
+    }
+
+    /// Look up `(name, home)` by UID across merged `/etc/passwd` and `/run/systemd/userdb/passwd`.
+    pub fn lookup_passwd_by_uid(uid: u32) -> Option<(String, String)> {
+        read_merged_passwd_entries()
+            .ok()?
+            .into_iter()
+            .find(|e| e.uid == uid)
+            .map(|e| (e.name, e.home))
+    }
+}
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 

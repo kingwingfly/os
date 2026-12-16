@@ -42,6 +42,19 @@ fn normalize_mountpoint_target(target: &str) -> String {
     }
 }
 
+fn should_route_mount_via_mountd(
+    uid: u32,
+    source: Option<&str>,
+    fstype: Option<&str>,
+    flags: u64,
+) -> bool {
+    const TOPOLOGY_OR_REMOUNT: u64 =
+        mount_flags::MS_BIND | mount_flags::MS_MOVE | mount_flags::MS_REMOUNT;
+    uid != 0
+        || source.is_some_and(|s| s.starts_with("src:"))
+        || (matches!(fstype, Some("hostfs" | "helperfs")) && (flags & TOPOLOGY_OR_REMOUNT) == 0)
+}
+
 struct OsMountBackend;
 
 impl MountBackend for OsMountBackend {
@@ -75,7 +88,7 @@ impl MountBackend for OsMountBackend {
     ) -> io::Result<()> {
         use abi::mount_ctl::MountRequest;
         let uid = crate::mountctl::current_uid().map_err(io::Error::other)?;
-        if uid != 0 || source.is_some_and(|s| s.starts_with("src:")) {
+        if should_route_mount_via_mountd(uid, source, fstype, flags) {
             let target = crate::mountctl::absolute(target);
             let options = data.map(str::to_owned);
             let request = if flags & mount_flags::MS_REMOUNT != 0 {
@@ -1031,5 +1044,79 @@ tmpfs /mnt/still-runs  tmpfs rw 0 0
             backend.mounts.pop().unwrap().flags,
             mount_flags::MS_REMOUNT | mount_flags::MS_NODEV | mount_flags::MS_RELATIME
         );
+    }
+
+    #[test]
+    fn root_hostfs_and_helperfs_mounts_route_via_mountd_unless_topology_or_remount() {
+        let mut backend = MockMountBackend::default();
+        let (_, errs, code) =
+            run_mount_with(&s(&["-t", "hostfs", "/mnt/local/project"]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        let rec = backend.mounts.pop().unwrap();
+        assert_eq!(rec.source, None);
+        assert_eq!(rec.target, "/mnt/local/project");
+        assert_eq!(rec.fstype.as_deref(), Some("hostfs"));
+        assert_eq!(rec.flags, 0);
+        assert!(should_route_mount_via_mountd(
+            0,
+            rec.source.as_deref(),
+            rec.fstype.as_deref(),
+            rec.flags,
+        ));
+
+        // `hostfs` and `helperfs` attachments route through `mountd` even for uid 0 so ungranted
+        // CLI attempts receive `mountd`'s `"Choose a folder in Mounts..."` / `EACCES` error.
+        assert!(should_route_mount_via_mountd(0, None, Some("hostfs"), 0));
+        assert!(should_route_mount_via_mountd(
+            0,
+            Some("dir"),
+            Some("helperfs"),
+            mount_flags::MS_RDONLY,
+        ));
+        // Topology/remount flags keep direct root kernel dispatch unless a `src:` handle is used.
+        assert!(!should_route_mount_via_mountd(
+            0,
+            None,
+            Some("hostfs"),
+            mount_flags::MS_REMOUNT,
+        ));
+        assert!(!should_route_mount_via_mountd(
+            0,
+            Some("/src"),
+            Some("hostfs"),
+            mount_flags::MS_BIND,
+        ));
+        assert!(!should_route_mount_via_mountd(
+            0,
+            Some("/src"),
+            Some("helperfs"),
+            mount_flags::MS_MOVE,
+        ));
+        // Non-grant root filesystems still go directly to `os_posix::mount`; `src:` and non-root
+        // always route through `mountd`.
+        assert!(!should_route_mount_via_mountd(
+            0,
+            Some("scratch"),
+            Some("tmpfs"),
+            0,
+        ));
+        assert!(should_route_mount_via_mountd(
+            0,
+            Some("src:saved-1"),
+            Some("opfs"),
+            0,
+        ));
+        assert!(should_route_mount_via_mountd(
+            60001,
+            None,
+            Some("hostfs"),
+            mount_flags::MS_REMOUNT,
+        ));
+        assert!(should_route_mount_via_mountd(
+            60001,
+            Some("scratch"),
+            Some("tmpfs"),
+            0,
+        ));
     }
 }

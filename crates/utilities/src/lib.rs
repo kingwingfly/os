@@ -7,16 +7,19 @@
 
 use abi::Errno;
 use serde_json::Value;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read as _, Write};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 pub mod desktop_actions;
+pub mod homectl;
 pub mod login;
 pub mod newgrp;
 pub mod passwd;
 pub mod service;
 pub mod su;
 pub mod sudo;
+pub mod sysext;
 
 const IOCTL_TCGETS: u32 = 0x5401;
 const IOCTL_TCSETS: u32 = 0x5402;
@@ -283,42 +286,186 @@ pub(crate) struct LocalGroupRecord {
     pub members: Vec<String>,
 }
 
+/// Maximum byte size read from a static or dynamic userdb table (`1 MiB`).
+const MAX_USERDB_FILE_BYTES: u64 = 1024 * 1024;
+
+fn read_text_capped(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size ({max_bytes} bytes)", path.display()),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
+fn read_optional_dynamic_userdb(path: &Path) -> io::Result<String> {
+    match read_text_capped(path, MAX_USERDB_FILE_BYTES) {
+        Ok(text) => Ok(text),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(
+                    os_posix::errno_of(&err),
+                    Some(Errno::ENOENT | Errno::ENOTDIR)
+                ) =>
+        {
+            Ok(String::new())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Read and deterministically merge a static `passwd` file with an optional dynamic
+/// `systemd-homed` projection (safely ignoring `ENOENT` on the dynamic file and stripping all
+/// password fields to `"x"` via [`os_core::userdb::merge_passwd`]).
+pub fn read_merged_passwd_from(static_path: &Path, dynamic_path: &Path) -> io::Result<String> {
+    let static_etc = read_text_capped(static_path, MAX_USERDB_FILE_BYTES)?;
+    let dynamic_userdb = read_optional_dynamic_userdb(dynamic_path)?;
+    Ok(os_core::userdb::merge_passwd(&static_etc, &dynamic_userdb))
+}
+
+/// Merge static `group` text with optional dynamic `systemd-homed` `group` text, unioning static
+/// supplementary group memberships (e.g. `wheel`) for active `homed` users present in
+/// `dynamic_passwd` (`60001..=60513`) when `(name, gid)` matches an existing non-reserved static
+/// group.
+pub fn merge_group_with_supplementary(
+    static_group: &str,
+    dynamic_group: &str,
+    static_passwd: &str,
+    dynamic_passwd: &str,
+) -> String {
+    let base_merged = os_core::userdb::merge_group(static_group, dynamic_group);
+    if dynamic_group.is_empty() || dynamic_passwd.is_empty() {
+        return base_merged;
+    }
+
+    let static_users: std::collections::BTreeSet<String> =
+        os_core::userdb::parse_passwd(static_passwd)
+            .into_iter()
+            .map(|u| u.name)
+            .collect();
+    let active_homed_users: std::collections::BTreeSet<String> =
+        os_core::userdb::merge_passwd(static_passwd, dynamic_passwd)
+            .lines()
+            .filter_map(os_core::userdb::parse_passwd_line)
+            .filter(|u| abi::homed::valid_homed_uid(u.uid) && !static_users.contains(&u.name))
+            .map(|u| u.name)
+            .collect();
+    if active_homed_users.is_empty() {
+        return base_merged;
+    }
+
+    let static_groups: std::collections::BTreeSet<(String, u32)> =
+        os_core::userdb::parse_group(static_group)
+            .into_iter()
+            .filter(|g| abi::homed::valid_homed_group_name(&g.name))
+            .map(|g| (g.name, g.gid))
+            .collect();
+
+    let mut entries: Vec<os_core::userdb::GroupEntry> = os_core::userdb::parse_group(&base_merged);
+    for dyn_row in os_core::userdb::parse_group(dynamic_group) {
+        if !abi::homed::valid_homed_group_name(&dyn_row.name)
+            || !static_groups.contains(&(dyn_row.name.clone(), dyn_row.gid))
+        {
+            continue;
+        }
+        if let Some(target) = entries
+            .iter_mut()
+            .find(|g| g.name == dyn_row.name && g.gid == dyn_row.gid)
+        {
+            for member in dyn_row.members {
+                if active_homed_users.contains(&member) && !target.members.contains(&member) {
+                    target.members.push(member);
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for g in entries {
+        out.push_str(&format!(
+            "{}:x:{}:{}\n",
+            g.name,
+            g.gid,
+            g.members.join(",")
+        ));
+    }
+    out
+}
+
+/// Read and deterministically merge a static `group` file with an optional dynamic
+/// `systemd-homed` projection (safely ignoring `ENOENT` on the dynamic file and stripping all
+/// password fields to `"x"` via [`os_core::userdb::merge_group`]).
+pub fn read_merged_group_from(static_path: &Path, dynamic_path: &Path) -> io::Result<String> {
+    let static_etc = read_text_capped(static_path, MAX_USERDB_FILE_BYTES)?;
+    let dynamic_userdb = read_optional_dynamic_userdb(dynamic_path)?;
+    Ok(os_core::userdb::merge_group(&static_etc, &dynamic_userdb))
+}
+
+/// Read and merge `/etc/group` + `/run/systemd/userdb/group` while preserving static supplementary
+/// group memberships (`wheel`, etc.) for active dynamic `homed` users from `passwd`.
+pub fn read_merged_group_with_passwd_from(
+    static_group_path: &Path,
+    dynamic_group_path: &Path,
+    static_passwd_path: &Path,
+    dynamic_passwd_path: &Path,
+) -> io::Result<String> {
+    let static_group = read_text_capped(static_group_path, MAX_USERDB_FILE_BYTES)?;
+    let dynamic_group = read_optional_dynamic_userdb(dynamic_group_path)?;
+    let static_passwd = read_optional_dynamic_userdb(static_passwd_path)?;
+    let dynamic_passwd = read_optional_dynamic_userdb(dynamic_passwd_path)?;
+    Ok(merge_group_with_supplementary(
+        &static_group,
+        &dynamic_group,
+        &static_passwd,
+        &dynamic_passwd,
+    ))
+}
+
+/// Read merged `/etc/passwd` + optional `/run/systemd/userdb/passwd` (zero writes to RO `/etc`).
+pub fn read_merged_passwd() -> io::Result<String> {
+    read_merged_passwd_from(
+        Path::new("/etc/passwd"),
+        Path::new(abi::homed::HOMED_USERDB_PASSWD),
+    )
+}
+
+/// Read merged `/etc/group` + optional `/run/systemd/userdb/group` (zero writes to RO `/etc`),
+/// preserving static supplementary group memberships (`wheel`, etc.) for active `homed` users.
+pub fn read_merged_group() -> io::Result<String> {
+    read_merged_group_with_passwd_from(
+        Path::new("/etc/group"),
+        Path::new(abi::homed::HOMED_USERDB_GROUP),
+        Path::new("/etc/passwd"),
+        Path::new(abi::homed::HOMED_USERDB_PASSWD),
+    )
+}
+
 pub(crate) fn parse_passwd_line(line: &str) -> Option<LocalPasswdRecord> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let fields: Vec<&str> = trimmed.split(':').collect();
-    if fields.len() != 7 || fields[0].is_empty() {
-        return None;
-    }
+    let entry = os_core::userdb::parse_passwd_line(line)?;
     Some(LocalPasswdRecord {
-        name: fields[0].to_owned(),
-        uid: fields[2].parse().ok()?,
-        gid: fields[3].parse().ok()?,
-        home: fields[5].to_owned(),
-        shell: fields[6].to_owned(),
+        name: entry.name,
+        uid: entry.uid,
+        gid: entry.gid,
+        home: entry.home,
+        shell: entry.shell,
     })
 }
 
 pub(crate) fn parse_group_line(line: &str) -> Option<LocalGroupRecord> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let fields: Vec<&str> = trimmed.split(':').collect();
-    if fields.len() != 4 || fields[0].is_empty() {
-        return None;
-    }
-    let members = fields[3]
-        .split(',')
-        .filter(|m| !m.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let entry = os_core::userdb::parse_group_line(line)?;
     Some(LocalGroupRecord {
-        name: fields[0].to_owned(),
-        gid: fields[2].parse().ok()?,
-        members,
+        name: entry.name,
+        gid: entry.gid,
+        members: entry.members,
     })
 }
 
@@ -521,5 +668,79 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("echo"));
         assert!(stderr2.is_empty());
+    }
+
+    #[test]
+    fn merged_userdb_readers_ignore_missing_dynamic_and_merge_valid_entries() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let tag: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("os-util-userdb-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let static_pw = dir.join("etc-passwd");
+        let dyn_pw = dir.join("run-passwd");
+        let static_gr = dir.join("etc-group");
+        let dyn_gr = dir.join("run-group");
+
+        std::fs::write(&static_pw, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        std::fs::write(&static_gr, "root:x:0:\nwheel:x:10:\n").unwrap();
+
+        // Missing dynamic files are ignored safely.
+        assert_eq!(
+            read_merged_passwd_from(&static_pw, &dyn_pw).unwrap(),
+            "root:x:0:0:root:/root:/bin/sh\n"
+        );
+        assert_eq!(
+            read_merged_group_from(&static_gr, &dyn_gr).unwrap(),
+            "root:x:0:\nwheel:x:10:\n"
+        );
+
+        // Present dynamic files merge valid 60001..=60513 entries, stripping password hashes
+        // and rejecting collisions / reserved names / out-of-range IDs.
+        std::fs::write(
+            &dyn_pw,
+            "alice:$argon2id$SECRET:60001:60001:Alice:/home/alice:/bin/sh\n\
+             admin:x:60002:60002:Admin:/home/admin:/bin/sh\n\
+             legacy:x:1000:1000:Legacy:/home/legacy:/bin/sh\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &dyn_gr,
+            "alice:$argon2id$SECRET:60001:alice\n\
+             wheel:x:10:alice\n",
+        )
+        .unwrap();
+        let merged_pw = read_merged_passwd_from(&static_pw, &dyn_pw).unwrap();
+        assert!(!merged_pw.contains("SECRET"));
+        assert!(merged_pw.contains("alice:x:60001:60001:Alice:/home/alice:/bin/sh\n"));
+        assert!(!merged_pw.contains("admin:"));
+        assert!(!merged_pw.contains("legacy:"));
+
+        let merged_gr = read_merged_group_from(&static_gr, &dyn_gr).unwrap();
+        assert!(!merged_gr.contains("SECRET"));
+        assert!(merged_gr.contains("alice:x:60001:alice\n"));
+        assert_eq!(merged_gr.matches("wheel:").count(), 1);
+
+        // R2-M30: `read_merged_group_with_passwd_from` preserves static supplementary groups
+        // (`wheel`) for active homed users while blocking reserved groups (`root`), GID spoofs,
+        // and non-homed usernames.
+        std::fs::write(
+            &dyn_gr,
+            "alice:$argon2id$SECRET:60001:alice\n\
+             wheel:x:10:alice,ghost\n\
+             root:x:0:alice\n\
+             wheel:x:99:alice\n",
+        )
+        .unwrap();
+        let merged_supp =
+            read_merged_group_with_passwd_from(&static_gr, &dyn_gr, &static_pw, &dyn_pw).unwrap();
+        assert!(!merged_supp.contains("SECRET"));
+        assert!(merged_supp.contains("wheel:x:10:alice\n"), "merged={merged_supp}");
+        assert!(merged_supp.contains("root:x:0:\n"), "merged={merged_supp}");
+        assert!(merged_supp.contains("alice:x:60001:alice\n"));
+        assert!(!merged_supp.contains("ghost"));
+        assert_eq!(merged_supp.matches("wheel:").count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

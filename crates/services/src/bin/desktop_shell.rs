@@ -115,7 +115,7 @@ fn run() -> Result<(), Errno> {
     let home = std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "/home/user".into());
+        .unwrap_or_else(|| "/root".into());
     let layout_path = PathBuf::from(home).join(LAYOUT_REL_PATH);
     let outcome = load_layout_file(&layout_path);
     let mut core = DesktopShellCore::new(outcome);

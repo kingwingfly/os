@@ -2857,16 +2857,10 @@ fn bootstrap_sysroot_stage1(
 }
 
 fn resolve_user_home(uid: u32) -> String {
-    if let Ok(text) = std::fs::read_to_string("/etc/passwd") {
-        for line in text.lines() {
-            let fields: Vec<&str> = line.trim().split(':').collect();
-            if fields.len() == 7
-                && fields[2].parse::<u32>().ok() == Some(uid)
-                && !fields[5].is_empty()
-            {
-                return fields[5].to_owned();
-            }
-        }
+    if let Some((_name, home)) = os_services::userdb::lookup_passwd_by_uid(uid)
+        && !home.is_empty()
+    {
+        return home;
     }
     if let Ok(h) = std::env::var("HOME")
         && !h.is_empty()
@@ -2877,7 +2871,7 @@ fn resolve_user_home(uid: u32) -> String {
     if uid == 0 {
         "/root".into()
     } else {
-        "/home/user".into()
+        "/".into()
     }
 }
 

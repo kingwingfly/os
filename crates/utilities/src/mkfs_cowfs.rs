@@ -11,10 +11,10 @@
 
 use abi::Errno;
 use abi::contract::cowfs_ioctl;
-use abi::volume::{CowfsInfoResp, CowfsMkfsReq};
+use abi::volume::{CowfsInfoResp, CowfsMkfsReq, VolumeRole};
 use std::io;
 
-const USAGE: &str = "Usage: mkfs.cowfs [-f|--force] [-L|--label LABEL] [--json] TARGET\n\n\
+const USAGE: &str = "Usage: mkfs.cowfs [-f|--force] [-L|--label LABEL] [--role esp|root|usr|var|home] [--json] TARGET\n\n\
 Format a managed os-cowfs volume device (/dev/vdN, volume:<uuid> or remote:volume:<uuid>).\n\
 Requires root (uid 0). Refuses directories, files, symlinks, and non-block trees (ENOTBLK).\n";
 
@@ -46,7 +46,7 @@ struct OsMkfsBackend<'a> {
 }
 
 impl OsMkfsBackend<'_> {
-    fn open_device(&self, path: &str, allow_loop: bool) -> io::Result<u32> {
+    fn open_device(&self, path: &str, allow_non_vblk: bool) -> io::Result<u32> {
         let mut reply = (self.batch)(&[abi::Call::Open {
             path: path.to_string(),
             flags: abi::O_RDONLY | abi::O_NOFOLLOW,
@@ -73,10 +73,13 @@ impl OsMkfsBackend<'_> {
         let stat = serde_json::from_value::<abi::Stat>(val["stat"].clone());
         if !stat.is_ok_and(|st| {
             st.is_device()
-                && st
-                    .rdev
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("vblk:") || allow_loop && r.starts_with("loop:"))
+                && st.rdev.as_deref().is_some_and(|r| {
+                    r.starts_with("vblk:")
+                        || (allow_non_vblk
+                            && (r.starts_with("loop:")
+                                || r.strip_prefix("dm:")
+                                    .is_some_and(abi::boot::valid_mapper_name)))
+                })
         }) {
             self.close_fd(fd);
             return Err(errno_io(Errno::ENOTBLK, "not a managed volume device"));
@@ -175,7 +178,14 @@ struct ParsedArgs {
     force: bool,
     json: bool,
     label: Option<String>,
+    role: Option<VolumeRole>,
     target: Option<String>,
+}
+
+fn parse_role(raw: &str) -> Result<VolumeRole, String> {
+    VolumeRole::parse(raw).ok_or_else(|| {
+        format!("mkfs.cowfs: invalid --role '{raw}' (expected esp|root|usr|var|home)")
+    })
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
@@ -204,6 +214,15 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     return Err("mkfs.cowfs: invalid label (max 64 bytes, no NUL)".to_string());
                 }
                 parsed.label = Some(lbl.to_string());
+            }
+            "--role" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "mkfs.cowfs: --role requires an argument".to_string())?;
+                parsed.role = Some(parse_role(raw)?);
+            }
+            s if s.starts_with("--role=") => {
+                parsed.role = Some(parse_role(&s["--role=".len()..])?);
             }
             s if s.starts_with('-') => {
                 return Err(format!("mkfs.cowfs: unsupported option '{s}'"));
@@ -256,6 +275,7 @@ pub(crate) fn run_with(
         force: parsed.force,
         label: parsed.label,
         volume: None,
+        role: parsed.role,
     };
     let info = match backend.mkfs(&target, &req) {
         Ok(info) => info,
@@ -267,9 +287,13 @@ pub(crate) fn run_with(
         return (out, Vec::new(), 0);
     }
     let short_root = &info.root[..info.root.len().min(12)];
+    let role_suffix = parsed
+        .role
+        .map(|r| format!(", role {r}"))
+        .unwrap_or_default();
     let out = format!(
-        "mkfs.cowfs: formatted volume {} on {} (format v{}, incarnation {}, root {})\n",
-        info.volume, target, info.format_version, info.incarnation, short_root
+        "mkfs.cowfs: formatted volume {} on {} (format v{}, incarnation {}, root {}{})\n",
+        info.volume, target, info.format_version, info.incarnation, short_root, role_suffix
     );
     (out, Vec::new(), 0)
 }
@@ -387,6 +411,7 @@ mod tests {
             force: true,
             label: None,
             volume: None,
+            role: None,
         };
         mkfs.mkfs("/dev/vd1", &request).unwrap();
         assert!(formatted.get());
@@ -461,5 +486,126 @@ mod tests {
 
         let (_, _, usage_code) = run_with(&s(&[]), &mut mock);
         assert_eq!(usage_code, 2);
+    }
+
+    #[test]
+    fn mkfs_parses_and_forwards_dps_volume_role() {
+        for (raw, expected) in [
+            ("esp", VolumeRole::Esp),
+            ("root", VolumeRole::Root),
+            ("usr", VolumeRole::Usr),
+            ("var", VolumeRole::Var),
+            ("home", VolumeRole::Home),
+        ] {
+            let mut mock = MockMkfs::ok(0);
+            let (out, errs, code) = run_with(&s(&["--role", raw, "/dev/vd1"]), &mut mock);
+            assert_eq!(code, 0, "role={raw} errs={errs:?}");
+            assert_eq!(mock.seen[0].1.role, Some(expected));
+            assert!(out.contains(&format!("role {raw}")), "out={out}");
+
+            let mut mock_eq = MockMkfs::ok(0);
+            let eq_flag = format!("--role={raw}");
+            let (_, errs_eq, code_eq) = run_with(&s(&[&eq_flag, "--json", "/dev/vd1"]), &mut mock_eq);
+            assert_eq!(code_eq, 0, "role={raw} errs={errs_eq:?}");
+            assert_eq!(mock_eq.seen[0].1.role, Some(expected));
+        }
+
+        for bad in [&["--role"][..], &["--role", "swap", "/dev/vd1"], &["--role=ROOT", "/dev/vd1"], &["--role=", "/dev/vd1"]] {
+            let mut mock = MockMkfs::ok(0);
+            let (_, errs, code) = run_with(&s(bad), &mut mock);
+            assert_eq!(code, 2, "expected usage error for {bad:?}");
+            assert!(!errs.is_empty());
+            assert!(mock.seen.is_empty());
+        }
+    }
+
+    #[test]
+    fn mkfs_admits_dm_mapper_devices_and_rejects_dm_control() {
+        let ioctl_seen = std::cell::Cell::new(false);
+        let closed = std::cell::Cell::new(false);
+        let dm_batch = |calls: &[abi::Call]| {
+            let response = match calls {
+                [abi::Call::Open { path, flags, .. }] => {
+                    assert_eq!(path, "/dev/mapper/p4var");
+                    assert_ne!(flags & abi::O_NOFOLLOW, 0);
+                    let stat = abi::Stat {
+                        mode: abi::S_IFCHR | 0o600,
+                        rdev: Some("dm:p4var".into()),
+                        ..Default::default()
+                    };
+                    serde_json::json!({ "fd": 41, "stat": stat })
+                }
+                [
+                    abi::Call::Ioctl {
+                        fd: abi::FdRef::Fd(41),
+                        request,
+                        arg,
+                    },
+                ] => {
+                    assert_eq!(*request, cowfs_ioctl::COWFS_IOC_MKFS);
+                    assert_eq!(arg["role"], "var");
+                    ioctl_seen.set(true);
+                    serde_json::to_value(MockMkfs::ok(0).result.unwrap()).unwrap()
+                }
+                [
+                    abi::Call::Close {
+                        fd: abi::FdRef::Fd(41),
+                    },
+                ] => {
+                    closed.set(true);
+                    serde_json::Value::Null
+                }
+                _ => panic!("unexpected dm mkfs syscall: {calls:?}"),
+            };
+            Ok(abi::Results {
+                results: vec![abi::Return::Ok(response)],
+            })
+        };
+        let mut mkfs = OsMkfsBackend { batch: &dm_batch };
+        let req = CowfsMkfsReq {
+            force: false,
+            label: None,
+            volume: None,
+            role: Some(VolumeRole::Var),
+        };
+        mkfs.mkfs("/dev/mapper/p4var", &req).unwrap();
+        assert!(ioctl_seen.get());
+        assert!(closed.get());
+
+        for (path, bad_rdev) in [
+            ("/dev/mapper/control", "dm:control"),
+            ("/dev/mapper/empty", "dm:"),
+        ] {
+            let closed_bad = std::cell::Cell::new(false);
+            let bad_batch = |calls: &[abi::Call]| {
+                let response = match calls {
+                    [abi::Call::Open { .. }] => {
+                        let stat = abi::Stat {
+                            mode: abi::S_IFCHR | 0o600,
+                            rdev: Some(bad_rdev.into()),
+                            ..Default::default()
+                        };
+                        serde_json::json!({ "fd": 42, "stat": stat })
+                    }
+                    [
+                        abi::Call::Close {
+                            fd: abi::FdRef::Fd(42),
+                        },
+                    ] => {
+                        closed_bad.set(true);
+                        serde_json::Value::Null
+                    }
+                    _ => panic!("unexpected syscall for rejected {bad_rdev}: {calls:?}"),
+                };
+                Ok(abi::Results {
+                    results: vec![abi::Return::Ok(response)],
+                })
+            };
+            let err = OsMkfsBackend { batch: &bad_batch }
+                .mkfs(path, &CowfsMkfsReq::default())
+                .unwrap_err();
+            assert_eq!(os_posix::errno_of(&err), Some(Errno::ENOTBLK));
+            assert!(closed_bad.get(), "must close fd for rejected {bad_rdev}");
+        }
     }
 }

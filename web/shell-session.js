@@ -50,12 +50,12 @@ async function boot() {
     identity: async () => {
       const status = await bootStatus();
       const who = status?.account ?? {
-        uid: 1000,
-        gid: 1000,
-        groups: [1000, 27],
-        user: 'user',
-        group: 'user',
-        home: '/home/user',
+        uid: 0,
+        gid: 0,
+        groups: [0, 10],
+        user: 'root',
+        group: 'root',
+        home: '/root',
         shell: '/usr/bin/dash',
         signed_in: true,
       };

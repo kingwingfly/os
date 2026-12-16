@@ -2896,7 +2896,6 @@ fn arm_remote_dirty_timer(
         {
             let mut st = timer_c.borrow_mut();
             st.handle = None;
-            st.closure = None;
             if st.canceled {
                 return;
             }
@@ -2904,6 +2903,11 @@ fn arm_remote_dirty_timer(
         let ctrl_c = Rc::clone(&ctrl_c);
         let timer_c = Rc::clone(&timer_c);
         wasm_bindgen_futures::spawn_local(async move {
+            // Drop the fired closure after the JS trampoline has unwound.
+            let _old_closure = timer_c.borrow_mut().closure.take();
+            if timer_c.borrow().canceled || ctrl_c.fs.is_closed() {
+                return;
+            }
             match ctrl_c.commit_tx_group().await {
                 Ok(_) => {
                     timer_c.borrow_mut().consecutive_errors = 0;

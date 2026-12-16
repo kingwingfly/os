@@ -11,9 +11,9 @@ import { stats, prewarmAssets, setLoaderActivityListener } from './loader.js';
 export { prewarmAssets, setLoaderActivityListener };
 import { validateExpectedSession, checkExpectedSession } from './launch-context.js';
 import { sharingAllowed } from './sharing-policy.js';
-import { currentWorkspace, mountRequest, endWorkspace as closeWorkspace } from './workspaces.js';
+import { currentWorkspace, mountRequest, endWorkspace as closeWorkspace, setLoginRefreshWaiter } from './workspaces.js';
 import { mountServiceRequest, syncMountSession, ensureMountHost, resetMountHost, endMountSession } from './mount-services.js';
-export { currentWorkspace, ensureMountHost, resetMountHost, syncMountSession };
+export { currentWorkspace, ensureMountHost, resetMountHost, syncMountSession, setLoginRefreshWaiter };
 export async function endWorkspace(id) { endMountSession(id); await closeWorkspace(id); }
 
 const runs = new Map();

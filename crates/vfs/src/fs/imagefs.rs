@@ -28,6 +28,11 @@ const CHUNK_SIZE_MAX: u32 = 1024 * 1024;
 const MANIFEST_MAX: usize = 4 * 1024 * 1024;
 const ENTRIES_MAX: usize = 16_384;
 const EMPTY_SHA384: &str = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
+/// Unified immutable OS identity file seeded into unsigned dev-mode `/usr/lib/os-release`
+/// (byte-identical to `xtask/src/package.rs` `OS_RELEASE_BYTES` and `RootTemplate`) so mounting
+/// dev-mode `/usr` never shadows `/usr/lib/os-release`.
+const DEV_OS_RELEASE_BYTES: &[u8] =
+    b"NAME=\"OS\"\nID=\"os\"\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n";
 
 /// Per-file chunk verification manifest carried by Release v3 [`ImageFs`] nodes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +272,7 @@ struct ImageNode {
     nlink: u32,
     size: u64,
     blob_id: Option<String>,
+    inline_bytes: Option<&'static [u8]>,
     chunk_manifest: Option<ChunkManifest>,
     parent: u64,
     name: String,
@@ -619,6 +625,7 @@ impl<B: BlobStore> ImageFs<B> {
                     nlink,
                     size,
                     blob_id,
+                    inline_bytes: None,
                     chunk_manifest,
                     parent: parent_ino,
                     name,
@@ -814,6 +821,18 @@ impl<B: BlobStore> ImageFs<B> {
                 gid: 0,
                 mode: 0o755,
                 node: ImageNodeKind::Directory,
+            },
+            ImageEntry {
+                path: "/usr/lib/os-release".into(),
+                uid: 0,
+                gid: 0,
+                mode: 0o444,
+                node: ImageNodeKind::File {
+                    blob_id: "/usr/lib/os-release".into(),
+                    size: DEV_OS_RELEASE_BYTES.len() as u64,
+                    chunk_size: None,
+                    chunks: Vec::new(),
+                },
             },
             ImageEntry {
                 path: "/usr/lib64".into(),
@@ -1016,10 +1035,16 @@ impl<B: BlobStore> ImageFs<B> {
             }
         }
 
-        Self::build_tree(
+        let mut fs = Self::build_tree(
             fs_id, true, mounted_at, entries, blobs, true, false, true,
         )
-        .expect("built-in system image tree is valid")
+        .expect("built-in system image tree is valid");
+        if let Some(&ino) = fs.path_index.get("/usr/lib/os-release")
+            && let Some(node) = fs.nodes.get_mut(&ino)
+        {
+            node.inline_bytes = Some(DEV_OS_RELEASE_BYTES);
+        }
+        fs
     }
 
     pub fn handle_at(&self, path: &str) -> Option<Handle> {
@@ -1692,6 +1717,15 @@ impl<B: BlobStore> Filesystem for ImageFs<B> {
             if node.meta.directory {
                 return Err(Errno::EISDIR);
             }
+            if let Some(inline) = node.inline_bytes {
+                if offset >= inline.len() as u64 || buf.is_empty() {
+                    return Ok(0);
+                }
+                let start = offset as usize;
+                let len = (inline.len() - start).min(buf.len());
+                buf[..len].copy_from_slice(&inline[start..start + len]);
+                return Ok(len);
+            }
             let Some(blob_id) = node.blob_id.as_deref() else {
                 return Err(Errno::EINVAL);
             };
@@ -2258,5 +2292,61 @@ mod tests {
             now_or_never(fs.read_at(&open, &mut buf, 0)).unwrap(),
             Err(Errno::EIO)
         );
+    }
+
+    #[test]
+    fn from_build_assets_seeds_immutable_usr_lib_os_release() {
+        let fs = ImageFs::from_build_assets(
+            FsId("image:dev-usr".into()),
+            BuildAssetSizes::default(),
+            Timespec::default(),
+            MemoryBlobStore::new(),
+        );
+        let cred = Cred::root();
+        let usr = now_or_never(fs.lookup(&cred, &fs.root(), "usr"))
+            .unwrap()
+            .unwrap();
+        let lib = now_or_never(fs.lookup(&cred, &usr.handle, "lib"))
+            .unwrap()
+            .unwrap();
+        let os_rel = now_or_never(fs.lookup(&cred, &lib.handle, "os-release"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(os_rel.metadata.file_type, FileType::File);
+        assert_eq!(os_rel.metadata.uid, 0);
+        assert_eq!(os_rel.metadata.gid, 0);
+        assert_eq!(os_rel.metadata.mode & 0o7777, 0o444);
+        assert_eq!(os_rel.metadata.size, DEV_OS_RELEASE_BYTES.len() as u64);
+
+        // Read-only: write open fails EROFS, read succeeds directly without external blobs.
+        let mut rw = OpenOptions::new();
+        rw.write(true);
+        assert_eq!(
+            now_or_never(fs.open(&cred, &os_rel.handle, &rw)).unwrap(),
+            Err(Errno::EROFS)
+        );
+        let mut ro = OpenOptions::new();
+        ro.read(true);
+        let open = now_or_never(fs.open(&cred, &os_rel.handle, &ro))
+            .unwrap()
+            .unwrap();
+        let mut buf = vec![0u8; 256];
+        let n = now_or_never(fs.read_at(&open, &mut buf, 0))
+            .unwrap()
+            .unwrap();
+        buf.truncate(n);
+        assert_eq!(buf, DEV_OS_RELEASE_BYTES);
+        let text = std::str::from_utf8(&buf).unwrap();
+        let fields = abi::ext_ctl::parse_os_release_fields(text).unwrap();
+        assert_eq!(fields.get("ID").map(String::as_str), Some("os"));
+        assert_eq!(fields.get("NAME").map(String::as_str), Some("OS"));
+        assert_eq!(fields.get("VERSION_ID").map(String::as_str), Some("3"));
+        assert_eq!(
+            fields.get("PRETTY_NAME").map(String::as_str),
+            Some("OS Release v3")
+        );
+        let parsed = abi::ext_ctl::OsRelease::parse_bytes(&buf).unwrap();
+        assert_eq!(parsed.id, "os");
+        assert_eq!(parsed.version_id.as_deref(), Some("3"));
     }
 }

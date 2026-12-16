@@ -184,13 +184,28 @@ fn page_mkdirp(page: &Page<'_>, path: &str, mode: u32, sudo: bool) -> Result<()>
     if parts.is_empty() {
         return Ok(());
     }
-    let calls: Vec<Value> = (0..parts.len())
-        .map(|i| {
-            let p = format!("/{}", parts[..=i].join("/"));
-            json!({ "mkdir": { "path": p, "mode": mode } })
-        })
+    let prefixes: Vec<String> = (0..parts.len())
+        .map(|i| format!("/{}", parts[..=i].join("/")))
         .collect();
-    let results = page_sys(page, Value::Array(calls), sudo)?;
+    let stat_calls: Vec<Value> = prefixes
+        .iter()
+        .map(|p| json!({ "stat": { "path": p } }))
+        .collect();
+    let stat_results = page_sys(page, Value::Array(stat_calls), sudo)?;
+    let mkdir_calls: Vec<Value> = prefixes
+        .iter()
+        .zip(stat_results.iter())
+        .filter(|(_, st)| {
+            !st.get("ok")
+                .and_then(|ok| ok["mode"].as_u64())
+                .is_some_and(|m| (m & 0o170000) == 0o040000)
+        })
+        .map(|(p, _)| json!({ "mkdir": { "path": p, "mode": mode } }))
+        .collect();
+    if mkdir_calls.is_empty() {
+        return Ok(());
+    }
+    let results = page_sys(page, Value::Array(mkdir_calls), sudo)?;
     for res in results {
         if let Some(err) = res.get("err")
             && err["errno"] != "EEXIST"
@@ -2392,8 +2407,32 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
     let denied_pub = exec_cmd(page, &["/usr/bin/netctl", "connect", "example.com", "80"], ExecOpts::default())?;
     ensure(denied_pub.status != 0, "netctl connect without scope must fail")?;
 
-    // 3. OV-08a: unpriv tunctl EACCES, root tunctl without overlay scope fails closed, zero /api/overlay/* calls.
-    let unpriv_tun = exec_cmd(page, &["/usr/bin/tunctl", "info"], ExecOpts::default())?;
+    // 3. OV-08a: unpriv homed user `tunctl info` EACCES on 0600 root:root `/dev/net/tun`,
+    //    root `tunctl` without overlay scope fails closed, zero `/api/overlay/*` calls.
+    let tun_user = format!("tunu{}", &unique_suffix()[..4]);
+    let _ = crate::e2e::common::provision_homed_user(
+        page,
+        "/var/tmp/e2e-svc-homed.key",
+        &tun_user,
+        "tun-unpriv-pass-1",
+        Some(60008),
+        &[],
+    )?;
+    let unpriv_tun = exec_cmd(
+        page,
+        &[
+            "/usr/bin/su",
+            "-s",
+            "/bin/sh",
+            &tun_user,
+            "-c",
+            "/usr/bin/tunctl info",
+        ],
+        ExecOpts {
+            sudo: true,
+            ..ExecOpts::default()
+        },
+    )?;
     ensure(
         unpriv_tun.status != 0
             && (unpriv_tun.stderr.contains("EACCES")
@@ -2632,9 +2671,30 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let image_ref = format!("oci:tasks/kb08@{}", sha256_digest(&man_bytes));
 
-        // Provision /etc/kubelet/{config.json,bootstrap-token} as local root, enable & start kubelet.
-        switch_local_user(page, "root", "", true)?;
-        page_mkdirp(page, "/etc/kubelet", 0o700, false)?;
+        // Verify strict RO `/etc` refuses direct writes, then provision `/etc/kubelet/{config.json,bootstrap-token}`
+        // via a dual-signed `confext` DDI merged live (`systemd-confext refresh`) so `@var` stays
+        // persistent and `/var/lib/os/services/.enabled.json` survives reload cleanly.
+        let ro_etc = exec_cmd(
+            page,
+            &["/usr/bin/mkdir", "/etc/kubelet"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        )?;
+        ensure(
+            ro_etc.status != 0,
+            format!("expected EROFS creating /etc/kubelet on strict RO /etc, got {ro_etc:?}"),
+        )?;
+
+        let kubelet_pub_key = crate::e2e::common::enroll_local_publisher_pin_and_reboot(
+            page,
+            url,
+            "/var/tmp/kubelet-cfg-pub.key",
+            "e2e-kubelet-cfg-key",
+            "org:personal-0",
+        )?;
+        page_mkdirp(page, "/var/tmp/kubelet-confext-src/etc/kubelet", 0o700, false)?;
         let cfg_json = json!({
             "control_plane_url": origin,
             "cluster": "default",
@@ -2642,14 +2702,39 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             "lease_ttl_secs": 15,
         })
         .to_string();
-        page_put(page, "/etc/kubelet/config.json", cfg_json.as_bytes(), 0o600, true, false)?;
         page_put(
             page,
-            "/etc/kubelet/bootstrap-token",
+            "/var/tmp/kubelet-confext-src/etc/kubelet/config.json",
+            cfg_json.as_bytes(),
+            0o600,
+            true,
+            false,
+        )?;
+        page_put(
+            page,
+            "/var/tmp/kubelet-confext-src/etc/kubelet/bootstrap-token",
             format!("{bt_token}\n").as_bytes(),
             0o600,
             true,
             false,
+        )?;
+        let _ = crate::e2e::common::build_signed_confext(
+            page,
+            "/var/tmp/kubelet-confext-src",
+            "kubelet-cfg",
+            "1.0.0",
+            &kubelet_pub_key,
+            None,
+            false,
+            None,
+        )?;
+        exec_cmd_ok(
+            page,
+            &["systemd-confext", "refresh", "--json"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
         )?;
 
         let en_out = run_service(page, &["enable", "kubelet"], false)?;
@@ -2788,8 +2873,24 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unexpected kubelet ResultRecord: {result_rec}"),
         )?;
 
-        // Reload tab -> kubelet.service stays enabled via /etc/services/.enabled.json.
-        page.reload()?;
+        // Non-volatile reload -> ephemeral `/etc/kubelet` vanishes while `kubelet.service` stays
+        // enabled via `/var/lib/os/services/.enabled.json` (never `/etc/services/.enabled.json`).
+        let var_enabled_pre = exec_cmd_ok(
+            page,
+            &["/usr/bin/cat", "/var/lib/os/services/.enabled.json"],
+            ExecOpts::default(),
+        )?;
+        ensure(
+            var_enabled_pre.stdout.contains("kubelet"),
+            format!("expected kubelet in /var/lib/os/services/.enabled.json: {}", var_enabled_pre.stdout),
+        )?;
+        ensure(
+            exec_cmd(page, &["/usr/bin/stat", "/etc/services/.enabled.json"], ExecOpts::default())?.status != 0,
+            "/etc/services/.enabled.json must not exist under Amutable RO /etc",
+        )?;
+
+        page.evaluate_async("window.os.closeCleanRoot()")?;
+        page.navigate(&format!("{url}/"))?;
         wait_for_desktop_ready(page)?;
         let reloaded = poll_until(READY, POLL, "kubelet status after reload", || {
             let s = run_service(page, &["status", "kubelet"], false)?;
@@ -2800,10 +2901,25 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("kubelet did not persist Enabled: yes across reload: {reloaded}"),
         )?;
 
-        // Clean up kubelet opt-in state.
-        switch_local_user(page, "root", "", true)?;
+        // Clean up kubelet opt-in state and signed confext image.
         let _ = run_service(page, &["stop", "kubelet"], false)?;
         let _ = run_service(page, &["disable", "kubelet"], false)?;
+        let _ = exec_cmd(
+            page,
+            &["systemd-confext", "unmerge", "--json"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        );
+        let _ = exec_cmd(
+            page,
+            &["importctl", "remove", "kubelet-cfg", "--class=confext", "--all", "--json"],
+            ExecOpts {
+                sudo: true,
+                ..ExecOpts::default()
+            },
+        );
         let final_st = run_service(page, &["status", "kubelet"], false)?;
         ensure(
             service_field(&final_st, "Enabled").is_some_and(|v| v.eq_ignore_ascii_case("no")),
@@ -3118,17 +3234,82 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             "Boolean(window.os?.loginSession) && window.os.loginSession().then(s => s?.connected === true)",
         )?;
         switch_local_user(page, "root", "", true)?;
+        // Phase 4 root-only bootstrap has no pre-baked `user:1000`; provision a real unprivileged
+        // `homed` user (`svcuser`, uid 60001) to exercise cross-UID account switching.
+        let svc_sudo = ExecOpts {
+            sudo: true,
+            ..ExecOpts::default()
+        };
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "keygen",
+                "--out",
+                "/var/tmp/svc-homed.key",
+                "--label",
+                "svc-lifecycle-e2e",
+                "--force",
+                "--json",
+            ],
+            svc_sudo.clone(),
+        )?;
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "enroll-signer",
+                "/var/tmp/svc-homed.key.pub.json",
+                "--json",
+            ],
+            svc_sudo.clone(),
+        )?;
+        let svc_pass = format!("svc-homed-{}", unique_suffix());
+        let svc_pw_opts = ExecOpts {
+            sudo: true,
+            stdin: &svc_pass,
+            ..ExecOpts::default()
+        };
+        exec_cmd_ok(
+            page,
+            &[
+                "homectl",
+                "create",
+                "svcuser",
+                "--storage=luks2",
+                "--uid",
+                "60001",
+                "--image-size-mib",
+                "8",
+                "--signer-key",
+                "/var/tmp/svc-homed.key",
+                "--password-stdin",
+                "--pbkdf-memory",
+                "47104",
+                "--pbkdf-force-iterations",
+                "1",
+                "--pbkdf-parallel",
+                "1",
+                "--json",
+            ],
+            svc_pw_opts.clone(),
+        )?;
+        exec_cmd_ok(
+            page,
+            &["homectl", "activate", "svcuser", "--password-stdin", "--json"],
+            svc_pw_opts,
+        )?;
         start_bg_tty_script(page, "older", "echo OLD-READY; sleep 120")?;
         page.wait_for(
             Duration::from_secs(20),
             POLL,
             "(window.older?.output || '').includes('OLD-READY')",
         )?;
-        switch_local_user(page, "user", "", true)?;
+        switch_local_user(page, "svcuser", &svc_pass, false)?;
         page.wait_for(
             Duration::from_secs(15),
             POLL,
-            "window.os.loginSession().then(s => s?.session?.uid !== 0)",
+            "window.os.loginSession().then(s => s?.session?.uid === 60001)",
         )?;
 
         let second = ctx.context.new_page()?;
@@ -3370,7 +3551,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
                             const cur = getReq.result ?? {
                                 version: 1,
                                 root: { cow_fs: { volume_uuid: null, writer_mode: 'fork_on_busy' } },
-                                default_user: 'user',
+                                default_user: 'root',
                                 generation: null,
                                 recovery: false,
                             };

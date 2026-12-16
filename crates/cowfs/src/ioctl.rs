@@ -601,6 +601,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 force,
                 label: None,
                 volume: None,
+                role: None,
             };
             self.cowfs_mkfs(&req).await
         })
@@ -633,20 +634,21 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         return Err(Errno::EEXIST);
                     }
                     let (new_head, initial_nodes) =
-                        CowFs::<H, P>::build_initial_volume_nodes_with_label(
+                        CowFs::<H, P>::build_initial_volume_nodes_with_role(
                             target_vol.clone(),
                             0,
                             0,
                             0o755,
                             now,
                             req.label.as_deref(),
+                            req.role.map(|r| r.as_str()),
                         )?;
                     self.head_store
                         .reformat_volume_with_lease(lease, &new_head, &initial_nodes)
                         .await?
                 }
                 Err(Errno::ENOENT) => {
-                    CowFs::format_volume_with_label(
+                    CowFs::format_volume_with_role(
                         &*self.head_store,
                         &*self.pack_store,
                         target_vol.clone(),
@@ -655,6 +657,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         0o755,
                         now,
                         req.label.as_deref(),
+                        req.role.map(|r| r.as_str()),
                     )
                     .await?
                 }

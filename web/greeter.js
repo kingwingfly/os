@@ -296,6 +296,16 @@ async function inspectControls() {
 window.osGreeter = {
   target: () => target,
   state: () => ({ session, boot }),
+  localAccounts: async () => kernelCall('gui_greeter_status').catch(() => ({
+    username: 'root',
+    uid: 0,
+    has_password: false,
+    accounts: [],
+  })),
+  switchLocalUser: async (username, password = '') => kernelCall('gui_greeter_switch_user', {
+    username: String(username ?? ''),
+    password: typeof password === 'string' ? password : '',
+  }),
   pqcCloudLogin: (username, password, opts = {}) => pqcCloudLogin(username, password, { origin: location.origin, ...opts }),
   pqcCloudRegister: (username, password, opts = {}) => pqcCloudRegister(username, password, { origin: location.origin, ...opts }),
   cloudRegister: (username, password, scope, opts = {}) => greeterCall('register', { username, password, ...opts }, scope),

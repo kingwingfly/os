@@ -1110,8 +1110,8 @@ test('ordinary page uploads verify mode 0200 files after sequential and out-of-o
 
 test('Local root page descriptors enforce permissions, remount EBUSY while open for write, and make zero pageSysPost calls', async t => {
   const MS_DIRSYNC = 128n;
-  const h = createHarness(t), { k } = h, sid = 'local-root-page', path = '/home/user/local-file';
-  await h.beginSession(sid, 1000);
+  const h = createHarness(t), { k } = h, sid = 'local-root-page', path = '/root/local-file';
+  await h.beginSession(sid, 0);
   const seen = [];
   const saved = globalThis.pageSysPost;
   globalThis.pageSysPost = async raw => {
@@ -1123,9 +1123,9 @@ test('Local root page descriptors enforce permissions, remount EBUSY while open 
   const remount = flags => sys({ mount: { target: '/', flags: Number(MS_REMOUNT | flags) } }, true);
   const dirsync = await remount(MS_DIRSYNC);
   assert.ok('ok' in dirsync, JSON.stringify(dirsync));
-  const made = await sys({ mkdir: { path: '/home/user/dropbox', mode: 0o700 } });
+  const made = await sys({ mkdir: { path: '/root/dropbox', mode: 0o700 } });
   assert.ok('ok' in made, JSON.stringify(made));
-  const child = await sys({ mkdir: { path: '/home/user/dropbox/child', mode: 0o700 } });
+  const child = await sys({ mkdir: { path: '/root/dropbox/child', mode: 0o700 } });
   assert.ok('ok' in child, JSON.stringify(child));
   const opened = await sys({ open: { path, flags: O_CREAT | O_RDWR, mode: 0o600 } });
   assert.ok(opened.ok, JSON.stringify(opened));

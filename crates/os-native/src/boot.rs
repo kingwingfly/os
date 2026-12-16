@@ -34,6 +34,7 @@ pub struct NativeBootConfig {
     pub writer_mode_override: Option<NativeWriterMode>,
     pub default_user: String,
     pub recovery: bool,
+    pub volatile: bool,
     pub boot_timeout: Duration,
     pub spawn_console_shell: bool,
     pub netd: NativeNetdConfig,
@@ -52,8 +53,9 @@ impl NativeBootConfig {
                 writer_mode: NativeWriterMode::ForkOnBusy,
             },
             writer_mode_override: None,
-            default_user: "user".to_string(),
+            default_user: "root".to_string(),
             recovery: false,
+            volatile: false,
             boot_timeout: Duration::from_secs(30),
             spawn_console_shell: true,
             netd: NativeNetdConfig::default(),
@@ -133,6 +135,7 @@ impl NativeOsHost {
             default_user: cfg.default_user.clone(),
             generation: None,
             recovery: cfg.recovery,
+            volatile: cfg.volatile,
         };
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -322,26 +325,16 @@ impl NativeOsHost {
         Ok(host)
     }
 
-    fn resolve_user_uid_gid(&self, username: &str) -> Result<(u32, u32), String> {
-        if username == "root" {
-            return Ok((0, 0));
-        }
-        if let Ok(uid) = username.parse::<u32>() {
-            return Ok((uid, uid));
-        }
-        // Look up `/etc/passwd` inside the booted OS.
-        let open = self
-            .kernel
-            .call_sync(|reply| KernelCmd::OpenAt {
-                pid: 1,
-                anchor: crate::kernel_rpc::KAnchor::Root,
-                path: "/etc/passwd".to_string(),
-                flags: abi::O_RDONLY,
-                mode: 0,
-                cloexec: true,
-                reply,
-            })
-            .map_err(|e| format!("open /etc/passwd: {e:?}"))?;
+    fn read_file_bytes_as_root(&self, path: &str) -> Result<Vec<u8>, Errno> {
+        let open = self.kernel.call_sync(|reply| KernelCmd::OpenAt {
+            pid: 1,
+            anchor: crate::kernel_rpc::KAnchor::Root,
+            path: path.to_string(),
+            flags: abi::O_RDONLY,
+            mode: 0,
+            cloexec: true,
+            reply,
+        })?;
         let data = self.kernel.call_sync(|reply| KernelCmd::ReadKfd {
             pid: 1,
             kfd: open.kfd,
@@ -354,9 +347,49 @@ impl NativeOsHost {
             kfd: open.kfd,
             reply,
         });
-        let bytes = data.map_err(|e| format!("read /etc/passwd: {e:?}"))?;
-        close.map_err(|e| format!("close /etc/passwd: {e:?}"))?;
-        parse_user(&bytes, username)
+        let bytes = data?;
+        close?;
+        Ok(bytes)
+    }
+
+    fn read_merged_passwd_text(&self) -> Result<String, String> {
+        let static_bytes = self
+            .read_file_bytes_as_root("/etc/passwd")
+            .map_err(|e| format!("read /etc/passwd: {e:?}"))?;
+        let static_text =
+            std::str::from_utf8(&static_bytes).map_err(|e| format!("invalid /etc/passwd: {e}"))?;
+        let dyn_text = match self.read_file_bytes_as_root(abi::homed::HOMED_USERDB_PASSWD) {
+            Ok(raw) => String::from_utf8(raw).unwrap_or_default(),
+            Err(Errno::ENOENT | Errno::ENOTDIR) => String::new(),
+            Err(e) => return Err(format!("read {}: {e:?}", abi::homed::HOMED_USERDB_PASSWD)),
+        };
+        Ok(os_core::userdb::merge_passwd(static_text, &dyn_text))
+    }
+
+    fn lookup_user_label_and_home(&self, uid: u32) -> (String, String) {
+        if let Ok(merged) = self.read_merged_passwd_text()
+            && let Some(entry) = os_core::userdb::parse_passwd(&merged)
+                .into_iter()
+                .find(|e| e.uid == uid)
+        {
+            return (entry.name, entry.home);
+        }
+        if uid == 0 {
+            ("root".to_string(), "/root".to_string())
+        } else {
+            (uid.to_string(), "/".to_string())
+        }
+    }
+
+    fn resolve_user_uid_gid(&self, username: &str) -> Result<(u32, u32), String> {
+        if username == "root" {
+            return Ok((0, 0));
+        }
+        if let Ok(uid) = username.parse::<u32>() {
+            return Ok((uid, uid));
+        }
+        let merged = self.read_merged_passwd_text()?;
+        parse_user(merged.as_bytes(), username)
     }
 
     /// Blocking inspection snapshot of the live OS instance.
@@ -384,12 +417,7 @@ impl NativeOsHost {
         uid: u32,
         argv_override: Option<Vec<String>>,
     ) -> Result<u32, Errno> {
-        let home = if uid == 0 {
-            "/root".to_string()
-        } else {
-            "/home/user".to_string()
-        };
-        let user_label = if uid == 0 { "root" } else { "user" };
+        let (user_label, home) = self.lookup_user_label_and_home(uid);
         let cwd = self
             .kernel
             .call_sync(|reply| KernelCmd::StatAt {
@@ -520,10 +548,11 @@ impl NativeOsHost {
             Arc::clone(&stderr_r.buf),
         ];
 
+        let (user_label, home) = self.lookup_user_label_and_home(uid);
         let mut env = vec![
             "PATH=/usr/local/bin:/usr/bin:/bin:/sbin".to_string(),
-            format!("HOME={}", if uid == 0 { "/root" } else { "/home/user" }),
-            format!("USER={}", if uid == 0 { "root" } else { "user" }),
+            format!("HOME={home}"),
+            format!("USER={user_label}"),
             "TERM=dumb".to_string(),
         ];
         env.extend(extra_env);
@@ -887,9 +916,14 @@ mod tests {
 
     #[test]
     fn unknown_console_user_fails_closed() {
-        let passwd = b"root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1001::/:/bin/sh\n";
-        assert_eq!(parse_user(passwd, "user").unwrap(), (1000, 1001));
+        let passwd = b"root:x:0:0:root:/root:/bin/sh\nalice:x:60001:60001:Alice:/home/alice:/bin/sh\n";
+        assert_eq!(parse_user(passwd, "root").unwrap(), (0, 0));
+        assert_eq!(parse_user(passwd, "alice").unwrap(), (60001, 60001));
         assert!(parse_user(passwd, "unknown").is_err());
+        assert_eq!(
+            NativeBootConfig::new(PathBuf::from("/b"), PathBuf::from("/s")).default_user,
+            "root"
+        );
     }
 
     #[test]

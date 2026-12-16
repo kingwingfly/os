@@ -131,6 +131,9 @@ const WRITING: &[&str] = &[
     "groupmod",
     "groupdel",
     "service",
+    "systemd-sysext",
+    "systemd-confext",
+    "homectl",
 ];
 
 /// The utility of coreutils named `name`.
@@ -206,6 +209,9 @@ pub const UTILITIES: &[&str] = &[
     "login",
     "newgrp",
     "service",
+    "systemd-sysext",
+    "systemd-confext",
+    "homectl",
     "open",
     "vim",
     "man",
