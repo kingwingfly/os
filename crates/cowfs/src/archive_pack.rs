@@ -16,10 +16,11 @@ use cowtree::pack::{
     PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer_bytes, verify_block_digest,
 };
 use cowtree::{
-    BLOCK_SIZE, BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest, ForkRequest,
-    GcLockGuard, GcRoot, HeadStore, INLINE_MAX_BYTES, InternalEntry, KIND_EXTENT_DATA, LeafEntry,
-    NODE_MAX_BYTES, Node, PACK_MAX_BYTES, PackBuilder, PackId, PackMeta, PackStore, PackTrailer,
-    ROOT_FEATURE_ACCOUNTING, ReceiveCommitRequest, RoPinGuard, RootObject, SnapshotRecord, TreeKey,
+    BLOCK_SIZE, BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest,
+    ENVELOPE_ROOT_NODE_LEVEL, ForkRequest, GcLockGuard, GcRoot, HeadStore, INLINE_MAX_BYTES,
+    InternalEntry, KIND_EXTENT_DATA, LeafEntry, NODE_MAX_BYTES, Node, PACK_FLAG_ENC_AES256GCM,
+    PACK_MAX_BYTES, PackBuilder, PackId, PackMeta, PackStore, PackTrailer, ROOT_FEATURE_ACCOUNTING,
+    ReceiveCommitRequest, RoPinGuard, RootObject, SnapshotRecord, TreeKey, VolumeCryptoContext,
     VolumeHead, VolumeId, WriterLease, WriterMode, digest_to_hex, sha384,
 };
 use os_core::xattr::{self, Space};
@@ -501,6 +502,55 @@ pub async fn export_archive_pack<H: HeadStore, P: PackStore, S: StreamSink + ?Si
     root_digest: Digest,
     sink: &mut S,
 ) -> Result<CowfsSendResp> {
+    export_archive_pack_with_crypto(
+        head_store,
+        pack_store,
+        volume,
+        snapshot_label,
+        root_digest,
+        None,
+        sink,
+    )
+    .await
+}
+
+/// Like [`export_archive_pack`], additionally supporting Wave E encrypted volumes when `crypto` is
+/// `Some(ctx)` with `ctx.is_encrypted()`.
+///
+/// For encrypted volumes, verifies and decrypts every reachable `COWE` v2 envelope and `COWP` v2
+/// encrypted block via `crypto`, streams the decrypted plaintext blocks and bottom-up re-encoded
+/// plaintext B+tree nodes into a self-verifying `OSCOWA2\0` archive whose footer carries the
+/// plaintext `RootObject` digest, and returns `CowfsSendResp.root = digest_to_hex(&root_digest)`
+/// (the authenticated source `COWE` root digest). When `crypto` is `None`, behavior is identical
+/// to [`export_archive_pack`].
+#[allow(clippy::too_many_arguments)]
+pub async fn export_archive_pack_with_crypto<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
+    head_store: &H,
+    pack_store: &P,
+    volume: &VolumeId,
+    snapshot_label: &str,
+    root_digest: Digest,
+    crypto: Option<&VolumeCryptoContext>,
+    sink: &mut S,
+) -> Result<CowfsSendResp> {
+    if let Some(ctx) = crypto {
+        if ctx.is_locked() {
+            return Err(Errno::EACCES);
+        }
+        if ctx.is_encrypted() {
+            return export_encrypted_archive_pack(
+                head_store,
+                pack_store,
+                volume,
+                snapshot_label,
+                root_digest,
+                ctx,
+                sink,
+            )
+            .await;
+        }
+    }
+
     let raw_root = head_store.get_node(&root_digest).await?;
     let root_obj = RootObject::decode_verified(&root_digest, &raw_root)?;
 
@@ -545,6 +595,9 @@ pub async fn export_archive_pack<H: HeadStore, P: PackStore, S: StreamSink + ?Si
                         {
                             let loc = head_store.lookup_block(&bdig).await?.ok_or(Errno::EIO)?;
                             loc.validate()?;
+                            if crypto.is_some() && (loc.flags & PACK_FLAG_ENC_AES256GCM != 0) {
+                                return Err(Errno::EIO);
+                            }
                             let block_bytes = pack_store
                                 .read_pack_range(&loc.pack_id, loc.offset, loc.len)
                                 .await?;
@@ -635,6 +688,624 @@ pub async fn export_archive_pack<H: HeadStore, P: PackStore, S: StreamSink + ?Si
         volume: volume.0.clone(),
         snapshot: snapshot_label.to_string(),
         root: digest_to_hex(&root_digest),
+        parent_root: None,
+        bytes_written,
+        nodes_sent,
+        blocks_sent,
+        subtrees_skipped: 0,
+    })
+}
+
+async fn emit_plain_node<S: StreamSink + ?Sized>(
+    node: &Node,
+    writer: &mut ArchiveWriter,
+    sink: &mut S,
+    bytes_written: &mut u64,
+    nodes_sent: &mut u64,
+) -> Result<Digest> {
+    let (dig, raw) = node.encode()?;
+    if let Some(len_be) = writer.record_node(dig, &raw)? {
+        *bytes_written = bytes_written.saturating_add(write_all_chunked(sink, &len_be).await?);
+        *bytes_written = bytes_written.saturating_add(write_all_chunked(sink, &raw).await?);
+        *nodes_sent = nodes_sent.saturating_add(1);
+    }
+    Ok(dig)
+}
+
+fn rewrite_leaf_entries(
+    entries: Vec<LeafEntry>,
+    block_remap: &HashMap<Digest, (Digest, u32)>,
+) -> Result<Vec<LeafEntry>> {
+    let mut rewritten = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if entry.key.kind == KIND_EXTENT_DATA {
+            match ExtentDataValue::decode(&entry.value)? {
+                ExtentDataValue::Inline(_) => {}
+                ExtentDataValue::Extent {
+                    len,
+                    digest: ct_digest,
+                    block_offset,
+                } => {
+                    let &(pt_digest, pt_len) = block_remap.get(&ct_digest).ok_or(Errno::EIO)?;
+                    if block_offset.checked_add(len).is_none_or(|end| end > pt_len) {
+                        return Err(Errno::EIO);
+                    }
+                    entry.value = ExtentDataValue::Extent {
+                        len,
+                        digest: pt_digest,
+                        block_offset,
+                    }
+                    .encode()?;
+                }
+            }
+        }
+        rewritten.push(entry);
+    }
+    Ok(rewritten)
+}
+
+async fn emit_plain_leaf_entries<S: StreamSink + ?Sized>(
+    entries: Vec<LeafEntry>,
+    writer: &mut ArchiveWriter,
+    sink: &mut S,
+    bytes_written: &mut u64,
+    nodes_sent: &mut u64,
+) -> Result<Vec<(TreeKey, Digest)>> {
+    if entries.is_empty() {
+        return Err(Errno::EIO);
+    }
+    let total_size = NODE_HEADER_BYTES
+        + entries
+            .iter()
+            .map(|e| Node::leaf_entry_encoded_size(&e.key, e.value.len()))
+            .sum::<usize>();
+    if total_size <= NODE_MAX_BYTES {
+        let first_key = entries[0].key.clone();
+        let dig = emit_plain_node(
+            &Node::Leaf { entries },
+            writer,
+            sink,
+            bytes_written,
+            nodes_sent,
+        )
+        .await?;
+        return Ok(vec![(first_key, dig)]);
+    }
+
+    // Fallback when COWE v2 outer_blocks deduplication packed >16 KiB of plaintext leaf entries
+    // into one encrypted leaf: split deterministically into valid `<= NODE_MAX_BYTES` leaves.
+    let mut out = Vec::new();
+    let mut cur: Vec<LeafEntry> = Vec::new();
+    let mut cur_bytes = NODE_HEADER_BYTES;
+    for entry in entries {
+        let esz = Node::leaf_entry_encoded_size(&entry.key, entry.value.len());
+        if NODE_HEADER_BYTES + esz > NODE_MAX_BYTES {
+            return Err(Errno::E2BIG);
+        }
+        if !cur.is_empty() && cur_bytes + esz > PACK_SPLIT_TARGET_BYTES {
+            let first_key = cur[0].key.clone();
+            let node = Node::Leaf {
+                entries: std::mem::take(&mut cur),
+            };
+            let dig = emit_plain_node(&node, writer, sink, bytes_written, nodes_sent).await?;
+            out.push((first_key, dig));
+            cur_bytes = NODE_HEADER_BYTES;
+        }
+        cur_bytes += esz;
+        cur.push(entry);
+    }
+    if !cur.is_empty() {
+        let first_key = cur[0].key.clone();
+        let node = Node::Leaf { entries: cur };
+        let dig = emit_plain_node(&node, writer, sink, bytes_written, nodes_sent).await?;
+        out.push((first_key, dig));
+    }
+    Ok(out)
+}
+
+async fn emit_plain_internal_entries<S: StreamSink + ?Sized>(
+    level: u8,
+    entries: Vec<InternalEntry>,
+    writer: &mut ArchiveWriter,
+    sink: &mut S,
+    bytes_written: &mut u64,
+    nodes_sent: &mut u64,
+) -> Result<Vec<(TreeKey, Digest)>> {
+    if level == 0 || entries.is_empty() {
+        return Err(Errno::EIO);
+    }
+    let total_size = NODE_HEADER_BYTES
+        + entries
+            .iter()
+            .map(|e| Node::internal_entry_encoded_size(&e.key))
+            .sum::<usize>();
+    if total_size <= NODE_MAX_BYTES {
+        let first_key = entries[0].key.clone();
+        let dig = emit_plain_node(
+            &Node::Internal { level, entries },
+            writer,
+            sink,
+            bytes_written,
+            nodes_sent,
+        )
+        .await?;
+        return Ok(vec![(first_key, dig)]);
+    }
+
+    let mut out = Vec::new();
+    let mut cur: Vec<InternalEntry> = Vec::new();
+    let mut cur_bytes = NODE_HEADER_BYTES;
+    for entry in entries {
+        let esz = Node::internal_entry_encoded_size(&entry.key);
+        if NODE_HEADER_BYTES + esz > NODE_MAX_BYTES {
+            return Err(Errno::E2BIG);
+        }
+        if !cur.is_empty() && cur_bytes + esz > PACK_SPLIT_TARGET_BYTES {
+            let first_key = cur[0].key.clone();
+            let node = Node::Internal {
+                level,
+                entries: std::mem::take(&mut cur),
+            };
+            let dig = emit_plain_node(&node, writer, sink, bytes_written, nodes_sent).await?;
+            out.push((first_key, dig));
+            cur_bytes = NODE_HEADER_BYTES;
+        }
+        cur_bytes += esz;
+        cur.push(entry);
+    }
+    if !cur.is_empty() {
+        let first_key = cur[0].key.clone();
+        let node = Node::Internal {
+            level,
+            entries: cur,
+        };
+        let dig = emit_plain_node(&node, writer, sink, bytes_written, nodes_sent).await?;
+        out.push((first_key, dig));
+    }
+    Ok(out)
+}
+
+async fn collapse_plain_root_children<S: StreamSink + ?Sized>(
+    mut level_children: Vec<(TreeKey, Digest)>,
+    base_level: u8,
+    writer: &mut ArchiveWriter,
+    sink: &mut S,
+    bytes_written: &mut u64,
+    nodes_sent: &mut u64,
+) -> Result<Digest> {
+    if level_children.is_empty() {
+        return Err(Errno::EIO);
+    }
+    let mut level = base_level;
+    while level_children.len() > 1 {
+        level = level.checked_add(1).ok_or(Errno::EIO)?;
+        if level == ENVELOPE_ROOT_NODE_LEVEL {
+            return Err(Errno::EIO);
+        }
+        let prev_count = level_children.len();
+        let entries = level_children
+            .into_iter()
+            .map(|(key, child)| InternalEntry { key, child })
+            .collect();
+        let next =
+            emit_plain_internal_entries(level, entries, writer, sink, bytes_written, nodes_sent)
+                .await?;
+        if next.len() >= prev_count {
+            return Err(Errno::E2BIG);
+        }
+        level_children = next;
+    }
+    Ok(level_children[0].1)
+}
+
+struct PendingEncryptedInternal {
+    enc_digest: Digest,
+    level: u8,
+    children: Vec<InternalEntry>,
+    next_idx: usize,
+    upper_bound: Option<TreeKey>,
+    last_key: Option<TreeKey>,
+    rewritten: Vec<InternalEntry>,
+}
+
+struct CachedRewrittenNode {
+    level: u8,
+    pairs: Vec<(TreeKey, Digest)>,
+    last_key: TreeKey,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_encrypted_archive_pack<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
+    head_store: &H,
+    pack_store: &P,
+    volume: &VolumeId,
+    snapshot_label: &str,
+    source_root_digest: Digest,
+    crypto: &VolumeCryptoContext,
+    sink: &mut S,
+) -> Result<CowfsSendResp> {
+    if crypto.is_locked() {
+        return Err(Errno::EACCES);
+    }
+    let raw_root = head_store.get_node(&source_root_digest).await?;
+    let source_root_obj = crypto.decode_root(&source_root_digest, &raw_root)?;
+
+    let mut writer = ArchiveWriter::new();
+    let mut bytes_written = write_all_chunked(sink, &writer.header_bytes()).await?;
+    let mut blocks_sent = 0u64;
+    let mut nodes_sent = 0u64;
+
+    // Pass 1: Walk reachable encrypted leaves in canonical subvol order, verify and decrypt every
+    // referenced `COWP` v2 block via `crypto.open_block`, stream plaintext blocks through
+    // `PackBuilder` (flushing `<= 8 MiB` packs immediately), and record `ct_digest -> (pt_digest, pt_len)`.
+    let mut pack_builder = PackBuilder::streaming();
+    let mut block_remap: HashMap<Digest, (Digest, u32)> = HashMap::new();
+    let mut visited_nodes: HashSet<Digest> = HashSet::new();
+
+    for sv_root in source_root_obj.subvols.values() {
+        let mut stack: Vec<(Digest, Option<u8>)> = vec![(*sv_root, None)];
+        while let Some((digest, expected_level)) = stack.pop() {
+            if visited_nodes.len() == 4096 {
+                visited_nodes.clear();
+            }
+            if !visited_nodes.insert(digest) {
+                continue;
+            }
+            let raw = head_store.get_node(&digest).await?;
+            let node = crypto.decode_node(&digest, &raw)?;
+            if expected_level.is_some_and(|exp| exp != node.level()) {
+                return Err(Errno::EIO);
+            }
+            match node {
+                Node::Internal { level, entries } => {
+                    if entries.is_empty() || level == 0 {
+                        return Err(Errno::EIO);
+                    }
+                    let child_level = level - 1;
+                    for entry in entries.into_iter().rev() {
+                        if !visited_nodes.contains(&entry.child) {
+                            stack.push((entry.child, Some(child_level)));
+                        }
+                    }
+                }
+                Node::Leaf { entries } => {
+                    for entry in entries {
+                        if entry.key.kind != KIND_EXTENT_DATA {
+                            continue;
+                        }
+                        if let ExtentDataValue::Extent {
+                            len,
+                            digest: ct_digest,
+                            block_offset,
+                        } = ExtentDataValue::decode(&entry.value)?
+                        {
+                            let (_, pt_len) = if let Some(&mapped) = block_remap.get(&ct_digest) {
+                                mapped
+                            } else {
+                                let loc = head_store
+                                    .lookup_block(&ct_digest)
+                                    .await?
+                                    .ok_or(Errno::EIO)?;
+                                loc.validate()?;
+                                let stored = pack_store
+                                    .read_pack_range(&loc.pack_id, loc.offset, loc.len)
+                                    .await?;
+                                let pt = crypto.open_block(&ct_digest, &loc, &stored, None)?;
+                                let pt_len = u32::try_from(pt.len()).map_err(|_| Errno::EIO)?;
+                                let pt_digest = sha384(&pt);
+                                if !writer.has_block(&pt_digest)
+                                    && !pack_builder.contains(&pt_digest)
+                                {
+                                    pack_builder.push(pt_digest, &pt)?;
+                                    blocks_sent = blocks_sent.saturating_add(1);
+                                    for built in pack_builder.drain_finished() {
+                                        if writer.record_pack(&built)? {
+                                            bytes_written = bytes_written.saturating_add(
+                                                write_all_chunked(sink, &built.bytes).await?,
+                                            );
+                                        }
+                                    }
+                                }
+                                block_remap.insert(ct_digest, (pt_digest, pt_len));
+                                (pt_digest, pt_len)
+                            };
+                            if block_offset.checked_add(len).is_none_or(|end| end > pt_len) {
+                                return Err(Errno::EIO);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for built in pack_builder.finish()? {
+        if writer.record_pack(&built)? {
+            bytes_written =
+                bytes_written.saturating_add(write_all_chunked(sink, &built.bytes).await?);
+        }
+    }
+    drop(visited_nodes);
+
+    // Pass 2: Walk each subvolume in post-order, decrypting `COWE` v2 nodes, rewriting leaf
+    // `ExtentDataValue::Extent` digests to plaintext block digests, re-encoding plaintext B+tree
+    // nodes bottom-up, and streaming them immediately to `sink`.
+    let mut subvol_remap: HashMap<Digest, Digest> = HashMap::new();
+    let cache_shared_nodes = source_root_obj.subvols.len() > 1;
+    let mut node_remap: HashMap<Digest, CachedRewrittenNode> = HashMap::new();
+    let mut plain_subvols: BTreeMap<String, Digest> = BTreeMap::new();
+
+    for (sv_name, &sv_root) in &source_root_obj.subvols {
+        if let Some(&mapped) = subvol_remap.get(&sv_root) {
+            plain_subvols.insert(sv_name.clone(), mapped);
+            continue;
+        }
+        let sv_raw = head_store.get_node(&sv_root).await?;
+        let sv_node = crypto.decode_node(&sv_root, &sv_raw)?;
+        let plain_sv_root = match sv_node {
+            Node::Leaf { entries } => {
+                if entries.is_empty() {
+                    emit_plain_node(
+                        &Node::empty_leaf(),
+                        &mut writer,
+                        sink,
+                        &mut bytes_written,
+                        &mut nodes_sent,
+                    )
+                    .await?
+                } else {
+                    if entries.last().is_some_and(|e| e.key.ino == u64::MAX) {
+                        return Err(Errno::EIO);
+                    }
+                    let rewritten = rewrite_leaf_entries(entries, &block_remap)?;
+                    let pairs = emit_plain_leaf_entries(
+                        rewritten,
+                        &mut writer,
+                        sink,
+                        &mut bytes_written,
+                        &mut nodes_sent,
+                    )
+                    .await?;
+                    collapse_plain_root_children(
+                        pairs,
+                        0,
+                        &mut writer,
+                        sink,
+                        &mut bytes_written,
+                        &mut nodes_sent,
+                    )
+                    .await?
+                }
+            }
+            Node::Internal { level, entries } => {
+                if level == 0 || entries.is_empty() {
+                    return Err(Errno::EIO);
+                }
+                if entries.last().is_some_and(|e| e.key.ino == u64::MAX) {
+                    return Err(Errno::EIO);
+                }
+                let mut stack = vec![PendingEncryptedInternal {
+                    enc_digest: sv_root,
+                    level,
+                    children: entries,
+                    next_idx: 0,
+                    upper_bound: None,
+                    last_key: None,
+                    rewritten: Vec::new(),
+                }];
+                let mut root_out: Option<Digest> = None;
+
+                while !stack.is_empty() {
+                    let next_child = {
+                        let top = stack.last_mut().ok_or(Errno::EIO)?;
+                        if top.next_idx < top.children.len() {
+                            let idx = top.next_idx;
+                            top.next_idx += 1;
+                            let expected_child_level = top.level - 1;
+                            let child_key = top.children[idx].key.clone();
+                            let child_digest = top.children[idx].child;
+                            let child_hi = top
+                                .children
+                                .get(idx + 1)
+                                .map(|e| e.key.clone())
+                                .or_else(|| top.upper_bound.clone());
+                            Some((expected_child_level, child_key, child_digest, child_hi))
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some((expected_child_level, child_key, child_digest, child_hi)) =
+                        next_child
+                    {
+                        if cache_shared_nodes
+                            && let Some(cached) = node_remap.get(&child_digest)
+                        {
+                            if cached.level != expected_child_level
+                                || cached.pairs.first().map(|(k, _)| k) != Some(&child_key)
+                                || child_hi.as_ref().is_some_and(|hi| &cached.last_key >= hi)
+                            {
+                                return Err(Errno::EIO);
+                            }
+                            let top = stack.last_mut().ok_or(Errno::EIO)?;
+                            for (key, child) in &cached.pairs {
+                                if let Some(prev) = top.rewritten.last()
+                                    && key <= &prev.key
+                                {
+                                    return Err(Errno::EIO);
+                                }
+                                top.rewritten.push(InternalEntry {
+                                    key: key.clone(),
+                                    child: *child,
+                                });
+                            }
+                            top.last_key = Some(cached.last_key.clone());
+                            continue;
+                        }
+
+                        let child_raw = head_store.get_node(&child_digest).await?;
+                        let child_node = crypto.decode_node(&child_digest, &child_raw)?;
+                        if child_node.level() != expected_child_level {
+                            return Err(Errno::EIO);
+                        }
+                        match child_node {
+                            Node::Leaf {
+                                entries: leaf_entries,
+                            } => {
+                                let Some(first_key) = leaf_entries.first().map(|e| &e.key) else {
+                                    return Err(Errno::EIO);
+                                };
+                                let last_key =
+                                    leaf_entries.last().ok_or(Errno::EIO)?.key.clone();
+                                if first_key != &child_key
+                                    || last_key.ino == u64::MAX
+                                    || child_hi.as_ref().is_some_and(|hi| &last_key >= hi)
+                                {
+                                    return Err(Errno::EIO);
+                                }
+                                let rewritten = rewrite_leaf_entries(leaf_entries, &block_remap)?;
+                                let pairs = emit_plain_leaf_entries(
+                                    rewritten,
+                                    &mut writer,
+                                    sink,
+                                    &mut bytes_written,
+                                    &mut nodes_sent,
+                                )
+                                .await?;
+                                {
+                                    let top = stack.last_mut().ok_or(Errno::EIO)?;
+                                    for (key, child) in &pairs {
+                                        if let Some(prev) = top.rewritten.last()
+                                            && key <= &prev.key
+                                        {
+                                            return Err(Errno::EIO);
+                                        }
+                                        top.rewritten.push(InternalEntry {
+                                            key: key.clone(),
+                                            child: *child,
+                                        });
+                                    }
+                                    top.last_key = Some(last_key.clone());
+                                }
+                                if cache_shared_nodes {
+                                    if node_remap.len() == 4096 {
+                                        node_remap.clear();
+                                    }
+                                    node_remap.insert(
+                                        child_digest,
+                                        CachedRewrittenNode {
+                                            level: 0,
+                                            pairs,
+                                            last_key,
+                                        },
+                                    );
+                                }
+                            }
+                            Node::Internal {
+                                level: c_level,
+                                entries: c_entries,
+                            } => {
+                                let Some(first_key) = c_entries.first().map(|e| &e.key) else {
+                                    return Err(Errno::EIO);
+                                };
+                                let last_sep = &c_entries.last().ok_or(Errno::EIO)?.key;
+                                if first_key != &child_key
+                                    || last_sep.ino == u64::MAX
+                                    || child_hi.as_ref().is_some_and(|hi| last_sep >= hi)
+                                {
+                                    return Err(Errno::EIO);
+                                }
+                                stack.push(PendingEncryptedInternal {
+                                    enc_digest: child_digest,
+                                    level: c_level,
+                                    children: c_entries,
+                                    next_idx: 0,
+                                    upper_bound: child_hi,
+                                    last_key: None,
+                                    rewritten: Vec::new(),
+                                });
+                            }
+                        }
+                    } else {
+                        let done = stack.pop().ok_or(Errno::EIO)?;
+                        let done_last = done.last_key.ok_or(Errno::EIO)?;
+                        if done.upper_bound.as_ref().is_some_and(|hi| &done_last >= hi) {
+                            return Err(Errno::EIO);
+                        }
+                        let pairs = emit_plain_internal_entries(
+                            done.level,
+                            done.rewritten,
+                            &mut writer,
+                            sink,
+                            &mut bytes_written,
+                            &mut nodes_sent,
+                        )
+                        .await?;
+                        if cache_shared_nodes {
+                            if node_remap.len() == 4096 {
+                                node_remap.clear();
+                            }
+                            node_remap.insert(
+                                done.enc_digest,
+                                CachedRewrittenNode {
+                                    level: done.level,
+                                    pairs: pairs.clone(),
+                                    last_key: done_last.clone(),
+                                },
+                            );
+                        }
+                        if let Some(parent) = stack.last_mut() {
+                            for (key, child) in pairs {
+                                if let Some(prev) = parent.rewritten.last()
+                                    && key <= prev.key
+                                {
+                                    return Err(Errno::EIO);
+                                }
+                                parent.rewritten.push(InternalEntry { key, child });
+                            }
+                            parent.last_key = Some(done_last);
+                        } else {
+                            root_out = Some(
+                                collapse_plain_root_children(
+                                    pairs,
+                                    done.level,
+                                    &mut writer,
+                                    sink,
+                                    &mut bytes_written,
+                                    &mut nodes_sent,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+                root_out.ok_or(Errno::EIO)?
+            }
+        };
+
+        subvol_remap.insert(sv_root, plain_sv_root);
+        plain_subvols.insert(sv_name.clone(), plain_sv_root);
+    }
+
+    let mut plain_root_obj = source_root_obj;
+    plain_root_obj.subvols = plain_subvols;
+    plain_root_obj.parent_root = None;
+    let (plain_root_digest, raw_plain_root) = plain_root_obj.encode()?;
+    if let Some(len_be) = writer.record_node(plain_root_digest, &raw_plain_root)? {
+        bytes_written = bytes_written.saturating_add(write_all_chunked(sink, &len_be).await?);
+        bytes_written =
+            bytes_written.saturating_add(write_all_chunked(sink, &raw_plain_root).await?);
+        nodes_sent = nodes_sent.saturating_add(1);
+    }
+
+    // Pass 3: Sorted binary index + 128-byte `OSCOWA2F` footer pinned to `plain_root_digest`.
+    for chunk in writer.finish_chunks(plain_root_digest)? {
+        bytes_written = bytes_written.saturating_add(write_all_chunked(sink, &chunk).await?);
+    }
+
+    Ok(CowfsSendResp {
+        volume: volume.0.clone(),
+        snapshot: snapshot_label.to_string(),
+        root: digest_to_hex(&source_root_digest),
         parent_root: None,
         bytes_written,
         nodes_sent,
@@ -2509,6 +3180,238 @@ mod tests {
                 .err(),
                 Some(Errno::ENOSPC)
             );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn export_encrypted_archive_pack_splits_deduped_cowe_leaf_and_handles_multi_subvol() {
+        use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+        use cowtree::{
+            LineageKeyring, PackEncryptionCtx, PackWriter, VolumeCryptoContext, VolumeDek,
+            VolumeEncryptionMeta, generate_lineage_id, inspect_outer_envelope,
+        };
+        use std::sync::Arc;
+
+        now_or_never(async {
+            let hs = MemoryHeadStore::new();
+            let ps = MemoryPackStore::new();
+            let vol = VolumeId("vol-dedup-leaf-split".into());
+            let now = Timespec {
+                sec: 1_700_000_200,
+                nsec: 0,
+            };
+
+            let lin = generate_lineage_id().unwrap();
+            let dek = VolumeDek::generate().unwrap();
+            let mut kr = LineageKeyring::new();
+            kr.insert(lin, 1, dek.clone()).unwrap();
+            let crypto = VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr)).unwrap();
+            let pack_ctx = PackEncryptionCtx::new(lin, 1, dek).unwrap();
+
+            // Write ONE encrypted 64 KiB block referenced 300 times in a single COWE v2 leaf.
+            // Because COWE v2 deduplicates `outer_blocks` to 1 entry and uses u16 indices inside
+            // `enc_payload`, all 300 extent entries fit in one <=16 KiB encrypted leaf, while the
+            // plaintext `COWN` representation exceeds `NODE_MAX_BYTES` (>21 KiB) and MUST split.
+            let block_pt = vec![0x42u8; BLOCK_SIZE as usize];
+            let mut pw = PackWriter::streaming(Some(&pack_ctx)).unwrap();
+            let ct_block_digest = pw.push_block(&block_pt).unwrap();
+            let built_packs = pw.finish().unwrap();
+            assert_eq!(built_packs.len(), 1);
+            let built = &built_packs[0];
+            let mut meta = ps.write_pack(&built.pack_id, &built.bytes).await.unwrap();
+            meta.created_at = now;
+            hs.stage_objects(&[], &[meta], &built.locations, now)
+                .await
+                .unwrap();
+
+            let extent_count: u64 = 300;
+            let file_size = extent_count * u64::from(BLOCK_SIZE);
+            let file_ino = ROOT_INO + 1;
+            let mut entries = vec![
+                LeafEntry {
+                    key: TreeKey::inode_item(ROOT_INO),
+                    value: InodeItem {
+                        file_type: FileType::Dir,
+                        mode: 0o755,
+                        nlink: 2,
+                        uid: 0,
+                        gid: 0,
+                        size: 0,
+                        generation: 1,
+                        atime: now,
+                        mtime: now,
+                        ctime: now,
+                        rdev: None,
+                        symlink_target: None,
+                        next_dir_index: 2,
+                        acl_present: false,
+                        default_acl_present: false,
+                    }
+                    .encode(),
+                },
+                LeafEntry {
+                    key: TreeKey::dir_item(ROOT_INO, "repeated.bin"),
+                    value: DirItemValue {
+                        child_ino: file_ino,
+                        child_gen: 1,
+                        file_type: FileType::File,
+                        dir_index: 1,
+                    }
+                    .encode(),
+                },
+                LeafEntry {
+                    key: TreeKey::dir_index(ROOT_INO, 1),
+                    value: DirIndexValue {
+                        child_ino: file_ino,
+                        child_gen: 1,
+                        file_type: FileType::File,
+                        name: "repeated.bin".into(),
+                    }
+                    .encode(),
+                },
+                LeafEntry {
+                    key: TreeKey::inode_item(file_ino),
+                    value: InodeItem {
+                        file_type: FileType::File,
+                        mode: 0o644,
+                        nlink: 1,
+                        uid: 0,
+                        gid: 0,
+                        size: file_size,
+                        generation: 1,
+                        atime: now,
+                        mtime: now,
+                        ctime: now,
+                        rdev: None,
+                        symlink_target: None,
+                        next_dir_index: 1,
+                        acl_present: false,
+                        default_acl_present: false,
+                    }
+                    .encode(),
+                },
+                LeafEntry {
+                    key: TreeKey::inode_ref(file_ino, ROOT_INO, "repeated.bin"),
+                    value: Vec::new(),
+                },
+            ];
+            for i in 0..extent_count {
+                entries.push(LeafEntry {
+                    key: TreeKey::extent_data(file_ino, i * u64::from(BLOCK_SIZE)),
+                    value: ExtentDataValue::Extent {
+                        len: BLOCK_SIZE,
+                        digest: ct_block_digest,
+                        block_offset: 0,
+                    }
+                    .encode()
+                    .unwrap(),
+                });
+            }
+            entries.sort_by(|a, b| a.key.cmp(&b.key));
+            let single_leaf = Node::Leaf { entries };
+            assert!(
+                single_leaf.encoded_size() > NODE_MAX_BYTES,
+                "fixture must exceed plaintext NODE_MAX_BYTES to exercise overflow split"
+            );
+            let (enc_leaf_digest, enc_leaf_bytes) = crypto.encode_node(&single_leaf).unwrap();
+            assert!(enc_leaf_bytes.len() <= NODE_MAX_BYTES);
+            assert_eq!(inspect_outer_envelope(&enc_leaf_bytes).unwrap().node_level, 0);
+
+            let mut subvols = BTreeMap::new();
+            subvols.insert(DEFAULT_SUBVOL.to_string(), enc_leaf_digest);
+            subvols.insert("@mirror".to_string(), enc_leaf_digest);
+            let mut subvol_levels = BTreeMap::new();
+            subvol_levels.insert(DEFAULT_SUBVOL.to_string(), 0u8);
+            subvol_levels.insert("@mirror".to_string(), 0u8);
+            let root_obj = RootObject {
+                format_version: COWFS_FORMAT_VERSION,
+                features: ROOT_FEATURE_ACCOUNTING,
+                volume_uuid: vol.0.clone(),
+                subvols,
+                next_ino: file_ino + 1,
+                generation: 1,
+                parent_root: None,
+                allocated_bytes: file_size,
+                inode_count: 2,
+            };
+            let (enc_root_digest, enc_root_bytes) = crypto
+                .encode_root_with_levels(&root_obj, &subvol_levels)
+                .unwrap();
+            let head = VolumeHead {
+                format_version: COWFS_FORMAT_VERSION,
+                volume: vol.clone(),
+                incarnation: 1,
+                fence: 1,
+                epoch: 0,
+                root: enc_root_digest,
+                parent_volume: None,
+                ephemeral_if_unmodified: false,
+                modified: false,
+                updated_at: now,
+                encryption: Some(VolumeEncryptionMeta::encrypted(lin, 1).unwrap()),
+            };
+            hs.create_volume(
+                &head,
+                &[
+                    (enc_leaf_digest, enc_leaf_bytes),
+                    (enc_root_digest, enc_root_bytes),
+                ],
+            )
+            .await
+            .unwrap();
+
+            let mut sink = VecSink::default();
+            let resp = export_archive_pack_with_crypto(
+                &hs,
+                &ps,
+                &vol,
+                "@",
+                enc_root_digest,
+                Some(&crypto),
+                &mut sink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.root, digest_to_hex(&enc_root_digest));
+            assert_eq!(resp.blocks_sent, 1, "deduped block emitted once");
+            assert!(
+                resp.nodes_sent >= 4,
+                "split leaf must emit >=2 leaves + internal root + RootObject, got {}",
+                resp.nodes_sent
+            );
+
+            let reader = Rc::new(SliceArchiveReader(Rc::new(sink.0)));
+            let report = verify_archive_file(Rc::clone(&reader), "dedup-split")
+                .await
+                .unwrap();
+            assert!(
+                report.ok && report.errors.is_empty(),
+                "split archive failed verify_archive_file: {:?}",
+                report.errors
+            );
+            let archive_fs = open_archive_cowfs(
+                reader,
+                "dedup-split".into(),
+                CowFsConfig::local_browser(Rc::new(move || now)),
+            )
+            .await
+            .unwrap();
+            let root_cred = Cred::root();
+            let fe = archive_fs
+                .lookup(&root_cred, &archive_fs.root(), "repeated.bin")
+                .await
+                .unwrap();
+            assert_eq!(fe.metadata.size, file_size);
+            let mut ropts = OpenOptions::new();
+            ropts.read(true);
+            let fh = archive_fs.open(&root_cred, &fe.handle, &ropts).await.unwrap();
+            let mut tail_buf = vec![0u8; 4096];
+            let tail_off = file_size - 4096;
+            let n = archive_fs.read_at(&fh, &mut tail_buf, tail_off).await.unwrap();
+            assert_eq!(n, 4096);
+            assert_eq!(tail_buf, vec![0x42u8; 4096]);
+            archive_fs.release(&fh).await.unwrap();
         })
         .unwrap();
     }

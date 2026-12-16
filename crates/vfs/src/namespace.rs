@@ -522,6 +522,161 @@ impl MountNamespace {
         Ok(Vec::new())
     }
 
+    /// Atomic, cycle-free Stage 2 PID 1 `soft-reboot` root-switch transition.
+    ///
+    /// Detaches `nextroot_id` from its parent (e.g. `/run`) BEFORE re-parenting any mount in
+    /// `preserve_moves` (preventing mount-tree cycles when `/run` itself moves onto
+    /// `nextroot_id/run`), promotes `nextroot_id` to `self.root_mount`, and detaches the entire
+    /// old root subtree (old `/`, old `/usr`, old `sysext`/`confext` overlays).
+    ///
+    /// Returns detached old [`MountAttachment`]s so the caller can drop their `parent_pin`s and
+    /// close `mountpoint_open` handles cleanly outside the borrow. On validation error, mutates
+    /// nothing and returns the unused attachments for cleanup.
+    pub fn soft_reboot_move(
+        &mut self,
+        nextroot_id: MountId,
+        preserve_moves: Vec<(MountId, MountAttachment)>,
+    ) -> std::result::Result<Vec<MountAttachment>, Box<(Errno, Vec<MountAttachment>)>> {
+        let fail = |errno: Errno, moves: Vec<(MountId, MountAttachment)>| {
+            Err(Box::new((
+                errno,
+                moves.into_iter().map(|(_, att)| att).collect(),
+            )))
+        };
+        if nextroot_id == self.root_mount {
+            return fail(Errno::EINVAL, preserve_moves);
+        }
+        if !self.mounts.contains_key(&nextroot_id) {
+            return fail(Errno::ENOENT, preserve_moves);
+        }
+
+        let mut seen_src = HashSet::with_capacity(preserve_moves.len());
+        for &(src_id, ref new_att) in &preserve_moves {
+            if src_id == self.root_mount || src_id == nextroot_id || !seen_src.insert(src_id) {
+                return fail(Errno::EINVAL, preserve_moves);
+            }
+            if !self.mounts.contains_key(&src_id) {
+                return fail(Errno::ENOENT, preserve_moves);
+            }
+            let dst_parent_id = new_att.parent_pin.id();
+            if new_att.parent_pin.is_detached()
+                || new_att.parent_pin.ns_id() != self.id
+                || !self.mounts.contains_key(&dst_parent_id)
+            {
+                return fail(Errno::ENOENT, preserve_moves);
+            }
+            if !self.is_mount_ancestor(nextroot_id, dst_parent_id)
+                || self.is_mount_ancestor(nextroot_id, src_id)
+            {
+                return fail(Errno::EINVAL, preserve_moves);
+            }
+        }
+        for &(src_id, _) in &preserve_moves {
+            for &(other_id, _) in &preserve_moves {
+                if src_id != other_id && self.is_mount_ancestor(src_id, other_id) {
+                    return fail(Errno::EINVAL, preserve_moves);
+                }
+            }
+        }
+
+        let mut old_attachments = Vec::with_capacity(preserve_moves.len() + 1);
+
+        // 1. Cycle breaker: detach `nextroot_id` from its parent (e.g. `/run`) BEFORE moving
+        //    any preserved mount (such as `/run`) onto `nextroot_id`.
+        if let Some(old_att) = self
+            .mounts
+            .get_mut(&nextroot_id)
+            .expect("checked nextroot_id")
+            .parent
+            .take()
+        {
+            self.unregister_attachment_indices(nextroot_id, &old_att);
+            old_attachments.push(old_att);
+        }
+
+        // 2. Re-parent every preserved mount onto `nextroot_id`'s subtree.
+        for (src_id, new_att) in preserve_moves {
+            debug_assert!(!self.is_mount_ancestor(src_id, new_att.parent_pin.id()));
+            if let Some(old_att) = self
+                .mounts
+                .get_mut(&src_id)
+                .expect("checked src_id")
+                .parent
+                .take()
+            {
+                self.unregister_attachment_indices(src_id, &old_att);
+                old_attachments.push(old_att);
+            }
+            self.register_attachment_indices(src_id, &new_att);
+            self.mounts
+                .get_mut(&src_id)
+                .expect("checked src_id")
+                .parent = Some(new_att);
+        }
+
+        // 3. Promote `nextroot_id` to namespace root and detach every mount outside its subtree.
+        self.root_mount = nextroot_id;
+        self.root_switched = true;
+
+        let keep: HashSet<MountId> = self
+            .collect_subtree_postorder(nextroot_id)
+            .into_iter()
+            .collect();
+        let doomed_ids: HashSet<MountId> = self
+            .mounts
+            .keys()
+            .copied()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        let children_order = self.snapshot_children_for_detached(&doomed_ids);
+        let doomed_roots: Vec<MountId> = self
+            .mounts
+            .iter()
+            .filter_map(|(&id, e)| {
+                (!keep.contains(&id)
+                    && e.parent
+                        .as_ref()
+                        .is_none_or(|att| keep.contains(&att.parent_pin.id())))
+                .then_some(id)
+            })
+            .collect();
+        let mut detached = Vec::new();
+        for root in doomed_roots {
+            for id in self.collect_subtree_postorder(root) {
+                if !keep.contains(&id)
+                    && let Some(entry) = self.mounts.remove(&id)
+                {
+                    entry.slot.detached.set(true);
+                    if let Some(att) = &entry.parent {
+                        self.unregister_attachment_indices(id, att);
+                    }
+                    detached.push(entry);
+                }
+            }
+        }
+        debug_assert!(self.mounts.keys().all(|id| keep.contains(id)));
+        self.bump_generation();
+        DetachedGroup::install(detached, children_order);
+        Ok(old_attachments)
+    }
+
+    /// Detach and clear every mount held by this namespace (used when retiring non-system
+    /// namespaces at Stage 2 `soft-reboot` cutover). Returns the number of mounts detached.
+    pub fn retire_all_mounts(&mut self) -> usize {
+        if self.mounts.is_empty() {
+            return 0;
+        }
+        let count = self.mounts.len();
+        let all_ids: HashSet<MountId> = self.mounts.keys().copied().collect();
+        let children_order = self.snapshot_children_for_detached(&all_ids);
+        let entries: Vec<MountEntry> = std::mem::take(&mut self.mounts).into_values().collect();
+        self.children.clear();
+        self.mp_names_by_parent.clear();
+        self.bump_generation();
+        DetachedGroup::install(entries, children_order);
+        count
+    }
+
     /// Clone this namespace with private propagation (`CLONE_NEWNS` / login session derivation),
     /// minting fresh `MountId`s that share `Rc<MountBacking>` with the source entries.
     pub fn clone_private(

@@ -112,6 +112,84 @@ const PRIVATE_EXT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 #[allow(dead_code)]
 const WASM_HEADER_STUB: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
 
+fn is_nextroot_bridge_path(canonical_target: &str) -> bool {
+    canonical_target == abi::boot_ctl::SOFT_REBOOT_NEXTROOT_PATH
+        || canonical_target.starts_with("/run/nextroot/")
+}
+
+struct NextrootMirrorEntry {
+    backing: Rc<MountBacking>,
+    root: Handle,
+    root_in_fs: String,
+    source: String,
+    flags: MountFlags,
+    locked_flags: u64,
+    owner_uid: Option<u32>,
+    allow_other: bool,
+    target_path: String,
+}
+
+fn mirror_entry_from_mount(
+    entry: &vfs::mount::MountEntry,
+    target_path: String,
+) -> NextrootMirrorEntry {
+    NextrootMirrorEntry {
+        backing: Rc::clone(&entry.slot.backing),
+        root: entry.root.clone(),
+        root_in_fs: entry.root_in_fs.clone(),
+        source: entry.source.clone(),
+        flags: entry.slot.flags(),
+        locked_flags: entry.slot.locked_flags(),
+        owner_uid: entry.slot.owner_uid,
+        allow_other: entry.slot.allow_other(),
+        target_path,
+    }
+}
+
+async fn extract_nextroot_mirrors(
+    src_ns: &Rc<RefCell<MountNamespace>>,
+    mount_ids: &[MountId],
+    root_target: &str,
+) -> vfs::Result<Vec<NextrootMirrorEntry>> {
+    if mount_ids.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    if mount_ids.len() == 1 {
+        let ns_ref = src_ns.borrow();
+        let entry = ns_ref.entry(mount_ids[0]).ok_or(Errno::ENOENT)?;
+        return Ok(vec![mirror_entry_from_mount(entry, root_target.to_string())]);
+    }
+    let mut root_cred = Cred::root();
+    root_cred.umask = 0;
+    let root_anchor = src_ns.borrow().root_anchor();
+    let mi = format_mountinfo(&root_cred, src_ns, &root_anchor, true).await;
+    let mut id_to_path: HashMap<MountId, String> = HashMap::new();
+    for line in mi.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(raw_id) = cols.next() else {
+            continue;
+        };
+        let Ok(id_num) = raw_id.parse::<u64>() else {
+            continue;
+        };
+        if let Some(raw_target) = cols.nth(3) {
+            id_to_path.insert(MountId(id_num), unescape_mountinfo(raw_target));
+        }
+    }
+    let ns_ref = src_ns.borrow();
+    let mut mirrors = Vec::with_capacity(mount_ids.len());
+    for (idx, &mid) in mount_ids.iter().enumerate() {
+        let entry = ns_ref.entry(mid).ok_or(Errno::ENOENT)?;
+        let path = if idx == 0 {
+            root_target.to_string()
+        } else {
+            id_to_path.get(&mid).cloned().ok_or(Errno::ENOENT)?
+        };
+        mirrors.push(mirror_entry_from_mount(entry, path));
+    }
+    Ok(mirrors)
+}
+
 pub(crate) fn vfs_js_err(errno: Errno, detail: impl Into<String>) -> JsValue {
     let detail_str = detail.into();
     let msg = if detail_str.is_empty() {
@@ -2169,6 +2247,11 @@ pub(crate) struct CowfsMountContext {
     pub(crate) pending_close:
         Vec<Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>>,
     pub(crate) remote_mounts: HashMap<usize, crate::remote_volume_bridge::TrackedMount>,
+    #[cfg(test)]
+    pub(crate) test_mem_stores: Option<(
+        Rc<cowtree::memory::MemoryHeadStore>,
+        Rc<cowtree::memory::MemoryPackStore>,
+    )>,
 }
 
 impl CowfsMountContext {
@@ -2263,6 +2346,7 @@ pub(crate) struct VfsRuntime {
     pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
     pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
     pub(crate) boot_policy: crate::linux_boot::BootPolicyCell,
+    pub(crate) boot_ctl: crate::boot_ctl::BootCtlState,
     pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
     pub(crate) stage1_failure_errno: Option<String>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
@@ -2799,6 +2883,38 @@ fn register_cowfs_mounter(
                     backing = backing.with_on_release(move || {
                         release_secondary_cowfs_mount(&ctx_rel, &vblk_rel, fs_key);
                     });
+                }
+                return Ok(vfs::MountedFs {
+                    backing: Rc::new(backing),
+                    root,
+                    root_in_fs: "/".to_string(),
+                });
+            }
+
+            #[cfg(test)]
+            if cowfs_ctx.borrow().store.is_none()
+                && let Some((hs, ps)) = cowfs_ctx.borrow().test_mem_stores.clone()
+            {
+                let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+                let cfg = cowfs::CowFsConfig::local_browser(clock)
+                    .with_arena(cowtree::ArenaConfig::fixed_32mib())
+                    .with_subvol(&opts.subvol);
+                let open_mode = if ro {
+                    cowfs::CowFsOpenMode::ReadOnly
+                } else {
+                    cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive)
+                };
+                let fs = Rc::new(
+                    cowfs::CowFs::open(hs, ps, cowtree::VolumeId(volume_id.clone()), open_mode, cfg)
+                        .await?,
+                );
+                let root = fs.root();
+                let dev: Rc<dyn vfs::vblk::VolumeDevice> =
+                    Rc::new(cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                let mut backing = MountBacking::new(fs as Rc<dyn Filesystem>, vfs::FsType::Cowfs)
+                    .with_volume_device(dev);
+                if ro {
+                    backing = backing.with_ceilings(true, false);
                 }
                 return Ok(vfs::MountedFs {
                     backing: Rc::new(backing),
@@ -3689,6 +3805,7 @@ impl VfsRuntime {
             esp_dirty_guard: None,
             active_boot_entry: None,
             boot_policy: crate::linux_boot::BootPolicyCell::new(),
+            boot_ctl: crate::boot_ctl::BootCtlState::new(),
             stage1_failure: None,
             stage1_failure_errno: None,
             mounted_root: None,
@@ -3753,6 +3870,10 @@ impl VfsRuntime {
 
     fn evict_mount_execs(&mut self, mount_id: MountId) {
         self.exec_tickets.retain(|_, v| v.mount_id != mount_id);
+    }
+
+    pub(crate) fn clear_exec_tickets(&mut self) {
+        self.exec_tickets.clear();
     }
 
     fn alloc_tmp_id(&mut self) -> u64 {
@@ -3947,15 +4068,16 @@ async fn mkfs_dm_cowfs(
             (None, Ok(store)) => store.volume_id(),
             (None, Err(_)) => cowtree::VolumeId(format!("dm:{dm_name}")),
         };
-        let head = match existing {
+        let (store_rc, mut head) = match existing {
             Ok(store)
                 if store.volume_id() == target_vol
                     && cowtree::HeadStore::read_head(&store, &target_vol)
                         .await
                         .is_ok() =>
             {
+                let store_rc = Rc::new(store);
                 let lease = cowtree::HeadStore::acquire_writer(
-                    &store,
+                    &*store_rc,
                     &target_vol,
                     cowtree::WriterMode::Exclusive,
                 )
@@ -3964,7 +4086,7 @@ async fn mkfs_dm_cowfs(
                     cowfs::block_store::BlockStore<cowfs::block_store::DmCryptBlockBacking>,
                     cowfs::block_store::BlockStore<cowfs::block_store::DmCryptBlockBacking>,
                 >::build_initial_volume_nodes_with_role(
-                    target_vol,
+                    target_vol.clone(),
                     0,
                     0,
                     0o755,
@@ -3972,24 +4094,27 @@ async fn mkfs_dm_cowfs(
                     req.label.as_deref(),
                     req.role.map(|r| r.as_str()),
                 )?;
-                cowtree::HeadStore::reformat_volume_with_lease(
-                    &store,
+                let head = cowtree::HeadStore::reformat_volume_with_lease(
+                    &*store_rc,
                     lease,
                     &new_head,
                     &initial_nodes,
                 )
-                .await?
+                .await?;
+                (store_rc, head)
             }
             _ => {
-                let store = cowfs::block_store::format_block_store(
-                    Rc::clone(&block_backing),
+                let store_rc = Rc::new(
+                    cowfs::block_store::format_block_store(
+                        Rc::clone(&block_backing),
+                        target_vol.clone(),
+                    )
+                    .await?,
+                );
+                let head = cowfs::CowFs::format_volume_with_role(
+                    &*store_rc,
+                    &*store_rc,
                     target_vol.clone(),
-                )
-                .await?;
-                cowfs::CowFs::format_volume_with_role(
-                    &store,
-                    &store,
-                    target_vol,
                     0,
                     0,
                     0o755,
@@ -3997,9 +4122,30 @@ async fn mkfs_dm_cowfs(
                     req.label.as_deref(),
                     req.role.map(|r| r.as_str()),
                 )
-                .await?
+                .await?;
+                (store_rc, head)
             }
         };
+        if let Some(factory_reset) = req.repart_factory_reset {
+            let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+            let fs = cowfs::CowFs::open(
+                Rc::clone(&store_rc),
+                Rc::clone(&store_rc),
+                target_vol,
+                cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                cowfs::CowFsConfig::local_browser(clock),
+            )
+            .await?;
+            let stamp_res = async {
+                fs.set_repart_factory_reset(factory_reset).await?;
+                fs.commit_tx_group().await?;
+                Ok::<_, Errno>(fs.current_head())
+            }
+            .await;
+            let close_res = fs.close_clean().await;
+            head = stamp_res?;
+            close_res?;
+        }
         dm_dev.sync_all().await?;
         Ok(abi::volume::CowfsInfoResp {
             snapshot: None,
@@ -4018,6 +4164,115 @@ async fn mkfs_dm_cowfs(
     .await;
     drop(dm_guard);
     format_res.map_err(abi::Error::from)
+}
+
+async fn repart_list_dm_cowfs(
+    dm_reg: &Arc<DmCryptRegistry>,
+    dm_name: &str,
+) -> std::result::Result<abi::volume::RepartListResp, abi::Error> {
+    let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, false)?;
+    let mounted = dm_dev.mount_count() > 1;
+    let res: std::result::Result<abi::volume::RepartListResp, Errno> = async {
+        let block_backing = Rc::new(cowfs::block_store::DmCryptBlockBacking(Arc::clone(
+            &dm_dev,
+        )));
+        let store = Rc::new(cowfs::block_store::open_block_store(block_backing).await?);
+        let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+        let fs = cowfs::CowFs::open(
+            Rc::clone(&store),
+            Rc::clone(&store),
+            store.volume_id(),
+            cowfs::CowFsOpenMode::ReadOnly,
+            cowfs::CowFsConfig::local_browser(clock).with_defer_orphan_reap(true),
+        )
+        .await?;
+        let info_res = cowfs::ioctl::read_repart_volume_info_from_fs(&fs, mounted).await;
+        let _ = fs.close_clean().await;
+        let mut info = info_res?;
+        if info.size_bytes == 0 {
+            info.size_bytes = store.total_bytes();
+        }
+        info.read_only = dm_dev.read_only();
+        Ok(abi::volume::RepartListResp {
+            volumes: vec![info],
+        })
+    }
+    .await;
+    drop(dm_guard);
+    res.map_err(abi::Error::from)
+}
+
+async fn repart_grow_dm_cowfs(
+    dm_reg: &Arc<DmCryptRegistry>,
+    dm_name: &str,
+    req: &abi::volume::RepartGrowReq,
+) -> std::result::Result<abi::volume::RepartGrowResp, abi::Error> {
+    req.validate()
+        .map_err(|msg| abi::Error::because(Errno::EINVAL, msg))?;
+    let (dm_dev, dm_guard) = dm_reg.acquire_mount(dm_name, true)?;
+    if dm_dev.mount_count() > 1 {
+        drop(dm_guard);
+        return Err(Errno::EBUSY.into());
+    }
+    let res: std::result::Result<abi::volume::RepartGrowResp, Errno> = async {
+        let block_backing = Rc::new(cowfs::block_store::DmCryptBlockBacking(Arc::clone(
+            &dm_dev,
+        )));
+        let store = Rc::new(cowfs::block_store::open_block_store(block_backing).await?);
+        let old_total = store.total_bytes();
+        let new_total = store.grow_to(req.new_size_bytes).await?;
+        let clock: cowfs::CowFsClock = Rc::new(crate::cowfs_bridge::now_timespec);
+        let fs = cowfs::CowFs::open(
+            Rc::clone(&store),
+            Rc::clone(&store),
+            store.volume_id(),
+            cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+            cowfs::CowFsConfig::local_browser(clock),
+        )
+        .await?;
+        let grow_res = async {
+            fs.set_repart_size_bytes(new_total).await?;
+            if let Some(rt) = req.repart_type {
+                fs.set_repart_type(rt.as_str()).await?;
+                if let Some(role) = rt.volume_role()
+                    && fs.volume_role().await?.is_none()
+                {
+                    fs.setxattr(
+                        &Cred::root(),
+                        &fs.root(),
+                        abi::volume::XATTR_COWFS_ROLE,
+                        role.as_str().as_bytes(),
+                        XattrFlags::empty(),
+                    )
+                    .await?;
+                }
+            }
+            if let Some(ref uuid) = req.repart_uuid {
+                fs.set_repart_uuid(uuid).await?;
+            }
+            if let Some(fr) = req.factory_reset {
+                fs.set_repart_factory_reset(fr).await?;
+            }
+            fs.commit_tx_group().await?;
+            let factory_reset = fs.repart_factory_reset().await?.unwrap_or(false);
+            Ok::<_, Errno>(abi::volume::RepartGrowResp {
+                volume: store.volume_id().0,
+                old_size_bytes: old_total,
+                new_size_bytes: new_total,
+                grew: new_total > old_total,
+                factory_reset,
+            })
+        }
+        .await;
+        let close_res = fs.close_clean().await;
+        let resp = grow_res?;
+        close_res?;
+        dm_dev.sync_all().await?;
+        Ok(resp)
+    }
+    .await;
+    drop(dm_guard);
+    res.map_err(abi::Error::from)
 }
 
 impl Kernel {
@@ -4888,6 +5143,10 @@ impl Kernel {
             // strictly isolated to its orphaned `Rc` and cannot bypass the new boot's `op_lock`!
             rt.boot_policy.reset_for_reboot();
             rt.active_boot_entry = None;
+            rt.boot_ctl.soft_reboot_plan = None;
+            rt.boot_ctl.pending_soft_reboot_event = None;
+            rt.boot_ctl.factory_reset_pending = false;
+            rt.boot_ctl.soft_reboot_count = 0;
             rt.ext_state = Rc::new(RefCell::new(crate::ext_bridge::ExtManagerState::new()));
             rt.homed_state = Rc::new(RefCell::new(crate::homed_bridge::HomedManagerState::new()));
             rt.active_session_id = None;
@@ -7918,19 +8177,9 @@ impl Kernel {
     }
 
     pub async fn sys_umount2(&self, pid: u32, target: String, flags: u32) -> Result<(), JsValue> {
-        let vfs = self.vfs_rt.borrow().vfs.clone();
-        let ns = vfs.process_namespace(pid).map_err(map_errno)?;
-        let ns_id = ns.borrow().id();
-        let before_ids = Self::collect_mount_ids(&ns);
-        self.with_proc_scope(pid, async move { vfs.umount2(pid, &target, flags).await })
+        self.sys_umount_core(pid, target, flags)
             .await
-            .map_err(map_errno)?;
-        self.evict_detached_mount_ids(&ns, before_ids);
-        if flags & umount_flags::MNT_DETACH == 0 {
-            self.cleanup_unmounted_cowfs().await.map_err(map_errno)?;
-        }
-        self.notify_ns_changed(ns_id);
-        Ok(())
+            .map_err(map_errno)
     }
 
     pub async fn sys_statfs(
@@ -10110,6 +10359,81 @@ impl Kernel {
             } else {
                 format!("cloud:{sr_id}")
             };
+            let sys_ns = vfs.system_namespace();
+            let sys_ns_id = sys_ns.borrow().id();
+            let boot_stage = self.vfs_rt.borrow().boot_stage;
+            if boot_stage == crate::boot_stage::BootStage::Stage2
+                && ns_id != sys_ns_id
+                && is_nextroot_bridge_path(&effective_target)
+            {
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let sys_mid = self
+                    .with_page_scope(
+                        false,
+                        vfs.mount_on_namespace(
+                            &sys_ns,
+                            &root_cred,
+                            Rc::clone(&backing),
+                            None,
+                            &source_label,
+                            &effective_target,
+                            mflags,
+                            raw_flags,
+                            None,
+                        ),
+                    )
+                    .await?;
+                if let Err(err) = self
+                    .with_page_scope(
+                        false,
+                        vfs.mount_on_namespace(
+                            &ns,
+                            &proc_cred,
+                            backing,
+                            None,
+                            &source_label,
+                            &effective_target,
+                            mflags,
+                            raw_flags,
+                            None,
+                        ),
+                    )
+                    .await
+                {
+                    if let Err(um_err) = self
+                        .with_proc_scope(
+                            INIT,
+                            vfs.umount2_expected(
+                                INIT,
+                                &effective_target,
+                                umount_flags::UMOUNT_NOFOLLOW,
+                                Some(sys_mid),
+                            ),
+                        )
+                        .await
+                        && um_err != Errno::ENOENT
+                        && um_err != Errno::EINVAL
+                    {
+                        let _ = self
+                            .with_proc_scope(
+                                INIT,
+                                vfs.umount2_expected(
+                                    INIT,
+                                    &effective_target,
+                                    umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+                                    Some(sys_mid),
+                                ),
+                            )
+                            .await;
+                    }
+                    self.notify_ns_changed(sys_ns_id);
+                    return Err(err);
+                }
+                self.notify_ns_changed(sys_ns_id);
+                self.notify_ns_changed(ns_id);
+                return Ok(());
+            }
             self.with_page_scope(
                 false,
                 vfs.mount_on_namespace(
@@ -10127,6 +10451,45 @@ impl Kernel {
             .await?;
             self.notify_ns_changed(ns_id);
             return Ok(());
+        }
+        // Phase 5 (#136 R4): Root `/run/nextroot` (and `/run/nextroot/...`) Stage 2 system
+        // namespace bridge. Interactive shells and `window.os.exec(..., { sudo: true })` execute
+        // inside a private cloned session mount namespace (`sess_ns`), whereas
+        // `BOOT_IOC_SOFT_REBOOT_CHECK`/`PREPARE`/`EXEC` inspect `/run/nextroot` via `INIT`
+        // (`sys_ns`). Reject non-root callers with `EPERM`, and for Stage 2 root callers in a
+        // non-system namespace perform the mount on `sys_ns` AND mirror the exact same
+        // `MountBacking`, `MountFlags`, and `source` label onto the caller's namespace (rolling
+        // back `sys_ns` if attaching to the caller namespace fails).
+        let sys_ns = vfs.system_namespace();
+        let sys_ns_id = sys_ns.borrow().id();
+        let boot_stage = self.vfs_rt.borrow().boot_stage;
+        if let Ok(canonical_target) = self
+            .with_proc_scope(pid, vfs.resolve_canonical_mount_target(pid, &target))
+            .await
+            && is_nextroot_bridge_path(&canonical_target)
+        {
+            let proc_cred = vfs.process_cred(pid)?;
+            if proc_cred.identity.id != 0 {
+                return Err(Errno::EPERM);
+            }
+            if boot_stage == crate::boot_stage::BootStage::Stage2 && ns_id != sys_ns_id {
+                return self
+                    .sys_mount_nextroot_bridge(
+                        &vfs,
+                        pid,
+                        &ns,
+                        ns_id,
+                        &sys_ns,
+                        sys_ns_id,
+                        &src,
+                        &target,
+                        &canonical_target,
+                        fstype.as_deref(),
+                        raw_flags,
+                        data.as_deref(),
+                    )
+                    .await;
+            }
         }
         let remount_target = (raw_flags & mount_flags::MS_REMOUNT != 0).then(|| target.clone());
         let is_move = (raw_flags & mount_flags::MS_MOVE) != 0;
@@ -10528,6 +10891,647 @@ impl Kernel {
             }
         }
         self.notify_ns_changed(ns_id);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sys_mount_nextroot_bridge(
+        &self,
+        vfs: &Vfs,
+        pid: u32,
+        ns: &Rc<RefCell<MountNamespace>>,
+        ns_id: vfs::NamespaceId,
+        sys_ns: &Rc<RefCell<MountNamespace>>,
+        sys_ns_id: vfs::NamespaceId,
+        src: &str,
+        target: &str,
+        canonical_target: &str,
+        fstype: Option<&str>,
+        raw_flags: u64,
+        data: Option<&str>,
+    ) -> Result<(), Errno> {
+        let clean_with_priv = mount_flags::accepted(raw_flags)?;
+        let clean = clean_with_priv & !mount_flags::MS_PRIVATE;
+
+        // 1. Propagation-only (`MS_PRIVATE [| MS_REC]` with no other action and empty `fstype`).
+        if (clean_with_priv & mount_flags::MS_PRIVATE) != 0
+            && (clean == 0 || clean == mount_flags::MS_REC)
+            && fstype.is_none_or(str::is_empty)
+        {
+            self.with_proc_scope(
+                INIT,
+                vfs.mount(INIT, src, canonical_target, None, raw_flags, None),
+            )
+            .await?;
+            self.with_proc_scope(pid, vfs.mount(pid, src, target, None, raw_flags, None))
+                .await?;
+            self.notify_ns_changed(sys_ns_id);
+            self.notify_ns_changed(ns_id);
+            return Ok(());
+        }
+
+        // 2. Symmetric `MS_REMOUNT` on both `sys_ns` and caller's `ns` with atomic rollback on
+        //    `sys_ns` if remounting caller's `ns` fails (e.g. `EBUSY` from open writable FDs).
+        if (clean & mount_flags::MS_REMOUNT) != 0 {
+            if (clean & mount_flags::MS_MOVE) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let is_rec_bind_remount =
+                (clean & mount_flags::MS_BIND) != 0 && (clean & mount_flags::MS_REC) != 0;
+            let saved_flags: Vec<(MountId, MountFlags)> = match self
+                .with_proc_scope(
+                    INIT,
+                    vfs.resolve_open(
+                        INIT,
+                        StartAnchor::Root,
+                        canonical_target,
+                        abi::O_PATH | abi::O_NOFOLLOW,
+                    ),
+                )
+                .await
+            {
+                Ok(vfs::walk::WalkResult::Found { pin, entry, .. })
+                    if entry.handle.node == pin.root_node() =>
+                {
+                    let root_id = pin.id();
+                    drop(pin);
+                    let sys_ref = sys_ns.borrow();
+                    let ids = if is_rec_bind_remount {
+                        sys_ref.collect_subtree_postorder(root_id)
+                    } else {
+                        vec![root_id]
+                    };
+                    ids.into_iter()
+                        .filter_map(|id| sys_ref.entry(id).map(|e| (id, e.slot.flags())))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+
+            self.with_proc_scope(
+                INIT,
+                vfs.mount(INIT, src, canonical_target, fstype, raw_flags, data),
+            )
+            .await?;
+
+            // Avoid running `CowFs::refresh_ro` twice when `data` contains `refresh`.
+            let mirror_data_owned = data.map(|d| {
+                d.split(',')
+                    .filter(|opt| !opt.is_empty() && *opt != "refresh")
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            let mirror_data = mirror_data_owned.as_deref().filter(|s| !s.is_empty());
+            if let Err(err) = self
+                .with_proc_scope(
+                    pid,
+                    vfs.mount(pid, src, target, fstype, raw_flags, mirror_data),
+                )
+                .await
+            {
+                if !saved_flags.is_empty() {
+                    let mut sys_mut = sys_ns.borrow_mut();
+                    for (mid, old_flags) in saved_flags {
+                        if let Some(entry) = sys_mut.entry(mid) {
+                            entry.slot.set_flags(old_flags);
+                        }
+                    }
+                    sys_mut.bump_generation();
+                }
+                return Err(err);
+            }
+            self.notify_ns_changed(sys_ns_id);
+            self.notify_ns_changed(ns_id);
+            return Ok(());
+        }
+
+        // 3. `MS_MOVE` onto `/run/nextroot` (or `/run/nextroot/...`).
+        if (clean & mount_flags::MS_MOVE) != 0 {
+            if (clean & (mount_flags::MS_BIND | mount_flags::MS_REMOUNT)) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let src_abs = if src.starts_with('/') {
+                src.to_string()
+            } else {
+                let cwd = self.with_proc_scope(pid, vfs.getcwd(pid)).await?;
+                if cwd == "/" {
+                    format!("/{src}")
+                } else {
+                    format!("{cwd}/{src}")
+                }
+            };
+            let sess_src_backing = match self
+                .with_proc_scope(
+                    pid,
+                    vfs.resolve_open(pid, StartAnchor::AtFdCwd, src, abi::O_PATH),
+                )
+                .await
+            {
+                Ok(vfs::walk::WalkResult::Found { pin, entry, .. })
+                    if entry.handle.node == pin.root_node() =>
+                {
+                    let b = Rc::clone(pin.backing());
+                    drop(pin);
+                    Some(b)
+                }
+                _ => None,
+            };
+            let shared_in_sys = if let Some(ref sb) = sess_src_backing {
+                match self
+                    .with_proc_scope(
+                        INIT,
+                        vfs.resolve_open(INIT, StartAnchor::Root, &src_abs, abi::O_PATH),
+                    )
+                    .await
+                {
+                    Ok(vfs::walk::WalkResult::Found { pin, entry, .. })
+                        if entry.handle.node == pin.root_node() =>
+                    {
+                        let same = Rc::ptr_eq(pin.backing(), sb);
+                        drop(pin);
+                        same
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            if shared_in_sys {
+                self.with_proc_scope(
+                    INIT,
+                    vfs.mount(INIT, &src_abs, canonical_target, None, raw_flags, None),
+                )
+                .await?;
+                if let Err(err) = self
+                    .with_proc_scope(pid, vfs.mount(pid, src, target, None, raw_flags, None))
+                    .await
+                {
+                    let _ = self
+                        .with_proc_scope(
+                            INIT,
+                            vfs.mount(
+                                INIT,
+                                canonical_target,
+                                &src_abs,
+                                None,
+                                mount_flags::MS_MOVE,
+                                None,
+                            ),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            } else {
+                let moved_ids = self
+                    .with_proc_scope(
+                        pid,
+                        vfs.mount_returning_ids(pid, src, target, None, raw_flags, None),
+                    )
+                    .await?;
+                let moved_root = *moved_ids.first().ok_or(Errno::EIO)?;
+                let topdown_ids: Vec<MountId> = ns
+                    .borrow()
+                    .collect_subtree_postorder(moved_root)
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let mirrors =
+                    extract_nextroot_mirrors(ns, &topdown_ids, canonical_target).await?;
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let mut attached_sys: Vec<(MountId, String)> = Vec::with_capacity(mirrors.len());
+                let mut attach_err: Option<Errno> = None;
+                for m in mirrors {
+                    match self
+                        .with_proc_scope(
+                            INIT,
+                            vfs.mount_on_namespace(
+                                sys_ns,
+                                &root_cred,
+                                m.backing,
+                                Some((m.root, m.root_in_fs)),
+                                &m.source,
+                                &m.target_path,
+                                m.flags,
+                                m.locked_flags,
+                                m.owner_uid,
+                            ),
+                        )
+                        .await
+                    {
+                        Ok(mid) => {
+                            if m.allow_other
+                                && let Some(e) = sys_ns.borrow().entry(mid)
+                            {
+                                e.slot.set_allow_other(true);
+                            }
+                            attached_sys.push((mid, m.target_path));
+                        }
+                        Err(e) => {
+                            attach_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = attach_err {
+                    for (mid, path) in attached_sys.into_iter().rev() {
+                        if let Err(um_err) = self
+                            .with_proc_scope(
+                                INIT,
+                                vfs.umount2_expected(
+                                    INIT,
+                                    &path,
+                                    umount_flags::UMOUNT_NOFOLLOW,
+                                    Some(mid),
+                                ),
+                            )
+                            .await
+                            && um_err != Errno::ENOENT
+                            && um_err != Errno::EINVAL
+                        {
+                            let _ = self
+                                .with_proc_scope(
+                                    INIT,
+                                    vfs.umount2_expected(
+                                        INIT,
+                                        &path,
+                                        umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+                                        Some(mid),
+                                    ),
+                                )
+                                .await;
+                        }
+                    }
+                    let _ = self
+                        .with_proc_scope(
+                            pid,
+                            vfs.mount(pid, target, src, None, mount_flags::MS_MOVE, None),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            }
+            self.notify_ns_changed(sys_ns_id);
+            self.notify_ns_changed(ns_id);
+            return Ok(());
+        }
+
+        // 4. New filesystem mount (`tmpfs`, `cowfs`, `overlay`, etc.) or `MS_BIND` (`| MS_REC`):
+        //    mount onto `sys_ns` via `INIT` and mirror the exact same `MountBacking`, `MountFlags`,
+        //    and `source` label onto caller's `ns`, rolling back `sys_ns` if attaching to `ns` fails.
+        let mount_src = if (clean & mount_flags::MS_BIND) != 0 && !src.starts_with('/') {
+            let cwd = self.with_proc_scope(pid, vfs.getcwd(pid)).await?;
+            if cwd == "/" {
+                format!("/{src}")
+            } else {
+                format!("{cwd}/{src}")
+            }
+        } else {
+            src.to_string()
+        };
+        let sys_before_ids = Self::collect_mount_ids(sys_ns);
+        let sys_ids = self
+            .with_proc_scope(
+                INIT,
+                vfs.mount_returning_ids(
+                    INIT,
+                    &mount_src,
+                    canonical_target,
+                    fstype,
+                    raw_flags,
+                    data,
+                ),
+            )
+            .await?;
+        let owned_sys_ids: BTreeSet<MountId> = sys_ids.iter().copied().collect();
+        let sys_root_id = *sys_ids.first().ok_or(Errno::EIO)?;
+        let mirrors = match extract_nextroot_mirrors(sys_ns, &sys_ids, canonical_target).await {
+            Ok(m) => m,
+            Err(err) => {
+                self.rollback_sys_nextroot_mount(
+                    vfs,
+                    sys_ns,
+                    sys_ns_id,
+                    canonical_target,
+                    sys_root_id,
+                    &owned_sys_ids,
+                    sys_before_ids,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let mut attached_in_caller: Vec<(MountId, String)> = Vec::with_capacity(mirrors.len());
+        let mut mirror_err: Option<Errno> = None;
+        for m in mirrors {
+            match self
+                .with_proc_scope(
+                    pid,
+                    vfs.mount_on_namespace(
+                        ns,
+                        &root_cred,
+                        m.backing,
+                        Some((m.root, m.root_in_fs)),
+                        &m.source,
+                        &m.target_path,
+                        m.flags,
+                        m.locked_flags,
+                        m.owner_uid,
+                    ),
+                )
+                .await
+            {
+                Ok(attached_id) => {
+                    if m.allow_other
+                        && let Some(e) = ns.borrow().entry(attached_id)
+                    {
+                        e.slot.set_allow_other(true);
+                    }
+                    attached_in_caller.push((attached_id, m.target_path));
+                }
+                Err(e) => {
+                    mirror_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = mirror_err {
+            for (mid, path) in attached_in_caller.into_iter().rev() {
+                if let Err(um_err) = self
+                    .with_proc_scope(
+                        pid,
+                        vfs.umount2_expected(pid, &path, umount_flags::UMOUNT_NOFOLLOW, Some(mid)),
+                    )
+                    .await
+                    && um_err != Errno::ENOENT
+                    && um_err != Errno::EINVAL
+                {
+                    let _ = self
+                        .with_proc_scope(
+                            pid,
+                            vfs.umount2_expected(
+                                pid,
+                                &path,
+                                umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+                                Some(mid),
+                            ),
+                        )
+                        .await;
+                }
+            }
+            self.rollback_sys_nextroot_mount(
+                vfs,
+                sys_ns,
+                sys_ns_id,
+                canonical_target,
+                sys_root_id,
+                &owned_sys_ids,
+                sys_before_ids,
+            )
+            .await;
+            return Err(err);
+        }
+
+        self.notify_ns_changed(sys_ns_id);
+        self.notify_ns_changed(ns_id);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_sys_nextroot_mount(
+        &self,
+        vfs: &Vfs,
+        sys_ns: &Rc<RefCell<MountNamespace>>,
+        sys_ns_id: vfs::NamespaceId,
+        canonical_target: &str,
+        sys_root_id: MountId,
+        owned_sys_ids: &BTreeSet<MountId>,
+        sys_before_ids: Vec<MountId>,
+    ) {
+        if let Err(um_err) = self
+            .with_proc_scope(
+                INIT,
+                vfs.umount2_expected_owned(
+                    INIT,
+                    canonical_target,
+                    umount_flags::UMOUNT_NOFOLLOW,
+                    sys_root_id,
+                    owned_sys_ids,
+                ),
+            )
+            .await
+            && um_err != Errno::ENOENT
+            && um_err != Errno::EINVAL
+        {
+            let _ = self
+                .with_proc_scope(
+                    INIT,
+                    vfs.umount2_expected_owned(
+                        INIT,
+                        canonical_target,
+                        umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+                        sys_root_id,
+                        owned_sys_ids,
+                    ),
+                )
+                .await;
+        }
+        self.evict_detached_mount_ids(sys_ns, sys_before_ids);
+        let _ = self.cleanup_unmounted_cowfs().await;
+        self.notify_ns_changed(sys_ns_id);
+    }
+
+    pub(crate) async fn sys_umount_core(
+        &self,
+        pid: u32,
+        target: String,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        let clean = umount_flags::accepted(flags)?;
+        let vfs = self.vfs_rt.borrow().vfs.clone();
+        let ns = vfs.process_namespace(pid)?;
+        let ns_id = ns.borrow().id();
+        let sys_ns = vfs.system_namespace();
+        let sys_ns_id = sys_ns.borrow().id();
+        let boot_stage = self.vfs_rt.borrow().boot_stage;
+
+        if let Ok(canonical_target) = self
+            .with_proc_scope(pid, vfs.resolve_canonical_mount_target(pid, &target))
+            .await
+            && is_nextroot_bridge_path(&canonical_target)
+        {
+            let proc_cred = vfs.process_cred(pid)?;
+            if proc_cred.identity.id != 0 {
+                return Err(Errno::EPERM);
+            }
+            if boot_stage == crate::boot_stage::BootStage::Stage2 && ns_id != sys_ns_id {
+                return self
+                    .sys_umount_nextroot_bridge(
+                        &vfs,
+                        pid,
+                        &ns,
+                        ns_id,
+                        &sys_ns,
+                        sys_ns_id,
+                        &target,
+                        &canonical_target,
+                        clean,
+                    )
+                    .await;
+            }
+        }
+
+        let before_ids = Self::collect_mount_ids(&ns);
+        self.with_proc_scope(pid, async move { vfs.umount2(pid, &target, flags).await })
+            .await?;
+        self.evict_detached_mount_ids(&ns, before_ids);
+        if clean & umount_flags::MNT_DETACH == 0 {
+            self.cleanup_unmounted_cowfs().await?;
+        }
+        self.notify_ns_changed(ns_id);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sys_umount_nextroot_bridge(
+        &self,
+        vfs: &Vfs,
+        pid: u32,
+        ns: &Rc<RefCell<MountNamespace>>,
+        ns_id: vfs::NamespaceId,
+        sys_ns: &Rc<RefCell<MountNamespace>>,
+        sys_ns_id: vfs::NamespaceId,
+        target: &str,
+        canonical_target: &str,
+        clean: u32,
+    ) -> Result<(), Errno> {
+        let caller_mirror: Option<NextrootMirrorEntry> = match self
+            .with_proc_scope(
+                pid,
+                vfs.resolve_open(
+                    pid,
+                    StartAnchor::AtFdCwd,
+                    target,
+                    abi::O_PATH | abi::O_NOFOLLOW,
+                ),
+            )
+            .await
+        {
+            Ok(vfs::walk::WalkResult::Found { pin, entry, .. })
+                if entry.handle.node == pin.root_node()
+                    && pin.id() != ns.borrow().root_mount_id() =>
+            {
+                let mid = pin.id();
+                drop(pin);
+                ns.borrow()
+                    .entry(mid)
+                    .map(|e| mirror_entry_from_mount(e, canonical_target.to_string()))
+            }
+            _ => None,
+        };
+        let sys_mid: Option<MountId> = match self
+            .with_proc_scope(
+                INIT,
+                vfs.resolve_open(
+                    INIT,
+                    StartAnchor::Root,
+                    canonical_target,
+                    abi::O_PATH | abi::O_NOFOLLOW,
+                ),
+            )
+            .await
+        {
+            Ok(vfs::walk::WalkResult::Found { pin, entry, .. })
+                if entry.handle.node == pin.root_node()
+                    && pin.id() != sys_ns.borrow().root_mount_id() =>
+            {
+                let mid = pin.id();
+                drop(pin);
+                Some(mid)
+            }
+            _ => None,
+        };
+
+        if caller_mirror.is_none() && sys_mid.is_none() {
+            return self
+                .with_proc_scope(pid, vfs.umount2(pid, target, clean))
+                .await;
+        }
+
+        // Preflight `sys_ns` busy check before detaching from caller's `ns` on ordinary umount.
+        if (clean & umount_flags::MNT_DETACH) == 0
+            && let Some(mid) = sys_mid
+            && sys_ns.borrow().entry(mid).is_some_and(|e| e.slot.is_busy())
+        {
+            return Err(Errno::EBUSY);
+        }
+
+        let before_caller_ids = Self::collect_mount_ids(ns);
+        let before_sys_ids = Self::collect_mount_ids(sys_ns);
+
+        if caller_mirror.is_some() {
+            self.with_proc_scope(pid, vfs.umount2(pid, target, clean))
+                .await?;
+        }
+
+        if let Some(mid) = sys_mid
+            && let Err(err) = self
+                .with_proc_scope(
+                    INIT,
+                    vfs.umount2_expected(
+                        INIT,
+                        canonical_target,
+                        clean | umount_flags::UMOUNT_NOFOLLOW,
+                        Some(mid),
+                    ),
+                )
+                .await
+        {
+            // Restore caller's namespace mount if `sys_ns` failed after caller unmounted (non-force).
+            if (clean & umount_flags::MNT_FORCE) == 0
+                && let Some(m) = caller_mirror
+            {
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                if let Ok(restored_id) = self
+                    .with_proc_scope(
+                        pid,
+                        vfs.mount_on_namespace(
+                            ns,
+                            &root_cred,
+                            m.backing,
+                            Some((m.root, m.root_in_fs)),
+                            &m.source,
+                            &m.target_path,
+                            m.flags,
+                            m.locked_flags,
+                            m.owner_uid,
+                        ),
+                    )
+                    .await
+                    && m.allow_other
+                    && let Some(e) = ns.borrow().entry(restored_id)
+                {
+                    e.slot.set_allow_other(true);
+                }
+            }
+            self.evict_detached_mount_ids(ns, before_caller_ids);
+            self.notify_ns_changed(ns_id);
+            return Err(err);
+        }
+
+        self.evict_detached_mount_ids(ns, before_caller_ids);
+        self.evict_detached_mount_ids(sys_ns, before_sys_ids);
+        if (clean & umount_flags::MNT_DETACH) == 0 {
+            self.cleanup_unmounted_cowfs().await?;
+        }
+        self.notify_ns_changed(ns_id);
+        self.notify_ns_changed(sys_ns_id);
         Ok(())
     }
 
@@ -11143,133 +12147,125 @@ impl Kernel {
                         flags,
                         data,
                     } => {
-                        let ns_id = vfs.process_namespace(pid).map(|n| n.borrow().id()).ok();
-                        let sys_before_ids = if pid == 1 {
-                            Some(Self::collect_mount_ids(&vfs.system_namespace()))
+                        if pid != INIT {
+                            let src_opt = if source.is_empty() {
+                                None
+                            } else {
+                                Some(source)
+                            };
+                            self.sys_mount_core(pid, src_opt, target, fstype, flags, data)
+                                .await
+                                .map(|()| Value::Null)
+                                .map_err(Into::into)
                         } else {
-                            None
-                        };
-                        let res = vfs
-                            .mount(
-                                pid,
-                                &source,
-                                &target,
-                                fstype.as_deref(),
-                                flags,
-                                data.as_deref(),
-                            )
-                            .await
-                            .map(|()| Value::Null)
-                            .map_err(Into::into);
-                        if res.is_ok()
-                            && let Some(nid) = ns_id
-                        {
-                            self.notify_ns_changed(nid);
-                            // Propagate PID 1 system mounts (e.g. `_netdev` / late `/etc/fstab`
-                            // mounts) to existing user session namespaces so active shells observe
-                            // system-level mounts without requiring a fresh login.
-                            if let Some(before_ids) = sys_before_ids
-                                && !target.starts_with("/sysroot")
-                                && !matches!(
-                                    target.as_str(),
-                                    "/mnt/local" | "/mnt/shared" | "/opt/private"
+                            let ns_id = vfs.process_namespace(pid).map(|n| n.borrow().id()).ok();
+                            let sys_before_ids = Some(Self::collect_mount_ids(&vfs.system_namespace()));
+                            let res = vfs
+                                .mount(
+                                    pid,
+                                    &source,
+                                    &target,
+                                    fstype.as_deref(),
+                                    flags,
+                                    data.as_deref(),
                                 )
+                                .await
+                                .map(|()| Value::Null)
+                                .map_err(Into::into);
+                            if res.is_ok()
+                                && let Some(nid) = ns_id
                             {
-                                let sys_ns = vfs.system_namespace();
-                                let prop_info = {
-                                    let ns_b = sys_ns.borrow();
-                                    ns_b.mounts().iter().rev().find_map(|(mid, m)| {
-                                        if !before_ids.contains(mid) {
-                                            Some((
-                                                Rc::clone(&m.slot.backing),
-                                                m.source.clone(),
-                                                m.slot.effective_flags(),
-                                            ))
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                };
-                                if let Some((backing, src_label, mflags)) = prop_info {
-                                    let sess_namespaces: Vec<(
-                                        vfs::NamespaceId,
-                                        Rc<RefCell<vfs::MountNamespace>>,
-                                    )> = {
-                                        let rt = self.vfs_rt.borrow();
-                                        rt.sessions
-                                            .values()
-                                            .map(|s| (s.mnt_ns.borrow().id(), Rc::clone(&s.mnt_ns)))
-                                            .collect()
+                                self.notify_ns_changed(nid);
+                                // Propagate PID 1 system mounts (e.g. `_netdev` / late `/etc/fstab`
+                                // mounts) to existing user session namespaces so active shells observe
+                                // system-level mounts without requiring a fresh login.
+                                if let Some(before_ids) = sys_before_ids
+                                    && !target.starts_with("/sysroot")
+                                    && !matches!(
+                                        target.as_str(),
+                                        "/mnt/local" | "/mnt/shared" | "/opt/private"
+                                    )
+                                {
+                                    let sys_ns = vfs.system_namespace();
+                                    let prop_info = {
+                                        let ns_b = sys_ns.borrow();
+                                        ns_b.mounts().iter().rev().find_map(|(mid, m)| {
+                                            if !before_ids.contains(mid) {
+                                                Some((
+                                                    Rc::clone(&m.slot.backing),
+                                                    m.source.clone(),
+                                                    m.slot.effective_flags(),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        })
                                     };
-                                    let mut root_cred = Cred::root();
-                                    root_cred.umask = 0;
-                                    let norm_t = {
-                                        let t = target.trim_end_matches('/');
-                                        if t.is_empty() { "/" } else { t }
-                                    };
-                                    for (snid, sns) in sess_namespaces {
-                                        let root_anchor = sns.borrow().root_anchor();
-                                        let mi =
-                                            format_mountinfo(&root_cred, &sns, &root_anchor, true)
-                                                .await;
-                                        let already = mi.lines().any(|line| {
-                                            line.split_whitespace().nth(4).is_some_and(|p| {
-                                                let u = unescape_mountinfo(p);
-                                                let n = u.trim_end_matches('/');
-                                                (if n.is_empty() { "/" } else { n }) == norm_t
-                                            })
-                                        });
-                                        if !already
-                                            && vfs
-                                                .mount_on_namespace(
-                                                    &sns,
-                                                    &root_cred,
-                                                    Rc::clone(&backing),
-                                                    None,
-                                                    &src_label,
-                                                    &target,
-                                                    mflags,
-                                                    0,
-                                                    None,
-                                                )
-                                                .await
-                                                .is_ok()
-                                        {
-                                            self.notify_ns_changed(snid);
+                                    if let Some((backing, src_label, mflags)) = prop_info {
+                                        let sess_namespaces: Vec<(
+                                            vfs::NamespaceId,
+                                            Rc<RefCell<vfs::MountNamespace>>,
+                                        )> = {
+                                            let rt = self.vfs_rt.borrow();
+                                            rt.sessions
+                                                .values()
+                                                .map(|s| {
+                                                    (s.mnt_ns.borrow().id(), Rc::clone(&s.mnt_ns))
+                                                })
+                                                .collect()
+                                        };
+                                        let mut root_cred = Cred::root();
+                                        root_cred.umask = 0;
+                                        let norm_t = {
+                                            let t = target.trim_end_matches('/');
+                                            if t.is_empty() { "/" } else { t }
+                                        };
+                                        for (snid, sns) in sess_namespaces {
+                                            let root_anchor = sns.borrow().root_anchor();
+                                            let mi = format_mountinfo(
+                                                &root_cred,
+                                                &sns,
+                                                &root_anchor,
+                                                true,
+                                            )
+                                            .await;
+                                            let already = mi.lines().any(|line| {
+                                                line.split_whitespace().nth(4).is_some_and(|p| {
+                                                    let u = unescape_mountinfo(p);
+                                                    let n = u.trim_end_matches('/');
+                                                    (if n.is_empty() { "/" } else { n }) == norm_t
+                                                })
+                                            });
+                                            if !already
+                                                && vfs
+                                                    .mount_on_namespace(
+                                                        &sns,
+                                                        &root_cred,
+                                                        Rc::clone(&backing),
+                                                        None,
+                                                        &src_label,
+                                                        &target,
+                                                        mflags,
+                                                        0,
+                                                        None,
+                                                    )
+                                                    .await
+                                                    .is_ok()
+                                            {
+                                                self.notify_ns_changed(snid);
+                                            }
                                         }
                                     }
                                 }
                             }
+                            res
                         }
-                        res
                     }
-                    Call::Umount2 { target, flags } => {
-                        let ns = vfs.process_namespace(pid).ok();
-                        let ns_id = ns.as_ref().map(|n| n.borrow().id());
-                        let before_ids =
-                            ns.as_ref().map(Self::collect_mount_ids).unwrap_or_default();
-                        let mut res = vfs
-                            .umount2(pid, &target, flags)
-                            .await
-                            .map(|()| Value::Null)
-                            .map_err(Into::into);
-                        if res.is_ok() {
-                            if let Some(ref ns_rc) = ns {
-                                self.evict_detached_mount_ids(ns_rc, before_ids);
-                            }
-                            if (flags & umount_flags::MNT_DETACH) == 0 {
-                                res = self
-                                    .cleanup_unmounted_cowfs()
-                                    .await
-                                    .map(|()| Value::Null)
-                                    .map_err(Into::into);
-                            }
-                            if let Some(nid) = ns_id {
-                                self.notify_ns_changed(nid);
-                            }
-                        }
-                        res
-                    }
+                    Call::Umount2 { target, flags } => self
+                        .sys_umount_core(pid, target, flags)
+                        .await
+                        .map(|()| Value::Null)
+                        .map_err(Into::into),
                     Call::Chdir { path } => vfs
                         .chdir(pid, &path)
                         .await
@@ -14811,7 +15807,7 @@ impl Kernel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn eval_ioctl(
+    pub(crate) async fn eval_ioctl(
         &self,
         vfs: &Vfs,
         pid: u32,
@@ -14840,6 +15836,9 @@ impl Kernel {
         }
         if crate::homed_bridge::is_homed_ioctl(request) {
             return Box::pin(self.homed_ioctl(vfs, pid, raw_fd, request, arg)).await;
+        }
+        if abi::boot_ctl::is_boot_ctl_ioctl(request) {
+            return Box::pin(self.boot_ctl_ioctl(vfs, pid, raw_fd, request, arg)).await;
         }
         if matches!(
             request,
@@ -15013,6 +16012,104 @@ impl Kernel {
         // 1b. Local `/dev/vdN`, mounted `FsType::Cowfs` dir, `/dev/loopN` archive fsck/mkfs, and
         //     `cowfsck --archive` regular-file verification (`BLK_*`, `COWFS_IOC_*`).
         if is_cowfs_or_blk_ioctl(request) {
+            if request == cowfs_ioctl::COWFS_IOC_REPART_LIST
+                || request == cowfs_ioctl::COWFS_IOC_REPART_GROW
+            {
+                let cred = vfs.process_cred(pid)?;
+                let file = vfs.process_fds(pid)?.borrow().get(raw_fd)?;
+                if file.access() == vfs::Access::Path {
+                    return Err(Errno::EBADF.into());
+                }
+                if !file.is_virtual() {
+                    let meta = file.metadata_as(&cred).await?;
+                    if meta.file_type == FileType::CharDevice
+                        && let Some(rdev) = meta.rdev.as_deref()
+                    {
+                        if let Some(dm_name) = vfs::dmcrypt::parse_dm_rdev(rdev) {
+                            if request == cowfs_ioctl::COWFS_IOC_REPART_LIST {
+                                if !file.access().reads() && cred.identity.id != 0 {
+                                    return Err(Errno::EBADF.into());
+                                }
+                                let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+                                let resp = repart_list_dm_cowfs(&dm_reg, dm_name).await?;
+                                return serde_json::to_value(resp)
+                                    .map_err(|_| abi::Error::from(Errno::EIO));
+                            }
+                            if cred.identity.id != 0 {
+                                return Err(Errno::EPERM.into());
+                            }
+                            let raw_payload = parse_bounded_ioctl_payload(&arg)?;
+                            let grow_req: abi::volume::RepartGrowReq =
+                                serde_json::from_slice(&raw_payload)
+                                    .map_err(|_| abi::Error::from(Errno::EINVAL))?;
+                            let dm_reg = Arc::clone(&self.vfs_rt.borrow().dm_reg);
+                            let resp = repart_grow_dm_cowfs(&dm_reg, dm_name, &grow_req).await?;
+                            return serde_json::to_value(resp)
+                                .map_err(|_| abi::Error::from(Errno::EIO));
+                        }
+                        if request == cowfs_ioctl::COWFS_IOC_REPART_GROW
+                            && let Some(vd_name) = vfs::vblk::parse_vblk_rdev(rdev)
+                        {
+                            if cred.identity.id != 0 {
+                                return Err(Errno::EPERM.into());
+                            }
+                            let raw_payload = parse_bounded_ioctl_payload(&arg)?;
+                            let grow_req: abi::volume::RepartGrowReq =
+                                serde_json::from_slice(&raw_payload)
+                                    .map_err(|_| abi::Error::from(Errno::EINVAL))?;
+                            grow_req
+                                .validate()
+                                .map_err(|msg| abi::Error::because(Errno::EINVAL, msg))?;
+                            let vblk_chk = Rc::clone(&self.vfs_rt.borrow().vblk);
+                            vblk_chk.device_for_rdev(rdev)?;
+                            let target_vol = grow_req.volume.clone().or_else(|| {
+                                vblk_chk.get(vd_name).map(|d| d.volume_id().to_string())
+                            });
+                            if let Some(ref vol_id) = target_vol {
+                                let mounted_fs = {
+                                    let rt = self.vfs_rt.borrow();
+                                    rt.root_cowfs
+                                        .as_ref()
+                                        .filter(|f| !f.is_closed() && f.volume_id().0 == *vol_id)
+                                        .cloned()
+                                        .or_else(|| {
+                                            rt.esp_cowfs
+                                                .as_ref()
+                                                .filter(|f| {
+                                                    !f.is_closed() && f.volume_id().0 == *vol_id
+                                                })
+                                                .cloned()
+                                        })
+                                        .or_else(|| {
+                                            rt.dps_cowfs
+                                                .iter()
+                                                .find(|f| {
+                                                    !f.is_closed() && f.volume_id().0 == *vol_id
+                                                })
+                                                .cloned()
+                                        })
+                                        .or_else(|| {
+                                            rt.cowfs_ctx
+                                                .borrow()
+                                                .active_volumes
+                                                .get(vol_id)
+                                                .filter(|f| !f.is_closed())
+                                                .cloned()
+                                        })
+                                };
+                                if let Some(fs) = mounted_fs {
+                                    let resp =
+                                        cowfs::ioctl::apply_repart_grow_on_fs(&fs, &grow_req)
+                                            .await?;
+                                    return serde_json::to_value(resp)
+                                        .map_err(|_| abi::Error::from(Errno::EIO));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Check `/dev/loopN` (refuse `COWFS_IOC_MKFS` with `EROFS`/`ENOTBLK`; support
             // `COWFS_IOC_FSCK` on bound archive), `--archive` regular file `COWFS_IOC_FSCK`,
             // and active-mount `EBUSY` guard for `COWFS_IOC_MKFS` (including RO-mounted volumes).
@@ -15223,8 +16320,33 @@ impl Kernel {
             } else {
                 vblk.ioctl_fd(vfs, pid, raw_fd, request, &payload).await?
             };
-            let val: Value =
+            let mut val: Value =
                 serde_json::from_slice(&reply_bytes).map_err(|_| abi::Error::from(Errno::EIO))?;
+            if request == cowfs_ioctl::COWFS_IOC_REPART_LIST
+                && let Ok(mut list_resp) =
+                    serde_json::from_value::<abi::volume::RepartListResp>(val.clone())
+            {
+                let rt = self.vfs_rt.borrow();
+                for v in &mut list_resp.volumes {
+                    let is_mounted = rt
+                        .root_cowfs
+                        .as_ref()
+                        .is_some_and(|f| !f.is_closed() && f.volume_id().0 == v.volume)
+                        || rt
+                            .esp_cowfs
+                            .as_ref()
+                            .is_some_and(|f| !f.is_closed() && f.volume_id().0 == v.volume)
+                        || rt
+                            .dps_cowfs
+                            .iter()
+                            .any(|f| !f.is_closed() && f.volume_id().0 == v.volume)
+                        || rt.cowfs_ctx.borrow().has_mounted_volume(&v.volume);
+                    if is_mounted {
+                        v.mounted = true;
+                    }
+                }
+                val = serde_json::to_value(&list_resp).map_err(|_| abi::Error::from(Errno::EIO))?;
+            }
             return Ok(val);
         }
 
@@ -18257,6 +19379,7 @@ mod l25c_ioctl_validation_tests {
             volatile_mode: false,
             init_path: "/usr/bin/init".to_string(),
             locked_at_stage: "stage1".to_string(),
+            attempt_id: None,
         };
         now_or_never(async {
             // Boot #1: lock `boot_policy`, set `active_boot_entry`, populate `ext_state`.

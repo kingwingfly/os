@@ -1829,6 +1829,29 @@ impl NativeHomedController {
         }
     }
 
+    /// Revoke all active `systemd-homed` session bindings at Stage 2 `soft-reboot` cutover:
+    /// flush dirty home volumes, unmount `/home/<user>`, tear down `dm-crypt` mappings (zeroizing
+    /// keys), clear `HomedRegistry`, and atomically clear `/run/homed/userdb/{passwd,group}`.
+    pub async fn deactivate_all_for_soft_reboot(
+        &mut self,
+        vfs: &Vfs,
+        dm_reg: &Arc<DmCryptRegistry>,
+    ) {
+        let root_cred = Cred::root();
+        let mounts = std::mem::take(&mut self.active_mounts);
+        for (_name, m) in mounts.into_iter().rev() {
+            let _ = m.cowfs.commit_tx_group().await;
+            let _ = vfs
+                .umount2_expected(1, &m.mount_path, 2 /* MNT_DETACH */, Some(m.mount_id))
+                .await;
+            let _ = m.cowfs.close_clean().await;
+            let _ = dm_reg.remove_mapping(&root_cred, &m.mapper_name).await;
+        }
+        self.registry = HomedRegistry::default();
+        self.stale_keyslots.clear();
+        let _ = project_userdb_atomic(vfs, &self.registry).await;
+    }
+
     /// Dispatch one `/dev/homed-ctl` ioctl request enforcing live caller credentials, `O_PATH`
     /// check, `S_IFCHR` `rdev == "homed-ctl"`, and zeroizing every sensitive secret.
     #[allow(clippy::too_many_arguments)]

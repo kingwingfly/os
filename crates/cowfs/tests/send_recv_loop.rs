@@ -295,6 +295,7 @@ fn c02_c03_c04_mkfs_subvols_snapshots_and_mounted_dir_ioctls() {
         label: Some("data-disk".into()),
         volume: None,
         role: None,
+        repart_factory_reset: None,
     })
     .unwrap();
     let mk_bytes =
@@ -329,6 +330,7 @@ fn c02_c03_c04_mkfs_subvols_snapshots_and_mounted_dir_ioctls() {
         label: Some("reformatted".into()),
         volume: None,
         role: None,
+        repart_factory_reset: None,
     })
     .unwrap();
     let mk2: CowfsInfoResp = serde_json::from_slice(
@@ -1361,6 +1363,7 @@ fn audit_regressions_subvol_busy_ro_mkfs_empty_root_epoch_parity_and_c04_fork_gc
         label: Some("reformat-while-ro".into()),
         volume: None,
         role: None,
+        repart_factory_reset: None,
     };
     assert_eq!(
         run(vfs::vblk::VolumeDevice::cowfs_mkfs(

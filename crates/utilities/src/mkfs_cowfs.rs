@@ -276,6 +276,7 @@ pub(crate) fn run_with(
         label: parsed.label,
         volume: None,
         role: parsed.role,
+        repart_factory_reset: None,
     };
     let info = match backend.mkfs(&target, &req) {
         Ok(info) => info,
@@ -412,6 +413,7 @@ mod tests {
             label: None,
             volume: None,
             role: None,
+            repart_factory_reset: None,
         };
         mkfs.mkfs("/dev/vd1", &request).unwrap();
         assert!(formatted.get());
@@ -567,6 +569,7 @@ mod tests {
             label: None,
             volume: None,
             role: Some(VolumeRole::Var),
+            repart_factory_reset: None,
         };
         mkfs.mkfs("/dev/mapper/p4var", &req).unwrap();
         assert!(ioctl_seen.get());

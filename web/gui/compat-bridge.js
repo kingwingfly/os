@@ -120,6 +120,7 @@ export function installDesktopCompatBridge({
   let areaEl = null;
   let started = false;
   let desktopActive = false;
+  let hadGraphicalSession = false;
   let bootPromise = null;
   let desktopReadyResolve = null;
   const desktopReady = new Promise(resolve => { desktopReadyResolve = resolve; });
@@ -2011,6 +2012,7 @@ export function installDesktopCompatBridge({
       // while tearing down the previous compositor does NOT abort the replacement seat (#128).
       activeEpoch = ++sessionEpoch;
       desktopActive = true;
+      hadGraphicalSession = true;
       callbacks.onGraphicalEnded?.(false);
       sendViewport();
       void loadUserSettingsFromDisk();
@@ -2129,16 +2131,74 @@ export function installDesktopCompatBridge({
           error: () => {},
         });
       }
+      const isTransientBootControlError = err => {
+        const errno = err?.errno;
+        if (
+          errno === 'ECONNRESET'
+          || errno === 'ENOENT'
+          || errno === 'ECONNREFUSED'
+          || errno === 'EAGAIN'
+          || errno === 'EPIPE'
+        ) {
+          return true;
+        }
+        const msg = String(err?.detail ?? err?.message ?? '');
+        return /Connection reset by peer|No such file or directory|Connection refused|Resource temporarily unavailable|Broken pipe/i.test(msg);
+      };
+      const restartGraphicalAfterSoftReboot = async () => {
+        const deadline = Date.now() + 12_000;
+        let delayMs = 50;
+        for (let attempt = 0; ; attempt++) {
+          const seqBefore = bootSeq;
+          try {
+            return await api.restartGraphical();
+          } catch (err) {
+            const superseded = bootSeq !== seqBefore + 1;
+            if (
+              superseded
+              || systemPoweredOff
+              || powerActionInFlight
+              || !isTransientBootControlError(err)
+              || Date.now() >= deadline
+            ) {
+              console.warn('desktop-shell soft-reboot restart failed:', err);
+              return { supported: false };
+            }
+            console.warn(
+              `desktop-shell soft-reboot restart transient ${err?.errno || 'error'} (attempt ${attempt + 1}), retrying:`,
+              err,
+            );
+            const waitMs = Math.min(delayMs, Math.max(0, deadline - Date.now()));
+            if (waitMs > 0) {
+              await new Promise(r => setTimeout(r, waitMs));
+            }
+            if (bootSeq !== seqBefore + 1 || systemPoweredOff || powerActionInFlight || Date.now() >= deadline) {
+              console.warn('desktop-shell soft-reboot restart failed:', err);
+              return { supported: false };
+            }
+            delayMs = Math.min(delayMs * 2, 500);
+          }
+        }
+      };
       port.on('gui-display', handleDisplayCmd);
       port.on('system-reboot', info => {
         powerActionInFlight = false;
         desktopActive = false;
+        hadGraphicalSession = false;
         reloadPageForReboot(Boolean(info?.bootMenu));
+      });
+      port.on('system-soft-reboot', info => {
+        powerActionInFlight = false;
+        window.dispatchEvent(new CustomEvent('os:soft-reboot', { detail: info ?? {} }));
+        if ((desktopActive || hadGraphicalSession) && supported && !systemPoweredOff) {
+          void restartGraphicalAfterSoftReboot();
+        }
       });
       port.on('system-poweroff', () => {
         powerActionInFlight = false;
         systemPoweredOff = true;
         desktopActive = false;
+        hadGraphicalSession = false;
         dismissOneTimeSecretDialogs();
         callbacks.onGraphicalEnded?.(false);
         callbacks.onSystemPoweroff?.(true);
@@ -2190,20 +2250,6 @@ export function installDesktopCompatBridge({
           console.warn('gui-session-rebind failed:', err);
         });
       });
-      const isTransientBootControlError = err => {
-        const errno = err?.errno;
-        if (
-          errno === 'ECONNRESET'
-          || errno === 'ENOENT'
-          || errno === 'ECONNREFUSED'
-          || errno === 'EAGAIN'
-          || errno === 'EPIPE'
-        ) {
-          return true;
-        }
-        const msg = String(err?.detail ?? err?.message ?? '');
-        return /Connection reset by peer|No such file or directory|Connection refused|Resource temporarily unavailable|Broken pipe/i.test(msg);
-      };
       const bootInitialWithRetry = async () => {
         const deadline = Date.now() + 12_000;
         let delayMs = 50;
@@ -2314,6 +2360,7 @@ export function installDesktopCompatBridge({
           throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
         }
         desktopActive = false;
+        hadGraphicalSession = false;
         reloadPageForReboot(Boolean(openBootMenu || res?.bootMenu));
       } catch (err) {
         powerActionInFlight = false;
@@ -2333,6 +2380,7 @@ export function installDesktopCompatBridge({
         }
         systemPoweredOff = true;
         desktopActive = false;
+        hadGraphicalSession = false;
         dismissOneTimeSecretDialogs();
         callbacks.onGraphicalEnded?.(false);
         callbacks.onSystemPoweroff?.(true);

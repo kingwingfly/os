@@ -13,6 +13,7 @@
 //! attach lazily on first remote use through `ServiceAuth v2` (`POST /api/service-auth`), fencing
 //! `(instance_id, host_proof)` and immediately revoking remote credentials on exit, `SIGKILL`,
 //! privilege drop, or login-scope end.
+pub mod boot_ctl;
 pub mod boot_stage;
 mod cloud_session;
 mod cloudfs;
@@ -2028,7 +2029,7 @@ pub(crate) fn builtin_app_id_for_verified_service(service: &str) -> Option<&'sta
     }
 }
 
-fn verified_service(
+pub(crate) fn verified_service(
     exec: &Exec,
     trusted_digests: &HashMap<String, String>,
 ) -> Option<&'static str> {
@@ -2239,6 +2240,10 @@ impl Kernel {
                 format!("invalid trust anchor: {e}"),
             ))
         })?;
+        self.vfs_rt
+            .borrow_mut()
+            .boot_ctl
+            .anchor_trust(&trust, Some(trust_json.as_bytes()), now_secs());
         self.install_boot_trust(trust);
         Ok(())
     }

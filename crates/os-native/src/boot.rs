@@ -97,16 +97,40 @@ impl NativeOsHost {
     /// 3. Stage 2: wait for `switch_root` -> `/usr/bin/init` -> `/run/os/boot-healthy`.
     /// 4. Optionally launch the console shell on PTY 0 (`/dev/pts/0`).
     pub fn boot(cfg: NativeBootConfig) -> Result<Self, String> {
-        let trust_override = cfg
+        let host_security = crate::boot_ctl::load_host_security_state(&cfg.state_dir)?;
+        let persisted_anchor = crate::boot_ctl::load_host_trust_anchor(&cfg.state_dir)?;
+        let trust_with_raw = cfg
             .trust_path
             .as_ref()
-            .map(|path| crate::release::load_external_trust(&cfg.bundle_dir, path))
+            .map(|path| crate::release::load_external_trust_with_raw(&cfg.bundle_dir, path))
             .transpose()?;
-        let release = VerifiedReleaseBundle::load(
+        let (effective_trust_override, anchor_raw) = match (trust_with_raw, persisted_anchor) {
+            (Some((cli_trust, _cli_raw)), Some((stored_trust, stored_raw)))
+                if stored_trust.epoch > cli_trust.epoch
+                    && !stored_trust.release_keys.is_empty()
+                    && !stored_trust.release_slh_keys.is_empty() =>
+            {
+                let eff = crate::boot_ctl::apply_security_state_to_trust(
+                    &stored_trust,
+                    &host_security,
+                );
+                (Some(eff), Some(stored_raw))
+            }
+            (Some((cli_trust, cli_raw)), _) => {
+                let eff =
+                    crate::boot_ctl::apply_security_state_to_trust(&cli_trust, &host_security);
+                (Some(eff), Some(cli_raw))
+            }
+            (None, _) => (None, None),
+        };
+        let mut release = VerifiedReleaseBundle::load(
             &cfg.bundle_dir,
-            trust_override.as_ref(),
+            effective_trust_override.as_ref(),
             cfg.allow_unsigned_dev,
         )?;
+        if let Some(raw) = anchor_raw {
+            release.trust_raw = Some(raw);
+        }
         let release_id = release.release_id.clone();
         let instance_id = try_new_uuid_v4().map_err(|e| format!("instance entropy: {e:?}"))?;
 
@@ -395,6 +419,46 @@ impl NativeOsHost {
     /// Blocking inspection snapshot of the live OS instance.
     pub fn inspect_blocking(&self) -> HostInspect {
         self.kernel.call_sync(|reply| KernelCmd::Inspect { reply })
+    }
+
+    /// Wait up to `timeout` for PID 1 on this live `NativeOsHost` to reach `/run/os/boot-healthy`
+    /// (used after Stage 2 in-place `systemd-soft-reboot` cutover without restarting the host).
+    pub fn wait_for_boot_healthy(&self, timeout: Duration) -> Result<HostInspect, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let info = self
+                .kernel
+                .try_call_sync_deadline(deadline, |reply| KernelCmd::Inspect { reply })
+                .map_err(|e| format!("inspect while waiting for /run/os/boot-healthy: {e:?}"))?;
+            if info.boot_healthy {
+                return Ok(info);
+            }
+            if !info.pids.contains(&1) {
+                return Err(format!(
+                    "PID 1 exited before /run/os/boot-healthy (stage={}, pids={:?})",
+                    info.stage, info.pids
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for /run/os/boot-healthy (stage={}, pids={:?})",
+                    info.stage, info.pids
+                ));
+            }
+            let seq = self.kernel.wake.current();
+            self.kernel.wake.wait_since(
+                seq,
+                Duration::from_millis(25)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    /// Read the completed Stage 2 `systemd-soft-reboot` counter from `/run/os/soft-reboot-count`.
+    pub fn soft_reboot_count_blocking(&self) -> Result<u64, Errno> {
+        let bytes = self.read_file_bytes_as_root(abi::boot_ctl::SOFT_REBOOT_COUNT_PATH)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Errno::EINVAL)?;
+        text.trim().parse::<u64>().map_err(|_| Errno::EINVAL)
     }
 
     /// Async inspection snapshot of the live OS instance.

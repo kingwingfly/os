@@ -121,6 +121,9 @@ mod helpers {
         }
 
         pub fn permits_boot_health(&self, manager: &ServiceManager) -> bool {
+            if self.0.contains_key("boot-complete.target") {
+                return false;
+            }
             if !self.0.values().any(|f| f.required) {
                 return true;
             }
@@ -153,15 +156,17 @@ mod helpers {
 
     /// Gates publication of `/run/os/boot-healthy` so PID 1 refuses to mark boot healthy while
     /// Stage 2 `_netdev` extension auto-merge is deferred (`R4-H8`), re-verifies live required
-    /// unit health when deferred Stage 2 merge succeeds (`R5-M18`), and latches
+    /// unit health when deferred Stage 2 merge succeeds (`R5-M18`), latches
     /// `boot_healthy_published = true` ONLY AFTER writing `/run/os/boot-healthy` succeeds
-    /// (`R5-L8`).
+    /// (`R5-L8`), and tracks automatic `BOOT_IOC_BLESS` completion once `boot-complete.target`
+    /// is active (Phase 5 #136).
     #[derive(Clone, Copy, Debug, Default)]
     pub struct BootHealthGate {
         pub is_system: bool,
         pub stage2_ext_deferred: bool,
         pub boot_healthy_requested: bool,
         pub boot_healthy_published: bool,
+        pub boot_blessed: bool,
     }
 
     impl BootHealthGate {
@@ -171,6 +176,7 @@ mod helpers {
                 stage2_ext_deferred,
                 boot_healthy_requested: false,
                 boot_healthy_published: false,
+                boot_blessed: false,
             }
         }
 
@@ -179,6 +185,41 @@ mod helpers {
                 && !self.stage2_ext_deferred
                 && failed.permits_boot_health(manager)
                 && manager.is_boot_healthy()
+        }
+
+        /// True when `boot-complete.target` is active (or absent from a minimal synthetic test
+        /// graph that does not register `boot-complete.target`).
+        pub fn boot_complete_active(manager: &ServiceManager) -> bool {
+            if manager.graph().unit("boot-complete.target").is_some() {
+                manager.unit_state("boot-complete.target") == Some(UnitState::Active)
+            } else {
+                true
+            }
+        }
+
+        /// Invoke `bless_fn` (`BOOT_IOC_BLESS`) right after `/run/os/boot-healthy` has been
+        /// published AND `boot-complete.target` is active, latching `boot_blessed = true` only
+        /// on `Ok(())`.
+        pub fn bless_if_ready<F>(
+            &mut self,
+            failed: &FailedUnits,
+            manager: &ServiceManager,
+            bless_fn: F,
+        ) -> Result<bool, String>
+        where
+            F: FnOnce() -> Result<(), String>,
+        {
+            if !self.boot_blessed
+                && self.boot_healthy_published
+                && self.permits_publish(failed, manager)
+                && Self::boot_complete_active(manager)
+            {
+                bless_fn()?;
+                self.boot_blessed = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
 
         /// Record `ManagerAction::MarkBootHealthy` and attempt to publish `/run/os/boot-healthy`
@@ -242,6 +283,7 @@ mod helpers {
         /// Clear published state when a mandatory post-boot/`_netdev` failure invalidates health.
         pub fn on_mandatory_failure(&mut self) {
             self.boot_healthy_published = false;
+            self.boot_blessed = false;
         }
 
         fn try_publish_with<F>(
@@ -270,6 +312,61 @@ mod helpers {
         }
     }
 
+    /// Apply a systemd-style `<unit>.d/*.conf` drop-in snippet to `spec`.
+    ///
+    /// Currently supports `[Service]` `LoadCredentialEncrypted=<name>[:<path>]` (an empty value
+    /// resets the unit's `load_credential_encrypted` list). Unknown sections, unknown keys, or
+    /// malformed directives fail closed.
+    pub fn apply_service_dropin_conf(spec: &mut UnitSpec, text: &str) -> Result<(), String> {
+        let mut section: Option<&str> = None;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let sec = line[1..line.len() - 1].trim();
+                if sec != "Service" {
+                    return Err(format!(
+                        "line {line_no}: unsupported drop-in section '[{sec}]' (expected [Service])"
+                    ));
+                }
+                section = Some(sec);
+                continue;
+            }
+            let Some(active_section) = section else {
+                return Err(format!(
+                    "line {line_no}: directive outside section header"
+                ));
+            };
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                return Err(format!(
+                    "line {line_no}: drop-in directive missing '=' separator"
+                ));
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            match (active_section, key) {
+                ("Service", "LoadCredentialEncrypted") => {
+                    if val.is_empty() {
+                        spec.load_credential_encrypted.clear();
+                    } else {
+                        let parsed = os_services::unit::parse_load_credential_encrypted_entry(val)
+                            .map_err(|e| format!("line {line_no}: {e}"))?;
+                        spec.load_credential_encrypted.push(parsed);
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "line {line_no}: unsupported drop-in key '{key}' in [{active_section}]"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_units_from_dir(
         dir: &Path,
         units: &mut BTreeMap<String, UnitSpec>,
@@ -283,21 +380,32 @@ mod helpers {
             Err(e) => return Err(format!("read {}: {e}", dir.display())),
         };
         let mut paths = Vec::new();
+        let mut dropin_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
         for entry in entries {
             let path = entry
                 .map_err(|e| format!("read {}: {e}", dir.display()))?
                 .path();
-            if path.extension().is_some_and(|e| e == "json")
-                && !path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .starts_with('.')
-            {
+            let fname = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if fname.starts_with('.') {
+                continue;
+            }
+            if path.extension().is_some_and(|e| e == "json") {
                 paths.push(path);
+            } else if let Some(unit_name) = fname.strip_suffix(".d")
+                && [".service", ".mount", ".target"]
+                    .iter()
+                    .any(|s| unit_name.ends_with(s))
+                && path.is_dir()
+            {
+                dropin_dirs.push((unit_name.to_owned(), path));
             }
         }
         paths.sort();
+        dropin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
         for path in paths {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let canonical = [".service", ".mount", ".target"]
@@ -358,6 +466,96 @@ mod helpers {
                         format!("invalid override {}: {error}", path.display()),
                         replaced,
                     );
+                }
+            }
+        }
+        for (unit_name, dropin_dir) in dropin_dirs {
+            let Some(existing) = units.get(&unit_name).cloned() else {
+                continue;
+            };
+            let mut conf_paths = Vec::new();
+            let dir_iter = match fs::read_dir(&dropin_dir) {
+                Ok(it) => it,
+                Err(e) => {
+                    let replaced = units.remove(&unit_name);
+                    failed.record(
+                        unit_name,
+                        format!("read drop-in dir {}: {e}", dropin_dir.display()),
+                        replaced,
+                    );
+                    continue;
+                }
+            };
+            let mut read_err = None;
+            for entry in dir_iter {
+                match entry {
+                    Ok(e) => {
+                        let p = e.path();
+                        let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                        if !fname.starts_with('.') && p.extension().is_some_and(|ext| ext == "conf")
+                        {
+                            conf_paths.push(p);
+                        }
+                    }
+                    Err(e) => {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = read_err {
+                let replaced = units.remove(&unit_name);
+                failed.record(
+                    unit_name,
+                    format!("read drop-in dir {}: {err}", dropin_dir.display()),
+                    replaced,
+                );
+                continue;
+            }
+            if conf_paths.is_empty() {
+                continue;
+            }
+            conf_paths.sort();
+            let mut updated = existing;
+            let mut dropin_err: Option<(std::path::PathBuf, String)> = None;
+            for conf_path in conf_paths {
+                let applied = read_to_string_bounded(
+                    &conf_path,
+                    os_services::unit::MAX_UNIT_SPEC_BYTES,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|text| apply_service_dropin_conf(&mut updated, &text));
+                if let Err(err) = applied {
+                    dropin_err = Some((conf_path, err));
+                    break;
+                }
+            }
+            let validated = match dropin_err {
+                Some((conf_path, err)) => Err(format!(
+                    "invalid drop-in {}: {err}",
+                    conf_path.display()
+                )),
+                None => updated
+                    .validate()
+                    .and_then(|()| {
+                        updated
+                            .authorize_for_manager(manager_uid)
+                            .map_err(|e| e.to_string())
+                    })
+                    .map_err(|err| {
+                        format!(
+                            "invalid drop-in under {}: {err}",
+                            dropin_dir.display()
+                        )
+                    }),
+            };
+            match validated {
+                Ok(()) => {
+                    units.insert(unit_name, updated);
+                }
+                Err(msg) => {
+                    let replaced = units.remove(&unit_name);
+                    failed.record(unit_name, msg, replaced);
                 }
             }
         }
@@ -560,6 +758,267 @@ mod helpers {
         let _resp: abi::ext_ctl::ExtStage2AutoMergeResp = serde_json::from_value(ioctl_val)
             .map_err(|e| format!("invalid EXT_IOC_STAGE2_AUTO_MERGE response: {e}"))?;
         Ok(())
+    }
+
+    /// Outcome of PID 1 automatic `BOOT_IOC_BLESS` right after `boot-complete.target` and
+    /// `/run/os/boot-healthy` publication (`Phase 5 #136`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum BootBlessOutcome {
+        /// Legacy host without `/dev/boot-ctl` (`ENOENT` on open).
+        NoDevice,
+        /// `/dev/boot-ctl` exists but no active boot attempt is tracked.
+        NoActiveAttempt,
+        /// Current boot attempt was blessed `Good` against its exact `attempt_id`.
+        Blessed(Box<abi::boot_ctl::BootBlessResp>),
+    }
+
+    fn open_boot_ctl_rw<F>(batch: &mut F) -> Result<Option<u32>, String>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        let open_reply = batch(&[abi::Call::Open {
+            path: abi::boot_ctl::BOOT_CTL_DEVICE.to_string(),
+            flags: abi::O_RDWR | abi::O_NOFOLLOW,
+            mode: 0,
+            size: None,
+            sha256: None,
+            version: None,
+        }])
+        .map_err(|e| format!("open {}: {e}", abi::boot_ctl::BOOT_CTL_DEVICE))?;
+        let open_val = match open_reply
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing /dev/boot-ctl open result".to_string())?
+            .into_result()
+        {
+            Ok(v) => v,
+            Err(e) if e.errno == Errno::ENOENT => return Ok(None),
+            Err(e) => return Err(format!("open {}: {e}", abi::boot_ctl::BOOT_CTL_DEVICE)),
+        };
+        let fd = open_val["fd"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "invalid /dev/boot-ctl descriptor".to_string())?;
+        let stat = serde_json::from_value::<abi::Stat>(open_val["stat"].clone());
+        let is_boot_ctl = stat.is_ok_and(|st| {
+            (st.mode & abi::S_IFMT) == abi::S_IFCHR && st.rdev.as_deref() == Some("boot-ctl")
+        });
+        if !is_boot_ctl {
+            let _ = batch(&[abi::Call::Close { fd: fd.into() }]);
+            return Err(format!(
+                "{} is not the boot-ctl character device",
+                abi::boot_ctl::BOOT_CTL_DEVICE
+            ));
+        }
+        Ok(Some(fd))
+    }
+
+    /// Automatically bless the active boot attempt (`BootBlessAction::Good`) on `/dev/boot-ctl`
+    /// right after `BootHealthGate` publishes `/run/os/boot-healthy` and `boot-complete.target`
+    /// is active (`Phase 5 #136`).
+    ///
+    /// Ignores `Errno::ENOENT` ONLY when `/dev/boot-ctl` does not exist (legacy non-boot-ctl
+    /// hosts). Reads the active `attempt_id` from `BOOT_IOC_STATUS` (falling back to
+    /// `/run/os/boot-attempt.json` via `read_attempt_json`), then invokes `BOOT_IOC_BLESS` with
+    /// `expected_attempt_id: Some(attempt_id)`.
+    pub fn bless_boot_good_with<F, R>(
+        mut batch: F,
+        read_attempt_json: R,
+    ) -> Result<BootBlessOutcome, String>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+        R: FnOnce() -> io::Result<Option<String>>,
+    {
+        let Some(fd) = open_boot_ctl_rw(&mut batch)? else {
+            return Ok(BootBlessOutcome::NoDevice);
+        };
+
+        let result = (|| -> Result<BootBlessOutcome, String> {
+            let status_reply = batch(&[abi::Call::Ioctl {
+                fd: fd.into(),
+                request: abi::boot_ctl::BOOT_IOC_STATUS,
+                arg: serde_json::json!({}),
+            }])
+            .map_err(|e| format!("BOOT_IOC_STATUS ioctl: {e}"))?;
+            let status_val = status_reply
+                .results
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missing BOOT_IOC_STATUS reply".to_string())?
+                .into_result()
+                .map_err(|e| format!("BOOT_IOC_STATUS failed: {e}"))?;
+            let status_resp: abi::boot_ctl::BootStatusResp = serde_json::from_value(status_val)
+                .map_err(|e| format!("invalid BOOT_IOC_STATUS response: {e}"))?;
+
+            let attempt_id = if let Some(active) = status_resp.active_attempt {
+                if active.attempt_id == 0 {
+                    return Err("BOOT_IOC_STATUS returned invalid attempt_id 0".into());
+                }
+                active.attempt_id
+            } else {
+                match read_attempt_json()
+                    .map_err(|e| format!("read {}: {e}", abi::boot_ctl::BOOT_ATTEMPT_RUNTIME_PATH))?
+                {
+                    Some(raw) => {
+                        let active: abi::boot_ctl::ActiveBootAttempt = serde_json::from_str(&raw)
+                            .map_err(|e| {
+                                format!(
+                                    "parse {}: {e}",
+                                    abi::boot_ctl::BOOT_ATTEMPT_RUNTIME_PATH
+                                )
+                            })?;
+                        if active.attempt_id == 0 {
+                            return Err("boot-attempt.json contains invalid attempt_id 0".into());
+                        }
+                        active.attempt_id
+                    }
+                    None => return Ok(BootBlessOutcome::NoActiveAttempt),
+                }
+            };
+
+            let bless_req = abi::boot_ctl::BootBlessReq {
+                action: abi::boot_ctl::BootBlessAction::Good,
+                expected_attempt_id: Some(attempt_id),
+            };
+            let arg = serde_json::to_value(&bless_req)
+                .map_err(|e| format!("encode BOOT_IOC_BLESS req: {e}"))?;
+            let bless_reply = batch(&[abi::Call::Ioctl {
+                fd: fd.into(),
+                request: abi::boot_ctl::BOOT_IOC_BLESS,
+                arg,
+            }])
+            .map_err(|e| format!("BOOT_IOC_BLESS ioctl: {e}"))?;
+            let bless_val = bless_reply
+                .results
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missing BOOT_IOC_BLESS reply".to_string())?
+                .into_result()
+                .map_err(|e| format!("BOOT_IOC_BLESS failed: {e}"))?;
+            let bless_resp: abi::boot_ctl::BootBlessResp = serde_json::from_value(bless_val)
+                .map_err(|e| format!("invalid BOOT_IOC_BLESS response: {e}"))?;
+            if bless_resp.attempt.attempt_id != attempt_id
+                || bless_resp.attempt.status != abi::boot_ctl::BootAttemptStatus::Good
+            {
+                return Err(format!(
+                    "BOOT_IOC_BLESS returned unexpected attempt {} status {}",
+                    bless_resp.attempt.attempt_id, bless_resp.attempt.status
+                ));
+            }
+            Ok(BootBlessOutcome::Blessed(Box::new(bless_resp)))
+        })();
+
+        let _ = batch(&[abi::Call::Close { fd: fd.into() }]);
+        result
+    }
+
+    /// Invoke `BOOT_IOC_SOFT_REBOOT_EXEC` (`0x5457_0609`) on `/dev/boot-ctl` and validate the
+    /// returned [`abi::boot_ctl::BootSoftRebootExecResp`] (`Phase 5 #136`).
+    pub fn invoke_boot_ctl_soft_reboot_exec_with<F>(
+        mut batch: F,
+    ) -> Result<abi::boot_ctl::BootSoftRebootExecResp, String>
+    where
+        F: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+    {
+        let Some(fd) = open_boot_ctl_rw(&mut batch)? else {
+            return Err(format!(
+                "{} does not exist (soft-reboot unavailable)",
+                abi::boot_ctl::BOOT_CTL_DEVICE
+            ));
+        };
+        let ioctl_res = batch(&[abi::Call::Ioctl {
+            fd: fd.into(),
+            request: abi::boot_ctl::BOOT_IOC_SOFT_REBOOT_EXEC,
+            arg: serde_json::json!({}),
+        }]);
+        // Kernel closes non-stdio FDs during atomic cutover; best-effort close handles failure
+        // paths cleanly and ignores EBADF on success.
+        let _ = batch(&[abi::Call::Close { fd: fd.into() }]);
+        let ioctl_reply =
+            ioctl_res.map_err(|e| format!("BOOT_IOC_SOFT_REBOOT_EXEC ioctl: {e}"))?;
+        let ioctl_val = ioctl_reply
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing BOOT_IOC_SOFT_REBOOT_EXEC reply".to_string())?
+            .into_result()
+            .map_err(|e| format!("BOOT_IOC_SOFT_REBOOT_EXEC failed: {e}"))?;
+        let resp: abi::boot_ctl::BootSoftRebootExecResp = serde_json::from_value(ioctl_val)
+            .map_err(|e| format!("invalid BOOT_IOC_SOFT_REBOOT_EXEC response: {e}"))?;
+        let valid_path = resp.reexec_path.starts_with('/')
+            && !resp.reexec_path.contains('\0')
+            && resp.reexec_path.len() <= abi::PATH_MAX
+            && resp.reexec_path != "/"
+            && !resp.reexec_path.ends_with('/')
+            && resp.reexec_path[1..]
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+        if !valid_path {
+            return Err(format!(
+                "BOOT_IOC_SOFT_REBOOT_EXEC returned invalid reexec_path '{}'",
+                resp.reexec_path
+            ));
+        }
+        if resp.attempt_id == 0 {
+            return Err("BOOT_IOC_SOFT_REBOOT_EXEC returned invalid attempt_id 0".into());
+        }
+        Ok(resp)
+    }
+
+    /// Build the PID 1 environment for in-place `execve` after `BOOT_IOC_SOFT_REBOOT_EXEC`,
+    /// guaranteeing `OS_SOFT_REBOOT_COUNT=<soft_reboot_count>` is set.
+    pub fn build_soft_reboot_env(
+        base_env: &[(String, String)],
+        soft_reboot_count: u64,
+    ) -> Vec<String> {
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in base_env {
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0') {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        map.entry("PATH".into())
+            .or_insert_with(|| "/usr/bin:/bin:/sbin".into());
+        map.insert(
+            "OS_SOFT_REBOOT_COUNT".into(),
+            soft_reboot_count.to_string(),
+        );
+        map.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+    }
+
+    /// Execute the ordered Stage 2 PID 1 `SoftReboot` cutover sequence after all Stage 2 services
+    /// have stopped in reverse dependency order (`Phase 5 #136`):
+    /// 1. Tear down all mounted `/run/credentials/*` (`creds::teardown_all_credentials`).
+    /// 2. Unlink `/run/os/boot-healthy`.
+    /// 3. Close/remove `/run/init/{control,notify}.sock`.
+    /// 4. Invoke `BOOT_IOC_SOFT_REBOOT_EXEC` (`0x5457_0609`) on `/dev/boot-ctl`.
+    /// 5. Immediately execute in-place `execve(resp.reexec_path)` passing
+    ///    `OS_SOFT_REBOOT_COUNT=<resp.soft_reboot_count>`.
+    pub fn execute_soft_reboot_cutover_with<TC, UB, CS, B, E>(
+        teardown_creds: TC,
+        unlink_boot_healthy: UB,
+        close_sockets: CS,
+        batch: B,
+        base_env: &[(String, String)],
+        execve_fn: E,
+    ) -> Result<(), String>
+    where
+        TC: FnOnce() -> Result<usize, String>,
+        UB: FnOnce(),
+        CS: FnOnce(),
+        B: FnMut(&[abi::Call]) -> io::Result<abi::Results>,
+        E: FnOnce(&str, &[String], &[String]) -> Result<(), String>,
+    {
+        if let Err(err) = teardown_creds() {
+            eprintln!("init: soft-reboot credential teardown warning: {err}");
+        }
+        unlink_boot_healthy();
+        close_sockets();
+        let resp = invoke_boot_ctl_soft_reboot_exec_with(batch)?;
+        let argv = vec![resp.reexec_path.clone()];
+        let env = build_soft_reboot_env(base_env, resp.soft_reboot_count);
+        execve_fn(&resp.reexec_path, &argv, &env)
     }
 
     /// Decision for Stage 2 automatic extension merge right after `mount_system_fstab(false)`
@@ -1491,6 +1950,54 @@ mod helpers {
         let (uid, gid) = lookup_passwd_uid_gid(passwd, "exportd")?;
         if uid == 0 {
             return Err("exportd requires a non-root account".into());
+        }
+        Ok((uid, gid))
+    }
+
+    /// Resolve a group ID from merged `/etc/group` + `/run/systemd/userdb/group` text by group
+    /// name or numeric GID.
+    pub fn lookup_group_gid(group_text: &str, group_spec: &str) -> Result<u32, String> {
+        let numeric = group_spec.parse::<u32>().ok();
+        for line in group_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split(':').collect();
+            if fields.len() < 3 {
+                continue;
+            }
+            let Ok(gid) = fields[2].parse::<u32>() else {
+                continue;
+            };
+            let matched = match numeric {
+                Some(wanted_gid) => gid == wanted_gid,
+                None => fields[0] == group_spec,
+            };
+            if matched {
+                return Ok(gid);
+            }
+        }
+        if let Some(wanted_gid) = numeric {
+            return Ok(wanted_gid);
+        }
+        Err(format!("group '{group_spec}' not found in /etc/group"))
+    }
+
+    /// Resolve effective `(uid, gid)` ownership for a service unit's `/run/credentials/<unit>/`
+    /// mount from `spec.grant.{user,group}` (defaulting to `0:0` when unset).
+    pub fn resolve_service_uid_gid(
+        passwd_text: &str,
+        group_text: &str,
+        user_spec: Option<&str>,
+        group_spec: Option<&str>,
+    ) -> Result<(u32, u32), String> {
+        let (uid, mut gid) = match user_spec {
+            Some(u) => lookup_passwd_uid_gid(passwd_text, u)?,
+            None => (0, 0),
+        };
+        if let Some(g) = group_spec {
+            gid = lookup_group_gid(group_text, g)?;
         }
         Ok((uid, gid))
     }
@@ -2468,12 +2975,13 @@ mod runtime {
         ACCEPTS_PER_TICK, BootHealthGate, CgroupOps, ControlClient, DirStat, FailedUnits,
         MAX_INIT_CONFIG_BYTES, MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH,
         SHUTDOWN_UNMOUNT_TARGETS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
-        admit_control, apply_enabled_overrides_map, build_graph, build_system_graph,
-        check_fstab_target_no_symlinks, dispatch_control, ensure_user_mode_runtime_dir,
-        exportd_identity, format_shutdown_record, host_lstat_is_symlink,
-        load_and_apply_fstab_with_policy, load_units_from_dir, lookup_passwd_uid_gid,
-        prepare_user_runtime_dir, read_enabled_overrides, read_to_string_bounded,
-        repair_existing_system_enabled_dir, run_stage2_auto_merge_after_local_fstab,
+        admit_control, apply_enabled_overrides_map, bless_boot_good_with, build_graph,
+        build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
+        ensure_user_mode_runtime_dir, execute_soft_reboot_cutover_with, exportd_identity,
+        format_shutdown_record, host_lstat_is_symlink, load_and_apply_fstab_with_policy,
+        load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
+        read_enabled_overrides, read_to_string_bounded, repair_existing_system_enabled_dir,
+        resolve_service_uid_gid, run_stage2_auto_merge_after_local_fstab,
         run_stage2_auto_merge_after_netdev_fstab, setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
@@ -2527,6 +3035,20 @@ mod runtime {
         ready_pipe: Option<Notification>,
         stop_child: Option<Child>,
         cgroup: Option<String>,
+        cred_mount: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ActionOutcome {
+        Continue,
+        Exit,
+        SoftReboot,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LoopOutcome {
+        Exit,
+        SoftReboot,
     }
 
     fn install_signals() -> Result<(), String> {
@@ -2756,6 +3278,34 @@ mod runtime {
         }
     }
 
+    fn read_boot_attempt_runtime_json() -> io::Result<Option<String>> {
+        match read_to_string_bounded(
+            Path::new(abi::boot_ctl::BOOT_ATTEMPT_RUNTIME_PATH),
+            MAX_INIT_CONFIG_BYTES,
+        ) {
+            Ok(text) => Ok(Some(text)),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn maybe_bless_boot_after_health(
+        scope: &mut RuntimeScope<'_>,
+        failed: &FailedUnits,
+        manager: &ServiceManager,
+    ) {
+        if let Err(err) = scope.boot_health.bless_if_ready(failed, manager, || {
+            bless_boot_good_with(os_posix::batch, read_boot_attempt_runtime_json).map(|_| ())
+        }) {
+            eprintln!("init: automatic BOOT_IOC_BLESS failed: {err}");
+        }
+    }
+
     fn execute_actions(
         actions: Vec<ManagerAction>,
         manager: &mut ServiceManager,
@@ -2763,8 +3313,8 @@ mod runtime {
         live: &mut BTreeMap<String, LiveUnit>,
         scope: &mut RuntimeScope<'_>,
         now_ms: u64,
-    ) -> bool {
-        let mut should_exit = false;
+    ) -> ActionOutcome {
+        let mut outcome = ActionOutcome::Continue;
         for action in actions {
             match action {
                 ManagerAction::SpawnService {
@@ -2833,6 +3383,58 @@ mod runtime {
                         None
                     };
 
+                    // Phase 5 (#136): Unseal and mount PQC-sealed `LoadCredentialEncrypted=`
+                    // entries onto an isolated RO `tmpfs` at `/run/credentials/<unit>/` BEFORE
+                    // spawning the service (fail closed on any error).
+                    let cred_mount = if scope.is_system && !spec.load_credential_encrypted.is_empty()
+                    {
+                        let target_ids = if spec.grant.user.is_some() || spec.grant.group.is_some()
+                        {
+                            os_services::userdb::read_merged_passwd()
+                                .map_err(|e| format!("read merged passwd: {e}"))
+                                .and_then(|passwd| {
+                                    let group = if spec.grant.group.is_some() {
+                                        os_services::userdb::read_merged_group()
+                                            .map_err(|e| format!("read merged group: {e}"))?
+                                    } else {
+                                        String::new()
+                                    };
+                                    resolve_service_uid_gid(
+                                        &passwd,
+                                        &group,
+                                        spec.grant.user.as_deref(),
+                                        spec.grant.group.as_deref(),
+                                    )
+                                })
+                        } else {
+                            Ok((0, 0))
+                        };
+                        match target_ids.and_then(|(svc_uid, svc_gid)| {
+                            os_services::creds::prepare_unit_credentials(
+                                &unit,
+                                &spec.load_credential_encrypted,
+                                svc_uid,
+                                svc_gid,
+                            )
+                        }) {
+                            Ok(dir) => dir,
+                            Err(err) => {
+                                if let Some(ref cg) = cgroup_path {
+                                    let _ = OsRuntimeOps.remove(cg);
+                                }
+                                eprintln!("init: {unit}: credentials setup failed: {err}");
+                                let _ = manager.on_spawn_failed(
+                                    &unit,
+                                    &format!("credentials: {err}"),
+                                    now_ms,
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
                     env_map.insert("PATH".into(), "/usr/bin:/bin:/sbin".into());
                     if let Some(home) = scope.user_home
@@ -2843,6 +3445,9 @@ mod runtime {
                     for (k, v) in &spec.environment {
                         env_map.insert(k.clone(), v.clone());
                     }
+                    if let Some(ref cred_dir) = cred_mount {
+                        env_map.insert("CREDENTIALS_DIRECTORY".into(), cred_dir.clone());
+                    }
                     let mut ready_pipe = None;
                     if use_ready_fd {
                         match Notification::open() {
@@ -2851,6 +3456,9 @@ mod runtime {
                                 ready_pipe = Some(pipe);
                             }
                             Err(err) => {
+                                if cred_mount.is_some() {
+                                    let _ = os_services::creds::teardown_unit_credentials(&unit);
+                                }
                                 if let Some(ref cg) = cgroup_path {
                                     let _ = OsRuntimeOps.remove(cg);
                                 }
@@ -2930,6 +3538,7 @@ mod runtime {
                                         ready_pipe,
                                         stop_child: None,
                                         cgroup: cgroup_path,
+                                        cred_mount,
                                     },
                                 ) && let Some(old_sc) = prev.stop_child
                                 {
@@ -2938,9 +3547,14 @@ mod runtime {
                                         signal: Some(abi::SIGKILL),
                                     }]);
                                 }
+                            } else if cred_mount.is_some() {
+                                let _ = os_services::creds::teardown_unit_credentials(&unit);
                             }
                         }
                         Err(err) => {
+                            if cred_mount.is_some() {
+                                let _ = os_services::creds::teardown_unit_credentials(&unit);
+                            }
                             if let Some(ref cg) = cgroup_path {
                                 let _ = OsRuntimeOps.remove(cg);
                             }
@@ -2952,8 +3566,9 @@ mod runtime {
                 ManagerAction::ExecStop { unit, spec, pid } => {
                     let Some(argv) = spec.exec_stop.clone() else {
                         let follow = manager.on_exec_stop_finished(&unit, -1, now_ms);
-                        if execute_actions(follow, manager, failed, live, scope, now_ms) {
-                            should_exit = true;
+                        match execute_actions(follow, manager, failed, live, scope, now_ms) {
+                            ActionOutcome::Continue => {}
+                            next => outcome = next,
                         }
                         continue;
                     };
@@ -2966,6 +3581,9 @@ mod runtime {
                     }
                     for (k, v) in &spec.environment {
                         env_map.insert(k.clone(), v.clone());
+                    }
+                    if let Some(cred_dir) = live.get(&unit).and_then(|u| u.cred_mount.as_deref()) {
+                        env_map.insert("CREDENTIALS_DIRECTORY".into(), cred_dir.to_owned());
                     }
                     env_map.insert("MAINPID".into(), pid.to_string());
                     let env: Vec<String> = env_map
@@ -3019,8 +3637,9 @@ mod runtime {
                         Err(err) => {
                             eprintln!("init: {unit}: exec_stop spawn failed: {err}");
                             let follow = manager.on_exec_stop_finished(&unit, -1, now_ms);
-                            if execute_actions(follow, manager, failed, live, scope, now_ms) {
-                                should_exit = true;
+                            match execute_actions(follow, manager, failed, live, scope, now_ms) {
+                                ActionOutcome::Continue => {}
+                                next => outcome = next,
                             }
                         }
                     }
@@ -3086,15 +3705,17 @@ mod runtime {
                         }
                     }
                     let _ = manager.on_mount_result(&unit, res, now_ms);
-                    if deferred_stage2_ext_ok {
-                        let _ = scope.boot_health.on_deferred_stage2_ext_succeeded(
+                    if deferred_stage2_ext_ok
+                        && scope.boot_health.on_deferred_stage2_ext_succeeded(
                             failed,
                             manager,
                             || {
                                 ensure_dir_mode("/run/os", 0o755);
                                 fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n")
                             },
-                        );
+                        )
+                    {
+                        maybe_bless_boot_after_health(scope, failed, manager);
                     }
                 }
                 ManagerAction::UmountFs { target, .. } => {
@@ -3122,13 +3743,18 @@ mod runtime {
                     }
                 }
                 ManagerAction::MarkBootHealthy => {
-                    let _ = scope.boot_health.on_mark_boot_healthy(failed, manager, || {
+                    if scope.boot_health.on_mark_boot_healthy(failed, manager, || {
                         ensure_dir_mode("/run/os", 0o755);
                         fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n")
-                    });
+                    }) {
+                        maybe_bless_boot_after_health(scope, failed, manager);
+                    }
                 }
                 ManagerAction::CloseCleanRoot { reboot } => {
                     if scope.is_system {
+                        if let Err(err) = os_services::creds::teardown_all_credentials() {
+                            eprintln!("init: shutdown credential teardown warning: {err}");
+                        }
                         let errors = unmount_shutdown_targets(SHUTDOWN_UNMOUNT_TARGETS, |target| {
                             os_posix::umount2(
                                 std::path::Path::new(target),
@@ -3140,14 +3766,22 @@ mod runtime {
                         let record = format_shutdown_record(mode, &errors);
                         let _ = fs::write("/run/os/shutdown", record);
                     }
-                    should_exit = true;
+                    outcome = ActionOutcome::Exit;
+                }
+                ManagerAction::ExecuteSoftReboot => {
+                    for (_, removed) in std::mem::take(live) {
+                        if let Some(ref cg) = removed.cgroup {
+                            let _ = OsRuntimeOps.remove(cg);
+                        }
+                    }
+                    outcome = ActionOutcome::SoftReboot;
                 }
                 ManagerAction::Log { unit, message } => {
                     eprintln!("init: {unit}: {message}");
                 }
             }
         }
-        should_exit
+        outcome
     }
 
     fn run_manager_loop(
@@ -3156,7 +3790,7 @@ mod runtime {
         control_sock: UnixListener,
         notify_sock: UnixDatagram,
         mut scope: RuntimeScope<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<LoopOutcome, String> {
         let mut live: BTreeMap<String, LiveUnit> = BTreeMap::new();
         let mut clients = Vec::new();
         let enabled_path = if scope.is_system {
@@ -3181,7 +3815,7 @@ mod runtime {
             let stop_sig = STOP.load(Ordering::SeqCst);
             if stop_sig != 0 && manager.shutdown_mode() == ShutdownMode::None {
                 let actions = manager.begin_local_shutdown(now);
-                if execute_actions(
+                match execute_actions(
                     actions,
                     &mut manager,
                     &mut failed,
@@ -3189,7 +3823,9 @@ mod runtime {
                     &mut scope,
                     now,
                 ) {
-                    return Ok(());
+                    ActionOutcome::Continue => {}
+                    ActionOutcome::Exit => return Ok(LoopOutcome::Exit),
+                    ActionOutcome::SoftReboot => return Ok(LoopOutcome::SoftReboot),
                 }
             }
 
@@ -3210,7 +3846,7 @@ mod runtime {
                                  failed: &mut FailedUnits,
                                  live: &mut BTreeMap<String, LiveUnit>,
                                  scope: &mut RuntimeScope<'_>|
-             -> bool {
+             -> ActionOutcome {
                 let exit_code = if status & 0x7f == 0 {
                     ((status >> 8) & 0xff) as i32
                 } else {
@@ -3228,11 +3864,13 @@ mod runtime {
                         entry.stop_child = None;
                         remove_entry = entry.child.is_none();
                     }
-                    if remove_entry
-                        && let Some(removed) = live.remove(&unit_name)
-                        && let Some(ref cg) = removed.cgroup
-                    {
-                        let _ = OsRuntimeOps.remove(cg);
+                    if remove_entry && let Some(removed) = live.remove(&unit_name) {
+                        if removed.cred_mount.is_some() {
+                            let _ = os_services::creds::teardown_unit_credentials(&unit_name);
+                        }
+                        if let Some(ref cg) = removed.cgroup {
+                            let _ = OsRuntimeOps.remove(cg);
+                        }
                     }
                     manager.on_exec_stop_finished(&unit_name, exit_code, now_ms())
                 } else {
@@ -3249,11 +3887,13 @@ mod runtime {
                             entry.ready_pipe = None;
                             remove_entry = entry.stop_child.is_none();
                         }
-                        if remove_entry
-                            && let Some(removed) = live.remove(&unit_name)
-                            && let Some(ref cg) = removed.cgroup
-                        {
-                            let _ = OsRuntimeOps.remove(cg);
+                        if remove_entry && let Some(removed) = live.remove(&unit_name) {
+                            if removed.cred_mount.is_some() {
+                                let _ = os_services::creds::teardown_unit_credentials(&unit_name);
+                            }
+                            if let Some(ref cg) = removed.cgroup {
+                                let _ = OsRuntimeOps.remove(cg);
+                            }
                         }
                     }
                     manager.on_exited(reaped_pid, exit_code, now_ms())
@@ -3266,18 +3906,18 @@ mod runtime {
                     // SAFETY: status points to a live u32; -1/WNOHANG select ended children.
                     let pid = unsafe { waitpid2(-1, &mut status, 1) };
                     match pid {
-                        1.. => {
-                            if handle_reaped(
-                                pid as u32,
-                                status,
-                                &mut manager,
-                                &mut failed,
-                                &mut live,
-                                &mut scope,
-                            ) {
-                                return Ok(());
-                            }
-                        }
+                        1.. => match handle_reaped(
+                            pid as u32,
+                            status,
+                            &mut manager,
+                            &mut failed,
+                            &mut live,
+                            &mut scope,
+                        ) {
+                            ActionOutcome::Continue => {}
+                            ActionOutcome::Exit => return Ok(LoopOutcome::Exit),
+                            ActionOutcome::SoftReboot => return Ok(LoopOutcome::SoftReboot),
+                        },
                         0 | -12 => break, // No ended child or ECHILD
                         -27 => continue,  // EINTR
                         _ => break,
@@ -3297,17 +3937,19 @@ mod runtime {
                     let mut status = 0u32;
                     // SAFETY: status points to a live u32; specific managed PID + WNOHANG.
                     let pid = unsafe { waitpid2(target_pid as i32, &mut status, 1) };
-                    if pid > 0
-                        && handle_reaped(
+                    if pid > 0 {
+                        match handle_reaped(
                             pid as u32,
                             status,
                             &mut manager,
                             &mut failed,
                             &mut live,
                             &mut scope,
-                        )
-                    {
-                        return Ok(());
+                        ) {
+                            ActionOutcome::Continue => {}
+                            ActionOutcome::Exit => return Ok(LoopOutcome::Exit),
+                            ActionOutcome::SoftReboot => return Ok(LoopOutcome::SoftReboot),
+                        }
                     }
                 }
             }
@@ -3359,7 +4001,7 @@ mod runtime {
 
             // 5. Advance DAG state machine (starts, stops, backoffs, timeouts, shutdown barrier).
             let actions = manager.tick(now_ms());
-            if execute_actions(
+            match execute_actions(
                 actions,
                 &mut manager,
                 &mut failed,
@@ -3367,15 +4009,23 @@ mod runtime {
                 &mut scope,
                 now_ms(),
             ) {
-                return Ok(());
+                ActionOutcome::Continue => {}
+                ActionOutcome::Exit => return Ok(LoopOutcome::Exit),
+                ActionOutcome::SoftReboot => return Ok(LoopOutcome::SoftReboot),
             }
             if manager.is_shutdown_complete() {
-                return Ok(());
+                return Ok(if manager.shutdown_mode() == ShutdownMode::SoftReboot {
+                    LoopOutcome::SoftReboot
+                } else {
+                    LoopOutcome::Exit
+                });
             }
-            let _ = scope.boot_health.retry_publish_if_pending(&failed, &manager, || {
+            if scope.boot_health.retry_publish_if_pending(&failed, &manager, || {
                 ensure_dir_mode("/run/os", 0o755);
                 fs::write("/run/os/boot-healthy", "{\"healthy\":true}\n")
-            });
+            }) {
+                maybe_bless_boot_after_health(&mut scope, &failed, &manager);
+            }
 
             // 6. Bound both accept work and total I/O, including repeated EINTR.
             for _ in 0..ACCEPTS_PER_TICK {
@@ -3394,9 +4044,9 @@ mod runtime {
                     Err(_) => break,
                 }
             }
-            let mut exiting = false;
+            let mut client_outcome = ActionOutcome::Continue;
             clients.retain_mut(|(stream, client)| {
-                if exiting {
+                if client_outcome != ActionOutcome::Continue {
                     return false;
                 }
                 let mut actions = Vec::new();
@@ -3418,7 +4068,7 @@ mod runtime {
                     },
                 );
                 if !actions.is_empty() {
-                    exiting = execute_actions(
+                    client_outcome = execute_actions(
                         actions,
                         &mut manager,
                         &mut failed,
@@ -3429,8 +4079,10 @@ mod runtime {
                 }
                 keep
             });
-            if exiting {
-                return Ok(());
+            match client_outcome {
+                ActionOutcome::Continue => {}
+                ActionOutcome::Exit => return Ok(LoopOutcome::Exit),
+                ActionOutcome::SoftReboot => return Ok(LoopOutcome::SoftReboot),
             }
 
             let sleep_ms = if manager.has_transitioning_units() {
@@ -3565,7 +4217,7 @@ mod runtime {
             failed.boot_target(&mut manager, "mountd.service")?;
             failed.boot_target(&mut manager, "exportd.service")?;
             let _ = notify_socket_ready(Some(&format!("user manager ready (uid {})", creds.uid)));
-            return run_manager_loop(
+            let _ = run_manager_loop(
                 manager,
                 failed,
                 control_sock,
@@ -3575,7 +4227,8 @@ mod runtime {
                     user_home: Some(&creds.home),
                     boot_health: BootHealthGate::new(false, false),
                 },
-            );
+            )?;
+            return Ok(());
         }
 
         // System PID 1 mode.
@@ -3661,7 +4314,7 @@ mod runtime {
         }
         let mut manager = ServiceManager::new_system(graph).map_err(|e| e.to_string())?;
         failed.boot_target(&mut manager, "multi-user.target")?;
-        run_manager_loop(
+        let outcome = run_manager_loop(
             manager,
             failed,
             control_sock,
@@ -3671,7 +4324,31 @@ mod runtime {
                 user_home: None,
                 boot_health: BootHealthGate::new(true, stage2_ext_deferred),
             },
-        )
+        )?;
+        match outcome {
+            LoopOutcome::Exit => Ok(()),
+            LoopOutcome::SoftReboot => {
+                // `control_sock` and `notify_sock` were moved into `run_manager_loop` and are now
+                // closed; execute the ordered Stage 2 PID 1 soft-reboot cutover and in-place execve.
+                let base_env: Vec<(String, String)> = std::env::vars().collect();
+                execute_soft_reboot_cutover_with(
+                    os_services::creds::teardown_all_credentials,
+                    || {
+                        let _ = fs::remove_file("/run/os/boot-healthy");
+                    },
+                    || {
+                        let _ = fs::remove_file(SYSTEM_CONTROL_SOCKET);
+                        let _ = fs::remove_file(SYSTEM_NOTIFY_SOCKET);
+                    },
+                    os_posix::batch,
+                    &base_env,
+                    |path, argv, env| {
+                        let err = os_posix::process::execve(path, argv, env);
+                        Err(format!("soft-reboot execve('{path}') failed: {err}"))
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -4538,6 +5215,7 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            attempt_id: None,
             sysext_selectors: Vec::new(),
             confext_selectors: Vec::new(),
             homed_signer_pins: Vec::new(),
@@ -4696,6 +5374,7 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             volatile_mode: true,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            attempt_id: None,
             sysext_selectors: Vec::new(),
             confext_selectors: Vec::new(),
             homed_signer_pins: Vec::new(),
@@ -4884,6 +5563,7 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             volatile_mode: false,
             init_path: "/usr/bin/init".into(),
             locked_at_stage: "stage1".into(),
+            attempt_id: None,
             sysext_selectors: Vec::new(),
             confext_selectors: Vec::new(),
             homed_signer_pins: Vec::new(),
@@ -5950,5 +6630,450 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase5_dropin_parser_loads_reset_and_rejects_invalid_or_user_credentials() {
+        let dir = test_dir("phase5-dropins");
+        let mut units: BTreeMap<_, _> = default_system_units()
+            .into_iter()
+            .map(|u| (u.name.clone(), u))
+            .collect();
+        let mut failed = FailedUnits::default();
+
+        // Add a custom service unit plus two lex-ordered drop-ins (including reset!).
+        let svc_json = serde_json::json!({
+            "version": 2,
+            "name": "vault.service",
+            "kind": "service",
+            "exec_start": ["/usr/bin/vault"],
+            "wanted_by": ["multi-user.target"]
+        });
+        fs::write(
+            dir.join("vault.service.json"),
+            serde_json::to_vec(&svc_json).unwrap(),
+        )
+        .unwrap();
+        let dropin_dir = dir.join("vault.service.d");
+        fs::create_dir_all(&dropin_dir).unwrap();
+        fs::write(
+            dropin_dir.join("10-initial.conf"),
+            "[Service]\nLoadCredentialEncrypted=stale-pass\n",
+        )
+        .unwrap();
+        fs::write(
+            dropin_dir.join("20-override.conf"),
+            "# Reset and bind fresh encrypted credentials\n\
+             [Service]\n\
+             LoadCredentialEncrypted=\n\
+             LoadCredentialEncrypted=db-pass\n\
+             LoadCredentialEncrypted=tls-key:/var/lib/credstore.encrypted/tls.cred\n",
+        )
+        .unwrap();
+
+        load_units_from_dir(&dir, &mut units, &mut failed, 0, false).unwrap();
+        let loaded = units.get("vault.service").expect("vault.service loaded");
+        assert_eq!(
+            loaded.load_credential_encrypted,
+            vec![
+                ("db-pass".to_owned(), None),
+                (
+                    "tls-key".to_owned(),
+                    Some("/var/lib/credstore.encrypted/tls.cred".to_owned())
+                ),
+            ]
+        );
+
+        // Per-user manager (uid 1000) MUST reject drop-in LoadCredentialEncrypted= with EPERM!
+        let mut user_units = BTreeMap::new();
+        let mut user_failed = FailedUnits::default();
+        let user_dir = test_dir("phase5-dropins-user");
+        let user_svc = serde_json::json!({
+            "version": 2,
+            "name": "uapp.service",
+            "kind": "service",
+            "exec_start": ["/usr/bin/true"],
+            "grant": { "mount_namespace": "session" }
+        });
+        fs::write(
+            user_dir.join("uapp.service.json"),
+            serde_json::to_vec(&user_svc).unwrap(),
+        )
+        .unwrap();
+        let user_dropin = user_dir.join("uapp.service.d");
+        fs::create_dir_all(&user_dropin).unwrap();
+        fs::write(
+            user_dropin.join("10-cred.conf"),
+            "[Service]\nLoadCredentialEncrypted=db-pass\n",
+        )
+        .unwrap();
+        load_units_from_dir(&user_dir, &mut user_units, &mut user_failed, 1000, false).unwrap();
+        assert!(!user_units.contains_key("uapp.service"));
+
+        // Invalid drop-in section/key fails closed on the targeted unit.
+        let bad_dropin = dir.join("netd.service.d");
+        fs::create_dir_all(&bad_dropin).unwrap();
+        fs::write(bad_dropin.join("99-bad.conf"), "[Unknown]\nFoo=bar\n").unwrap();
+        load_units_from_dir(&dir, &mut units, &mut failed, 0, false).unwrap();
+        assert!(!units.contains_key("netd.service"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn phase5_boot_complete_target_and_automatic_boot_ioc_bless_flow() {
+        use abi::boot::BlsEntrySource;
+        use abi::boot_ctl::{
+            ActiveBootAttempt, BOOT_CTL_DEVICE, BOOT_IOC_BLESS, BOOT_IOC_STATUS, BootAttemptStatus,
+            BootBlessAction, BootBlessReq, BootBlessResp, BootEntryAttemptRecord, BootStatusResp,
+        };
+
+        let graph = os_services::graph::default_boot_graph(0).unwrap();
+        let mut manager = ServiceManager::new_system(graph).unwrap();
+        manager.boot_target("multi-user.target").unwrap();
+
+        // Advance mountd & exportd to Active -> multi-user.target + boot-complete.target Active -> MarkBootHealthy.
+        let mut actions = manager.tick(0);
+        assert!(!actions.contains(&os_services::manager::ManagerAction::MarkBootHealthy));
+        for (unit, pid, uid) in [("mountd.service", 61, 0), ("exportd.service", 62, 998)] {
+            manager.on_spawned(unit, pid, 0).unwrap();
+            manager
+                .on_notify(PeerCred { pid, uid, gid: uid }, b"READY=1\n", 1)
+                .unwrap();
+            actions.extend(manager.tick(2));
+        }
+        actions.extend(manager.tick(5));
+        assert!(actions.contains(&os_services::manager::ManagerAction::MarkBootHealthy));
+        assert_eq!(
+            manager.unit_state("boot-complete.target"),
+            Some(os_services::manager::UnitState::Active)
+        );
+
+        let failed = FailedUnits::default();
+        let mut gate = BootHealthGate::new(true, false);
+        // Before `/run/os/boot-healthy` is published, `bless_if_ready` does NOT run.
+        assert!(!gate
+            .bless_if_ready(&failed, &manager, || panic!("must not bless before boot-healthy"))
+            .unwrap());
+        assert!(gate.on_mark_boot_healthy(&failed, &manager, || Ok(())));
+
+        // Once `/run/os/boot-healthy` is published AND `boot-complete.target` is active,
+        // `bless_boot_good_with` opens `/dev/boot-ctl` RW, queries `BOOT_IOC_STATUS`, and invokes
+        // `BOOT_IOC_BLESS` with `{ action: Good, expected_attempt_id: Some(7) }`.
+        let uki_sha = "a".repeat(96);
+        let active = ActiveBootAttempt {
+            attempt_id: 7,
+            qualified_id: "local:os-v2.conf".into(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(2),
+            uki_sha384: uki_sha.clone(),
+            initrd_sha384: None,
+            started_at_sec: 1_700_000_000,
+            status: BootAttemptStatus::Unblessed,
+            fallback_used: false,
+        };
+        let mut blessed_req_seen: Option<BootBlessReq> = None;
+        let mut closed_fd = false;
+
+        let did_bless = gate
+            .bless_if_ready(&failed, &manager, || {
+                let outcome = bless_boot_good_with(
+                    |calls| {
+                        let res = match &calls[0] {
+                            abi::Call::Open { path, flags, .. } => {
+                                assert_eq!(path, BOOT_CTL_DEVICE);
+                                assert_eq!(*flags, abi::O_RDWR | abi::O_NOFOLLOW);
+                                abi::Return::Ok(serde_json::json!({
+                                    "fd": 19,
+                                    "stat": abi::Stat {
+                                        mode: abi::S_IFCHR | 0o644,
+                                        rdev: Some("boot-ctl".into()),
+                                        ..Default::default()
+                                    }
+                                }))
+                            }
+                            abi::Call::Ioctl {
+                                fd: abi::FdRef::Fd(19),
+                                request,
+                                arg,
+                            } if *request == BOOT_IOC_STATUS => {
+                                abi::Return::Ok(
+                                    serde_json::to_value(BootStatusResp {
+                                        active_attempt: Some(active.clone()),
+                                        entries: BTreeMap::new(),
+                                        soft_reboot_count: 0,
+                                        factory_reset_pending: false,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            abi::Call::Ioctl {
+                                fd: abi::FdRef::Fd(19),
+                                request,
+                                arg,
+                            } if *request == BOOT_IOC_BLESS => {
+                                let req: BootBlessReq = serde_json::from_value(arg.clone()).unwrap();
+                                assert_eq!(req.action, BootBlessAction::Good);
+                                assert_eq!(req.expected_attempt_id, Some(7));
+                                blessed_req_seen = Some(req);
+                                let mut good = active.clone();
+                                good.status = BootAttemptStatus::Good;
+                                abi::Return::Ok(
+                                    serde_json::to_value(BootBlessResp {
+                                        attempt: good,
+                                        entry: BootEntryAttemptRecord {
+                                            qualified_id: "local:os-v2.conf".into(),
+                                            tries_left: 2,
+                                            tries_done: 1,
+                                            status: BootAttemptStatus::Good,
+                                            release_seq: Some(2),
+                                            last_attempt_id: 7,
+                                            last_blessed_attempt_id: Some(7),
+                                            updated_at_sec: 1_700_000_005,
+                                        },
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                            abi::Call::Close {
+                                fd: abi::FdRef::Fd(19),
+                            } => {
+                                closed_fd = true;
+                                abi::Return::Ok(serde_json::Value::Null)
+                            }
+                            other => panic!("unexpected call: {other:?}"),
+                        };
+                        Ok(abi::Results { results: vec![res] })
+                    },
+                    || panic!("should not need fallback file when BOOT_IOC_STATUS has attempt"),
+                )?;
+                assert!(matches!(outcome, BootBlessOutcome::Blessed(_)));
+                Ok(())
+            })
+            .unwrap();
+        assert!(did_bless);
+        assert!(gate.boot_blessed);
+        assert!(closed_fd);
+        assert_eq!(
+            blessed_req_seen,
+            Some(BootBlessReq {
+                action: BootBlessAction::Good,
+                expected_attempt_id: Some(7),
+            })
+        );
+
+        // Legacy host without `/dev/boot-ctl` (`ENOENT`) is ignored cleanly.
+        let legacy = bless_boot_good_with(
+            |_| {
+                Ok(abi::Results {
+                    results: vec![abi::Return::Err(abi::Error::new(Errno::ENOENT))],
+                })
+            },
+            || Ok(None),
+        )
+        .unwrap();
+        assert_eq!(legacy, BootBlessOutcome::NoDevice);
+
+        // Fallback to `/run/os/boot-attempt.json` when `BOOT_IOC_STATUS.active_attempt` is None.
+        let fallback_json = serde_json::to_string(&active).unwrap();
+        let fallback = bless_boot_good_with(
+            |calls| {
+                let res = match &calls[0] {
+                    abi::Call::Open { .. } => abi::Return::Ok(serde_json::json!({
+                        "fd": 21,
+                        "stat": abi::Stat {
+                            mode: abi::S_IFCHR | 0o644,
+                            rdev: Some("boot-ctl".into()),
+                            ..Default::default()
+                        }
+                    })),
+                    abi::Call::Ioctl { request, .. } if *request == BOOT_IOC_STATUS => {
+                        abi::Return::Ok(
+                            serde_json::to_value(BootStatusResp::default()).unwrap(),
+                        )
+                    }
+                    abi::Call::Ioctl { request, arg, .. } if *request == BOOT_IOC_BLESS => {
+                        let req: BootBlessReq = serde_json::from_value(arg.clone()).unwrap();
+                        assert_eq!(req.expected_attempt_id, Some(7));
+                        let mut good = active.clone();
+                        good.status = BootAttemptStatus::Good;
+                        abi::Return::Ok(
+                            serde_json::to_value(BootBlessResp {
+                                attempt: good,
+                                entry: BootEntryAttemptRecord {
+                                    qualified_id: "local:os-v2.conf".into(),
+                                    tries_left: 2,
+                                    tries_done: 1,
+                                    status: BootAttemptStatus::Good,
+                                    release_seq: Some(2),
+                                    last_attempt_id: 7,
+                                    last_blessed_attempt_id: Some(7),
+                                    updated_at_sec: 1_700_000_005,
+                                },
+                            })
+                            .unwrap(),
+                        )
+                    }
+                    abi::Call::Close { .. } => abi::Return::Ok(serde_json::Value::Null),
+                    other => panic!("unexpected call: {other:?}"),
+                };
+                Ok(abi::Results { results: vec![res] })
+            },
+            || Ok(Some(fallback_json)),
+        )
+        .unwrap();
+        assert!(matches!(fallback, BootBlessOutcome::Blessed(_)));
+
+        // Spoofed non-boot-ctl character device fails closed!
+        let spoof_err = bless_boot_good_with(
+            |calls| {
+                let res = match &calls[0] {
+                    abi::Call::Open { .. } => abi::Return::Ok(serde_json::json!({
+                        "fd": 22,
+                        "stat": abi::Stat {
+                            mode: abi::S_IFREG | 0o644,
+                            rdev: None,
+                            ..Default::default()
+                        }
+                    })),
+                    abi::Call::Close { .. } => abi::Return::Ok(serde_json::Value::Null),
+                    other => panic!("unexpected call: {other:?}"),
+                };
+                Ok(abi::Results { results: vec![res] })
+            },
+            || Ok(None),
+        )
+        .unwrap_err();
+        assert!(spoof_err.contains("boot-ctl"), "err={spoof_err}");
+    }
+
+    #[test]
+    fn phase5_soft_reboot_cutover_tears_down_creds_closes_sockets_and_execves_with_count() {
+        use abi::boot_ctl::{BOOT_CTL_DEVICE, BOOT_IOC_SOFT_REBOOT_EXEC, BootSoftRebootExecResp};
+
+        let events: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let mut execve_seen: Option<(String, Vec<String>, Vec<String>)> = None;
+
+        execute_soft_reboot_cutover_with(
+            || {
+                events.borrow_mut().push("teardown_creds".into());
+                Ok(2)
+            },
+            || events.borrow_mut().push("unlink_boot_healthy".into()),
+            || events.borrow_mut().push("close_sockets".into()),
+            |calls| {
+                let res = match &calls[0] {
+                    abi::Call::Open { path, flags, .. } => {
+                        assert_eq!(path, BOOT_CTL_DEVICE);
+                        assert_eq!(*flags, abi::O_RDWR | abi::O_NOFOLLOW);
+                        events.borrow_mut().push("open_boot_ctl".into());
+                        abi::Return::Ok(serde_json::json!({
+                            "fd": 33,
+                            "stat": abi::Stat {
+                                mode: abi::S_IFCHR | 0o644,
+                                rdev: Some("boot-ctl".into()),
+                                ..Default::default()
+                            }
+                        }))
+                    }
+                    abi::Call::Ioctl {
+                        fd: abi::FdRef::Fd(33),
+                        request,
+                        ..
+                    } if *request == BOOT_IOC_SOFT_REBOOT_EXEC => {
+                        events.borrow_mut().push("ioctl_soft_reboot_exec".into());
+                        abi::Return::Ok(
+                            serde_json::to_value(BootSoftRebootExecResp {
+                                reexec_path: "/usr/bin/init".into(),
+                                soft_reboot_count: 3,
+                                attempt_id: 12,
+                            })
+                            .unwrap(),
+                        )
+                    }
+                    abi::Call::Close {
+                        fd: abi::FdRef::Fd(33),
+                    } => abi::Return::Err(abi::Error::new(Errno::EBADF)),
+                    other => panic!("unexpected call: {other:?}"),
+                };
+                Ok(abi::Results { results: vec![res] })
+            },
+            &[
+                ("TERM".into(), "xterm-256color".into()),
+                ("OS_SOFT_REBOOT_COUNT".into(), "2".into()),
+            ],
+            |path, argv, env| {
+                events.borrow_mut().push("execve".into());
+                execve_seen = Some((path.to_owned(), argv.to_vec(), env.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "teardown_creds",
+                "unlink_boot_healthy",
+                "close_sockets",
+                "open_boot_ctl",
+                "ioctl_soft_reboot_exec",
+                "execve",
+            ]
+        );
+        let (path, argv, env) = execve_seen.expect("execve invoked");
+        assert_eq!(path, "/usr/bin/init");
+        assert_eq!(argv, vec!["/usr/bin/init".to_owned()]);
+        assert!(env.contains(&"OS_SOFT_REBOOT_COUNT=3".to_owned()));
+        assert!(env.contains(&"TERM=xterm-256color".to_owned()));
+        assert!(!env.contains(&"OS_SOFT_REBOOT_COUNT=2".to_owned()));
+
+        // Failure on BOOT_IOC_SOFT_REBOOT_EXEC (e.g. EXDEV kernel mismatch) never calls execve.
+        let mut called_execve = false;
+        let err = execute_soft_reboot_cutover_with(
+            || Ok(0),
+            || {},
+            || {},
+            |calls| {
+                let res = match &calls[0] {
+                    abi::Call::Open { .. } => abi::Return::Ok(serde_json::json!({
+                        "fd": 34,
+                        "stat": abi::Stat {
+                            mode: abi::S_IFCHR | 0o644,
+                            rdev: Some("boot-ctl".into()),
+                            ..Default::default()
+                        }
+                    })),
+                    abi::Call::Ioctl { .. } => {
+                        abi::Return::Err(abi::Error::new(Errno::EXDEV))
+                    }
+                    abi::Call::Close { .. } => abi::Return::Ok(serde_json::Value::Null),
+                    other => panic!("unexpected call: {other:?}"),
+                };
+                Ok(abi::Results { results: vec![res] })
+            },
+            &[],
+            |_, _, _| {
+                called_execve = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!called_execve);
+        assert!(err.contains("BOOT_IOC_SOFT_REBOOT_EXEC"), "err={err}");
+
+        // Group/user resolution helper for credential ownership.
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:/home/alice:/bin/sh\n";
+        let group = "root:x:0:\nwheel:x:10:alice\nappgrp:x:2000:\n";
+        assert_eq!(resolve_service_uid_gid(passwd, group, None, None).unwrap(), (0, 0));
+        assert_eq!(
+            resolve_service_uid_gid(passwd, group, Some("alice"), None).unwrap(),
+            (1000, 1000)
+        );
+        assert_eq!(
+            resolve_service_uid_gid(passwd, group, Some("alice"), Some("appgrp")).unwrap(),
+            (1000, 2000)
+        );
     }
 }

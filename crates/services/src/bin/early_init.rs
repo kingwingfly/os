@@ -2151,6 +2151,7 @@ mod tests {
             volatile_mode: true,
             init_path: STAGE2_INIT_PATH.into(),
             locked_at_stage: "stage1".into(),
+            attempt_id: None,
         };
         vol_mock.files.insert(
             BOOT_POLICY_PATH.into(),
@@ -2310,6 +2311,7 @@ mod tests {
                 volatile_mode: true,
                 init_path: STAGE2_INIT_PATH.into(),
                 locked_at_stage: "stage1".into(),
+                attempt_id: None,
                 sysext_selectors: Vec::new(),
                 confext_selectors: Vec::new(),
                 homed_signer_pins: Vec::new(),

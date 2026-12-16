@@ -1224,6 +1224,7 @@ impl Image {
                                 "/.extra"
                                     | "/.extra/sysext"
                                     | "/.extra/confext"
+                                    | "/.extra/credentials"
                                     | "/boot"
                                     | "/dev"
                                     | "/dev/pts"
@@ -1242,6 +1243,8 @@ impl Image {
                                     | "/tmp"
                                     | "/usr"
                                     | "/usr/lib"
+                                    | "/usr/lib/repart.d"
+                                    | "/usr/lib/sysupdate.d"
                             )))
             }
             Kind::Base => {
@@ -1946,6 +1949,10 @@ pub struct CatalogDdiManifestV4 {
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
+    /// Optional monotonic release sequence bound into the signed `manifest_json` bytes for
+    /// anti-rollback verification via [`Trust::check_catalog_release_seq`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_seq: Option<u64>,
 }
 
 impl CatalogDdiManifestV4 {
@@ -2923,6 +2930,36 @@ impl Trust {
         Ok(())
     }
 
+    /// Enforce the monotonic `min_release_seq` anti-rollback floor against a signed
+    /// [`CatalogDdiManifestV4`], combining both this trust bundle's `self.min_release_seq` and
+    /// an out-of-`/var` persisted `host_min_seq`.
+    ///
+    /// Computes `effective_min = self.min_release_seq.max(host_min_seq)`. When `effective_min > 0`,
+    /// `manifest.release_seq` MUST be `Some(seq)` with `seq >= effective_min`; missing or lower
+    /// values fail closed.
+    pub fn check_catalog_release_seq(
+        &self,
+        manifest: &CatalogDdiManifestV4,
+        host_min_seq: u64,
+    ) -> Result<()> {
+        manifest.validate()?;
+        let effective_min = self.min_release_seq.max(host_min_seq);
+        if effective_min > 0 {
+            let seq = manifest.release_seq.ok_or_else(|| {
+                Error(format!(
+                    "catalog manifest missing release_seq (effective min_release_seq floor is {effective_min})"
+                ))
+            })?;
+            require(
+                seq >= effective_min,
+                &format!(
+                    "catalog manifest release_seq {seq} is below effective min_release_seq floor {effective_min}"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Verify a mandatory dual [`DualSignatureV4`] (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) under a v4
     /// artifact domain (`os.release.v4`, `os.image.v4`, `os.oci.artifact.v4`, or `os.kernel.v4`)
     /// against active non-revoked `(release_keys, release_slh_keys)`.
@@ -3181,9 +3218,12 @@ mod root_template_allowlist_tests {
             "/.extra",
             "/.extra/sysext",
             "/.extra/confext",
+            "/.extra/credentials",
             "/etc/os",
             "/etc/os/homed-keys",
             "/usr/lib",
+            "/usr/lib/repart.d",
+            "/usr/lib/sysupdate.d",
         ] {
             assert!(rt.allows(dir, true), "RootTemplate must allow dir {dir}");
         }
@@ -3193,6 +3233,9 @@ mod root_template_allowlist_tests {
         assert!(!rt.allows("/.extra/evil.raw", false));
         assert!(!rt.allows("/.extra/sysext/evil.raw", false));
         assert!(!rt.allows("/.extra/confext/evil.raw", false));
+        assert!(!rt.allows("/.extra/credentials/evil.cred", false));
+        assert!(!rt.allows("/usr/lib/repart.d/10-var.conf", false));
+        assert!(!rt.allows("/usr/lib/sysupdate.d/10-os.conf", false));
         assert!(!rt.allows("/usr/lib/other", false));
         assert!(!rt.allows("/usr/lib/os-release", true));
         assert!(!rt.allows("/etc/os-trust", false));
@@ -3227,5 +3270,61 @@ mod root_template_allowlist_tests {
             assert!(!img.allows("/etc/os/homed-keys/k.json", false), "{kind:?} must block /etc/os/homed-keys/*");
             assert!(!img.allows("/.extra", true), "{kind:?} must block /.extra");
         }
+    }
+
+    #[test]
+    fn catalog_ddi_release_seq_backwards_compat_and_anti_rollback_floor() {
+        let legacy_json = serde_json::json!({
+            "schema_version": CATALOG_DDI_VERSION,
+            "publisher": "root",
+            "scope": "official_public",
+            "kind": "sysext",
+            "slug": "devtools",
+            "version": "1.0.0",
+            "publisher_key_id": "pubk:root-main",
+            "key_epoch": 1,
+            "root_digest_sha384": "a".repeat(96),
+            "encryption_mode": ENCRYPTION_MODE_PUBLIC_UNENCRYPTED
+        });
+        let raw_legacy = serde_json::to_vec(&legacy_json).unwrap();
+        let parsed = CatalogDdiManifestV4::parse(&raw_legacy).unwrap();
+        assert_eq!(parsed.release_seq, None);
+        // Omitting `None` keeps serialized wire bytes backwards-compatible.
+        let reencoded = serde_json::to_value(&parsed).unwrap();
+        assert!(reencoded.get("release_seq").is_none());
+
+        // Floor 0 allows legacy manifests with release_seq: None.
+        let mut trust = Trust::default();
+        assert_eq!(trust.min_release_seq, 0);
+        trust.check_catalog_release_seq(&parsed, 0).unwrap();
+
+        // Any non-zero floor (from either trust or out-of-/var host_min_seq) fails closed on None.
+        assert!(trust.check_catalog_release_seq(&parsed, 1).is_err());
+        trust.min_release_seq = 5;
+        assert!(trust.check_catalog_release_seq(&parsed, 0).is_err());
+
+        // Enforce effective_min = max(trust.min_release_seq, host_min_seq).
+        let mut with_seq = parsed.clone();
+        with_seq.release_seq = Some(4);
+        assert!(trust.check_catalog_release_seq(&with_seq, 0).is_err());
+
+        with_seq.release_seq = Some(5);
+        trust.check_catalog_release_seq(&with_seq, 0).unwrap();
+        trust.check_catalog_release_seq(&with_seq, 5).unwrap();
+        // Higher host_min_seq overrides lower trust.min_release_seq.
+        assert!(trust.check_catalog_release_seq(&with_seq, 6).is_err());
+
+        with_seq.release_seq = Some(7);
+        trust.check_catalog_release_seq(&with_seq, 6).unwrap();
+        let seq_val = serde_json::to_value(&with_seq).unwrap();
+        assert_eq!(seq_val["release_seq"], 7);
+        let rt = CatalogDdiManifestV4::parse(&serde_json::to_vec(&with_seq).unwrap()).unwrap();
+        assert_eq!(rt.release_seq, Some(7));
+
+        // Invalid manifest fails closed even when both floors are 0.
+        let mut bad = parsed;
+        bad.key_epoch = 0;
+        let zero_trust = Trust::default();
+        assert!(zero_trust.check_catalog_release_seq(&bad, 0).is_err());
     }
 }

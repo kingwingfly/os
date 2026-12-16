@@ -49,6 +49,12 @@ pub(crate) const OFFICIAL_ID_SEGMENT: &str = "official_public";
 pub(crate) const ENCRYPTION_PUBLIC_UNENCRYPTED: &str = "public_unencrypted";
 pub(crate) const ENCRYPTION_ENCRYPTED: &str = "encrypted";
 
+/// Phase 5 (`#136`): Catalog feed envelope schema version & bounded `OFFLINE_METADATA_TTL_SECS`.
+pub(crate) const CATALOG_FEED_SCHEMA_VERSION: u32 = 1;
+pub(crate) const DEFAULT_OFFLINE_METADATA_TTL_SECS: u64 = 86_400;
+pub(crate) const MIN_OFFLINE_METADATA_TTL_SECS: u64 = 60;
+pub(crate) const MAX_OFFLINE_METADATA_TTL_SECS: u64 = 2_592_000;
+
 /// Bounded streaming request body limits (enforced BEFORE JSON deserialization; `413` on overflow).
 /// Note: an `SLH-DSA-SHA2-256s` signature is 29,792 raw bytes (~39,723 base64url chars).
 pub(crate) const MAX_CATALOG_PUBLISH_REQ_BYTES: usize = 256 * 1024;
@@ -101,6 +107,7 @@ pub(crate) const SCHEMA: &[&str] = &[
         created_by INTEGER NOT NULL, \
         created_at INTEGER NOT NULL, \
         revoked_at INTEGER, \
+        release_seq INTEGER, \
         UNIQUE(publisher_org_id, slug, version)\
     )",
     "CREATE INDEX IF NOT EXISTS catalog_ddis_scope_kind ON catalog_ddis(scope, kind)",
@@ -219,6 +226,8 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         "sig_version",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    // Phase 5 (`#136`): Optional monotonic release_seq bound into signed manifest_json.
+    crate::db::ensure_column(sql, "catalog_ddis", "release_seq", "INTEGER")?;
     Ok(())
 }
 
@@ -322,6 +331,8 @@ pub(crate) struct CatalogDdiManifestV4 {
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +537,8 @@ struct CatalogRow {
     created_by: u32,
     created_at: u64,
     revoked_at: Option<u64>,
+    #[serde(default)]
+    release_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -659,6 +672,78 @@ pub(crate) fn pinned_trust_sha384_from_env(env: &Env) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Parse `OFFLINE_METADATA_TTL_SECS` env var (Phase 5 `#136`).
+/// Defaults to `86400` when unset; strictly bounded to `60..=2_592_000`.
+/// Fails closed (`None` -> HTTP `503`) on empty, malformed, zero, or out-of-range values.
+pub(crate) fn parse_offline_metadata_ttl_secs(raw: Option<&str>) -> Option<u64> {
+    let Some(value) = raw else {
+        return Some(DEFAULT_OFFLINE_METADATA_TTL_SECS);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = trimmed.parse::<u64>().ok()?;
+    (MIN_OFFLINE_METADATA_TTL_SECS..=MAX_OFFLINE_METADATA_TTL_SECS)
+        .contains(&secs)
+        .then_some(secs)
+}
+
+pub(crate) fn offline_metadata_ttl_secs_from_env(env: &Env) -> Option<u64> {
+    let raw = env
+        .var("OFFLINE_METADATA_TTL_SECS")
+        .ok()
+        .map(|v| v.to_string());
+    parse_offline_metadata_ttl_secs(raw.as_deref())
+}
+
+/// Additive catalog feed freshness & trust-floor envelope appended to `GET /api/cloud/catalog`
+/// and `GET /api/cloud/orgs/:org/catalog` (Phase 5 `#136`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CatalogFeedEnvelope {
+    pub schema_version: u32,
+    pub generated_at: u64,
+    pub expires_at: u64,
+    pub metadata_ttl_secs: u64,
+    pub min_release_seq: u64,
+    pub trust_epoch: u64,
+    pub trust_sha384: Option<String>,
+}
+
+fn build_catalog_feed_envelope(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    metadata_ttl_secs: Option<u64>,
+    now: u64,
+) -> std::result::Result<CatalogFeedEnvelope, Reply> {
+    let Some(ttl) = metadata_ttl_secs else {
+        return Err(Reply::error(
+            "Catalog feed disabled: invalid OFFLINE_METADATA_TTL_SECS configuration",
+            503,
+        ));
+    };
+    let (min_release_seq, trust_epoch, trust_sha384) = if load_trust_state(db).is_some() {
+        let active = load_verified_active_trust(db, pinned_trust_sha384, false)?;
+        (
+            active.trust.min_release_seq,
+            active.trust.epoch,
+            Some(active.state.trust_sha384),
+        )
+    } else {
+        let floor_epoch = load_trust_floor(db).map_or(0, |f| f.max_seen_epoch);
+        (0, floor_epoch, None)
+    };
+    Ok(CatalogFeedEnvelope {
+        schema_version: CATALOG_FEED_SCHEMA_VERSION,
+        generated_at: now,
+        expires_at: now.saturating_add(ttl),
+        metadata_ttl_secs: ttl,
+        min_release_seq,
+        trust_epoch,
+        trust_sha384,
+    })
 }
 
 fn valid_ddi_slug(s: &str) -> bool {
@@ -2042,6 +2127,7 @@ fn verify_signed_delegation_v4(
 
 /// Resolve and re-verify an active, non-expired, non-revoked stored `ColdRootDelegationV4`
 /// against `pinned_trust_sha384` and the latest verified (possibly rotated) `cold_root_trust_state`.
+#[cfg(test)]
 fn resolve_verified_official_delegation(
     db: &Db,
     pinned_trust_sha384: Option<&str>,
@@ -2050,7 +2136,26 @@ fn resolve_verified_official_delegation(
     key_epoch: u32,
     now: u64,
 ) -> std::result::Result<(DelegationRow, Vec<u8>, Vec<u8>), Reply> {
-    resolve_verified_official_delegation_inner(
+    let (row, dsa_pk, slh_pk, _) = resolve_verified_official_delegation_with_min_seq(
+        db,
+        pinned_trust_sha384,
+        delegation_id,
+        publisher_key_id,
+        key_epoch,
+        now,
+    )?;
+    Ok((row, dsa_pk, slh_pk))
+}
+
+fn resolve_verified_official_delegation_with_min_seq(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    delegation_id: Option<&str>,
+    publisher_key_id: &str,
+    key_epoch: u32,
+    now: u64,
+) -> std::result::Result<(DelegationRow, Vec<u8>, Vec<u8>, u64), Reply> {
+    resolve_verified_official_delegation_inner_with_min_seq(
         db,
         pinned_trust_sha384,
         true,
@@ -2070,6 +2175,27 @@ fn resolve_verified_official_delegation_inner(
     key_epoch: u32,
     now: u64,
 ) -> std::result::Result<(DelegationRow, Vec<u8>, Vec<u8>), Reply> {
+    let (row, dsa_pk, slh_pk, _) = resolve_verified_official_delegation_inner_with_min_seq(
+        db,
+        pinned_trust_sha384,
+        require_env_pin,
+        delegation_id,
+        publisher_key_id,
+        key_epoch,
+        now,
+    )?;
+    Ok((row, dsa_pk, slh_pk))
+}
+
+fn resolve_verified_official_delegation_inner_with_min_seq(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    require_env_pin: bool,
+    delegation_id: Option<&str>,
+    publisher_key_id: &str,
+    key_epoch: u32,
+    now: u64,
+) -> std::result::Result<(DelegationRow, Vec<u8>, Vec<u8>, u64), Reply> {
     let active = load_verified_active_trust(db, pinned_trust_sha384, require_env_pin)?;
 
     let row = if let Some(did) = delegation_id {
@@ -2174,7 +2300,7 @@ fn resolve_verified_official_delegation_inner(
         &active.effective_revoked,
         now,
     )?;
-    Ok((row, dsa_pk, slh_pk))
+    Ok((row, dsa_pk, slh_pk, active.trust.min_release_seq))
 }
 
 /// Resolve and live-verify a stored `ColdRootDelegationV4` by explicit `delegation_id`,
@@ -2287,6 +2413,7 @@ fn hydrate_catalog_item(row: &CatalogRow) -> Value {
         "created_at": row.created_at,
         "revoked_at": row.revoked_at,
         "revoked": row.revoked_at.is_some(),
+        "release_seq": row.release_seq,
     })
 }
 
@@ -3031,7 +3158,7 @@ fn load_catalog_row_by_id(db: &Db, id: &str) -> Option<CatalogRow> {
         "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
                 tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
                 mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
-                created_by, created_at, revoked_at \
+                created_by, created_at, revoked_at, release_seq \
          FROM catalog_ddis WHERE id = ? LIMIT 1",
         vec![text(id)],
     )
@@ -3058,6 +3185,7 @@ fn merge_optional_field(
 // Direct DB Handlers: Catalog DDIs
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub(crate) fn list_catalog_db(
     db: &Db,
     caller: &ApiCaller,
@@ -3066,9 +3194,38 @@ pub(crate) fn list_catalog_db(
     org_filter: Option<&str>,
     include_revoked: bool,
 ) -> Reply {
+    list_catalog_db_with_feed(
+        db,
+        caller,
+        scope_filter,
+        kind_filter,
+        org_filter,
+        include_revoked,
+        None,
+        Some(DEFAULT_OFFLINE_METADATA_TTL_SECS),
+        auth::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_catalog_db_with_feed(
+    db: &Db,
+    caller: &ApiCaller,
+    scope_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    org_filter: Option<&str>,
+    include_revoked: bool,
+    pinned_trust_sha384: Option<&str>,
+    metadata_ttl_secs: Option<u64>,
+    now: u64,
+) -> Reply {
     if is_guest_id(caller.uid) {
         return Reply::error("Sign in to Cloud to browse the DDI catalog", 403);
     }
+    let feed = match build_catalog_feed_envelope(db, pinned_trust_sha384, metadata_ttl_secs, now) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     let parsed_scope = match scope_filter.filter(|s| !s.is_empty()) {
         Some(raw) => match CatalogScope::parse(raw) {
             Some(s) => Some(s),
@@ -3101,11 +3258,11 @@ pub(crate) fn list_catalog_db(
             return Reply::error("Invalid org filter slug", 400);
         }
         if parsed_scope == Some(CatalogScope::OfficialPublic) {
-            return Reply::ok(json!({ "items": [] }));
+            return Reply::ok(json!({ "items": [], "feed": feed }));
         }
         let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
             // Return empty rather than 404 to prevent org existence probing via query filter.
-            return Reply::ok(json!({ "items": [] }));
+            return Reply::ok(json!({ "items": [], "feed": feed }));
         };
         if org_view.is_personal {
             if parsed_scope != Some(CatalogScope::Org)
@@ -3138,10 +3295,10 @@ pub(crate) fn list_catalog_db(
     }
 
     if !include_official && allowed_org_ids.is_empty() {
-        return Reply::ok(json!({ "items": [] }));
+        return Reply::ok(json!({ "items": [], "feed": feed }));
     }
     if !has_sqlite_table(db, "catalog_ddis") {
-        return Reply::ok(json!({ "items": [] }));
+        return Reply::ok(json!({ "items": [], "feed": feed }));
     }
 
     let mut owner_clauses = Vec::new();
@@ -3163,7 +3320,7 @@ pub(crate) fn list_catalog_db(
         "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
                 tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
                 mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
-                created_by, created_at, revoked_at \
+                created_by, created_at, revoked_at, release_seq \
          FROM catalog_ddis WHERE ({})",
         owner_clauses.join(" OR ")
     );
@@ -3188,18 +3345,28 @@ pub(crate) fn list_catalog_db(
         .filter(|r| can_read_catalog_row(db, caller, r))
         .map(hydrate_catalog_item)
         .collect();
-    Reply::ok(json!({ "items": items }))
+    Reply::ok(json!({ "items": items, "feed": feed }))
 }
 
-pub(crate) fn list_org_catalog_db(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_org_catalog_db_with_feed(
     db: &Db,
     caller: &ApiCaller,
     org_slug: &str,
     kind_filter: Option<&str>,
     include_revoked: bool,
+    pinned_trust_sha384: Option<&str>,
+    metadata_ttl_secs: Option<u64>,
+    now: u64,
 ) -> Reply {
     if is_guest_id(caller.uid) {
         return Reply::error("Sign in to Cloud to browse the DDI catalog", 403);
+    }
+    if metadata_ttl_secs.is_none() {
+        return Reply::error(
+            "Catalog feed disabled: invalid OFFLINE_METADATA_TTL_SECS configuration",
+            503,
+        );
     }
     let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
         return Reply::error("Organization not found", 404);
@@ -3224,13 +3391,16 @@ pub(crate) fn list_org_catalog_db(
         }
         CatalogScope::Org.as_str()
     };
-    list_catalog_db(
+    list_catalog_db_with_feed(
         db,
         caller,
         Some(scope_str),
         kind_filter,
         Some(org_slug),
         include_revoked,
+        pinned_trust_sha384,
+        metadata_ttl_secs,
+        now,
     )
 }
 
@@ -3524,17 +3694,36 @@ fn publish_catalog_ddi_impl(
                     403,
                 );
             }
-            let (del_row, dsa_pk, slh_pk) = match resolve_verified_official_delegation(
-                db,
-                pinned_trust_sha384,
-                body.delegation_id.as_deref(),
-                &body.publisher_key_id,
-                body.key_epoch,
-                now,
-            ) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
+            let (del_row, dsa_pk, slh_pk, min_release_seq) =
+                match resolve_verified_official_delegation_with_min_seq(
+                    db,
+                    pinned_trust_sha384,
+                    body.delegation_id.as_deref(),
+                    &body.publisher_key_id,
+                    body.key_epoch,
+                    now,
+                ) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+            if min_release_seq > 0 {
+                let Some(seq) = manifest.release_seq else {
+                    return Reply::error(
+                        &format!(
+                            "official_public manifest missing required release_seq (min_release_seq floor is {min_release_seq})"
+                        ),
+                        403,
+                    );
+                };
+                if seq < min_release_seq {
+                    return Reply::error(
+                        &format!(
+                            "official_public manifest release_seq {seq} is below active trust min_release_seq floor {min_release_seq}"
+                        ),
+                        403,
+                    );
+                }
+            }
             (
                 OFFICIAL_PUBLISHER_ORG_ID.to_owned(),
                 OFFICIAL_ID_SEGMENT.to_owned(),
@@ -3865,8 +4054,8 @@ fn publish_catalog_ddi_impl(
             id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
             tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
             mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
-            created_by, created_at, revoked_at\
-         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            created_by, created_at, revoked_at, release_seq\
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
         vec![
             text(&id),
             text(&body.slug),
@@ -3889,6 +4078,7 @@ fn publish_catalog_ddi_impl(
             text(expected_enc),
             int(caller.uid),
             int(now),
+            manifest.release_seq.map_or(SqlStorageValue::Null, int),
         ],
     );
 
@@ -3951,6 +4141,7 @@ fn publish_catalog_ddi_impl(
         created_by: caller.uid,
         created_at: now,
         revoked_at: None,
+        release_seq: manifest.release_seq,
     };
     let mut reply = Reply::ok(json!({ "item": hydrate_catalog_item(&row) }));
     reply.status = 201;
@@ -4383,6 +4574,7 @@ fn verify_catalog_row_trust_for_target(
             .as_deref()
             .is_some_and(|v| row.volume_id.as_deref() != Some(v))
         || manifest.oci_ref.as_deref() != row.oci_ref.as_deref()
+        || manifest.release_seq != row.release_seq
     {
         return Err(Reply::error(
             "Catalog entry metadata does not match signed manifest_json",
@@ -4580,7 +4772,7 @@ pub(crate) fn resolve_and_verify_catalog_for_oci_create(
         "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
                 tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
                 mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
-                created_by, created_at, revoked_at \
+                created_by, created_at, revoked_at, release_seq \
          FROM catalog_ddis WHERE oci_ref = ? ORDER BY created_at DESC, id ASC LIMIT 32",
         vec![text(iref)],
     );
@@ -5922,7 +6114,7 @@ pub(crate) fn volume_public_unencrypted_policy(
             "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
                     tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
                     mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
-                    created_by, created_at, revoked_at \
+                    created_by, created_at, revoked_at, release_seq \
              FROM catalog_ddis \
              WHERE tenant = ? AND volume_id = ? AND scope = 'official_public' AND revoked_at IS NULL \
              LIMIT 1",
@@ -7046,6 +7238,8 @@ pub(crate) async fn handle_top_route(
             let kind = query_param(url, "kind");
             let org = query_param(url, "org");
             let include_revoked = query_flag(url, "include_revoked");
+            let pin = pinned_trust_sha384_from_env(env);
+            let metadata_ttl_secs = offline_metadata_ttl_secs_from_env(env);
             let reply = api::run(state, move |db| {
                 let caller = match resolve_api_caller_checked(
                     db,
@@ -7059,13 +7253,16 @@ pub(crate) async fn handle_top_route(
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                list_catalog_db(
+                list_catalog_db_with_feed(
                     db,
                     &caller,
                     scope.as_deref(),
                     kind.as_deref(),
                     org.as_deref(),
                     include_revoked,
+                    pin.as_deref(),
+                    metadata_ttl_secs,
+                    auth::now(),
                 )
             })?;
             Ok(Some(reply))
@@ -7415,6 +7612,8 @@ pub(crate) async fn handle_org_route(
         (Method::Get, ["catalog"]) => {
             let kind = query_param(url, "kind");
             let include_revoked = query_flag(url, "include_revoked");
+            let pin = pinned_trust_sha384_from_env(env);
+            let metadata_ttl_secs = offline_metadata_ttl_secs_from_env(env);
             let reply = api::run(state, move |db| {
                 let caller = match resolve_api_caller_checked(
                     db,
@@ -7428,7 +7627,16 @@ pub(crate) async fn handle_org_route(
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                list_org_catalog_db(db, &caller, &org_slug_owned, kind.as_deref(), include_revoked)
+                list_org_catalog_db_with_feed(
+                    db,
+                    &caller,
+                    &org_slug_owned,
+                    kind.as_deref(),
+                    include_revoked,
+                    pin.as_deref(),
+                    metadata_ttl_secs,
+                    auth::now(),
+                )
             })?;
             Ok(Some(reply))
         }
@@ -7652,6 +7860,7 @@ pub(super) mod tests {
             architecture: Some("wasm32-wasix".to_owned()),
             size_bytes: Some(4096),
             created_at: Some(NOW),
+            release_seq: (scope == "official_public").then_some(1),
         };
         let manifest_json = serde_json::to_string(&manifest).unwrap();
         let transcript = catalog_ddi_v4_transcript(&manifest, manifest_json.as_bytes());
@@ -9302,6 +9511,7 @@ pub(super) mod tests {
             architecture: Some("wasm32-wasix".into()),
             size_bytes: Some(8192),
             created_at: Some(NOW),
+            release_seq: Some(1),
         };
         let official_manifest_json = serde_json::to_string(&official_manifest).unwrap();
         let official_sig = os_image::sign_catalog_ddi_v4(
@@ -9483,6 +9693,7 @@ pub(super) mod tests {
             architecture: Some("wasm32-wasix".into()),
             size_bytes: Some(16384),
             created_at: Some(NOW),
+            release_seq: None,
         };
         let org_manifest_json = serde_json::to_string(&org_manifest).unwrap();
         let org_transcript =
@@ -13428,5 +13639,246 @@ pub(super) mod tests {
         let mut inactive_scope = explicit_scope;
         inactive_scope.volumes = false;
         assert!(!insert_and_check("r9r1-inactive-vol", &inactive_scope, false));
+    }
+
+    #[test]
+    fn phase5_offline_metadata_ttl_parsing_release_seq_and_feed_envelope() {
+        // 1. Strict `OFFLINE_METADATA_TTL_SECS` parsing (`60..=2_592_000`, default 86400, fail-closed None).
+        assert_eq!(parse_offline_metadata_ttl_secs(None), Some(86_400));
+        assert_eq!(parse_offline_metadata_ttl_secs(Some("60")), Some(60));
+        assert_eq!(parse_offline_metadata_ttl_secs(Some("86400")), Some(86_400));
+        assert_eq!(
+            parse_offline_metadata_ttl_secs(Some("2592000")),
+            Some(2_592_000)
+        );
+        assert_eq!(parse_offline_metadata_ttl_secs(Some(" 3600 ")), Some(3600));
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "59",
+            "2592001",
+            "-60",
+            "abc",
+            "86400s",
+            "99999999999999999999999999999",
+        ] {
+            assert_eq!(
+                parse_offline_metadata_ttl_secs(Some(bad)),
+                None,
+                "expected fail-closed None for OFFLINE_METADATA_TTL_SECS={bad:?}"
+            );
+        }
+
+        // 2. Fresh DB without cold-root trust returns feed with zero floor and null trust_sha384;
+        //    invalid TTL (`None`) fails closed with HTTP 503 on both catalog endpoints!
+        let (mut db, root, alice, _bob) = setup_db();
+        let fresh_feed = list_catalog_db_with_feed(
+            &db,
+            &alice,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(3600),
+            NOW,
+        );
+        assert_eq!(fresh_feed.status, 200);
+        assert_eq!(fresh_feed.body["items"], json!([]));
+        assert_eq!(
+            fresh_feed.body["feed"],
+            json!({
+                "schema_version": 1,
+                "generated_at": NOW,
+                "expires_at": NOW + 3600,
+                "metadata_ttl_secs": 3600,
+                "min_release_seq": 0,
+                "trust_epoch": 0,
+                "trust_sha384": Value::Null,
+            })
+        );
+        assert_eq!(
+            list_catalog_db_with_feed(&db, &alice, None, None, None, false, None, None, NOW).status,
+            503
+        );
+        assert_eq!(
+            list_org_catalog_db_with_feed(&db, &alice, "acme", None, false, None, None, NOW)
+                .status,
+            503
+        );
+
+        // 3. Register trust with `min_release_seq = 5` and test `official_public` anti-rollback!
+        let fx = fixtures();
+        let mut trust_seq5: TrustBundleWire = os_image::parse(fx.trust_json.as_bytes()).unwrap();
+        trust_seq5.min_release_seq = 5;
+        let trust_seq5_json = serde_json::to_string(&trust_seq5).unwrap();
+        let trust_seq5_sha = sha384_hex(trust_seq5_json.as_bytes());
+        let del_seq5 = sign_delegation(
+            &fx.cold_root,
+            ColdRootDelegationV4 {
+                version: SCHEMA_VERSION_V4,
+                delegation_id: "del-p5-seq5".into(),
+                scope: "official_public".into(),
+                publisher: "root".into(),
+                publisher_key_id: "pk:official:p5".into(),
+                key_epoch: 1,
+                ml_dsa_87_pk_b64: fx.official_delegate.dsa_pk_b64.clone(),
+                dsa_kid_hex: fx.official_delegate.dsa_kid.clone(),
+                slh_dsa_sha2_256s_pk_b64: fx.official_delegate.slh_pk_b64.clone(),
+                slh_kid_hex: fx.official_delegate.slh_kid.clone(),
+                not_before: NOW - 60,
+                expires_at: NOW + 3600,
+                revocation_seq: 5,
+            },
+        );
+        let reg = register_delegation_db(
+            &mut db,
+            &root,
+            RegisterDelegationReq {
+                trust_json: Some(trust_seq5_json),
+                rotations: vec![],
+                delegation_json: Some(serde_json::to_string(&del_seq5).unwrap()),
+                delegation: None,
+            },
+            Some(&trust_seq5_sha),
+            NOW,
+        );
+        assert_eq!(reg.status, 201, "{:?}", reg.body);
+
+        let make_official_req = |ver: &str, release_seq: Option<u64>| {
+            let manifest = CatalogDdiManifestV4 {
+                schema_version: SCHEMA_VERSION_V4,
+                publisher: "root".into(),
+                scope: "official_public".into(),
+                kind: DdiKind::Sysext,
+                slug: "p5-ext".into(),
+                version: ver.into(),
+                publisher_key_id: "pk:official:p5".into(),
+                key_epoch: 1,
+                root_digest_sha384: ROOT_DIGEST_A.into(),
+                encryption_mode: Some(ENCRYPTION_PUBLIC_UNENCRYPTED.into()),
+                oci_ref: Some(format!("registry.internal/official/p5-ext@sha256:{}", "3".repeat(64))),
+                volume_id: None,
+                tenant: None,
+                description: Some("Phase 5 test ext".into()),
+                architecture: Some("wasm32-wasix".into()),
+                size_bytes: Some(2048),
+                created_at: Some(NOW),
+                release_seq,
+            };
+            let manifest_json = serde_json::to_string(&manifest).unwrap();
+            let transcript = catalog_ddi_v4_transcript(&manifest, manifest_json.as_bytes());
+            let (ml_sig, slh_sig) =
+                fx.official_delegate
+                    .sign_dual(SIGNING_DOMAIN_CATALOG_DDI_V4, &transcript);
+            PublishCatalogDdiReq {
+                publisher: "root".into(),
+                scope: "official_public".into(),
+                kind: "sysext".into(),
+                slug: "p5-ext".into(),
+                version: ver.into(),
+                publisher_key_id: "pk:official:p5".into(),
+                key_epoch: 1,
+                root_digest_sha384: ROOT_DIGEST_A.into(),
+                manifest_json,
+                mldsa_sig_b64: ml_sig,
+                slh_sig_b64: slh_sig,
+                org: None,
+                tenant: None,
+                volume_id: None,
+                oci_ref: Some(format!("registry.internal/official/p5-ext@sha256:{}", "3".repeat(64))),
+                delegation_id: Some("del-p5-seq5".into()),
+                encryption_mode: Some(ENCRYPTION_PUBLIC_UNENCRYPTED.into()),
+            }
+        };
+
+        // Missing `release_seq` when `min_release_seq = 5` -> 403!
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root,
+                None,
+                make_official_req("1.0.0", None),
+                Some(&trust_seq5_sha),
+                NOW,
+            )
+            .status,
+            403
+        );
+        // Downgrade `release_seq = 4 < 5` -> 403!
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root,
+                None,
+                make_official_req("1.0.1", Some(4)),
+                Some(&trust_seq5_sha),
+                NOW,
+            )
+            .status,
+            403
+        );
+        // Valid `release_seq = 5 >= 5` -> 201 and hydrated!
+        let ok_pub = publish_catalog_ddi_db(
+            &mut db,
+            &root,
+            None,
+            make_official_req("1.1.0", Some(5)),
+            Some(&trust_seq5_sha),
+            NOW,
+        );
+        assert_eq!(ok_pub.status, 201, "{:?}", ok_pub.body);
+        assert_eq!(ok_pub.body["item"]["release_seq"], json!(5));
+
+        // 4. `GET /api/cloud/catalog` returns both `"items"` (with `release_seq: 5`) AND `"feed"`!
+        let listed = list_catalog_db_with_feed(
+            &db,
+            &alice,
+            Some("official_public"),
+            None,
+            None,
+            false,
+            Some(&trust_seq5_sha),
+            Some(7200),
+            NOW + 10,
+        );
+        assert_eq!(listed.status, 200, "{:?}", listed.body);
+        let items = listed.body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["release_seq"], json!(5));
+        assert_eq!(
+            listed.body["feed"],
+            json!({
+                "schema_version": 1,
+                "generated_at": NOW + 10,
+                "expires_at": NOW + 7210,
+                "metadata_ttl_secs": 7200,
+                "min_release_seq": 5,
+                "trust_epoch": 1,
+                "trust_sha384": trust_seq5_sha,
+            })
+        );
+
+        // Org catalog endpoint ALSO returns `"items"` + `"feed"` (including empty lists)!
+        let org_listed = list_org_catalog_db_with_feed(
+            &db,
+            &alice,
+            "acme",
+            None,
+            false,
+            Some(&trust_seq5_sha),
+            Some(1200),
+            NOW + 20,
+        );
+        assert_eq!(org_listed.status, 200, "{:?}", org_listed.body);
+        assert_eq!(org_listed.body["items"], json!([]));
+        assert_eq!(org_listed.body["feed"]["schema_version"], json!(1));
+        assert_eq!(org_listed.body["feed"]["metadata_ttl_secs"], json!(1200));
+        assert_eq!(org_listed.body["feed"]["generated_at"], json!(NOW + 20));
+        assert_eq!(org_listed.body["feed"]["expires_at"], json!(NOW + 1220));
+        assert_eq!(org_listed.body["feed"]["min_release_seq"], json!(5));
+        assert_eq!(org_listed.body["feed"]["trust_epoch"], json!(1));
+        assert_eq!(org_listed.body["feed"]["trust_sha384"], json!(trust_seq5_sha));
     }
 }

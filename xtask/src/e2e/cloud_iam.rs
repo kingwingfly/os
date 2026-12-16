@@ -6070,6 +6070,7 @@ fn build_signed_catalog_ddi_req(
         architecture: Some("wasm32".to_owned()),
         size_bytes: Some(4096),
         created_at: Some(now),
+        release_seq: None,
     };
     let manifest_json =
         serde_json::to_string(&manifest).map_err(|e| fail(format!("serialize manifest: {e}")))?;

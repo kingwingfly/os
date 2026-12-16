@@ -35,6 +35,7 @@ fn simple_service(name: &str, after: Vec<&str>, requires: Vec<&str>) -> UnitSpec
         exec_stop: None,
         cwd: Some("/".into()),
         environment: BTreeMap::new(),
+        load_credential_encrypted: Vec::new(),
         mount: None,
         grant: CapabilityGrant::default(),
         enabled: true,
@@ -698,4 +699,370 @@ fn template_authorization_and_shutdown_restart_guards_prevent_desync_or_escalati
         }
     ));
     assert!(actions.is_empty());
+}
+
+#[test]
+fn phase5_encrypted_credentials_boot_complete_and_soft_reboot_integration() {
+    use os_services::creds::{
+        CRED_TMPFS_MOUNT_FLAGS, CRED_TMPFS_REMOUNT_RO_FLAGS, CredFsOps, CredStat,
+        HOST_CRED_KEY_PATH, RUN_CREDENTIALS_DIR, prepare_unit_credentials_with,
+        teardown_all_credentials_with,
+    };
+    use os_services::manager::ShutdownMode;
+    use pqc_auth::creds::{CredKeyScope, CredSealOptions, HostCredKeypair, seal_cred_v1};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Real-directory-backed `CredFsOps` adapter rooted at a host temp directory, simulating
+    /// `tmpfs` mount/remount-RO/umount while reading and writing real files on disk.
+    struct TempDirCredFs {
+        root: PathBuf,
+        ro_mounts: BTreeMap<String, bool>,
+        recorded_modes: BTreeMap<String, u16>,
+        recorded_owners: BTreeMap<String, (u32, u32)>,
+        mount_flags: Vec<(String, u64)>,
+    }
+
+    impl TempDirCredFs {
+        fn new(label: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("os-services-p5-{label}-{stamp}"));
+            fs::create_dir_all(&root).unwrap();
+            let mut this = Self {
+                root,
+                ro_mounts: BTreeMap::new(),
+                recorded_modes: BTreeMap::new(),
+                recorded_owners: BTreeMap::new(),
+                mount_flags: Vec::new(),
+            };
+            for dir in [
+                "/run",
+                "/.extra/credentials",
+                "/var/lib/os/credstore",
+                "/var/lib/credstore.encrypted",
+            ] {
+                fs::create_dir_all(this.host_path(dir)).unwrap();
+                this.recorded_modes.insert(dir.to_owned(), 0o755);
+                this.recorded_owners.insert(dir.to_owned(), (0, 0));
+            }
+            for ancestor in ["/.extra", "/var", "/var/lib", "/var/lib/os"] {
+                this.recorded_modes.insert(ancestor.to_owned(), 0o755);
+                this.recorded_owners.insert(ancestor.to_owned(), (0, 0));
+            }
+            this.recorded_modes
+                .insert("/var/lib/os/credstore".to_owned(), 0o700);
+            this
+        }
+
+        fn host_path(&self, vpath: &str) -> PathBuf {
+            self.root.join(vpath.trim_start_matches('/'))
+        }
+
+        fn write_seed_file(&mut self, vpath: &str, mode: u16, uid: u32, data: &[u8]) {
+            let hp = self.host_path(vpath);
+            if let Some(parent) = hp.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&hp, data).unwrap();
+            self.recorded_modes.insert(vpath.to_owned(), mode);
+            self.recorded_owners.insert(vpath.to_owned(), (uid, 0));
+        }
+
+        fn is_ro(&self, vpath: &str) -> bool {
+            self.ro_mounts.iter().any(|(tgt, &ro)| {
+                ro && (vpath == tgt || vpath.starts_with(&format!("{tgt}/")))
+            })
+        }
+    }
+
+    impl Drop for TempDirCredFs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl CredFsOps for TempDirCredFs {
+        fn lstat(&self, path: &str) -> io::Result<Option<CredStat>> {
+            let hp = self.host_path(path);
+            let meta = match fs::symlink_metadata(&hp) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let ftype = if meta.file_type().is_symlink() {
+                abi::S_IFLNK
+            } else if meta.is_dir() {
+                abi::S_IFDIR
+            } else {
+                abi::S_IFREG
+            };
+            let mode = self
+                .recorded_modes
+                .get(path)
+                .copied()
+                .unwrap_or(if meta.is_dir() { 0o755 } else { 0o600 });
+            let (uid, gid) = self.recorded_owners.get(path).copied().unwrap_or((0, 0));
+            Ok(Some(CredStat {
+                mode: ftype | u32::from(mode),
+                uid,
+                gid,
+                size: meta.len(),
+            }))
+        }
+
+        fn read_file_bounded(&self, path: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+            let bytes = fs::read(self.host_path(path))?;
+            if bytes.len() > max_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "EFBIG"));
+            }
+            Ok(bytes)
+        }
+
+        fn read_dir_names(&self, path: &str) -> io::Result<Option<Vec<String>>> {
+            let hp = self.host_path(path);
+            let it = match fs::read_dir(&hp) {
+                Ok(it) => it,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let mut names = Vec::new();
+            for e in it {
+                names.push(e?.file_name().to_string_lossy().into_owned());
+            }
+            names.sort();
+            Ok(Some(names))
+        }
+
+        fn mkdir(&mut self, path: &str, mode: u16) -> io::Result<()> {
+            if self.is_ro(path) {
+                return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "EROFS"));
+            }
+            fs::create_dir(self.host_path(path))?;
+            self.recorded_modes.insert(path.to_owned(), mode);
+            self.recorded_owners.insert(path.to_owned(), (0, 0));
+            Ok(())
+        }
+
+        fn remove_dir(&mut self, path: &str) -> io::Result<()> {
+            fs::remove_dir(self.host_path(path))?;
+            self.recorded_modes.remove(path);
+            self.recorded_owners.remove(path);
+            Ok(())
+        }
+
+        fn write_new_file(&mut self, path: &str, mode: u16, data: &[u8]) -> io::Result<()> {
+            if self.is_ro(path) {
+                return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "EROFS"));
+            }
+            let hp = self.host_path(path);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&hp)?;
+            io::Write::write_all(&mut file, data)?;
+            self.recorded_modes.insert(path.to_owned(), mode);
+            self.recorded_owners.insert(path.to_owned(), (0, 0));
+            Ok(())
+        }
+
+        fn chown(&mut self, path: &str, uid: u32, gid: u32) -> io::Result<()> {
+            if self.is_ro(path) {
+                return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "EROFS"));
+            }
+            self.recorded_owners.insert(path.to_owned(), (uid, gid));
+            Ok(())
+        }
+
+        fn chmod(&mut self, path: &str, mode: u16) -> io::Result<()> {
+            if self.is_ro(path) {
+                return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "EROFS"));
+            }
+            self.recorded_modes.insert(path.to_owned(), mode);
+            Ok(())
+        }
+
+        fn mount(
+            &mut self,
+            _source: Option<&str>,
+            target: &str,
+            _fstype: Option<&str>,
+            flags: u64,
+            _data: Option<&str>,
+        ) -> io::Result<()> {
+            self.mount_flags.push((target.to_owned(), flags));
+            let is_ro = (flags & abi::mount_flags::MS_RDONLY) != 0;
+            self.ro_mounts.insert(target.to_owned(), is_ro);
+            Ok(())
+        }
+
+        fn umount2(&mut self, target: &str, _flags: u32) -> io::Result<()> {
+            if self.ro_mounts.remove(target).is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "EINVAL"));
+            }
+            // Simulate tmpfs unmount vanishing all in-RAM files under `target`.
+            let hp = self.host_path(target);
+            if Path::new(&hp).is_dir() {
+                for entry in fs::read_dir(&hp)? {
+                    let p = entry?.path();
+                    if p.is_file() {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // 1. Register a service unit with `LoadCredentialEncrypted=` and bring system to `boot-complete.target`.
+    let mut graph = default_boot_graph(1000).unwrap();
+    let mut secret_svc = simple_service(
+        "secret-api.service",
+        vec!["local-fs.target"],
+        vec!["local-fs.target"],
+    );
+    secret_svc.wanted_by = vec!["multi-user.target".into()];
+    secret_svc.load_credential_encrypted = vec![("api-token".into(), None)];
+    secret_svc.exec_stop = Some(vec!["/usr/bin/secret-api".into(), "--drain".into()]);
+    graph.register_unit(secret_svc).unwrap();
+
+    let mut mgr = ServiceManager::new_system(graph).unwrap();
+    mgr.boot_target("multi-user.target").unwrap();
+    let actions = mgr.tick(0);
+    let spawn_spec = actions
+        .iter()
+        .find_map(|a| match a {
+            ManagerAction::SpawnService { unit, spec, .. } if unit == "secret-api.service" => {
+                Some(spec.clone())
+            }
+            _ => None,
+        })
+        .expect("secret-api.service spawned");
+
+    // 2. Prepare PQC-sealed credential into isolated 0400 RO tmpfs on real temp dir.
+    let mut cred_fs = TempDirCredFs::new("integration");
+    let kp = HostCredKeypair::from_seed(&[0x77; 64], CredKeyScope::Host, 1_000);
+    let key_json = kp.to_json_file().unwrap();
+    cred_fs.write_seed_file(HOST_CRED_KEY_PATH, 0o600, 0, key_json.as_bytes());
+    let blob = seal_cred_v1(
+        kp.encapsulation_key(),
+        b"p5-live-secret-token",
+        &CredSealOptions {
+            scope: CredKeyScope::Host,
+            unit_name: Some("secret-api.service"),
+            cred_name: Some("api-token"),
+            created_unix_s: 1_000,
+            not_after_unix_s: Some(5_000),
+        },
+    )
+    .unwrap();
+    cred_fs.write_seed_file(
+        "/.extra/credentials/secret-api.service.api-token.cred",
+        0o400,
+        0,
+        &blob,
+    );
+
+    let cred_dir = prepare_unit_credentials_with(
+        &mut cred_fs,
+        "secret-api.service",
+        &spawn_spec.load_credential_encrypted,
+        0,
+        0,
+        2_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cred_dir, format!("{RUN_CREDENTIALS_DIR}/secret-api.service"));
+    assert_eq!(
+        cred_fs.mount_flags,
+        vec![
+            (cred_dir.clone(), CRED_TMPFS_MOUNT_FLAGS),
+            (cred_dir.clone(), CRED_TMPFS_REMOUNT_RO_FLAGS),
+        ]
+    );
+    assert_eq!(
+        cred_fs
+            .read_file_bounded("/run/credentials/secret-api.service/api-token", 1024)
+            .unwrap(),
+        b"p5-live-secret-token"
+    );
+    assert_eq!(
+        cred_fs
+            .lstat("/run/credentials/secret-api.service/api-token")
+            .unwrap()
+            .unwrap()
+            .perm_bits(),
+        0o400
+    );
+
+    // Complete boot to `boot-complete.target` + `MarkBootHealthy`.
+    ready_filesystem_services(&mut mgr);
+    mgr.on_spawned("user-session@1000.service", 10, 5).unwrap();
+    mgr.on_notify(
+        PeerCred {
+            pid: 10,
+            uid: 1000,
+            gid: 1000,
+        },
+        b"READY=1\n",
+        6,
+    )
+    .unwrap();
+    mgr.on_spawned("secret-api.service", 80, 5).unwrap();
+    mgr.on_notify(
+        PeerCred {
+            pid: 80,
+            uid: 0,
+            gid: 0,
+        },
+        b"READY=1\n",
+        6,
+    )
+    .unwrap();
+    let boot_actions = mgr.tick(10);
+    assert!(boot_actions.contains(&ManagerAction::MarkBootHealthy));
+    assert_eq!(mgr.unit_state("boot-complete.target"), Some(UnitState::Active));
+
+    // 3. Issue `ControlRequest::SoftReboot` via framed JSON -> reverse stop -> ExecuteSoftReboot -> teardown creds!
+    let frame = encode_request_frame(&ControlRequest::SoftReboot).unwrap();
+    assert_eq!(frame, b"{\"op\":\"soft_reboot\"}\n");
+    let decoded = decode_request_frame(&frame).unwrap();
+    let root = PeerCred {
+        pid: 1,
+        uid: 0,
+        gid: 0,
+    };
+    let (resp, sd_actions) = mgr.handle_control(root, decoded, 1_000);
+    assert!(matches!(resp, ControlResponse::Ok { .. }));
+    assert_eq!(mgr.shutdown_mode(), ShutdownMode::SoftReboot);
+    assert!(sd_actions.iter().any(|a| matches!(
+        a,
+        ManagerAction::ExecStop { unit, pid: 80, .. } if unit == "secret-api.service"
+    )));
+
+    // Drain all Stage 2 services in reverse order.
+    let _ = mgr.on_exited(80, 0, 1_010);
+    for (unit, pid) in [
+        ("exportd.service", 62),
+        ("mountd.service", 61),
+        ("user-session@1000.service", 10),
+    ] {
+        let _ = mgr.tick(1_020);
+        assert_eq!(mgr.unit_state(unit), Some(UnitState::Stopping));
+        let _ = mgr.on_exited(pid, 0, 1_030);
+    }
+    let final_actions = mgr.tick(1_050);
+    assert!(final_actions.contains(&ManagerAction::ExecuteSoftReboot));
+
+    // Teardown all credentials before BOOT_IOC_SOFT_REBOOT_EXEC leaves zero files/mounts behind.
+    let torn_down = teardown_all_credentials_with(&mut cred_fs).unwrap();
+    assert_eq!(torn_down, 1);
+    assert!(cred_fs.lstat(&cred_dir).unwrap().is_none());
+    assert!(cred_fs.ro_mounts.is_empty());
 }

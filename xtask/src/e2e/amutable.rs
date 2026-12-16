@@ -142,6 +142,7 @@ fn craft_signed_protected_confext_triad(
         architecture: Some("wasm32".into()),
         size_bytes: Some(raw_bytes.len() as u64),
         created_at: Some(1_700_000_000),
+        release_seq: None,
     };
     manifest
         .validate()
@@ -1789,7 +1790,7 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     cutover_page.evaluate_async(
         r#"(async () => {
             const db = await new Promise((resolve, reject) => {
-                const req = indexedDB.open('os-boot-profile-v1', 1);
+                const req = indexedDB.open('os-boot-profile-v1');
                 req.onupgradeneeded = () => {
                     if (!req.result.objectStoreNames.contains('profile')) {
                         req.result.createObjectStore('profile');

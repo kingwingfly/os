@@ -1412,6 +1412,7 @@ async fn boot_sandbox_actor(
             sysroot_pin_ctx: Default::default(),
             ext: crate::ext_ctl::NativeExtController::default(),
             homed: crate::homed_ctl::NativeHomedController::default(),
+            boot_ctl: crate::boot_ctl::NativeBootCtlController::new(spec.kubelet_store_dir.clone()),
             homed_sudo_timestamps: HashMap::new(),
             stage2_amutable_applied: true,
             boot_volatile_mode: false,
@@ -1486,6 +1487,7 @@ async fn strip_sandbox_dev_nodes<D: vfs::devfs::DeviceBackend>(
         "cloud-ctl",
         "ext-ctl",
         "homed-ctl",
+        "boot-ctl",
     ] {
         let _ = dev_fs.unlink(root_cred, &dev_root, drop_name).await;
     }
@@ -2325,6 +2327,7 @@ mod tests {
                 "cloud-ctl",
                 "ext-ctl",
                 "homed-ctl",
+                "boot-ctl",
                 "pts",
                 "shm",
                 "mqueue",

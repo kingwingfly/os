@@ -7,10 +7,16 @@
 import { openStrictWriteTransaction } from './fs-store.js';
 
 export const BOOT_PROFILE_DB_NAME = 'os-boot-profile-v1';
-export const BOOT_PROFILE_DB_VERSION = 1;
+export const BOOT_PROFILE_DB_VERSION = 2;
 export const BOOT_PROFILE_STORE = 'profile';
 export const BOOT_PROFILE_KEY = 'default';
 export const BOOT_PROFILE_VERSION = 1;
+export const BOOT_STATE_STORE = 'boot_state';
+export const BOOT_STATE_KEY = 'default';
+export const BOOT_STATE_VERSION = 1;
+export const SECURITY_STATE_STORE = 'security_state';
+export const SECURITY_STATE_KEY = 'default';
+export const SECURITY_STATE_VERSION = 1;
 
 const HEX96 = /^[a-f0-9]{96}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -212,6 +218,126 @@ function storedBootProfile(raw) {
   return validateBootProfile(raw);
 }
 
+export function defaultBootState() {
+  return {
+    version: BOOT_STATE_VERSION,
+    next_attempt_id: 1,
+    entries: {},
+  };
+}
+
+export function validateBootState(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Boot state must be an object.');
+  }
+  const version = input.version ?? BOOT_STATE_VERSION;
+  if (version !== BOOT_STATE_VERSION) {
+    throw Object.assign(new Error(`Unsupported boot state version: ${version}`), { errno: 'EPROTONOSUPPORT' });
+  }
+  const nextAttemptId = Number(input.next_attempt_id ?? 1);
+  if (!Number.isSafeInteger(nextAttemptId) || nextAttemptId < 1) {
+    throw new Error('Boot state next_attempt_id must be an integer >= 1.');
+  }
+  const rawEntries = input.entries ?? {};
+  if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
+    throw new Error('Boot state entries must be an object map.');
+  }
+  const out = {
+    version: BOOT_STATE_VERSION,
+    next_attempt_id: nextAttemptId,
+    entries: structuredClone(rawEntries),
+  };
+  if (input.active_attempt !== undefined && input.active_attempt !== null) {
+    if (typeof input.active_attempt !== 'object' || Array.isArray(input.active_attempt)) {
+      throw new Error('Boot state active_attempt must be an object.');
+    }
+    out.active_attempt = structuredClone(input.active_attempt);
+  }
+  return out;
+}
+
+export function defaultSecurityState() {
+  return {
+    version: SECURITY_STATE_VERSION,
+    min_release_seq: 0,
+    min_delegation_revocation_seq: 0,
+    trust_epoch: 0,
+    revoked_keys: [],
+    revoked_delegations: [],
+    updated_at_sec: 0,
+  };
+}
+
+export function validateSecurityState(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Security state must be an object.');
+  }
+  const version = input.version ?? SECURITY_STATE_VERSION;
+  if (version !== SECURITY_STATE_VERSION) {
+    throw Object.assign(new Error(`Unsupported security state version: ${version}`), { errno: 'EPROTONOSUPPORT' });
+  }
+  const nonNegInt = (val, label) => {
+    const n = Number(val ?? 0);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new Error(`Security state ${label} must be a non-negative integer.`);
+    }
+    return n;
+  };
+  const revokedKeys = Array.isArray(input.revoked_keys) ? input.revoked_keys : [];
+  for (const k of revokedKeys) {
+    if (typeof k !== 'string' || !HEX96.test(k)) {
+      throw new Error(`Invalid revoked key SHA-384 digest: ${k}`);
+    }
+  }
+  const revokedDelegations = Array.isArray(input.revoked_delegations) ? input.revoked_delegations : [];
+  for (const d of revokedDelegations) {
+    if (typeof d !== 'string' || !d.trim() || d.includes('/') || d.includes('\0')) {
+      throw new Error(`Invalid revoked delegation ID: ${d}`);
+    }
+  }
+  const out = {
+    version: SECURITY_STATE_VERSION,
+    min_release_seq: nonNegInt(input.min_release_seq, 'min_release_seq'),
+    min_delegation_revocation_seq: nonNegInt(input.min_delegation_revocation_seq, 'min_delegation_revocation_seq'),
+    trust_epoch: nonNegInt(input.trust_epoch, 'trust_epoch'),
+    revoked_keys: [...new Set(revokedKeys)].sort(),
+    revoked_delegations: [...new Set(revokedDelegations)].sort(),
+    updated_at_sec: nonNegInt(input.updated_at_sec, 'updated_at_sec'),
+  };
+  if (input.committed_trust_sha384 !== undefined && input.committed_trust_sha384 !== null) {
+    if (typeof input.committed_trust_sha384 !== 'string' || !HEX96.test(input.committed_trust_sha384)) {
+      throw new Error('Security state committed_trust_sha384 must be a 96-hex SHA-384 digest.');
+    }
+    out.committed_trust_sha384 = input.committed_trust_sha384;
+  }
+  return out;
+}
+
+export function mergeSecurityStateMonotonic(current, incoming) {
+  const a = validateSecurityState(current ?? defaultSecurityState());
+  const b = validateSecurityState(incoming ?? defaultSecurityState());
+  const merged = {
+    version: SECURITY_STATE_VERSION,
+    min_release_seq: Math.max(a.min_release_seq, b.min_release_seq),
+    min_delegation_revocation_seq: Math.max(a.min_delegation_revocation_seq, b.min_delegation_revocation_seq),
+    trust_epoch: Math.max(a.trust_epoch, b.trust_epoch),
+    revoked_keys: [...new Set([...a.revoked_keys, ...b.revoked_keys])].sort(),
+    revoked_delegations: [...new Set([...a.revoked_delegations, ...b.revoked_delegations])].sort(),
+    updated_at_sec: Math.max(a.updated_at_sec, b.updated_at_sec),
+  };
+  if (
+    b.committed_trust_sha384
+    && (b.trust_epoch > a.trust_epoch
+      || (b.trust_epoch === a.trust_epoch
+        && (!a.committed_trust_sha384 || b.updated_at_sec >= a.updated_at_sec)))
+  ) {
+    merged.committed_trust_sha384 = b.committed_trust_sha384;
+  } else if (a.committed_trust_sha384) {
+    merged.committed_trust_sha384 = a.committed_trust_sha384;
+  }
+  return merged;
+}
+
 function openProfileDb(idbFactory, dbName) {
   if (!idbFactory || typeof idbFactory.open !== 'function') {
     throw new Error('IndexedDB is unavailable for boot profile storage.');
@@ -222,6 +348,12 @@ function openProfileDb(idbFactory, dbName) {
       const db = req.result;
       if (!db.objectStoreNames.contains(BOOT_PROFILE_STORE)) {
         db.createObjectStore(BOOT_PROFILE_STORE);
+      }
+      if (!db.objectStoreNames.contains(BOOT_STATE_STORE)) {
+        db.createObjectStore(BOOT_STATE_STORE);
+      }
+      if (!db.objectStoreNames.contains(SECURITY_STATE_STORE)) {
+        db.createObjectStore(SECURITY_STATE_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -484,6 +616,143 @@ export function createBootProfileStore(options = {}) {
     }
   }
 
+  async function withNamedLock(lockName, fn) {
+    const locksApi = options.locks ?? globalThis.navigator?.locks;
+    if (locksApi && typeof locksApi.request === 'function') {
+      return locksApi.request(lockName, { mode: 'exclusive' }, fn);
+    }
+    return fn();
+  }
+
+  async function loadBootState() {
+    const db = await openProfileDb(idbFactory, dbName);
+    try {
+      if (!db.objectStoreNames?.contains?.(BOOT_STATE_STORE)) {
+        return defaultBootState();
+      }
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(BOOT_STATE_STORE, 'readonly');
+        const req = tx.objectStore(BOOT_STATE_STORE).get(BOOT_STATE_KEY);
+        req.onsuccess = () => {
+          try {
+            resolve(req.result === undefined ? defaultBootState() : validateBootState(req.result));
+          } catch (err) {
+            reject(err);
+            try { tx.abort(); } catch {}
+          }
+        };
+        req.onerror = () => reject(req.error ?? new Error('Failed to read boot state.'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  async function updateBootState(mutator) {
+    return withNamedLock(`os-boot-state:${dbName}`, async () => {
+      const db = await openProfileDb(idbFactory, dbName);
+      try {
+        let next;
+        await new Promise((resolve, reject) => {
+          const tx = openStrictWriteTransaction(db, BOOT_STATE_STORE);
+          const store = tx.objectStore(BOOT_STATE_STORE);
+          const getReq = store.get(BOOT_STATE_KEY);
+          getReq.onsuccess = () => {
+            try {
+              const current = getReq.result === undefined
+                ? defaultBootState()
+                : validateBootState(getReq.result);
+              const candidate = validateBootState(mutator(structuredClone(current)));
+              // Preserve monotonic next_attempt_id across tabs and factory resets.
+              candidate.next_attempt_id = Math.max(current.next_attempt_id, candidate.next_attempt_id);
+              next = candidate;
+              store.put(next, BOOT_STATE_KEY);
+            } catch (err) {
+              reject(err);
+              try { tx.abort(); } catch {}
+            }
+          };
+          getReq.onerror = () => reject(getReq.error ?? new Error('Failed to read boot state for update.'));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('Failed to update boot state.'));
+          tx.onabort = () => reject(tx.error ?? new Error('Boot state update aborted.'));
+        });
+        return next;
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  async function saveBootState(bootState) {
+    const normalized = validateBootState(bootState);
+    return updateBootState(() => normalized);
+  }
+
+  async function loadSecurityState() {
+    const db = await openProfileDb(idbFactory, dbName);
+    try {
+      if (!db.objectStoreNames?.contains?.(SECURITY_STATE_STORE)) {
+        return defaultSecurityState();
+      }
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(SECURITY_STATE_STORE, 'readonly');
+        const req = tx.objectStore(SECURITY_STATE_STORE).get(SECURITY_STATE_KEY);
+        req.onsuccess = () => {
+          try {
+            resolve(req.result === undefined ? defaultSecurityState() : validateSecurityState(req.result));
+          } catch (err) {
+            reject(err);
+            try { tx.abort(); } catch {}
+          }
+        };
+        req.onerror = () => reject(req.error ?? new Error('Failed to read security state.'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  async function updateSecurityState(mutator) {
+    return withNamedLock(`os-security-state:${dbName}`, async () => {
+      const db = await openProfileDb(idbFactory, dbName);
+      try {
+        let next;
+        await new Promise((resolve, reject) => {
+          const tx = openStrictWriteTransaction(db, SECURITY_STATE_STORE);
+          const store = tx.objectStore(SECURITY_STATE_STORE);
+          const getReq = store.get(SECURITY_STATE_KEY);
+          getReq.onsuccess = () => {
+            try {
+              const current = getReq.result === undefined
+                ? defaultSecurityState()
+                : validateSecurityState(getReq.result);
+              const candidate = validateSecurityState(mutator(structuredClone(current)));
+              // Enforce strict monotonic merge: min_release_seq and revocations never regress!
+              next = mergeSecurityStateMonotonic(current, candidate);
+              store.put(next, SECURITY_STATE_KEY);
+            } catch (err) {
+              reject(err);
+              try { tx.abort(); } catch {}
+            }
+          };
+          getReq.onerror = () => reject(getReq.error ?? new Error('Failed to read security state for update.'));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('Failed to update security state.'));
+          tx.onabort = () => reject(tx.error ?? new Error('Security state update aborted.'));
+        });
+        return next;
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  async function saveSecurityState(securityState) {
+    const normalized = validateSecurityState(securityState);
+    return updateSecurityState(() => normalized);
+  }
+
   return {
     dbName,
     load,
@@ -498,5 +767,11 @@ export function createBootProfileStore(options = {}) {
     setRecovery,
     resetLegacyGeneration,
     reset,
+    loadBootState,
+    saveBootState,
+    updateBootState,
+    loadSecurityState,
+    saveSecurityState,
+    updateSecurityState,
   };
 }

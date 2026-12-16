@@ -143,7 +143,7 @@ impl BlockBacking for DmCryptBlockBacking {
 /// Synchronous `Read + Write + Seek` adapter implementing [`BlockBacking`].
 pub struct SyncBlockBacking<T> {
     inner: RefCell<T>,
-    byte_len: u64,
+    byte_len: std::cell::Cell<u64>,
     sector_size: u32,
     read_only: bool,
 }
@@ -154,10 +154,24 @@ impl<T: Read + Write + Seek> SyncBlockBacking<T> {
         validate_geometry(byte_len, sector_size)?;
         Ok(Self {
             inner: RefCell::new(inner),
-            byte_len,
+            byte_len: std::cell::Cell::new(byte_len),
             sector_size,
             read_only,
         })
+    }
+
+    /// Update the advertised backing capacity after growing the underlying stream/file.
+    /// Rejects shrinking, unaligned sizes, or read-only mode.
+    pub fn grow_len(&self, new_byte_len: u64) -> Result<()> {
+        if self.read_only {
+            return Err(Errno::EROFS);
+        }
+        if new_byte_len < self.byte_len.get() {
+            return Err(Errno::EINVAL);
+        }
+        validate_geometry(new_byte_len, self.sector_size)?;
+        self.byte_len.set(new_byte_len);
+        Ok(())
     }
 
     /// Consume the adapter and return the wrapped stream.
@@ -168,7 +182,7 @@ impl<T: Read + Write + Seek> SyncBlockBacking<T> {
 
 impl<T: Read + Write + Seek> BlockBacking for SyncBlockBacking<T> {
     fn byte_len(&self) -> u64 {
-        self.byte_len
+        self.byte_len.get()
     }
 
     fn sector_size(&self) -> u32 {
@@ -181,13 +195,14 @@ impl<T: Read + Write + Seek> BlockBacking for SyncBlockBacking<T> {
 
     fn read_at<'a>(&'a self, offset: u64, dst: &'a mut [u8]) -> BoxFuture<'a, usize> {
         Box::pin(async move {
-            check_sector_io(offset, dst.len(), self.byte_len, self.sector_size)?;
-            if dst.is_empty() || offset >= self.byte_len {
+            let byte_len = self.byte_len.get();
+            check_sector_io(offset, dst.len(), byte_len, self.sector_size)?;
+            if dst.is_empty() || offset >= byte_len {
                 return Ok(0);
             }
             let want = dst
                 .len()
-                .min(usize::try_from(self.byte_len - offset).unwrap_or(usize::MAX));
+                .min(usize::try_from(byte_len - offset).unwrap_or(usize::MAX));
             let mut inner = self.inner.borrow_mut();
             inner.seek(SeekFrom::Start(offset)).map_err(|_| Errno::EIO)?;
             let mut done = 0usize;
@@ -208,14 +223,15 @@ impl<T: Read + Write + Seek> BlockBacking for SyncBlockBacking<T> {
             if self.read_only {
                 return Err(Errno::EROFS);
             }
-            check_sector_io(offset, src.len(), self.byte_len, self.sector_size)?;
+            let byte_len = self.byte_len.get();
+            check_sector_io(offset, src.len(), byte_len, self.sector_size)?;
             if src.is_empty() {
                 return Ok(0);
             }
-            if offset >= self.byte_len
+            if offset >= byte_len
                 || offset
                     .checked_add(src.len() as u64)
-                    .is_none_or(|end| end > self.byte_len)
+                    .is_none_or(|end| end > byte_len)
             {
                 return Err(Errno::ENOSPC);
             }
@@ -278,6 +294,21 @@ impl MemBlockBacking {
     /// Toggle read-only mode (useful for remounting images RO).
     pub fn set_read_only(&self, ro: bool) {
         self.read_only.set(ro);
+    }
+
+    /// Grow the in-memory block buffer to `new_size_bytes` (zero-filled), rejecting shrink,
+    /// unaligned sizes, or read-only mode.
+    pub fn grow(&self, new_size_bytes: usize) -> Result<()> {
+        if self.read_only.get() {
+            return Err(Errno::EROFS);
+        }
+        let mut data = self.data.borrow_mut();
+        if new_size_bytes < data.len() {
+            return Err(Errno::EINVAL);
+        }
+        validate_geometry(new_size_bytes as u64, self.sector_size)?;
+        data.resize(new_size_bytes, 0);
+        Ok(())
     }
 
     /// Number of [`BlockBacking::flush`] barriers completed so far.
@@ -1073,6 +1104,16 @@ enum PersistError {
     PostSuperblock { errno: Errno, written_tail: u64 },
 }
 
+struct PersistedCommit {
+    slot: u8,
+    seqno: u64,
+    log_tail: u64,
+    index_offset: u64,
+    index_len: u64,
+    index_digest: Digest,
+    index: BlockStoreIndex,
+}
+
 struct BlockState {
     volume_id: VolumeId,
     total_bytes: u64,
@@ -1083,6 +1124,10 @@ struct BlockState {
     log_tail: u64,
     /// Next sector-aligned write cursor (includes uncommitted staged packs/nodes).
     staging_tail: u64,
+    /// Committed index record metadata recorded in the active superblock.
+    index_offset: u64,
+    index_len: u64,
+    index_digest: Digest,
     /// Set when a superblock write or its post-superblock durability flush failed
     /// (`PersistError::PostSuperblock`), leaving on-disk superblock state indeterminate until
     /// reopened (`R3-H13`). While true, all mutating calls fail closed with `Errno::EIO`.
@@ -1100,6 +1145,24 @@ struct BlockState {
     gc_exclusive: bool,
     gc_waiters: Vec<Waker>,
     grace_window_secs: u64,
+}
+
+impl BlockState {
+    fn apply_persisted(&mut self, committed: PersistedCommit, clear_staged: bool) {
+        self.active_slot = committed.slot;
+        self.seqno = committed.seqno;
+        self.log_tail = committed.log_tail;
+        self.staging_tail = committed.log_tail;
+        self.index_offset = committed.index_offset;
+        self.index_len = committed.index_len;
+        self.index_digest = committed.index_digest;
+        self.index = committed.index;
+        if clear_staged {
+            self.staged_nodes.clear();
+            self.staged_packs.clear();
+            self.staged_blocks.clear();
+        }
+    }
 }
 
 struct BlockStoreInner<B: BlockBacking> {
@@ -1227,6 +1290,9 @@ pub async fn format_block_store<B: BlockBacking + 'static>(
                 seqno: 1,
                 log_tail: ARENA_START_OFFSET,
                 staging_tail: ARENA_START_OFFSET,
+                index_offset: 0,
+                index_len: 0,
+                index_digest: CasDigest::ZERO,
                 commit_uncertain: false,
                 head: None,
                 index: BlockStoreIndex::default(),
@@ -1362,6 +1428,9 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
                         seqno: sb.seqno,
                         log_tail: sb.log_tail,
                         staging_tail: sb.log_tail,
+                        index_offset: sb.index_offset,
+                        index_len: sb.index_len,
+                        index_digest: sb.index_digest,
                         commit_uncertain: false,
                         head: sb.head,
                         index,
@@ -1425,6 +1494,107 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
         self.inner.state.borrow().sector_size
     }
 
+    /// Atomically grow this block store's usable capacity (`total_bytes`) to `new_data_size`,
+    /// aligned down to a `sector_size` boundary and bounded by `backing.byte_len()`.
+    ///
+    /// - Returns `Err(Errno::EROFS)` on read-only backings.
+    /// - Returns `Err(Errno::EINVAL)` on shrink (`new_data_size < current_data_size`).
+    /// - Returns `Err(Errno::ENOSPC)` when `new_data_size > backing.byte_len()`.
+    /// - Idempotent (`Ok(current_data_size)`, zero superblock writes) when the sector-aligned
+    ///   target equals the current capacity.
+    /// - Otherwise writes the alternating superblock with `seqno + 1` and calls `flush()`.
+    pub async fn grow_to(&self, new_data_size: u64) -> Result<u64> {
+        if self.inner.backing.is_read_only() {
+            return Err(Errno::EROFS);
+        }
+        let _guard = self.inner.io_lock.acquire().await;
+        let (sector_size, aligned_new, next_slot, next_seqno, sb_offset, sb_bytes, cur_log_tail) = {
+            let st = self.inner.state.borrow();
+            if st.commit_uncertain {
+                return Err(Errno::EIO);
+            }
+            let cur_total = st.total_bytes;
+            let sector_size = st.sector_size;
+            let backing_len = self.inner.backing.byte_len();
+            if new_data_size < cur_total {
+                return Err(Errno::EINVAL);
+            }
+            if new_data_size > backing_len {
+                return Err(Errno::ENOSPC);
+            }
+            let sec = u64::from(sector_size);
+            let aligned_new = new_data_size - (new_data_size % sec);
+            if aligned_new < cur_total || aligned_new < BLOCK_STORE_MIN_BYTES {
+                return Err(Errno::EINVAL);
+            }
+            if aligned_new == cur_total {
+                return Ok(cur_total);
+            }
+            let next_seqno = st.seqno.checked_add(1).ok_or(Errno::ENOSPC)?;
+            let next_sb = Superblock {
+                sector_size,
+                seqno: next_seqno,
+                total_bytes: aligned_new,
+                log_tail: st.log_tail,
+                index_offset: st.index_offset,
+                index_len: st.index_len,
+                index_digest: st.index_digest,
+                format_version: COWFS_FORMAT_VERSION,
+                volume_id: st.volume_id.clone(),
+                head: st.head.clone(),
+            };
+            let sb_bytes = next_sb.encode()?;
+            let next_slot = 1 - st.active_slot;
+            let sb_offset = if next_slot == 0 {
+                SUPERBLOCK_SLOT_0_OFFSET
+            } else {
+                SUPERBLOCK_SLOT_1_OFFSET
+            };
+            (
+                sector_size,
+                aligned_new,
+                next_slot,
+                next_seqno,
+                sb_offset,
+                sb_bytes,
+                st.log_tail,
+            )
+        };
+
+        write_all_aligned(
+            &*self.inner.backing,
+            aligned_new,
+            sector_size,
+            sb_offset,
+            &sb_bytes,
+        )
+        .await
+        .map_err(|errno| {
+            self.handle_persist_error(
+                PersistError::PostSuperblock {
+                    errno,
+                    written_tail: cur_log_tail,
+                },
+                false,
+            )
+        })?;
+        self.inner.backing.flush().await.map_err(|errno| {
+            self.handle_persist_error(
+                PersistError::PostSuperblock {
+                    errno,
+                    written_tail: cur_log_tail,
+                },
+                false,
+            )
+        })?;
+
+        let mut st = self.inner.state.borrow_mut();
+        st.active_slot = next_slot;
+        st.seqno = next_seqno;
+        st.total_bytes = aligned_new;
+        Ok(aligned_new)
+    }
+
     /// Flush arena records (`base_offset` must be sector-aligned), execute durability `flush()`,
     /// write the alternating superblock with `seqno + 1`, and execute a second `flush()`.
     ///
@@ -1444,7 +1614,7 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
         sector_size: u32,
         cur_slot: u8,
         cur_seqno: u64,
-    ) -> std::result::Result<(u8, u64, u64, BlockStoreIndex), PersistError> {
+    ) -> std::result::Result<PersistedCommit, PersistError> {
         if self.inner.backing.is_read_only() {
             return Err(PersistError::PreSuperblock(Errno::EROFS));
         }
@@ -1567,7 +1737,15 @@ impl<B: BlockBacking + 'static> BlockStore<B> {
                 written_tail: new_tail,
             })?;
 
-        Ok((next_slot, next_seqno, new_tail, next_index))
+        Ok(PersistedCommit {
+            slot: next_slot,
+            seqno: next_seqno,
+            log_tail: new_tail,
+            index_offset,
+            index_len,
+            index_digest,
+            index: next_index,
+        })
     }
 
     fn handle_persist_error(&self, err: PersistError, rewind_staging_on_pre_sb: bool) -> Errno {
@@ -1817,7 +1995,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 )
             };
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     initial_nodes,
@@ -1833,15 +2011,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .map_err(|err| self.handle_persist_error(err, false))?;
 
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
+            st.apply_persisted(committed, true);
             st.head = Some(head.clone());
-            st.index = committed_index;
-            st.staged_nodes.clear();
-            st.staged_packs.clear();
-            st.staged_blocks.clear();
             Ok(head.clone())
         })
     }
@@ -2093,7 +2264,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 return Err(Errno::ENOENT);
             }
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     &req.put_nodes,
@@ -2109,15 +2280,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .map_err(|err| self.handle_persist_error(err, true))?;
 
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
+            st.apply_persisted(committed, true);
             st.head = Some(next_head.clone());
-            st.index = committed_index;
-            st.staged_nodes.clear();
-            st.staged_packs.clear();
-            st.staged_blocks.clear();
             Ok(next_head)
         })
     }
@@ -2232,7 +2396,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
 
             let (updated, vol_id, total_bytes, sector_size, cur_slot, cur_seqno, base_off, idx) =
                 takeover;
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     &[],
@@ -2248,15 +2412,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .map_err(|err| self.handle_persist_error(err, false))?;
 
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
+            st.apply_persisted(committed, true);
             st.head = Some(updated.clone());
-            st.index = committed_index;
-            st.staged_nodes.clear();
-            st.staged_packs.clear();
-            st.staged_blocks.clear();
             let token = st.next_lock_token;
             st.next_lock_token = st.next_lock_token.saturating_add(1);
             st.active_writer = Some(token);
@@ -2424,7 +2581,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 head: next_head.clone(),
             });
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     &req.put_nodes,
@@ -2440,15 +2597,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .map_err(|err| self.handle_persist_error(err, true))?;
 
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
+            st.apply_persisted(committed, true);
             st.head = Some(next_head.clone());
-            st.staged_nodes.clear();
-            st.staged_packs.clear();
-            st.staged_blocks.clear();
-            st.index = committed_index;
             Ok(next_head)
         })
     }
@@ -2502,7 +2652,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
             };
             next_index.snapshots.insert(name.to_string(), snap.clone());
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     &[],
@@ -2518,11 +2668,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .map_err(|err| self.handle_persist_error(err, false))?;
 
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
-            st.index = committed_index;
+            st.apply_persisted(committed, false);
             Ok(snap)
         })
     }
@@ -2583,7 +2729,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
             };
             next_index.snapshots.remove(name);
 
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     &[],
@@ -2599,11 +2745,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .map_err(|err| self.handle_persist_error(err, false))?;
 
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
-            st.index = committed_index;
+            st.apply_persisted(committed, false);
             Ok(())
         })
     }
@@ -2637,7 +2779,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     st.seqno,
                 )
             };
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     ARENA_START_OFFSET,
                     &[],
@@ -2652,15 +2794,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .await
                 .map_err(|err| self.handle_persist_error(err, false))?;
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
+            st.apply_persisted(committed, true);
             st.head = None;
-            st.index = committed_index;
-            st.staged_nodes.clear();
-            st.staged_packs.clear();
-            st.staged_blocks.clear();
             Ok(())
         })
     }
@@ -2706,7 +2841,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                         st.seqno,
                     )
                 };
-                let (next_slot, next_seqno, new_tail, committed_index) = self
+                let committed = self
                     .persist_batch_and_superblock(
                         ARENA_START_OFFSET,
                         &[],
@@ -2721,15 +2856,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     .await
                     .map_err(|err| self.handle_persist_error(err, false))?;
                 let mut st = self.inner.state.borrow_mut();
-                st.active_slot = next_slot;
-                st.seqno = next_seqno;
-                st.log_tail = new_tail;
-                st.staging_tail = new_tail;
+                st.apply_persisted(committed, true);
                 st.head = None;
-                st.index = committed_index;
-                st.staged_nodes.clear();
-                st.staged_packs.clear();
-                st.staged_blocks.clear();
                 Ok(true)
             }
             .await;
@@ -2824,7 +2952,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     .checked_add(batch_padded_len)
                     .is_some_and(|end| end <= total_bytes)
                 {
-                    let (slot1, seqno1, tail1, idx1) = self
+                    let committed1 = self
                         .persist_batch_and_superblock(
                             preferred_stage,
                             initial_nodes,
@@ -2838,17 +2966,12 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                         )
                         .await
                         .map_err(|err| self.handle_persist_error(err, false))?;
+                    let slot1 = committed1.slot;
+                    let seqno1 = committed1.seqno;
                     {
                         let mut st = self.inner.state.borrow_mut();
-                        st.active_slot = slot1;
-                        st.seqno = seqno1;
-                        st.log_tail = tail1;
-                        st.staging_tail = tail1;
+                        st.apply_persisted(committed1, true);
                         st.head = Some(replaced.clone());
-                        st.index = idx1;
-                        st.staged_nodes.clear();
-                        st.staged_packs.clear();
-                        st.staged_blocks.clear();
                     }
                     if preferred_stage > ARENA_START_OFFSET {
                         match self
@@ -2865,13 +2988,9 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                             )
                             .await
                         {
-                            Ok((slot2, seqno2, tail2, idx2)) => {
+                            Ok(committed2) => {
                                 let mut st = self.inner.state.borrow_mut();
-                                st.active_slot = slot2;
-                                st.seqno = seqno2;
-                                st.log_tail = tail2;
-                                st.staging_tail = tail2;
-                                st.index = idx2;
+                                st.apply_persisted(committed2, false);
                             }
                             Err(PersistError::PreSuperblock(_)) => {}
                             Err(err @ PersistError::PostSuperblock { .. }) => {
@@ -2886,7 +3005,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     .checked_add(batch_padded_len)
                     .is_some_and(|end| end <= total_bytes)
                 {
-                    let (next_slot, next_seqno, new_tail, committed_index) = self
+                    let committed = self
                         .persist_batch_and_superblock(
                             cur_log_tail,
                             initial_nodes,
@@ -2901,21 +3020,14 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                         .await
                         .map_err(|err| self.handle_persist_error(err, false))?;
                     let mut st = self.inner.state.borrow_mut();
-                    st.active_slot = next_slot;
-                    st.seqno = next_seqno;
-                    st.log_tail = new_tail;
-                    st.staging_tail = new_tail;
+                    st.apply_persisted(committed, true);
                     st.head = Some(replaced.clone());
-                    st.index = committed_index;
-                    st.staged_nodes.clear();
-                    st.staged_packs.clear();
-                    st.staged_blocks.clear();
                     return Ok(replaced);
                 }
 
                 // Arena is too full to stage out-of-place: commit an empty-arena barrier
                 // superblock first so offset `8192` is unreferenced before overwriting it.
-                let (barrier_slot, barrier_seqno, barrier_tail, barrier_idx) = self
+                let barrier = self
                     .persist_batch_and_superblock(
                         ARENA_START_OFFSET,
                         &[],
@@ -2929,20 +3041,15 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     )
                     .await
                     .map_err(|err| self.handle_persist_error(err, false))?;
+                let barrier_slot = barrier.slot;
+                let barrier_seqno = barrier.seqno;
                 {
                     let mut st = self.inner.state.borrow_mut();
-                    st.active_slot = barrier_slot;
-                    st.seqno = barrier_seqno;
-                    st.log_tail = barrier_tail;
-                    st.staging_tail = barrier_tail;
+                    st.apply_persisted(barrier, true);
                     st.head = None;
-                    st.index = barrier_idx;
-                    st.staged_nodes.clear();
-                    st.staged_packs.clear();
-                    st.staged_blocks.clear();
                 }
 
-                let (next_slot, next_seqno, new_tail, committed_index) = self
+                let committed = self
                     .persist_batch_and_superblock(
                         ARENA_START_OFFSET,
                         initial_nodes,
@@ -2957,15 +3064,8 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                     .await
                     .map_err(|err| self.handle_persist_error(err, false))?;
                 let mut st = self.inner.state.borrow_mut();
-                st.active_slot = next_slot;
-                st.seqno = next_seqno;
-                st.log_tail = new_tail;
-                st.staging_tail = new_tail;
+                st.apply_persisted(committed, true);
                 st.head = Some(replaced.clone());
-                st.index = committed_index;
-                st.staged_nodes.clear();
-                st.staged_packs.clear();
-                st.staged_blocks.clear();
                 Ok(replaced)
             }
             .await;
@@ -3118,7 +3218,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 )
             };
             next_index.receipts.clear();
-            let (next_slot, next_seqno, new_tail, committed_index) = self
+            let committed = self
                 .persist_batch_and_superblock(
                     base_off,
                     &[],
@@ -3133,11 +3233,7 @@ impl<B: BlockBacking + 'static> HeadStore for BlockStore<B> {
                 .await
                 .map_err(|err| self.handle_persist_error(err, false))?;
             let mut st = self.inner.state.borrow_mut();
-            st.active_slot = next_slot;
-            st.seqno = next_seqno;
-            st.log_tail = new_tail;
-            st.staging_tail = new_tail;
-            st.index = committed_index;
+            st.apply_persisted(committed, false);
             Ok(removed)
         })
     }
@@ -4331,6 +4427,192 @@ mod tests {
             let reopened = Rc::new(open_block_store(mem).await.unwrap());
             let report = verify_volume(&*reopened, &*reopened, &vol).await.unwrap();
             assert!(report.ok, "fsck failed after surviving failed takeover: {:?}", report.errors);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn grow_to_updates_superblock_expands_arena_and_rejects_shrink() {
+        now_or_never(async {
+            let initial_bytes: usize = 64 * 1024;
+            let expanded_bytes: usize = 256 * 1024;
+            let mem = Rc::new(MemBlockBacking::new(initial_bytes, 4096).unwrap());
+            let vol = VolumeId("vol-grow".into());
+            let store = Rc::new(format_block_store(Rc::clone(&mem), vol.clone()).await.unwrap());
+            let now = Timespec { sec: 100, nsec: 0 };
+            CowFs::format_volume(&*store, &*store, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+
+            let mut rw = OpenOptions::new();
+            rw.read(true).write(true);
+            let mut ro = OpenOptions::new();
+            ro.read(true);
+
+            // Write an initial file before growing.
+            {
+                let fs = CowFs::open(
+                    store.clone(),
+                    store.clone(),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg(now),
+                )
+                .await
+                .unwrap();
+                let root = fs.root();
+                let (_h, oref) = fs
+                    .create(&Cred::root(), &root, "before.txt", 0o644, &rw)
+                    .await
+                    .unwrap();
+                let _ = fs
+                    .write_at(&oref, b"hello-before-grow", WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                fs.release(&oref).await.unwrap();
+                fs.commit_tx_group().await.unwrap();
+                fs.close_clean().await.unwrap();
+            }
+
+            assert_eq!(store.total_bytes(), initial_bytes as u64);
+            let seqno_before = store.seqno();
+            let slot_before = store.active_superblock_slot();
+            let flushes_before = mem.flush_count();
+
+            // 1. Idempotent when new_data_size == current_data_size (0 superblock writes/flushes).
+            assert_eq!(
+                store.grow_to(initial_bytes as u64).await.unwrap(),
+                initial_bytes as u64
+            );
+            assert_eq!(store.seqno(), seqno_before);
+            assert_eq!(store.active_superblock_slot(), slot_before);
+            assert_eq!(mem.flush_count(), flushes_before);
+
+            // 2. Reject shrink (< current_data_size) with EINVAL.
+            assert_eq!(
+                store.grow_to((initial_bytes - 4096) as u64).await,
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(store.grow_to(0).await, Err(Errno::EINVAL));
+
+            // 3. Reject growing beyond underlying backing capacity with ENOSPC.
+            assert_eq!(
+                store.grow_to((initial_bytes + 4096) as u64).await,
+                Err(Errno::ENOSPC)
+            );
+
+            // 4. Grow underlying backing and grow store with unaligned target -> aligns down to sector.
+            mem.grow(expanded_bytes).unwrap();
+            let unaligned_target = (initial_bytes as u64) + 32 * 1024 + 1234;
+            let expected_aligned = (initial_bytes as u64) + 32 * 1024;
+            assert_eq!(
+                store.grow_to(unaligned_target).await.unwrap(),
+                expected_aligned
+            );
+            assert_eq!(store.total_bytes(), expected_aligned);
+            assert_eq!(store.seqno(), seqno_before + 1);
+            assert_eq!(store.active_superblock_slot(), 1 - slot_before);
+            assert_eq!(mem.flush_count(), flushes_before + 1);
+
+            // 5. Grow to full expanded capacity.
+            assert_eq!(
+                store.grow_to(expanded_bytes as u64).await.unwrap(),
+                expanded_bytes as u64
+            );
+            assert_eq!(store.total_bytes(), expanded_bytes as u64);
+            assert_eq!(store.seqno(), seqno_before + 2);
+            assert_eq!(store.active_superblock_slot(), slot_before);
+
+            // 6. Reject shrink after grow with EINVAL.
+            assert_eq!(store.grow_to(initial_bytes as u64).await, Err(Errno::EINVAL));
+
+            // 7. Reopen and verify expanded capacity persisted across restart.
+            drop(store);
+            let reopened = Rc::new(open_block_store(Rc::clone(&mem)).await.unwrap());
+            assert_eq!(reopened.total_bytes(), expanded_bytes as u64);
+            assert_eq!(reopened.seqno(), seqno_before + 2);
+
+            // 8. Write payload strictly larger than the original 64 KiB backing into the expanded arena.
+            let big_payload: Vec<u8> = (0..(96 * 1024))
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect();
+            {
+                let fs = CowFs::open(
+                    reopened.clone(),
+                    reopened.clone(),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg(now),
+                )
+                .await
+                .unwrap();
+                let root = fs.root();
+                // Pre-grow file still readable.
+                let before_entry = fs.lookup(&Cred::root(), &root, "before.txt").await.unwrap();
+                let before_open = fs
+                    .open(&Cred::root(), &before_entry.handle, &ro)
+                    .await
+                    .unwrap();
+                let mut before_buf = vec![0u8; 64];
+                let bn = fs.read_at(&before_open, &mut before_buf, 0).await.unwrap();
+                assert_eq!(&before_buf[..bn], b"hello-before-grow");
+                fs.release(&before_open).await.unwrap();
+
+                let (_, big_open) = fs
+                    .create(&Cred::root(), &root, "expanded.bin", 0o644, &rw)
+                    .await
+                    .unwrap();
+                let _ = fs
+                    .write_at(&big_open, &big_payload, WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                fs.release(&big_open).await.unwrap();
+                fs.commit_tx_group().await.unwrap();
+                fs.close_clean().await.unwrap();
+            }
+            assert!(
+                reopened.used_bytes() > initial_bytes as u64,
+                "expected arena usage ({}) to cross original 64 KiB boundary",
+                reopened.used_bytes()
+            );
+
+            // 9. Reopen read-only, verify both files + full Merkle fsck, and verify grow_to returns EROFS.
+            drop(reopened);
+            mem.set_read_only(true);
+            let ro_store = Rc::new(open_block_store(Rc::clone(&mem)).await.unwrap());
+            assert_eq!(
+                ro_store.grow_to(expanded_bytes as u64).await,
+                Err(Errno::EROFS)
+            );
+            let report = verify_volume(&*ro_store, &*ro_store, &vol).await.unwrap();
+            assert!(
+                report.ok,
+                "fsck failed after grow + write: {:?}",
+                report.errors
+            );
+            let ro_fs = CowFs::open(
+                ro_store.clone(),
+                ro_store.clone(),
+                vol.clone(),
+                CowFsOpenMode::ReadOnly,
+                cfg(now),
+            )
+            .await
+            .unwrap();
+            let root = ro_fs.root();
+            let big_entry = ro_fs
+                .lookup(&Cred::root(), &root, "expanded.bin")
+                .await
+                .unwrap();
+            let big_open = ro_fs
+                .open(&Cred::root(), &big_entry.handle, &ro)
+                .await
+                .unwrap();
+            let mut read_back = vec![0u8; big_payload.len()];
+            let n = ro_fs.read_at(&big_open, &mut read_back, 0).await.unwrap();
+            assert_eq!(n, big_payload.len());
+            assert_eq!(read_back, big_payload);
+            ro_fs.release(&big_open).await.unwrap();
         })
         .unwrap();
     }

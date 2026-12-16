@@ -170,6 +170,9 @@ pub struct VerifiedReleaseBundle {
     pub release_id: String,
     pub signer_key: Option<String>,
     pub trust: Option<Trust>,
+    /// Exact raw bytes of the verified external `Trust` anchor JSON (used for chained
+    /// `Trust::verify_rotation` updates via `BOOT_IOC_SYNC_SECURITY_STATE`).
+    pub trust_raw: Option<Vec<u8>>,
     pub release: Release,
     pub boot: Image,
     pub initramfs: Image,
@@ -247,8 +250,9 @@ fn read_regular(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-/// Resolve the configured anchor before reading it, including symlinked ancestors.
-pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> {
+/// Resolve the configured anchor before reading it, including symlinked ancestors, returning
+/// both the parsed [`Trust`] and its exact raw JSON bytes for chained rotation verification.
+pub fn load_external_trust_with_raw(bundle: &Path, path: &Path) -> Result<(Trust, Vec<u8>), String> {
     let candidate = fs::canonicalize(bundle).map_err(|e| format!("resolve bundle: {e}"))?;
     let anchor =
         fs::canonicalize(path).map_err(|e| format!("resolve --trust {}: {e}", path.display()))?;
@@ -270,7 +274,8 @@ pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> 
             );
         }
     }
-    let trust = Trust::parse(&read_regular(&anchor)?).map_err(|e| format!("parse --trust: {e}"))?;
+    let raw = read_regular(&anchor)?;
+    let trust = Trust::parse(&raw).map_err(|e| format!("parse --trust: {e}"))?;
     let has_release_pair = !trust.release_keys.is_empty() && !trust.release_slh_keys.is_empty();
     if !has_release_pair {
         return Err(
@@ -278,7 +283,12 @@ pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> 
                 .into(),
         );
     }
-    Ok(trust)
+    Ok((trust, raw))
+}
+
+/// Resolve the configured anchor before reading it, including symlinked ancestors.
+pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> {
+    load_external_trust_with_raw(bundle, path).map(|(trust, _)| trust)
 }
 
 impl VerifiedReleaseBundle {
@@ -493,10 +503,12 @@ impl VerifiedReleaseBundle {
         }
 
         let initramfs_sha384 = release.initramfs.clone();
+        let trust_raw = trust_override.and_then(|t| serde_json::to_vec(t).ok());
         Ok(Self {
             release_id,
             signer_key,
             trust: trust_override.cloned(),
+            trust_raw,
             release,
             boot,
             initramfs,

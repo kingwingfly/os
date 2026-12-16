@@ -23,7 +23,10 @@ use os_luks2::kdf::{
 };
 use os_luks2::{
     FormatOptions, Luks2Error, Luks2Info, UnlockedVolume, format_to_writer, inspect_from_reader,
-    is_luks2, open_from_reader,
+    is_luks2, open_from_reader, read_tokens,
+};
+use pqc_auth::creds::{
+    LUKS2_PQC_TOKEN_TYPE, inspect_luks2_pqc_token, unseal_luks2_pqc_token,
 };
 use serde_json::json;
 use std::fs::{self, OpenOptions};
@@ -34,7 +37,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "wasi")]
 use std::os::wasi::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum keyfile size accepted by `cryptsetup` (`--key-file`, stdin `-`, and `unlock-all`),
@@ -74,6 +78,7 @@ Options:
       --type TYPE                  LUKS format type (luks2)
       --crypttab FILE              Alternate crypttab path for unlock-all (default: /etc/crypttab)
       --prefix DIR                 Resolve non-/dev backing & keyfile paths relative to DIR (Stage 1 /sysroot)
+      --host-key FILE              Host ML-KEM-1024 private key JSON for unsealing os-pqc-mlkem1024 LUKS2 tokens
 ";
 
 pub(crate) trait CryptBackend {
@@ -443,6 +448,71 @@ fn compute_data_size(unlocked: &UnlockedVolume, backing_size: u64) -> Result<u64
     Ok(size)
 }
 
+enum PqcTokenOutcome {
+    NoToken,
+    Unsealed(Zeroizing<Vec<u8>>),
+    KeyMissing(String),
+    Failed(String),
+}
+
+fn try_unseal_pqc_token(device: &str, host_key: Option<&Path>) -> PqcTokenOutcome {
+    let mut file = match fs::File::open(device) {
+        Ok(f) => f,
+        Err(_) => return PqcTokenOutcome::NoToken,
+    };
+    let tokens = match read_tokens(&mut file) {
+        Ok(t) => t,
+        Err(_) => return PqcTokenOutcome::NoToken,
+    };
+    let pqc_tokens: Vec<(&String, &serde_json::Value)> = tokens
+        .iter()
+        .filter(|(_, val)| {
+            val.get("type").and_then(serde_json::Value::as_str) == Some(LUKS2_PQC_TOKEN_TYPE)
+        })
+        .collect();
+    if pqc_tokens.is_empty() {
+        return PqcTokenOutcome::NoToken;
+    }
+    let now_unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut last_err = String::new();
+    let mut all_key_missing = true;
+    for (tok_id, tok_val) in pqc_tokens {
+        let info = match inspect_luks2_pqc_token(tok_val) {
+            Ok(i) => i,
+            Err(e) => {
+                all_key_missing = false;
+                last_err = format!("invalid {LUKS2_PQC_TOKEN_TYPE} token '{tok_id}': {e}");
+                continue;
+            }
+        };
+        let keypair = match os_utilities::systemd_creds::load_host_keypair_for_id(
+            host_key,
+            None,
+            Some(&info.key_id_hex),
+        ) {
+            Ok(kp) => kp,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        all_key_missing = false;
+        match unseal_luks2_pqc_token(&keypair, tok_val, now_unix_s) {
+            Ok(pass) => return PqcTokenOutcome::Unsealed(pass),
+            Err(e) => {
+                last_err = format!("failed to unseal {LUKS2_PQC_TOKEN_TYPE} token '{tok_id}': {e}");
+            }
+        }
+    }
+    if all_key_missing {
+        PqcTokenOutcome::KeyMissing(last_err)
+    } else {
+        PqcTokenOutcome::Failed(last_err)
+    }
+}
+
 fn open_single_device(
     backend: &mut dyn CryptBackend,
     device: &str,
@@ -610,6 +680,7 @@ struct ParsedArgs {
     luks_type: Option<String>,
     crypttab_path: Option<String>,
     prefix: Option<String>,
+    host_key: Option<PathBuf>,
     pos: Vec<String>,
 }
 
@@ -728,6 +799,9 @@ fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
             }
             "--prefix" => {
                 out.prefix = Some(take_val(args, &mut i, inline, flag)?);
+            }
+            "--host-key" | "--pqc-key" => {
+                out.host_key = Some(PathBuf::from(take_val(args, &mut i, inline, flag)?));
             }
             "--readonly" | "-r" => {
                 out.readonly = true;
@@ -1068,14 +1142,27 @@ pub(crate) fn run_with_backend(
                     2,
                 );
             };
-            let secret = match read_secret(
-                backend,
-                device,
-                false,
-                parsed.key_file.as_deref(),
-            ) {
-                Ok(s) => s,
-                Err(e) => return (String::new(), vec![e], 2),
+            let secret = if parsed.key_file.is_none() {
+                match try_unseal_pqc_token(device, parsed.host_key.as_deref()) {
+                    PqcTokenOutcome::Unsealed(sec) => sec,
+                    PqcTokenOutcome::Failed(e) => {
+                        return (String::new(), vec![format!("cryptsetup: {e}")], 1);
+                    }
+                    PqcTokenOutcome::KeyMissing(e) if parsed.host_key.is_some() || parsed.batch_mode => {
+                        return (String::new(), vec![format!("cryptsetup: {e}")], 1);
+                    }
+                    PqcTokenOutcome::NoToken | PqcTokenOutcome::KeyMissing(_) => {
+                        match read_secret(backend, device, false, None) {
+                            Ok(s) => s,
+                            Err(e) => return (String::new(), vec![e], 2),
+                        }
+                    }
+                }
+            } else {
+                match read_secret(backend, device, false, parsed.key_file.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return (String::new(), vec![e], 2),
+                }
             };
             match open_single_device(backend, device, name, &secret, parsed.readonly) {
                 Ok(st) => (
@@ -1329,64 +1416,93 @@ pub(crate) fn run_with_backend(
                     join_pref(&entry.device)
                 };
                 let readonly = opts.readonly || parsed.readonly;
-                let unlock_res = if let Some(ref kf) = entry.key_file {
+                let unlock_res = if let Some(ref kf) = entry.key_file
+                    && kf != "pqc"
+                {
                     let key_path = join_pref(kf);
                     read_keyfile_capped(&key_path, MAX_KEYFILE_BYTES)
                         .map_err(|e| (e, 1))
                         .and_then(|sec| {
                             open_single_device(backend, &dev_path, &entry.name, &sec, readonly)
                         })
-                } else if parsed.batch_mode {
-                    Err((
-                        "interactive passphrase prompt disabled in batch mode".to_string(),
-                        1,
-                    ))
                 } else {
-                    let max_tries = opts.tries.max(1);
-                    let mut result: Result<CryptMappingStatus, (String, i32)> = Err((
-                        "missing keyfile for interactive unlock".to_string(),
-                        1,
-                    ));
-                    for attempt in 1..=max_tries {
-                        let prompt = if max_tries > 1 {
-                            format!(
-                                "Enter passphrase for {} ({dev_path}) [{attempt}/{max_tries}]: ",
-                                entry.name
-                            )
-                        } else {
-                            format!("Enter passphrase for {} ({dev_path}): ", entry.name)
-                        };
-                        let pass: Zeroizing<String> = match backend.prompt_passphrase(&prompt) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                // Non-TTY stdin or cancelled/EOF: fail cleanly without re-prompting.
-                                result = Err((e, 1));
-                                break;
-                            }
-                        };
-                        if pass.is_empty() {
-                            result = Err(("empty passphrase rejected".to_string(), 1));
-                            continue;
+                    let pqc_res = try_unseal_pqc_token(&dev_path, parsed.host_key.as_deref());
+                    match pqc_res {
+                        PqcTokenOutcome::Unsealed(sec) => {
+                            open_single_device(backend, &dev_path, &entry.name, &sec, readonly)
                         }
-                        let secret = Zeroizing::new(pass.as_bytes().to_vec());
-                        drop(pass);
-                        match open_single_device(
-                            backend,
-                            &dev_path,
-                            &entry.name,
-                            &secret,
-                            readonly,
-                        ) {
-                            Ok(st) => {
-                                result = Ok(st);
-                                break;
+                        PqcTokenOutcome::Failed(e) => Err((e, 1)),
+                        PqcTokenOutcome::KeyMissing(e)
+                            if entry.key_file.as_deref() == Some("pqc")
+                                || parsed.host_key.is_some()
+                                || parsed.batch_mode =>
+                        {
+                            Err((e, 1))
+                        }
+                        PqcTokenOutcome::NoToken if entry.key_file.as_deref() == Some("pqc") => {
+                            Err((
+                                format!(
+                                    "no {LUKS2_PQC_TOKEN_TYPE} token found in {dev_path}"
+                                ),
+                                1,
+                            ))
+                        }
+                        PqcTokenOutcome::NoToken | PqcTokenOutcome::KeyMissing(_)
+                            if parsed.batch_mode =>
+                        {
+                            Err((
+                                "interactive passphrase prompt disabled in batch mode".to_string(),
+                                1,
+                            ))
+                        }
+                        PqcTokenOutcome::NoToken | PqcTokenOutcome::KeyMissing(_) => {
+                            let max_tries = opts.tries.max(1);
+                            let mut result: Result<CryptMappingStatus, (String, i32)> = Err((
+                                "missing keyfile for interactive unlock".to_string(),
+                                1,
+                            ));
+                            for attempt in 1..=max_tries {
+                                let prompt = if max_tries > 1 {
+                                    format!(
+                                        "Enter passphrase for {} ({dev_path}) [{attempt}/{max_tries}]: ",
+                                        entry.name
+                                    )
+                                } else {
+                                    format!("Enter passphrase for {} ({dev_path}): ", entry.name)
+                                };
+                                let pass: Zeroizing<String> = match backend.prompt_passphrase(&prompt) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        // Non-TTY stdin or cancelled/EOF: fail cleanly without re-prompting.
+                                        result = Err((e, 1));
+                                        break;
+                                    }
+                                };
+                                if pass.is_empty() {
+                                    result = Err(("empty passphrase rejected".to_string(), 1));
+                                    continue;
+                                }
+                                let secret = Zeroizing::new(pass.as_bytes().to_vec());
+                                drop(pass);
+                                match open_single_device(
+                                    backend,
+                                    &dev_path,
+                                    &entry.name,
+                                    &secret,
+                                    readonly,
+                                ) {
+                                    Ok(st) => {
+                                        result = Ok(st);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        result = Err(err);
+                                    }
+                                }
                             }
-                            Err(err) => {
-                                result = Err(err);
-                            }
+                            result
                         }
                     }
-                    result
                 };
                 match unlock_res {
                     Ok(st) => {
@@ -2273,6 +2389,105 @@ okvol {dev_str} {key_str} luks,readonly
         );
         assert_eq!(code, 1);
         assert!(errs[0].contains("exceeds maximum keyfile size"), "errs={errs:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_and_unlock_all_unseal_os_pqc_mlkem1024_luks2_token() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!("os-cryptsetup-pqc-{hex}"));
+        fs::create_dir_all(&base).unwrap();
+
+        let kp = pqc_auth::creds::HostCredKeypair::generate().unwrap();
+        let wrong_kp = pqc_auth::creds::HostCredKeypair::generate().unwrap();
+        let key_path = base.join("host.mlkem1024.key");
+        let wrong_path = base.join("wrong.key");
+        let key_json = kp.to_json_file().unwrap();
+        let wrong_json = wrong_kp.to_json_file().unwrap();
+        fs::write(&key_path, key_json.as_bytes()).unwrap();
+        fs::write(&wrong_path, wrong_json.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&wrong_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let dev = base.join("pqc-var.img");
+        let passphrase = b"pqc-sealed-luks2-volume-secret-32b";
+        let pqc_tok = pqc_auth::creds::seal_luks2_pqc_token(
+            kp.encapsulation_key(),
+            "0",
+            passphrase,
+            Some("var"),
+            1_700_000_000,
+        )
+        .unwrap();
+        let mut initial_tokens = BTreeMap::new();
+        initial_tokens.insert("0".to_owned(), pqc_tok);
+        let opts = FormatOptions {
+            label: "pqc-var".into(),
+            hdr_size: Some(32_768),
+            initial_tokens,
+            kdf: KdfParams::Pbkdf2 {
+                hash: "sha512".into(),
+                iterations: 1_000,
+            },
+            device_size: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&dev)
+            .unwrap();
+        f.set_len(4 * 1024 * 1024).unwrap();
+        format_to_writer(&mut f, passphrase, &opts).unwrap();
+        drop(f);
+
+        let dev_str = dev.to_string_lossy().into_owned();
+        let key_str = key_path.to_string_lossy().into_owned();
+        let wrong_str = wrong_path.to_string_lossy().into_owned();
+        let mut backend = MockCryptBackend::new(0);
+
+        // 1. Wrong ML-KEM-1024 host key fails closed.
+        let (_, errs, code) = run_with_backend(
+            &s(&["open", &dev_str, "varpqc", "--host-key", &wrong_str, "-q"]),
+            &mut backend,
+        );
+        assert_eq!(code, 1, "wrong host key must fail");
+        assert!(errs[0].contains("key_id mismatch") || errs[0].contains("failed to unseal"));
+
+        // 2. Correct host key unseals token and unlocks mapping without interactive prompt.
+        let (out, errs, code) = run_with_backend(
+            &s(&["open", &dev_str, "varpqc", "--host-key", &key_str, "-q"]),
+            &mut backend,
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(out.contains("/dev/mapper/varpqc"));
+        assert!(backend.seen_prompts.is_empty());
+        assert_eq!(run_with_backend(&s(&["close", "varpqc"]), &mut backend).2, 0);
+
+        // 3. `unlock-all -q` automatically unseals PQC token when crypttab keyfile is `none`.
+        let ct = base.join("crypttab.pqc");
+        fs::write(&ct, format!("varpqc {dev_str} none luks\n")).unwrap();
+        let (out, errs, code) = run_with_backend(
+            &s(&[
+                "unlock-all",
+                "-q",
+                "--crypttab",
+                &ct.to_string_lossy(),
+                "--host-key",
+                &key_str,
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert!(out.contains("/dev/mapper/varpqc"));
 
         let _ = fs::remove_dir_all(&base);
     }

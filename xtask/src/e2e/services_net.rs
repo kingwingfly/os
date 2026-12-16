@@ -3533,7 +3533,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
         lpage.evaluate_async(
             r#"(async () => {
                 const db = await new Promise((resolve, reject) => {
-                    const req = indexedDB.open('os-boot-profile-v1', 1);
+                    const req = indexedDB.open('os-boot-profile-v1');
                     req.onupgradeneeded = () => {
                         if (!req.result.objectStoreNames.contains('profile')) {
                             req.result.createObjectStore('profile');

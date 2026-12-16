@@ -2,8 +2,11 @@
 //! (`docs/architecture/contract.md` §2.15, §2.16, §5).
 
 use crate::contract::{Durability, WriterModel};
+use crate::repart::{RepartPartitionType, valid_repart_uuid};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+pub use crate::contract::cowfs_ioctl::{COWFS_IOC_REPART_GROW, COWFS_IOC_REPART_LIST};
 
 /// Extended attribute storing the Discoverable Partitions Specification (DPS) role on a
 /// `cowfs` volume's `ROOT_INO` (`"esp"`, `"root"`, `"usr"`, `"var"`, or `"home"`).
@@ -165,6 +168,86 @@ pub struct CowfsMkfsReq {
     /// Optional DPS volume role stamped onto `ROOT_INO` as [`XATTR_COWFS_ROLE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<VolumeRole>,
+    /// Optional `systemd-repart` `FactoryReset=` stamp persisted onto `ROOT_INO`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repart_factory_reset: Option<bool>,
+}
+
+/// Summary metadata for one managed `os-cowfs` volume returned by [`COWFS_IOC_REPART_LIST`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepartVolumeInfo {
+    pub volume: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<VolumeRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repart_type: Option<RepartPartitionType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repart_uuid: Option<String>,
+    #[serde(default)]
+    pub factory_reset: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub mounted: bool,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Response payload for [`COWFS_IOC_REPART_LIST`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepartListResp {
+    #[serde(default)]
+    pub volumes: Vec<RepartVolumeInfo>,
+}
+
+/// Request payload for [`COWFS_IOC_REPART_GROW`] (RW, root `uid == 0` only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepartGrowReq {
+    /// Optional explicit volume UUID (when invoking on `/dev/vdN` rather than `/dev/mapper/<name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// Requested non-shrinking target size in bytes (`> 0`).
+    pub new_size_bytes: u64,
+    /// Optional `repart` partition type stamp to record on `ROOT_INO`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repart_type: Option<RepartPartitionType>,
+    /// Optional canonical lowercase RFC 4122 partition UUID to record on `ROOT_INO`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repart_uuid: Option<String>,
+    /// Optional `FactoryReset=` stamp update to record on `ROOT_INO`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_reset: Option<bool>,
+}
+
+impl RepartGrowReq {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.new_size_bytes == 0 {
+            return Err("new_size_bytes must be > 0".into());
+        }
+        if let Some(ref uuid) = self.repart_uuid
+            && !valid_repart_uuid(uuid)
+        {
+            return Err(format!("invalid repart_uuid '{uuid}'"));
+        }
+        Ok(())
+    }
+}
+
+/// Response payload for [`COWFS_IOC_REPART_GROW`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepartGrowResp {
+    pub volume: String,
+    pub old_size_bytes: u64,
+    pub new_size_bytes: u64,
+    pub grew: bool,
+    #[serde(default)]
+    pub factory_reset: bool,
 }
 
 /// Payload for `COWFS_IOC_SUBVOL`: list, create, or delete a subvolume.
@@ -475,5 +558,92 @@ mod tests {
         };
         let encoded = serde_json::to_string(&ls).unwrap();
         assert_eq!(serde_json::from_str::<LoopStatus64>(&encoded).unwrap(), ls);
+
+        // Phase 5 repart volume ioctls & optional CowfsMkfsReq.repart_factory_reset.
+        assert_eq!(COWFS_IOC_REPART_LIST, 0x5457_0701);
+        assert_eq!(COWFS_IOC_REPART_GROW, 0x5457_0702);
+        let mk_reset: CowfsMkfsReq =
+            serde_json::from_str(r#"{"force":true,"role":"var","repart_factory_reset":true}"#)
+                .unwrap();
+        assert_eq!(mk_reset.repart_factory_reset, Some(true));
+        assert_eq!(
+            serde_json::to_value(&mk_reset).unwrap(),
+            serde_json::json!({"force": true, "role": "var", "repart_factory_reset": true})
+        );
+
+        let list_resp = RepartListResp {
+            volumes: vec![RepartVolumeInfo {
+                volume: "var-vol".into(),
+                label: Some("os-var".into()),
+                role: Some(VolumeRole::Var),
+                repart_type: Some(RepartPartitionType::Var),
+                repart_uuid: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+                factory_reset: true,
+                size_bytes: 64 * 1024 * 1024,
+                mounted: true,
+                read_only: false,
+            }],
+        };
+        let list_json = serde_json::to_string(&list_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RepartListResp>(&list_json).unwrap(),
+            list_resp
+        );
+        assert!(
+            serde_json::from_str::<RepartListResp>(r#"{"volumes":[],"extra":1}"#).is_err()
+        );
+
+        let grow_req = RepartGrowReq {
+            volume: Some("var-vol".into()),
+            new_size_bytes: 128 * 1024 * 1024,
+            repart_type: Some(RepartPartitionType::Var),
+            repart_uuid: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+            factory_reset: Some(true),
+        };
+        grow_req.validate().unwrap();
+        let grow_json = serde_json::to_string(&grow_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RepartGrowReq>(&grow_json).unwrap(),
+            grow_req
+        );
+        assert!(
+            serde_json::from_str::<RepartGrowReq>(r#"{"new_size_bytes":4096,"bogus":true}"#)
+                .is_err()
+        );
+        assert!(
+            RepartGrowReq {
+                volume: None,
+                new_size_bytes: 0,
+                repart_type: None,
+                repart_uuid: None,
+                factory_reset: None,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RepartGrowReq {
+                volume: None,
+                new_size_bytes: 4096,
+                repart_type: None,
+                repart_uuid: Some("NOT-A-UUID".into()),
+                factory_reset: None,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let grow_resp = RepartGrowResp {
+            volume: "var-vol".into(),
+            old_size_bytes: 64 * 1024 * 1024,
+            new_size_bytes: 128 * 1024 * 1024,
+            grew: true,
+            factory_reset: true,
+        };
+        let grow_resp_json = serde_json::to_string(&grow_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RepartGrowResp>(&grow_resp_json).unwrap(),
+            grow_resp
+        );
     }
 }

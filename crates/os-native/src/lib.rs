@@ -8,11 +8,13 @@
 pub mod accounts;
 pub mod attach_cli;
 pub mod boot;
+pub mod boot_ctl;
 pub mod cluster_http;
 pub mod dev_backend;
 pub mod errno;
 pub mod export_host;
 pub mod ext_ctl;
+pub mod gpt_disk;
 pub mod homed_ctl;
 pub mod homed_seam;
 pub mod http_client;
@@ -36,6 +38,7 @@ pub mod wasi_host;
 
 pub use attach_cli::{SeatClient, send_control_request};
 pub use boot::{ExecOutput, NativeBootConfig, NativeOsHost};
+pub use gpt_disk::{DiscoveredDpsPartition, NativeGptImage};
 pub use kernel_actor::{NativeBootProfile, NativeRootSpec, NativeWriterMode};
 pub use kernel_rpc::HostInspect;
 pub use netd::{NativeNetdConfig, NetdHostServer};

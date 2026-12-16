@@ -459,6 +459,12 @@ pub struct TwoStageBoot<
     esp_dirty_guard: Option<DirtyFlushGuard>,
     active_boot_entry: Option<abi::boot::ActiveBootEntry>,
     boot_policy: crate::linux_boot::BootPolicyCell,
+    boot_ctl: crate::boot_ctl::BootCtlState,
+    /// Headless `TwoStageBoot` harness does not run `init.wasm`'s `boot-complete.target`, so a
+    /// clean Stage 2 shutdown (`close_clean_with_prune`) blesses the live `attempt_id` unless a
+    /// test disables this flag to simulate an unblessed crash! Real browser `Kernel` NEVER
+    /// auto-blesses.
+    auto_bless_on_clean_stage2_close: bool,
     selected_init_path: String,
     home_cowfs: Option<Rc<dyn Filesystem>>,
     var_cowfs: Option<Rc<dyn Filesystem>>,
@@ -1305,6 +1311,7 @@ struct PreparedEspPlan<H: HeadStore + 'static, P: PackStore + 'static> {
     esp_publisher_pins_state: crate::ext_bridge::EspPinBootState,
     effective_cmdline: String,
     oneshot_used: bool,
+    fallback_used: bool,
     version: String,
     init_path: String,
     mount_ddi_usr: bool,
@@ -2020,6 +2027,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             esp_dirty_guard: None,
             active_boot_entry: None,
             boot_policy: crate::linux_boot::BootPolicyCell::new(),
+            boot_ctl: crate::boot_ctl::BootCtlState::new(),
+            auto_bless_on_clean_stage2_close: true,
             selected_init_path: DEFAULT_STAGE2_INIT.to_string(),
             home_cowfs: None,
             var_cowfs: None,
@@ -2240,7 +2249,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         } else {
             None
         };
-        let esp_state = match crate::linux_boot::read_esp_boot_state(&esp.fs, None, false).await {
+        let mut esp_state = match crate::linux_boot::read_esp_boot_state(&esp.fs, None, false).await {
             Ok(state) => state,
             Err(e) => {
                 drop(esp_dirty_guard);
@@ -2276,40 +2285,62 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 )
                 .await);
         }
-        let kernel_res = crate::linux_boot::verify_esp_boot_kernel(
-            &esp.fs,
+        let now_sec = (self.clock_fn)().sec;
+        crate::boot_ctl::hydrate_boot_ctl_from_esp(
+            &*esp.fs,
+            &mut self.boot_ctl,
+            self.release.trust.as_ref().map(|t| (t, None)),
+            now_sec,
+        )
+        .await;
+        let sel_res = crate::boot_ctl::select_boot_attempt_with_fallback(
+            &*esp.fs,
+            &mut self.boot_ctl,
             &esp_state.selected,
+            &esp_state.entries,
             &crate::linux_boot::KernelVerificationPolicy {
                 trust: self.release.trust.as_ref(),
                 binding: self.release.release_binding.as_ref(),
                 allow_unsigned_kernel: self.release.allow_unsigned_kernel,
             },
+            esp_state.oneshot_used,
+            now_sec,
         )
         .await;
-        let kernel_desc = match kernel_res {
-            Ok(k) => k,
+        crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
+            &esp.fs,
+            esp.read_only,
+            &self.boot_ctl.boot_state,
+        )
+        .await;
+        crate::boot_ctl::write_esp_security_state_mirror_best_effort(
+            &esp.fs,
+            esp.read_only,
+            &self.boot_ctl.security_state,
+        )
+        .await;
+        let (chosen_entry, kernel_desc, attempt_selection) = match sel_res {
+            Ok(triple) => triple,
             Err(e) => {
                 drop(esp_dirty_guard);
                 let _ = esp.fs.close_clean().await;
                 return Ok(self
                     .enter_recovery(
                         RecoveryReason::IoError {
-                            errno: errno_name(e),
-                            detail: format!(
-                                "invalid ESP kernel descriptor {}: {e:?}",
-                                esp_state.selected.kernel_path()
-                            ),
+                            errno: errno_name(e.errno),
+                            detail: e.to_string(),
                         },
                         profile_vol_hint,
                         Vec::new(),
-                        format!(
-                            "Cannot validate kernel {} on ESP ({e:?}).",
-                            esp_state.selected.kernel_path()
-                        ),
+                        e.to_string(),
                     )
                     .await);
             }
         };
+        if attempt_selection.fallback_used {
+            esp_state.oneshot_used = false;
+        }
+        esp_state.selected = chosen_entry;
         let uki_cowtree_pin = match crate::cloud_session::parse_uki_cowtree_root_pin_digest(
             kernel_desc.expected_root_sha384.as_deref(),
             kernel_desc.expected_root_kind.as_deref(),
@@ -2513,7 +2544,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             extra_sidecars,
             homed_signer_pins,
             &effective_cmdline,
-        ) {
+        )
+        .and_then(|p| {
+            p.with_attempt_id(attempt_selection.attempt.attempt_id)
+                .map_err(|msg| abi::Error::because(Errno::EINVAL, msg))
+        }) {
             Ok(p) => p,
             Err(e) => {
                 drop(esp_dirty_guard);
@@ -2613,6 +2648,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 )
                 .await);
         }
+        let _ = crate::boot_ctl::publish_boot_ctl_runtime_files(&self.vfs, &self.boot_ctl).await;
         // Fail closed on read-only ESP oneshot consumption (`BOOT-R3-P1-03`).
         if let Err(e) = crate::linux_boot::consume_esp_oneshot(&esp.fs, &esp_state).await {
             drop(esp_dirty_guard);
@@ -2708,6 +2744,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             esp_publisher_pins_state,
             effective_cmdline,
             oneshot_used: esp_state.oneshot_used,
+            fallback_used: attempt_selection.fallback_used,
             version,
             init_path,
             mount_ddi_usr,
@@ -3438,7 +3475,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         // Phase 4 (#135): NEVER run `seed_local_tables` against sealed RO `/sysroot/etc`!
         // `/sysroot/etc` (including any early `confext` `/etc/crypttab` + `/etc/fstab`) is already
         // mounted BEFORE `publish_active_boot_entry_tracked_with_policy` runs `unlock_crypttab`!
-        crate::linux_boot::publish_active_boot_entry_tracked_with_policy(
+        let (mut active, unlocked) = crate::linux_boot::publish_active_boot_entry_tracked_with_policy(
             &self.vfs,
             &self.dm_reg,
             "/sysroot",
@@ -3449,7 +3486,20 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             plan.kernel.clone(),
             &plan.locked_policy,
         )
-        .await
+        .await?;
+        if plan.fallback_used {
+            active.fallback_used = true;
+            let bytes = serde_json::to_vec_pretty(&active).map_err(|_| Errno::EIO)?;
+            crate::boot_ctl::write_vfs_file_ro(
+                &self.vfs,
+                abi::boot::ACTIVE_BOOT_ENTRY_PATH,
+                &bytes,
+                0o444,
+            )
+            .await
+            .map_err(abi::Error::from)?;
+        }
+        Ok((active, unlocked))
     }
 
     async fn mount_stage2_usr_and_tmp(
@@ -5203,6 +5253,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     repaired.options = repaired_options;
                     crate::linux_boot::save_esp_entry(&esp.fs, &repaired, true).await?;
                 }
+                // Reset any exhausted boot tries on the local default entry after explicit
+                // legacy-root recovery reset (preserving `next_attempt_id` and `security_state`!).
+                let def_qid = format!("local:{}", abi::boot::BOOT_DEFAULT_ENTRY_ID);
+                if self.boot_ctl.boot_state.entries.contains_key(&def_qid) {
+                    let _ = self.boot_ctl.boot_state.register_tries(
+                        &def_qid,
+                        abi::boot_ctl::DEFAULT_BOOT_TRIES,
+                        None,
+                        (self.clock_fn)().sec,
+                    );
+                    crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
+                        &esp.fs,
+                        esp.read_only,
+                        &self.boot_ctl.boot_state,
+                    )
+                    .await;
+                }
                 Ok(())
             }
             .await;
@@ -5237,9 +5304,75 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         Ok(())
     }
 
+    /// Disable or enable headless clean-Stage-2 auto-blessing on `close_clean_with_prune`
+    /// (set `false` to simulate unblessed boots/crashes in `TwoStageBoot` tests).
+    pub fn set_auto_bless_on_clean_stage2_close(&mut self, enable: bool) {
+        self.auto_bless_on_clean_stage2_close = enable;
+    }
+
+    pub fn boot_ctl(&self) -> &crate::boot_ctl::BootCtlState {
+        &self.boot_ctl
+    }
+
+    pub fn boot_ctl_mut(&mut self) -> &mut crate::boot_ctl::BootCtlState {
+        &mut self.boot_ctl
+    }
+
+    /// Explicitly bless the active boot attempt on `TwoStageBoot` (mirrors `BOOT_IOC_BLESS`).
+    pub async fn bless_boot_attempt(
+        &mut self,
+        action: abi::boot_ctl::BootBlessAction,
+        expected_attempt_id: Option<u64>,
+    ) -> Result<abi::boot_ctl::BootBlessResp, abi::Error> {
+        let policy_id = self.boot_policy.get().and_then(|p| p.attempt_id());
+        let expected_id = match (expected_attempt_id, policy_id) {
+            (Some(exp), Some(live)) if exp != live => {
+                return Err(abi::Error::because(
+                    Errno::ESTALE,
+                    format!("attempt_id mismatch: expected {exp}, active {live}"),
+                ));
+            }
+            (Some(exp), _) => exp,
+            (None, Some(live)) => live,
+            (None, None) => self
+                .boot_ctl
+                .boot_state
+                .active_attempt
+                .as_ref()
+                .map(|a| a.attempt_id)
+                .ok_or_else(|| abi::Error::from(Errno::ENOENT))?,
+        };
+        let (attempt, entry) = self
+            .boot_ctl
+            .boot_state
+            .bless_attempt(action, expected_id, (self.clock_fn)().sec)
+            .map_err(|e| abi::Error::because(e.to_errno(), e.to_string()))?;
+        self.boot_ctl.mark_boot_state_dirty();
+        let _ = crate::boot_ctl::publish_boot_ctl_runtime_files(&self.vfs, &self.boot_ctl).await;
+        if let Some(ref esp) = self.esp_cowfs {
+            crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
+                esp,
+                esp.is_read_only(),
+                &self.boot_ctl.boot_state,
+            )
+            .await;
+        }
+        Ok(abi::boot_ctl::BootBlessResp { attempt, entry })
+    }
+
     pub async fn close_clean_with_prune(&mut self) -> vfs::Result<Option<CloseCleanPruneOutcome>> {
         if self.closed {
             return Ok(None);
+        }
+        if self.stage == BootStage::Stage2
+            && self.auto_bless_on_clean_stage2_close
+            && let Some(active) = self.boot_ctl.boot_state.active_attempt.as_ref()
+            && active.status == abi::boot_ctl::BootAttemptStatus::Unblessed
+        {
+            let active_id = active.attempt_id;
+            let _ = self
+                .bless_boot_attempt(abi::boot_ctl::BootBlessAction::Good, Some(active_id))
+                .await;
         }
         self.dps_dirty_guards.clear();
         for dps_fs in self.dps_cowfs.drain(..) {
