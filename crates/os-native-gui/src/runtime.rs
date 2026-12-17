@@ -1,57 +1,76 @@
-//! Live Wayland/X11 `tao` event loop runtime connecting `NativeOsHost` to [`NativeWindowManager`]
-//! and [`NativePixelSurface`] (`wgpu` + `Software2d` fallback) (#148 Phase 2).
+//! Live Wayland/X11 `tao` + `wry`/WebKitGTK + `wgpu`/`Software2d` runtime connecting
+//! `NativeOsHost` to [`NativeWindowManager`] (#148 Phases 2 & 3).
 
 use crate::config::{NativeGuiCliConfig, WindowingMode};
+use crate::document::{
+    DOCUMENT_CSP, DOCUMENT_URI_SCHEME, PreparedDocumentBundle, is_allowed_surface_navigation,
+};
 use crate::host::{
     NativeHostKernelBridge, NativeWindowManager, PixelSurfaceHandle, WindowHostBackend,
 };
 use crate::input::{mouse_button_code, now_ms, translate_key_input};
 use crate::pixel::{NativePixelSurface, PixelPresentError};
-use os_gui_proto::{DragMode, InputEvent, PixelBackend, Rect, SurfaceId, WindowChromeSpec, WindowState};
+use os_gui_proto::{
+    DragMode, InputEvent, PixelBackend, Rect, SurfaceId, WindowChromeSpec, WindowState,
+};
 use os_native::{NativeGuiEvent, NativeOsHost};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{ElementState, Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::keyboard::ModifiersState;
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
 use tao::window::{Window, WindowBuilder, WindowId};
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
+use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
-/// Custom wake event pushed onto the `tao` main thread from the background kernel event pump.
+/// Custom wake events pushed onto the `tao` main thread from the kernel pump or WebView IPC.
 #[derive(Debug)]
 enum NativeGuiWake {
     KernelEvent(NativeGuiEvent),
+    DocumentIpc {
+        handle: PixelSurfaceHandle,
+        raw: String,
+    },
     KernelChannelClosed,
 }
 
-struct LivePixelWindow {
+struct LiveNativeWindow {
     window: Arc<Window>,
     pixel: Option<NativePixelSurface>,
+    webview: Option<WebView>,
 }
 
-/// Real `tao` + `wgpu`/`Software2d` implementation of [`WindowHostBackend`].
+/// Real `tao` + `wry`/WebKitGTK + `wgpu`/`Software2d` implementation of [`WindowHostBackend`].
 ///
 /// Safety: the raw `EventLoopWindowTarget` pointer is strictly valid only while inside
 /// `EventLoop::run`'s closure on the main GUI thread, and `TaoWindowBackend` is never sent
 /// off the main thread.
 struct TaoWindowBackend {
     target: *const EventLoopWindowTarget<NativeGuiWake>,
+    proxy: EventLoopProxy<NativeGuiWake>,
     next_handle: u64,
     desktop_window: Option<(PixelSurfaceHandle, Arc<Window>)>,
-    windows: HashMap<PixelSurfaceHandle, LivePixelWindow>,
+    windows: HashMap<PixelSurfaceHandle, LiveNativeWindow>,
     window_id_to_handle: HashMap<WindowId, PixelSurfaceHandle>,
 }
 
 impl TaoWindowBackend {
     fn new(
         target: &EventLoopWindowTarget<NativeGuiWake>,
+        proxy: EventLoopProxy<NativeGuiWake>,
         mode: WindowingMode,
         viewport: Rect,
     ) -> Result<Self, String> {
         let mut backend = Self {
             target: target as *const _,
+            proxy,
             next_handle: 1,
             desktop_window: None,
             windows: HashMap::new(),
@@ -70,9 +89,10 @@ impl TaoWindowBackend {
             backend.window_id_to_handle.insert(win.id(), handle);
             backend.windows.insert(
                 handle,
-                LivePixelWindow {
+                LiveNativeWindow {
                     window: Arc::clone(&win),
                     pixel: None,
+                    webview: None,
                 },
             );
             backend.desktop_window = Some((handle, win));
@@ -87,6 +107,65 @@ impl TaoWindowBackend {
     fn target_ref(&self) -> &EventLoopWindowTarget<NativeGuiWake> {
         // SAFETY: `TaoWindowBackend` is constructed and used exclusively inside `EventLoop::run`.
         unsafe { &*self.target }
+    }
+
+    fn build_sandboxed_webview(
+        &self,
+        window: &Window,
+        handle: PixelSurfaceHandle,
+        bundle: PreparedDocumentBundle,
+    ) -> Result<WebView, String> {
+        let entry_url = bundle.entry_url();
+        let nav_origin = bundle.origin_host.clone();
+        let proto_bundle = Arc::new(bundle);
+        let ipc_proxy = self.proxy.clone();
+
+        let builder = WebViewBuilder::new()
+            .with_incognito(true)
+            .with_devtools(false)
+            .with_custom_protocol(DOCUMENT_URI_SCHEME.to_string(), move |_id, req| {
+                let uri = req.uri().to_string();
+                let (status, content_type, body) = proto_bundle.serve_request(&uri);
+                wry::http::Response::builder()
+                    .status(status)
+                    .header("Content-Type", content_type)
+                    .header("Content-Security-Policy", DOCUMENT_CSP)
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Referrer-Policy", "no-referrer")
+                    .header("Cache-Control", "no-store")
+                    .body(Cow::Owned(body))
+                    .unwrap_or_else(|_| {
+                        wry::http::Response::builder()
+                            .status(500)
+                            .body(Cow::Borrowed(&b"Internal Error"[..]))
+                            .unwrap()
+                    })
+            })
+            .with_navigation_handler(move |url| is_allowed_surface_navigation(&nav_origin, &url))
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .with_ipc_handler(move |req| {
+                let _ = ipc_proxy.send_event(NativeGuiWake::DocumentIpc {
+                    handle,
+                    raw: req.into_body(),
+                });
+            })
+            .with_url(&entry_url);
+
+        #[cfg(target_os = "linux")]
+        {
+            let vbox = window
+                .default_vbox()
+                .ok_or_else(|| "tao window missing default GTK vbox".to_string())?;
+            builder
+                .build_gtk(vbox)
+                .map_err(|e| format!("wry build_gtk: {e}"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            builder
+                .build(window)
+                .map_err(|e| format!("wry build: {e}"))
+        }
     }
 }
 
@@ -122,7 +201,7 @@ impl WindowHostBackend for TaoWindowBackend {
                 .with_title(title)
                 .with_inner_size(LogicalSize::new(w, h))
                 .build(target)
-                .map_err(|e| format!("create rootless tao window: {e}"))?,
+                .map_err(|e| format!("create rootless pixel tao window: {e}"))?,
         );
         let inner = win.inner_size();
         let pw = inner.width.max(1);
@@ -133,12 +212,66 @@ impl WindowHostBackend for TaoWindowBackend {
         self.window_id_to_handle.insert(win.id(), handle);
         self.windows.insert(
             handle,
-            LivePixelWindow {
+            LiveNativeWindow {
                 window: win,
                 pixel: Some(surf),
+                webview: None,
             },
         );
         Ok((handle, actual_backend, pw, ph))
+    }
+
+    fn create_document_surface(
+        &mut self,
+        _surface_id: SurfaceId,
+        title: &str,
+        rect: Rect,
+        bundle: PreparedDocumentBundle,
+        mode: WindowingMode,
+    ) -> Result<PixelSurfaceHandle, String> {
+        let w = rect.width.max(200);
+        let h = rect.height.max(120);
+
+        if mode == WindowingMode::Desktop
+            && let Some((handle, win)) = self.desktop_window.as_ref()
+        {
+            let webview = self.build_sandboxed_webview(win, *handle, bundle)?;
+            if let Some(entry) = self.windows.get_mut(handle) {
+                entry.webview = Some(webview);
+            }
+            return Ok(*handle);
+        }
+
+        let target = self.target_ref();
+        let win = Arc::new(
+            WindowBuilder::new()
+                .with_title(title)
+                .with_inner_size(LogicalSize::new(w, h))
+                .build(target)
+                .map_err(|e| format!("create rootless document tao window: {e}"))?,
+        );
+        let handle = PixelSurfaceHandle(self.next_handle);
+        self.next_handle += 1;
+        let webview = self.build_sandboxed_webview(&win, handle, bundle)?;
+        self.window_id_to_handle.insert(win.id(), handle);
+        self.windows.insert(
+            handle,
+            LiveNativeWindow {
+                window: win,
+                pixel: None,
+                webview: Some(webview),
+            },
+        );
+        Ok(handle)
+    }
+
+    fn eval_document_script(&mut self, handle: PixelSurfaceHandle, script: &str) {
+        if let Some(entry) = self.windows.get(&handle)
+            && let Some(webview) = entry.webview.as_ref()
+            && let Err(err) = webview.evaluate_script(script)
+        {
+            eprintln!("os-native-gui: webview evaluate_script failed: {err}");
+        }
     }
 
     fn recreate_pixel_surface(
@@ -152,7 +285,7 @@ impl WindowHostBackend for TaoWindowBackend {
             .windows
             .get_mut(&handle)
             .ok_or_else(|| "pixel window handle not found".to_string())?;
-        // Explicitly drop the old GPU/software surface BEFORE creating the replacement on the same window!
+        // Drop the old GPU/software surface BEFORE opening the replacement on the same window.
         entry.pixel = None;
         let inner = entry.window.inner_size();
         let pw = inner.width.max(width.max(1));
@@ -234,6 +367,7 @@ impl WindowHostBackend for TaoWindowBackend {
         if mode == WindowingMode::Desktop {
             if let Some(entry) = self.windows.get_mut(&handle) {
                 entry.pixel = None;
+                entry.webview = None;
             }
             return;
         }
@@ -244,7 +378,7 @@ impl WindowHostBackend for TaoWindowBackend {
 }
 
 /// Boot `os-native`, start `/usr/bin/compositor`, launch any requested guest GUI apps, and run
-/// the native Wayland/X11 `tao` event loop until cleanly closed.
+/// the native Wayland/X11 `tao` + `wry` event loop until cleanly closed.
 pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
     let (gui_tx, mut gui_rx) = mpsc::unbounded_channel::<NativeGuiEvent>();
     let boot_cfg = cfg.to_boot_config(gui_tx);
@@ -294,7 +428,7 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
         }
     }
 
-    // Launch initial guest GUI processes (e.g. `/usr/bin/gui-sample-pixel`).
+    // Launch initial guest GUI processes (e.g. `/usr/bin/terminal`, `/usr/bin/files`, etc.).
     for argv in &cfg.launch_commands {
         if let Err(e) = host.spawn_detached_command(0, argv.clone(), Vec::new(), Some("/".into())) {
             eprintln!("os-native-gui: warning: failed to launch {:?}: {e:?}", argv);
@@ -303,6 +437,7 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
 
     let event_loop = EventLoopBuilder::<NativeGuiWake>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let proxy_for_backend = event_loop.create_proxy();
 
     // Background pump forwarding `NativeGuiEvent`s onto the `tao` event loop with zero busy polling.
     std::thread::Builder::new()
@@ -333,7 +468,7 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
         *control_flow = ControlFlow::Wait;
 
         if manager.is_none() {
-            match TaoWindowBackend::new(target, mode, viewport) {
+            match TaoWindowBackend::new(target, proxy_for_backend.clone(), mode, viewport) {
                 Ok(backend) => {
                     let bridge = NativeHostKernelBridge::new(Arc::clone(&host_for_loop));
                     manager = Some(NativeWindowManager::new(
@@ -360,6 +495,9 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
         match event {
             Event::UserEvent(NativeGuiWake::KernelEvent(ev)) => {
                 wm.handle_kernel_event(ev);
+            }
+            Event::UserEvent(NativeGuiWake::DocumentIpc { handle, raw }) => {
+                wm.on_document_ipc(handle, &raw);
             }
             Event::UserEvent(NativeGuiWake::KernelChannelClosed) => {
                 wm.request_exit();
@@ -389,7 +527,9 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
                         let (x, y) = cursor_positions.get(&window_id).copied().unwrap_or((0, 0));
                         let code = mouse_button_code(button);
                         match state {
-                            ElementState::Pressed => wm.on_pointer_down(handle, x, y, code, now_ms()),
+                            ElementState::Pressed => {
+                                wm.on_pointer_down(handle, x, y, code, now_ms())
+                            }
                             ElementState::Released => wm.on_pointer_up(handle, x, y, code),
                             _ => {}
                         }

@@ -12,6 +12,8 @@ compile_error!(
 #[cfg(not(target_arch = "wasm32"))]
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod document;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod input;
@@ -22,6 +24,12 @@ pub mod runtime;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::{NativeGuiCliConfig, PreferredPixelBackend, WindowingMode};
+#[cfg(not(target_arch = "wasm32"))]
+pub use document::{
+    BUILTIN_GUI_APPS, DOCUMENT_CSP, DOCUMENT_URI_SCHEME, DocumentControlEvent, DocumentIpcPayload,
+    PreparedDocumentBundle, builtin_app_exec_path, builtin_app_launch_argv,
+    is_allowed_surface_navigation, parse_document_ipc,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
     KernelGuiBridge, NativeWindowManager, PixelSurfaceHandle, SurfaceRecord, WindowHostBackend,

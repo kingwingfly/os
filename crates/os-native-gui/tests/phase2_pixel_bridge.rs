@@ -43,6 +43,20 @@ impl WindowHostBackend for RecordingPixelBackend {
         Ok((h, requested, w, h_px))
     }
 
+    fn create_document_surface(
+        &mut self,
+        _surface_id: SurfaceId,
+        _title: &str,
+        _rect: Rect,
+        _bundle: os_native_gui::PreparedDocumentBundle,
+        _mode: WindowingMode,
+    ) -> Result<PixelSurfaceHandle, String> {
+        self.next_handle += 1;
+        Ok(PixelSurfaceHandle(self.next_handle))
+    }
+
+    fn eval_document_script(&mut self, _handle: PixelSurfaceHandle, _script: &str) {}
+
     fn recreate_pixel_surface(
         &mut self,
         handle: PixelSurfaceHandle,

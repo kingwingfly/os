@@ -13759,25 +13759,23 @@ impl KernelActor {
                     Err(e) => ret_err(e),
                 }
             }
-            pty_ioctl::TIOCGPTN => {
-                if !is_master {
-                    return ret_err(Errno::ENOTTY);
-                }
-                ret_ok(pty.number)
-            }
+            pty_ioctl::TIOCGPTN => ret_ok(json!({
+                "name": format!("/dev/pts/{}", pty.number),
+                "number": pty.number,
+            })),
             pty_ioctl::TIOCSPTLCK => {
                 if !is_master {
                     return ret_err(Errno::ENOTTY);
                 }
                 let lock = arg.as_i64().unwrap_or(0) != 0;
                 pty.set_locked(lock);
-                ret_ok(Value::Null)
+                ret_ok(json!({}))
             }
             pty_ioctl::TIOCGPTLCK => {
                 if !is_master {
                     return ret_err(Errno::ENOTTY);
                 }
-                ret_ok(if pty.is_locked() { 1 } else { 0 })
+                ret_ok(json!({ "locked": if pty.is_locked() { 1 } else { 0 } }))
             }
             pty_ioctl::TIOCGPGRP => ret_ok(json!({ "pgrp": pty.pgrp() })),
             pty_ioctl::TIOCSPGRP => {
