@@ -309,19 +309,30 @@
   const chunks = new Map();
   let chunkBytes = 0;
 
+  const guiSender = globalThis.__osGuiTransport?.createJsonSender({
+    onError: msg => showToast({ text: msg, kind: 'error' }),
+  }) ?? null;
+
   function send(msg) {
+    if (guiSender) {
+      guiSender.send(msg);
+      return;
+    }
     const raw = JSON.stringify(msg);
-    if (utf8Encoder.encode(raw).length <= 3900) {
-      window.gui?.send(raw);
+    if (utf8Encoder.encode(raw).byteLength <= 4096) {
+      const err = window.gui?.send(raw);
+      if (err) showToast({ text: `Could not send request (${err}).`, kind: 'error' });
       return;
     }
     const id = ++outSeq;
-    const partSize = 3200;
-    const parts = [];
-    for (let i = 0; i < raw.length; i += partSize) parts.push(raw.slice(i, i + partSize));
-    parts.forEach((d, i) => {
-      window.gui?.send(JSON.stringify({ t: 'chunk', id, i, n: parts.length, d }));
-    });
+    const frames = globalThis.__osGuiTransport?.splitChunkFrames(id, raw) ?? [raw];
+    for (const frame of frames) {
+      const err = window.gui?.send(frame);
+      if (err) {
+        showToast({ text: `Could not send request (${err}).`, kind: 'error' });
+        return;
+      }
+    }
   }
 
   function makeIcon(kind) {
@@ -1026,15 +1037,16 @@
         chunks.set(id, bucket);
       }
       if (bucket.parts[i] !== null) return;
-      if (chunkBytes + d.length > MAX_ASSEMBLED_BYTES) {
+      const dBytes = utf8Encoder.encode(d).byteLength;
+      if (chunkBytes + dBytes > MAX_ASSEMBLED_BYTES) {
         chunks.clear();
         chunkBytes = 0;
         return;
       }
       bucket.parts[i] = d;
       bucket.received += 1;
-      bucket.bytes += d.length;
-      chunkBytes += d.length;
+      bucket.bytes += dBytes;
+      chunkBytes += dBytes;
       if (bucket.received === n) {
         chunks.delete(id);
         chunkBytes = Math.max(0, chunkBytes - bucket.bytes);
@@ -1143,7 +1155,7 @@
 
   function submitAdd(event) {
     event?.preventDefault?.();
-    if (!addForm.reportValidity() || state.submitting) return;
+    if (connectBtn.disabled || !state.ready_for_consent || !addForm.reportValidity() || state.submitting) return;
     const kind = addMode;
     const name = addForm.elements.name.value;
     const writable = addForm.elements.writable.checked;

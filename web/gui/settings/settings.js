@@ -5,7 +5,6 @@
   const root = document.getElementById('settings-app');
   if (!root) return;
 
-  let seq = 0;
   const chunks = new Map();
   let state = null;
   let noticeTimer = null;
@@ -441,19 +440,19 @@
     });
   }
 
+  const utf8 = new TextEncoder();
+  const guiSender = globalThis.__osGuiTransport?.createJsonSender({
+    onError: msg => showToast('error', msg),
+  }) ?? null;
+
   function send(msg) {
-    const raw = JSON.stringify(msg);
-    if (new TextEncoder().encode(raw).length <= 3900) {
-      window.gui?.send(raw);
+    if (guiSender) {
+      guiSender.send(msg);
       return;
     }
-    const id = ++seq;
-    const partSize = 3200;
-    const parts = [];
-    for (let i = 0; i < raw.length; i += partSize) parts.push(raw.slice(i, i + partSize));
-    parts.forEach((d, i) => {
-      window.gui?.send(JSON.stringify({ t: 'chunk', id, i, n: parts.length, d }));
-    });
+    const raw = JSON.stringify(msg);
+    const err = window.gui?.send(raw);
+    if (err) showToast('error', `Could not send request (${err}).`);
   }
 
   function el(tag, className, text) {
@@ -3633,7 +3632,7 @@
     const titleH2 = el('h2', 'title-with-meta');
     titleH2.append(
       document.createTextNode('Key Vault '),
-      makePqcBadge('PQC Encrypted', 'CNSA 2.0 · ML-KEM-1024 + ML-DSA-87 held in isolated Worker memory'),
+      makePqcBadge('PQC Encrypted', 'Post-quantum keys · ML-KEM-1024 + ML-DSA-87 held in isolated Worker memory'),
     );
     titleWrap.append(
       titleH2,
@@ -4183,8 +4182,21 @@
         if (sr.backing === 'cowfs' && !activeScope.volumes) {
           const warnChip = el('span', 'chip chip-warn', 'Volumes scope off');
           warnChip.tabIndex = 0;
-          setTooltip(warnChip, 'Sign out of Cloud and sign back in with "Volumes" checked to attach or bootstrap os-cowfs claims.');
+          const pinNote = sr.volume_id ? ` (optional volume ID pin: ${sr.volume_id})` : '';
+          setTooltip(warnChip, `Sign out of Cloud and sign back in with "Volumes" checked${pinNote} to attach or bootstrap os-cowfs claims.`);
           metaChips.append(warnChip);
+        } else if (
+          sr.backing === 'cowfs'
+          && activeScope.volumes
+          && Array.isArray(activeScope.volume_ids)
+          && activeScope.volume_ids.length > 0
+          && sr.volume_id
+          && !activeScope.volume_ids.includes(sr.volume_id)
+        ) {
+          const pinChip = el('span', 'chip chip-warn', 'Volume not in scope');
+          pinChip.tabIndex = 0;
+          setTooltip(pinChip, `This session is pinned to specific volume IDs. Sign back in with Volume IDs blank or including "${sr.volume_id}".`);
+          metaChips.append(pinChip);
         } else if (sr.backing === 'cloudfs' && !activeScope.cloud_fs) {
           const warnChip = el('span', 'chip chip-warn', 'Cloud FS scope off');
           warnChip.tabIndex = 0;
@@ -4303,13 +4315,35 @@
     }
   }
 
+  function setSignInInlineError(message) {
+    const elErr = signinForm?.querySelector('[data-signin-inline-error]');
+    if (!elErr) return;
+    const text = typeof message === 'string' ? message.trim() : '';
+    elErr.textContent = text;
+    elErr.hidden = text.length === 0;
+  }
+
   function triggerSignIn() {
     if (!signinForm) return;
     const userInput = signinForm.querySelector('#cloud-auth-user');
     const passInput = signinForm.querySelector('#cloud-auth-pass');
     const username = (userInput?.value || '').trim();
     const password = passInput?.value || '';
-    if (!username || !password) return;
+    if (!username) {
+      const msg = 'Enter your Cloud username.';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      userInput?.focus();
+      return;
+    }
+    if (!password) {
+      const msg = 'Enter your Cloud password.';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      passInput?.focus();
+      return;
+    }
+    setSignInInlineError('');
     if (passInput) passInput.value = '';
     send({
       t: 'cloud_sign_in',
@@ -4324,7 +4358,9 @@
     const cloud = state?.cloud || {};
     const regMode = normalizeRegistrationMode(cloud.registration_mode);
     if (!(regMode === 'open' && cloud.registration_enabled === true)) {
-      showToast('error', registrationDisabledNote(regMode));
+      const msg = registrationDisabledNote(regMode);
+      setSignInInlineError(msg);
+      showToast('error', msg);
       return;
     }
     const userInput = signinForm.querySelector('#cloud-auth-user');
@@ -4334,25 +4370,41 @@
     const password = passInput?.value || '';
     const confirm = confirmInput?.value || '';
     if (!CLOUD_USERNAME_RE.test(username)) {
-      showToast('error', 'Username must start with a lowercase letter and use 1–32 lowercase letters, digits, "_" or "-".');
+      const msg = 'Username must start with a lowercase letter and use 1–32 lowercase letters, digits, "_" or "-".';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      userInput?.focus();
       return;
     }
     if (isReservedCloudUsername(username)) {
-      showToast('error', 'Username is reserved.');
+      const msg = 'Username is reserved.';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      userInput?.focus();
       return;
     }
     if (!password) {
-      showToast('error', 'Enter a Cloud password.');
+      const msg = 'Enter a Cloud password.';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      passInput?.focus();
       return;
     }
     if (password.includes('\0') || new TextEncoder().encode(password).length > 512) {
-      showToast('error', 'Cloud password must be at most 512 UTF-8 bytes and contain no NUL characters.');
+      const msg = 'Cloud password must be at most 512 UTF-8 bytes and contain no NUL characters.';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      passInput?.focus();
       return;
     }
     if (password !== confirm) {
-      showToast('error', 'Passwords do not match.');
+      const msg = 'Passwords do not match.';
+      setSignInInlineError(msg);
+      showToast('error', msg);
+      confirmInput?.focus();
       return;
     }
+    setSignInInlineError('');
     if (passInput) passInput.value = '';
     if (confirmInput) confirmInput.value = '';
     send({
@@ -4485,7 +4537,12 @@
         return;
       }
       const bootable = Boolean(bootableChk?.checked);
-      if (!sel || !slug) return;
+      if (!sel) return;
+      if (!slug) {
+        showToast('error', 'Enter a slug for the new storage claim.');
+        slugInput?.focus();
+        return;
+      }
       pendingSelectSrSlug = slug;
       showCreateForm = false;
       if (slugInput) slugInput.value = '';
@@ -4543,7 +4600,7 @@
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
       if (sel.sr.backing === 'oci') {
-        showToast('error', 'Cannot run os-strap on an immutable OCI sysroot.');
+        showToast('error', 'Cannot initialize a bootable sysroot on an immutable OCI image claim.');
         return;
       }
       const claimGen = Number(sel.sr.claim_generation || 0);
@@ -5884,8 +5941,9 @@
         chunks.set(msg.id, entry);
       }
       if (msg.i >= 0 && msg.i < entry.parts.length && entry.parts[msg.i] === null) {
-        entry.parts[msg.i] = msg.d;
-        entry.bytes += msg.d.length;
+        const piece = typeof msg.d === 'string' ? msg.d : '';
+        entry.parts[msg.i] = piece;
+        entry.bytes += utf8.encode(piece).byteLength;
       }
       if (entry.bytes > MAX_ASSEMBLED_BYTES) {
         chunks.delete(msg.id);

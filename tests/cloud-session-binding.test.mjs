@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
   CLOUD_SESSION_BINDING_KEY,
+  PENDING_CLOUD_ATTACH_KEY,
+  validateExplicitCloudScope,
+  attachPendingCloudHandoff,
   normalizePersistentVolumeUuid,
   saveCloudSessionBinding,
   loadCloudSessionBinding,
@@ -335,4 +338,150 @@ test('#156: web/app.js wires persistent binding save, clear, and verified reboot
   assert.ok(appSrc.includes('persistCurrentCloudBinding('));
   assert.ok(appSrc.includes('clearCurrentCloudBinding('));
   assert.ok(appSrc.includes('clearAllCloudSessionBindings('));
+});
+
+test('P0 UX: validateExplicitCloudScope allows Volumes with empty volume_ids across all 3 sign-in UIs', async () => {
+  // Ticking Volumes without pinning specific volume_ids must succeed (no Catch-22 for first-time users).
+  const emptyList = validateExplicitCloudScope({ volumes: true, volume_ids: [] });
+  assert.deepEqual(emptyList, { volumes: true, volume_ids: [] });
+
+  const omittedList = validateExplicitCloudScope({ volumes: true });
+  assert.deepEqual(omittedList, { volumes: true, volume_ids: [] });
+
+  const trimmedList = validateExplicitCloudScope({ volumes: true, volume_ids: [' vol-a ', '', '  ', 'vol-b'] });
+  assert.deepEqual(trimmedList, { volumes: true, volume_ids: ['vol-a', 'vol-b'] });
+
+  // Non-empty volume_ids when volumes !== true must still fail closed.
+  assert.throws(
+    () => validateExplicitCloudScope({ volumes: false, volume_ids: ['vol-a'] }),
+    /require Cloud volume access/,
+  );
+  assert.throws(
+    () => validateExplicitCloudScope({ volumes: true, volume_ids: [123] }),
+    /must be strings/,
+  );
+  // Registry scope still requires explicit registry_repos.
+  assert.throws(
+    () => validateExplicitCloudScope({ registry_pull: true, registry_repos: [] }),
+    /explicit registry_repos/,
+  );
+  assert.deepEqual(
+    validateExplicitCloudScope({ registry_pull: true, registry_repos: ['org/app'] }),
+    { registry_pull: true, registry_repos: ['org/app'] },
+  );
+
+  // All 3 Cloud Sign-In UIs (desktop app, shell-session, greeter) share validateExplicitCloudScope.
+  const [appSrc, shellSrc, greeterSrc] = await Promise.all([
+    readFile(join(REPO_ROOT, 'web/app.js'), 'utf8'),
+    readFile(join(REPO_ROOT, 'web/shell-session.js'), 'utf8'),
+    readFile(join(REPO_ROOT, 'web/greeter.js'), 'utf8'),
+  ]);
+  assert.ok(appSrc.includes('validateExplicitCloudScope('));
+  assert.ok(shellSrc.includes('validateExplicitCloudScope'));
+  assert.ok(shellSrc.includes('attachPendingCloudHandoff('));
+  assert.ok(greeterSrc.includes('validateExplicitCloudScope('));
+});
+
+test('P0 UX: attachPendingCloudHandoff preserves pending storage on error, surfaces retry/dismiss, and clears on success', async () => {
+  const storage = createMockStorage();
+  const payload = {
+    cloudUser: 'louis',
+    cloudUid: 1001,
+    cloudGid: 1001,
+    cloudGroups: [1001],
+    scope: { cloud_fs: true, volumes: true, volume_ids: [] },
+  };
+  storage.setItem(PENDING_CLOUD_ATTACH_KEY, JSON.stringify(payload));
+
+  // Transient failure preserves sessionStorage entry so user can Retry, and reports retryable: true.
+  const events = [];
+  let dismissFn = null;
+  const failRes = await attachPendingCloudHandoff({
+    storage,
+    attachCloudKernel: async () => { throw new Error('network down'); },
+    onConnecting: p => events.push(['connecting', p.cloudUser]),
+    onError: (err, meta) => {
+      events.push(['error', err.message, meta.retryable]);
+      dismissFn = meta.dismiss;
+    },
+  });
+  assert.equal(failRes.handled, true);
+  assert.equal(failRes.attached, false);
+  assert.ok(storage.getItem(PENDING_CLOUD_ATTACH_KEY), 'pending handoff must be preserved for Retry');
+  assert.deepEqual(events, [['connecting', 'louis'], ['error', 'network down', true]]);
+
+  // Retry succeeds and clears sessionStorage cleanly.
+  let successStatus = null;
+  const okRes = await attachPendingCloudHandoff({
+    storage,
+    attachCloudKernel: async args => ({ signed_in: true, cloud_user: args.cloudUser, scope: args.scope }),
+    onSuccess: (_p, status) => { successStatus = status; },
+  });
+  assert.equal(okRes.handled, true);
+  assert.equal(okRes.attached, true);
+  assert.equal(successStatus?.signed_in, true);
+  assert.equal(storage.getItem(PENDING_CLOUD_ATTACH_KEY), null, 'pending handoff must be cleared after attach');
+
+  // Dismiss removes preserved handoff cleanly.
+  storage.setItem(PENDING_CLOUD_ATTACH_KEY, JSON.stringify(payload));
+  dismissFn();
+  assert.equal(storage.getItem(PENDING_CLOUD_ATTACH_KEY), null);
+
+  // Malformed JSON handoff clears storage and surfaces non-retryable error instead of failing silently.
+  storage.setItem(PENDING_CLOUD_ATTACH_KEY, '{bad-json');
+  let badMeta = null;
+  const badRes = await attachPendingCloudHandoff({
+    storage,
+    attachCloudKernel: async () => { throw new Error('should not call'); },
+    onError: (_err, meta) => { badMeta = meta; },
+  });
+  assert.equal(badRes.handled, true);
+  assert.equal(badRes.attached, false);
+  assert.equal(badMeta?.retryable, false);
+  assert.equal(storage.getItem(PENDING_CLOUD_ATTACH_KEY), null);
+
+  // Codex P0: Failed handoff binds to initiating (localUid, volumeUuid, lockEpoch) and MUST NOT
+  // replay across a local account switch, factory reset, or vault lock.
+  storage.setItem(PENDING_CLOUD_ATTACH_KEY, JSON.stringify(payload));
+  let curIdentity = { localUid: 60001, volumeUuid: 'vol-root-1', lockEpoch: 2 };
+  const firstFail = await attachPendingCloudHandoff({
+    storage,
+    getIdentity: async () => curIdentity,
+    attachCloudKernel: async () => { throw new Error('temporary 503'); },
+  });
+  assert.equal(firstFail.attached, false);
+  const retained = JSON.parse(storage.getItem(PENDING_CLOUD_ATTACH_KEY));
+  assert.equal(retained.localUid, 60001);
+  assert.equal(retained.volumeUuid, 'vol-root-1');
+  assert.equal(retained.lockEpoch, 2);
+
+  // Switch local user -> retry MUST abort, clear storage, and never call attachCloudKernel!
+  curIdentity = { localUid: 60002, volumeUuid: 'vol-root-1', lockEpoch: 2 };
+  let replayCalled = false;
+  let mismatchReason = null;
+  const switchRes = await attachPendingCloudHandoff({
+    storage,
+    getIdentity: async () => curIdentity,
+    attachCloudKernel: async () => { replayCalled = true; return { signed_in: true }; },
+    onIdentityMismatch: reason => { mismatchReason = reason; },
+  });
+  assert.equal(replayCalled, false);
+  assert.equal(switchRes.attached, false);
+  assert.equal(switchRes.reason, 'local_user_changed');
+  assert.equal(mismatchReason, 'local_user_changed');
+  assert.equal(storage.getItem(PENDING_CLOUD_ATTACH_KEY), null);
+
+  // Codex P1: Failing onSuccess after successful kernel attach MUST NOT offer a dead Retry button.
+  storage.setItem(PENDING_CLOUD_ATTACH_KEY, JSON.stringify(payload));
+  let postErrMeta = null;
+  const postFail = await attachPendingCloudHandoff({
+    storage,
+    attachCloudKernel: async args => ({ signed_in: true, cloud_user: args.cloudUser, scope: args.scope }),
+    onSuccess: async () => { throw new Error('binding storage quota exceeded'); },
+    onError: (_err, meta) => { postErrMeta = meta; },
+  });
+  assert.equal(postFail.attached, true);
+  assert.equal(postErrMeta?.retryable, false, 'post-attach onSuccess failure must not offer Retry after storage was cleared');
+  assert.equal(postErrMeta?.attached, true);
+  assert.equal(storage.getItem(PENDING_CLOUD_ATTACH_KEY), null);
 });

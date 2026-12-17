@@ -3744,6 +3744,157 @@ select.os-select-native {
   border-bottom: 1px solid var(--line);
 }
 
+.cloud-attach-banner {
+  position: fixed;
+  top: calc(var(--topbar-h, 32px) + 10px);
+  right: 14px;
+  z-index: 9200;
+  max-width: min(460px, calc(100vw - 28px));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--glass-bg-solid, var(--panel));
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.24);
+}
+.cloud-attach-banner-error {
+  border-left: 3.5px solid var(--danger, #e11d48);
+}
+.cloud-attach-banner-connecting {
+  border-left: 3.5px solid var(--accent, #2563eb);
+}
+.cloud-attach-banner-text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.cloud-attach-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cloud-attach-btn {
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--btn-bg, transparent);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cloud-attach-btn-primary {
+  background: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  color: #ffffff;
+}
+
+.desktop-loading-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--panel));
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.desktop-loading-pill[hidden] { display: none; }
+
+.boot-error-card {
+  max-width: 520px;
+  margin: min(14vh, 96px) auto 0;
+  padding: 24px 26px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+}
+.boot-error-card h1 {
+  margin: 0 0 8px;
+  font-size: 20px;
+}
+.boot-error-card p {
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-secondary, var(--muted));
+}
+.boot-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.boot-error-actions button,
+.boot-error-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--btn-bg, transparent);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.boot-error-actions button.primary {
+  background: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  color: #ffffff;
+}
+.boot-error-details {
+  margin-top: 16px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.boot-error-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+.boot-error-details pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.08);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.pqc-manual-copy-box {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warm, #d97706) 45%, transparent);
+  background: color-mix(in srgb, var(--warm, #d97706) 10%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.pqc-manual-copy-box[hidden] { display: none; }
+.pqc-manual-copy-msg {
+  flex: 1 1 220px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
 /* ============================================================================
  * Motion & Animations
  * ============================================================================ */

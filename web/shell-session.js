@@ -5,47 +5,72 @@ import { installLocalFiles } from './local-files.js';
 import { kernelCall, kernelPort } from './kernel/protocol.js';
 import { ShellSession } from './shell-session-controller.js';
 import { executionSupport } from './kernel/capabilities.js';
+import {
+  validateExplicitCloudScope,
+  clearPendingCloudHandoff,
+  renderCloudAttachBanner,
+  clearCloudAttachBanner,
+  renderBootErrorCard,
+  attachPendingCloudHandoff,
+} from './cloud-session-binding.js';
+
+function renderShellBootError(error) {
+  renderBootErrorCard(document.getElementById('app'), {
+    title: 'Shell could not start',
+    message: 'Check your connection or open the Boot & Recovery Menu to inspect your system image.',
+    error,
+    includeDesktopLink: true,
+  });
+}
 
 async function boot() {
   await verifyRelease();
   installLocalFiles();
   const { exec, closeConsole, loginSession, endLoginSession, restartLoginSession, bootStatus, cloudStatus, cloudSignInKernel } = await import('./kernel/page.js');
   window.os = { ...(window.os ?? {}), exec, loginSession, endLoginSession, restartLoginSession, bootStatus, cloudStatus };
-  const attachPendingCloudFromGreeter = async () => {
-    let raw = null;
-    try {
-      raw = sessionStorage.getItem('os-cloud-pending-attach');
-      if (raw) sessionStorage.removeItem('os-cloud-pending-attach');
-    } catch { return; }
-    if (!raw) return;
-    let pending;
-    try { pending = JSON.parse(raw); } catch { return; }
-    if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) return;
-    if (!pending.scope || typeof pending.scope !== 'object' || Array.isArray(pending.scope)
-      || Object.getPrototypeOf(pending.scope) !== Object.prototype) {
-      console.warn('Ignoring greeter Cloud handoff with missing or invalid scope.');
-      return;
-    }
-    if (pending.scope.volumes === true && (!Array.isArray(pending.scope.volume_ids) || pending.scope.volume_ids.length === 0)) {
-      console.warn('Ignoring greeter Cloud handoff with wildcard volume scope.');
-      return;
-    }
-    if ((pending.scope.registry_pull === true || pending.scope.registry_push === true)
-      && (!Array.isArray(pending.scope.registry_repos) || pending.scope.registry_repos.length === 0)) {
-      console.warn('Ignoring greeter Cloud handoff with wildcard registry scope.');
-      return;
-    }
-    await cloudSignInKernel({
-      cloudUser: String(pending.cloudUser || 'root'),
-      cloudUid: pending.cloudUid,
-      cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
-      cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
-      scope: pending.scope,
-    });
+  const currentShellIdentity = async () => {
+    const [st, bootSt] = await Promise.all([
+      cloudStatus().catch(() => null),
+      bootStatus().catch(() => null),
+    ]);
+    return {
+      localUid: Number.isInteger(st?.local_uid)
+        ? st.local_uid
+        : (Number.isInteger(bootSt?.account?.uid) ? bootSt.account.uid : null),
+      volumeUuid: bootSt?.mounted_root?.volume_uuid ?? null,
+    };
   };
+  const attachPendingCloudFromGreeter = async () => attachPendingCloudHandoff({
+    storage: window.sessionStorage,
+    validateScope: validateExplicitCloudScope,
+    getIdentity: currentShellIdentity,
+    attachCloudKernel: cloudSignInKernel,
+    onIdentityMismatch: () => {
+      clearCloudAttachBanner();
+    },
+    onSuccess: () => {
+      clearCloudAttachBanner();
+    },
+    onError: (err, { retryable, pending, dismiss } = {}) => {
+      console.warn('Greeter Cloud handoff failed in shell:', err);
+      const userSuffix = pending?.cloudUser ? ` (${pending.cloudUser})` : '';
+      renderCloudAttachBanner({
+        state: 'error',
+        message: `Could not attach Cloud account${userSuffix}: ${err?.message || String(err)} Local shell remains available.`,
+        onRetry: retryable ? () => attachPendingCloudFromGreeter() : null,
+        onDismiss: dismiss,
+      });
+    },
+  });
   let listener;
   const windows = 'BroadcastChannel' in window ? new BroadcastChannel('os-session') : null;
-  if (windows) windows.onmessage = () => dispatchEvent(new Event('os:login-changed'));
+  if (windows) {
+    windows.onmessage = () => {
+      clearPendingCloudHandoff(window.sessionStorage);
+      clearCloudAttachBanner();
+      dispatchEvent(new Event('os:login-changed'));
+    };
+  }
   const session = new ShellSession({
     identity: async () => {
       const status = await bootStatus();
@@ -84,5 +109,8 @@ if (!support.supported) {
   root.textContent = support.reason + ' ';
   const link = document.createElement('a'); link.href = '/'; link.textContent = 'Open the desktop'; root.append(link);
 } else {
-  boot().catch(() => { document.getElementById('app').textContent = 'The shell could not load. Refresh to try again.'; });
+  boot().catch(error => {
+    console.error(error);
+    renderShellBootError(error);
+  });
 }

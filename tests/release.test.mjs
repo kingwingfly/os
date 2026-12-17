@@ -12437,3 +12437,108 @@ test('Phase 6 R3 (#1597): compat-bridge bootInitialWithRetry preserves full 12s 
     }
   }
 });
+
+test('P0 UX & JS dedup: Stage 0 legacy storage resets require explicit confirmation modal and shared release/PQC helpers stay deduplicated', async () => {
+  const [stage0Src, releaseSrc, installerSrc, releaseCoreSrc, pqcAuthSrc, vaultHostSrc, pqcHelpersSrc] = await Promise.all([
+    readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8'),
+    readFile(join(ROOT, 'web/release.js'), 'utf8'),
+    readFile(join(ROOT, 'web/kernel/offline-installer.js'), 'utf8'),
+    readFile(join(ROOT, 'web/kernel/release-core.js'), 'utf8'),
+    readFile(join(ROOT, 'web/pqc-auth-client.js'), 'utf8'),
+    readFile(join(ROOT, 'web/kernel/vault-host.js'), 'utf8'),
+    readFile(join(ROOT, 'web/kernel/pqc-helpers.js'), 'utf8'),
+  ]);
+
+  // 1. Stage 0 storage reset buttons open an explicit confirmation modal (checkbox + confirm submit) instead of instant reset,
+  //    disable background controls while open, and bind consent to the exact recovery target.
+  assert.ok(stage0Src.includes('data-stage0-storage-reset-dialog="1"'));
+  assert.ok(stage0Src.includes('data-stage0-storage-reset-ack'));
+  assert.ok(stage0Src.includes('data-stage0-storage-reset-confirm'));
+  assert.ok(stage0Src.includes("pendingStorageReset = 'legacy_root'"));
+  assert.ok(stage0Src.includes("pendingStorageReset = 'legacy_profile'"));
+  assert.ok(stage0Src.includes('storageResetTargetKey('));
+  assert.ok(stage0Src.includes('const bgDisabled = busy || modalOpen;'));
+  assert.ok(stage0Src.includes("Object.hasOwn(e.target?.dataset || {}, 'stage0CmdlineInput')"));
+  assert.ok(!stage0Src.includes('window.confirm'));
+
+  // 2. Shared release-core.js deduplicates pure validation/crypto-codec helpers between release.js and offline-installer.js,
+  //    and offline-installer.js exercises delegated OFFICIAL_PUBLISHER / SCOPE_OFFICIAL_PUBLIC trust checks without ReferenceError.
+  const { isGenerationRevoked } = await import('../web/kernel/offline-installer.js');
+  const { OFFICIAL_PUBLISHER, SCOPE_OFFICIAL_PUBLIC, TRUST_VERSION } = await import('../web/kernel/release-core.js');
+  const delMlKid = 'a'.repeat(96);
+  const delSlhKid = 'b'.repeat(96);
+  const delGen = {
+    signer: delMlKid,
+    slhSigner: delSlhKid,
+    kernelSigner: delMlKid,
+    kernelSlhSigner: delSlhKid,
+    initramfsSigner: delMlKid,
+    initramfsSlhSigner: delSlhKid,
+    imageSigners: [delMlKid],
+    imageSlhSigners: [delSlhKid],
+    imageSignerPairs: [{ mldsaKey: delMlKid, slhKey: delSlhKid }],
+  };
+  const baseTrustRoot = {
+    rawTrustB64: 'e30',
+    trust: {
+      format: 'os.trust',
+      version: TRUST_VERSION,
+      release_keys: {},
+      release_slh_keys: {},
+      revoked: [],
+      revoked_delegations: [],
+      min_delegation_revocation_seq: 1,
+      delegations: [{
+        delegation: {
+          delegation_id: 'del-official-1',
+          dsa_kid_hex: delMlKid,
+          slh_kid_hex: delSlhKid,
+          scope: SCOPE_OFFICIAL_PUBLIC,
+          publisher: OFFICIAL_PUBLISHER,
+          revocation_seq: 1,
+          not_before: 1000,
+          expires_at: 2000,
+        },
+      }],
+    },
+  };
+  assert.equal(isGenerationRevoked(delGen, baseTrustRoot, 1500), false, 'valid official delegated signer pair must be trusted');
+  assert.equal(isGenerationRevoked(delGen, baseTrustRoot, 2500), true, 'expired delegated signer pair must be treated as revoked');
+  const revokedDelRoot = structuredClone(baseTrustRoot);
+  revokedDelRoot.trust.revoked_delegations = ['del-official-1'];
+  assert.equal(isGenerationRevoked(delGen, revokedDelRoot, 1500), true, 'revoked delegation_id must be rejected');
+
+  assert.ok(releaseSrc.includes("from './kernel/release-core.js'"));
+  assert.ok(installerSrc.includes("from './release-core.js'"));
+  for (const fnName of [
+    'decodeBase64UrlStrict',
+    'parseStrictJsonBytes',
+    'validateDualSignatureV4Structure',
+    'validateTrustV4',
+    'verifyDualSignatureV4With',
+    'verifyTrustRotationV3With',
+    'selectIdempotentRotationSuffix',
+  ]) {
+    const defRe = new RegExp(`(?:export\\s+)?(?:async\\s+)?function\\s+${fnName}\\b`);
+    assert.ok(defRe.test(releaseCoreSrc), `release-core.js must define ${fnName}`);
+    assert.ok(!defRe.test(releaseSrc), `release.js must not duplicate ${fnName}`);
+    assert.ok(!defRe.test(installerSrc), `offline-installer.js must not duplicate ${fnName}`);
+  }
+
+  // 3. Shared pqc-helpers.js deduplicates pure helpers between pqc-auth-client.js and vault-host.js.
+  assert.ok(pqcAuthSrc.includes("from './kernel/pqc-helpers.js'"));
+  assert.ok(vaultHostSrc.includes("from './pqc-helpers.js'"));
+  for (const fnName of [
+    'bytesToHex',
+    'sha384Hex',
+    'encodeBase64Url',
+    'decodeBase64Url',
+    'encodeFields',
+    'wrappedSlotsEqual',
+  ]) {
+    const defRe = new RegExp(`(?:export\\s+)?(?:async\\s+)?function\\s+${fnName}\\b`);
+    assert.ok(defRe.test(pqcHelpersSrc), `pqc-helpers.js must define ${fnName}`);
+    assert.ok(!defRe.test(pqcAuthSrc), `pqc-auth-client.js must not duplicate ${fnName}`);
+    assert.ok(!defRe.test(vaultHostSrc), `vault-host.js must not duplicate ${fnName}`);
+  }
+});

@@ -672,7 +672,7 @@ if (IS_WORKER) {
         kind: 'not_bootable',
         ...(enoexec ? { errno: 'ENOEXEC' } : {}),
         message: enoexec
-          ? 'Executable Format Not Supported (ENOEXEC): native ELF binaries cannot execute as WebAssembly Stage 2 init.'
+          ? 'Executable Format Not Supported (ENOEXEC): native ELF binaries cannot execute as WebAssembly init.'
           : 'PID 1 init exited prematurely before boot-healthy.',
         detail,
         ...(attemptedId ? { entry_id: stripLocalPrefix(attemptedId), qualified_id: normalizeTargetQualifiedId(attemptedId) } : {}),
@@ -1876,10 +1876,10 @@ async function runStandaloneOfflineBoot(params) {
         };
         const titleText = enoexec
           ? 'Executable Format Not Supported (ENOEXEC)'
-          : (fail.kind === 'not_bootable' ? 'Root Filesystem Is Not Bootable' : 'Stage 1 Boot Halted');
+          : (fail.kind === 'not_bootable' ? 'Root Filesystem Is Not Bootable' : 'Boot Halted');
         const msgText = fail.message || (enoexec
-          ? 'Native ELF binaries cannot execute as WebAssembly Stage 2 init.'
-          : 'Stage 1 boot did not complete.');
+          ? 'Native ELF binaries cannot execute as WebAssembly init.'
+          : 'Boot did not complete.');
         menuBox.append(el('div', alertAttrs,
           el('div', { className: 'standalone-boot-alert-title' }, titleText),
           el('div', {}, msgText),

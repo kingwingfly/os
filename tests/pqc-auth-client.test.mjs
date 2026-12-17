@@ -2747,6 +2747,15 @@ test('H1 SA secret dialog dismiss/blob revoke on account change, L1 Settings int
   const revokedUrls = [];
   const createdElements = [];
   const origDocument = globalThis.document;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const setMockNavigator = value => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value,
+      configurable: true,
+      writable: true,
+      enumerable: true,
+    });
+  };
   const origCreateObjectURL = URL.createObjectURL;
   const origRevokeObjectURL = URL.revokeObjectURL;
 
@@ -6105,6 +6114,15 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
   assert.equal(/https?:\/\//i.test(kitHtml), false, 'Emergency Kit must contain zero external URLs');
 
   const origDocument = globalThis.document;
+  const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const setMockNavigator = value => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value,
+      configurable: true,
+      writable: true,
+      enumerable: true,
+    });
+  };
   const origCreateObjectURL = URL.createObjectURL;
   const origRevokeObjectURL = URL.revokeObjectURL;
   const origOpen = globalThis.open;
@@ -6208,11 +6226,15 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
     const errEl = created.find(e => e.dataset.pqcSpotcheckError === '1');
     const ack = created.find(e => e.dataset.pqcSecretAck === '1');
     const copyBtn = created.find(e => e.dataset.pqcSecretCopy === '1');
+    const dlBtn = created.find(e => e.dataset.pqcSecretDownload === '1');
+    const manualBox = created.find(e => e.dataset.pqcManualCopyBox === '1');
+    const manualConfirmBtn = created.find(e => e.dataset.pqcManualCopyConfirm === '1');
     const printBtn = created.find(e => e.dataset.pqcSecretPrint === '1');
     const closeBtn = created.find(e => e.dataset.pqcSecretClose === '1');
     assert.equal(inp0.dataset.pqcSpotcheckIdx, '2');
     assert.equal(inp1.dataset.pqcSpotcheckIdx, '6');
     assert.equal(closeBtn.disabled, true);
+    assert.equal(manualBox.hidden, true);
 
     // Escape & backdrop click & forced close() MUST NOT close or resolve.
     const cancelEv = { type: 'cancel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
@@ -6243,8 +6265,42 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
     assert.equal(closeBtn.disabled, true, 'must require Copy or Download click first');
     assert.ok(errEl.textContent.length > 0, 'mismatch should populate inline error');
 
-    // Click Copy -> button enables, but wrong group refuses to resolve and keeps inline error!
+    // P0 UX fix: clicking Copy when navigator.clipboard is unavailable MUST NOT claim "Copied" or unlock Continue!
+    setMockNavigator({});
     copyBtn.onclick();
+    assert.equal(closeBtn.disabled, true, 'unavailable clipboard must NOT mark recovery key saved');
+    assert.notEqual(copyBtn.textContent, 'Copied');
+    assert.equal(manualBox.hidden, false, 'manual copy fallback must be shown when clipboard is unavailable');
+
+    // P0 UX fix: clicking Copy when navigator.clipboard.writeText rejects MUST NOT claim "Copied" or unlock Continue!
+    setMockNavigator({ clipboard: { writeText: () => Promise.reject(new Error('clipboard denied')) } });
+    copyBtn.onclick();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(closeBtn.disabled, true, 'rejected clipboard write must NOT mark recovery key saved');
+    assert.notEqual(copyBtn.textContent, 'Copied');
+    assert.equal(manualBox.hidden, false, 'manual copy fallback must stay visible on clipboard rejection');
+
+    // Clicking Download when createObjectURL throws MUST NOT unlock Continue either.
+    const savedCreateUrl = URL.createObjectURL;
+    URL.createObjectURL = () => { throw new Error('blob failed'); };
+    dlBtn.onclick();
+    URL.createObjectURL = savedCreateUrl;
+    assert.equal(closeBtn.disabled, true, 'failed download must NOT mark recovery key saved');
+    assert.equal(dlBtn.textContent, 'Download failed');
+
+    // Clicking Copy when navigator.clipboard.writeText resolves -> marks saved & enables button,
+    // but wrong spot-check group still refuses to resolve and keeps inline error!
+    let copiedText = '';
+    setMockNavigator({
+      clipboard: {
+        writeText: async text => { copiedText = text; },
+      },
+    });
+    copyBtn.onclick();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(copiedText, key);
+    assert.equal(copyBtn.textContent, 'Copied');
+    assert.equal(manualBox.hidden, true);
     assert.equal(closeBtn.disabled, false);
     closeBtn.onclick();
     await Promise.resolve();
@@ -6265,6 +6321,42 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
     assert.equal(inp1.value, '', 'spot-check input 1 must be wiped on close');
     assert.equal(body.children.length, 0);
 
+    // Manual copy confirmation & successful Download also unlock Continue cleanly when clipboard is absent.
+    setMockNavigator({});
+    const manualPromise = showOneTimeSecretDialog({
+      kind: 'recovery-key',
+      title: 'Manual Copy Test',
+      subtitle: 'Store offline',
+      secretText: key,
+      filename: 'rk-manual.txt',
+      requireAck: true,
+      requireSpotCheck: true,
+      spotCheckIndices: [2, 6],
+    });
+    const mCopyBtn = [...created].reverse().find(e => e.dataset.pqcSecretCopy === '1');
+    const mManualBox = [...created].reverse().find(e => e.dataset.pqcManualCopyBox === '1');
+    const mManualConfirm = [...created].reverse().find(e => e.dataset.pqcManualCopyConfirm === '1');
+    const mAck = [...created].reverse().find(e => e.dataset.pqcSecretAck === '1');
+    const mInp0 = [...created].reverse().find(e => e.dataset.pqcSpotcheckInput === '0');
+    const mInp1 = [...created].reverse().find(e => e.dataset.pqcSpotcheckInput === '1');
+    const mClose = [...created].reverse().find(e => e.dataset.pqcSecretClose === '1');
+    mAck.checked = true;
+    mAck.dispatchEvent({ type: 'change' });
+    mInp0.value = groups[2];
+    mInp0.dispatchEvent({ type: 'input' });
+    mInp1.value = groups[6];
+    mInp1.dispatchEvent({ type: 'input' });
+    mCopyBtn.onclick();
+    assert.equal(mManualBox.hidden, false);
+    assert.equal(mClose.disabled, true);
+    mManualConfirm.onclick();
+    assert.equal(mManualBox.hidden, true);
+    assert.equal(mCopyBtn.textContent, 'Copied manually');
+    assert.equal(mClose.disabled, false);
+    mClose.onclick();
+    const manualRes = await manualPromise;
+    assert.deepEqual(manualRes, { verified: true, indices: [2, 6] });
+
     // Forced dismissal of a spot-check modal MUST reject with SECRET_ACK_ABORTED.
     const abortedPromise = showOneTimeSecretDialog({
       kind: 'recovery-key',
@@ -6278,6 +6370,8 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
     await assert.rejects(() => abortedPromise, err => err?.code === 'SECRET_ACK_ABORTED');
   } finally {
     globalThis.document = origDocument;
+    if (origNavigatorDesc) Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+    else delete globalThis.navigator;
     URL.createObjectURL = origCreateObjectURL;
     URL.revokeObjectURL = origRevokeObjectURL;
     globalThis.open = origOpen;

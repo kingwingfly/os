@@ -79,10 +79,19 @@ function languageExtension(lang) {
   }
 }
 
+const SAVE_TIMEOUT_MS = 20_000;
 const utf8 = new TextEncoder();
 let outSeq = 0;
 const sendQueue = [];
 let sendTimer = null;
+let saveTimeoutTimer = null;
+
+function clearSaveTimeout() {
+  if (saveTimeoutTimer !== null) {
+    clearTimeout(saveTimeoutTimer);
+    saveTimeoutTimer = null;
+  }
+}
 
 function flushSendQueue() {
   sendTimer = null;
@@ -90,6 +99,16 @@ function flushSendQueue() {
     const res = window.gui?.send(sendQueue[0]);
     if (res === 'EAGAIN') {
       sendTimer = setTimeout(flushSendQueue, 10);
+      return;
+    }
+    if (res) {
+      sendQueue.length = 0;
+      if (state.saving) {
+        clearSaveTimeout();
+        state.saving = false;
+        statusEl.textContent = `Save failed (${res}) — retry or download your draft.`;
+        updateControls();
+      }
       return;
     }
     sendQueue.shift();
@@ -102,6 +121,9 @@ function enqueueRaw(frameText) {
 }
 
 function splitChunkFrames(seq, payload) {
+  if (typeof globalThis.__osGuiTransport?.splitChunkFrames === 'function') {
+    return globalThis.__osGuiTransport.splitChunkFrames(seq, payload, MAX_CHUNK_WIRE_BYTES);
+  }
   if (utf8.encode(payload).byteLength <= MAX_CHUNK_WIRE_BYTES) {
     return [payload];
   }
@@ -220,6 +242,14 @@ function requestSave(opts = {}) {
   }
   state.saving = true;
   state.submittedText = opts.saveAsCopy ? null : content;
+  clearSaveTimeout();
+  saveTimeoutTimer = setTimeout(() => {
+    saveTimeoutTimer = null;
+    if (!state.saving) return;
+    state.saving = false;
+    statusEl.textContent = 'Save timed out — retry or download your draft.';
+    updateControls();
+  }, SAVE_TIMEOUT_MS);
   updateControls();
   send({
     t: 'save',
@@ -259,14 +289,6 @@ function mountEditorView(docText) {
               return true;
             },
           },
-          {
-            key: 'Escape',
-            run: view => {
-              if (view.composing) return false;
-              requestClose(false);
-              return true;
-            },
-          },
         ]),
         EditorView.updateListener.of(update => {
           if (!update.docChanged || state.suppressChange) return;
@@ -293,6 +315,7 @@ function handleMessage(msg) {
     state.hasDraft = Boolean(msg.has_draft);
     state.conflict = msg.conflict || null;
     state.loadError = msg.load_error || null;
+    clearSaveTimeout();
     state.saving = false;
     titleEl.textContent = state.path;
     statusEl.textContent = msg.status || '';
@@ -301,6 +324,21 @@ function handleMessage(msg) {
       state.view?.destroy();
       state.view = null;
       bodyEl.replaceChildren();
+      const errBox = document.createElement('div');
+      errBox.className = 'editor-load-error';
+      errBox.setAttribute('role', 'alert');
+      const errMsg = document.createElement('p');
+      errMsg.textContent = state.loadError;
+      const errHint = document.createElement('p');
+      errHint.className = 'editor-load-error-hint';
+      errHint.textContent = 'Close this window and reopen the file from Files after resolving the error.';
+      const closeErrBtn = document.createElement('button');
+      closeErrBtn.type = 'button';
+      closeErrBtn.className = 'editor-retry-btn';
+      closeErrBtn.textContent = 'Close';
+      closeErrBtn.addEventListener('click', () => requestClose(true));
+      errBox.append(errMsg, errHint, closeErrBtn);
+      bodyEl.append(errBox);
     } else {
       mountEditorView(typeof msg.content === 'string' ? msg.content : '');
     }
@@ -308,6 +346,7 @@ function handleMessage(msg) {
     return;
   }
   if (msg.t === 'status') {
+    if (!msg.saving) clearSaveTimeout();
     state.saving = Boolean(msg.saving);
     state.readOnly = Boolean(msg.read_only);
     state.existing = Boolean(msg.existing);
@@ -334,6 +373,7 @@ function handleMessage(msg) {
     return;
   }
   if (msg.t === 'replace_content') {
+    clearSaveTimeout();
     state.saving = false;
     state.submittedText = null;
     state.readOnly = Boolean(msg.read_only);
@@ -387,11 +427,7 @@ overwriteBtn.addEventListener('click', () => requestSave({ forceOverwrite: true 
 
 window.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
-  if (e.key === 'Escape') {
-    if (state.view?.contentDOM.contains(e.target)) return;
-    e.preventDefault();
-    requestClose(false);
-  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.key === 'x' || e.key === 'X')) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'c' || e.key === 'C' || e.key === 'x' || e.key === 'X')) {
     const isCut = e.key === 'x' || e.key === 'X';
     if (state.view && state.view.contentDOM.contains(e.target)) {
       const sel = state.view.state.selection;
@@ -440,12 +476,13 @@ window.gui.onmessage = raw => {
       chunks.set(id, bucket);
     }
     if (bucket[i] !== null) return;
-    if (chunkBytes + d.length > MAX_ASSEMBLED_BYTES) {
+    const dBytes = utf8.encode(d).byteLength;
+    if (chunkBytes + dBytes > MAX_ASSEMBLED_BYTES) {
       resetChunks();
       return;
     }
     bucket[i] = d;
-    chunkBytes += d.length;
+    chunkBytes += dBytes;
     if (bucket.every(part => typeof part === 'string')) {
       resetChunks();
       try {

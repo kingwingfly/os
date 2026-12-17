@@ -14,7 +14,6 @@
   const root = document.getElementById('sysmon-app');
   if (!root) return;
 
-  let seq = 0;
   const chunks = new Map();
   let totalChunkBytes = 0;
 
@@ -47,19 +46,19 @@
   let schemaLoading = false;
   let requestedSchemaKey = '';
 
+  const utf8 = new TextEncoder();
+  const guiSender = globalThis.__osGuiTransport?.createJsonSender({
+    onError: msg => showToast('error', msg),
+  }) ?? null;
+
   function send(msg) {
-    const raw = JSON.stringify(msg);
-    if (new TextEncoder().encode(raw).length <= 3900) {
-      window.gui?.send(raw);
+    if (guiSender) {
+      guiSender.send(msg);
       return;
     }
-    const id = ++seq;
-    const partSize = 3200;
-    const parts = [];
-    for (let i = 0; i < raw.length; i += partSize) parts.push(raw.slice(i, i + partSize));
-    parts.forEach((d, i) => {
-      window.gui?.send(JSON.stringify({ t: 'chunk', id, i, n: parts.length, d }));
-    });
+    const raw = JSON.stringify(msg);
+    const err = window.gui?.send(raw);
+    if (err) showToast('error', `Could not send request (${err}).`);
   }
 
   function el(tag, className, text) {
@@ -1269,10 +1268,11 @@
         chunks.set(id, entry);
       }
       if (entry.parts[i] === null) {
+        const dBytes = utf8.encode(d).byteLength;
         entry.parts[i] = d;
         entry.received += 1;
-        entry.bytes += d.length;
-        totalChunkBytes += d.length;
+        entry.bytes += dBytes;
+        totalChunkBytes += dBytes;
       }
       if (entry.bytes > MAX_ASSEMBLED_BYTES || totalChunkBytes > MAX_TOTAL_CHUNK_BYTES) {
         totalChunkBytes = Math.max(0, totalChunkBytes - entry.bytes);

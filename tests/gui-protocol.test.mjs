@@ -3918,3 +3918,201 @@ test('Mounts Host folder UI offers opt-in Local helper toggle, copyable command,
   assert.match(mountsJs, /const useHelper = Boolean\(state\.helper_mode\) \|\| preferLocalHelper;/);
   assert.match(compatJs, /err\?\.name === 'SecurityError'[\s\S]{0,220}Local helper/);
 });
+
+test('P1 UX: shared UTF-8 byte-aware GUI transport chunks multi-byte & escaped payloads strictly <= 4096 bytes and surfaces errors', async () => {
+  const vm = await import('node:vm');
+  const tooltipSrc = await readFile(new URL('../web/gui/tooltip.js', import.meta.url), 'utf8');
+  const sb = {
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
+  };
+  sb.globalThis = sb;
+  vm.runInNewContext(tooltipSrc, sb);
+
+  const transport = sb.__osGuiTransport;
+  assert.ok(transport && transport.MAX_FRAME_BYTES === 4096);
+
+  // Build a payload whose UTF-16 `.length` is < 2600 (would fool a naive UTF-16 `.length <= 3200` check!)
+  // yet whose UTF-8 byte length exceeds 4096 bytes, with CJK (3B), emoji surrogate pairs (4B), and JSON escapes.
+  const utf8 = new TextEncoder();
+  const payloadObj = {
+    t: 'create_note',
+    title: '中🚀"\\'.repeat(420),
+  };
+  const rawJson = JSON.stringify(payloadObj);
+  assert.ok(rawJson.length < 3200, `expected UTF-16 length < 3200, got ${rawJson.length}`);
+  assert.ok(utf8.encode(rawJson).byteLength > 4096, `expected UTF-8 bytes > 4096, got ${utf8.encode(rawJson).byteLength}`);
+
+  const frames = transport.splitChunkFrames(7, rawJson);
+  assert.ok(frames.length >= 2, 'multi-byte payload > 4096 UTF-8 bytes must be split into chunks');
+  const parts = [];
+  for (let idx = 0; idx < frames.length; idx++) {
+    const frameBytes = utf8.encode(frames[idx]).byteLength;
+    assert.ok(frameBytes <= 4096, `chunk ${idx} exceeded 4096 UTF-8 bytes (${frameBytes})`);
+    const parsed = JSON.parse(frames[idx]);
+    assert.equal(parsed.t, 'chunk');
+    assert.equal(parsed.id, 7);
+    assert.equal(parsed.i, idx);
+    assert.equal(parsed.n, frames.length);
+    // Must never split a UTF-16 surrogate pair across chunk boundaries.
+    const lastCode = parsed.d.charCodeAt(parsed.d.length - 1);
+    const firstCode = parsed.d.charCodeAt(0);
+    assert.ok(!(lastCode >= 0xd800 && lastCode <= 0xdbff), `chunk ${idx} ends with dangling high surrogate`);
+    assert.ok(!(firstCode >= 0xdc00 && firstCode <= 0xdfff), `chunk ${idx} starts with dangling low surrogate`);
+    parts.push(parsed.d);
+  }
+  assert.equal(parts.join(''), rawJson);
+  assert.deepEqual(JSON.parse(parts.join('')), payloadObj);
+
+  // Test createJsonSender: EAGAIN retry succeeds cleanly without dropping chunks; E2BIG drops torn batch and fires onError.
+  const sent = [];
+  let eagainBudget = 2;
+  const errors = [];
+  const sender = transport.createJsonSender({
+    retryDelayMs: 1,
+    sendFn(frame) {
+      if (eagainBudget > 0) {
+        eagainBudget -= 1;
+        return 'EAGAIN';
+      }
+      sent.push(frame);
+      return null;
+    },
+    onError(msg, code) {
+      errors.push({ msg, code });
+    },
+  });
+  assert.equal(sender.send(payloadObj), null);
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(errors.length, 0);
+  assert.equal(sent.length, frames.length);
+  assert.equal(sender.pendingCount(), 0);
+  const reassembled = sent.map(f => JSON.parse(f).d).join('');
+  assert.equal(reassembled, rawJson);
+
+  // Permanent transport error drops remaining frames of that batch, notifies onError, and keeps later batches working.
+  const deliveredAfterErr = [];
+  const errEvents = [];
+  let failOnce = true;
+  const errSender = transport.createJsonSender({
+    sendFn(frame) {
+      if (failOnce) {
+        failOnce = false;
+        return 'E2BIG';
+      }
+      deliveredAfterErr.push(frame);
+      return null;
+    },
+    onError(msg, code) {
+      errEvents.push({ msg, code });
+    },
+  });
+  errSender.send(payloadObj);
+  errSender.send({ t: 'ping' });
+  assert.equal(errEvents.length, 1);
+  assert.equal(errEvents[0].code, 'E2BIG');
+  assert.deepEqual(deliveredAfterErr, [JSON.stringify({ t: 'ping' })]);
+
+  // Verify all classic GUI apps wire __osGuiTransport and UTF-8 inbound byte accounting.
+  for (const rel of [
+    '../web/gui/files/files.js',
+    '../web/gui/mounts/mounts.js',
+    '../web/gui/settings/settings.js',
+    '../web/gui/present/present.js',
+    '../web/gui/sysmon/sysmon.js',
+  ]) {
+    const src = await readFile(new URL(rel, import.meta.url), 'utf8');
+    assert.ok(src.includes('__osGuiTransport'), `${rel} must use shared __osGuiTransport`);
+    assert.ok(src.includes('utf8ByteLength') || src.includes('TextEncoder'), `${rel} must account chunkBytes in UTF-8 bytes`);
+  }
+});
+
+test('P1 UX: focus_app 8 apps, sysmon label, editor launcher & Escape guard, Files sizes, Settings validation, Present defaults, and boot recovery', async () => {
+  const [
+    appSrc,
+    compatSrc,
+    editorSrc,
+    filesSrc,
+    settingsHtml,
+    settingsJs,
+    settingsCss,
+    presentHtml,
+    presentJs,
+    indexHtml,
+    greeterSrc,
+    shellSrc,
+    cloudBindingSrc,
+    styleCss,
+  ] = await Promise.all([
+    readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/editor/editor.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/files/files.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.css', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/present/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/present/present.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/greeter.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/shell-session.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/cloud-session-binding.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/style.css', import.meta.url), 'utf8'),
+  ]);
+
+  // 1. focus_app in web/app.js allows all 8 built-in apps.
+  const focusIdx = appSrc.indexOf("if (req.op === 'focus_app')");
+  assert.ok(focusIdx > 0, 'web/app.js must handle req.op === focus_app');
+  const focusSlice = appSrc.slice(focusIdx, focusIdx + 500);
+  for (const appId of ['terminal', 'files', 'mounts', 'editor', 'preview', 'settings', 'present', 'present-app', 'sysmon']) {
+    assert.ok(focusSlice.includes(`'${appId}'`), `focus_app must accept ${appId}`);
+  }
+
+  // 2. compat-bridge.js: sysmon launch label, wired loading_label pill, and editor launcher with user-private path.
+  assert.match(compatSrc, /sysmon:\s*'Opening System Monitor/);
+  assert.ok(compatSrc.includes('desktop-loading-pill'));
+  assert.ok(compatSrc.includes('withEditorLauncherItem'));
+  assert.ok(compatSrc.includes('openEditor'));
+  assert.ok(compatSrc.includes('~/untitled-'), 'editor launcher must use user-private ~/untitled-... path instead of shared /tmp/untitled.txt');
+  assert.ok(!compatSrc.includes('/tmp/untitled.txt'), 'editor launcher must not use shared ephemeral /tmp/untitled.txt');
+
+  // 3. Editor: bare Escape must NOT close the editor window; save has timeout; loadError must NOT send destructive reload_from_disk.
+  assert.ok(!/key:\s*'Escape'[\s\S]{0,60}requestClose/.test(editorSrc), 'CodeMirror keymap must not bind bare Escape to requestClose');
+  assert.ok(!/e\.key === 'Escape'[\s\S]{0,80}requestClose/.test(editorSrc), 'window keydown must not bind bare Escape to requestClose');
+  assert.ok(editorSrc.includes('SAVE_TIMEOUT_MS'));
+  const loadErrIdx = editorSrc.indexOf('if (state.loadError)');
+  assert.ok(loadErrIdx > 0);
+  const loadErrBlock = editorSrc.slice(loadErrIdx, loadErrIdx + 700);
+  assert.ok(!loadErrBlock.includes('reload_from_disk'), 'loadError UI must not send destructive reload_from_disk');
+
+  // 4. Files: human-readable byte sizes (B / KiB / MiB / GiB) without fabricating 0 B from rounded 0.0 KB labels.
+  assert.ok(filesSrc.includes('formatByteSize'));
+  assert.ok(filesSrc.includes("'KiB'") && filesSrc.includes("'MiB'") && filesSrc.includes("'GiB'"));
+  assert.ok(filesSrc.includes('kb >= 1000'), 'sub-1000 KB rounded labels must not be converted back into false 0 B byte counts');
+
+  // 5. Settings: non-empty inline sign-in validation, fixed /etc/fstab RO tooltip, bottom toast stack, no os-strap/CNSA 2.0 jargon.
+  assert.ok(settingsHtml.includes('data-signin-inline-error'));
+  assert.ok(settingsJs.includes('Enter your Cloud username.'));
+  assert.ok(settingsJs.includes('Enter your Cloud password.'));
+  assert.ok(!settingsHtml.includes('read-only at /etc/fstab and are applied'));
+  assert.match(settingsCss, /\.toast-stack\s*\{[^}]*bottom:\s*16px/);
+  assert.ok(!settingsHtml.includes('os-strap'));
+  assert.ok(!settingsHtml.includes('CNSA 2.0'));
+
+  // 6. Present: no hidden topbar hint and default Room Access is Private (with Public still selectable).
+  assert.ok(!presentHtml.includes('top bar or '));
+  assert.match(presentHtml, /<option value="private" selected>/);
+  assert.match(presentHtml, /<option value="public">/);
+  assert.match(presentJs, /fd\?\.access\?\.value \|\| 'private'/);
+
+  // 7. Boot/greeter/shell error recovery offers Boot & Recovery Menu link via shared helper & valid theme tokens.
+  assert.ok(indexHtml.includes('boot_menu=1&recovery=1'));
+  assert.ok(cloudBindingSrc.includes('boot_menu=1&recovery=1'));
+  assert.ok(greeterSrc.includes('renderBootErrorCard('));
+  assert.ok(shellSrc.includes('renderBootErrorCard('));
+  const bannerCssIdx = styleCss.indexOf('.cloud-attach-banner {');
+  const bootErrCssSlice = styleCss.slice(bannerCssIdx, bannerCssIdx + 3600);
+  assert.ok(!bootErrCssSlice.includes('var(--ink'), 'new banner/boot-error CSS must use real --text/--muted tokens, not undefined --ink');
+  assert.ok(!bootErrCssSlice.includes('var(--surface'), 'new banner/boot-error CSS must use real --panel/--glass-bg-solid tokens, not undefined --surface');
+});

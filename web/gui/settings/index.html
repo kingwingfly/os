@@ -120,12 +120,14 @@
             </div>
             <div class="volume-extra" data-volume-extra hidden>
               <label class="field-stack">
-                <span>Volume IDs (optional, comma or space separated)</span>
+                <span>Volume IDs (optional — leave blank for all accessible volumes, or separate with commas/spaces)</span>
                 <input type="text" name="volume_ids" autocomplete="off">
               </label>
               <label class="check-row"><input type="checkbox" name="volumes_ro"><span>Read-only volumes</span></label>
             </div>
           </fieldset>
+
+          <p class="form-inline-error" data-signin-inline-error role="alert" hidden></p>
 
           <div class="card-actions">
             <button type="button" class="btn-primary cloud-btn-signin" data-signin-btn>Sign in to Cloud</button>
@@ -184,7 +186,7 @@
             <button type="button" class="btn-primary" data-sr-attach data-tooltip="Attach claim under /mnt/sysroots/">Attach</button>
             <button type="button" class="btn-secondary" data-sr-unmount hidden data-tooltip="Cleanly unmount and release active lease">Unmount</button>
             <button type="button" class="btn-secondary" data-sr-toggle-fork hidden data-tooltip="Create an instant copy-on-write clone">Clone / Fork</button>
-            <button type="button" class="btn-secondary" data-sr-bootstrap hidden data-tooltip="Runs os-strap to initialize a bootable OS">Make Bootable</button>
+            <button type="button" class="btn-secondary" data-sr-bootstrap hidden data-tooltip="Initializes a bootable OS sysroot on this claim">Make Bootable</button>
             <button type="button" class="btn-secondary" data-sr-add-boot hidden data-tooltip="Adds entry to /boot and sets it as default">Set as Boot Default</button>
             <button type="button" class="btn-secondary" data-sr-reset-local-boot hidden>Restore Local Default</button>
             <button type="button" class="btn-secondary" data-sr-toggle-create>+ New Claim</button>
@@ -233,7 +235,7 @@
           <p class="card-sub mt-0">Empty <code>os-cowfs</code> volumes are encrypted; image-backed claims require a verified dual-signed catalog entry. <span class="info-tip" tabindex="0" role="img" aria-label="Image verification details" data-tooltip="Dual-signed (ML-DSA-87 + SLH-DSA-SHA2-256s) catalog entries are verified locally against independent publisher pins or official cold-root delegation.">i</span></p>
           <label class="check-row" for="cloud-sr-new-bootable">
             <input type="checkbox" id="cloud-sr-new-bootable" name="sr_bootable" data-sr-new-bootable>
-            <span>Initialize as bootable OS <span class="info-tip" tabindex="0" role="img" aria-label="Bootable option details" data-tooltip="Runs os-strap for writable claims, or marks a verified rootfs DDI bootable. Leave unchecked for a Data Volume.">i</span></span>
+            <span>Initialize as bootable OS <span class="info-tip" tabindex="0" role="img" aria-label="Bootable option details" data-tooltip="Initializes a bootable OS on writable claims, or marks a verified rootfs DDI bootable. Leave unchecked for a Data Volume.">i</span></span>
           </label>
           <div class="field-stack" data-sr-image-wrap hidden>
             <label class="field-stack" for="cloud-sr-new-catalog">
@@ -283,7 +285,7 @@
     <section role="tabpanel" id="settings-pane-security" aria-labelledby="settings-tab-security" data-view="security" hidden>
       <div class="pane-head">
         <div>
-          <h1 class="title-with-meta">Security &amp; Recovery Key <span class="pqc-badge" tabindex="0" data-tooltip="CNSA 2.0 · ML-KEM-1024 + ML-DSA-87 · local verification">PQC</span></h1>
+          <h1 class="title-with-meta">Security &amp; Recovery Key <span class="pqc-badge" tabindex="0" data-tooltip="Post-quantum key vault · ML-KEM-1024 + ML-DSA-87 · local verification">PQC</span></h1>
           <p class="pane-sub">Verify your offline recovery key or rotate identity keys.</p>
         </div>
         <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
@@ -1195,7 +1197,7 @@
             </label>
             <label class="field-stack" for="boot-add-version">
               <span>Version</span>
-              <input id="boot-add-version" data-boot-add-version value="1.0.0-os" maxlength="128" autocomplete="off">
+              <input id="boot-add-version" data-boot-add-version value="1.0.0" maxlength="128" autocomplete="off">
             </label>
           </div>
           <label class="field-stack" for="boot-add-options">
@@ -1218,7 +1220,7 @@
       <article class="card" data-fstab-card>
         <header class="card-head">
           <div>
-            <h2 class="title-with-meta">Static Mounts &amp; Encrypted Volumes <span class="info-tip" tabindex="0" role="img" aria-label="Mount configuration details" data-tooltip="/etc/fstab &amp; /etc/crypttab (respecting noauto, nofail, and _netdev). Edit with sudo vim /etc/fstab or run mount -a / findmnt --fstab.">i</span></h2>
+            <h2 class="title-with-meta">Static Mounts &amp; Encrypted Volumes <span class="info-tip" tabindex="0" role="img" aria-label="Mount configuration details" data-tooltip="/etc/fstab &amp; /etc/crypttab are read-only system configuration (respecting noauto, nofail, and _netdev). Inspect with findmnt --fstab or manage user mounts in the Mounts app.">i</span></h2>
             <p class="card-sub">Mounted automatically at boot.</p>
           </div>
         </header>

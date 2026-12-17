@@ -6,7 +6,6 @@
   const root = document.getElementById('present-app');
   if (!root) return;
 
-  let seq = 0;
   const chunks = new Map();
   const pdfFrames = new Map(); // `${docId}:${pageIdx}` -> { width, height, imageData }
   let activePdfDocId = 0;
@@ -43,19 +42,19 @@
     }
   }
 
+  const utf8 = new TextEncoder();
+  const guiSender = globalThis.__osGuiTransport?.createJsonSender({
+    onError: msg => showToast('error', msg),
+  }) ?? null;
+
   function send(msg) {
-    const raw = JSON.stringify(msg);
-    if (new TextEncoder().encode(raw).length <= 3900) {
-      window.gui?.send(raw);
+    if (guiSender) {
+      guiSender.send(msg);
       return;
     }
-    const id = ++seq;
-    const partSize = 3200;
-    const parts = [];
-    for (let i = 0; i < raw.length; i += partSize) parts.push(raw.slice(i, i + partSize));
-    parts.forEach((d, i) => {
-      window.gui?.send(JSON.stringify({ t: 'chunk', id, i, n: parts.length, d }));
-    });
+    const raw = JSON.stringify(msg);
+    const err = window.gui?.send(raw);
+    if (err) showToast('error', `Could not send request (${err}).`);
   }
 
   function showToast(kind, text) {
@@ -139,6 +138,11 @@
     }
     if (authHint) {
       authHint.hidden = authenticated;
+    }
+    const hostBtn = q('[data-host-btn]');
+    if (hostBtn) {
+      hostBtn.disabled = !authenticated;
+      hostBtn.textContent = authenticated ? 'Start Presentation' : 'Sign in to Host';
     }
 
     const deckPicker = q('[data-deck-picker]');
@@ -449,7 +453,7 @@
       }
       if (msg.i >= 0 && msg.i < entry.parts.length && entry.parts[msg.i] === undefined) {
         const piece = String(msg.d || '');
-        entry.bytes += piece.length;
+        entry.bytes += utf8.encode(piece).byteLength;
         if (entry.bytes > MAX_ASSEMBLED_BYTES) {
           chunks.delete(id);
           return;
@@ -535,6 +539,10 @@
   }
 
   function triggerHost() {
+    if (!snapshot?.authenticated) {
+      showToast('error', 'Sign in to Cloud in Settings → Accounts & Cloud to host a presentation.');
+      return;
+    }
     const fd = hostForm?.elements;
     const pathInput = fd?.path;
     const path = (pathInput?.value || '').trim();
@@ -544,7 +552,7 @@
       return;
     }
     const room = (fd?.room?.value || '').trim() || null;
-    const access = fd?.access?.value || 'public';
+    const access = fd?.access?.value || 'private';
     showToast('error', '');
     send({ t: 'host_deck', path, room, access });
   }
@@ -669,6 +677,7 @@
     }
     if (ev.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ev.target.tagName)) return;
     if (!snapshot || snapshot.view !== 'stage') return;
+    if (ev.key === ' ' && ev.target?.closest?.('button, a, [role="button"], [role="menuitem"]')) return;
     if (ev.key === 'ArrowRight' || ev.key === ' ' || ev.key === 'PageDown') {
       ev.preventDefault();
       stepSlide(1, 0);

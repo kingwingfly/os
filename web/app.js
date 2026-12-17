@@ -38,6 +38,11 @@ import {
   clearCloudSessionBindingsMatchingCloudIdentity,
   clearAllCloudSessionBindings,
   restorePersistedCloudSession,
+  validateExplicitCloudScope,
+  clearPendingCloudHandoff,
+  renderCloudAttachBanner,
+  clearCloudAttachBanner,
+  attachPendingCloudHandoff,
 } from './cloud-session-binding.js';
 import { promptRootBootstrapCredentials, showOneTimeSecretDialog, dismissOneTimeSecretDialogs } from './pqc-bootstrap-modal.js';
 import { installConsoleSharing } from './console-sharing.js';
@@ -211,19 +216,6 @@ async function clearCurrentCloudBinding(localUid) {
   const volumeUuid = await currentPersistentVolumeUuid();
   if (!volumeUuid) return false;
   return clearCloudSessionBinding({ volumeUuid, localUid }, window.localStorage);
-}
-
-function validateExplicitCloudScope(scope) {
-  if (!scope || typeof scope !== 'object' || Array.isArray(scope) || Object.getPrototypeOf(scope) !== Object.prototype) {
-    throw new TypeError('Explicit Cloud scope object is required.');
-  }
-  if (scope.volumes === true && (!Array.isArray(scope.volume_ids) || scope.volume_ids.length === 0)) {
-    throw new TypeError('Cloud volume access requires explicit volume_ids.');
-  }
-  if ((scope.registry_pull === true || scope.registry_push === true) && (!Array.isArray(scope.registry_repos) || scope.registry_repos.length === 0)) {
-    throw new TypeError('Cloud registry access requires explicit registry_repos.');
-  }
-  return scope;
 }
 
 // Codex H1: Locally generated Service Account private keys held transiently on the host page
@@ -934,7 +926,7 @@ async function handleVaultAction(action) {
         title: 'Save Your Account Recovery Key',
         subtitle: 'Your encrypted vault is ready. Save this one-time recovery key offline — it will not be shown again.',
         badgeLabel: 'PQC',
-        badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
+        badgeTooltip: 'Encrypted on this device · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
         secretText: formatRecoveryKeyDisplay(enrolled.recovery_key_display),
         filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
         username: kernelCloud.cloud_user,
@@ -1008,7 +1000,7 @@ async function handleVaultAction(action) {
           ? 'Your recovery key has been rotated. Save this new key offline and verify two groups below.'
           : 'Your identity keys were rotated and re-wrapped under this recovery key. Save an offline copy and verify two groups below.',
         badgeLabel: 'PQC',
-        badgeTooltip: 'CNSA 2.0 identity keys · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
+        badgeTooltip: 'Post-quantum identity keys · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
         secretText: displayKey,
         filename: `os-recovery-key-${uid || 'account'}-v${newVer || 'rotated'}.txt`,
         username: action?.username || priorStatus?.cloud_user || null,
@@ -1028,6 +1020,8 @@ async function handleVaultAction(action) {
 
 async function cloudSignIn(username, password, scope, extraOpts = {}) {
   const checkedScope = validateExplicitCloudScope(scope);
+  clearPendingCloudHandoff(window.sessionStorage);
+  clearCloudAttachBanner();
   purgeAllPendingSaKeys();
   if (pendingCloudLogout) {
     await flushPendingCloudSignOut().catch(() => {});
@@ -1079,7 +1073,7 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
           title: 'Save Your One-Time Root Recovery Key',
           subtitle: 'Root account ready. Save this one-time recovery key offline — it will not be shown again.',
           badgeLabel: 'PQC',
-          badgeTooltip: '256-bit CNSA 2.0 recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
+          badgeTooltip: '256-bit post-quantum recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
           secretText: recovery_key_display,
           filename: `os-root-recovery-key-${user_id || 'root'}.txt`,
           username: 'root',
@@ -1204,7 +1198,7 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
         title: 'Save & Verify Your One-Time Recovery Key',
         subtitle: 'Account created. Copy or download this recovery key offline and verify two groups below — it will not be shown again.',
         badgeLabel: 'PQC',
-        badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
+        badgeTooltip: 'Encrypted on this device · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
         secretText: displayKey,
         filename: `os-recovery-key-${user_id || cleanUser}.txt`,
         username: body?.username ?? cleanUser,
@@ -1278,6 +1272,8 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
 }
 
 async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = {}) {
+  clearPendingCloudHandoff(window.sessionStorage);
+  clearCloudAttachBanner();
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
   dismissMountSasDialogs();
@@ -1348,51 +1344,77 @@ async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = 
   return combined;
 }
 
-async function attachPendingCloudFromGreeter() {
-  let raw = null;
-  try {
-    raw = sessionStorage.getItem('os-cloud-pending-attach');
-    if (raw) sessionStorage.removeItem('os-cloud-pending-attach');
-  } catch {
-    return;
-  }
-  if (!raw) return;
-  let pending;
-  try { pending = JSON.parse(raw); } catch { return; }
-  if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) {
-    return;
-  }
-  let checkedScope;
-  try {
-    checkedScope = validateExplicitCloudScope(pending.scope);
-  } catch (err) {
-    console.warn('Ignoring greeter Cloud handoff with missing or invalid scope:', err);
-    return;
-  }
-  const status = await cloudSignInKernel({
-    cloudUser: String(pending.cloudUser || 'root'),
-    cloudUid: pending.cloudUid,
-    cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
-    cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
-    scope: checkedScope,
+async function currentHandoffIdentity() {
+  const [st, volumeUuid, vaultSt] = await Promise.all([
+    cloudStatus().catch(() => null),
+    currentPersistentVolumeUuid().catch(() => null),
+    kernelPort()?.request('vault_status', {}).catch(() => null),
+  ]);
+  return {
+    localUid: typeof st?.local_uid === 'number' && Number.isInteger(st.local_uid) ? st.local_uid : null,
+    volumeUuid,
+    lockEpoch: typeof vaultSt?.lockEpoch === 'number' && Number.isInteger(vaultSt.lockEpoch) ? vaultSt.lockEpoch : null,
+  };
+}
+
+async function attachPendingCloudFromGreeter({ syncAfterAttach = true } = {}) {
+  const res = await attachPendingCloudHandoff({
+    storage: window.sessionStorage,
+    validateScope: validateExplicitCloudScope,
+    getIdentity: currentHandoffIdentity,
+    attachCloudKernel: cloudSignInKernel,
+    onIdentityMismatch: () => {
+      clearCloudAttachBanner();
+    },
+    onConnecting: pending => {
+      const user = String(pending?.cloudUser || 'Cloud');
+      renderCloudAttachBanner({
+        state: 'connecting',
+        message: `Connecting Cloud account (${user})…`,
+      });
+    },
+    onSuccess: async (pending, status, checkedScope) => {
+      clearCloudAttachBanner();
+      await persistCurrentCloudBinding({
+        localUid: status.local_uid,
+        cloudUser: String(pending.cloudUser || 'root'),
+        cloudUid: pending.cloudUid,
+        cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
+        cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
+        userId: typeof pending.userId === 'string' ? pending.userId : null,
+        scope: checkedScope,
+      });
+      pendingCloudLogout = false;
+      pendingCloudLogoutUid = null;
+      cloudSignedIn = !!status?.signed_in;
+      desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
+      window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
+      changed();
+    },
+    onError: (err, { retryable, attached, pending, dismiss } = {}) => {
+      console.warn('Greeter Cloud handoff failed:', err);
+      const userSuffix = pending?.cloudUser ? ` (${pending.cloudUser})` : '';
+      const detail = err?.message || String(err || 'Unknown error');
+      const prefix = attached
+        ? `Cloud account${userSuffix} attached, but finishing sync failed`
+        : `Could not attach Cloud account${userSuffix}`;
+      renderCloudAttachBanner({
+        state: 'error',
+        message: `${prefix}: ${detail} Your local desktop is still ready.`,
+        onRetry: retryable ? () => attachPendingCloudFromGreeter({ syncAfterAttach: true }) : null,
+        onOpenSettings: () => {
+          dismiss?.();
+          clearCloudAttachBanner();
+          return desktopBridge.openSettings('accounts');
+        },
+        onDismiss: () => { dismiss?.(); },
+      });
+    },
   });
-  if (status?.signed_in) {
-    await persistCurrentCloudBinding({
-      localUid: status.local_uid,
-      cloudUser: String(pending.cloudUser || 'root'),
-      cloudUid: pending.cloudUid,
-      cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
-      cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
-      userId: typeof pending.userId === 'string' ? pending.userId : null,
-      scope: checkedScope,
-    });
+  if (syncAfterAttach && (!res?.handled || res.attached)) {
+    await syncBootedCloudStatus();
   }
-  pendingCloudLogout = false;
-  pendingCloudLogoutUid = null;
-  cloudSignedIn = !!status?.signed_in;
-  desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
-  window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
-  changed();
+  return res;
 }
 
 // Legacy `localStorage['os-cloud-boot']` auto-attach modal removed in #128:
@@ -1480,14 +1502,20 @@ export function started() {
   void loginSession().catch(() => {});
   void machineInit().catch(() => {});
   void seatStatus().catch(() => {});
-  void attachPendingCloudFromGreeter().then(() => syncBootedCloudStatus()).catch(() => {});
+  void attachPendingCloudFromGreeter({ syncAfterAttach: true })
+    .catch(err => {
+      console.warn('Cloud session sync failed:', err);
+    });
 }
 
 const windows = 'BroadcastChannel' in window ? new BroadcastChannel('os-session') : null;
 if (windows) windows.onmessage = () => void identityChanged('window');
 async function identityChanged(reason = null) {
   // Codex H1 + Additional High 3: Immediately purge pending SA keys, close/clear ANY displayed
-  // one-time secret dialogs from the DOM, and wipe Worker vault custody BEFORE switching/refreshing!
+  // one-time secret dialogs from the DOM, invalidate any pending Greeter Cloud handoff, and wipe
+  // Worker vault custody BEFORE switching/refreshing!
+  clearPendingCloudHandoff(window.sessionStorage);
+  clearCloudAttachBanner();
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
   dismissMountSasDialogs();
@@ -1632,12 +1660,16 @@ function installDesktopActionBridge() {
   });
   port.on('system-poweroff', () => {
     // Codex H1 + H5: Ensure normal PID 1 poweroff closes displayed secret dialogs and wipes Worker custody.
+    clearPendingCloudHandoff(window.sessionStorage);
+    clearCloudAttachBanner();
     purgeAllPendingSaKeys();
     dismissOneTimeSecretDialogs();
     dismissMountSasDialogs();
     void pqcLockVault({ origin: location.origin, kernelPort: port, clearServerShare: false }).catch(() => {});
   });
   port.on('vault-session-invalidated', info => {
+    clearPendingCloudHandoff(window.sessionStorage);
+    clearCloudAttachBanner();
     if (info?.reason === 'logout' || info?.type === 'vault-logout' || info?.reason === 'session_replaced' || info?.type === 'vault-session-replaced') {
       clearCloudSessionBindingsMatchingCloudIdentity(
         {
@@ -1743,11 +1775,12 @@ function installDesktopActionBridge() {
         return;
       }
       if (req.op === 'focus_app') {
-        if (!['terminal', 'mounts', 'files', 'sysmon'].includes(req.app_id)) {
+        const normalizedAppId = req.app_id === 'present-app' ? 'present' : req.app_id;
+        if (!['terminal', 'files', 'mounts', 'editor', 'preview', 'settings', 'present', 'sysmon'].includes(normalizedAppId)) {
           await reply(id, { done: true, status: 2, stderr: 'focus_app: unsupported app\n' });
           return;
         }
-        window.osDesktop?.show?.(req.app_id);
+        window.osDesktop?.show?.(normalizedAppId);
         await reply(id, { done: true, status: 0 });
         return;
       }
@@ -1844,7 +1877,11 @@ window.os = {
   restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
   setStrictVolatileMode: async (enabled, opts = {}) => {
     const res = await setStrictVolatileMode(enabled, { origin: location.origin, kernelPort: kernelPort(), ...opts });
-    if (res?.strict_volatile) clearAllCloudSessionBindings(window.localStorage);
+    if (res?.strict_volatile) {
+      clearPendingCloudHandoff(window.sessionStorage);
+      clearCloudAttachBanner();
+      clearAllCloudSessionBindings(window.localStorage);
+    }
     return res;
   },
   isStrictVolatileMode,
