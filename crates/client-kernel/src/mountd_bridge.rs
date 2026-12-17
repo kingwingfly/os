@@ -79,7 +79,7 @@ impl HostSourceTable {
         Self {
             uid: uid.into(),
             login_epoch: login_epoch.into(),
-            active: true.into(),
+            active: (login_epoch != 0).into(),
             sources: RefCell::default(),
             attached: RefCell::default(),
             pending_images: RefCell::default(),
@@ -1363,5 +1363,28 @@ mod tests {
             ..info.clone()
         };
         assert_eq!(table.insert(9, child, &[info.id]), Err(Errno::EEXIST));
+    }
+
+    #[test]
+    fn uninitialized_source_table_epoch_zero_starts_inactive() {
+        // #154: `HostSourceTable::new(0, 0)` before `beginSession()` must NOT report `active=true`
+        // for uid 0, avoiding spurious `refresh_sources` calls before `SourceRegistry` initializes.
+        let uninit = HostSourceTable::new(0, 0);
+        assert!(!uninit.active.get());
+        let info = SourceInfo {
+            id: "src:33333333-3333-4333-8333-333333333333".into(),
+            kind: SourceKind::Hostfs,
+            label: "root".into(),
+            location: "root".into(),
+            state: SourceState::Granted,
+            writable: false,
+            execute: false,
+            saved: false,
+            owner_uid: Some(0),
+        };
+        assert_eq!(uninit.insert(0, info.clone(), &[]), Err(Errno::EACCES));
+        uninit.change_session(0, 1).unwrap();
+        assert!(uninit.active.get());
+        uninit.insert(1, info, &[]).unwrap();
     }
 }

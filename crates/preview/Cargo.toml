@@ -50,6 +50,7 @@ code = [
     "dep:arborium-xml",
     "dep:arborium-yaml",
     "dep:arborium-zig",
+    "dep:tree-sitter-language",
 ]
 # Serving a page's requests in a web worker.
 worker = ["dep:console_error_panic_hook", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
@@ -105,6 +106,7 @@ js-sys = { workspace = true, optional = true }
 merman = { version = "0.10", default-features = false, features = ["all-diagrams", "svg", "layout-cytoscape", "math"], optional = true }
 serde_json = { workspace = true, optional = true }
 tar = { version = "0.4", default-features = false, optional = true }
+tree-sitter-language = { version = "0.1", optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 web-sys = { workspace = true, features = ["console", "DedicatedWorkerGlobalScope", "MessageEvent"], optional = true }
 zip = { version = "9.8", default-features = false, optional = true }

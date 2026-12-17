@@ -31,6 +31,14 @@ import {
   isStrictVolatileMode,
   handleVaultSessionInvalidatedEvent,
 } from './pqc-auth-client.js';
+import {
+  normalizePersistentVolumeUuid,
+  saveCloudSessionBinding,
+  clearCloudSessionBinding,
+  clearCloudSessionBindingsMatchingCloudIdentity,
+  clearAllCloudSessionBindings,
+  restorePersistedCloudSession,
+} from './cloud-session-binding.js';
 import { promptRootBootstrapCredentials, showOneTimeSecretDialog, dismissOneTimeSecretDialogs } from './pqc-bootstrap-modal.js';
 import { installConsoleSharing } from './console-sharing.js';
 import { executionSupport } from './kernel/capabilities.js';
@@ -152,8 +160,58 @@ async function flushPendingCloudSignOut() {
 }
 
 window.addEventListener('online', () => {
-  if (pendingCloudLogout) void flushPendingCloudSignOut();
+  if (pendingCloudLogout) {
+    void flushPendingCloudSignOut();
+  } else if (!cloudSignedIn) {
+    void syncBootedCloudStatus();
+  }
 });
+
+async function currentPersistentVolumeUuid() {
+  try {
+    const status = await bootStatus();
+    return normalizePersistentVolumeUuid(status?.mounted_root?.volume_uuid);
+  } catch {
+    return null;
+  }
+}
+
+async function persistCurrentCloudBinding({
+  localUid,
+  cloudUser,
+  cloudUid,
+  cloudGid,
+  cloudGroups,
+  userId = null,
+  scope,
+}) {
+  if (isStrictVolatileMode()) {
+    clearAllCloudSessionBindings(window.localStorage);
+    return false;
+  }
+  const volumeUuid = await currentPersistentVolumeUuid();
+  if (!volumeUuid || typeof localUid !== 'number' || !Number.isInteger(localUid) || localUid < 0) {
+    return false;
+  }
+  return saveCloudSessionBinding({
+    origin: location.origin,
+    volumeUuid,
+    localUid,
+    cloudUser,
+    cloudUid,
+    cloudGid,
+    cloudGroups,
+    userId,
+    scope,
+  }, window.localStorage);
+}
+
+async function clearCurrentCloudBinding(localUid) {
+  if (typeof localUid !== 'number' || !Number.isInteger(localUid) || localUid < 0) return false;
+  const volumeUuid = await currentPersistentVolumeUuid();
+  if (!volumeUuid) return false;
+  return clearCloudSessionBinding({ volumeUuid, localUid }, window.localStorage);
+}
 
 function validateExplicitCloudScope(scope) {
   if (!scope || typeof scope !== 'object' || Array.isArray(scope) || Object.getPrototypeOf(scope) !== Object.prototype) {
@@ -433,6 +491,17 @@ async function handleSessionRotated({ detachOnly = false, expectedUserId = null,
       cloudGroups: Array.isArray(authSt.groups) ? authSt.groups : [],
       scope: st.scope,
     });
+    if (refreshed?.signed_in) {
+      await persistCurrentCloudBinding({
+        localUid: refreshed.local_uid,
+        cloudUser: authSt.cloud_user ?? st.cloud_user ?? 'user',
+        cloudUid: authSt.uid,
+        cloudGid: typeof authSt.gid === 'number' ? authSt.gid : authSt.uid,
+        cloudGroups: Array.isArray(authSt.groups) ? authSt.groups : [],
+        userId: authSt.user_id ?? targetUserId,
+        scope: st.scope,
+      });
+    }
     cloudSignedIn = Boolean(refreshed?.signed_in);
     desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
     desktopBridge.mediaBroker.reconnectIfCloudSignedIn();
@@ -797,6 +866,7 @@ async function handleVaultAction(action) {
   if (op === 'set_strict_volatile') {
     const res = await setStrictVolatileMode(Boolean(action?.enabled), { origin, kernelPort: port });
     if (res.strict_volatile) {
+      clearAllCloudSessionBindings(window.localStorage);
       // Codex H6: Never display a success notice if server unlock-share deletion,
       // local IndexedDB wipe, or Worker acknowledgement failed!
       if (res.serverCleared === false) {
@@ -1066,6 +1136,17 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
     cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
     scope: checkedScope,
   });
+  if (status?.signed_in) {
+    await persistCurrentCloudBinding({
+      localUid: status.local_uid,
+      cloudUser: payload.username ?? payload.user ?? username,
+      cloudUid: payload.uid,
+      cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : payload.uid,
+      cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
+      userId: payload.user_id ?? null,
+      scope: checkedScope,
+    });
+  }
   pendingCloudLogout = false;
   pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
@@ -1176,6 +1257,17 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
     cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
     scope: checkedScope,
   });
+  if (status?.signed_in) {
+    await persistCurrentCloudBinding({
+      localUid: status.local_uid,
+      cloudUser: payload.username ?? payload.user ?? cleanUser,
+      cloudUid: payload.uid,
+      cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : payload.uid,
+      cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
+      userId: payload.user_id ?? null,
+      scope: checkedScope,
+    });
+  }
   pendingCloudLogout = false;
   pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
@@ -1206,6 +1298,10 @@ async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = 
   // logout / unlock-share deletion so a detached kernel or failed status lookup can never clear
   // another account's browser session.
   let allowRemote = expectedUid !== null && await canRunRemote();
+  await clearCurrentCloudBinding(beforeStatus?.local_uid);
+  if (allowRemote && expectedUid !== null) {
+    clearCloudSessionBindingsMatchingCloudIdentity({ cloudUid: expectedUid }, window.localStorage);
+  }
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
   const lockRes = await pqcWipeVaultOnLogout({
@@ -1280,6 +1376,17 @@ async function attachPendingCloudFromGreeter() {
     cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
     scope: checkedScope,
   });
+  if (status?.signed_in) {
+    await persistCurrentCloudBinding({
+      localUid: status.local_uid,
+      cloudUser: String(pending.cloudUser || 'root'),
+      cloudUid: pending.cloudUid,
+      cloudGid: typeof pending.cloudGid === 'number' && Number.isInteger(pending.cloudGid) ? pending.cloudGid : pending.cloudUid,
+      cloudGroups: Array.isArray(pending.cloudGroups) ? pending.cloudGroups : [],
+      userId: typeof pending.userId === 'string' ? pending.userId : null,
+      scope: checkedScope,
+    });
+  }
   pendingCloudLogout = false;
   pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
@@ -1291,36 +1398,73 @@ async function attachPendingCloudFromGreeter() {
 // Legacy `localStorage['os-cloud-boot']` auto-attach modal removed in #128:
 // Cloud root boot is now genuinely managed via `/boot/loader/entries/*.conf` on the independent
 // `/boot` ESP (`os-esp-boot-v1`) and the interactive Stage 0 Boot Menu (`web/stage0-menu.js`).
+// Local-root reboots/reloads preserve an explicitly opted-in, per-(origin, volume_uuid, local_uid)
+// non-secret Cloud session binding (#156), strictly verified against live `/api/cloud-auth/status`
+// before attaching kernel credentials and restoring the split-key PQC vault (Codex H7).
+let syncBootedCloudInFlight = null;
 async function syncBootedCloudStatus() {
-  try {
-    const st = await cloudStatus();
-    if (!st?.signed_in) {
-      // Codex H7: NEVER restore a browser cookie's vault into a local-only / signed-out kernel!
-      return;
-    }
-    cloudSignedIn = true;
-    desktopBridge.mediaBroker.setCloudSignedIn(true);
-    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: st }));
+  if (syncBootedCloudInFlight) return syncBootedCloudInFlight;
+  const run = (async () => {
+    try {
+      const st = await cloudStatus();
+      if (!st?.signed_in) {
+        const volumeUuid = await currentPersistentVolumeUuid();
+        const port = kernelPort();
+        const restored = await restorePersistedCloudSession({
+          origin: location.origin,
+          volumeUuid,
+          currentCloudStatus: st,
+          storage: window.localStorage,
+          isStrictVolatile: () => isStrictVolatileMode(),
+          validateScope: validateExplicitCloudScope,
+          getVaultStatus: port ? () => port.request('vault_status', {}) : null,
+          getCloudStatus: cloudStatus,
+          fetchCloudAuthStatus: ({ origin }) => pqcCloudStatus({ origin }),
+          attachCloudKernel: cloudSignInKernel,
+          restoreVault: opts => restoreVaultOnReload({ ...opts, kernelPort: port }),
+        });
+        if (restored?.restored && restored.status?.signed_in) {
+          pendingCloudLogout = false;
+          pendingCloudLogoutUid = null;
+          cloudSignedIn = true;
+          desktopBridge.mediaBroker.setCloudSignedIn(true);
+          window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: restored.status }));
+          changed();
+        }
+        return;
+      }
+      cloudSignedIn = true;
+      desktopBridge.mediaBroker.setCloudSignedIn(true);
+      window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: st }));
 
-    // Codex H7: Gate reload vault restore strictly on an explicitly attached, matching kernel cloud identity.
-    const authSt = await pqcCloudStatus({ origin: location.origin }).catch(() => null);
-    const matchesAttachedKernel = Boolean(
-      authSt?.signed_in === true
-      && authSt.keyless !== true
-      && typeof authSt.user_id === 'string' && authSt.user_id.length > 0
-      && typeof authSt.uid === 'number' && authSt.uid === st.cloud_uid
-      && typeof authSt.cloud_user === 'string' && authSt.cloud_user === st.cloud_user,
-    );
-    if (matchesAttachedKernel) {
-      await restoreVaultOnReload({
-        origin: location.origin,
-        kernelPort: kernelPort(),
-        expectedUserId: authSt.user_id,
-        expectedCloudUser: st.cloud_user,
-        expectedUid: st.cloud_uid,
-      }).catch(() => {});
-    }
-  } catch { /* ignore */ }
+      // Codex H7: Gate reload vault restore strictly on an explicitly attached, matching kernel cloud identity.
+      const authSt = await pqcCloudStatus({ origin: location.origin }).catch(() => null);
+      const matchesAttachedKernel = Boolean(
+        authSt?.signed_in === true
+        && authSt.keyless !== true
+        && typeof authSt.user_id === 'string' && authSt.user_id.length > 0
+        && typeof authSt.uid === 'number' && authSt.uid === st.cloud_uid
+        && typeof authSt.cloud_user === 'string' && authSt.cloud_user === st.cloud_user,
+      );
+      if (matchesAttachedKernel) {
+        const vaultRes = await restoreVaultOnReload({
+          origin: location.origin,
+          kernelPort: kernelPort(),
+          expectedUserId: authSt.user_id,
+          expectedCloudUser: st.cloud_user,
+          expectedUid: st.cloud_uid,
+        }).catch(() => null);
+        if (vaultRes?.unlocked) {
+          window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: st }));
+          changed();
+        }
+      }
+    } catch { /* ignore */ }
+  })();
+  syncBootedCloudInFlight = run.finally(() => {
+    if (syncBootedCloudInFlight === run) syncBootedCloudInFlight = null;
+  });
+  return syncBootedCloudInFlight;
 }
 
 export function started() {
@@ -1494,6 +1638,15 @@ function installDesktopActionBridge() {
     void pqcLockVault({ origin: location.origin, kernelPort: port, clearServerShare: false }).catch(() => {});
   });
   port.on('vault-session-invalidated', info => {
+    if (info?.reason === 'logout' || info?.type === 'vault-logout' || info?.reason === 'session_replaced' || info?.type === 'vault-session-replaced') {
+      clearCloudSessionBindingsMatchingCloudIdentity(
+        {
+          cloudUid: typeof info?.uid === 'number' ? info.uid : null,
+          userId: info?.user_id ?? info?.userId ?? null,
+        },
+        window.localStorage,
+      );
+    }
     // Codex New High 1 + H1 + M4 + Additional High 3: Sibling tab locked, rotated, replaced, or
     // logged out the Cloud session -> close displayed secret dialogs, purge pending SA keys,
     // update page state, and detach local kernel credentials WITHOUT rebroadcasting `vault-logout`!
@@ -1526,6 +1679,15 @@ function installDesktopActionBridge() {
           || t === 'vault-session-rotated'
           || t === 'vault-session-replaced'
         ) {
+          if (t === 'vault-logout' || t === 'vault-session-replaced') {
+            clearCloudSessionBindingsMatchingCloudIdentity(
+              {
+                cloudUid: typeof event?.data?.uid === 'number' ? event.data.uid : null,
+                userId: event?.data?.user_id ?? event?.data?.userId ?? null,
+              },
+              window.localStorage,
+            );
+          }
           purgeAllPendingSaKeys();
           dismissOneTimeSecretDialogs();
         }
@@ -1680,7 +1842,11 @@ window.os = {
   vaultApproveDekRequest: args => kernelPort().request('vault_approve_dek_request', args),
   vaultRotateVolumeDek: args => kernelPort().request('vault_rotate_volume_dek', args),
   restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
-  setStrictVolatileMode: (enabled, opts = {}) => setStrictVolatileMode(enabled, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  setStrictVolatileMode: async (enabled, opts = {}) => {
+    const res = await setStrictVolatileMode(enabled, { origin: location.origin, kernelPort: kernelPort(), ...opts });
+    if (res?.strict_volatile) clearAllCloudSessionBindings(window.localStorage);
+    return res;
+  },
   isStrictVolatileMode,
   vaultStatus,
   vaultLock,

@@ -3729,6 +3729,7 @@ async function startOrRestartDesktop(restart) {
       await new Promise(r => setTimeout(r, 10));
     }
     const workspace = await guiExecutor.currentWorkspace();
+    await guiExecutor.syncMountSession?.(workspace).catch(() => {});
     const sid = workspace?.id || login?.current()?.session?.id;
     const activeUid = workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0;
     const activeGid = workspace?.identity?.gid ?? login?.current()?.session?.gid ?? null;
@@ -4031,11 +4032,12 @@ function redactAccountPortalResponse(portal, response) {
 function currentPortal(portal) {
   return Boolean(portal && guiPortals.get(portal.request) === portal && portalMatchesLive(portal));
 }
-function canceledPortalResponse(kind, sessionChanged = false) {
+function canceledPortalResponse(kind, sessionChanged = false, action = null) {
   if (kind === 'mounts') {
+    const isCapabilities = action?.action === 'capabilities';
     return {
       portal: 'mounts',
-      outcome: sessionChanged
+      outcome: sessionChanged && !isCapabilities
         ? { status: 'error', errno: 'ECANCELED', detail: 'Session changed. Choose the folder again.' }
         : { status: 'canceled', errno: 'ECANCELED' },
     };
@@ -4085,7 +4087,7 @@ function retirePortal(portal, notify, sessionChanged = false, customResponse = n
       op: 'portal_result',
       request_id: portal.request,
       surface_id: portal.surface,
-      response: response ?? canceledPortalResponse(portal.kind, sessionChanged),
+      response: response ?? canceledPortalResponse(portal.kind, sessionChanged, portal.action),
     }).catch(reportGui);
   }
 }
@@ -5094,6 +5096,7 @@ async function guiRequest(type, args) {
   }
   if (type === 'gui_mounts_focus' || type === 'gui_mounts_refresh') {
     const workspace = await guiExecutor.currentWorkspace();
+    await guiExecutor.syncMountSession?.(workspace).catch(() => {});
     const sid = workspace?.id || login?.current()?.session?.id;
     const uid = workspace?.identity?.uid ?? login?.current()?.session?.uid;
     if (!sid || typeof uid !== 'number') throw { errno: 'EACCES' };
@@ -5343,7 +5346,7 @@ async function guiRequest(type, args) {
             op: 'portal_result',
             request_id,
             surface_id,
-            response: canceledPortalResponse(portal.kind, sessionChanged),
+            response: canceledPortalResponse(portal.kind, sessionChanged, portal.action),
           };
         }
         return {
@@ -5680,6 +5683,7 @@ async function guiRequest(type, args) {
     if (!['compositor', 'gui-sample-doc', 'gui-sample-pixel', 'terminal', 'files', 'mounts', 'settings', 'sysmon', 'editor', 'preview', 'present-app'].includes(name)) throw { errno: 'EINVAL' };
     const compositor = name === 'compositor';
     const workspace = await guiExecutor.currentWorkspace();
+    await guiExecutor.syncMountSession?.(workspace).catch(() => {});
     // The host can designate a verified modal client for this login's compositor.
     // Its command line is fixed and the compositor also checks SO_PEERCRED.uid.
     const modal = args.securityRole;
@@ -7936,6 +7940,7 @@ async function dispatch(message, host, tab, internal = false) {
                 let nextGid = nextState?.gid ?? null;
                 if (!args?.skipSessionRebind) {
                   const nextWs = await executor.currentWorkspace({ skipLoginRefreshWait: true }).catch(() => null);
+                  if (nextWs) await executor.syncMountSession?.(nextWs).catch(() => {});
                   if (nextWs?.id) nextSid = nextWs.id;
                   if (typeof nextWs?.identity?.gid === 'number') nextGid = nextWs.identity.gid;
                 }

@@ -766,7 +766,8 @@ fn resolve_expected_audience(env: &Env, req: &Request) -> std::result::Result<St
     let origin = req
         .url()
         .ok()
-        .map(|u| u.origin().ascii_serialization());
+        .and_then(|u| crate::auth::effective_request_origin(req, &u).ok())
+        .map(|(o, _)| o);
     resolve_expected_audience_from_values(
         varlink_aud.as_deref(),
         sa_aud.as_deref(),

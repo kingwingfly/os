@@ -12,6 +12,8 @@ use arborium::advanced::{
 };
 use arborium::{Config, Error, GrammarStore, HtmlFormat};
 
+use crate::php_scanner;
+
 #[cfg(doc)]
 use crate::language::Group;
 
@@ -251,7 +253,7 @@ group!(
     "markdown" => arborium_markdown,
     "yaml" => arborium_yaml,
     "toml" => arborium_toml,
-    "php" => arborium_php,
+    "php" => php_scanner,
     "sql" => arborium_sql,
 );
 
@@ -544,5 +546,42 @@ mod tests {
         assert!(md.compiled.contains("sql"));
         assert!(md.store.get("php").is_none());
         assert!(md.store.get("vue").is_none());
+    }
+
+    #[test]
+    fn php_heredoc_and_nowdoc_highlight_safely_without_scanner_ub() {
+        let mut w = web();
+        let mut eager = eager_highlighter(&w);
+        let src = concat!(
+            "<?php\n",
+            "$a = <<<SQL\nSELECT 1 FROM users\nSQL;\n",
+            "$b = <<<sql\nSELECT 1 FROM users\nsql;\n",
+            "$c = <<<'html'\n<div class=\"ok\">hi</div>\nhtml;\n",
+            "$d = \"hello $user->name {$items[0]}\\n\";\n",
+            "echo $a ?>\n",
+        );
+        let html = w.highlight("php", src).unwrap();
+        assert_eq!(html, eager.highlight("php", src).unwrap());
+        assert!(
+            html.contains(r#"<span class="hl-string">&lt;&lt;&lt;SQL"#),
+            "expected uppercase PHP heredoc span: {html}"
+        );
+        assert!(
+            html.contains(r#"<span class="hl-variable">user</span>"#)
+                && html.contains(r#"<span class="hl-property">name</span>"#),
+            "expected interpolated PHP property access: {html}"
+        );
+        assert!(
+            html.contains(r#"<span class="hl-variable">items</span>"#)
+                && html.contains(r#"<span class="hl-number">0</span>"#),
+            "expected interpolated PHP subscript access: {html}"
+        );
+        assert!(
+            html.contains(r#"<span class="hl-keyword">echo</span>"#)
+                && html.contains(r#"<span class="hl-tag">?&gt;</span>"#),
+            "expected automatic semicolon before PHP close tag: {html}"
+        );
+        assert!(w.compiled.contains("sql"), "expected lowercase sql heredoc injection");
+        assert!(w.compiled.contains("html"), "expected lowercase html nowdoc injection");
     }
 }

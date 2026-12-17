@@ -526,6 +526,27 @@ impl LocalProcessTable {
     /// refresh after clearing that exact token (`#134` R7-H18) — e.g. after server reported it
     /// revoked due to account lock/delete/password-change.
     pub fn drop_revoked_remote_token(&mut self, token: &str) {
+        self.clear_remote_token_with_policy(token, None);
+    }
+
+    /// Clear a session remote token during voluntary Cloud sign-out / session replacement (`#155`):
+    /// drops `p.cred.remote` on every holder and revokes `cloud_access` on every narrowed or
+    /// refresh-pending holder, while preserving `p.cred.cloud_access = true` for unattenuated
+    /// processes in `preserve_cloud_access_pids` (such as `/usr/bin/settings`) so they can sign
+    /// back in without rebooting. Never escalates `false -> true`.
+    pub fn clear_remote_token_for_sign_out(
+        &mut self,
+        token: &str,
+        preserve_cloud_access_pids: &BTreeSet<u32>,
+    ) {
+        self.clear_remote_token_with_policy(token, Some(preserve_cloud_access_pids));
+    }
+
+    fn clear_remote_token_with_policy(
+        &mut self,
+        token: &str,
+        preserve_cloud_access_pids: Option<&BTreeSet<u32>>,
+    ) {
         let pending_pids: Vec<u32> = self
             .refresh_pending_pids
             .iter()
@@ -537,9 +558,15 @@ impl LocalProcessTable {
         for p in self.procs.values_mut() {
             if p.cred.remote.as_ref().is_some_and(|r| r.token == token) {
                 p.cred.remote = None;
-                p.cred.cloud_access = false;
-                if let Some(cap) = &mut p.cred.allowed_remote_scope {
-                    *cap = intersect_remote_scope(cap, &RemoteScope::default());
+                let preserve = preserve_cloud_access_pids
+                    .is_some_and(|allowed| allowed.contains(&p.pid))
+                    && p.cred.cloud_access
+                    && p.cred.allowed_remote_scope.is_none();
+                if !preserve {
+                    p.cred.cloud_access = false;
+                    if let Some(cap) = &mut p.cred.allowed_remote_scope {
+                        *cap = intersect_remote_scope(cap, &RemoteScope::default());
+                    }
                 }
             }
         }
@@ -4226,5 +4253,88 @@ mod tests {
             .unwrap();
         assert_eq!(revoked, vec!["tok-unpinned-ctrl".to_string()]);
         assert!(t.proc(pin_pid).unwrap().cred.remote.is_none());
+    }
+
+    #[test]
+    fn voluntary_sign_out_preserves_unattenuated_cloud_access_and_revokes_attenuated() {
+        // #155: Voluntary Cloud sign-out clears remote tokens without permanently flipping
+        // `cloud_access = false` on unattenuated processes (e.g. `/usr/bin/settings`), while
+        // still enforcing monotonic denial on `--no-cloud`, attenuated, and mid-refresh PIDs.
+        let mut t = table_with_init();
+
+        let mk_remote = |tok: &str| RemoteCredRef {
+            token: tok.into(),
+            uid: 1001,
+            gid: 1001,
+            groups: vec![1001],
+            instance_id: "inst-1".into(),
+            lineage: "lin-1".into(),
+            cloud_access: false,
+            scope: RemoteScope::default(),
+        };
+
+        let mut settings_cred = LocalCred::local_only(id(0), 0o022);
+        settings_cred.cloud_access = true;
+        settings_cred.remote = Some(mk_remote("tok-settings"));
+        let settings_pid = t
+            .spawn(SpawnSpec::new("/usr/bin/settings", settings_cred, "host-a"), 2)
+            .unwrap()
+            .pid;
+
+        let mut narrowed_cred = LocalCred::local_only(id(0), 0o022);
+        narrowed_cred.cloud_access = true;
+        narrowed_cred.allowed_remote_scope = Some(RemoteScope {
+            cloud_fs: true,
+            ..RemoteScope::default()
+        });
+        narrowed_cred.remote = Some(mk_remote("tok-settings"));
+        let narrowed_pid = t
+            .spawn(SpawnSpec::new("/usr/bin/narrowed", narrowed_cred, "host-a"), 3)
+            .unwrap()
+            .pid;
+
+        let mut nocloud_cred = LocalCred::local_only(id(0), 0o022);
+        nocloud_cred.cloud_access = false;
+        let nocloud_pid = t
+            .spawn(SpawnSpec::new("/usr/bin/offline", nocloud_cred, "host-a"), 4)
+            .unwrap()
+            .pid;
+
+        let mut refresh_cred = LocalCred::local_only(id(0), 0o022);
+        refresh_cred.cloud_access = true;
+        refresh_cred.remote = Some(mk_remote("tok-settings"));
+        let refresh_pid = t
+            .spawn(SpawnSpec::new("/usr/bin/refresh", refresh_cred, "host-a"), 5)
+            .unwrap()
+            .pid;
+        assert!(t.clear_remote_for_refresh(refresh_pid, "tok-settings"));
+
+        // Even if all PIDs are passed in the preserve set, only unattenuated `settings_pid` keeps
+        // `cloud_access = true`; narrowed, `--no-cloud`, and mid-refresh PIDs are never escalated.
+        let preserve = BTreeSet::from([settings_pid, narrowed_pid, nocloud_pid, refresh_pid]);
+        t.clear_remote_token_for_sign_out("tok-settings", &preserve);
+
+        let s = t.proc(settings_pid).unwrap();
+        assert!(s.cred.remote.is_none());
+        assert!(
+            s.cred.cloud_access,
+            "#155: unattenuated Settings PID must retain cloud_access after voluntary sign-out"
+        );
+
+        let n = t.proc(narrowed_pid).unwrap();
+        assert!(n.cred.remote.is_none());
+        assert!(
+            !n.cred.cloud_access,
+            "attenuated process must still lose cloud_access on sign-out"
+        );
+
+        let o = t.proc(nocloud_pid).unwrap();
+        assert!(!o.cred.cloud_access, "--no-cloud process must stay false");
+
+        let r = t.proc(refresh_pid).unwrap();
+        assert!(
+            !r.cred.cloud_access,
+            "refresh-pending process must still lose cloud_access (R7-H18)"
+        );
     }
 }
