@@ -22,6 +22,10 @@ pub mod input;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pixel;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod portal;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod preview_host;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod runtime;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,5 +51,12 @@ pub use host::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use pixel::{PixelPresentError, rasterize_software2d_frame};
+#[cfg(not(target_arch = "wasm32"))]
+pub use portal::{
+    LinuxPortalBackend, PickedHostFile, PortalBackend, read_host_picked_file,
+    sanitize_export_filename, write_exported_file_atomic,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use preview_host::{NativePreviewEngine, PreviewExecution, RenderedPdfFrame};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::run_native_gui;

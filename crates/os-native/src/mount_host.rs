@@ -1,6 +1,7 @@
 //! Kernel-side `/run/mount/host.sock` server so `/usr/bin/mountd` runs 100% offline on `os-native`.
 
 use crate::export_host::NativeExportBridge;
+use crate::host_dir_fs::mount_native_host_directory;
 use crate::kernel_rpc::RightsFd;
 use abi::Errno;
 use abi::mount_ctl::MAX_FRAME_BYTES;
@@ -14,16 +15,32 @@ use os_kernel::proc_table::LocalProcessTable;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
-use vfs::StartAnchor;
-use vfs::Vfs;
+use vfs::hostfs::HostGrant;
 use vfs::unix_sock::{InFlightFd, SockId, SockType, SocketInodeKey, UnixSocketTable};
+use vfs::{FsType, MountBacking, MountFlags, StartAnchor, Vfs};
 
 const KERNEL_HOST_PID: u32 = 1;
+const MAX_REGISTERED_HOST_FOLDERS: usize = 64;
+
+/// A host Linux directory explicitly consented by the user via the native Mounts portal
+/// (`MountConsentAction::PickHostFolder`), mountable as `fstype = "hostfs"` via `/usr/bin/mountd`.
+#[derive(Clone, Debug)]
+pub struct RegisteredHostFolder {
+    pub id: String,
+    pub host_path: PathBuf,
+    pub label: String,
+    pub writable: bool,
+    pub execute: bool,
+    pub owner_uid: u32,
+}
 
 pub struct MountHostServer {
     listener_id: Option<SockId>,
     clients: HashMap<SockId, Client>,
+    host_folders: HashMap<String, RegisteredHostFolder>,
+    next_host_generation: u64,
 }
 
 struct Client {
@@ -125,7 +142,82 @@ impl MountHostServer {
         Self {
             listener_id: None,
             clients: HashMap::new(),
+            host_folders: HashMap::new(),
+            next_host_generation: 1,
         }
+    }
+
+    /// Register a canonicalized host Linux directory as a consented `hostfs` mount source owned by
+    /// `owner_uid`. Returns `(source_id, label, writable)`.
+    pub fn register_host_folder(
+        &mut self,
+        host_path: PathBuf,
+        writable: bool,
+        execute: bool,
+        owner_uid: u32,
+    ) -> Result<(String, String, bool), Errno> {
+        if self.host_folders.len() >= MAX_REGISTERED_HOST_FOLDERS {
+            return Err(Errno::ENOSPC);
+        }
+        let canon = std::fs::canonicalize(&host_path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Errno::ENOENT,
+            std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+            _ => Errno::EINVAL,
+        })?;
+        let meta = std::fs::symlink_metadata(&canon).map_err(|_| Errno::ENOENT)?;
+        if !meta.file_type().is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        let label = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("host")
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let id = format!("src:host:{}", crate::dev_backend::new_uuid_v4());
+        self.host_folders.insert(
+            id.clone(),
+            RegisteredHostFolder {
+                id: id.clone(),
+                host_path: canon,
+                label: label.clone(),
+                writable,
+                execute,
+                owner_uid,
+            },
+        );
+        Ok((id, label, writable))
+    }
+
+    /// Verify and renew a previously registered host folder source owned by `owner_uid` (or root).
+    pub fn renew_host_folder(
+        &mut self,
+        source_id: &str,
+        writable: bool,
+        owner_uid: u32,
+    ) -> Result<(), Errno> {
+        let rec = self.host_folders.get_mut(source_id).ok_or(Errno::ENOENT)?;
+        if owner_uid != 0 && rec.owner_uid != owner_uid {
+            return Err(Errno::EACCES);
+        }
+        let meta = std::fs::symlink_metadata(&rec.host_path).map_err(|_| Errno::ENOENT)?;
+        if !meta.file_type().is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        rec.writable = writable;
+        Ok(())
+    }
+
+    /// Forget a previously registered host folder source owned by `owner_uid` (or root).
+    pub fn forget_host_folder(&mut self, source_id: &str, owner_uid: u32) -> Result<(), Errno> {
+        let rec = self.host_folders.get(source_id).ok_or(Errno::ENOENT)?;
+        if owner_uid != 0 && rec.owner_uid != owner_uid {
+            return Err(Errno::EACCES);
+        }
+        self.host_folders.remove(source_id);
+        Ok(())
     }
 
     /// Ensure `/run/mount/host.sock` (`0600`, uid 0) is bound and listening on the live `/run` mount.
@@ -264,8 +356,17 @@ impl MountHostServer {
                             Ok(Some((peer, req)))
                                 if authorized_daemon(&procs.borrow(), vfs, client.daemon) =>
                             {
-                                handle_backend_op(vfs, procs, peer, req, root_volume_uuid, exports)
-                                    .await
+                                handle_backend_op(
+                                    vfs,
+                                    procs,
+                                    peer,
+                                    req,
+                                    root_volume_uuid,
+                                    exports,
+                                    &mut self.host_folders,
+                                    &mut self.next_host_generation,
+                                )
+                                .await
                             }
                             Err(e) => Err(e),
                             _ => Err(Errno::EACCES),
@@ -296,6 +397,7 @@ impl MountHostServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_backend_op(
     vfs: &Vfs,
     procs: &Rc<RefCell<LocalProcessTable>>,
@@ -303,6 +405,8 @@ async fn handle_backend_op(
     req: MountBackendRequest,
     root_volume_uuid: Option<&str>,
     exports: &NativeExportBridge,
+    host_folders: &mut HashMap<String, RegisteredHostFolder>,
+    next_host_generation: &mut u64,
 ) -> Result<Value, Errno> {
     let target_pid = req.target_pid.unwrap_or(peer.pid);
     live_peer(&procs.borrow(), vfs, peer)?;
@@ -331,6 +435,21 @@ async fn handle_backend_op(
                     owner_uid: None,
                 });
             }
+            for rec in host_folders.values() {
+                if peer.uid == 0 || rec.owner_uid == peer.uid {
+                    list.push(SourceInfo {
+                        id: rec.id.clone(),
+                        kind: SourceKind::Hostfs,
+                        label: rec.label.clone(),
+                        location: format!("hostfs:{}", rec.label),
+                        state: SourceState::Granted,
+                        writable: rec.writable,
+                        execute: rec.execute,
+                        saved: false,
+                        owner_uid: Some(rec.owner_uid),
+                    });
+                }
+            }
             serde_json::to_value(list).map_err(|_| Errno::EIO)
         }
         MountBackendOp::Filesystems {} => {
@@ -356,8 +475,110 @@ async fn handle_backend_op(
             fstype,
             flags,
             options,
-            ..
+            owner_uid,
         } => {
+            if fstype == "hostfs" {
+                let rec = host_folders.get(&source).ok_or(Errno::EACCES)?.clone();
+                if peer.uid != 0 && rec.owner_uid != peer.uid {
+                    return Err(Errno::EACCES);
+                }
+                // Auto-create conventional `/mnt/local/<name>` mountpoint directories if missing.
+                if let Some(leaf) = target.strip_prefix("/mnt/local/")
+                    && !leaf.contains('/')
+                    && abi::fs::check_component(leaf).is_ok()
+                {
+                    let _ = vfs
+                        .mkdirat(KERNEL_HOST_PID, StartAnchor::Root, "/mnt", 0o755)
+                        .await;
+                    let _ = vfs
+                        .mkdirat(KERNEL_HOST_PID, StartAnchor::Root, "/mnt/local", 0o755)
+                        .await;
+                    let dir_mode = if owner_uid.is_some() { 0o700 } else { 0o755 };
+                    if vfs
+                        .mkdirat(KERNEL_HOST_PID, StartAnchor::Root, &target, dir_mode)
+                        .await
+                        .is_ok()
+                        && let Some(uid) = owner_uid
+                    {
+                        let _ = vfs
+                            .setattrat(
+                                KERNEL_HOST_PID,
+                                StartAnchor::Root,
+                                &target,
+                                &vfs::SetAttr {
+                                    mode: Some(0o700),
+                                    uid: Some(uid),
+                                    gid: Some(cred.identity.group),
+                                    ..vfs::SetAttr::default()
+                                },
+                                false,
+                            )
+                            .await;
+                    }
+                }
+                let st = vfs
+                    .statat(target_pid, StartAnchor::Root, &target, false)
+                    .await?;
+                if (st.mode & abi::S_IFMT) != abi::S_IFDIR {
+                    return Err(Errno::ENOTDIR);
+                }
+                let generation = *next_host_generation;
+                *next_host_generation = next_host_generation.saturating_add(1).max(1);
+                let grant = HostGrant {
+                    owner: cred.identity.clone(),
+                    read_only: !rec.writable,
+                    execute: rec.execute,
+                };
+                let clock = Box::new(|| (crate::kernel_actor::now_secs(), 0));
+                let fs =
+                    mount_native_host_directory(&rec.host_path, grant, generation, clock).await?;
+                let backing = Rc::new(
+                    MountBacking::new(fs, FsType::HostFs)
+                        .with_ceilings(!rec.writable, !rec.execute),
+                );
+                let mut mflags = MountFlags::from_accepted(flags);
+                mflags.nosuid = true;
+                mflags.nodev = true;
+                if !rec.writable {
+                    mflags.rdonly = true;
+                }
+                if !rec.execute {
+                    mflags.noexec = true;
+                }
+                let locked = if owner_uid.is_some() {
+                    mount_flags::MS_NOSUID | mount_flags::MS_NODEV
+                } else {
+                    0
+                };
+                let ns = vfs.process_namespace(target_pid)?;
+                let mount_cred = if owner_uid.is_none() || peer.uid == 0 {
+                    vfs::Cred::root()
+                } else {
+                    cred.clone()
+                };
+                let effective_owner = if options
+                    .as_deref()
+                    .is_some_and(|o| o.split(',').any(|tok| tok.trim() == "allow_other"))
+                    && peer.uid == 0
+                {
+                    None
+                } else {
+                    owner_uid
+                };
+                vfs.mount_on_namespace(
+                    &ns,
+                    &mount_cred,
+                    backing,
+                    None,
+                    &format!("hostfs:{}", rec.label),
+                    &target,
+                    mflags,
+                    locked,
+                    effective_owner,
+                )
+                .await?;
+                return Ok(Value::Null);
+            }
             vfs.mount(
                 target_pid,
                 &source,
@@ -402,7 +623,15 @@ async fn handle_backend_op(
             .await?;
             Ok(Value::Null)
         }
-        MountBackendOp::Activate { .. } | MountBackendOp::Forget { .. } => Err(Errno::EOPNOTSUPP),
+        MountBackendOp::Forget { source_id } => {
+            let rec = host_folders.get(&source_id).ok_or(Errno::ENOENT)?;
+            if peer.uid != 0 && rec.owner_uid != peer.uid {
+                return Err(Errno::EACCES);
+            }
+            host_folders.remove(&source_id);
+            Ok(Value::Null)
+        }
+        MountBackendOp::Activate { .. } => Err(Errno::EOPNOTSUPP),
     }
 }
 
@@ -599,7 +828,17 @@ mod tests {
             op: MountBackendOp::Peer {},
         };
         assert_eq!(
-            handle_backend_op(&f.vfs, &f.procs, f.caller, req, None, &f.exports).await,
+            handle_backend_op(
+                &f.vfs,
+                &f.procs,
+                f.caller,
+                req,
+                None,
+                &f.exports,
+                &mut f.server.host_folders,
+                &mut f.server.next_host_generation,
+            )
+            .await,
             Err(Errno::EACCES)
         );
     }
@@ -608,7 +847,7 @@ mod tests {
     async fn mount_exports_returns_published_records_only_to_owner_and_root() {
         use crate::export_host::NativeExportGrant;
         use abi::export_ctl::{ExportDirCall, ExportRule, TransportKind};
-        let f = Fixture::new().await;
+        let mut f = Fixture::new().await;
         let id = crate::dev_backend::new_uuid_v4();
         let fd = f
             .vfs
@@ -653,9 +892,18 @@ mod tests {
                 target_pid: None,
                 op: MountBackendOp::Exports {},
             };
-            let value = handle_backend_op(&f.vfs, &f.procs, peer, req, None, &f.exports)
-                .await
-                .unwrap();
+            let value = handle_backend_op(
+                &f.vfs,
+                &f.procs,
+                peer,
+                req,
+                None,
+                &f.exports,
+                &mut f.server.host_folders,
+                &mut f.server.next_host_generation,
+            )
+            .await
+            .unwrap();
             let rows: Vec<ExportSummary> = serde_json::from_value(value).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, id);
@@ -668,9 +916,184 @@ mod tests {
             target_pid: None,
             op: MountBackendOp::Exports {},
         };
-        let hidden = handle_backend_op(&f.vfs, &f.procs, f.other, req, None, &f.exports)
+        let hidden = handle_backend_op(
+            &f.vfs,
+            &f.procs,
+            f.other,
+            req,
+            None,
+            &f.exports,
+            &mut f.server.host_folders,
+            &mut f.server.next_host_generation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hidden, serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn registered_host_folder_attaches_reads_and_enforces_owner_isolation() {
+        let mut f = Fixture::new().await;
+        let dir = std::env::temp_dir().join(format!(
+            "os-native-mount-host-test-{}-{}",
+            std::process::id(),
+            crate::dev_backend::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("greeting.txt"), b"hello-hostfs").unwrap();
+
+        let (source_id, label, writable) = f
+            .server
+            .register_host_folder(dir.clone(), true, false, f.caller.uid)
+            .unwrap();
+        assert!(source_id.starts_with("src:host:"));
+        assert!(!label.is_empty());
+        assert!(writable);
+
+        // Visible to owner, hidden from other non-root UID.
+        let src_req = MountBackendRequest {
+            target_pid: None,
+            op: MountBackendOp::Sources {},
+        };
+        let owner_sources: Vec<SourceInfo> = serde_json::from_value(
+            handle_backend_op(
+                &f.vfs,
+                &f.procs,
+                f.caller,
+                src_req.clone(),
+                None,
+                &f.exports,
+                &mut f.server.host_folders,
+                &mut f.server.next_host_generation,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(owner_sources.iter().any(|s| s.id == source_id && s.kind == SourceKind::Hostfs));
+
+        let other_sources: Vec<SourceInfo> = serde_json::from_value(
+            handle_backend_op(
+                &f.vfs,
+                &f.procs,
+                f.other,
+                src_req,
+                None,
+                &f.exports,
+                &mut f.server.host_folders,
+                &mut f.server.next_host_generation,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(other_sources.is_empty());
+
+        // Cross-UID attach must fail closed with EACCES.
+        let attach_req = MountBackendRequest {
+            target_pid: None,
+            op: MountBackendOp::Attach {
+                source: source_id.clone(),
+                target: "/mnt/local/myhost".into(),
+                fstype: "hostfs".into(),
+                flags: mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                options: None,
+                owner_uid: Some(f.other.uid),
+            },
+        };
+        assert_eq!(
+            handle_backend_op(
+                &f.vfs,
+                &f.procs,
+                f.other,
+                attach_req,
+                None,
+                &f.exports,
+                &mut f.server.host_folders,
+                &mut f.server.next_host_generation,
+            )
+            .await,
+            Err(Errno::EACCES)
+        );
+
+        // Owner attach succeeds and exposes Linux host directory contents inside VFS.
+        let owner_attach = MountBackendRequest {
+            target_pid: None,
+            op: MountBackendOp::Attach {
+                source: source_id.clone(),
+                target: "/mnt/local/myhost".into(),
+                fstype: "hostfs".into(),
+                flags: mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                options: None,
+                owner_uid: Some(f.caller.uid),
+            },
+        };
+        handle_backend_op(
+            &f.vfs,
+            &f.procs,
+            f.caller,
+            owner_attach,
+            None,
+            &f.exports,
+            &mut f.server.host_folders,
+            &mut f.server.next_host_generation,
+        )
+        .await
+        .unwrap();
+
+        let fd = f
+            .vfs
+            .openat(
+                f.caller.pid,
+                StartAnchor::Root,
+                "/mnt/local/myhost/greeting.txt",
+                abi::O_RDONLY,
+                0,
+            )
             .await
             .unwrap();
-        assert_eq!(hidden, serde_json::json!([]));
+        let file = f.vfs.get_file(f.caller.pid, fd).unwrap();
+        let mut buf = [0u8; 32];
+        let n = file.read_at(&mut buf, 0).await.unwrap();
+        assert_eq!(&buf[..n], b"hello-hostfs");
+        f.vfs.close(f.caller.pid, fd).await.unwrap();
+
+        // Forget rejects other UID and succeeds for owner.
+        assert_eq!(
+            handle_backend_op(
+                &f.vfs,
+                &f.procs,
+                f.other,
+                MountBackendRequest {
+                    target_pid: None,
+                    op: MountBackendOp::Forget {
+                        source_id: source_id.clone(),
+                    },
+                },
+                None,
+                &f.exports,
+                &mut f.server.host_folders,
+                &mut f.server.next_host_generation,
+            )
+            .await,
+            Err(Errno::EACCES)
+        );
+        handle_backend_op(
+            &f.vfs,
+            &f.procs,
+            f.caller,
+            MountBackendRequest {
+                target_pid: None,
+                op: MountBackendOp::Forget { source_id },
+            },
+            None,
+            &f.exports,
+            &mut f.server.host_folders,
+            &mut f.server.next_host_generation,
+        )
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

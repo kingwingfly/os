@@ -18,6 +18,7 @@ pub mod gpt_disk;
 pub mod gui_host;
 pub mod homed_ctl;
 pub mod homed_seam;
+pub mod host_dir_fs;
 pub mod http_client;
 pub mod kernel_actor;
 pub mod kernel_rpc;

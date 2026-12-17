@@ -20,7 +20,11 @@ npm run build      # compile WASI/WASM binaries, dash, client-kernel, and web as
 npm run dev        # run local Worker + assets at http://127.0.0.1:8787
 ```
 
-Use `npm run build:web` for fast frontend-only rebuilds after a full build, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline v4 release bundle, and `npm run deploy` to deploy to Cloudflare Workers.
+Use `npm run build:web` for fast frontend-only rebuilds after a full build, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline v4 release bundle, and `npm run deploy` to deploy to Cloudflare Workers. To run the native Linux desktop directly over Wayland/X11 (`--mode desktop` or `--mode rootless`):
+
+```bash
+cargo run -p os-native-gui -- --bundle /path/to/release-bundle --state /path/to/state --mode desktop
+```
 
 ## Documentation
 
@@ -38,10 +42,10 @@ Use `npm run build:web` for fast frontend-only rebuilds after a full build, `car
 
 ## Workspace Layout
 
-The Rust workspace has **38** crates (including `xtask`), plus a separate `crates/coreutils` workspace; browser host code and sandboxed app bundles live in `web/`.
+The Rust workspace has **39** crates (including `xtask`), plus a separate `crates/coreutils` workspace; browser host code and sandboxed app bundles live in `web/`.
 
 - **Protocol, Crypto, & Core**: `abi`, `core`, `posix`, `sha256`, `pqc-{common,verify,auth,tunnel}`, `image`, `luks2`, `gui-proto`, `net-policy`, `oci`, `cloud-iam`, `varlink`, `conformance`.
-- **Kernel & Storage**: `kernel`, `vfs`, `cowtree`, `cowfs`, `client-kernel`, `os-native`, `os-tpm2` (native-only).
+- **Kernel & Storage**: `kernel`, `vfs`, `cowtree`, `cowfs`, `client-kernel`, `os-native`, `os-native-gui` (native-only), `os-tpm2` (native-only).
 - **Userspace & UI**: `coreutils`, `utilities`, `services`, `userland`, `preview`, `frontend`, `web/`.
 - **Cloud, Cluster, & Host Tools**: `worker`, `cluster-state`, `task-sdk`, `os-nbd`, `os-csi`, `containerd-shim-os`, `os-cni`, `local-helper`, `jobs`, `xtask`.
 
@@ -59,4 +63,4 @@ node scripts/conformance/check-browser.mjs     # WASM dependency isolation & <= 
 
 1. **`pacman` & `pacstrap`** — Signed package repositories, Arch-style package DB under `/var/lib/pacman`, and sysroot/multi-kernel bootstrapping.
 2. **Dynamic Multi-Kernel Stage 0 Dispatch** — Instantiate alternative dual-signed `os.wasm.uki` / `os.wasm.kernel` WASM binaries selected from BLS entries.
-3. **Cluster Evolution (Phases 9.2–9.4) & Native Windowing** — Multi-node scheduling, QUIC/WebTransport overlay, service discovery, multi-region replication, and native `Boundary::Gui` window backend on `os-native`.
+3. **Cluster Evolution (Phases 9.2–9.4)** — Multi-node scheduling, QUIC/WebTransport overlay, service discovery, and multi-region replication.

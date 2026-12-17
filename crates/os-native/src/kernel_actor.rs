@@ -8297,6 +8297,68 @@ impl KernelActor {
                 let res = self.handle_gui_local_switch_auth(&username, &password).await;
                 let _ = reply.send(res);
             }
+            KernelCmd::GuiUnpinAsset { pin_id, reply } => {
+                self.gui_state.unpin_by_id(pin_id);
+                let _ = reply.send(());
+            }
+            KernelCmd::GuiStagePickedFile {
+                request_id,
+                index,
+                total,
+                data,
+                reply,
+            } => {
+                let res = self
+                    .handle_gui_stage_picked_file(request_id, index, total, &data)
+                    .await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiCleanupPickedFiles { request_id, reply } => {
+                let res = self.handle_gui_cleanup_picked_files(request_id).await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiRegisterHostFolder {
+                host_path,
+                writable,
+                execute,
+                owner_uid,
+                reply,
+            } => {
+                let res = self
+                    .mount_host
+                    .register_host_folder(host_path, writable, execute, owner_uid);
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiRenewHostFolder {
+                source_id,
+                writable,
+                owner_uid,
+                reply,
+            } => {
+                let res = self
+                    .mount_host
+                    .renew_host_folder(&source_id, writable, owner_uid);
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiLocalIdentity { active_uid, reply } => {
+                let res = self.handle_gui_local_identity(active_uid).await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiReadUserSettings { uid, reply } => {
+                let res = self.handle_gui_read_user_settings(uid).await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiWriteUserSettings {
+                uid,
+                theme,
+                dock_autohide,
+                reply,
+            } => {
+                let res = self
+                    .handle_gui_write_user_settings(uid, &theme, dock_autohide)
+                    .await;
+                let _ = reply.send(res);
+            }
             KernelCmd::TunPoll {
                 pid,
                 kfd,
@@ -9762,6 +9824,252 @@ impl KernelActor {
             has_password: active.has_password,
             accounts,
         })
+    }
+
+    async fn handle_gui_local_identity(
+        &self,
+        active_uid: u32,
+    ) -> Result<os_gui_proto::LocalIdentitySummary, Errno> {
+        let status = self.handle_gui_local_greeter_status(active_uid).await?;
+        let can_sudo = if status.uid == 0 {
+            true
+        } else if let Some(h) = self.homed.registry.get_by_uid(status.uid) {
+            h.record().member_of.iter().any(|g| g == "wheel" || g == "sudo")
+        } else {
+            match crate::accounts::read_vfs_file_as_root(&self.vfs, "/etc/group").await {
+                Ok(raw) => std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| os_kernel::accounts::parse_group(s).ok())
+                    .is_some_and(|groups| {
+                        groups.iter().any(|g| {
+                            (g.name == "wheel" || g.name == "sudo" || g.gid == 10)
+                                && g.members.iter().any(|m| m == &status.username)
+                        })
+                    }),
+                Err(_) => false,
+            }
+        };
+        Ok(os_gui_proto::LocalIdentitySummary {
+            username: status.username,
+            uid: status.uid,
+            gid: status.gid,
+            home: status.home,
+            root_volume_uuid: self.root_volume_uuid.borrow().clone(),
+            forked_from: None,
+            ephemeral_if_unmodified: false,
+            can_sudo,
+            root_fstype: "cowfs".to_string(),
+        })
+    }
+
+    async fn handle_gui_stage_picked_file(
+        &self,
+        request_id: u64,
+        index: u32,
+        total: u32,
+        data: &[u8],
+    ) -> Result<(), Errno> {
+        if data.len() as u64 > os_gui_proto::MAX_EXPORT_FD {
+            return Err(Errno::EFBIG);
+        }
+        let _ = self
+            .vfs
+            .mkdirat(1, StartAnchor::Root, "/run/gui", 0o755)
+            .await;
+        let path = if total > 1 {
+            format!("/run/gui/pick-{request_id}-{index}")
+        } else {
+            format!("/run/gui/pick-{request_id}")
+        };
+        let _ = self
+            .vfs
+            .unlinkat(1, StartAnchor::Root, &path, false)
+            .await;
+        let fd = self
+            .vfs
+            .openat(
+                1,
+                StartAnchor::Root,
+                &path,
+                abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                0o600,
+            )
+            .await?;
+        let file = self.vfs.get_file(1, fd)?;
+        let write_res = async {
+            let mut off = 0usize;
+            while off < data.len() {
+                let end = (off + 262_144).min(data.len());
+                file.write_at(&data[off..end], off as u64).await?;
+                off = end;
+            }
+            Ok::<(), Errno>(())
+        }
+        .await;
+        let _ = self.vfs.close(1, fd).await;
+        if let Err(err) = write_res {
+            let _ = self
+                .vfs
+                .unlinkat(1, StartAnchor::Root, &path, false)
+                .await;
+            return Err(err);
+        }
+        let _ = self
+            .vfs
+            .setattrat(
+                1,
+                StartAnchor::Root,
+                &path,
+                &vfs::SetAttr {
+                    mode: Some(0o600),
+                    uid: Some(0),
+                    gid: Some(0),
+                    ..vfs::SetAttr::default()
+                },
+                false,
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn handle_gui_cleanup_picked_files(&self, request_id: u64) -> Result<(), Errno> {
+        let single = format!("pick-{request_id}");
+        let prefix = format!("pick-{request_id}-");
+        let Ok(entries) = self.vfs.readdir(1, StartAnchor::Root, "/run/gui").await else {
+            return Ok(());
+        };
+        for entry in entries {
+            if entry.name == single || entry.name.starts_with(&prefix) {
+                let full = format!("/run/gui/{}", entry.name);
+                let _ = self.vfs.unlinkat(1, StartAnchor::Root, &full, false).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_gui_read_user_settings(&self, uid: u32) -> Result<Option<String>, Errno> {
+        let status = self.handle_gui_local_greeter_status(uid).await?;
+        let base = status.home.trim_end_matches('/');
+        if !base.starts_with('/') || base.contains("..") || base.contains('\0') {
+            return Err(Errno::EINVAL);
+        }
+        let path = format!("{base}/.config/os/settings.json");
+        let fd = match self
+            .vfs
+            .openat(1, StartAnchor::Root, &path, abi::O_RDONLY, 0)
+            .await
+        {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT | Errno::ENOTDIR) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let file = self.vfs.get_file(1, fd)?;
+        let mut buf = vec![0u8; 4096];
+        let n = file.read_at(&mut buf, 0).await;
+        let _ = self.vfs.close(1, fd).await;
+        let n = n?;
+        buf.truncate(n);
+        Ok(String::from_utf8(buf).ok())
+    }
+
+    async fn handle_gui_write_user_settings(
+        &self,
+        uid: u32,
+        theme: &str,
+        dock_autohide: bool,
+    ) -> Result<(), Errno> {
+        if !matches!(theme, "light" | "dark") {
+            return Err(Errno::EINVAL);
+        }
+        let status = self.handle_gui_local_greeter_status(uid).await?;
+        let base = status.home.trim_end_matches('/');
+        if !base.starts_with('/') || base.contains("..") || base.contains('\0') {
+            return Err(Errno::EINVAL);
+        }
+        let config_dir = format!("{base}/.config");
+        let os_dir = format!("{config_dir}/os");
+        let final_path = format!("{os_dir}/settings.json");
+        let tmp_path = format!(
+            "{os_dir}/.settings.json.tmp.{}",
+            crate::dev_backend::new_uuid_v4()
+        );
+        for dir in [&config_dir, &os_dir] {
+            match self.vfs.mkdirat(1, StartAnchor::Root, dir, 0o700).await {
+                Ok(_) => {
+                    let _ = self
+                        .vfs
+                        .setattrat(
+                            1,
+                            StartAnchor::Root,
+                            dir,
+                            &vfs::SetAttr {
+                                mode: Some(0o700),
+                                uid: Some(status.uid),
+                                gid: Some(status.gid),
+                                ..vfs::SetAttr::default()
+                            },
+                            false,
+                        )
+                        .await;
+                }
+                Err(Errno::EEXIST) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let payload = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "theme": theme,
+                "dock_autohide": dock_autohide,
+            }))
+            .map_err(|_| Errno::EINVAL)?
+        );
+        let fd = self
+            .vfs
+            .openat(
+                1,
+                StartAnchor::Root,
+                &tmp_path,
+                abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+                0o600,
+            )
+            .await?;
+        let file = self.vfs.get_file(1, fd)?;
+        let write_res = file.write_at(payload.as_bytes(), 0).await;
+        let _ = self.vfs.close(1, fd).await;
+        if let Err(err) = write_res {
+            let _ = self
+                .vfs
+                .unlinkat(1, StartAnchor::Root, &tmp_path, false)
+                .await;
+            return Err(err);
+        }
+        let _ = self
+            .vfs
+            .setattrat(
+                1,
+                StartAnchor::Root,
+                &tmp_path,
+                &vfs::SetAttr {
+                    mode: Some(0o600),
+                    uid: Some(status.uid),
+                    gid: Some(status.gid),
+                    ..vfs::SetAttr::default()
+                },
+                false,
+            )
+            .await;
+        self.vfs
+            .renameat(
+                1,
+                StartAnchor::Root,
+                &tmp_path,
+                StartAnchor::Root,
+                &final_path,
+                vfs::RenameFlags::default(),
+            )
+            .await
     }
 
     async fn handle_gui_local_unlock_verify(

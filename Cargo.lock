@@ -4578,6 +4578,7 @@ dependencies = [
  "os-abi",
  "os-gui-proto",
  "os-native",
+ "os-preview",
  "serde",
  "serde_json",
  "softbuffer",

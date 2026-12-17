@@ -12,21 +12,30 @@ use crate::document::{
     DocumentControlEvent, DocumentIpcPayload, PreparedDocumentBundle, base64_encode,
     build_dispatch_asset_chunk_js, build_dispatch_asset_eof_js, build_dispatch_asset_range_js,
     build_dispatch_asset_ready_js, build_dispatch_control_ack_js, build_dispatch_message_js,
-    build_dispatch_theme_js, builtin_app_launch_argv, parse_document_ipc,
+    build_dispatch_pdf_frame_js, build_dispatch_theme_js, builtin_app_launch_argv,
+    parse_document_ipc,
 };
 use crate::input::{is_lock_shortcut, key_event_to_input, pointer_down};
 use crate::pixel::PixelPresentError;
+use crate::portal::{LinuxPortalBackend, PortalBackend, sanitize_export_filename};
+use crate::preview_host::NativePreviewEngine;
 use os_abi::Errno;
 use os_gui_proto::{
-    A11y, AssetStreamMode, DisplayCmd, DisplayEvent, DragLease, DragMode, InputEvent, KeyInput,
-    PixelBackend, Rect, ShellStateView, SurfaceId, SurfaceRole, WindowChromeSpec, WindowState,
+    A11y, AccountPortalAction, AccountPortalOutcome, AssetStreamMode, CloudAccountSummary,
+    DesktopPortalAction, DesktopPortalOutcome, DisplayCmd, DisplayEvent, DragLease, DragMode,
+    InputEvent, KeyInput, LocalIdentitySummary, MAX_ARCHIVE_BYTES, MAX_CLOUD_API_REQ_BODY_BYTES,
+    MAX_EXPORT_FD, MAX_PDF_BYTES, MediaControlOp, MediaEventPayload, MountConsentAction,
+    MountConsentOutcome, PixelBackend, PortalRequest, PortalResponse, PreviewJobKind,
+    PreviewJobOutput, Rect, SessionEventOp, ShellAction, ShellStateView, SurfaceId, SurfaceRole,
+    WindowChromeSpec, WindowState, valid_cloud_api_method, valid_cloud_api_path,
 };
 use os_native::{
-    NativeGreeterStatus, NativeGuiEvent, NativeLocalAccountSummary, NativeOsHost, NativePixelCmd,
-    NativeSystemLifecycleEvent,
+    MAX_GUI_PIN_READ_CHUNK, NativeGreeterStatus, NativeGuiEvent, NativeLocalAccountSummary,
+    NativeOsHost, NativePixelCmd, NativeSystemLifecycleEvent,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -359,6 +368,85 @@ pub trait KernelGuiBridge {
     fn wait_post_soft_reboot_ready(&mut self, _timeout: Duration) -> Result<(), String> {
         Ok(())
     }
+
+    /// Release a single kernel-pinned GUI asset FD (`PIN_FD`) after export or preview consumption.
+    fn unpin_asset(&mut self, _pin_id: u64) {}
+
+    /// Stage a picked host file at `/run/gui/pick-<request_id>[-<index>]` (`0600`, uid 0) for
+    /// compositor `ARM_PICK` + `SCM_RIGHTS` delivery.
+    fn stage_picked_file(
+        &mut self,
+        _request_id: u64,
+        _index: u32,
+        _total: u32,
+        _data: Vec<u8>,
+    ) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// Clean up any leftover staged picker files for `request_id`.
+    fn cleanup_picked_files(&mut self, _request_id: u64) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// Register a consented host Linux directory as a `hostfs` mount source on `/run/mount/host.sock`.
+    fn register_host_folder(
+        &mut self,
+        _host_path: PathBuf,
+        _writable: bool,
+        _execute: bool,
+        _owner_uid: u32,
+    ) -> Result<(String, String, bool), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Renew an existing host Linux directory mount source.
+    fn renew_host_folder(
+        &mut self,
+        _source_id: &str,
+        _writable: bool,
+        _owner_uid: u32,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Query local POSIX + CowFS identity summary for `AccountPortalAction::Status`.
+    fn local_identity(&mut self, active_uid: u32) -> Result<LocalIdentitySummary, Errno> {
+        Ok(LocalIdentitySummary {
+            username: if active_uid == 0 {
+                "root".into()
+            } else {
+                active_uid.to_string()
+            },
+            uid: active_uid,
+            gid: active_uid,
+            home: if active_uid == 0 {
+                "/root".into()
+            } else {
+                "/".into()
+            },
+            root_volume_uuid: None,
+            forked_from: None,
+            ephemeral_if_unmodified: false,
+            can_sudo: active_uid == 0,
+            root_fstype: "cowfs".into(),
+        })
+    }
+
+    /// Read `$HOME/.config/os/settings.json` for `uid`.
+    fn read_user_settings(&mut self, _uid: u32) -> Result<Option<String>, Errno> {
+        Ok(None)
+    }
+
+    /// Persist `$HOME/.config/os/settings.json` (`0600`) for `uid`.
+    fn write_user_settings(
+        &mut self,
+        _uid: u32,
+        _theme: &str,
+        _dock_autohide: bool,
+    ) -> Result<(), Errno> {
+        Ok(())
+    }
 }
 
 /// Real [`KernelGuiBridge`] backed by a live [`NativeOsHost`].
@@ -512,6 +600,64 @@ impl KernelGuiBridge for NativeHostKernelBridge {
     fn wait_post_soft_reboot_ready(&mut self, timeout: Duration) -> Result<(), String> {
         self.host.wait_for_boot_healthy(timeout).map(|_| ())
     }
+
+    fn unpin_asset(&mut self, pin_id: u64) {
+        self.host.unpin_gui_asset(pin_id);
+    }
+
+    fn stage_picked_file(
+        &mut self,
+        request_id: u64,
+        index: u32,
+        total: u32,
+        data: Vec<u8>,
+    ) -> Result<(), Errno> {
+        self.host
+            .stage_gui_picked_file(request_id, index, total, data)
+    }
+
+    fn cleanup_picked_files(&mut self, request_id: u64) -> Result<(), Errno> {
+        self.host.cleanup_gui_picked_files(request_id)
+    }
+
+    fn register_host_folder(
+        &mut self,
+        host_path: PathBuf,
+        writable: bool,
+        execute: bool,
+        owner_uid: u32,
+    ) -> Result<(String, String, bool), Errno> {
+        self.host
+            .register_host_folder_source(host_path, writable, execute, owner_uid)
+    }
+
+    fn renew_host_folder(
+        &mut self,
+        source_id: &str,
+        writable: bool,
+        owner_uid: u32,
+    ) -> Result<(), Errno> {
+        self.host
+            .renew_host_folder_source(source_id, writable, owner_uid)
+    }
+
+    fn local_identity(&mut self, active_uid: u32) -> Result<LocalIdentitySummary, Errno> {
+        self.host.local_identity_summary(active_uid)
+    }
+
+    fn read_user_settings(&mut self, uid: u32) -> Result<Option<String>, Errno> {
+        self.host.read_user_gui_settings(uid)
+    }
+
+    fn write_user_settings(
+        &mut self,
+        uid: u32,
+        theme: &str,
+        dock_autohide: bool,
+    ) -> Result<(), Errno> {
+        self.host
+            .write_user_gui_settings(uid, theme, dock_autohide)
+    }
 }
 
 /// Abstract native windowing, Document WebView, and Pixel presentation backend (implemented by
@@ -584,6 +730,16 @@ pub trait WindowHostBackend {
     /// Execute a host-generated dispatch script inside the trusted Desktop Mode shell WebView
     /// (`os-shell://desktop-<nonce>/`). Rootless backends inherit the default no-op.
     fn eval_desktop_shell_script(&mut self, _script: &str) {}
+
+    /// Toggle borderless fullscreen on a specific rootless window handle or the Desktop window
+    /// (`handle = None`), returning the resulting fullscreen state.
+    fn set_window_fullscreen(
+        &mut self,
+        _handle: Option<PixelSurfaceHandle>,
+        active: bool,
+    ) -> Result<bool, String> {
+        Ok(active)
+    }
 }
 
 /// Tracked state of one mapped OS GUI surface (`Pixel` or sandboxed `Document`).
@@ -652,6 +808,14 @@ pub struct NativeWindowManager<B: WindowHostBackend, K: KernelGuiBridge> {
     soft_reboot_count: u64,
     layout_ready_seat: Option<String>,
     default_desktop_apps: Vec<Vec<String>>,
+    // ---- Native Portals & Preview Engine (#148 Phase 5) ----
+    portal: Box<dyn PortalBackend>,
+    preview_engine: NativePreviewEngine,
+    dock_autohide: bool,
+    fullscreen_active: bool,
+    fullscreen_surface: Option<SurfaceId>,
+    cancelled_picks: HashSet<u64>,
+    session_event_subscribers: HashSet<SurfaceId>,
 }
 
 impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
@@ -692,7 +856,33 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
             soft_reboot_count: 0,
             layout_ready_seat: None,
             default_desktop_apps: Vec::new(),
+            portal: Box::new(LinuxPortalBackend::new()),
+            preview_engine: NativePreviewEngine::new(),
+            dock_autohide: false,
+            fullscreen_active: false,
+            fullscreen_surface: None,
+            cancelled_picks: HashSet::new(),
+            session_event_subscribers: HashSet::new(),
         }
+    }
+
+    /// Replace the native Linux portal backend (used by headless/CI tests to inject deterministic
+    /// file/folder picker, export, clipboard, and notification mocks).
+    pub fn with_portal_backend(mut self, portal: Box<dyn PortalBackend>) -> Self {
+        self.portal = portal;
+        self
+    }
+
+    pub fn dock_autohide(&self) -> bool {
+        self.dock_autohide
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen_active
+    }
+
+    pub fn open_preview_pdfs(&self) -> usize {
+        self.preview_engine.open_pdf_count()
     }
 
     /// Attach the trusted Desktop Mode shell WebView capability token and dispatch hook.
@@ -1566,6 +1756,7 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 title,
                 body,
             } => {
+                self.portal.notify(id, owner_pid, &title, &body);
                 self.dispatch_desktop_shell_cmd(json!({
                     "kind": "notify",
                     "id": id,
@@ -1576,10 +1767,99 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
             }
 
             DisplayCmd::DismissNotification { id } => {
+                self.portal.dismiss_notification(id);
                 self.dispatch_desktop_shell_cmd(json!({
                     "kind": "dismiss-notification",
                     "id": id,
                 }));
+            }
+
+            DisplayCmd::ClipboardWrite { item } => {
+                if let Err(err) = self.portal.clipboard_write(&item) {
+                    eprintln!("os-native-gui: clipboard write failed: {err:?}");
+                }
+            }
+
+            DisplayCmd::PickFile {
+                surface_id,
+                request_id,
+                owner_pid: _,
+                multiple,
+                cloud_dest: _,
+            } => {
+                self.handle_pick_file_cmd(surface_id, request_id, multiple);
+            }
+
+            DisplayCmd::CancelPicker { request_id } => {
+                self.cancelled_picks.insert(request_id);
+                let _ = self.kernel.cleanup_picked_files(request_id);
+            }
+
+            DisplayCmd::PickerDelivered { request_id } => {
+                self.cancelled_picks.remove(&request_id);
+                let _ = self.kernel.cleanup_picked_files(request_id);
+            }
+
+            DisplayCmd::ExportFile {
+                request_id: _,
+                surface_id,
+                owner_pid,
+                filename,
+                mime,
+                data,
+                pin_id,
+                size,
+            } => {
+                self.handle_export_file_cmd(
+                    surface_id,
+                    owner_pid,
+                    &filename,
+                    &mime,
+                    data.map(|b| b.0),
+                    pin_id,
+                    size,
+                );
+            }
+
+            DisplayCmd::SetFullscreen { surface_id, active } => {
+                self.handle_set_fullscreen_cmd(surface_id, active);
+            }
+
+            DisplayCmd::Portal {
+                request_id,
+                surface_id,
+                owner_pid,
+                request,
+            } => {
+                self.handle_portal_cmd(request_id, surface_id, owner_pid, request);
+            }
+
+            DisplayCmd::PreviewJob {
+                surface_id,
+                owner_pid,
+                job_id,
+                kind,
+                pin_id,
+                size,
+            } => {
+                self.handle_preview_job_cmd(surface_id, owner_pid, job_id, kind, pin_id, size);
+            }
+
+            DisplayCmd::MediaControl {
+                surface_id,
+                owner_pid: _,
+                request_id,
+                control,
+            } => {
+                self.handle_media_control_cmd(surface_id, request_id, control);
+            }
+
+            DisplayCmd::SessionEvents {
+                surface_id,
+                owner_pid: _,
+                control,
+            } => {
+                self.handle_session_events_cmd(surface_id, control);
             }
 
             DisplayCmd::RecreatePixelCanvas {
@@ -1779,6 +2059,13 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                         "surface_id": surface_id,
                     }));
                 }
+                self.preview_engine.close_surface(surface_id);
+                self.session_event_subscribers.remove(&surface_id);
+                if self.fullscreen_surface == Some(surface_id) {
+                    let _ = self.backend.set_window_fullscreen(None, false);
+                    self.fullscreen_surface = None;
+                    self.fullscreen_active = false;
+                }
                 if self.focused_surface == Some(surface_id) {
                     self.focused_surface = self
                         .surfaces
@@ -1797,6 +2084,14 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 self.modal_active = false;
                 self.shell_state = None;
                 self.layout_ready_seat = None;
+                self.preview_engine.clear();
+                self.session_event_subscribers.clear();
+                self.cancelled_picks.clear();
+                if self.fullscreen_active {
+                    let _ = self.backend.set_window_fullscreen(None, false);
+                    self.fullscreen_active = false;
+                    self.fullscreen_surface = None;
+                }
                 for rec in drained {
                     if let Some(handle) = rec.handle {
                         self.backend.destroy_surface(handle, self.mode);
@@ -1811,7 +2106,652 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 }
             }
 
-            _ => {}
+            DisplayCmd::DndTracking { .. } | DisplayCmd::SetGameEmbed { .. } => {}
+        }
+    }
+
+    fn read_all_pinned_bytes(
+        &mut self,
+        pin_id: u64,
+        surface_id: SurfaceId,
+        size: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, Errno> {
+        let res = (|| {
+            if size > max_bytes {
+                return Err(Errno::EFBIG);
+            }
+            let mut out = Vec::with_capacity((size as usize).min(1024 * 1024));
+            let mut offset = 0u64;
+            while offset < size {
+                let want = (size - offset).min(MAX_GUI_PIN_READ_CHUNK as u64) as u32;
+                let chunk = self
+                    .kernel
+                    .read_pinned_asset(pin_id, surface_id, offset, want)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                offset = offset.saturating_add(chunk.len() as u64);
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        })();
+        self.kernel.unpin_asset(pin_id);
+        res
+    }
+
+    fn handle_pick_file_cmd(&mut self, surface_id: SurfaceId, request_id: u64, multiple: bool) {
+        if self.cancelled_picks.remove(&request_id) {
+            return;
+        }
+        let picked = match self.portal.pick_files(multiple) {
+            Ok(files) => files,
+            Err(_) => Vec::new(),
+        };
+        if self.cancelled_picks.remove(&request_id) || picked.is_empty() {
+            let _ = self.kernel.inject_input(InputEvent::PickerResult {
+                surface_id,
+                request_id,
+                chosen: false,
+                name: None,
+                size: 0,
+                index: 0,
+                total: 0,
+            });
+            return;
+        }
+        let total = picked.len().min(u32::MAX as usize) as u32;
+        for (idx, file) in picked.into_iter().take(total as usize).enumerate() {
+            let size = file.bytes.len() as u64;
+            if self
+                .kernel
+                .stage_picked_file(request_id, idx as u32, total, file.bytes)
+                .is_err()
+            {
+                let _ = self.kernel.cleanup_picked_files(request_id);
+                let _ = self.kernel.inject_input(InputEvent::PickerResult {
+                    surface_id,
+                    request_id,
+                    chosen: false,
+                    name: None,
+                    size: 0,
+                    index: idx as u32,
+                    total,
+                });
+                return;
+            }
+            let _ = self.kernel.inject_input(InputEvent::PickerResult {
+                surface_id,
+                request_id,
+                chosen: true,
+                name: Some(file.name),
+                size,
+                index: idx as u32,
+                total,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_export_file_cmd(
+        &mut self,
+        surface_id: SurfaceId,
+        owner_pid: u32,
+        filename: &str,
+        mime: &str,
+        inline_data: Option<Vec<u8>>,
+        pin_id: Option<u64>,
+        size: u64,
+    ) {
+        let valid_owner = self
+            .surfaces
+            .get(&surface_id)
+            .is_some_and(|rec| rec.owner_pid == owner_pid);
+        if !valid_owner {
+            if let Some(pid) = pin_id {
+                self.kernel.unpin_asset(pid);
+            }
+            return;
+        }
+        let bytes = match (inline_data, pin_id) {
+            (Some(data), None) => {
+                if data.len() as u64 > MAX_EXPORT_FD {
+                    return;
+                }
+                data
+            }
+            (None, Some(pid)) => {
+                match self.read_all_pinned_bytes(pid, surface_id, size, MAX_EXPORT_FD) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        eprintln!("os-native-gui: export pinned read failed: {err:?}");
+                        return;
+                    }
+                }
+            }
+            (_, Some(pid)) => {
+                self.kernel.unpin_asset(pid);
+                return;
+            }
+            (None, None) => return,
+        };
+        let safe_name = sanitize_export_filename(filename);
+        if let Err(err) = self.portal.export_file(&safe_name, mime, &bytes)
+            && err != Errno::ECANCELED
+        {
+            eprintln!("os-native-gui: export '{safe_name}' failed: {err:?}");
+        }
+    }
+
+    fn apply_fullscreen(
+        &mut self,
+        surface_id: Option<SurfaceId>,
+        active: bool,
+    ) -> Result<bool, String> {
+        let handle = match (self.mode, surface_id) {
+            (WindowingMode::Rootless, Some(sid)) => self.surfaces.get(&sid).and_then(|r| r.handle),
+            _ => None,
+        };
+        let actual = self.backend.set_window_fullscreen(handle, active)?;
+        self.fullscreen_active = actual;
+        self.fullscreen_surface = if actual { surface_id } else { None };
+        let _ = self.kernel.inject_input(InputEvent::FullscreenChanged {
+            surface_id,
+            active: actual,
+            error: None,
+        });
+        Ok(actual)
+    }
+
+    fn handle_set_fullscreen_cmd(&mut self, surface_id: SurfaceId, active: bool) {
+        if let Err(err) = self.apply_fullscreen(Some(surface_id), active) {
+            let _ = self.kernel.inject_input(InputEvent::FullscreenChanged {
+                surface_id: Some(surface_id),
+                active: self.fullscreen_active,
+                error: Some(err),
+            });
+        }
+    }
+
+    fn handle_preview_job_cmd(
+        &mut self,
+        surface_id: SurfaceId,
+        owner_pid: u32,
+        job_id: u64,
+        kind: PreviewJobKind,
+        pin_id: Option<u64>,
+        size: u64,
+    ) {
+        let valid_owner = self
+            .surfaces
+            .get(&surface_id)
+            .is_some_and(|rec| rec.owner_pid == owner_pid);
+        if !valid_owner {
+            if let Some(pid) = pin_id {
+                self.kernel.unpin_asset(pid);
+            }
+            let _ = self.kernel.inject_input(InputEvent::PreviewJobResult {
+                surface_id,
+                job_id,
+                output: PreviewJobOutput::Error {
+                    detail: "surface ownership check failed".into(),
+                },
+            });
+            return;
+        }
+        let max_bytes = match &kind {
+            PreviewJobKind::PdfOpen {} => MAX_PDF_BYTES,
+            PreviewJobKind::ListArchive {} => MAX_ARCHIVE_BYTES,
+            _ => MAX_EXPORT_FD,
+        };
+        let pinned_bytes = match pin_id {
+            Some(pid) => match self.read_all_pinned_bytes(pid, surface_id, size, max_bytes) {
+                Ok(b) => Some(b),
+                Err(err) => {
+                    let _ = self.kernel.inject_input(InputEvent::PreviewJobResult {
+                        surface_id,
+                        job_id,
+                        output: PreviewJobOutput::Error {
+                            detail: format!("failed reading pinned preview input: {err:?}"),
+                        },
+                    });
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        let exec = self.preview_engine.execute(surface_id, kind, pinned_bytes);
+        if let Some(frame) = exec.pdf_frame {
+            if self
+                .surfaces
+                .get(&surface_id)
+                .is_some_and(|r| r.in_desktop_shell && !r.is_pixel)
+            {
+                self.dispatch_desktop_doc_cmd(
+                    surface_id,
+                    json!({
+                        "kind": "doc-pdf-frame",
+                        "surface_id": surface_id,
+                        "doc_id": frame.doc_id,
+                        "page": frame.page,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "pixels_b64": base64_encode(&frame.pixels),
+                    }),
+                );
+            } else if let Some(hook) = self
+                .surfaces
+                .get(&surface_id)
+                .and_then(|r| r.dispatch_hook.clone())
+            {
+                let js = build_dispatch_pdf_frame_js(
+                    &hook,
+                    frame.doc_id,
+                    frame.page,
+                    frame.width,
+                    frame.height,
+                    &frame.pixels,
+                );
+                self.dispatch_script_to_surface(surface_id, js);
+            }
+        }
+        let _ = self.kernel.inject_input(InputEvent::PreviewJobResult {
+            surface_id,
+            job_id,
+            output: exec.output,
+        });
+    }
+
+    fn handle_portal_cmd(
+        &mut self,
+        request_id: u64,
+        surface_id: SurfaceId,
+        owner_pid: u32,
+        request: PortalRequest,
+    ) {
+        let valid_owner = self
+            .surfaces
+            .get(&surface_id)
+            .is_some_and(|rec| rec.owner_pid == owner_pid);
+        if !valid_owner {
+            let response = PortalResponse::canceled(request.kind(), Errno::EACCES);
+            let _ = self.kernel.inject_input(InputEvent::PortalResult {
+                request_id,
+                surface_id,
+                response,
+            });
+            return;
+        }
+        let response = match request {
+            PortalRequest::Desktop { action } => self.handle_desktop_portal(action),
+            PortalRequest::Mounts { action } => self.handle_mounts_portal(action),
+            PortalRequest::Account { action } => self.handle_account_portal(action),
+        };
+        let _ = self.kernel.inject_input(InputEvent::PortalResult {
+            request_id,
+            surface_id,
+            response,
+        });
+    }
+
+    fn handle_desktop_portal(&mut self, action: DesktopPortalAction) -> PortalResponse {
+        match action {
+            DesktopPortalAction::GetPreferences {} => {
+                if let Ok(Some(raw)) = self.kernel.read_user_settings(self.active_uid)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                {
+                    if let Some(t) = val.get("theme").and_then(|v| v.as_str())
+                        && matches!(t, "light" | "dark")
+                    {
+                        self.theme = t.to_string();
+                    }
+                    if let Some(ah) = val.get("dock_autohide").and_then(|v| v.as_bool()) {
+                        self.dock_autohide = ah;
+                    }
+                }
+                PortalResponse::Desktop {
+                    outcome: DesktopPortalOutcome::Preferences {
+                        theme: self.theme.clone(),
+                        dock_autohide: self.dock_autohide,
+                        fullscreen: self.fullscreen_active,
+                    },
+                }
+            }
+            DesktopPortalAction::ApplyPreferences {
+                theme,
+                dock_autohide,
+            } => {
+                if !matches!(theme.as_str(), "light" | "dark") {
+                    return PortalResponse::Desktop {
+                        outcome: DesktopPortalOutcome::Error {
+                            errno: Errno::EINVAL,
+                            detail: "Theme must be 'light' or 'dark'.".into(),
+                        },
+                    };
+                }
+                self.set_theme(&theme);
+                self.dock_autohide = dock_autohide;
+                if self.desktop_shell_attached() {
+                    self.dispatch_desktop_shell_cmd(json!({
+                        "kind": "dock-autohide",
+                        "enabled": dock_autohide,
+                    }));
+                }
+                if let Err(errno) =
+                    self.kernel
+                        .write_user_settings(self.active_uid, &theme, dock_autohide)
+                {
+                    return PortalResponse::Desktop {
+                        outcome: DesktopPortalOutcome::Error {
+                            errno,
+                            detail: format!("Failed to persist settings.json: {errno:?}"),
+                        },
+                    };
+                }
+                PortalResponse::Desktop {
+                    outcome: DesktopPortalOutcome::Preferences {
+                        theme: self.theme.clone(),
+                        dock_autohide: self.dock_autohide,
+                        fullscreen: self.fullscreen_active,
+                    },
+                }
+            }
+            DesktopPortalAction::SetFullscreen { active } => {
+                match self.apply_fullscreen(None, active) {
+                    Ok(actual) => PortalResponse::Desktop {
+                        outcome: DesktopPortalOutcome::Preferences {
+                            theme: self.theme.clone(),
+                            dock_autohide: self.dock_autohide,
+                            fullscreen: actual,
+                        },
+                    },
+                    Err(detail) => PortalResponse::Desktop {
+                        outcome: DesktopPortalOutcome::Error {
+                            errno: Errno::EACCES,
+                            detail,
+                        },
+                    },
+                }
+            }
+        }
+    }
+
+    fn handle_mounts_portal(&mut self, action: MountConsentAction) -> PortalResponse {
+        let outcome = match action {
+            MountConsentAction::Capabilities {} => MountConsentOutcome::Capabilities {
+                host_picker: true,
+                origin: "native://os-native-gui".into(),
+                browser_label: "OS Native Desktop".into(),
+                relay_ready: false,
+                account_user: String::new(),
+                signed_in: false,
+            },
+            MountConsentAction::PickHostFolder {
+                writable,
+                execute,
+                cloud: _,
+                save: _,
+            } => match self.portal.pick_host_folder(writable) {
+                Ok(Some(path)) => match self.kernel.register_host_folder(
+                    path,
+                    writable,
+                    execute,
+                    self.active_uid,
+                ) {
+                    Ok((source_id, label, granted_writable)) => MountConsentOutcome::Granted {
+                        source_id,
+                        label,
+                        writable: granted_writable,
+                    },
+                    Err(errno) => MountConsentOutcome::Error {
+                        errno,
+                        detail: format!("Unable to register host folder ({errno:?})."),
+                    },
+                },
+                Ok(None) => MountConsentOutcome::Canceled {
+                    errno: Errno::ECANCELED,
+                },
+                Err(Errno::ENOSYS) => MountConsentOutcome::Unsupported {
+                    origin: "native://os-native-gui".into(),
+                    detail: "No native directory chooser (zenity or kdialog) is installed on this Linux host.".into(),
+                },
+                Err(errno) => MountConsentOutcome::Error {
+                    errno,
+                    detail: format!("Host folder picker failed ({errno:?})."),
+                },
+            },
+            MountConsentAction::RenewHostFolder {
+                source_id,
+                writable,
+            } => match self
+                .kernel
+                .renew_host_folder(&source_id, writable, self.active_uid)
+            {
+                Ok(()) => MountConsentOutcome::Renewed { source_id },
+                Err(errno) => MountConsentOutcome::Error {
+                    errno,
+                    detail: format!("Unable to renew host folder ({errno:?})."),
+                },
+            },
+            MountConsentAction::RegisterOpfs { .. } => MountConsentOutcome::Unsupported {
+                origin: "native://os-native-gui".into(),
+                detail: "OPFS is browser-only; os-native already persists directly on local CowFs."
+                    .into(),
+            },
+            MountConsentAction::RegisterHelper { .. } => MountConsentOutcome::Unsupported {
+                origin: "native://os-native-gui".into(),
+                detail: "Use Host Folder directly on native Linux instead of the browser local helper."
+                    .into(),
+            },
+            MountConsentAction::RegisterShare { .. } => MountConsentOutcome::Unsupported {
+                origin: "native://os-native-gui".into(),
+                detail: "WebRTC shared folders require an online Cloud relay session.".into(),
+            },
+        };
+        PortalResponse::Mounts { outcome }
+    }
+
+    fn handle_account_portal(&mut self, action: AccountPortalAction) -> PortalResponse {
+        let outcome = match action {
+            AccountPortalAction::Status {} => match self.kernel.local_identity(self.active_uid) {
+                Ok(local) => AccountPortalOutcome::State {
+                    local,
+                    cloud: CloudAccountSummary {
+                        signed_in: false,
+                        cloud_user: None,
+                        vault_unlocked: false,
+                        registration_mode: Some("closed".into()),
+                        registration_enabled: false,
+                        ..Default::default()
+                    },
+                    notice: None,
+                },
+                Err(errno) => AccountPortalOutcome::Error {
+                    errno,
+                    detail: format!("Failed to read local identity ({errno:?})."),
+                },
+            },
+            AccountPortalAction::SwitchLocalUser {} => {
+                self.trigger_lock_screen();
+                AccountPortalOutcome::ActionDone { notice: None }
+            }
+            AccountPortalAction::OpenMounts { .. } => {
+                if let Some(existing_sid) = self
+                    .surfaces
+                    .values()
+                    .find(|s| s.app_id.as_deref() == Some("mounts"))
+                    .map(|s| s.surface_id)
+                {
+                    let _ = self.kernel.inject_input(InputEvent::ShellInput {
+                        action: ShellAction::Focus {
+                            surface_id: existing_sid,
+                        },
+                    });
+                    let _ = self.kernel.inject_input(InputEvent::FocusRequest {
+                        surface_id: existing_sid,
+                    });
+                } else {
+                    let _ = self
+                        .kernel
+                        .launch_builtin_app_as_uid(self.active_uid, vec!["/usr/bin/mounts".into()]);
+                }
+                AccountPortalOutcome::ActionDone { notice: None }
+            }
+            AccountPortalAction::CloudApi {
+                request_id,
+                method,
+                path,
+                body_json,
+                expected_uid: _,
+            } => {
+                if !valid_cloud_api_method(&method) || !valid_cloud_api_path(&path) {
+                    AccountPortalOutcome::CloudApiResult {
+                        request_id,
+                        http_status: 400,
+                        body_json: r#"{"error":"invalid_request","detail":"Invalid Cloud API method or path."}"#.into(),
+                    }
+                } else if method == "GET" && body_json.is_some() {
+                    AccountPortalOutcome::CloudApiResult {
+                        request_id,
+                        http_status: 400,
+                        body_json: r#"{"error":"invalid_request","detail":"GET requests cannot carry a body."}"#.into(),
+                    }
+                } else if let Some(body) = body_json.as_deref()
+                    && (body.contains('\0') || body.len() > MAX_CLOUD_API_REQ_BODY_BYTES)
+                {
+                    AccountPortalOutcome::CloudApiResult {
+                        request_id,
+                        http_status: 413,
+                        body_json: r#"{"error":"payload_too_large","detail":"Cloud API request body exceeds portal limit."}"#.into(),
+                    }
+                } else {
+                    AccountPortalOutcome::CloudApiResult {
+                        request_id,
+                        http_status: 503,
+                        body_json: r#"{"error":"offline","detail":"Native desktop is running offline (no cloud session)."}"#.into(),
+                    }
+                }
+            }
+            AccountPortalAction::VerifyCatalog { request_id, .. } => {
+                AccountPortalOutcome::CloudApiResult {
+                    request_id,
+                    http_status: 503,
+                    body_json: r#"{"error":"offline","detail":"Catalog verification requires an online cloud session."}"#.into(),
+                }
+            }
+            AccountPortalAction::CloudSignIn { .. }
+            | AccountPortalAction::CloudRegister { .. }
+            | AccountPortalAction::CloudSignOut {}
+            | AccountPortalAction::CloudSudo { .. }
+            | AccountPortalAction::CreateSaKey { .. }
+            | AccountPortalAction::FinalizeSaKey { .. }
+            | AccountPortalAction::GeneratePublisherKey { .. }
+            | AccountPortalAction::RewrapPublisherKey { .. }
+            | AccountPortalAction::PublishCatalogDdi { .. }
+            | AccountPortalAction::ApproveDekRequest { .. }
+            | AccountPortalAction::RotateVolumeDek { .. }
+            | AccountPortalAction::VaultAction { .. } => AccountPortalOutcome::Error {
+                errno: Errno::ENOTCONN,
+                detail: "Offline native desktop mode: cloud and PQC vault custody actions require an online Cloud session.".into(),
+            },
+        };
+        PortalResponse::Account { outcome }
+    }
+
+    fn handle_media_control_cmd(
+        &mut self,
+        surface_id: SurfaceId,
+        request_id: u64,
+        control: MediaControlOp,
+    ) {
+        match control {
+            MediaControlOp::OpenSpeaker { path } => {
+                let ok = if path.starts_with('/') && !path.contains('\0') {
+                    self.kernel
+                        .launch_builtin_app_as_uid(
+                            self.active_uid,
+                            vec!["/usr/bin/preview".into(), "--speaker".into(), path],
+                        )
+                        .is_ok()
+                } else {
+                    false
+                };
+                let _ = self.kernel.inject_input(InputEvent::MediaEvent {
+                    surface_id: Some(surface_id),
+                    payload: MediaEventPayload::SpeakerOpened { request_id, ok },
+                });
+            }
+            MediaControlOp::BroadcastPresent { path, column, row } => {
+                let _ = self.kernel.inject_input(InputEvent::MediaEvent {
+                    surface_id: None,
+                    payload: MediaEventPayload::PresentBroadcast { path, column, row },
+                });
+            }
+            MediaControlOp::ListenSdp { stream_id, .. }
+            | MediaControlOp::CaptureMicOffer { stream_id }
+            | MediaControlOp::CaptureMicAnswer { stream_id, .. }
+            | MediaControlOp::StopCapture { stream_id } => {
+                let _ = self.kernel.inject_input(InputEvent::MediaEvent {
+                    surface_id: Some(surface_id),
+                    payload: MediaEventPayload::Error {
+                        request_id,
+                        stream_id: Some(stream_id),
+                        detail: "Live WebRTC media streaming is unavailable in offline native mode."
+                            .into(),
+                    },
+                });
+            }
+            MediaControlOp::StopListen { stream_id } => {
+                let _ = self.kernel.inject_input(InputEvent::MediaEvent {
+                    surface_id: Some(surface_id),
+                    payload: MediaEventPayload::Error {
+                        request_id,
+                        stream_id,
+                        detail: "Live WebRTC media streaming is unavailable in offline native mode."
+                            .into(),
+                    },
+                });
+            }
+            MediaControlOp::GoLive { .. } => {
+                let _ = self.kernel.inject_input(InputEvent::MediaEvent {
+                    surface_id: Some(surface_id),
+                    payload: MediaEventPayload::Error {
+                        request_id,
+                        stream_id: None,
+                        detail: "Live audio broadcasting is unavailable in offline native mode."
+                            .into(),
+                    },
+                });
+            }
+        }
+    }
+
+    fn handle_session_events_cmd(&mut self, surface_id: SurfaceId, control: SessionEventOp) {
+        match control {
+            SessionEventOp::Subscribe {} => {
+                self.session_event_subscribers.insert(surface_id);
+            }
+            SessionEventOp::Unsubscribe {} => {
+                self.session_event_subscribers.remove(&surface_id);
+            }
+            SessionEventOp::Send { payload_json } => {
+                if payload_json.len() > 65_536 {
+                    return;
+                }
+                let targets: Vec<SurfaceId> = self
+                    .session_event_subscribers
+                    .iter()
+                    .copied()
+                    .filter(|&sid| sid != surface_id)
+                    .collect();
+                for target in targets {
+                    let _ = self.kernel.inject_input(InputEvent::SessionEvent {
+                        surface_id: Some(target),
+                        event_json: payload_json.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -1950,12 +2890,21 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                     .inject_input(InputEvent::DocumentMessage { surface_id, text });
             }
             DocumentIpcPayload::Control { serial, event } => {
-                let accepted = match &event {
-                    DocumentControlEvent::Shortcut { key } if key == "lock" => {
+                let accepted = match event {
+                    DocumentControlEvent::Shortcut { ref key } if key == "lock" => {
                         self.trigger_lock_screen();
                         true
                     }
-                    _ => match event.into_input_event(surface_id) {
+                    DocumentControlEvent::Paste { text } => {
+                        let resolved = text.or_else(|| self.portal.clipboard_read_text());
+                        self.kernel
+                            .inject_input(InputEvent::Paste {
+                                surface_id,
+                                text: resolved,
+                            })
+                            .is_ok()
+                    }
+                    other => match other.into_input_event(surface_id) {
                         Some(input_ev) => {
                             if matches!(
                                 input_ev,
@@ -1963,7 +2912,16 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                             ) {
                                 self.focused_surface = Some(surface_id);
                             }
-                            self.kernel.inject_input(input_ev).is_ok()
+                            let needs_paste =
+                                matches!(&input_ev, InputEvent::Key { paste: true, .. });
+                            let ok = self.kernel.inject_input(input_ev).is_ok();
+                            if ok && needs_paste {
+                                let text = self.portal.clipboard_read_text();
+                                let _ = self
+                                    .kernel
+                                    .inject_input(InputEvent::Paste { surface_id, text });
+                            }
+                            ok
                         }
                         None => false,
                     },
@@ -2091,12 +3049,21 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 {
                     return;
                 }
-                let accepted = match &event {
-                    DocumentControlEvent::Shortcut { key } if key == "lock" => {
+                let accepted = match event {
+                    DocumentControlEvent::Shortcut { ref key } if key == "lock" => {
                         self.trigger_lock_screen();
                         true
                     }
-                    _ => match event.into_input_event(surface_id) {
+                    DocumentControlEvent::Paste { text } => {
+                        let resolved = text.or_else(|| self.portal.clipboard_read_text());
+                        self.kernel
+                            .inject_input(InputEvent::Paste {
+                                surface_id,
+                                text: resolved,
+                            })
+                            .is_ok()
+                    }
+                    other => match other.into_input_event(surface_id) {
                         Some(input_ev) => {
                             if matches!(
                                 input_ev,
@@ -2104,7 +3071,16 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                             ) {
                                 self.focused_surface = Some(surface_id);
                             }
-                            self.kernel.inject_input(input_ev).is_ok()
+                            let needs_paste =
+                                matches!(&input_ev, InputEvent::Key { paste: true, .. });
+                            let ok = self.kernel.inject_input(input_ev).is_ok();
+                            if ok && needs_paste {
+                                let text = self.portal.clipboard_read_text();
+                                let _ = self
+                                    .kernel
+                                    .inject_input(InputEvent::Paste { surface_id, text });
+                            }
+                            ok
                         }
                         None => false,
                     },
@@ -2457,6 +3433,11 @@ mod tests {
         switch_targets: HashMap<String, (String, NativeLocalAccountSummary)>,
         soft_reboot_fail_attempts: u32,
         graphical_restarts: u32,
+        unpinned_ids: Vec<u64>,
+        staged_picks: Vec<(u64, u32, u32, Vec<u8>)>,
+        cleaned_picks: Vec<u64>,
+        registered_folders: Vec<(PathBuf, bool, bool, u32)>,
+        saved_settings: Option<String>,
     }
 
     impl KernelGuiBridge for MockKernel {
@@ -2556,6 +3537,81 @@ mod tests {
 
         fn request_power_action(&mut self, action: DesktopPowerAction) -> Result<(), String> {
             self.power_actions.push(action);
+            Ok(())
+        }
+
+        fn unpin_asset(&mut self, pin_id: u64) {
+            self.unpinned_ids.push(pin_id);
+        }
+
+        fn stage_picked_file(
+            &mut self,
+            request_id: u64,
+            index: u32,
+            total: u32,
+            data: Vec<u8>,
+        ) -> Result<(), Errno> {
+            self.staged_picks.push((request_id, index, total, data));
+            Ok(())
+        }
+
+        fn cleanup_picked_files(&mut self, request_id: u64) -> Result<(), Errno> {
+            self.cleaned_picks.push(request_id);
+            Ok(())
+        }
+
+        fn register_host_folder(
+            &mut self,
+            host_path: PathBuf,
+            writable: bool,
+            execute: bool,
+            owner_uid: u32,
+        ) -> Result<(String, String, bool), Errno> {
+            let label = host_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("folder")
+                .to_string();
+            self.registered_folders
+                .push((host_path, writable, execute, owner_uid));
+            Ok((
+                format!("src:host:{}", self.registered_folders.len()),
+                label,
+                writable,
+            ))
+        }
+
+        fn renew_host_folder(
+            &mut self,
+            source_id: &str,
+            _writable: bool,
+            _owner_uid: u32,
+        ) -> Result<(), Errno> {
+            if source_id.starts_with("src:host:") {
+                Ok(())
+            } else {
+                Err(Errno::ENOENT)
+            }
+        }
+
+        fn read_user_settings(&mut self, _uid: u32) -> Result<Option<String>, Errno> {
+            Ok(self.saved_settings.clone())
+        }
+
+        fn write_user_settings(
+            &mut self,
+            _uid: u32,
+            theme: &str,
+            dock_autohide: bool,
+        ) -> Result<(), Errno> {
+            self.saved_settings = Some(
+                json!({
+                    "version": 1,
+                    "theme": theme,
+                    "dock_autohide": dock_autohide,
+                })
+                .to_string(),
+            );
             Ok(())
         }
     }
@@ -3303,5 +4359,547 @@ mod tests {
             .to_string(),
         );
         assert!(wm.should_exit());
+    }
+
+    #[derive(Default)]
+    struct MockPortalState {
+        picked_files: Vec<crate::portal::PickedHostFile>,
+        picked_folder: Option<Result<Option<PathBuf>, Errno>>,
+        exported: Vec<(String, String, Vec<u8>)>,
+        clipboard_writes: Vec<os_gui_proto::TransferItem>,
+        clipboard_text: Option<String>,
+        notifications: Vec<(u64, u32, String, String)>,
+        dismissed_notifications: Vec<u64>,
+    }
+
+    struct MockPortal {
+        state: Arc<std::sync::Mutex<MockPortalState>>,
+    }
+
+    impl PortalBackend for MockPortal {
+        fn pick_files(
+            &mut self,
+            _multiple: bool,
+        ) -> Result<Vec<crate::portal::PickedHostFile>, Errno> {
+            Ok(self.state.lock().unwrap().picked_files.clone())
+        }
+
+        fn export_file(
+            &mut self,
+            suggested_name: &str,
+            mime: &str,
+            data: &[u8],
+        ) -> Result<PathBuf, Errno> {
+            self.state.lock().unwrap().exported.push((
+                suggested_name.to_string(),
+                mime.to_string(),
+                data.to_vec(),
+            ));
+            Ok(PathBuf::from(format!("/tmp/{suggested_name}")))
+        }
+
+        fn pick_host_folder(&mut self, _writable: bool) -> Result<Option<PathBuf>, Errno> {
+            self.state
+                .lock()
+                .unwrap()
+                .picked_folder
+                .clone()
+                .unwrap_or(Ok(None))
+        }
+
+        fn clipboard_write(&mut self, item: &os_gui_proto::TransferItem) -> Result<(), Errno> {
+            let mut st = self.state.lock().unwrap();
+            if let Ok(s) = std::str::from_utf8(&item.data.0) {
+                st.clipboard_text = Some(s.to_string());
+            }
+            st.clipboard_writes.push(item.clone());
+            Ok(())
+        }
+
+        fn clipboard_read_text(&mut self) -> Option<String> {
+            self.state.lock().unwrap().clipboard_text.clone()
+        }
+
+        fn notify(&mut self, id: u64, owner_pid: u32, title: &str, body: &str) {
+            self.state.lock().unwrap().notifications.push((
+                id,
+                owner_pid,
+                title.to_string(),
+                body.to_string(),
+            ));
+        }
+
+        fn dismiss_notification(&mut self, id: u64) {
+            self.state
+                .lock()
+                .unwrap()
+                .dismissed_notifications
+                .push(id);
+        }
+    }
+
+    fn minimal_test_pdf() -> Vec<u8> {
+        let content = "0 0 0 rg 0 0 50 50 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn phase5_portals_picker_export_clipboard_notify_and_preview_jobs() {
+        let portal_state = Arc::new(std::sync::Mutex::new(MockPortalState {
+            picked_files: vec![
+                crate::portal::PickedHostFile {
+                    name: "a.txt".into(),
+                    bytes: b"alpha".to_vec(),
+                },
+                crate::portal::PickedHostFile {
+                    name: "b.txt".into(),
+                    bytes: b"beta".to_vec(),
+                },
+            ],
+            picked_folder: Some(Ok(Some(PathBuf::from("/home/demo/projects")))),
+            ..Default::default()
+        }));
+
+        let mut wm = NativeWindowManager::new(
+            WindowingMode::Desktop,
+            PreferredPixelBackend::Software2d,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            },
+            false,
+            MockBackend::default(),
+            MockKernel::default(),
+        )
+        .with_portal_backend(Box::new(MockPortal {
+            state: Arc::clone(&portal_state),
+        }));
+
+        let shell_token = "p5-unit-token";
+        wm.attach_desktop_shell(shell_token.into(), "__p5_hook".into());
+        wm.on_desktop_shell_ipc(
+            &json!({
+                "token": shell_token,
+                "payload": {
+                    "type": "shell_ready",
+                    "desktop_width": 1280,
+                    "desktop_height": 800,
+                }
+            })
+            .to_string(),
+        );
+
+        let raw = serde_json::to_vec(&DocumentBundle {
+            html: "<main>app</main>".into(),
+            css: "body{margin:0}".into(),
+            js: "window.gui.onmessage = () => {};".into(),
+        })
+        .unwrap();
+        let verified = verify_document(
+            &DocumentSource {
+                bundle_path: "/usr/share/gui/preview.json".into(),
+                expected_sha384: sha384_hex(&raw),
+            },
+            &raw,
+        )
+        .unwrap();
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Map {
+            surface_id: 77,
+            owner_pid: 42,
+            role: SurfaceRole::Window,
+            rect: Rect {
+                x: 40,
+                y: 40,
+                width: 800,
+                height: 600,
+            },
+            document: Some(verified),
+            app_id: Some("preview".into()),
+            generation: 1,
+        }));
+        wm.on_desktop_shell_ipc(
+            &json!({
+                "token": shell_token,
+                "payload": { "type": "document_ready", "surface_id": 77 }
+            })
+            .to_string(),
+        );
+
+        // 1. Multi-file PickFile -> stages 2 files + emits 2 PickerResult + cleanup on PickerDelivered.
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::PickFile {
+            surface_id: 77,
+            request_id: 101,
+            owner_pid: 42,
+            multiple: true,
+            cloud_dest: None,
+        }));
+        assert_eq!(wm.kernel.staged_picks.len(), 2);
+        assert_eq!(wm.kernel.staged_picks[0], (101, 0, 2, b"alpha".to_vec()));
+        assert_eq!(wm.kernel.staged_picks[1], (101, 1, 2, b"beta".to_vec()));
+        assert_eq!(
+            wm.kernel
+                .inputs
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    InputEvent::PickerResult {
+                        request_id: 101,
+                        chosen: true,
+                        total: 2,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::PickerDelivered {
+            request_id: 101,
+        }));
+        assert_eq!(wm.kernel.cleaned_picks, vec![101]);
+
+        // 2. ExportFile (inline + pinned + filename traversal sanitized + spoofed owner rejected).
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::ExportFile {
+            request_id: 1,
+            surface_id: 77,
+            owner_pid: 999, // spoofed PID!
+            filename: "spoof.txt".into(),
+            mime: "text/plain".into(),
+            data: Some(os_abi::Bytes(b"bad".to_vec())),
+            pin_id: None,
+            size: 3,
+        }));
+        assert!(portal_state.lock().unwrap().exported.is_empty());
+
+        wm.kernel
+            .pinned_assets
+            .insert((55, 77), b"pinned-export-payload".to_vec());
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::ExportFile {
+            request_id: 2,
+            surface_id: 77,
+            owner_pid: 42,
+            filename: "../../etc/report.txt".into(),
+            mime: "text/plain".into(),
+            data: None,
+            pin_id: Some(55),
+            size: 21,
+        }));
+        assert_eq!(wm.kernel.unpinned_ids, vec![55]);
+        assert_eq!(
+            portal_state.lock().unwrap().exported,
+            vec![(
+                "report.txt".into(),
+                "text/plain".into(),
+                b"pinned-export-payload".to_vec()
+            )]
+        );
+
+        // 3. ClipboardWrite + Paste enrichment + Notifications.
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::ClipboardWrite {
+            item: os_gui_proto::TransferItem {
+                mime: "text/plain".into(),
+                data: os_abi::Bytes(b"wayland-clip".to_vec()),
+            },
+        }));
+        wm.on_desktop_shell_ipc(
+            &json!({
+                "token": shell_token,
+                "payload": {
+                    "type": "document_control",
+                    "surface_id": 77,
+                    "serial": 1,
+                    "event": { "op": "paste" }
+                }
+            })
+            .to_string(),
+        );
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::Paste {
+                surface_id: 77,
+                text: Some(t)
+            } if t == "wayland-clip"
+        )));
+
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Notify {
+            id: 9,
+            owner_pid: 42,
+            title: "Build Done".into(),
+            body: "All green".into(),
+        }));
+        wm.handle_kernel_event(NativeGuiEvent::Display(
+            DisplayCmd::DismissNotification { id: 9 },
+        ));
+        assert_eq!(
+            portal_state.lock().unwrap().notifications,
+            vec![(9, 42, "Build Done".into(), "All green".into())]
+        );
+        assert_eq!(
+            portal_state.lock().unwrap().dismissed_notifications,
+            vec![9]
+        );
+
+        // 4. Mounts Portal: Capabilities, PickHostFolder, RenewHostFolder, RegisterOpfs unsupported.
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 201,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Mounts {
+                action: MountConsentAction::PickHostFolder {
+                    writable: true,
+                    execute: false,
+                    cloud: false,
+                    save: false,
+                },
+            },
+        }));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PortalResult {
+                request_id: 201,
+                response: PortalResponse::Mounts {
+                    outcome: MountConsentOutcome::Granted {
+                        source_id,
+                        label,
+                        writable: true
+                    }
+                },
+                ..
+            } if source_id == "src:host:1" && label == "projects"
+        )));
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 202,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Mounts {
+                action: MountConsentAction::RegisterOpfs {
+                    writable: true,
+                    execute: false,
+                    cloud: false,
+                },
+            },
+        }));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PortalResult {
+                request_id: 202,
+                response: PortalResponse::Mounts {
+                    outcome: MountConsentOutcome::Unsupported { .. }
+                },
+                ..
+            }
+        )));
+
+        // 5. Account Portal: honest offline Status, strict CloudApi validation (400 vs 503),
+        //    SwitchLocalUser triggers greeter, VaultAction fails closed with ENOTCONN.
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 301,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Account {
+                action: AccountPortalAction::Status {},
+            },
+        }));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PortalResult {
+                request_id: 301,
+                response: PortalResponse::Account {
+                    outcome: AccountPortalOutcome::State { local, cloud, .. }
+                },
+                ..
+            } if local.username == "root" && local.root_fstype == "cowfs" && !cloud.signed_in
+        )));
+
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 302,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Account {
+                action: AccountPortalAction::CloudApi {
+                    request_id: 7,
+                    method: "GET".into(),
+                    path: "/api/cloud/../../etc/passwd".into(),
+                    body_json: None,
+                    expected_uid: None,
+                },
+            },
+        }));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PortalResult {
+                request_id: 302,
+                response: PortalResponse::Account {
+                    outcome: AccountPortalOutcome::CloudApiResult {
+                        request_id: 7,
+                        http_status: 400,
+                        ..
+                    }
+                },
+                ..
+            }
+        )));
+
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 303,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Account {
+                action: AccountPortalAction::CloudApi {
+                    request_id: 8,
+                    method: "GET".into(),
+                    path: "/api/cloud/context".into(),
+                    body_json: None,
+                    expected_uid: None,
+                },
+            },
+        }));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PortalResult {
+                request_id: 303,
+                response: PortalResponse::Account {
+                    outcome: AccountPortalOutcome::CloudApiResult {
+                        request_id: 8,
+                        http_status: 503,
+                        ..
+                    }
+                },
+                ..
+            }
+        )));
+
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 304,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Account {
+                action: AccountPortalAction::VaultAction {
+                    op: "unlock".into(),
+                    enabled: None,
+                    password: None,
+                    new_password: None,
+                    recovery_key: None,
+                    username: None,
+                    user_id: None,
+                },
+            },
+        }));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PortalResult {
+                request_id: 304,
+                response: PortalResponse::Account {
+                    outcome: AccountPortalOutcome::Error {
+                        errno: Errno::ENOTCONN,
+                        ..
+                    }
+                },
+                ..
+            }
+        )));
+
+        // 6. Desktop Portal: ApplyPreferences + GetPreferences + SetFullscreen.
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Portal {
+            request_id: 401,
+            surface_id: 77,
+            owner_pid: 42,
+            request: PortalRequest::Desktop {
+                action: DesktopPortalAction::ApplyPreferences {
+                    theme: "dark".into(),
+                    dock_autohide: true,
+                },
+            },
+        }));
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::SetFullscreen {
+            surface_id: 77,
+            active: true,
+        }));
+        assert_eq!(wm.theme, "dark");
+        assert!(wm.dock_autohide());
+        assert!(wm.is_fullscreen());
+        assert!(wm.kernel.saved_settings.as_deref().unwrap().contains("\"dark\""));
+
+        // 7. PreviewJob: pinned PDF open + render delivers doc-pdf-frame & PreviewJobResult;
+        //    Unmap releases PDF handles cleanly.
+        let pdf = minimal_test_pdf();
+        wm.kernel.pinned_assets.insert((88, 77), pdf.clone());
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::PreviewJob {
+            surface_id: 77,
+            owner_pid: 42,
+            job_id: 501,
+            kind: PreviewJobKind::PdfOpen {},
+            pin_id: Some(88),
+            size: pdf.len() as u64,
+        }));
+        assert_eq!(wm.open_preview_pdfs(), 1);
+        assert!(wm.kernel.unpinned_ids.contains(&88));
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::PreviewJob {
+            surface_id: 77,
+            owner_pid: 42,
+            job_id: 502,
+            kind: PreviewJobKind::PdfRender {
+                doc_id: 1,
+                page: 0,
+                width: 200,
+            },
+            pin_id: None,
+            size: 0,
+        }));
+        assert!(wm
+            .backend
+            .desktop_scripts
+            .iter()
+            .any(|s| s.contains("\"kind\":\"doc-pdf-frame\"")));
+        assert!(wm.kernel.inputs.iter().any(|e| matches!(
+            e,
+            InputEvent::PreviewJobResult {
+                surface_id: 77,
+                job_id: 502,
+                output: PreviewJobOutput::PdfRendered {
+                    doc_id: 1,
+                    page: 0,
+                    width: 200,
+                    height: 100
+                }
+            }
+        )));
+
+        // Unmapping surface 77 releases its PDF handles and resets fullscreen.
+        wm.handle_kernel_event(NativeGuiEvent::Display(DisplayCmd::Unmap {
+            surface_id: 77,
+        }));
+        assert_eq!(wm.open_preview_pdfs(), 0);
+        assert!(!wm.is_fullscreen());
     }
 }
