@@ -77,7 +77,7 @@ pub const MOUNTED_ROOT_PATH: &str = "/run/os/root";
 pub const BOOT_HEALTHY_PATH: &str = "/run/os/boot-healthy";
 /// Offset applied to kernel fds returned by `abi::Call::Open` / `Call::OpenAt` so they never
 /// collide with WASI guest fds (`0..1024`) when later passed to `Call::Ioctl` / `Call::Close`.
-const SYS_KFD_OFFSET: u32 = 10_000;
+pub(crate) const SYS_KFD_OFFSET: u32 = 10_000;
 
 /// Build the `Call::Open` / `Call::OpenAt` JSON response matching `abi::Opened` PLUS `"stat"`
 /// (`abi::Stat`) so `systemd-sysext`, `systemd-confext`, and `homectl` `S_IFCHR`+`rdev` checks
@@ -556,6 +556,7 @@ pub struct KernelActor {
     pub gui_reg: Rc<GuiDeviceRegistry>,
     pub gui_caller: Rc<Cell<Option<u32>>>,
     pub _headless_gui: Rc<HeadlessHostAdapter>,
+    pub gui_state: crate::gui_host::NativeGuiState,
     pub tun_reg: Rc<TunRegistry>,
     pub overlay: NativeOverlayRuntime,
     pub socks: UnixSocketTable,
@@ -683,6 +684,7 @@ fn canonical_gui_service_path(path: &str) -> Option<(&'static str, &'static str)
         "desktop-shell" => Some(("/usr/bin/desktop-shell", "desktop-shell")),
         "greeter" => Some(("/usr/bin/greeter", "greeter")),
         "gui-sample-doc" => Some(("/usr/bin/gui-sample-doc", "gui-sample-doc")),
+        "gui-sample-pixel" => Some(("/usr/bin/gui-sample-pixel", "gui-sample-pixel")),
         "terminal" => Some(("/usr/bin/terminal", "terminal")),
         "files" => Some(("/usr/bin/files", "files")),
         "mounts" => Some(("/usr/bin/mounts", "mounts")),
@@ -3492,6 +3494,7 @@ impl KernelActor {
         netd_config: crate::netd::NativeNetdConfig,
         overlay_config: NativeOverlayConfig,
         tpm2_device: String,
+        gui_event_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
     ) -> Result<(Self, Arc<SignalControl>, LoadedImage), String> {
         fs::create_dir_all(&state_dir)
             .map_err(|e| format!("create state dir {}: {e}", state_dir.display()))?;
@@ -3595,8 +3598,15 @@ impl KernelActor {
         let dm_reg = Arc::new(DmCryptRegistry::new());
         let gui_caller = Rc::new(Cell::new(None));
         let headless_gui = Rc::new(HeadlessHostAdapter::default());
+        let gui_state = crate::gui_host::NativeGuiState::new(gui_event_tx.clone());
+        let gui_sink = Rc::new(crate::gui_host::NativeGuiSinkAdapter::new(
+            Rc::clone(&headless_gui),
+            Rc::clone(&gui_state.pinned_fds),
+            gui_event_tx,
+            Arc::clone(&wake),
+        ));
         let gui_reg = GuiDeviceRegistry::new(
-            Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
+            gui_sink as Rc<dyn os_gui_proto::GuiHostSink>,
             Rc::clone(&gui_caller),
         );
         let (overlay, tun_sink) = NativeOverlayRuntime::new(overlay_config, Arc::clone(&wake));
@@ -4524,17 +4534,26 @@ impl KernelActor {
             );
         }
 
-        // Register `FsType::Image` mounter for Stage 2 `/sysroot/usr` (`source == "release-v2"`).
+        // Register `FsType::Image` mounter for Stage 2 `/sysroot/usr` (parity with `client-kernel`:
+        // `"current"`, `"release-v2"`, `"usr"`, `"os-usr"`, or active release ID).
         {
             let base_img = release.base.clone();
             let ext_imgs = release.extensions.clone();
             let blobs = release.blobs.clone();
+            let active_release_id = release.release_id.clone();
             let clk = Rc::clone(&clock);
             factory.register_system_mounter(FsType::Image, move |cred, source, _flags, _data| {
                 if cred.identity.id != 0 {
                     return Err(Errno::EPERM);
                 }
-                if source != "release-v2" && source != "usr" {
+                let supported = source == abi::boot::OS_USR_IMAGE_CURRENT
+                    || source == "release-v2"
+                    || source == "usr"
+                    || source == "os-usr"
+                    || (!active_release_id.is_empty()
+                        && (source == active_release_id
+                            || source == format!("release:{active_release_id}")));
+                if !supported {
                     return Err(Errno::ENOENT);
                 }
                 let entries = compose_system_image_entries(&base_img, &ext_imgs)
@@ -5448,6 +5467,7 @@ impl KernelActor {
             gui_reg,
             gui_caller,
             _headless_gui: headless_gui,
+            gui_state,
             tun_reg,
             overlay,
             socks: UnixSocketTable::new(),
@@ -5640,7 +5660,40 @@ impl KernelActor {
         })
     }
 
-    fn encode_rights_fd(&mut self, pid: u32, rfd: RightsFd) -> Result<InFlightFd, Errno> {
+    fn check_gui_pick_delivery(
+        &self,
+        pid: u32,
+        sock_id: SockId,
+        kfd: u32,
+    ) -> Result<Option<vfs::unix_sock::PickerRecipient>, Errno> {
+        let Some((_, surface, _request_id)) = self
+            .gui_state
+            .pick_fds
+            .get(&pid)
+            .copied()
+            .filter(|(f, _, _)| *f == kfd)
+        else {
+            return Ok(None);
+        };
+        let b = self.gui_reg.binding(surface).map_err(|_| Errno::ECANCELED)?;
+        if self.socks.peer_socket(pid, sock_id)? != b.endpoint {
+            return Err(Errno::ECANCELED);
+        }
+        Ok(Some(vfs::unix_sock::PickerRecipient {
+            pid: b.pid,
+            endpoint: b.endpoint,
+            surface,
+            session: self.instance_id.clone(),
+            generation: u64::from(self.gui_reg.epoch()),
+        }))
+    }
+
+    fn encode_rights_fd(
+        &mut self,
+        pid: u32,
+        sock_id: SockId,
+        rfd: RightsFd,
+    ) -> Result<(InFlightFd, bool), Errno> {
         match rfd {
             RightsFd::Kfd {
                 kfd,
@@ -5652,22 +5705,30 @@ impl KernelActor {
                 device,
                 ..
             } => {
+                let picker = self.check_gui_pick_delivery(pid, sock_id, kfd)?;
+                let consumed_pick = picker.is_some();
                 let file = self.vfs.get_file(pid, kfd)?;
-                Ok(InFlightFd::VfsFile {
-                    file,
-                    origin_pid: pid,
-                    origin_token: None,
-                    picker: None,
-                    is_dir,
-                    mount_ns: false,
-                    device,
-                    read: readable,
-                    writable,
-                    append,
-                    path_only,
-                })
+                let acc = file.access();
+                Ok((
+                    InFlightFd::VfsFile {
+                        file,
+                        origin_pid: pid,
+                        origin_token: None,
+                        picker,
+                        is_dir,
+                        mount_ns: false,
+                        device,
+                        read: readable || acc.reads(),
+                        writable: writable || acc.writes(),
+                        append,
+                        path_only: path_only || acc == vfs::Access::Path,
+                    },
+                    consumed_pick,
+                ))
             }
-            RightsFd::UnixSock { sock_id, .. } => Ok(InFlightFd::UnixSocket(sock_id as SockId)),
+            RightsFd::UnixSock { sock_id, .. } => {
+                Ok((InFlightFd::UnixSocket(sock_id as SockId), false))
+            }
             other @ (RightsFd::Pipe { .. }
             | RightsFd::PtyMaster { .. }
             | RightsFd::PtySlave { .. }) => {
@@ -5684,13 +5745,16 @@ impl KernelActor {
                     _ => unreachable!(),
                 };
                 self.rights_side_table.insert(handle, other);
-                Ok(InFlightFd::Pty {
-                    handle,
-                    master,
-                    number,
-                    readable,
-                    writable,
-                })
+                Ok((
+                    InFlightFd::Pty {
+                        handle,
+                        master,
+                        number,
+                        readable,
+                        writable,
+                    },
+                    false,
+                ))
             }
         }
     }
@@ -5698,12 +5762,14 @@ impl KernelActor {
     fn decode_rights_fd(
         &mut self,
         receiver_pid: u32,
+        receiver_sock: SockId,
         cloexec: bool,
         in_fd: InFlightFd,
     ) -> Result<RightsFd, Errno> {
         match in_fd {
             InFlightFd::VfsFile {
                 file,
+                picker,
                 is_dir,
                 device,
                 read,
@@ -5712,6 +5778,19 @@ impl KernelActor {
                 path_only,
                 ..
             } => {
+                if let Some(p) = picker {
+                    let valid = p.pid == receiver_pid
+                        && p.endpoint == receiver_sock
+                        && p.session == self.instance_id
+                        && p.generation == u64::from(self.gui_reg.epoch())
+                        && self
+                            .gui_reg
+                            .binding(p.surface)
+                            .is_ok_and(|b| b.pid == receiver_pid && b.endpoint == receiver_sock);
+                    if !valid {
+                        return Err(Errno::ECANCELED);
+                    }
+                }
                 let kfd = self.vfs.insert_file(receiver_pid, file, cloexec)?;
                 Ok(RightsFd::Kfd {
                     kfd,
@@ -7639,6 +7718,14 @@ impl KernelActor {
                 let _ = reply.send(res);
             }
             KernelCmd::CloseKfd { pid, kfd, reply } => {
+                if self
+                    .gui_state
+                    .pick_fds
+                    .get(&pid)
+                    .is_some_and(|(armed_kfd, _, _)| *armed_kfd == kfd)
+                {
+                    self.gui_state.pick_fds.remove(&pid);
+                }
                 let res = self.vfs.close(pid, kfd).await;
                 let _ = reply.send(res);
             }
@@ -8065,6 +8152,131 @@ impl KernelActor {
                 });
                 let _ = reply.send(res);
             }
+            KernelCmd::GuiInjectInput { event, reply } => {
+                let res = self.gui_reg.enqueue(os_gui_proto::SeatEvent::Input(event));
+                if res.is_ok() {
+                    self.wake.notify();
+                }
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiInjectDisplay { pid, event, reply } => {
+                let res = (|| {
+                    let (id, generation) = match &event {
+                        os_gui_proto::DisplayEvent::SurfaceDeviceLost {
+                            surface_id,
+                            generation,
+                            ..
+                        }
+                        | os_gui_proto::DisplayEvent::SurfaceReady {
+                            surface_id,
+                            generation,
+                            ..
+                        } => (*surface_id, *generation),
+                    };
+                    let b = self.gui_reg.binding(id)?;
+                    if b.pid != pid || !b.pixel || generation != b.generation {
+                        return Err(Errno::EACCES);
+                    }
+                    self.gui_reg.enqueue(os_gui_proto::SeatEvent::Display(event))
+                })();
+                if res.is_ok() {
+                    self.wake.notify();
+                }
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiSurfaceBinding { surface_id, reply } => {
+                let res = (|| {
+                    let b = self.gui_reg.binding(surface_id)?;
+                    let uid = self
+                        .proc_table
+                        .borrow()
+                        .proc(b.pid)
+                        .filter(|p| p.state != abi::ProcState::Zombie)
+                        .map(|p| p.cred.identity.id)
+                        .ok_or(Errno::ESTALE)?;
+                    let verified_service =
+                        self.verified_gui_images.get(&b.pid).map(|s| (*s).to_string());
+                    Ok(crate::gui_host::NativeSurfaceBindingInfo {
+                        pid: b.pid,
+                        endpoint: b.endpoint,
+                        generation: b.generation,
+                        pixel: b.pixel,
+                        uid,
+                        verified_service,
+                    })
+                })();
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiReadPinnedAsset {
+                pin_id,
+                surface_id,
+                offset,
+                length,
+                reply,
+            } => {
+                let res = async {
+                    if length == 0 || (length as usize) > crate::gui_host::MAX_GUI_PIN_READ_CHUNK {
+                        return Err(Errno::EINVAL);
+                    }
+                    let (file, size, owner_pid) =
+                        self.gui_state.lookup_pinned(pin_id, surface_id)?;
+                    let binding = self.gui_reg.binding(surface_id)?;
+                    if binding.pid != owner_pid {
+                        return Err(Errno::ESTALE);
+                    }
+                    if offset >= size {
+                        return Ok(Vec::new());
+                    }
+                    let to_read = (length as u64).min(size - offset) as usize;
+                    let mut buf = vec![0u8; to_read];
+                    let n = file.read_at(&mut buf, offset).await?;
+                    buf.truncate(n);
+                    Ok(buf)
+                }
+                .await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiPixelOp { pid, op } => {
+                match op {
+                    crate::gui_host::NativePixelOp::Paint {
+                        surface_id,
+                        generation,
+                        color,
+                    } => {
+                        if let Ok(b) = self.gui_reg.binding(surface_id)
+                            && b.pid == pid
+                            && b.pixel
+                            && b.generation == generation
+                        {
+                            self.gui_state.emit_pixel(crate::gui_host::NativePixelCmd::Paint {
+                                surface_id,
+                                owner_pid: pid,
+                                generation,
+                                color,
+                            });
+                            self.wake.notify();
+                        }
+                    }
+                    crate::gui_host::NativePixelOp::Resize {
+                        surface_id,
+                        width,
+                        height,
+                    } => {
+                        if let Ok(b) = self.gui_reg.binding(surface_id)
+                            && b.pid == pid
+                            && b.pixel
+                        {
+                            self.gui_state.emit_pixel(crate::gui_host::NativePixelCmd::Resize {
+                                surface_id,
+                                owner_pid: pid,
+                                width,
+                                height,
+                            });
+                            self.wake.notify();
+                        }
+                    }
+                }
+            }
             KernelCmd::TunPoll {
                 pid,
                 kfd,
@@ -8271,9 +8483,13 @@ impl KernelActor {
                     };
                     let mut encoded = Vec::with_capacity(fds.len());
                     let mut side_keys = Vec::new();
+                    let mut consumed_pick = false;
                     for rfd in fds {
-                        match self.encode_rights_fd(pid, rfd) {
-                            Ok(in_fd) => {
+                        match self.encode_rights_fd(pid, sock_id as SockId, rfd) {
+                            Ok((in_fd, pick_used)) => {
+                                if pick_used {
+                                    consumed_pick = true;
+                                }
                                 if let InFlightFd::Pty { handle, .. } = &in_fd {
                                     side_keys.push(*handle);
                                 }
@@ -8296,7 +8512,12 @@ impl KernelActor {
                         cred,
                         None,
                     ) {
-                        Ok(o) => o,
+                        Ok(o) => {
+                            if consumed_pick {
+                                self.gui_state.pick_fds.remove(&pid);
+                            }
+                            o
+                        }
                         Err(e) => {
                             for k in side_keys {
                                 self.rights_side_table.remove(&k);
@@ -8336,7 +8557,7 @@ impl KernelActor {
                     let mut out_fds = Vec::with_capacity(out.fds.len());
                     let mut out_flags = out.out_flags;
                     for in_fd in out.fds {
-                        match self.decode_rights_fd(pid, cloexec, in_fd) {
+                        match self.decode_rights_fd(pid, sock_id as SockId, cloexec, in_fd) {
                             Ok(r) => out_fds.push(r),
                             Err(_) => out_flags |= abi::socket::MSG_CTRUNC,
                         }
@@ -9405,6 +9626,7 @@ impl KernelActor {
         self.gui_unit_images.remove(&pid);
         self.netd_host.on_process_exit(pid, &mut self.socks);
         self.export_bridge.release_process(pid).await;
+        self.gui_state.on_process_exit(pid);
         self.gui_reg.process_exit(pid);
         self.tun_reg.process_exit(pid);
         let batch = self.socks.release_process(pid);
@@ -9915,14 +10137,19 @@ impl KernelActor {
                 flags,
                 mode,
             } => match Self::anchor_from_dirfd(dirfd, guest_fds, opened_kfds) {
-                Ok(anchor) => match self.vfs.openat(pid, anchor, &path, flags, mode).await {
-                    Ok(kfd) => {
-                        opened_kfds.insert(idx, kfd);
-                        let st = self.vfs.fstat(pid, kfd).await.unwrap_or_default();
-                        ret_ok(opened_with_stat(kfd, st))
+                Ok(anchor) => {
+                    self.gui_caller.set(Some(pid));
+                    let res = self.vfs.openat(pid, anchor, &path, flags, mode).await;
+                    self.gui_caller.set(None);
+                    match res {
+                        Ok(kfd) => {
+                            opened_kfds.insert(idx, kfd);
+                            let st = self.vfs.fstat(pid, kfd).await.unwrap_or_default();
+                            ret_ok(opened_with_stat(kfd, st))
+                        }
+                        Err(e) => ret_err(e),
                     }
-                    Err(e) => ret_err(e),
-                },
+                }
                 Err(e) => ret_err(e),
             },
             Call::FstatAt {
@@ -10929,7 +11156,7 @@ impl KernelActor {
 
         // Check `GUI_IOC_*`.
         if (0x4755_0000..=0x4755_00ff).contains(&request) {
-            return self.eval_gui_ioctl(pid, kfd, request, arg, guest_fds);
+            return self.eval_gui_ioctl(pid, kfd, request, arg, guest_fds).await;
         }
 
         let stat = match self.vfs.fstat(pid, kfd).await {
@@ -13186,7 +13413,7 @@ impl KernelActor {
         serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
     }
 
-    fn eval_gui_ioctl(
+    async fn eval_gui_ioctl(
         &mut self,
         pid: u32,
         kfd: u32,
@@ -13198,48 +13425,76 @@ impl KernelActor {
             Ok(f) => f,
             Err(e) => return ret_err(e),
         };
+        if file
+            .mount_pin()
+            .is_none_or(|p| p.fstype() != FsType::DevTmpFs)
+        {
+            return ret_err(Errno::ENOTTY);
+        }
         let dev = match self.gui_reg.check(pid, file.open_ref()) {
             Ok(d) => d,
             Err(e) => return ret_err(e),
         };
-        match request {
-            gui_ioctl::INFO => {
-                let versions = serde_json::from_value::<Vec<u32>>(
-                    arg.get("versions").cloned().unwrap_or(json!([1])),
-                )
-                .unwrap_or_else(|_| vec![1]);
-                let caps = serde_json::from_value::<Vec<String>>(
-                    arg.get("required").cloned().unwrap_or(json!([])),
-                )
-                .unwrap_or_default();
-                match os_gui_proto::negotiate(&versions, &caps) {
-                    Ok(ver) => ret_ok(json!({
-                        "version": ver,
-                        "capabilities": os_gui_proto::CAPABILITIES,
-                        "epoch": self.gui_reg.epoch(),
-                    })),
-                    Err(e) => ret_err(e),
-                }
-            }
-            gui_ioctl::NEXT_EVENT => {
-                if dev != GuiDevice::Input {
-                    return ret_err(Errno::ENOTTY);
-                }
-                match self.gui_reg.next() {
+        if request == gui_ioctl::INFO {
+            let versions = match serde_json::from_value::<Vec<u32>>(
+                arg.get("versions").cloned().unwrap_or(json!([1])),
+            ) {
+                Ok(v) => v,
+                Err(_) => return ret_err(Errno::EINVAL),
+            };
+            let caps = match serde_json::from_value::<Vec<String>>(
+                arg.get("required").cloned().unwrap_or(json!([])),
+            ) {
+                Ok(c) => c,
+                Err(_) => return ret_err(Errno::EINVAL),
+            };
+            return match os_gui_proto::negotiate(&versions, &caps) {
+                Ok(ver) => ret_ok(json!({
+                    "version": ver,
+                    "capabilities": os_gui_proto::CAPABILITIES,
+                    "epoch": self.gui_reg.epoch(),
+                })),
+                Err(e) => ret_err(e),
+            };
+        }
+        if dev == GuiDevice::Input && file.access().reads() {
+            return match request {
+                gui_ioctl::NEXT_EVENT => match self.gui_reg.next() {
                     Ok(ev) => ret_ok(ev),
                     Err(e) => ret_err(e),
-                }
+                },
+                gui_ioctl::POLL => ret_ok(self.gui_reg.ready()),
+                _ => ret_err(Errno::EOPNOTSUPP),
+            };
+        }
+        if dev != GuiDevice::Display || !file.access().writes() {
+            return ret_err(Errno::EBADF);
+        }
+        let resolve_kfd = |gfd: u32| -> Result<u32, Errno> {
+            if gfd >= SYS_KFD_OFFSET {
+                return Ok(gfd - SYS_KFD_OFFSET);
             }
-            gui_ioctl::POLL => {
-                if dev != GuiDevice::Input {
-                    return ret_err(Errno::ENOTTY);
+            match guest_fds.get(&gfd) {
+                Some(GuestFdKind::Kfd { kfd, .. }) => Ok(*kfd),
+                _ => Err(Errno::EBADF),
+            }
+        };
+        match request {
+            gui_ioctl::WATCH_SHELL | gui_ioctl::TAKE_SHELL => {
+                let nominee: u32 = match serde_json::from_value(arg) {
+                    Ok(n) => n,
+                    Err(_) => return ret_err(Errno::EINVAL),
+                };
+                let live = self.proc_table.borrow().alive_at_exec(nominee, pid);
+                if request == gui_ioctl::TAKE_SHELL {
+                    return ret_ok(self.gui_reg.take_shell(nominee) && live);
                 }
-                ret_ok(self.gui_reg.ready())
+                if live {
+                    self.gui_reg.watch_shell(nominee);
+                }
+                ret_ok(live)
             }
             gui_ioctl::DISPLAY_CMD => {
-                if dev != GuiDevice::Display {
-                    return ret_err(Errno::ENOTTY);
-                }
                 let cmd: os_gui_proto::DisplayCmd = match serde_json::from_value(arg) {
                     Ok(c) => c,
                     Err(_) => return ret_err(Errno::EINVAL),
@@ -13249,10 +13504,193 @@ impl KernelActor {
                     Err(e) => ret_err(e),
                 }
             }
-            gui_ioctl::PEER_ROLES => {
-                if dev != GuiDevice::Display {
-                    return ret_err(Errno::ENOTTY);
+            gui_ioctl::BIND_SURFACE => {
+                let b: os_gui_proto::BindSurface = match serde_json::from_value(arg) {
+                    Ok(b) => b,
+                    Err(_) => return ret_err(Errno::EINVAL),
+                };
+                let sock_id = match guest_fds.get(&b.socket_fd) {
+                    Some(GuestFdKind::UnixSock { sock_id, .. }) => *sock_id as SockId,
+                    _ => return ret_err(Errno::EBADF),
+                };
+                if self.socks.getsockname(pid, sock_id).ok().as_deref()
+                    != Some(os_gui_proto::SOCKET)
+                {
+                    return ret_err(Errno::EACCES);
                 }
+                let peer = match self.socks.peer_cred(pid, sock_id) {
+                    Ok(c) => c,
+                    Err(e) => return ret_err(e),
+                };
+                let peer_sock = match self.socks.peer_socket(pid, sock_id) {
+                    Ok(s) => s,
+                    Err(e) => return ret_err(e),
+                };
+                match self.gui_reg.bind(b.surface_id, peer.pid, peer_sock) {
+                    Ok(()) => ret_ok(Value::Null),
+                    Err(e) => ret_err(e),
+                }
+            }
+            gui_ioctl::SIMULATE_LOSS => {
+                let Some(id) = arg.as_u64() else {
+                    return ret_err(Errno::EINVAL);
+                };
+                let b = match self.gui_reg.binding(id) {
+                    Ok(b) => b,
+                    Err(e) => return ret_err(e),
+                };
+                if !b.pixel {
+                    return ret_err(Errno::EINVAL);
+                }
+                match self.gui_reg.enqueue(os_gui_proto::SeatEvent::Display(
+                    os_gui_proto::DisplayEvent::SurfaceDeviceLost {
+                        surface_id: id,
+                        generation: b.generation,
+                        reason: "simulated".into(),
+                        fallback: os_gui_proto::PixelBackend::Software2d,
+                    },
+                )) {
+                    Ok(()) => {
+                        self.wake.notify();
+                        ret_ok(Value::Null)
+                    }
+                    Err(e) => ret_err(e),
+                }
+            }
+            gui_ioctl::ARM_PICK => {
+                let (surface, request_id, gfd): (u64, u64, u32) = match serde_json::from_value(arg)
+                {
+                    Ok(v) => v,
+                    Err(_) => return ret_err(Errno::EINVAL),
+                };
+                let target_kfd = match resolve_kfd(gfd) {
+                    Ok(k) => k,
+                    Err(e) => return ret_err(e),
+                };
+                let target_file = match self.vfs.get_file(pid, target_kfd) {
+                    Ok(f) => f,
+                    Err(e) => return ret_err(e),
+                };
+                if target_file.access() != vfs::Access::Read {
+                    return ret_err(Errno::EBADF);
+                }
+                self.gui_state
+                    .pick_fds
+                    .insert(pid, (target_kfd, surface, request_id));
+                ret_ok(Value::Null)
+            }
+            gui_ioctl::CHECK_BUNDLE | gui_ioctl::READ_BUNDLE => {
+                let (gfd, offset) = if request == gui_ioctl::CHECK_BUNDLE {
+                    match serde_json::from_value::<u32>(arg) {
+                        Ok(fd) => (fd, None),
+                        Err(_) => return ret_err(Errno::EINVAL),
+                    }
+                } else {
+                    match serde_json::from_value::<(u32, u64)>(arg) {
+                        Ok((fd, off)) => (fd, Some(off)),
+                        Err(_) => return ret_err(Errno::EINVAL),
+                    }
+                };
+                let target_kfd = match resolve_kfd(gfd) {
+                    Ok(k) => k,
+                    Err(e) => return ret_err(e),
+                };
+                let target_file = match self.vfs.get_file(pid, target_kfd) {
+                    Ok(f) => f,
+                    Err(e) => return ret_err(e),
+                };
+                if target_file.access() != vfs::Access::Read
+                    || !crate::gui_host::is_native_local_bundle_file(
+                        &self.vfs,
+                        pid,
+                        &self.ext,
+                        &target_file,
+                    )
+                {
+                    return ret_err(Errno::EACCES);
+                }
+                let meta = match target_file.metadata().await {
+                    Ok(m) => m,
+                    Err(e) => return ret_err(e),
+                };
+                if meta.file_type != FileType::File {
+                    return ret_err(Errno::EINVAL);
+                }
+                if meta.size > os_gui_proto::MAX_BUNDLE as u64 {
+                    return ret_err(Errno::E2BIG);
+                }
+                let Some(offset) = offset else {
+                    return ret_ok(meta.size);
+                };
+                let len = crate::gui_host::GUI_BUNDLE_READ_CHUNK
+                    .min(meta.size.saturating_sub(offset) as usize);
+                let mut bytes = vec![0u8; len];
+                let n = match target_file.read_at(&mut bytes, offset).await {
+                    Ok(n) => n,
+                    Err(e) => return ret_err(e),
+                };
+                bytes.truncate(n);
+                ret_ok(abi::Bytes(bytes))
+            }
+            gui_ioctl::PIN_FD => {
+                let (surface_id, gfd, max_bytes): (u64, u32, u64) =
+                    match serde_json::from_value(arg) {
+                        Ok(v) => v,
+                        Err(_) => return ret_err(Errno::EINVAL),
+                    };
+                let cap = max_bytes.min(os_gui_proto::MAX_STREAM_ASSET_RANGE);
+                let binding = match self.gui_reg.binding(surface_id) {
+                    Ok(b) => b,
+                    Err(e) => return ret_err(e),
+                };
+                let target_kfd = match resolve_kfd(gfd) {
+                    Ok(k) => k,
+                    Err(e) => return ret_err(e),
+                };
+                let target_file = match self.vfs.get_file(pid, target_kfd) {
+                    Ok(f) => f,
+                    Err(e) => return ret_err(e),
+                };
+                if !target_file.access().reads() {
+                    return ret_err(Errno::EBADF);
+                }
+                let meta = match target_file.metadata().await {
+                    Ok(m) => m,
+                    Err(e) => return ret_err(e),
+                };
+                if meta.file_type != FileType::File {
+                    return ret_err(Errno::EINVAL);
+                }
+                if meta.size > cap {
+                    return ret_err(Errno::E2BIG);
+                }
+                let current = match self.gui_reg.binding(surface_id) {
+                    Ok(b) => b,
+                    Err(e) => return ret_err(e),
+                };
+                if current.pid != binding.pid || current.endpoint != binding.endpoint {
+                    return ret_err(Errno::ESTALE);
+                }
+                match self
+                    .gui_state
+                    .pin_fd(surface_id, binding.pid, target_file, meta.size)
+                {
+                    Ok(pin_id) => ret_ok(json!({ "pin_id": pin_id, "size": meta.size })),
+                    Err(e) => ret_err(e),
+                }
+            }
+            gui_ioctl::UNPIN_SURFACE => {
+                if let Some(pin_id) = arg.get("pin_id").and_then(Value::as_u64) {
+                    self.gui_state.unpin_by_id(pin_id);
+                    ret_ok(Value::Null)
+                } else if let Some(surface_id) = arg.get("surface_id").and_then(Value::as_u64) {
+                    self.gui_state.unpin_surface(surface_id);
+                    ret_ok(Value::Null)
+                } else {
+                    ret_err(Errno::EINVAL)
+                }
+            }
+            gui_ioctl::PEER_ROLES => {
                 let sock_gfd = match arg.as_u64().and_then(|v| u32::try_from(v).ok()) {
                     Some(n) => n,
                     None => return ret_err(Errno::EINVAL),
@@ -15103,6 +15541,7 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 gui_reg,
                 gui_caller,
                 _headless_gui: headless_gui,
+                gui_state: crate::gui_host::NativeGuiState::default(),
                 tun_reg,
                 overlay,
                 socks: UnixSocketTable::new(),
@@ -16646,6 +17085,7 @@ mod phase4_r2_tests {
             gui_reg,
             gui_caller,
             _headless_gui: headless_gui,
+            gui_state: crate::gui_host::NativeGuiState::default(),
             tun_reg,
             overlay,
             socks: UnixSocketTable::new(),
@@ -22538,6 +22978,14 @@ mod phase5_native_tests {
         dir: &std::path::Path,
         instance_id: &str,
     ) -> (KernelActor, Rc<NativeSqliteHeadStore>, Rc<NativePackStore>) {
+        build_p5_actor_with_gui(dir, instance_id, None).await
+    }
+
+    async fn build_p5_actor_with_gui(
+        dir: &std::path::Path,
+        instance_id: &str,
+        gui_event_tx: Option<mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
+    ) -> (KernelActor, Rc<NativeSqliteHeadStore>, Rc<NativePackStore>) {
         let hs = Rc::new(NativeSqliteHeadStore::open(dir).unwrap());
         let ps = Rc::new(NativePackStore::open(dir).unwrap());
         let clk: Rc<dyn Fn() -> Timespec> = Rc::new(now_timespec);
@@ -22574,12 +23022,18 @@ mod phase5_native_tests {
         let loop_reg = LoopRegistry::new();
         let gui_caller = Rc::new(Cell::new(None));
         let headless_gui = Rc::new(HeadlessHostAdapter::default());
+        let gui_state = crate::gui_host::NativeGuiState::new(gui_event_tx.clone());
         let (overlay, tun_sink) =
             NativeOverlayRuntime::new(NativeOverlayConfig::default(), Arc::clone(&wake));
-        let gui_reg = GuiDeviceRegistry::new(
-            Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
-            Rc::clone(&gui_caller),
+        let gui_sink: Rc<dyn os_gui_proto::GuiHostSink> = Rc::new(
+            crate::gui_host::NativeGuiSinkAdapter::new(
+                Rc::clone(&headless_gui),
+                Rc::clone(&gui_state.pinned_fds),
+                gui_event_tx,
+                Arc::clone(&wake),
+            ),
         );
+        let gui_reg = GuiDeviceRegistry::new(gui_sink, Rc::clone(&gui_caller));
         let tun_reg = Rc::new(TunRegistry::with_policy(
             tun_sink,
             Rc::clone(&gui_caller),
@@ -22725,6 +23179,7 @@ mod phase5_native_tests {
             gui_reg,
             gui_caller,
             _headless_gui: headless_gui,
+            gui_state,
             tun_reg,
             overlay,
             socks: UnixSocketTable::new(),
@@ -25510,6 +25965,847 @@ mod phase5_native_tests {
                 .await;
             actor_task.await.unwrap();
         }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_gui_phase1_all_14_ioctls_and_host_bridge() {
+        let dir = unique_p5_dir("gui-phase1-14-ioctls");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (gui_tx, mut gui_rx) = mpsc::unbounded_channel();
+            let (mut actor, _hs, _ps) =
+                build_p5_actor_with_gui(&dir, "gui-p1-14", Some(gui_tx)).await;
+
+            // Register PID 2 (pre-existing shell nominee), PID 3 (compositor exec'd after shell),
+            // and PID 4 (client spawned after compositor) so `alive_at_exec` security invariant holds!
+            let spawn_root = |actor: &KernelActor, name: &str| {
+                let mut spec = SpawnSpec::new(
+                    name,
+                    LocalCred::local_only(Identity::root(), 0o022),
+                    HOST_LABEL,
+                );
+                spec.ppid = Some(1);
+                actor
+                    .proc_table
+                    .borrow_mut()
+                    .spawn(spec, now_secs())
+                    .unwrap()
+                    .pid
+            };
+            let shell_pid = spawn_root(&actor, "desktop-shell");
+            let comp_pid = spawn_root(&actor, "compositor");
+            let client_pid = spawn_root(&actor, "terminal");
+            assert_eq!((shell_pid, comp_pid, client_pid), (2, 3, 4));
+            actor.vfs.fork_process(1, shell_pid, 0).unwrap();
+            actor.vfs.fork_process(1, comp_pid, 0).unwrap();
+            actor.vfs.fork_process(1, client_pid, 0).unwrap();
+            actor.verified_gui_images.insert(client_pid, "terminal");
+
+            // Seed `/dev/display` and `/dev/input` character nodes (matching `boot_stage1`).
+            {
+                let mut root_cred = Cred::root();
+                root_cred.umask = 0;
+                let dev_root = actor.dev_fs.root();
+                actor
+                    .dev_fs
+                    .mknod(&root_cred, &dev_root, "display", 0o600, "gui:display")
+                    .await
+                    .unwrap();
+                actor
+                    .dev_fs
+                    .mknod(&root_cred, &dev_root, "input", 0o600, "gui:input")
+                    .await
+                    .unwrap();
+            }
+
+            // Opening `/dev/display` without an explicit ServiceGrant device grant MUST fail EPERM.
+            actor.gui_caller.set(Some(comp_pid));
+            assert_eq!(
+                actor
+                    .vfs
+                    .openat(comp_pid, StartAnchor::Root, "/dev/display", abi::O_WRONLY, 0)
+                    .await
+                    .unwrap_err(),
+                Errno::EPERM
+            );
+            actor
+                .gui_reg
+                .grant(comp_pid, &["display".into(), "input".into()]);
+
+            // Claim `/dev/display` (O_WRONLY) and `/dev/input` (O_RDONLY) as `comp_pid`.
+            let disp_kfd = actor
+                .vfs
+                .openat(comp_pid, StartAnchor::Root, "/dev/display", abi::O_WRONLY, 0)
+                .await
+                .unwrap();
+            let input_kfd = actor
+                .vfs
+                .openat(comp_pid, StartAnchor::Root, "/dev/input", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            actor.gui_caller.set(None);
+
+            // 1. INFO
+            let empty_fds = BTreeMap::new();
+            let info = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::INFO,
+                    json!({ "versions": [1], "required": [] }),
+                    &empty_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(info["version"], 1);
+
+            // 2. WATCH_SHELL & 3. TAKE_SHELL (pre-existing shell_pid=2 succeeds; post-exec client_pid=4 fails)
+            let watched_late = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::WATCH_SHELL,
+                    json!(client_pid),
+                    &empty_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(watched_late, json!(false));
+            let watched = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::WATCH_SHELL,
+                    json!(shell_pid),
+                    &empty_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(watched, json!(true));
+            let taken = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::TAKE_SHELL,
+                    json!(shell_pid),
+                    &empty_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(taken, json!(true));
+            let taken_again = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::TAKE_SHELL,
+                    json!(shell_pid),
+                    &empty_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(taken_again, json!(false));
+
+            // Create `/run/gui/seat0.sock` listener (`comp_pid`) and connect `client_pid` + an unrelated socket.
+            actor
+                .vfs
+                .mkdirat(comp_pid, StartAnchor::Root, "/run/gui", 0o755)
+                .await
+                .unwrap();
+            let cred_comp = actor.peer_cred_for(comp_pid).unwrap();
+            let cred_client = actor.peer_cred_for(client_pid).unwrap();
+            let listener = actor
+                .socks
+                .create(comp_pid, SockType::Stream, cred_comp)
+                .unwrap();
+            let sock_node = actor
+                .vfs
+                .mksockat(comp_pid, StartAnchor::Root, os_gui_proto::SOCKET, 0o666)
+                .await
+                .unwrap();
+            let key = SocketInodeKey {
+                fs_id: sock_node.handle.fs.clone(),
+                node: sock_node.handle.node,
+            };
+            actor
+                .socks
+                .bind(
+                    comp_pid,
+                    listener,
+                    key.clone(),
+                    os_gui_proto::SOCKET.to_string(),
+                )
+                .unwrap();
+            actor.socks.listen(comp_pid, listener, 8, cred_comp).unwrap();
+
+            let client_sock = actor
+                .socks
+                .create(client_pid, SockType::Stream, cred_client)
+                .unwrap();
+            actor
+                .socks
+                .connect(
+                    client_pid,
+                    client_sock,
+                    &key,
+                    os_gui_proto::SOCKET.to_string(),
+                    cred_client,
+                )
+                .unwrap();
+            let accepted = actor.socks.accept(comp_pid, listener, cred_comp).unwrap();
+            let accepted_sock = accepted.sock_id;
+
+            let rogue_pair = actor
+                .socks
+                .socketpair(comp_pid, SockType::Stream, cred_comp)
+                .unwrap();
+            let rogue_a = rogue_pair.sock_a;
+
+            let mut comp_fds = BTreeMap::new();
+            comp_fds.insert(
+                10,
+                GuestFdKind::UnixSock {
+                    sock_id: u64::from(accepted_sock),
+                    sock_type: abi::socket::SOCK_STREAM,
+                    nonblock: false,
+                },
+            );
+            comp_fds.insert(
+                11,
+                GuestFdKind::UnixSock {
+                    sock_id: u64::from(rogue_a),
+                    sock_type: abi::socket::SOCK_STREAM,
+                    nonblock: false,
+                },
+            );
+
+            // 4. PEER_ROLES — seat socket grants builtin_app="terminal"; non-seat socket rejected EACCES.
+            let roles: os_gui_proto::PeerGrants = serde_json::from_value(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::PEER_ROLES,
+                        json!(10u32),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(roles.builtin_app.as_deref(), Some("terminal"));
+            assert_eq!(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::PEER_ROLES,
+                        json!(11u32),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+
+            // 5. BIND_SURFACE — bind surface 100 (Document) and surface 200 (Pixel) to `client_pid`.
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::BIND_SURFACE,
+                    json!(os_gui_proto::BindSurface {
+                        surface_id: 100,
+                        socket_fd: 10,
+                    }),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::BIND_SURFACE,
+                    json!(os_gui_proto::BindSurface {
+                        surface_id: 200,
+                        socket_fd: 10,
+                    }),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::BIND_SURFACE,
+                        json!(os_gui_proto::BindSurface {
+                            surface_id: 201,
+                            socket_fd: 11,
+                        }),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+
+            // 6. CHECK_BUNDLE & 7. READ_BUNDLE — accept local TmpFs O_RDONLY, reject O_RDWR and ShareFs.
+            let raw_bundle = serde_json::to_vec(&os_gui_proto::DocumentBundle {
+                html: "<p>ok</p>".into(),
+                css: "p{}".into(),
+                js: "console.log(1)".into(),
+            })
+            .unwrap();
+            write_vfs_file(&actor.vfs, "/bundle.json", &raw_bundle, 0o644).await;
+            let bundle_ro = actor
+                .vfs
+                .openat(comp_pid, StartAnchor::Root, "/bundle.json", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let bundle_rw = actor
+                .vfs
+                .openat(comp_pid, StartAnchor::Root, "/bundle.json", abi::O_RDWR, 0)
+                .await
+                .unwrap();
+
+            // Mount a non-local ShareFs directory and open a bundle there.
+            actor
+                .vfs
+                .mkdirat(comp_pid, StartAnchor::Root, "/remote", 0o755)
+                .await
+                .unwrap();
+            let remote_mem = Rc::new(MemFs::new(
+                FsId("sharefs:gui-p1".into()),
+                99,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1, 0)),
+            ));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &Cred::root(),
+                    Rc::new(MountBacking::new(remote_mem, FsType::ShareFs)),
+                    None,
+                    "sharefs",
+                    "/remote",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            write_vfs_file(&actor.vfs, "/remote/evil.json", &raw_bundle, 0o644).await;
+            let remote_ro = actor
+                .vfs
+                .openat(
+                    comp_pid,
+                    StartAnchor::Root,
+                    "/remote/evil.json",
+                    abi::O_RDONLY,
+                    0,
+                )
+                .await
+                .unwrap();
+
+            let insert_kfd = |map: &mut BTreeMap<u32, GuestFdKind>, gfd: u32, kfd: u32| {
+                map.insert(
+                    gfd,
+                    GuestFdKind::Kfd {
+                        kfd,
+                        is_dir: false,
+                        path_only: false,
+                        readable: true,
+                        writable: false,
+                        append: false,
+                        nonblock: false,
+                        device: None,
+                    },
+                );
+            };
+            insert_kfd(&mut comp_fds, 20, bundle_ro);
+            insert_kfd(&mut comp_fds, 21, bundle_rw);
+            insert_kfd(&mut comp_fds, 22, remote_ro);
+
+            let bundle_len = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::CHECK_BUNDLE,
+                    json!(20u32),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(bundle_len, json!(raw_bundle.len() as u64));
+            let chunk: abi::Bytes = serde_json::from_value(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::READ_BUNDLE,
+                        json!([20u32, 0u64]),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(chunk.0, raw_bundle);
+            assert_eq!(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::CHECK_BUNDLE,
+                        json!(21u32),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+            assert_eq!(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::CHECK_BUNDLE,
+                        json!(22u32),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+
+            // 8. DISPLAY_CMD — map Document surface 100 and Pixel surface 200; verify NativeGuiEvent forwarding.
+            let verified_doc = os_gui_proto::verify_document(
+                &os_gui_proto::DocumentSource {
+                    bundle_path: "/bundle.json".into(),
+                    expected_sha384: os_gui_proto::sha384_hex(&raw_bundle),
+                },
+                &raw_bundle,
+            )
+            .unwrap();
+            let rect = os_gui_proto::Rect {
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+            };
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::DISPLAY_CMD,
+                    json!(os_gui_proto::DisplayCmd::Map {
+                        surface_id: 100,
+                        owner_pid: client_pid,
+                        role: os_gui_proto::SurfaceRole::Window,
+                        rect,
+                        document: Some(verified_doc),
+                        app_id: Some("terminal".into()),
+                        generation: 1,
+                    }),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::DISPLAY_CMD,
+                    json!(os_gui_proto::DisplayCmd::Map {
+                        surface_id: 200,
+                        owner_pid: client_pid,
+                        role: os_gui_proto::SurfaceRole::Window,
+                        rect,
+                        document: None,
+                        app_id: None,
+                        generation: 1,
+                    }),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                gui_rx.try_recv().unwrap(),
+                crate::gui_host::NativeGuiEvent::Display(os_gui_proto::DisplayCmd::Map {
+                    surface_id: 100,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                gui_rx.try_recv().unwrap(),
+                crate::gui_host::NativeGuiEvent::Display(os_gui_proto::DisplayCmd::Map {
+                    surface_id: 200,
+                    ..
+                })
+            ));
+
+            // 9. SIMULATE_LOSS — reject Document surface 100 (EINVAL), accept Pixel surface 200.
+            assert_eq!(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        disp_kfd,
+                        gui_ioctl::SIMULATE_LOSS,
+                        json!(100u64),
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL
+            );
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::SIMULATE_LOSS,
+                    json!(200u64),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+
+            // 10. POLL & 11. NEXT_EVENT — read simulated loss from `/dev/input`.
+            assert_eq!(
+                actor
+                    .eval_gui_ioctl(comp_pid, input_kfd, gui_ioctl::POLL, Value::Null, &comp_fds)
+                    .await
+                    .into_result()
+                    .unwrap(),
+                json!(1)
+            );
+            let ev: os_gui_proto::SeatEvent = serde_json::from_value(
+                actor
+                    .eval_gui_ioctl(
+                        comp_pid,
+                        input_kfd,
+                        gui_ioctl::NEXT_EVENT,
+                        Value::Null,
+                        &comp_fds,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                ev,
+                os_gui_proto::SeatEvent::Display(os_gui_proto::DisplayEvent::SurfaceDeviceLost {
+                    surface_id: 200,
+                    generation: 1,
+                    ..
+                })
+            ));
+
+            // 12. PIN_FD & 13. UNPIN_SURFACE + KernelCmd::GuiReadPinnedAsset + auto-unpin on Unmap.
+            write_vfs_file(&actor.vfs, "/asset.txt", b"0123456789abcdef", 0o644).await;
+            let asset_kfd = actor
+                .vfs
+                .openat(comp_pid, StartAnchor::Root, "/asset.txt", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            insert_kfd(&mut comp_fds, 23, asset_kfd);
+            let pin_resp = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::PIN_FD,
+                    json!([100u64, 23u32, 1024u64]),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let pin_id = pin_resp["pin_id"].as_u64().unwrap();
+            assert_eq!(pin_resp["size"].as_u64().unwrap(), 16);
+
+            let (tx_r, rx_r) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiReadPinnedAsset {
+                    pin_id,
+                    surface_id: 100,
+                    offset: 4,
+                    length: 6,
+                    reply: tx_r,
+                })
+                .await;
+            assert_eq!(rx_r.await.unwrap().unwrap(), b"456789");
+
+            let (tx_bad, rx_bad) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiReadPinnedAsset {
+                    pin_id,
+                    surface_id: 200,
+                    offset: 0,
+                    length: 4,
+                    reply: tx_bad,
+                })
+                .await;
+            assert_eq!(rx_bad.await.unwrap().unwrap_err(), Errno::EACCES);
+
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::UNPIN_SURFACE,
+                    json!({ "pin_id": pin_id }),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let (tx_gone, rx_gone) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiReadPinnedAsset {
+                    pin_id,
+                    surface_id: 100,
+                    offset: 0,
+                    length: 4,
+                    reply: tx_gone,
+                })
+                .await;
+            assert_eq!(rx_gone.await.unwrap().unwrap_err(), Errno::ENOENT);
+
+            // Re-pin on surface 100 and verify DisplayCmd::Unmap automatically clears it.
+            let pin2 = actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::PIN_FD,
+                    json!([100u64, 23u32, 1024u64]),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap()["pin_id"]
+                .as_u64()
+                .unwrap();
+
+            // 14. ARM_PICK — arm asset_kfd for surface 100, reject rogue socket with ECANCELED, deliver to bound peer!
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::ARM_PICK,
+                    json!([100u64, 77u64, 23u32]),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            let pick_rfd = RightsFd::Kfd {
+                kfd: asset_kfd,
+                is_dir: false,
+                path_only: false,
+                readable: true,
+                writable: false,
+                append: false,
+                nonblock: false,
+                device: None,
+            };
+            let (tx_rogue, rx_rogue) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::SockSendMsg {
+                    pid: comp_pid,
+                    sock_id: u64::from(rogue_a),
+                    data: b"x".to_vec(),
+                    fds: vec![pick_rfd.clone()],
+                    addr: None,
+                    flags: 0,
+                    reply: tx_rogue,
+                })
+                .await;
+            assert_eq!(rx_rogue.await.unwrap().unwrap_err(), Errno::ECANCELED);
+
+            let (tx_ok_pick, rx_ok_pick) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::SockSendMsg {
+                    pid: comp_pid,
+                    sock_id: u64::from(accepted_sock),
+                    data: b"picked".to_vec(),
+                    fds: vec![pick_rfd],
+                    addr: None,
+                    flags: 0,
+                    reply: tx_ok_pick,
+                })
+                .await;
+            assert_eq!(rx_ok_pick.await.unwrap().unwrap(), 6);
+            let (tx_recv, rx_recv) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::SockRecvMsg {
+                    pid: client_pid,
+                    sock_id: u64::from(client_sock),
+                    max_bytes: 32,
+                    max_fds: 4,
+                    flags: 0,
+                    reply: tx_recv,
+                })
+                .await;
+            let recvd = rx_recv.await.unwrap().unwrap();
+            assert_eq!(recvd.data, b"picked");
+            assert_eq!(recvd.fds.len(), 1);
+
+            // KernelCmd::GuiSurfaceBinding, GuiInjectDisplay, GuiInjectInput, GuiPixelOp
+            let (tx_b, rx_b) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiSurfaceBinding {
+                    surface_id: 200,
+                    reply: tx_b,
+                })
+                .await;
+            let info200 = rx_b.await.unwrap().unwrap();
+            assert_eq!(info200.pid, client_pid);
+            assert!(info200.pixel);
+            assert_eq!(info200.generation, 1);
+            assert_eq!(info200.verified_service.as_deref(), Some("terminal"));
+
+            let (tx_bad_d, rx_bad_d) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiInjectDisplay {
+                    pid: 99,
+                    event: os_gui_proto::DisplayEvent::SurfaceReady {
+                        surface_id: 200,
+                        generation: 1,
+                        backend: os_gui_proto::PixelBackend::WebGpu,
+                        width: 320,
+                        height: 200,
+                    },
+                    reply: tx_bad_d,
+                })
+                .await;
+            assert_eq!(rx_bad_d.await.unwrap().unwrap_err(), Errno::EACCES);
+
+            let (tx_good_d, rx_good_d) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiInjectDisplay {
+                    pid: client_pid,
+                    event: os_gui_proto::DisplayEvent::SurfaceReady {
+                        surface_id: 200,
+                        generation: 1,
+                        backend: os_gui_proto::PixelBackend::WebGpu,
+                        width: 320,
+                        height: 200,
+                    },
+                    reply: tx_good_d,
+                })
+                .await;
+            rx_good_d.await.unwrap().unwrap();
+
+            // Pixel ops: valid owner+gen emits NativePixelCmd; wrong PID or stale gen is dropped!
+            actor
+                .handle_cmd(KernelCmd::GuiPixelOp {
+                    pid: 99,
+                    op: crate::gui_host::NativePixelOp::Paint {
+                        surface_id: 200,
+                        generation: 1,
+                        color: 0xff0000,
+                    },
+                })
+                .await;
+            actor
+                .handle_cmd(KernelCmd::GuiPixelOp {
+                    pid: client_pid,
+                    op: crate::gui_host::NativePixelOp::Paint {
+                        surface_id: 200,
+                        generation: 999,
+                        color: 0xff0000,
+                    },
+                })
+                .await;
+            assert!(gui_rx.try_recv().is_err());
+            actor
+                .handle_cmd(KernelCmd::GuiPixelOp {
+                    pid: client_pid,
+                    op: crate::gui_host::NativePixelOp::Paint {
+                        surface_id: 200,
+                        generation: 1,
+                        color: 0x297268,
+                    },
+                })
+                .await;
+            actor
+                .handle_cmd(KernelCmd::GuiPixelOp {
+                    pid: client_pid,
+                    op: crate::gui_host::NativePixelOp::Resize {
+                        surface_id: 200,
+                        width: 640,
+                        height: 480,
+                    },
+                })
+                .await;
+            assert_eq!(
+                gui_rx.try_recv().unwrap(),
+                crate::gui_host::NativeGuiEvent::Pixel(crate::gui_host::NativePixelCmd::Paint {
+                    surface_id: 200,
+                    owner_pid: client_pid,
+                    generation: 1,
+                    color: 0x297268,
+                })
+            );
+            assert_eq!(
+                gui_rx.try_recv().unwrap(),
+                crate::gui_host::NativeGuiEvent::Pixel(crate::gui_host::NativePixelCmd::Resize {
+                    surface_id: 200,
+                    owner_pid: client_pid,
+                    width: 640,
+                    height: 480,
+                })
+            );
+
+            // Unmap surface 100 -> automatically releases pin2!
+            actor
+                .eval_gui_ioctl(
+                    comp_pid,
+                    disp_kfd,
+                    gui_ioctl::DISPLAY_CMD,
+                    json!(os_gui_proto::DisplayCmd::Unmap { surface_id: 100 }),
+                    &comp_fds,
+                )
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                actor.gui_state.lookup_pinned(pin2, 100).err(),
+                Some(Errno::ENOENT)
+            );
+        });
         let _ = fs::remove_dir_all(&dir);
     }
 }

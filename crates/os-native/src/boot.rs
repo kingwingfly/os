@@ -41,6 +41,9 @@ pub struct NativeBootConfig {
     pub overlay: NativeOverlayConfig,
     /// TPM 2.0 device specification (`auto`, `/dev/tpmrm0`, `swtpm:...`, `sim`, `sim:<state-file>`).
     pub tpm2_device: String,
+    /// Optional native GUI host event channel receiving verified [`crate::gui_host::NativeGuiEvent`]s
+    /// emitted by `/dev/display` and `os.gui_{paint,resize}` (#148 Phase 1).
+    pub gui_event_tx: Option<mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
 }
 
 impl NativeBootConfig {
@@ -63,7 +66,17 @@ impl NativeBootConfig {
             netd: NativeNetdConfig::default(),
             overlay: NativeOverlayConfig::default(),
             tpm2_device: crate::tpm_ctl::DEFAULT_TPM2_DEVICE_SPEC.to_string(),
+            gui_event_tx: None,
         }
+    }
+
+    /// Attach a native windowing event channel for receiving [`crate::gui_host::NativeGuiEvent`]s.
+    pub fn with_gui_events(
+        mut self,
+        tx: mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>,
+    ) -> Self {
+        self.gui_event_tx = Some(tx);
+        self
     }
 }
 
@@ -173,6 +186,7 @@ impl NativeOsHost {
         let actor_netd = cfg.netd.clone();
         let actor_overlay = cfg.overlay.clone();
         let actor_tpm2_device = cfg.tpm2_device.clone();
+        let actor_gui_event_tx = cfg.gui_event_tx.clone();
 
         let actor_thread = std::thread::Builder::new()
             .name("os-kernel-actor".to_string())
@@ -201,6 +215,7 @@ impl NativeOsHost {
                         actor_netd,
                         actor_overlay,
                         actor_tpm2_device,
+                        actor_gui_event_tx,
                     )
                     .await
                     {
@@ -794,6 +809,119 @@ impl NativeOsHost {
             signal,
             stdout,
             stderr,
+        })
+    }
+
+    /// Spawn a detached guest process (reaped by PID 1) without blocking for exit,
+    /// returning its allocated PID (used for GUI clients and background tools).
+    pub fn spawn_detached_command(
+        &self,
+        uid: u32,
+        argv: Vec<String>,
+        extra_env: Vec<String>,
+        cwd: Option<String>,
+    ) -> Result<u32, Errno> {
+        if argv.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        let (user_label, home) = self.lookup_user_label_and_home(uid);
+        let mut env = vec![
+            "PATH=/usr/local/bin:/usr/bin:/bin:/sbin".to_string(),
+            format!("HOME={home}"),
+            format!("USER={user_label}"),
+            "TERM=xterm-256color".to_string(),
+        ];
+        env.extend(extra_env);
+
+        let mut fds = BTreeMap::new();
+        fds.insert(
+            0,
+            GuestFdEntry {
+                kind: GuestFdKind::NullIn,
+                cloexec: false,
+            },
+        );
+        fds.insert(
+            1,
+            GuestFdEntry {
+                kind: GuestFdKind::HostLog { fd: 1 },
+                cloexec: false,
+            },
+        );
+        fds.insert(
+            2,
+            GuestFdEntry {
+                kind: GuestFdKind::HostLog { fd: 2 },
+                cloexec: false,
+            },
+        );
+
+        spawn_and_launch(
+            &self.kernel,
+            &self.runtime,
+            SpawnProcessReq {
+                parent_pid: 1,
+                argv,
+                env,
+                cwd: cwd.unwrap_or_else(|| "/".to_string()),
+                pgroup: None,
+                cgroup: None,
+                service_grant: None,
+                umask: 0o022,
+                fds,
+                dup_kfds: Vec::new(),
+                close_kfds: Vec::new(),
+                clear_cloexec_kfds: Vec::new(),
+                signals: None,
+                ctty: None,
+                setsid: true,
+                host_owned: false,
+                host_uid: Some(uid),
+            },
+        )
+    }
+
+    /// Inject a host-originated GUI input event into `/dev/input` (`Boundary::Gui` v1).
+    pub fn inject_gui_input(&self, event: os_gui_proto::InputEvent) -> Result<(), Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiInjectInput { event, reply })
+    }
+
+    /// Inject a surface-owner pixel display event (`SurfaceReady` / `SurfaceDeviceLost`) into
+    /// `/dev/input`, verified strictly against the surface's live pixel binding & generation.
+    pub fn inject_gui_display(
+        &self,
+        pid: u32,
+        event: os_gui_proto::DisplayEvent,
+    ) -> Result<(), Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiInjectDisplay { pid, event, reply })
+    }
+
+    /// Query live kernel-verified ownership metadata for a mapped GUI surface.
+    pub fn gui_surface_binding(
+        &self,
+        surface_id: u64,
+    ) -> Result<crate::gui_host::NativeSurfaceBindingInfo, Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiSurfaceBinding { surface_id, reply })
+    }
+
+    /// Read a bounded byte range (`<= 1 MiB`) from a kernel-pinned GUI asset FD (`PIN_FD`),
+    /// verified against `surface_id` with zero path TOCTOU.
+    pub fn read_gui_pinned_asset(
+        &self,
+        pin_id: u64,
+        surface_id: u64,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, Errno> {
+        self.kernel.call_sync(|reply| KernelCmd::GuiReadPinnedAsset {
+            pin_id,
+            surface_id,
+            offset,
+            length,
+            reply,
         })
     }
 

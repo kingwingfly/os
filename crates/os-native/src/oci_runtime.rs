@@ -3271,6 +3271,7 @@ async fn boot_oci_actor(
             gui_reg,
             gui_caller,
             _headless_gui: headless_gui,
+            gui_state: crate::gui_host::NativeGuiState::default(),
             tun_reg,
             overlay,
             socks: UnixSocketTable::new(),

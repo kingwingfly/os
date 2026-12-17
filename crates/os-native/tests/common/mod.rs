@@ -63,6 +63,7 @@ impl Drop for TempDir {
 }
 
 /// Boot a fresh `NativeOsHost` against the signed Release v2 bundle in `state_dir`.
+#[allow(dead_code)]
 pub fn boot_host(state_dir: &Path, spawn_console_shell: bool) -> NativeOsHost {
     let mut cfg = NativeBootConfig::new(test_bundle_dir(), state_dir.to_path_buf());
     cfg.trust_path = Some(test_trust_path());

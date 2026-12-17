@@ -11,11 +11,13 @@ import {
   createVaultHost,
 } from '../web/kernel/vault-host.js';
 import {
+  FORBIDDEN_WASM_GUI_RE,
   FORBIDDEN_WASM_TPM2_RE,
   WASM_TPM2_ISOLATION_CHECKS,
   checkPqcDependencyIsolation,
   checkWasmAssetSizes,
   checkWasmTpm2DependencyIsolation,
+  findForbiddenNativeGuiCrates,
   findForbiddenNativeTpm2Crates,
   parseCargoTreeDepthEntries,
 } from '../scripts/conformance/check-browser.mjs';
@@ -220,6 +222,29 @@ test('node scripts/conformance/check-browser.mjs executes and passes end-to-end'
     { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 16 << 20 },
   );
   assert.match(out, /native-tpm2=0/);
+  assert.match(out, /native-gui=0/);
   assert.match(out, /aws-lc-sys=0/);
   assert.match(out, /ed25519=0/);
+});
+
+test('check-browser.mjs native-GUI ban regex enforces strict WASM isolation (#148)', () => {
+  for (const name of ['os-native-gui', 'tao', 'wry', 'wgpu', 'winit', 'gtk4', 'gdk4', 'webkit2gtk', 'javascriptcore']) {
+    assert.equal(FORBIDDEN_WASM_GUI_RE.test(name), true, `expected '${name}' to match FORBIDDEN_WASM_GUI_RE`);
+  }
+  for (const name of ['os-gui-proto', 'os-client-kernel', 'os-services', 'os-native']) {
+    assert.equal(FORBIDDEN_WASM_GUI_RE.test(name), false, `expected '${name}' not to match FORBIDDEN_WASM_GUI_RE`);
+  }
+  const cleanTree = parseCargoTreeDepthEntries([
+    '0os-native-gui v0.1.0 (/repo/crates/os-native-gui)',
+    '0os-client-kernel v0.1.0 (/repo/crates/client-kernel)',
+    '1os-gui-proto v0.1.0 (/repo/crates/gui-proto)',
+  ].join('\n'));
+  assert.deepEqual(findForbiddenNativeGuiCrates(cleanTree, { allowWorkspaceRootOsNativeGui: true }), []);
+  assert.deepEqual(findForbiddenNativeGuiCrates(cleanTree, { allowWorkspaceRootOsNativeGui: false }), ['os-native-gui']);
+  const leakedTree = parseCargoTreeDepthEntries([
+    '0os-native v0.1.0 (/repo/crates/os-native)',
+    '1wgpu v25.0.0',
+    '1wry v0.50.0',
+  ].join('\n'));
+  assert.deepEqual(findForbiddenNativeGuiCrates(leakedTree, { allowWorkspaceRootOsNativeGui: true }), ['wgpu', 'wry']);
 });

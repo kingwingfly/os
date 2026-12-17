@@ -439,9 +439,19 @@ impl ProcessHost {
     }
 
     pub fn close_guest_fd(&mut self, fd: u32) -> Result<(), Errno> {
-        let entry = self.fds.remove(&fd).ok_or(Errno::EBADF)?;
-        self.drop_fd_kind(entry.kind);
-        Ok(())
+        if let Some(entry) = self.fds.remove(&fd) {
+            self.drop_fd_kind(entry.kind);
+            return Ok(());
+        }
+        if fd >= crate::kernel_actor::SYS_KFD_OFFSET {
+            let kfd = fd - crate::kernel_actor::SYS_KFD_OFFSET;
+            return self.kernel.call_sync(|reply| KernelCmd::CloseKfd {
+                pid: self.pid,
+                kfd,
+                reply,
+            });
+        }
+        Err(Errno::EBADF)
     }
 
     pub fn drop_fd_kind(&self, kind: GuestFdKind) {
