@@ -1,6 +1,6 @@
-# GUI, Desktop Apps, Stage 0 Menu, Greeter, & Live Present
+# GUI, Desktop Apps, Greeter, & Live Present
 
-## 1. Wayland-Style Compositor Architecture (`Boundary::Gui` v1)
+## 1. Wayland-Style Compositor (`Boundary::Gui` v1)
 
 GUI applications are unprivileged WASI processes that never access the browser DOM directly:
 
@@ -11,80 +11,46 @@ App WASM Process (Web Worker)
                                                                ── Worker RPC ──▶ HostPresentationAdapter (DOM)
 ```
 
-- **Protocol**: `crates/gui-proto` (`SurfaceId`, `SurfaceSpec`, `SurfaceKind`, `Portal`, sealed bundle verification).
-- **Authority**: `/usr/bin/compositor` (`crates/services/src/compositor.rs`) verifies peer identity via `SO_PEERCRED` and owns window geometry, z-order, focus, modal grab, minimize/maximize/snap state, and drag leases.
-- **Window chrome & 60 FPS drag**: `HostPresentationAdapter` (`web/gui/host-adapter.js`) renders `.surface` frames and titlebars positioned via `translate3d(...)`. Drag/resize uses bounded **`LocalLease`** geometry computed directly at display refresh rate and committed back to the compositor on release.
+- **Protocol & authority**: `crates/gui-proto` (`SurfaceId`, `SurfaceSpec`, `SurfaceKind`, `Portal`, bundle hashing) and `/usr/bin/compositor` (`crates/services/src/compositor.rs`, verifying `SO_PEERCRED` and owning geometry, z-order, focus, modal grab, and drag leases). `HostPresentationAdapter` (`web/gui/host-adapter.js`) renders `.surface` chrome using `translate3d` and bounded 60 FPS **`LocalLease`** drag/resize geometry committed back on release.
+- **Surface kinds**:
+  - **`SurfaceKind::Document`** (all **8** built-in apps): Hash-pinned HTML/CSS/JS bundle inside `<iframe sandbox="allow-scripts">` (`web/gui/document-frame.js`, opaque origin `null`, zero cookies/storage/DOM access), communicating via dual `MessagePort`s (`<= 4096 B` JSON chunks) plus kernel-pinned range reads (`window.gui.requestAssetRange`).
+  - **`SurfaceKind::Pixel`**: Transferred `OffscreenCanvas` (`web/gui/pixel-surface.js`) rendering via WebGPU with Software 2D fallback on `device.lost`.
+  - **`SurfaceKind::Host`**: Forbidden (`EPERM`) for ordinary apps; shell/greeter only.
+- **Unified Portal IPC (`crates/gui-proto/src/portal.rs`, `web/gui/compat-bridge.js`, `web/app.js`)**:
+  - Privileged browser actions require typed Portal messages checked against `SurfaceId`, capability flags, and trusted user activation (`e.isTrusted`).
+  - `AccountPortalAction` allowlists same-origin control-plane paths (`/api/cloud/*`, `/api/volumes/members-keys`, `/api/volumes/<vol>/dek-requests*`) and executes sensitive PQC operations inside the kernel Worker so plaintext vault seeds never enter untrusted Settings iframes.
+  - Reserved shortcuts (`Alt+F4`, `Alt+` `` ` ``, `Ctrl+Alt+Arrows`, `Ctrl+Alt+L`) and Light/Dark theme updates travel on `controlPort`.
 
-### Surface Kinds
-- **`SurfaceKind::Document`** (all 7 built-in apps): Hash-pinned HTML/CSS/JS bundle loaded in `<iframe sandbox="allow-scripts">` (`web/gui/document-frame.js`, opaque origin `null`, zero cookies/storage/DOM access). Talks to its owning Rust app process via dual `MessagePort`s (`window.gui.send` / `onmessage`, `<= 4096 B` JSON chunks via `crates/services/src/gui_doc.rs`) plus bounded kernel-pinned range reads (`window.gui.requestAssetRange`) for large PDFs, media, and images.
-- **`SurfaceKind::Pixel`**: Calls `canvas.transferControlToOffscreen()` and transfers the `OffscreenCanvas` directly to the owning app Worker (`web/gui/pixel-surface.js`), rendering via WebGPU with automatic Software 2D fallback on `device.lost`.
-- **`SurfaceKind::Host`**: Retired for all normal windows (`EPERM` for ordinary apps); restricted to privileged shell/greeter roles.
+## 2. Session Switching, Power Actions, & Soft-Reboot GUI Restart
 
-### Unified Portal IPC (`AccountPortal`, `Mounts`, `Desktop`) & Security
-- Privileged browser actions go through typed **Portal** messages (`crates/gui-proto/src/portal.rs`, bridged in `web/gui/compat-bridge.js` and `web/app.js`) authorized by `SurfaceId`, capability flags, and trusted user activation (`e.isTrusted`).
-- **`AccountPortalAction`** strictly allowlists same-origin control-plane paths (`/api/cloud/*`, `/api/volumes/members-keys`, `/api/volumes/<vol>/dek-requests*` via `valid_cloud_api_path`) and executes sensitive PQC operations inside the kernel Worker (`CloudSignIn`, `CloudRegister`, `CloudSignOut`, `CloudSudo`, `CreateSaKey`/`FinalizeSaKey`, `GeneratePublisherKey`, `RewrapPublisherKey`, `PublishCatalogDdi`, `VerifyCatalog`, `ApproveDekRequest`, `RotateVolumeDek`, `VaultAction`) so plaintext secrets never enter untrusted Settings iframes.
-- Reserved compositor shortcuts (`Alt+F4`, `Alt+` `` ` ``, `Ctrl+Alt+Arrows`, `Ctrl+Alt+L`) and live Light/Dark theme propagation travel on the dedicated `controlPort`.
+- **Clean local bootstrap & `systemd-homed` switching**: Fresh local roots start root-only (`root` passwordless for local bootstrap; no `user:1000`). The Lock / Switch User greeter (`crates/frontend/src/greeter.rs`) reads `/etc/passwd` plus active `homed` accounts (`60001..=60513`); switching spawns `user-session@<uid>.service`, rotates the login session, clears one-time secret modals, and emits `gui-session-rebind` to relaunch apps under the unprivileged UID.
+- **Ordered power actions**: Topbar system menu exposes **Reboot…**, **Reboot to Boot Menu** (`reboot --boot-menu`), and **Power Off** (`poweroff`), serialized through `system_power_action` for ordered PID 1 unmount/flush of `/` and `/boot` ESP plus vault zeroization. Clean `poweroff` displays `.system-poweroff-overlay` with **Power On** and **Boot Menu** buttons.
+- **Stage 2 soft-reboot GUI restart**: On in-place `systemd-soft-reboot`, the kernel emits `system-soft-reboot` without reloading the tab; `compat-bridge.js` dispatches `os:soft-reboot` and runs `restartGraphicalAfterSoftReboot()` with exponential backoff (`50..500 ms`, `12 s` deadline) to reattach `/usr/bin/desktop-shell` and surfaces on the new root.
 
----
+## 3. Built-in Applications (8 Native WASI Apps)
 
-## 2. Clean Fresh Local OS, Power Actions, & Stage 2 Soft-Reboot GUI Restart
-
-- **Clean Fresh Local OS & Unprivileged Desktop under `systemd-homed`**:
-  - Fresh local `os-cowfs` roots seed a clean root-only `/etc/{passwd,group,shadow,sudoers}` with **no pre-seeded `user:1000`** (`crates/kernel/src/accounts.rs`); `root` starts passwordless (`root::0:0:99999:7:::`) strictly for trusted local TTY/seat bootstrap.
-  - Unprivileged human desktop accounts (`60001..=60513`) are created and activated via `systemd-homed` (`homectl`) and projected read-only into `/run/systemd/userdb/{passwd,group}`.
-  - The in-session Lock / Switch User greeter (`crates/frontend/src/greeter.rs`, `crates/client-kernel/src/gui_bridge.rs`) reads both `/etc/passwd` and active `homed` accounts (`local_lock_status_with_homed`). Switching to an active `homed` account via `gui_greeter_switch_user` spawns `user-session@<uid>.service`, rotates the kernel login session, dismisses any displayed one-time secret modals, and emits `gui-session-rebind` (`web/gui/compat-bridge.js`) to relaunch desktop apps under the unprivileged `homed` UID.
-- **Ordered Power Actions (`poweroff`, `reboot`, `reboot-boot-menu`)**:
-  - Topbar system menu (`crates/frontend/src/lib.rs`, `crates/frontend/src/desktop.rs`) exposes **Reboot…** (`reboot`), **Reboot to Boot Menu** (`reboot-boot-menu`, equivalent to `reboot --boot-menu`), and **Power Off** (`poweroff`), serialized through `system_power_action` (`web/gui/compat-bridge.js`, `web/kernel/client.js`).
-  - Each action drives ordered PID 1 shutdown, clean unmount, and durable flush/close of both `/` and `/boot` ESP, while immediately dismissing secret dialogs and zeroizing volatile Worker vault custody on `poweroff`.
-  - Clean `poweroff` emits `system-poweroff` and presents the `.system-poweroff-overlay` modal (`crates/frontend/src/lib.rs`) with explicit **Power On** and **Boot Menu** recovery buttons.
-- **Stage 2 Soft-Reboot GUI Session Restart (`web/gui/compat-bridge.js`)**:
-  - When PID 1 executes an in-place Stage 2 `systemd-soft-reboot` (`systemctl soft-reboot` / `updatectl update --soft-reboot`), the kernel emits `system-soft-reboot` without reloading the browser tab.
-  - `compat-bridge.js` dispatches `window` event `os:soft-reboot` and runs `restartGraphicalAfterSoftReboot()` with bounded exponential-backoff retries (`50..500 ms` up to a `12 s` deadline) across transient socket-cutover errors (`ECONNRESET`/`ENOENT`/`ECONNREFUSED`/`EAGAIN`/`EPIPE`), reattaching `/usr/bin/desktop-shell` and desktop surfaces seamlessly on the new immutable root.
-
----
-
-## 3. Built-in Applications (7 Native WASI Apps)
-
-Supervised by `/usr/bin/compositor` and `/usr/bin/desktop-shell` with a Liquid Glass GNOME-style topbar, Quick Settings, and Dock:
+Supervised by `/usr/bin/compositor` and `/usr/bin/desktop-shell` with a Liquid Glass topbar, Quick Settings, and Dock:
 
 | App | Binary | Highlights |
 | --- | --- | --- |
-| **Terminal** | `/usr/bin/terminal` + `/usr/bin/osh` | Multi-tab UNIX 98 PTY (`/dev/ptmx` → `/dev/pts/N`), starts in the active user's `$HOME` (`/root` on initial local bootstrap, `/home/<user>` under `systemd-homed`), new tabs inherit active tab `cwd`, full POSIX job control (`Ctrl+C`/`Ctrl+Z`/`fg`/`bg`), console sharing. |
-| **Files** | `/usr/bin/files` | Local & CloudFS browser, sidebar mounts, parent (`Up`) & `Home` toolbar buttons, uploads, live CloudFS inotify refresh via `/api/events`. |
-| **Mounts** | `/usr/bin/mounts` | 3-tab Liquid Glass UI (**Mounts**, **Add / Connect**, **Sharing**), OPFS / Host Folder / `os-local-helper` / WebRTC Shared Folder flows, inline RO/RW remount, floating toasts. |
-| **Editor** | `/usr/bin/editor` | CodeMirror 6 syntax-highlighted editor, draft recovery, conflict detection, read-only guards. |
-| **Preview** | `/usr/bin/preview` | Images, audio, video, Markdown, `*.slides.md` decks, PDFs (range-pull streaming), debounced scroll-position persistence across titlebar Close & reopen. |
-| **Settings** | `/usr/bin/settings` | 6 tabs (`web/gui/settings/`): **Accounts & Cloud** (Sign in / Create Account, Cloud Storage Claims & Sysroots, Local OS Identity), **Security** (Recovery Key backup status, verification, key rotation + 2-group spot-check, `pqcSudo`), **Cloud IAM** (orgs & personal workspace lifecycle, invite inbox, direct invites, revocable invite links, discoverable orgs & join requests, dual Publisher Keys, Pinned Publisher Keys, Volume DEK requests & approved-only rotation, Policy Troubleshooter, Allow/Deny/Tags/SAs/OIDC/Audit), **Image Catalog** (Catalog Browser UI: `.tar`/`.tar.gz` import & dual-sign v4 publish, scope/kind filter, independent trust verification, claim, revoke), **Local User & System** (`/boot` BLS loader/entries/timeout/cmdline, `/etc/fstab`, `/etc/crypttab`), and **Appearance & Dock** (Light/Dark theme, Dock auto-hide, fullscreen; persisted to `~/.config/os/settings.json` `0600` & live-synced with Quick Settings). |
-| **Present** | `/usr/bin/present-app` (+ `present` CLI) | Standalone collaborative slide/PDF presentation app backed by pure WebSocket control channels and CloudFS staging. |
+| **Terminal** | `/usr/bin/terminal` + `/usr/bin/osh` | Multi-tab UNIX 98 PTY (`/dev/ptmx` → `/dev/pts/N`), starts in `$HOME`, new tabs inherit `cwd`, full POSIX job control (`Ctrl+C`/`Ctrl+Z`/`fg`/`bg`), console sharing. |
+| **Files** | `/usr/bin/files` | Local & CloudFS browser, sidebar mounts, `Up`/`Home` toolbar, uploads, live `/api/events` inotify refresh. |
+| **Mounts** | `/usr/bin/mounts` | 3-tab UI (**Mounts**, **Add / Connect**, **Sharing**): OPFS, Host Folder (with browser blocked-path guidance), opt-in **Local helper** toggle with copyable `os-local-helper` command, WebRTC Shared Folders, inline RO/RW remount, floating toasts. |
+| **Editor** | `/usr/bin/editor` | CodeMirror 6 syntax highlighting, draft recovery, conflict detection, read-only guards. |
+| **Preview** | `/usr/bin/preview` | Images, audio, video, Markdown, `*.slides.md`, range-pull PDFs, scroll persistence across close/reopen. |
+| **Settings** | `/usr/bin/settings` | 6 tabs (`web/gui/settings/`): **Accounts & Cloud** (Sign in / Create Account, Cloud Storage Claims & Sysroots), **Security** (Recovery Key, rotation + spot-check, `pqcSudo`), **Cloud IAM** ([cloud-iam.md](cloud-iam.md)), **Image Catalog** (v4 DDI browser/import/publish), **Local User & System** (`/boot`, `/etc/fstab`, `/etc/crypttab`), and **Appearance & Dock** (`~/.config/os/settings.json` `0600`). |
+| **Present** | `/usr/bin/present-app` (+ `present` CLI) | Collaborative slide/PDF presentation app over pure WebSocket control channels and `cloudfs` deck staging. |
+| **System Monitor** | `/usr/bin/sysmon` | 5-tab live Varlink control-plane UI (**Overview**, **Services**, **Extensions & Updates**, **Storage & Homes**, **API / Varlink**) talking to all 8 `/run/systemd/io.systemd.*` sockets with `SO_PEERCRED` separation, single-instance `/run/user/<uid>/sysmon.sock`, and `.varlink` / OpenAPI 3.1.0 inspection. |
 
----
+## 4. Greeter, Stage 0 Menu, & Recovery Key Spot-Check
 
-## 4. Stage 0 Boot Menu Polish, `/login.html` Greeter, & Pure-PQC Create Account / Recovery Key Spot-Check
+- **Stage 0 Boot Menu (`web/stage0-menu.js`)**: Theme-synced (`os-theme`), pausable countdown, Cloud `/boot` ESP toggle, boot-attempt/rollback badges, Factory Reset modal, and Stage 1 `crypttab` passphrase prompt (details in [boot-and-roadmap.md](boot-and-roadmap.md)).
+- **`/login.html` Greeter (`crates/frontend/src/greeter.rs`, `web/greeter.js`)**: Liquid Glass header with theme toggle, `Desktop | Shell` switcher (`/` vs `/shell.html`), and clear separation between zero-network **Local / Offline** boot and opt-in **Cloud Sign-In** / **Create Account** (gated by `REGISTRATION_MODE`).
+- **Recovery Key 2-Group Spot-Check (`web/pqc-bootstrap-modal.js`)**: Pure-PQC registration and key rotation display the 256-bit recovery key strictly client-side with a self-contained printable HTML Emergency Kit (`default-src 'none'` CSP) and require passing a **2-group spot-check** before continuing. `dismissOneTimeSecretDialogs()` immediately scrubs secret modals and revokes blob URLs on switch, lock, logout, or poweroff.
 
-- **Stage 0 Boot Menu (`web/stage0-menu.js`, `/` & `/console.html`)**:
-  - **Theme & countdown polish**: Light/Dark theme toggle persisted in `localStorage['os-theme']` and propagated to Desktop/Shell (`os:theme`), plus an accessible pausable auto-boot countdown bar (`Pause` button or any key/click).
-  - **Cloud `/boot` ESP toggle**: signed-in users can attach a Cloud `/boot` ESP (`cloudEspTenant`, `cloudEspVolumeId`, optional SHA-384 `cloudEspExpectedPublicRoot`), displaying source-qualified `local:` and `cloud:` entries side by side without cross-source collisions.
-  - **Boot-attempt & rollback badges (`formatBootAttemptBadge`)**: renders per-entry `Good`, `Bad`, `Tries: N/3`, and `Blocked (< min_release_seq)` status pills from per-install `boot_state` and out-of-`/var` `security_state`.
-  - **Factory Reset confirmation modal**: requires exact confirmation string `FACTORY-RESET` (`STAGE0_FACTORY_RESET_CONFIRM`), supporting local `/var` or local + Cloud `/var` reset while preserving out-of-`/var` anti-rollback security floors.
-  - **Interactive Stage 1 `crypttab` passphrase prompt**: renders the `stage1-crypttab-prompt` dialog (`web/console-window.js`) strictly after `LockedBootPolicy` is finalized.
-- **Liquid Glass `/login.html` Greeter (`crates/frontend/src/greeter.rs`, `web/greeter.js`, `web/style.css`)**:
-  - Clean Liquid Glass header with OS emblem, Light/Dark theme toggle, and `Desktop | Shell` target switcher (`/` vs `/shell.html`).
-  - Clear separation between **Local / Offline** entry (zero network) and explicit **Cloud Sign-In** / **Create Account** (`ServiceAuth v2`, gated by server `REGISTRATION_MODE`).
-- **Pure-PQC Create Account & Mandatory 2-Group Recovery Key Spot-Check (`web/pqc-bootstrap-modal.js`, `web/pqc-auth-client.js`)**:
-  - On Pure-PQC Cloud registration or identity/recovery key rotation, displays the one-time 256-bit recovery key strictly client-side (never transmitted to the server), provides copy and a 100% self-contained zero-network printable HTML **Emergency Kit** (`buildEmergencyKitHtml` with strict `default-src 'none'` CSP), and enforces a mandatory **2-group spot-check** (`pickSpotCheckIndices` / `verifyRecoveryKeySpotCheck`) before allowing the user to dismiss and continue.
-  - `dismissOneTimeSecretDialogs()` immediately clears DOM text/inputs, revokes blob URLs, and closes any displayed recovery or SA private key modal on account switch, lock, logout, or poweroff.
+## 5. Pure WebSocket Channels & Live Present
 
----
-
-## 5. Pure WebSocket Control Channels & Live Present
-
-`/dev/present` and R2 WebSocket blob caching are permanently retired. Presentations cleanly separate **control synchronization** from **asset delivery**:
-
-1. **Pure WebSocket Control Channels (`/run/ws.sock` → `/api/ws/channels`)**:
-   - Defined in `crates/abi/src/ws_ctl.rs`, `crates/posix/src/ws.rs`, `crates/client-kernel/src/ws_bridge.rs`, `web/kernel/ws-host.js`, and `crates/worker/src/ws_channels.rs`.
-   - Carries only small control frames (`<= 64 KiB`: slide index, follow/free-browse state, request/grant/revoke presenter control, room end). Enforces channel access matrices (`public`, `authenticated`, `private`, explicit writers) and connected-peer revocation.
-2. **CloudFS Asset Staging (`/srv/present` → `/mnt/public`)**:
-   - When presenting a deck (`.slides.md`, Markdown, or multi-megabyte `.pdf`), `/usr/bin/present-app` stages the file once on CloudFS under `/srv/present/<room>/` with room-matched ACLs (`public` world-readable, `authenticated` `gid 100` `users`, `private` owner + co-hosts).
-   - Viewers fetch slide/PDF bytes on demand from CloudFS (`/mnt/cloud/srv/present/...`) or read-only `/mnt/public/present/...` (`PublicSrvFs`) via HTTP range reads — joining viewers never force the presenter to re-upload the deck.
-3. **Present App UX (`web/gui/present/`)**:
-   - Unified single toggle button for **Request Control / Cancel Request**, independent **Free Browse** vs **Follow Presenter** sync mode, **Speaker Notes** drawer, 2D vertical/horizontal slide navigation, Light/Dark theme propagation with readable button hover contrast, and live lobby room discovery.
+`/dev/present` and R2 WebSocket blob caching are permanently retired. Control sync and asset bytes are strictly separated:
+1. **Control Channels (`/run/ws.sock` → `/api/ws/channels`)**: Defined in `crates/abi/src/ws_ctl.rs`, `crates/client-kernel/src/ws_bridge.rs`, `web/kernel/ws-host.js`, and `crates/worker/src/ws_channels.rs`. Carries small control frames (`<= 64 KiB`: slide index, follow/free-browse, control requests, room end) enforcing `public`/`authenticated`/`private`/writer ACLs and peer revocation.
+2. **CloudFS Deck Staging (`/srv/present` → `/mnt/public`)**: `/usr/bin/present-app` stages `.slides.md`, Markdown, or `.pdf` decks once into an attached writable `cloudfs` claim (`/mnt/sysroots/<org>/<ns>/<slug>/srv/present/<room>/` or `/mnt/cloud/srv/present/<room>/`) with room-matched ACLs. Viewers range-read from their mounted `cloudfs` claim or read-only `/mnt/public/present/...` (`PublicSrvFs`) without forcing re-uploads.
+3. **Present UX (`web/gui/present/`)**: Single **Request Control / Cancel Request** toggle, **Free Browse** vs **Follow Presenter**, **Speaker Notes** drawer, 2D slide navigation, theme propagation, and live lobby discovery.
