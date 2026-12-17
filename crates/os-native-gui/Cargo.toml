@@ -22,5 +22,6 @@ serde_json = { workspace = true }
 os-native = { path = "../os-native" }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tao = "0.38"
+wry = "0.58"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
