@@ -166,10 +166,10 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
     // Verify Release v4 structure: version 4, loader (including pqc-verify), boot, initramfs, root_template, base, chunks.
     let release = os_image::Release::parse(&release_bytes).unwrap();
     assert_eq!(release.version, 4);
-    assert_eq!(release.protocol.min, 2);
-    assert_eq!(release.protocol.max, 2);
-    assert_eq!(release.schema.min, 10);
-    assert_eq!(release.schema.max, 10);
+    assert_eq!(release.protocol.min, os_image::PROTOCOL);
+    assert_eq!(release.protocol.max, os_image::PROTOCOL);
+    assert_eq!(release.schema.min, os_image::SCHEMA);
+    assert_eq!(release.schema.max, os_image::SCHEMA);
     assert_eq!(release.loader.client_kernel_sha384.len(), 96);
     assert_eq!(release.loader.pqc_verify_sha384.len(), 96);
     let base = fs::read(root.join(format!("one/images/{}.json", release.base))).unwrap();

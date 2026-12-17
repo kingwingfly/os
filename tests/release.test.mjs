@@ -619,7 +619,7 @@ async function releaseJsFixture(change = () => {}) {
     sysext: [],
     confext: [],
     protocol: { min: 2, max: 2 },
-    schema: { min: 10, max: 10 },
+    schema: { min: 11, max: 11 },
     kernel_descriptor_sha384: sha384(Buffer.from('kernel-descriptor')),
     initramfs_descriptor_sha384: sha384(Buffer.from('initramfs-descriptor')),
     provenance: {},
@@ -631,7 +631,7 @@ async function releaseJsFixture(change = () => {}) {
       format: 'os.boot',
       version: 4,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       default: '',
       trust: structuredClone(trustPack.trust),
       trust_b64: trustPack.rawB64,
@@ -1161,7 +1161,7 @@ function makeSignedReleaseV3Bundle(name, {
     sysext: sysextIds,
     confext: confextIds,
     protocol: { min: 2, max: 2 },
-    schema: { min: 10, max: 10 },
+    schema: { min: 11, max: 11 },
     kernel_descriptor_sha384: kernelDescSha,
     initramfs_descriptor_sha384: initramfsDescSha,
     ...(releaseSeq !== undefined ? { release_seq: releaseSeq } : {}),
@@ -1189,7 +1189,7 @@ function makeSignedReleaseV3Bundle(name, {
     version: 4,
     default: releaseId,
     protocol: 2,
-    schema: 10,
+    schema: 11,
     trust: ctx.trustPack.trust,
     trust_b64: ctx.trustPack.rawB64,
     ...(trustRotations ? { trust_rotations: trustRotations.map(r => ({ payload_b64: r.payload_b64, signature: r.signature })) } : {}),
@@ -1601,7 +1601,7 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
       version: 4,
       default: rel1.releaseId,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       trust: unsignedRevokeTrust.trust,
       trust_b64: unsignedRevokeTrust.rawB64,
     }))],
@@ -1620,7 +1620,7 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
       version: 4,
       default: rel1.releaseId,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       min_release_seq: 999999,
       trust: trustE1.trust,
       trust_b64: trustE1.rawB64,
@@ -1648,7 +1648,7 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
       version: 4,
       default: rel2.releaseId,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       trust: trustE2.trust,
       trust_b64: trustE2.rawB64,
       trust_rotations: [{ payload_b64: rot12.payload_b64, signature: rot12.signature }],
@@ -2239,7 +2239,7 @@ test('WEB-R3-P1-01 + H9: zero-network verifyRelease() allows authorized healthy 
       version: 4,
       default: rel1.releaseId,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       trust: badTrust.trust,
       trust_b64: badTrust.rawB64,
     });
@@ -2508,7 +2508,7 @@ test('B1 Classic ServiceWorker lexical const glue (__OS_BUNDLED_PQC_VERIFY_GLUE)
           version: 4,
           default: null,
           protocol: 2,
-          schema: 10,
+          schema: 11,
           trust: t2.trust,
           trust_b64: t2.rawB64,
           trust_rotations: [{ payload_b64: rot12.payload_b64, signature: rot12.signature }],
@@ -3297,7 +3297,7 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
       version: 4,
       default: rel1.releaseId,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       trust: t2.trust,
       trust_b64: t2.rawB64,
       trust_rotations: [{ payload_b64: rot12.payload_b64, signature: rot12.signature }],
@@ -3320,7 +3320,7 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
       version: 4,
       default: null,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       trust: t3.trust,
       trust_b64: t3.rawB64,
       trust_rotations: [
@@ -3510,7 +3510,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     sysext: [],
     confext: [],
     protocol: { min: 2, max: 2 },
-    schema: { min: 10, max: 10 },
+    schema: { min: 11, max: 11 },
     kernel_descriptor_sha384: '7'.repeat(96),
     initramfs_descriptor_sha384: '8'.repeat(96),
     provenance: {},
@@ -3545,7 +3545,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
       ['"release_seq":5', '"release_seq":5e0'],
       ['"release_seq":5', '"release_seq":1E2'],
       ['"protocol":{"min":2,"max":2}', '"protocol":{"min":2.0,"max":2}'],
-      ['"schema":{"min":10,"max":10}', '"schema":{"min":10,"max":1e1}'],
+      ['"schema":{"min":11,"max":11}', '"schema":{"min":11,"max":1.1e1}'],
       ['"host_adapter":{"min":2,"max":2}', '"host_adapter":{"min":2E0,"max":2}'],
     ]) {
       assert.throws(() => validateReleaseV3Manifest(parseStrictJsonText(baseRelJson.replace(orig, bad))));
@@ -3591,7 +3591,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
       version: 4,
       default: rel.releaseId,
       protocol: 2,
-      schema: 10,
+      schema: 11,
       trust: t1.trust,
     })));
     rel.routes.delete('/boot/trust.json');
@@ -4128,7 +4128,7 @@ test('B2 + H1 + H3/F4: client.js authenticates Release v3 + client_kernel_bg.was
     // Duplicate JSON key in /boot/entries MUST be rejected (Medium client.js:1171 fix)!
     const dupRoutes = new Map(rel.routes);
     dupRoutes.set('/boot/entries', Buffer.from(
-      `{"format":"os.boot","version":99,"version":4,"protocol":2,"schema":10,"default":"${rel.releaseId}","trust":${trust1.rawBytes.toString('utf8')},"trust_b64":"${trust1.rawB64}"}`,
+      `{"format":"os.boot","version":99,"version":4,"protocol":2,"schema":11,"default":"${rel.releaseId}","trust":${trust1.rawBytes.toString('utf8')},"trust_b64":"${trust1.rawB64}"}`,
     ));
     await assert.rejects(
       mod.authenticateOnlineReleaseV3(rel.releaseId, {

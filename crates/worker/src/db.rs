@@ -2757,4 +2757,9 @@ mod tests {
             "sql: {sql}"
         );
     }
+
+    #[test]
+    fn schema_version_matches_os_image_schema() {
+        assert_eq!(SCHEMA_VERSION, os_image::SCHEMA.to_string());
+    }
 }

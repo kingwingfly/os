@@ -9,9 +9,9 @@ Each file and directory has an owner, a group and a mode: owner, group and other
 
 ## Accounts and Cloud Sign-In
 
-OS accounts are 100% local to this instance's `os-cowfs` root volume (`/etc/passwd`, `/etc/group`, `/etc/shadow`). By default a fresh instance signs in locally as `user` (uid 1000, in group `wheel`) with zero network requests. Local `root` (uid 0) owns only this instance and never synthesizes remote administrator privileges.
+OS accounts are 100% local to this instance's `os-cowfs` root volume with zero network requests on boot. Fresh local boots start offline with a clean root-only `/etc/{passwd,group,shadow,sudoers}` (passwordless `root` strictly for trusted local TTY/seat bootstrap); unprivileged human accounts (`60001..=60513`) live in `systemd-homed` (`homectl`) and project read-only into `/run/systemd/userdb/{passwd,group}`. Local `root` (uid 0) owns only this instance and never synthesizes remote administrator privileges.
 
-Optional remote services (`/mnt/cloud`, remote devices `/dev/{archive,media,snd}`, and relay shares) require explicit **Cloud Sign-In** from the top bar, which mints scoped `ServiceAuth v2` credentials without changing your local OS account.
+Optional remote services (explicit multi-sysroot `cloudfs`/`cowfs` claims mounted at `/mnt/sysroots/<org>/<ns>/<slug>`, remote devices `/dev/{archive,media,snd}`, and relay shares) require explicit **Cloud Sign-In** (`ML-DSA-87` challenge-response, `ServiceAuth v2`), which mints scoped credentials without mutating local `/etc/passwd`.
 
 ## Shell and Pipes
 
@@ -23,7 +23,7 @@ Unquoted `*`, `?` and `[...]` expand to the matching paths, sorted by byte order
 
 ## Tabs and Applications
 
-Terminal, Files, Mounts, Editor, Preview, Settings and Present run as ordinary unprivileged GUI processes under the supervised userspace `compositor` and `desktop-shell`. Each terminal tab owns its own PTY, working directory, history and jobs (starting in `$HOME`, with new tabs inheriting the active tab's directory). Alt+T opens a tab, Alt+W closes it, and Alt+1–9 switch. System administration tools include `bootctl`, `cryptsetup`, `mount`/`findmnt`, `service`, `iamctl` and `sysrootctl`. Running processes retain their captured credentials across account switches.
+Terminal, Files, Mounts, Editor, Preview, Settings, Present, and System Monitor run as ordinary unprivileged GUI processes under the supervised userspace `compositor` and `desktop-shell`. Each terminal tab owns its own PTY, working directory, history and jobs (starting in `$HOME`, with new tabs inheriting the active tab's directory). Alt+T opens a tab, Alt+W closes it, and Alt+1–9 switch. System administration tools include `bootctl`, `cryptsetup`, `homectl`, `systemd-sysext`, `systemd-confext`, `updatectl`, `systemd-repart`, `systemd-creds`, `systemd-factory-reset`, `varlinkctl`, `mount`/`findmnt`, `service`, `iamctl`, and `sysrootctl`. Running processes retain their captured credentials across account switches.
 
 ## Keys
 

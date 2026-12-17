@@ -616,8 +616,8 @@ fn serve(
                 "format": "os.boot",
                 "version": os_image::RELEASE_VERSION,
                 "default": rv2.release_id,
-                "protocol": 2,
-                "schema": 10,
+                "protocol": os_image::PROTOCOL,
+                "schema": os_image::SCHEMA,
                 "trust": rv2.trust_json,
                 "trust_b64": trust_b64,
             });

@@ -87,73 +87,37 @@ pub const PROGRAMS: &[&str] = &[
     "syscall",
 ];
 
-/// Those that may change files, after which the shell looks at its directory again.
-const WRITING: &[&str] = &[
-    "cp",
-    "mv",
-    "rm",
-    "rmdir",
-    "mkdir",
-    "touch",
-    "ln",
-    "link",
-    "unlink",
-    "truncate",
-    "shred",
-    "split",
-    "csplit",
-    "tee",
-    "dd",
-    "mktemp",
-    "zip",
-    "unzip",
-    "tar",
-    "faststart",
-    "imagectl",
-    "importctl",
-    "providerctl",
-    "mount",
-    "umount",
-    "bootctl",
-    "os-strap",
-    "reboot",
-    "poweroff",
-    "cryptsetup",
-    "chroot",
-    "switch_root",
-    "mkfs.cowfs",
-    "cowfs",
-    "passwd",
-    "useradd",
-    "usermod",
-    "userdel",
-    "groupadd",
-    "groupmod",
-    "groupdel",
-    "service",
-    "systemctl",
-    "systemd-sysext",
-    "systemd-confext",
-    "systemd-bless-boot",
-    "systemd-factory-reset",
-    "systemd-creds",
-    "systemd-repart",
-    "updatectl",
-    "systemd-sysupdate",
-    "homectl",
-    "systemd-cryptenroll",
-    "varlinkctl",
-];
-
 /// The utility of coreutils named `name`.
 pub fn program(name: &str) -> Option<&'static str> {
     PROGRAMS.iter().copied().find(|program| *program == name)
 }
 
-/// Whether the utility `name` may change files.
-pub fn writes(name: &str) -> bool {
-    WRITING.contains(&name)
-}
+/// Standalone WASI/WASIX executables installed directly in `/usr/bin` (each backed by its own
+/// `.wasm` image rather than the `coreutils` or `utilities` multicall binary).
+pub const STANDALONE_BINS: &[&str] = &[
+    "dash",
+    "supervise",
+    "init",
+    "early_init",
+    "mountd",
+    "exportd",
+    "kubelet",
+    "netd",
+    "compositor",
+    "desktop-shell",
+    "greeter",
+    "gui-sample-doc",
+    "gui-sample-pixel",
+    "osh",
+    "terminal",
+    "files",
+    "mounts",
+    "settings",
+    "editor",
+    "preview",
+    "present-app",
+    "sysmon",
+];
 
 /// Installed OS-native programs, compiled from shared user-space code.
 pub const UTILITIES: &[&str] = &[
@@ -239,22 +203,12 @@ pub const UTILITIES: &[&str] = &[
     "upload",
 ];
 
-/// The installed multicall image that owns a program; UI actions have no executable image.
+/// The installed WASI image that owns a `/usr/bin/<name>` program; UI actions have no image.
 pub fn image(name: &str) -> Option<&'static str> {
-    if name == "init" {
-        Some("init")
-    } else if name == "mountd" {
-        Some("mountd")
-    } else if name == "exportd" {
-        Some("exportd")
-    } else if name == "kubelet" {
-        Some("kubelet")
-    } else if name == "netd" {
-        Some("netd")
-    } else if name == "early_init" {
-        Some("early_init")
-    } else if name == "supervise" {
-        Some("supervise")
+    if name == "sh" {
+        Some("dash")
+    } else if let Some(&bin) = STANDALONE_BINS.iter().find(|&&bin| bin == name) {
+        Some(bin)
     } else if name == "coreutils" || PROGRAMS.contains(&name) {
         Some("coreutils")
     } else if name == "utilities" || UTILITIES.contains(&name) {
@@ -310,5 +264,10 @@ mod tests {
         for name in dispatched {
             assert_eq!(image(name), Some("utilities"), "release link for {name}");
         }
+        assert_eq!(image("sh"), Some("dash"));
+        for &bin in STANDALONE_BINS {
+            assert_eq!(image(bin), Some(bin), "standalone image for {bin}");
+        }
+        assert_eq!(image("sysmon"), Some("sysmon"));
     }
 }

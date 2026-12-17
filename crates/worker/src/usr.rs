@@ -100,6 +100,11 @@ pub fn is(path: &str) -> bool {
         || TREE.iter().any(|(name, _)| *name == path)
 }
 
+/// Number of core `/usr/bin` entries directly backed by `worker::usr`:
+/// the 9 core WASI images (`coreutils`, `utilities`, `dash`, `supervise`, `init`,
+/// `mountd`, `exportd`, `kubelet`, `netd`) plus the `/usr/bin/sh` symlink.
+const CORE_USR_BIN_ENTRIES: usize = 10;
+
 /// What statfs tells of the image: its blocks, all used.
 pub fn statfs() -> abi::StatFs {
     let (sizes, _) = SIZES.with(Cell::get);
@@ -120,8 +125,10 @@ pub fn statfs() -> abi::StatFs {
     abi::StatFs {
         bsize: 4096,
         blocks,
-        files: (TREE.len() + 10 + os_core::bin::PROGRAMS.len() + os_core::bin::UTILITIES.len())
-            as u64,
+        files: (TREE.len()
+            + CORE_USR_BIN_ENTRIES
+            + os_core::bin::PROGRAMS.len()
+            + os_core::bin::UTILITIES.len()) as u64,
         namelen: abi::NAME_MAX as u64,
         ..abi::StatFs::default()
     }

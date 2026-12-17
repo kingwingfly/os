@@ -2127,8 +2127,8 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 "format": "os.boot",
                 "version": os_image::RELEASE_VERSION,
                 "default": default_id,
-                "protocol": 2,
-                "schema": 10,
+                "protocol": os_image::PROTOCOL,
+                "schema": os_image::SCHEMA,
                 "trust": trust,
                 "trust_b64": b64url_encode(trust_raw),
             });

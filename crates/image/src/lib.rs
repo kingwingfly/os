@@ -55,8 +55,8 @@ pub const DELEGATION_VERSION: u32 = 4;
 pub const ROTATION_VERSION: u32 = 3;
 /// Matches `abi::contract::HOST_ADAPTER_VERSION` (HostAdapter v2, Contract v2).
 pub const HOST_ADAPTER: u32 = 2;
-/// `OsAuthority` schema version.
-pub const SCHEMA: u32 = 10;
+/// `OsAuthority` schema version (synchronized with `crates/worker/src/db.rs` `SCHEMA_VERSION`).
+pub const SCHEMA: u32 = 11;
 pub const LEVEL: u32 = 1;
 pub const CHUNK_SIZE_MIN: u32 = 64 * 1024;
 pub const CHUNK_SIZE_DEFAULT: u32 = 256 * 1024;

@@ -1914,6 +1914,35 @@ mod helpers {
         pending_actions
     }
 
+    /// Collect shutdown unmount targets: every active mountpoint under `/mnt/sysroots/`
+    /// (deepest-path-first), followed by static [`SHUTDOWN_UNMOUNT_TARGETS`].
+    pub fn collect_shutdown_unmount_targets(mounts_text: &str) -> Vec<String> {
+        let mut sysroots = std::collections::BTreeSet::new();
+        for line in mounts_text.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(_source), Some(target)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if target.starts_with("/mnt/sysroots/") {
+                sysroots.insert(target.to_owned());
+            }
+        }
+        let mut ordered: Vec<String> = sysroots.into_iter().collect();
+        ordered.sort_by(|a, b| {
+            let depth = |p: &str| p.bytes().filter(|&ch| ch == b'/').count();
+            depth(b)
+                .cmp(&depth(a))
+                .then_with(|| b.len().cmp(&a.len()))
+                .then_with(|| b.cmp(a))
+        });
+        for &target in SHUTDOWN_UNMOUNT_TARGETS {
+            if !ordered.iter().any(|existing| existing == target) {
+                ordered.push(target.to_owned());
+            }
+        }
+        ordered
+    }
+
     /// Unmount every target in `targets`, ignoring `ENOENT`/`EINVAL` (not mounted) and recording
     /// every real unmount error (`EBUSY`, `EIO`, `EPERM`, etc.).
     pub fn unmount_shutdown_targets<F>(targets: &[&str], mut umount_fn: F) -> Vec<String>
@@ -3012,11 +3041,11 @@ mod helpers {
 mod runtime {
     use crate::helpers::{
         ACCEPTS_PER_TICK, BootHealthGate, CgroupOps, ControlClient, DirStat, FailedUnits,
-        MAX_INIT_CONFIG_BYTES, MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH,
-        SHUTDOWN_UNMOUNT_TARGETS, STAGE2_EARLY_RUN_DIRS, SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH,
-        UserRuntimeDirOps,
+        MAX_INIT_CONFIG_BYTES, MAX_MOUNTINFO_BYTES, RETAINED_RESCUE_PATH, STAGE2_EARLY_RUN_DIRS,
+        SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
         admit_control, apply_enabled_overrides_map, bless_boot_good_with, build_graph,
-        build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
+        build_system_graph, check_fstab_target_no_symlinks, collect_shutdown_unmount_targets,
+        dispatch_control,
         ensure_user_mode_runtime_dir, execute_soft_reboot_cutover_with, exportd_identity,
         format_shutdown_record, host_lstat_is_symlink, load_and_apply_fstab_with_policy,
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
@@ -3796,7 +3825,14 @@ mod runtime {
                         if let Err(err) = os_services::creds::teardown_all_credentials() {
                             eprintln!("init: shutdown credential teardown warning: {err}");
                         }
-                        let errors = unmount_shutdown_targets(SHUTDOWN_UNMOUNT_TARGETS, |target| {
+                        let mounts_text = read_to_string_bounded(
+                            Path::new("/proc/mounts"),
+                            MAX_MOUNTINFO_BYTES,
+                        )
+                        .unwrap_or_default();
+                        let targets = collect_shutdown_unmount_targets(&mounts_text);
+                        let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+                        let errors = unmount_shutdown_targets(&target_refs, |target| {
                             os_posix::umount2(
                                 std::path::Path::new(target),
                                 abi::umount_flags::MNT_DETACH,
@@ -4820,6 +4856,29 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list[0].as_str().unwrap().contains("/mnt/cloud"));
         assert!(list[1].as_str().unwrap().contains("/usr"));
+    }
+
+    #[test]
+    fn shutdown_unmount_targets_include_sysroots_deepest_first() {
+        let mounts = "\
+cowfs:root / cowfs ro 0 0
+cloud:sr:acme:default:app@1 /mnt/sysroots/acme/default/app cloud rw 0 0
+tmpfs /mnt/sysroots/acme/default/app/tmp tmpfs rw 0 0
+cloud:sr:personal-0:default:docs@2 /mnt/sysroots/personal-0/default/docs cloud rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+";
+        let targets = collect_shutdown_unmount_targets(mounts);
+        assert_eq!(
+            targets,
+            vec![
+                "/mnt/sysroots/acme/default/app/tmp",
+                "/mnt/sysroots/personal-0/default/docs",
+                "/mnt/sysroots/acme/default/app",
+                "/mnt/cloud",
+                "/tmp",
+                "/usr",
+            ]
+        );
     }
 
     struct MockDirOps {
