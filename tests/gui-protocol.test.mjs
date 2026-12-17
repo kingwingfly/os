@@ -7,6 +7,7 @@ import { reservedShortcut, documentSource, documentFrame } from '../web/gui/docu
 import { HostPresentationAdapter, gestureRect, dragStatistics } from '../web/gui/host-adapter.js';
 import { enqueueSeat } from '../web/gui/seat-queue.js';
 import { PixelSurface } from '../web/gui/pixel-surface.js';
+import { createMockStorage, loadEsbuild } from './support/browser-mocks.mjs';
 
 const sha = s => createHash('sha384').update(s).digest('hex');
 test('G-05 sealed source pins each script and the verified stylesheet', async () => {
@@ -2264,7 +2265,7 @@ test('Phase 3 R3-H19 & R3-H20: portal_cloud_api routes /api/volumes/* to volumes
   const vm = await import('node:vm');
   const { webcrypto } = await import('node:crypto');
   const { fileURLToPath } = await import('node:url');
-  const esbuild = await import('esbuild');
+  const esbuild = await loadEsbuild();
   const { createPortalCloudMintCoalescer } = await import('../web/kernel/vault-host.js');
 
   // 1. Coalescer separates concurrent `cloud_control` and `volumes` mints for the same PID.
@@ -2553,7 +2554,7 @@ self.__r4Test = {
 test('Phase 3 R4-H11 & R4-H24: sysroot mutations preserve volume_ids/ro_volume_ids scope and unattended stored one-shot preserves explicit cloudImageRef pin', async () => {
   const vm = await import('node:vm');
   const { webcrypto } = await import('node:crypto');
-  const esbuild = await import('esbuild');
+  const esbuild = await loadEsbuild();
   const { readBootOverride } = await import('../web/kernel/protocol.js');
   const { isBootOverrideRootReplaced } = await import('../web/kernel/boot-target.js');
   const { defaultBootProfile } = await import('../web/kernel/boot-profile.js');
@@ -2562,13 +2563,7 @@ test('Phase 3 R4-H11 & R4-H24: sysroot mutations preserve volume_ids/ro_volume_i
   const refB = `acme/app@sha256:${'b'.repeat(64)}`;
   const refOther = `acme/other@sha256:${'d'.repeat(64)}`;
 
-  const makeStorage = initial => {
-    const map = new Map(Object.entries(initial ?? {}));
-    return {
-      getItem: k => (map.has(k) ? map.get(k) : null),
-      removeItem: k => { map.delete(k); },
-    };
-  };
+  const makeStorage = initial => createMockStorage({ initial });
 
   // --- R4-H24: readBootOverride provenance & isBootOverrideRootReplaced ---
   // 1. Saved one-shot combining bootEntry + cmdlineOverride + cloudImageRef (no URL cmdline):
@@ -3017,7 +3012,7 @@ self.__r5GuiTest = {
 test('Phase 3 R6 (#1205, R5-H21, R5-M25): verify_catalog non-mutating portal parity, canonical boot entry/root pins, malformed selection errors, and throwing sessionStorage getter', async () => {
   const vm = await import('node:vm');
   const { webcrypto } = await import('node:crypto');
-  const esbuild = await import('esbuild');
+  const esbuild = await loadEsbuild();
   const { canonicalizeBootEntryId, readBootOverride } = await import('../web/kernel/protocol.js');
   const { isBootOverrideRootReplaced, parseCanonicalBootRoot } = await import('../web/kernel/boot-target.js');
   const { defaultBootProfile } = await import('../web/kernel/boot-profile.js');
@@ -3025,13 +3020,7 @@ test('Phase 3 R6 (#1205, R5-H21, R5-M25): verify_catalog non-mutating portal par
   const refA = `acme/app@sha256:${'a'.repeat(64)}`;
   const refB = `acme/app@sha256:${'b'.repeat(64)}`;
   const pubPin = 'c'.repeat(96);
-  const makeStorage = initial => {
-    const map = new Map(Object.entries(initial ?? {}));
-    return {
-      getItem: k => (map.has(k) ? map.get(k) : null),
-      removeItem: k => { map.delete(k); },
-    };
-  };
+  const makeStorage = initial => createMockStorage({ initial });
 
   // --- 1. R5-H21: Canonical BLS entry ID comparison & Cloud ESP source isolation ---
   assert.equal(canonicalizeBootEntryId('os-app.conf'), 'local:os-app.conf');

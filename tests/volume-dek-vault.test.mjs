@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 import {
   createVaultHost,
   MAX_DEK_WRAP_JSON_BYTES,
@@ -17,9 +16,14 @@ import {
   VAULT_SYNC_CHANNEL,
   VOLUME_DEK_BYTES,
 } from '../web/kernel/vault-host.js';
+import {
+  REPO_ROOT,
+  createMockBroadcastChannelFactory,
+  createMockIdbFactory,
+  loadDistPqcAuth as loadRealPqcAuth,
+  loadDistPqcVerify as loadRealPqcVerify,
+} from './support/browser-mocks.mjs';
 
-const HERE = fileURLToPath(new URL('.', import.meta.url));
-const REPO_ROOT = resolve(HERE, '..');
 const DIST_DIR = join(REPO_ROOT, 'dist');
 const cryptoApi = globalThis.crypto ?? webcrypto;
 
@@ -38,92 +42,6 @@ async function sha384Hex(bytes) {
 
 function isAllZero(u8) {
   return u8 instanceof Uint8Array && u8.every(b => b === 0);
-}
-
-function createMockBroadcastChannelFactory() {
-  const peers = new Map();
-  return class MockBroadcastChannel {
-    constructor(name) {
-      this.name = name;
-      this.onmessage = null;
-      if (!peers.has(name)) peers.set(name, new Set());
-      peers.get(name).add(this);
-    }
-    postMessage(data) {
-      for (const peer of peers.get(this.name) ?? []) {
-        if (peer !== this && typeof peer.onmessage === 'function') {
-          peer.onmessage({ data: structuredClone(data) });
-        }
-      }
-    }
-    close() {
-      peers.get(this.name)?.delete(this);
-    }
-  };
-}
-
-function createMockIdbFactory() {
-  const dbs = new Map();
-  return {
-    open(name) {
-      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
-      queueMicrotask(() => {
-        let stores = dbs.get(name);
-        const isNew = !stores;
-        if (!stores) {
-          stores = new Map();
-          dbs.set(name, stores);
-        }
-        const db = {
-          objectStoreNames: { contains: storeName => stores.has(storeName) },
-          createObjectStore(storeName) {
-            if (!stores.has(storeName)) stores.set(storeName, new Map());
-          },
-          transaction(storeName) {
-            const storeMap = stores.get(storeName);
-            const tx = {
-              oncomplete: null,
-              onerror: null,
-              onabort: null,
-              objectStore() {
-                return {
-                  get(key) {
-                    const gReq = { result: undefined, onsuccess: null, onerror: null };
-                    queueMicrotask(() => {
-                      gReq.result = storeMap.get(key);
-                      gReq.onsuccess?.();
-                      tx.oncomplete?.();
-                    });
-                    return gReq;
-                  },
-                  put(val, key) { storeMap.set(key, val); },
-                  clear() { storeMap.clear(); },
-                };
-              },
-            };
-            queueMicrotask(() => tx.oncomplete?.());
-            return tx;
-          },
-          close() {},
-        };
-        req.result = db;
-        if (isNew) req.onupgradeneeded?.();
-        req.onsuccess?.();
-      });
-      return req;
-    },
-  };
-}
-
-async function loadRealPqcAuth() {
-  const jsPath = join(DIST_DIR, 'pqc-auth.js');
-  const wasmPath = join(DIST_DIR, 'pqc_auth_bg.wasm');
-  const [wasmBytes, mod] = await Promise.all([
-    readFile(wasmPath),
-    import(pathToFileURL(jsPath).href),
-  ]);
-  await mod.default({ module_or_path: wasmBytes });
-  return mod;
 }
 
 async function enrollAndUnlock(host, userId, password) {
@@ -2597,12 +2515,10 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
 });
 
 test('Phase 3 (#134) vault_sign_publisher_dual: real pqc-auth + pqc-verify dual-sig transcript parity, bound grants, lock-epoch race, zeroization', async t => {
-  const realAuth = await loadRealPqcAuth();
-  const [verifyWasmBytes, realVerify] = await Promise.all([
-    readFile(join(DIST_DIR, 'pqc_verify_bg.wasm')),
-    import(pathToFileURL(join(DIST_DIR, 'pqc-verify.js')).href),
+  const [realAuth, realVerify] = await Promise.all([
+    loadRealPqcAuth(),
+    loadRealPqcVerify(),
   ]);
-  await realVerify.default({ module_or_path: verifyWasmBytes });
 
   const { buildCatalogDdiV4Transcript, CATALOG_DDI_V4_DOMAIN } = await import('../web/kernel/vault-host.js');
 

@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import {
   CLOUD_SESSION_BINDING_KEY,
   PENDING_CLOUD_ATTACH_KEY,
@@ -16,19 +15,7 @@ import {
   clearAllCloudSessionBindings,
   restorePersistedCloudSession,
 } from '../web/cloud-session-binding.js';
-
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-
-function createMockStorage() {
-  const map = new Map();
-  return {
-    getItem: key => (map.has(key) ? map.get(key) : null),
-    setItem: (key, val) => { map.set(key, String(val)); },
-    removeItem: key => { map.delete(key); },
-    clear: () => map.clear(),
-    _map: map,
-  };
-}
+import { REPO_ROOT, createMockStorage } from './support/browser-mocks.mjs';
 
 const SAMPLE_SCOPE = {
   cloud_fs: true,
