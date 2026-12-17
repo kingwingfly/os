@@ -228,7 +228,7 @@ test('node scripts/conformance/check-browser.mjs executes and passes end-to-end'
 });
 
 test('check-browser.mjs native-GUI ban regex enforces strict WASM isolation (#148)', () => {
-  for (const name of ['os-native-gui', 'tao', 'wry', 'wgpu', 'winit', 'gtk4', 'gdk4', 'webkit2gtk', 'javascriptcore']) {
+  for (const name of ['os-native-gui', 'tao', 'wry', 'wgpu', 'softbuffer', 'winit', 'gtk4', 'gdk4', 'webkit2gtk', 'javascriptcore']) {
     assert.equal(FORBIDDEN_WASM_GUI_RE.test(name), true, `expected '${name}' to match FORBIDDEN_WASM_GUI_RE`);
   }
   for (const name of ['os-gui-proto', 'os-client-kernel', 'os-services', 'os-native']) {

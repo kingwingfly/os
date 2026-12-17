@@ -1,0 +1,433 @@
+//! Live Wayland/X11 `tao` event loop runtime connecting `NativeOsHost` to [`NativeWindowManager`]
+//! and [`NativePixelSurface`] (`wgpu` + `Software2d` fallback) (#148 Phase 2).
+
+use crate::config::{NativeGuiCliConfig, WindowingMode};
+use crate::host::{
+    NativeHostKernelBridge, NativeWindowManager, PixelSurfaceHandle, WindowHostBackend,
+};
+use crate::input::{mouse_button_code, now_ms, translate_key_input};
+use crate::pixel::{NativePixelSurface, PixelPresentError};
+use os_gui_proto::{DragMode, InputEvent, PixelBackend, Rect, SurfaceId, WindowChromeSpec, WindowState};
+use os_native::{NativeGuiEvent, NativeOsHost};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event::{ElementState, Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+use tao::keyboard::ModifiersState;
+use tao::window::{Window, WindowBuilder, WindowId};
+use tokio::sync::mpsc;
+
+/// Custom wake event pushed onto the `tao` main thread from the background kernel event pump.
+#[derive(Debug)]
+enum NativeGuiWake {
+    KernelEvent(NativeGuiEvent),
+    KernelChannelClosed,
+}
+
+struct LivePixelWindow {
+    window: Arc<Window>,
+    pixel: Option<NativePixelSurface>,
+}
+
+/// Real `tao` + `wgpu`/`Software2d` implementation of [`WindowHostBackend`].
+///
+/// Safety: the raw `EventLoopWindowTarget` pointer is strictly valid only while inside
+/// `EventLoop::run`'s closure on the main GUI thread, and `TaoWindowBackend` is never sent
+/// off the main thread.
+struct TaoWindowBackend {
+    target: *const EventLoopWindowTarget<NativeGuiWake>,
+    next_handle: u64,
+    desktop_window: Option<(PixelSurfaceHandle, Arc<Window>)>,
+    windows: HashMap<PixelSurfaceHandle, LivePixelWindow>,
+    window_id_to_handle: HashMap<WindowId, PixelSurfaceHandle>,
+}
+
+impl TaoWindowBackend {
+    fn new(
+        target: &EventLoopWindowTarget<NativeGuiWake>,
+        mode: WindowingMode,
+        viewport: Rect,
+    ) -> Result<Self, String> {
+        let mut backend = Self {
+            target: target as *const _,
+            next_handle: 1,
+            desktop_window: None,
+            windows: HashMap::new(),
+            window_id_to_handle: HashMap::new(),
+        };
+        if mode == WindowingMode::Desktop {
+            let win = Arc::new(
+                WindowBuilder::new()
+                    .with_title("OS Desktop")
+                    .with_inner_size(LogicalSize::new(viewport.width, viewport.height))
+                    .build(target)
+                    .map_err(|e| format!("create desktop tao window: {e}"))?,
+            );
+            let handle = PixelSurfaceHandle(backend.next_handle);
+            backend.next_handle += 1;
+            backend.window_id_to_handle.insert(win.id(), handle);
+            backend.windows.insert(
+                handle,
+                LivePixelWindow {
+                    window: Arc::clone(&win),
+                    pixel: None,
+                },
+            );
+            backend.desktop_window = Some((handle, win));
+        }
+        Ok(backend)
+    }
+
+    fn handle_for_window_id(&self, id: WindowId) -> Option<PixelSurfaceHandle> {
+        self.window_id_to_handle.get(&id).copied()
+    }
+
+    fn target_ref(&self) -> &EventLoopWindowTarget<NativeGuiWake> {
+        // SAFETY: `TaoWindowBackend` is constructed and used exclusively inside `EventLoop::run`.
+        unsafe { &*self.target }
+    }
+}
+
+impl WindowHostBackend for TaoWindowBackend {
+    fn create_pixel_surface(
+        &mut self,
+        _surface_id: SurfaceId,
+        title: &str,
+        rect: Rect,
+        requested: PixelBackend,
+        mode: WindowingMode,
+    ) -> Result<(PixelSurfaceHandle, PixelBackend, u32, u32), String> {
+        let w = rect.width.max(1);
+        let h = rect.height.max(1);
+
+        if mode == WindowingMode::Desktop
+            && let Some((handle, win)) = self.desktop_window.as_ref()
+        {
+            let inner = win.inner_size();
+            let pw = inner.width.max(1);
+            let ph = inner.height.max(1);
+            let (surf, actual_backend) =
+                NativePixelSurface::open(Arc::clone(win), requested, pw, ph)?;
+            if let Some(entry) = self.windows.get_mut(handle) {
+                entry.pixel = Some(surf);
+            }
+            return Ok((*handle, actual_backend, pw, ph));
+        }
+
+        let target = self.target_ref();
+        let win = Arc::new(
+            WindowBuilder::new()
+                .with_title(title)
+                .with_inner_size(LogicalSize::new(w, h))
+                .build(target)
+                .map_err(|e| format!("create rootless tao window: {e}"))?,
+        );
+        let inner = win.inner_size();
+        let pw = inner.width.max(1);
+        let ph = inner.height.max(1);
+        let (surf, actual_backend) = NativePixelSurface::open(Arc::clone(&win), requested, pw, ph)?;
+        let handle = PixelSurfaceHandle(self.next_handle);
+        self.next_handle += 1;
+        self.window_id_to_handle.insert(win.id(), handle);
+        self.windows.insert(
+            handle,
+            LivePixelWindow {
+                window: win,
+                pixel: Some(surf),
+            },
+        );
+        Ok((handle, actual_backend, pw, ph))
+    }
+
+    fn recreate_pixel_surface(
+        &mut self,
+        handle: PixelSurfaceHandle,
+        requested: PixelBackend,
+        width: u32,
+        height: u32,
+    ) -> Result<(PixelBackend, u32, u32), String> {
+        let entry = self
+            .windows
+            .get_mut(&handle)
+            .ok_or_else(|| "pixel window handle not found".to_string())?;
+        // Explicitly drop the old GPU/software surface BEFORE creating the replacement on the same window!
+        entry.pixel = None;
+        let inner = entry.window.inner_size();
+        let pw = inner.width.max(width.max(1));
+        let ph = inner.height.max(height.max(1));
+        let (surf, actual_backend) =
+            NativePixelSurface::open(Arc::clone(&entry.window), requested, pw, ph)?;
+        entry.pixel = Some(surf);
+        Ok((actual_backend, pw, ph))
+    }
+
+    fn paint_pixel(
+        &mut self,
+        handle: PixelSurfaceHandle,
+        color: u32,
+    ) -> Result<(), PixelPresentError> {
+        let Some(entry) = self.windows.get_mut(&handle) else {
+            return Ok(());
+        };
+        let Some(pixel) = entry.pixel.as_mut() else {
+            return Ok(());
+        };
+        pixel.paint(color)
+    }
+
+    fn resize_pixel(
+        &mut self,
+        handle: PixelSurfaceHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), PixelPresentError> {
+        let Some(entry) = self.windows.get_mut(&handle) else {
+            return Ok(());
+        };
+        let Some(pixel) = entry.pixel.as_mut() else {
+            return Ok(());
+        };
+        pixel.resize(width, height)
+    }
+
+    fn set_window_chrome(&mut self, handle: PixelSurfaceHandle, chrome: &WindowChromeSpec) {
+        if let Some(entry) = self.windows.get(&handle) {
+            if !chrome.title.is_empty() {
+                entry.window.set_title(&chrome.title);
+            }
+            entry.window.set_resizable(chrome.resizable);
+        }
+    }
+
+    fn set_window_geometry(
+        &mut self,
+        handle: PixelSurfaceHandle,
+        rect: Rect,
+        state: WindowState,
+    ) {
+        if let Some(entry) = self.windows.get(&handle) {
+            match state {
+                WindowState::Minimized => entry.window.set_minimized(true),
+                WindowState::Maximized => entry.window.set_maximized(true),
+                _ => {
+                    entry.window.set_maximized(false);
+                    entry
+                        .window
+                        .set_inner_size(LogicalSize::new(rect.width.max(1), rect.height.max(1)));
+                    entry
+                        .window
+                        .set_outer_position(LogicalPosition::new(rect.x, rect.y));
+                }
+            }
+        }
+    }
+
+    fn focus_window(&mut self, handle: PixelSurfaceHandle) {
+        if let Some(entry) = self.windows.get(&handle) {
+            entry.window.set_focus();
+        }
+    }
+
+    fn destroy_surface(&mut self, handle: PixelSurfaceHandle, mode: WindowingMode) {
+        if mode == WindowingMode::Desktop {
+            if let Some(entry) = self.windows.get_mut(&handle) {
+                entry.pixel = None;
+            }
+            return;
+        }
+        if let Some(entry) = self.windows.remove(&handle) {
+            self.window_id_to_handle.remove(&entry.window.id());
+        }
+    }
+}
+
+/// Boot `os-native`, start `/usr/bin/compositor`, launch any requested guest GUI apps, and run
+/// the native Wayland/X11 `tao` event loop until cleanly closed.
+pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
+    let (gui_tx, mut gui_rx) = mpsc::unbounded_channel::<NativeGuiEvent>();
+    let boot_cfg = cfg.to_boot_config(gui_tx);
+    let host = Arc::new(NativeOsHost::boot(boot_cfg)?);
+
+    // Start the supervised userspace compositor via PID 1 (`service start compositor.service`).
+    let start_out = host
+        .exec_command_blocking(
+            0,
+            vec![
+                "/usr/bin/service".into(),
+                "start".into(),
+                "compositor.service".into(),
+            ],
+            Vec::new(),
+            Some("/".into()),
+            &[],
+            Duration::from_secs(15),
+        )
+        .map_err(|e| format!("failed to start compositor.service: {e:?}"))?;
+    if start_out.exit_code != 0 {
+        let _ = host.shutdown_blocking();
+        return Err(format!(
+            "compositor.service failed (code {}): {}",
+            start_out.exit_code,
+            String::from_utf8_lossy(&start_out.stderr)
+        ));
+    }
+
+    // Wait for compositor to claim `/dev/display` + `/dev/input`, then send initial Viewport.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match host.inject_gui_input(InputEvent::Viewport {
+            bounds: cfg.viewport,
+            mode: DragMode::LocalLease,
+        }) {
+            Ok(()) => break,
+            Err(os_abi::Errno::ENODEV) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = host.shutdown_blocking();
+                return Err(format!(
+                    "compositor did not claim /dev/display within 10s ({e:?})"
+                ));
+            }
+        }
+    }
+
+    // Launch initial guest GUI processes (e.g. `/usr/bin/gui-sample-pixel`).
+    for argv in &cfg.launch_commands {
+        if let Err(e) = host.spawn_detached_command(0, argv.clone(), Vec::new(), Some("/".into())) {
+            eprintln!("os-native-gui: warning: failed to launch {:?}: {e:?}", argv);
+        }
+    }
+
+    let event_loop = EventLoopBuilder::<NativeGuiWake>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    // Background pump forwarding `NativeGuiEvent`s onto the `tao` event loop with zero busy polling.
+    std::thread::Builder::new()
+        .name("os-native-gui-pump".to_string())
+        .spawn(move || {
+            while let Some(ev) = gui_rx.blocking_recv() {
+                if proxy.send_event(NativeGuiWake::KernelEvent(ev)).is_err() {
+                    break;
+                }
+            }
+            let _ = proxy.send_event(NativeGuiWake::KernelChannelClosed);
+        })
+        .map_err(|e| format!("spawn gui event pump thread: {e}"))?;
+
+    let host_for_loop = Arc::clone(&host);
+    let host_for_shutdown = Arc::clone(&host);
+    let mode = cfg.mode;
+    let preferred_backend = cfg.pixel_backend;
+    let viewport = cfg.viewport;
+    let exit_on_last = cfg.exit_on_last_window;
+
+    let mut manager: Option<NativeWindowManager<TaoWindowBackend, NativeHostKernelBridge>> = None;
+    let mut modifiers = ModifiersState::empty();
+    let mut cursor_positions: HashMap<WindowId, (i32, i32)> = HashMap::new();
+    let mut did_shutdown = false;
+
+    event_loop.run(move |event, target, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        if manager.is_none() {
+            match TaoWindowBackend::new(target, mode, viewport) {
+                Ok(backend) => {
+                    let bridge = NativeHostKernelBridge::new(Arc::clone(&host_for_loop));
+                    manager = Some(NativeWindowManager::new(
+                        mode,
+                        preferred_backend,
+                        viewport,
+                        exit_on_last,
+                        backend,
+                        bridge,
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("os-native-gui: fatal window backend init error: {e}");
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+            }
+        }
+
+        let Some(wm) = manager.as_mut() else {
+            return;
+        };
+
+        match event {
+            Event::UserEvent(NativeGuiWake::KernelEvent(ev)) => {
+                wm.handle_kernel_event(ev);
+            }
+            Event::UserEvent(NativeGuiWake::KernelChannelClosed) => {
+                wm.request_exit();
+            }
+            Event::WindowEvent {
+                window_id,
+                event: win_ev,
+                ..
+            } => {
+                let Some(handle) = wm.backend.handle_for_window_id(window_id) else {
+                    return;
+                };
+                match win_ev {
+                    WindowEvent::CloseRequested => wm.on_window_close_requested(handle),
+                    WindowEvent::Resized(size) => {
+                        wm.on_window_resized(handle, size.width, size.height);
+                    }
+                    WindowEvent::Focused(focused) => wm.on_window_focused(handle, focused),
+                    WindowEvent::ModifiersChanged(new_mods) => modifiers = new_mods,
+                    WindowEvent::CursorMoved { position, .. } => {
+                        let x = position.x.round() as i32;
+                        let y = position.y.round() as i32;
+                        cursor_positions.insert(window_id, (x, y));
+                        wm.on_pointer_move(handle, x, y);
+                    }
+                    WindowEvent::MouseInput { state, button, .. } => {
+                        let (x, y) = cursor_positions.get(&window_id).copied().unwrap_or((0, 0));
+                        let code = mouse_button_code(button);
+                        match state {
+                            ElementState::Pressed => wm.on_pointer_down(handle, x, y, code, now_ms()),
+                            ElementState::Released => wm.on_pointer_up(handle, x, y, code),
+                            _ => {}
+                        }
+                    }
+                    WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                        if key_ev.state == ElementState::Pressed {
+                            let input = translate_key_input(
+                                &key_ev.logical_key,
+                                key_ev.physical_key,
+                                modifiers,
+                            );
+                            wm.on_key_down(handle, input);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::RedrawRequested(window_id) => {
+                if let Some(handle) = wm.backend.handle_for_window_id(window_id) {
+                    wm.on_redraw_requested(handle);
+                }
+            }
+            Event::LoopDestroyed => {
+                if !did_shutdown {
+                    did_shutdown = true;
+                    let _ = host_for_shutdown.shutdown_blocking();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if wm.should_exit() {
+            if !did_shutdown {
+                did_shutdown = true;
+                let _ = host_for_shutdown.shutdown_blocking();
+            }
+            *control_flow = ControlFlow::Exit;
+        }
+    });
+}

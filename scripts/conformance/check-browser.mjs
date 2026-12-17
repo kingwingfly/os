@@ -97,7 +97,7 @@ export async function checkWasmAssetSizes({
   return {skipped:false,files:wasmFiles,largest,clientKernel};
 }
 export const FORBIDDEN_WASM_TPM2_RE=/^(os-tpm2|tss-esapi|tss-esapi-sys|tpm2|tpm-protocol|tcti)/i;
-export const FORBIDDEN_WASM_GUI_RE=/^(os-native-gui|tao|wry|wgpu|winit|gtk|gdk|webkit|javascriptcore)/i;
+export const FORBIDDEN_WASM_GUI_RE=/^(os-native-gui|tao|wry|wgpu|softbuffer|winit|gtk|gdk|webkit|javascriptcore)/i;
 export const WASM_TPM2_ISOLATION_CHECKS=Object.freeze([
   {args:['--workspace','--target','wasm32-unknown-unknown'],allowWorkspaceRootOsTpm2:true},
   {args:['--workspace','--target','wasm32-wasip1'],allowWorkspaceRootOsTpm2:true},
@@ -168,7 +168,17 @@ export function checkWasmTpm2DependencyIsolation() {
       `forbidden native GUI crate(s) [${guiHits.join(', ')}] found in cargo tree ${args.join(' ')}`,
     );
   }
-  return {checked:WASM_TPM2_ISOLATION_CHECKS.length};
+  // Headless `crates/os-native` MUST stay strictly zero-GUI-deps (#148).
+  const headlessNativeGuiHits=findForbiddenNativeGuiCrates(
+    cargoTreeDepthEntries(['-p','os-native']),
+    {allowWorkspaceRootOsNativeGui:false},
+  );
+  assert.deepEqual(
+    headlessNativeGuiHits,
+    [],
+    `forbidden native GUI crate(s) [${headlessNativeGuiHits.join(', ')}] leaked into headless os-native`,
+  );
+  return {checked:WASM_TPM2_ISOLATION_CHECKS.length,headlessNativeGuiZero:true};
 }
 function cargoTreePackages(args) {
   const out=run('cargo',['tree','--offline',...args,'--prefix','none','-f','{p}'],{cwd:repoRoot});
