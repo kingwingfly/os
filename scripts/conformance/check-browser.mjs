@@ -97,6 +97,7 @@ export async function checkWasmAssetSizes({
   return {skipped:false,files:wasmFiles,largest,clientKernel};
 }
 export const FORBIDDEN_WASM_TPM2_RE=/^(os-tpm2|tss-esapi|tss-esapi-sys|tpm2|tpm-protocol|tcti)/i;
+export const FORBIDDEN_WASM_GUI_RE=/^(os-native-gui|tao|wry|wgpu|winit|gtk|gdk|webkit|javascriptcore)/i;
 export const WASM_TPM2_ISOLATION_CHECKS=Object.freeze([
   {args:['--workspace','--target','wasm32-unknown-unknown'],allowWorkspaceRootOsTpm2:true},
   {args:['--workspace','--target','wasm32-wasip1'],allowWorkspaceRootOsTpm2:true},
@@ -140,6 +141,17 @@ function cargoTreeDepthEntries(args) {
   assert(entries.length>0,`cargo tree returned no packages for: ${args.join(' ')}`);
   return entries;
 }
+export function findForbiddenNativeGuiCrates(entries,{allowWorkspaceRootOsNativeGui=false}={}) {
+  const hits=new Set();
+  for(const item of entries) {
+    const name=typeof item==='string'?item:item?.name;
+    const depth=typeof item==='string'?1:Number(item?.depth??1);
+    if(typeof name!=='string'||!FORBIDDEN_WASM_GUI_RE.test(name))continue;
+    if(allowWorkspaceRootOsNativeGui&&depth===0&&name==='os-native-gui')continue;
+    hits.add(name);
+  }
+  return [...hits].sort();
+}
 export function checkWasmTpm2DependencyIsolation() {
   for(const {args,allowWorkspaceRootOsTpm2} of WASM_TPM2_ISOLATION_CHECKS) {
     const entries=cargoTreeDepthEntries(args);
@@ -148,6 +160,12 @@ export function checkWasmTpm2DependencyIsolation() {
       hits,
       [],
       `forbidden native TPM2 crate(s) [${hits.join(', ')}] found in cargo tree ${args.join(' ')}`,
+    );
+    const guiHits=findForbiddenNativeGuiCrates(entries,{allowWorkspaceRootOsNativeGui:allowWorkspaceRootOsTpm2});
+    assert.deepEqual(
+      guiHits,
+      [],
+      `forbidden native GUI crate(s) [${guiHits.join(', ')}] found in cargo tree ${args.join(' ')}`,
     );
   }
   return {checked:WASM_TPM2_ISOLATION_CHECKS.length};
@@ -206,7 +224,7 @@ export async function checkPqcDependencyIsolation() {
   const lockNames=lockfilePackageNames(await readFile(join(repoRoot,'Cargo.lock'),'utf8'));
   const ed25519Hits=lockNames.filter(name=>/ed25519/i.test(name));
   assert.deepEqual(ed25519Hits,[],`forbidden ed25519 crate(s) found in Cargo.lock: ${ed25519Hits.join(', ')}`);
-  console.log('PQC / CNSA 2.0 & TPM2 WASM dependency isolation verified (wasm32/wasip1 aws-lc-sys=0 & native-tpm2=0, os-client-kernel ml-kem=0 & normal pqc-auth=0, pqc-auth hosts slh-dsa publisher keygen, Cargo.lock ed25519=0).');
+  console.log('PQC / CNSA 2.0, TPM2, & Native-GUI WASM dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, native-tpm2=0, native-gui=0; os-client-kernel ml-kem=0 & normal pqc-auth=0; pqc-auth hosts slh-dsa publisher keygen; Cargo.lock ed25519=0).');
 }
 const isMain=Boolean(process.argv[1])&&realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));
 if(isMain) {

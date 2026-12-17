@@ -15,6 +15,7 @@ pub mod errno;
 pub mod export_host;
 pub mod ext_ctl;
 pub mod gpt_disk;
+pub mod gui_host;
 pub mod homed_ctl;
 pub mod homed_seam;
 pub mod http_client;
@@ -41,6 +42,10 @@ pub mod wasi_host;
 pub use attach_cli::{SeatClient, send_control_request};
 pub use boot::{ExecOutput, NativeBootConfig, NativeOsHost};
 pub use gpt_disk::{DiscoveredDpsPartition, NativeGptImage};
+pub use gui_host::{
+    GUI_BUNDLE_READ_CHUNK, MAX_GUI_PIN_READ_CHUNK, MAX_GUI_PINNED_FDS, NativeGuiEvent,
+    NativePixelCmd, NativePixelOp, NativeSurfaceBindingInfo,
+};
 pub use kernel_actor::{NativeBootProfile, NativeRootSpec, NativeWriterMode};
 pub use kernel_rpc::HostInspect;
 pub use netd::{NativeNetdConfig, NetdHostServer};

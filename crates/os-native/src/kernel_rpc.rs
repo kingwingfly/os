@@ -497,6 +497,30 @@ pub enum KernelCmd {
         writing: bool,
         reply: oneshot::Sender<Result<usize, Errno>>,
     },
+    GuiInjectInput {
+        event: os_gui_proto::InputEvent,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    GuiInjectDisplay {
+        pid: u32,
+        event: os_gui_proto::DisplayEvent,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    GuiSurfaceBinding {
+        surface_id: u64,
+        reply: oneshot::Sender<Result<crate::gui_host::NativeSurfaceBindingInfo, Errno>>,
+    },
+    GuiReadPinnedAsset {
+        pin_id: u64,
+        surface_id: u64,
+        offset: u64,
+        length: u32,
+        reply: oneshot::Sender<Result<Vec<u8>, Errno>>,
+    },
+    GuiPixelOp {
+        pid: u32,
+        op: crate::gui_host::NativePixelOp,
+    },
     TunPoll {
         pid: u32,
         kfd: u32,

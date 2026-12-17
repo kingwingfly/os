@@ -171,6 +171,8 @@ pub struct NativeExtController {
     pub host_os_release: Option<OsRelease>,
     pub active_sysext: Vec<ActiveExtInfo>,
     pub active_confext: Vec<ActiveExtInfo>,
+    pub active_sysext_fs_ids: Vec<FsId>,
+    pub active_confext_fs_ids: Vec<FsId>,
     pub sysext_merged: bool,
     pub confext_merged: bool,
     /// Set `true` ONLY after Stage 2 `EXT_IOC_STAGE2_AUTO_MERGE` completes cleanly (`R2-B3`).
@@ -3155,10 +3157,12 @@ impl NativeExtController {
             ExtensionClass::Sysext => {
                 self.sysext_merged = false;
                 self.active_sysext.clear();
+                self.active_sysext_fs_ids.clear();
             }
             ExtensionClass::Confext => {
                 self.confext_merged = false;
                 self.active_confext.clear();
+                self.active_confext_fs_ids.clear();
             }
         }
     }
@@ -3347,6 +3351,10 @@ impl NativeExtController {
         }
 
         let reload_manager_requested = selected.iter().any(|c| c.info.reload_manager);
+        let active_fs_ids: Vec<FsId> = selected
+            .iter()
+            .map(|c| c.archive_fs.id().clone())
+            .collect();
         let active_infos: Vec<ActiveExtInfo> = selected
             .into_iter()
             .map(|c| ActiveExtInfo {
@@ -3366,10 +3374,12 @@ impl NativeExtController {
             ExtensionClass::Sysext => {
                 self.sysext_merged = !active_infos.is_empty();
                 self.active_sysext = active_infos.clone();
+                self.active_sysext_fs_ids = active_fs_ids;
             }
             ExtensionClass::Confext => {
                 self.confext_merged = !active_infos.is_empty();
                 self.active_confext = active_infos.clone();
+                self.active_confext_fs_ids = active_fs_ids;
             }
         }
         Ok((active_infos, rejected, reload_manager_requested))
@@ -3463,10 +3473,12 @@ impl NativeExtController {
         let active = match class {
             ExtensionClass::Sysext => {
                 self.sysext_merged = false;
+                self.active_sysext_fs_ids.clear();
                 std::mem::take(&mut self.active_sysext)
             }
             ExtensionClass::Confext => {
                 self.confext_merged = false;
+                self.active_confext_fs_ids.clear();
                 std::mem::take(&mut self.active_confext)
             }
         };

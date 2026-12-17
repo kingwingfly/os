@@ -4457,22 +4457,67 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
     linker.func_wrap(
         module,
         "gui_dispatch",
-        |_: Caller<'_, ProcessHost>| -> HostRes<()> {
-            Err(wasmtime::Error::new(GuestControlFlow::Exit {
-                code: 0,
-                signal: None,
-            }))
+        |mut caller: Caller<'_, ProcessHost>| -> HostRes<()> {
+            let tick_fn = caller.data().instance_exports.and_then(|inst| {
+                inst.get_typed_func::<(), i32>(&mut caller, "gui_client_tick")
+                    .ok()
+            });
+            let Some(tick) = tick_fn else {
+                return Err(wasmtime::Error::new(GuestControlFlow::Exit {
+                    code: 0,
+                    signal: None,
+                }));
+            };
+            loop {
+                let seq = caller.data().kernel.wake.current();
+                let _ = check_signals_caller(&mut caller, true)?;
+                let keep_running = tick.call(&mut caller, ())?;
+                if keep_running == 0 {
+                    return Err(wasmtime::Error::new(GuestControlFlow::Exit {
+                        code: 0,
+                        signal: None,
+                    }));
+                }
+                let wake = Arc::clone(&caller.data().kernel.wake);
+                wake.wait_since(seq, Duration::from_millis(10));
+            }
         },
     )?;
     linker.func_wrap(
         module,
         "gui_paint",
-        |_: Caller<'_, ProcessHost>, _: i64, _: u32, _: u32| {},
+        |caller: Caller<'_, ProcessHost>, surface_id: i64, generation: u32, color: u32| {
+            let pid = caller.data().pid;
+            caller
+                .data()
+                .kernel
+                .send_fire_and_forget(KernelCmd::GuiPixelOp {
+                    pid,
+                    op: crate::gui_host::NativePixelOp::Paint {
+                        surface_id: surface_id as u64,
+                        generation,
+                        color,
+                    },
+                });
+        },
     )?;
     linker.func_wrap(
         module,
         "gui_resize",
-        |_: Caller<'_, ProcessHost>, _: i64, _: u32, _: u32| {},
+        |caller: Caller<'_, ProcessHost>, surface_id: i64, width: u32, height: u32| {
+            let pid = caller.data().pid;
+            caller
+                .data()
+                .kernel
+                .send_fire_and_forget(KernelCmd::GuiPixelOp {
+                    pid,
+                    op: crate::gui_host::NativePixelOp::Resize {
+                        surface_id: surface_id as u64,
+                        width,
+                        height,
+                    },
+                });
+        },
     )?;
 
     linker.func_wrap(
@@ -5395,16 +5440,106 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                 }
             };
             let calls: Vec<Call> = serde_json::from_str(&raw).unwrap_or_default();
+            let call_fd_meta: Vec<(Option<u32>, Option<abi::FdRef>)> = calls
+                .iter()
+                .map(|c| match c {
+                    Call::Open { flags, .. } | Call::OpenAt { flags, .. } => (Some(*flags), None),
+                    Call::Close { fd } | Call::Discard { fd } => (None, Some(*fd)),
+                    _ => (None, None),
+                })
+                .collect();
             let pid = caller.data().pid;
             let umask = caller.data().umask;
             let guest_fds = caller.data().guest_fd_map();
-            let results = caller.data().kernel.call_sync(|reply| KernelCmd::SysBatch {
+            let mut results = caller.data().kernel.call_sync(|reply| KernelCmd::SysBatch {
                 pid,
                 umask,
                 calls,
                 guest_fds,
                 reply,
             });
+            let mut closed_refs = std::collections::HashSet::new();
+            for (idx, (_, close_ref)) in call_fd_meta.iter().enumerate() {
+                if let Some(fdref) = close_ref
+                    && matches!(results.get(idx), Some(abi::Return::Ok(_)))
+                {
+                    match *fdref {
+                        abi::FdRef::Ref { call } => {
+                            closed_refs.insert(call);
+                        }
+                        abi::FdRef::Fd(gfd) => {
+                            caller.data_mut().fds.remove(&gfd);
+                        }
+                    }
+                }
+            }
+            for (idx, (open_flags, _)) in call_fd_meta.iter().enumerate() {
+                let Some(flags) = *open_flags else {
+                    continue;
+                };
+                if closed_refs.contains(&idx) {
+                    continue;
+                }
+                let Some(abi::Return::Ok(val)) = results.get_mut(idx) else {
+                    continue;
+                };
+                let Some(raw_fd) = val
+                    .get("fd")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    continue;
+                };
+                if raw_fd < crate::kernel_actor::SYS_KFD_OFFSET {
+                    continue;
+                }
+                let kfd = raw_fd - crate::kernel_actor::SYS_KFD_OFFSET;
+                let path_only = (flags & abi::O_PATH) != 0;
+                let acc = flags & abi::O_ACCMODE;
+                let readable = !path_only && (acc == abi::O_RDONLY || acc == abi::O_RDWR);
+                let writable = !path_only && (acc == abi::O_WRONLY || acc == abi::O_RDWR);
+                let append = (flags & abi::O_APPEND) != 0;
+                let nonblock = (flags & crate::errno::O_NONBLOCK) != 0;
+                let cloexec = (flags & crate::errno::O_CLOEXEC) != 0;
+                let is_dir = (flags & abi::O_DIRECTORY) != 0
+                    || val
+                        .get("stat")
+                        .and_then(|s| s.get("mode"))
+                        .and_then(|m| m.as_u64())
+                        .is_some_and(|m| (m as u32 & abi::S_IFMT) == abi::S_IFDIR);
+                let device = val
+                    .get("device")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_string);
+                match caller.data_mut().alloc_fd(
+                    0,
+                    GuestFdEntry {
+                        kind: GuestFdKind::Kfd {
+                            kfd,
+                            is_dir,
+                            path_only,
+                            readable,
+                            writable,
+                            append,
+                            nonblock,
+                            device,
+                        },
+                        cloexec,
+                    },
+                ) {
+                    Ok(gfd) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("fd".to_string(), serde_json::json!(gfd));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = caller.data().kernel.try_call_sync(|reply| {
+                            KernelCmd::CloseKfd { pid, kfd, reply }
+                        });
+                        results[idx] = abi::Return::Err(abi::Error::from(e));
+                    }
+                }
+            }
             let encoded = serde_json::to_vec(&abi::Results { results })
                 .unwrap_or_else(|_| b"{\"results\":[]}".to_vec());
             let n = encoded.len() as u32;
@@ -5797,50 +5932,64 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     Ok(n) => n,
                     Err(e) => return Ok(abi_to_wasi(e)),
                 };
-                let Some(entry) = caller.data().fds.get(&gfd) else {
+                let rfd = if let Some(entry) = caller.data().fds.get(&gfd) {
+                    match &entry.kind {
+                        GuestFdKind::Kfd {
+                            kfd,
+                            is_dir,
+                            path_only,
+                            readable,
+                            writable,
+                            append,
+                            nonblock,
+                            device,
+                        } => RightsFd::Kfd {
+                            kfd: *kfd,
+                            is_dir: *is_dir,
+                            path_only: *path_only,
+                            readable: *readable,
+                            writable: *writable,
+                            append: *append,
+                            nonblock: *nonblock,
+                            device: device.clone(),
+                        },
+                        GuestFdKind::UnixSock {
+                            sock_id, sock_type, ..
+                        } => RightsFd::UnixSock {
+                            sock_id: *sock_id,
+                            sock_type: *sock_type,
+                        },
+                        GuestFdKind::Pipe { handle, .. } => RightsFd::Pipe {
+                            handle: handle.clone(),
+                        },
+                        GuestFdKind::PtyMaster { pty, .. } => {
+                            RightsFd::PtyMaster { pty: pty.clone() }
+                        }
+                        GuestFdKind::PtySlave {
+                            pty,
+                            readable,
+                            writable,
+                            ..
+                        } => RightsFd::PtySlave {
+                            pty: pty.clone(),
+                            readable: *readable,
+                            writable: *writable,
+                        },
+                        _ => return Ok(WASI_EBADF),
+                    }
+                } else if gfd >= crate::kernel_actor::SYS_KFD_OFFSET {
+                    RightsFd::Kfd {
+                        kfd: gfd - crate::kernel_actor::SYS_KFD_OFFSET,
+                        is_dir: false,
+                        path_only: false,
+                        readable: false,
+                        writable: false,
+                        append: false,
+                        nonblock: false,
+                        device: None,
+                    }
+                } else {
                     return Ok(WASI_EBADF);
-                };
-                let rfd = match &entry.kind {
-                    GuestFdKind::Kfd {
-                        kfd,
-                        is_dir,
-                        path_only,
-                        readable,
-                        writable,
-                        append,
-                        nonblock,
-                        device,
-                    } => RightsFd::Kfd {
-                        kfd: *kfd,
-                        is_dir: *is_dir,
-                        path_only: *path_only,
-                        readable: *readable,
-                        writable: *writable,
-                        append: *append,
-                        nonblock: *nonblock,
-                        device: device.clone(),
-                    },
-                    GuestFdKind::UnixSock {
-                        sock_id, sock_type, ..
-                    } => RightsFd::UnixSock {
-                        sock_id: *sock_id,
-                        sock_type: *sock_type,
-                    },
-                    GuestFdKind::Pipe { handle, .. } => RightsFd::Pipe {
-                        handle: handle.clone(),
-                    },
-                    GuestFdKind::PtyMaster { pty, .. } => RightsFd::PtyMaster { pty: pty.clone() },
-                    GuestFdKind::PtySlave {
-                        pty,
-                        readable,
-                        writable,
-                        ..
-                    } => RightsFd::PtySlave {
-                        pty: pty.clone(),
-                        readable: *readable,
-                        writable: *writable,
-                    },
-                    _ => return Ok(WASI_EBADF),
                 };
                 rights.push(rfd);
             }
