@@ -14,6 +14,7 @@ use crate::ext_ctl::NativeExtController;
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
 use os_gui_proto::{DisplayCmd, GuiHostSink, SurfaceId};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -63,12 +64,52 @@ pub enum NativePixelCmd {
     },
 }
 
+/// Kernel-emitted system lifecycle transition forwarded to a native windowing host
+/// (Stage 2 `systemd-soft-reboot` cutover or clean PID 1 `poweroff`/`reboot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeSystemLifecycleEvent {
+    SoftReboot {
+        soft_reboot_count: u64,
+        attempt_id: u64,
+    },
+    Shutdown {
+        reboot: bool,
+        boot_menu: bool,
+    },
+}
+
 /// Outbound GUI event stream emitted by `os-native` toward a native windowing host
 /// (`crates/os-native-gui`) or integration test harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeGuiEvent {
     Display(DisplayCmd),
     Pixel(NativePixelCmd),
+    System(NativeSystemLifecycleEvent),
+}
+
+/// Login-eligible local POSIX or `systemd-homed` account summary surfaced to the native
+/// Desktop Greeter / Lock Screen (`Boundary::Gui` v1, zero network).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeLocalAccountSummary {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub has_password: bool,
+    pub is_homed: bool,
+    pub active: bool,
+}
+
+/// Snapshot of the currently active local desktop account and all login-eligible local accounts
+/// (`/etc/passwd` + `/etc/shadow` + `systemd-homed` `60001..=60513`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeGreeterStatus {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub has_password: bool,
+    pub accounts: Vec<NativeLocalAccountSummary>,
 }
 
 /// Public snapshot of a live mapped GUI surface binding (native parity with
@@ -120,6 +161,12 @@ impl NativeGuiState {
     pub fn emit_pixel(&self, cmd: NativePixelCmd) {
         if let Some(tx) = &self.event_tx {
             let _ = tx.send(NativeGuiEvent::Pixel(cmd));
+        }
+    }
+
+    pub fn emit_system(&self, event: NativeSystemLifecycleEvent) {
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(NativeGuiEvent::System(event));
         }
     }
 

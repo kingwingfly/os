@@ -8277,6 +8277,26 @@ impl KernelActor {
                     }
                 }
             }
+            KernelCmd::GuiLocalGreeterStatus { active_uid, reply } => {
+                let res = self.handle_gui_local_greeter_status(active_uid).await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiLocalUnlockVerify {
+                uid,
+                password,
+                reply,
+            } => {
+                let res = self.handle_gui_local_unlock_verify(uid, &password).await;
+                let _ = reply.send(res);
+            }
+            KernelCmd::GuiLocalSwitchAuth {
+                username,
+                password,
+                reply,
+            } => {
+                let res = self.handle_gui_local_switch_auth(&username, &password).await;
+                let _ = reply.send(res);
+            }
             KernelCmd::TunPoll {
                 pid,
                 kfd,
@@ -9200,6 +9220,14 @@ impl KernelActor {
                 && let Ok(id) = self.accounts.resolve_user(&snap, &pw.name)
             {
                 child_ident = id;
+            } else if let Some(active) = self.homed.registry.get_by_uid(uid) {
+                let rec = active.record();
+                let (gids, _) = self.resolve_homed_groups(&snap, active);
+                child_ident = Identity {
+                    id: rec.uid,
+                    group: rec.gid,
+                    groups: gids.into_iter().collect(),
+                };
             } else {
                 child_ident = Identity {
                     id: uid,
@@ -9229,19 +9257,34 @@ impl KernelActor {
                     .await
                     .map_err(|e| e.errno)?;
                 if let Ok(uid_num) = user_spec.parse::<u32>() {
-                    let pw = self
-                        .accounts
-                        .resolve_uid(&snap, uid_num)
-                        .map_err(|e| e.errno)?;
-                    child_ident = self
-                        .accounts
-                        .resolve_user(&snap, &pw.name)
-                        .map_err(|e| e.errno)?;
+                    if let Ok(pw) = self.accounts.resolve_uid(&snap, uid_num) {
+                        child_ident = self
+                            .accounts
+                            .resolve_user(&snap, &pw.name)
+                            .map_err(|e| e.errno)?;
+                    } else if let Some(active) = self.homed.registry.get_by_uid(uid_num) {
+                        let rec = active.record();
+                        let (gids, _) = self.resolve_homed_groups(&snap, active);
+                        child_ident = Identity {
+                            id: rec.uid,
+                            group: rec.gid,
+                            groups: gids.into_iter().collect(),
+                        };
+                    } else {
+                        return Err(Errno::ENOENT);
+                    }
+                } else if let Ok(ident) = self.accounts.resolve_user(&snap, user_spec) {
+                    child_ident = ident;
+                } else if let Some(active) = self.homed.registry.get_by_name(user_spec) {
+                    let rec = active.record();
+                    let (gids, _) = self.resolve_homed_groups(&snap, active);
+                    child_ident = Identity {
+                        id: rec.uid,
+                        group: rec.gid,
+                        groups: gids.into_iter().collect(),
+                    };
                 } else {
-                    child_ident = self
-                        .accounts
-                        .resolve_user(&snap, user_spec)
-                        .map_err(|e| e.errno)?;
+                    return Err(Errno::ENOENT);
                 }
             }
             if let Some(ref grp_spec) = grant.group {
@@ -9257,12 +9300,26 @@ impl KernelActor {
                         .iter()
                         .find(|g| g.gid == gnum)
                         .map(|g| g.gid)
+                        .or_else(|| {
+                            self.homed
+                                .registry
+                                .list()
+                                .into_iter()
+                                .find(|a| a.record().gid == gnum)
+                                .map(|a| a.record().gid)
+                        })
                         .ok_or(Errno::ENOENT)?
                 } else {
                     groups
                         .iter()
                         .find(|g| g.name == *grp_spec)
                         .map(|g| g.gid)
+                        .or_else(|| {
+                            self.homed
+                                .registry
+                                .get_by_name(grp_spec)
+                                .map(|a| a.record().gid)
+                        })
                         .ok_or(Errno::ENOENT)?
                 };
                 child_ident.group = gid;
@@ -9616,7 +9673,229 @@ impl KernelActor {
         }
     }
 
+    async fn handle_gui_local_greeter_status(
+        &self,
+        active_uid: u32,
+    ) -> Result<crate::gui_host::NativeGreeterStatus, Errno> {
+        let passwd_raw = crate::accounts::read_vfs_file_as_root(&self.vfs, "/etc/passwd").await?;
+        let passwd_text = std::str::from_utf8(&passwd_raw).map_err(|_| Errno::EIO)?;
+        let passwd_entries = os_kernel::accounts::parse_passwd(passwd_text).map_err(|e| e.errno)?;
+        let shadow_entries = match crate::accounts::read_vfs_file_as_root(&self.vfs, "/etc/shadow").await {
+            Ok(raw) => std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| os_kernel::accounts::parse_shadow(s).ok())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let shadow_by_name: HashMap<String, &os_kernel::accounts::ShadowEntry> = shadow_entries
+            .iter()
+            .map(|e| (e.name.clone(), e))
+            .collect();
+
+        let mut accounts = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut seen_uids = HashSet::new();
+        for p in passwd_entries {
+            let shell_blocked = p.shell.ends_with("/nologin") || p.shell.ends_with("/false");
+            if (p.uid != 0 && p.uid < 1000) || shell_blocked {
+                continue;
+            }
+            let shadow = shadow_by_name.get(&p.name).copied();
+            if shadow.is_some_and(|s| s.locked) {
+                continue;
+            }
+            let has_password = if p.uid == 0 {
+                shadow.is_some_and(|s| !s.password_hash.is_empty())
+            } else {
+                true
+            };
+            seen_names.insert(p.name.clone());
+            seen_uids.insert(p.uid);
+            accounts.push(crate::gui_host::NativeLocalAccountSummary {
+                username: p.name,
+                uid: p.uid,
+                gid: p.gid,
+                home: p.home,
+                has_password,
+                is_homed: false,
+                active: true,
+            });
+        }
+
+        for hu in self.homed.list_all_users(&self.vfs).await {
+            if seen_names.contains(&hu.user_name) || seen_uids.contains(&hu.uid) {
+                continue;
+            }
+            seen_names.insert(hu.user_name.clone());
+            seen_uids.insert(hu.uid);
+            accounts.push(crate::gui_host::NativeLocalAccountSummary {
+                username: hu.user_name,
+                uid: hu.uid,
+                gid: hu.gid,
+                home: hu.home_directory,
+                has_password: true,
+                is_homed: true,
+                active: hu.state == abi::homed::HomedUserState::Active,
+            });
+        }
+
+        accounts.sort_by_key(|a| (a.uid, a.username.clone()));
+        let active = accounts
+            .iter()
+            .find(|a| a.uid == active_uid)
+            .cloned()
+            .unwrap_or_else(|| crate::gui_host::NativeLocalAccountSummary {
+                username: "root".to_string(),
+                uid: 0,
+                gid: 0,
+                home: "/root".to_string(),
+                has_password: false,
+                is_homed: false,
+                active: true,
+            });
+
+        Ok(crate::gui_host::NativeGreeterStatus {
+            username: active.username,
+            uid: active.uid,
+            gid: active.gid,
+            home: active.home,
+            has_password: active.has_password,
+            accounts,
+        })
+    }
+
+    async fn handle_gui_local_unlock_verify(
+        &self,
+        uid: u32,
+        password: &str,
+    ) -> Result<(), Errno> {
+        if let Some(active) = self.homed.registry.get_by_uid(uid) {
+            let ok = self
+                .homed
+                .registry
+                .authenticate_password(&active.record().user_name, password.as_bytes())
+                .unwrap_or(false);
+            return if ok { Ok(()) } else { Err(Errno::EACCES) };
+        }
+        let snap = crate::accounts::VfsAccountFs::load(&self.vfs, &[])
+            .await
+            .map_err(|e| e.errno)?;
+        let raw_pw = os_kernel::accounts::AccountFs::read_file(&snap, "/etc/passwd")
+            .map_err(|e| e.errno)?;
+        let pw_text = std::str::from_utf8(&raw_pw).map_err(|_| Errno::EIO)?;
+        let entries = os_kernel::accounts::parse_passwd(pw_text).map_err(|e| e.errno)?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.uid == uid)
+            .ok_or(Errno::ENOENT)?;
+        crate::homed_seam::authenticate_local_bootstrap_at(&snap, &entry.name, password, now_secs())
+            .map(|_| ())
+            .map_err(|e| e.errno)
+    }
+
+    async fn handle_gui_local_switch_auth(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> Result<crate::gui_host::NativeLocalAccountSummary, Errno> {
+        let user = username.trim();
+        if user.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(active) = self.homed.registry.get_by_name(user) {
+            let ok = self
+                .homed
+                .registry
+                .authenticate_password(user, password.as_bytes())
+                .unwrap_or(false);
+            if !ok {
+                return Err(Errno::EACCES);
+            }
+            let rec = active.record();
+            return Ok(crate::gui_host::NativeLocalAccountSummary {
+                username: rec.user_name.clone(),
+                uid: rec.uid,
+                gid: rec.gid,
+                home: rec.home_directory.clone(),
+                has_password: true,
+                is_homed: true,
+                active: true,
+            });
+        }
+        if let Some(_inactive) = self
+            .homed
+            .list_all_users(&self.vfs)
+            .await
+            .into_iter()
+            .find(|u| u.user_name == user)
+        {
+            let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+            let resp = self
+                .homed
+                .op_activate(
+                    &self.vfs,
+                    &dm_reg,
+                    abi::homed::HomedActivateReq {
+                        user_name: user.to_string(),
+                        passphrase: Some(password.to_string()),
+                    },
+                    Rc::clone(&self.clock),
+                )
+                .await
+                .map_err(|e| e.errno)?;
+            return Ok(crate::gui_host::NativeLocalAccountSummary {
+                username: resp.user.user_name,
+                uid: resp.user.uid,
+                gid: resp.user.gid,
+                home: resp.user.home_directory,
+                has_password: true,
+                is_homed: true,
+                active: true,
+            });
+        }
+        let snap = crate::accounts::VfsAccountFs::load(&self.vfs, &[])
+            .await
+            .map_err(|e| e.errno)?;
+        let ident = crate::homed_seam::authenticate_local_bootstrap_at(
+            &snap,
+            user,
+            password,
+            now_secs(),
+        )
+        .map_err(|e| e.errno)?;
+        let raw_pw = os_kernel::accounts::AccountFs::read_file(&snap, "/etc/passwd")
+            .map_err(|e| e.errno)?;
+        let pw_text = std::str::from_utf8(&raw_pw).map_err(|_| Errno::EIO)?;
+        let entries = os_kernel::accounts::parse_passwd(pw_text).map_err(|e| e.errno)?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.name == user)
+            .ok_or(Errno::ENOENT)?;
+        Ok(crate::gui_host::NativeLocalAccountSummary {
+            username: entry.name,
+            uid: ident.id,
+            gid: entry.gid,
+            home: entry.home,
+            has_password: ident.id != 0 || !password.is_empty(),
+            is_homed: false,
+            active: true,
+        })
+    }
+
     async fn handle_process_exit(&mut self, pid: u32, code: i32, signal: Option<u8>) {
+        if pid == 1 {
+            let mut reboot = false;
+            if let Ok(raw) = crate::accounts::read_vfs_file_as_root(&self.vfs, "/run/os/shutdown").await
+                && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+            {
+                reboot = val.get("mode").and_then(Value::as_str) == Some("reboot");
+            }
+            self.gui_state
+                .emit_system(crate::gui_host::NativeSystemLifecycleEvent::Shutdown {
+                    reboot,
+                    boot_menu: false,
+                });
+        }
         self.sig_ctrls.remove(&pid);
         self.exportd_pids.remove(&pid);
         self.init_pids.remove(&pid);
@@ -12839,6 +13118,8 @@ impl KernelActor {
             self.netd_pids.remove(&p);
             self.verified_gui_images.remove(&p);
             self.gui_unit_images.remove(&p);
+            self.gui_state.on_process_exit(p);
+            self.gui_reg.process_exit(p);
             let _ = self.proc_table.borrow_mut().exit(
                 HOST_LABEL,
                 p,
@@ -12982,6 +13263,11 @@ impl KernelActor {
             &self.boot_ctl.security_state,
         )
         .await;
+        self.gui_state
+            .emit_system(crate::gui_host::NativeSystemLifecycleEvent::SoftReboot {
+                soft_reboot_count: self.boot_ctl.soft_reboot_count,
+                attempt_id: plan.attempt_id,
+            });
         self.wake.notify();
 
         Ok(abi::boot_ctl::BootSoftRebootExecResp {

@@ -115,6 +115,15 @@ pub fn translate_key_input(
     }
 }
 
+/// True when `input` matches the reserved `Ctrl+Alt+L` Lock Screen shortcut.
+pub fn is_lock_shortcut(input: &KeyInput) -> bool {
+    input.ctrl
+        && input.alt
+        && !input.meta
+        && !input.composing
+        && (input.key.eq_ignore_ascii_case("l") || input.code == "KeyL")
+}
+
 /// Recognize compositor-reserved desktop shortcuts (`Alt+F4`, `Alt+Backquote`,
 /// `Ctrl+Alt+ArrowLeft/Right/Up/Down`) matching `Boundary::Gui` v1.
 pub fn reserved_shortcut(input: &KeyInput) -> Option<Shortcut> {
@@ -241,6 +250,14 @@ mod tests {
                 key: Shortcut::Left
             }
         );
+
+        let lock = translate_key_input(
+            &Key::Character("l"),
+            KeyCode::KeyL,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+        );
+        assert!(is_lock_shortcut(&lock));
+        assert_eq!(reserved_shortcut(&lock), None);
     }
 
     #[test]

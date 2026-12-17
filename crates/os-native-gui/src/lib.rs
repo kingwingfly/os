@@ -12,6 +12,8 @@ compile_error!(
 #[cfg(not(target_arch = "wasm32"))]
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod desktop_shell;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod document;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
@@ -25,6 +27,13 @@ pub mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::{NativeGuiCliConfig, PreferredPixelBackend, WindowingMode};
 #[cfg(not(target_arch = "wasm32"))]
+pub use desktop_shell::{
+    DESKTOP_SHELL_CSP, DESKTOP_SHELL_SCHEME, DesktopGreeterOp, DesktopPowerAction,
+    DesktopShellIpcPayload, DesktopSurfaceInput, PreparedDesktopDocumentFrame,
+    PreparedDesktopShellBundle, gesture_rect, is_allowed_desktop_shell_navigation,
+    parse_desktop_shell_ipc, snap_zone_at, snapped_rect,
+};
+#[cfg(not(target_arch = "wasm32"))]
 pub use document::{
     BUILTIN_GUI_APPS, DOCUMENT_CSP, DOCUMENT_URI_SCHEME, DocumentControlEvent, DocumentIpcPayload,
     PreparedDocumentBundle, builtin_app_exec_path, builtin_app_launch_argv,
@@ -32,7 +41,9 @@ pub use document::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
-    KernelGuiBridge, NativeWindowManager, PixelSurfaceHandle, SurfaceRecord, WindowHostBackend,
+    KernelGuiBridge, NativeHostKernelBridge, NativeWindowManager, PixelSurfaceHandle,
+    SOFT_REBOOT_RESTART_DEADLINE, SurfaceRecord, WindowHostBackend, attach_desktop_seat,
+    recover_desktop_after_soft_reboot, start_desktop_graphical_session,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use pixel::{PixelPresentError, rasterize_software2d_frame};
