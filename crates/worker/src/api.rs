@@ -769,7 +769,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     return Ok(r);
                 }
             }
-            let https = url.scheme() == "https";
+            let https = auth::is_https_request(req, &url)?;
             let origin = match request_origin(req, &url)? {
                 Ok(o) => o,
                 Err(r) => return Ok(r),
@@ -780,7 +780,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             login(req, env, state, key, https, &origin, body).await
         }
         (Method::Post, "/api/cloud-auth/logout") => {
-            let https = url.scheme() == "https";
+            let https = auth::is_https_request(req, &url)?;
             run(state, move |db| {
                 if let Err(r) =
                     auth::check_expected_uid_session(db, key.as_deref(), expected_uid, true)
@@ -821,7 +821,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             if let Err(reply) = registration_mode_from_env(env).check_register() {
                 return Ok(reply);
             }
-            let https = url.scheme() == "https";
+            let https = auth::is_https_request(req, &url)?;
             let Ok(body) = req.json::<Value>().await else {
                 return Ok(Reply::error("Invalid cloud registration request", 400));
             };
@@ -834,7 +834,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     429,
                 ));
             }
-            let https = url.scheme() == "https";
+            let https = auth::is_https_request(req, &url)?;
             let Ok(body) = req.json::<Value>().await else {
                 return Ok(Reply::error("Invalid root bootstrap request", 400));
             };
@@ -983,7 +983,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     429,
                 ));
             }
-            let https = url.scheme() == "https";
+            let https = auth::is_https_request(req, &url)?;
             let origin = match request_origin(req, &url)? {
                 Ok(o) => o,
                 Err(r) => return Ok(r),
@@ -1427,7 +1427,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     429,
                 ));
             }
-            let https = url.scheme() == "https";
+            let https = auth::is_https_request(req, &url)?;
             let origin = match request_origin(req, &url)? {
                 Ok(o) => o,
                 Err(r) => return Ok(r),
@@ -2122,16 +2122,14 @@ pub fn cancel(db: &mut Db, file: &File) {
 }
 
 fn request_origin(req: &Request, url: &Url) -> Result<std::result::Result<String, Reply>> {
-    let url_origin = url.origin().ascii_serialization();
-    if let Some(hdr) = req.headers().get("Origin")?
-        && hdr != url_origin
-    {
+    if !auth::optional_origin_matches_request(req, url)? {
         return Ok(Err(Reply::error(
             "Request Origin does not match target origin",
             403,
         )));
     }
-    Ok(Ok(url_origin))
+    let (effective_origin, _) = auth::effective_request_origin(req, url)?;
+    Ok(Ok(effective_origin))
 }
 
 fn reject_raw_password_field(body: &Value) -> std::result::Result<(), Reply> {

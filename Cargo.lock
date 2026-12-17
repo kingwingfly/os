@@ -4685,6 +4685,7 @@ dependencies = [
  "merman",
  "serde_json",
  "tar",
+ "tree-sitter-language",
  "wasm-bindgen",
  "web-sys",
  "zip",

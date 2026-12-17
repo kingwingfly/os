@@ -1662,6 +1662,26 @@ impl State {
     /// `explicit_proc_scope_ceilings` entry (preserving `ro_volume_ids` write denials, `R6-H13`),
     /// and bumps `proc_cred_gen` for every affected PID (`R5-H15` / `R5-L4`).
     pub(crate) fn retire_revoked_remote_token(&mut self, token: &str) {
+        self.retire_remote_token_inner(token, None);
+    }
+
+    /// Retire a session remote token during voluntary Cloud sign-out / session replacement
+    /// (`#155`): clears `p.cred.remote`, bumps `proc_cred_gen`, and revokes `cloud_access` on any
+    /// attenuated/refresh-pending process while preserving `cloud_access = true` on unattenuated
+    /// processes in `preserve_cloud_access_pids`.
+    pub(crate) fn retire_session_remote_token(
+        &mut self,
+        token: &str,
+        preserve_cloud_access_pids: &BTreeSet<u32>,
+    ) {
+        self.retire_remote_token_inner(token, Some(preserve_cloud_access_pids));
+    }
+
+    fn retire_remote_token_inner(
+        &mut self,
+        token: &str,
+        preserve_cloud_access_pids: Option<&BTreeSet<u32>>,
+    ) {
         self.stripped_control_tokens.remove(token);
         let holders: Vec<u32> = self
             .table
@@ -1676,9 +1696,15 @@ impl State {
                         .is_some_and(|r| r.token == token)
             })
             .collect();
-        self.table.drop_revoked_remote_token(token);
+        match preserve_cloud_access_pids {
+            Some(preserved) => self.table.clear_remote_token_for_sign_out(token, preserved),
+            None => self.table.drop_revoked_remote_token(token),
+        }
         for pid in holders {
-            if let Some(ceil) = self.explicit_proc_scope_ceilings.get_mut(&pid) {
+            let preserve = preserve_cloud_access_pids.is_some_and(|set| set.contains(&pid));
+            if !preserve
+                && let Some(ceil) = self.explicit_proc_scope_ceilings.get_mut(&pid)
+            {
                 *ceil = kernel::proc_table::intersect_remote_scope(ceil, &RemoteScope::default());
             }
             self.bump_proc_cred_gen(pid);

@@ -27,6 +27,7 @@ use crate::{
     CloudSession, INIT, Kernel, LocalAccount, ensure_remote_attached_state, fail, now_secs,
     revoke_remote_tokens_state, service_auth_request,
 };
+use std::collections::BTreeSet;
 use abi::auth_v2::{self, DetachInstance, MintServiceCred, RemoteScope};
 use abi::contract::{fs_magic, mount_flags, umount_flags};
 use abi::{Errno, Error, S_IFDIR, S_IFREG};
@@ -2049,15 +2050,45 @@ impl Kernel {
     }
 
     /// Drain every source of local cloud authority before yielding to the host.
+    /// Voluntary sign-out / session replacement preserves `cloud_access = true` on unattenuated
+    /// processes (e.g. `/usr/bin/settings`) so the user can sign back in without rebooting (`#155`),
+    /// while still dropping every remote token and revoking narrowed/mid-refresh holders (`R6-H15`).
     fn invalidate_cloud_session(&self) {
         self.unmount_cloud_fs_internal();
         self.detach_all_remote_devices();
-        self.invalidate_cloud_credentials_only();
+        self.invalidate_cloud_credentials_internal(false);
     }
 
     fn invalidate_cloud_credentials_only(&self) {
+        self.invalidate_cloud_credentials_internal(true);
+    }
+
+    fn invalidate_cloud_credentials_internal(&self, revoke_all_holders: bool) {
         {
             let mut st = self.state.borrow_mut();
+            let preserve_cloud_access_pids: BTreeSet<u32> = if revoke_all_holders {
+                BTreeSet::new()
+            } else {
+                let old_scope = st.cloud_session.as_ref().map(|cs| cs.scope.clone());
+                st.table
+                    .all_pids()
+                    .into_iter()
+                    .filter(|&pid| {
+                        !st.explicit_proc_scope_ceilings.contains_key(&pid)
+                            && !st.table.is_refresh_pending(pid)
+                            && st.table.proc(pid).is_some_and(|p| {
+                                p.cred.cloud_access
+                                    && p.cred.allowed_remote_scope.is_none()
+                                    && p.cred.remote.as_ref().is_none_or(|r| {
+                                        st.stripped_control_tokens.contains(&r.token)
+                                            || old_scope.as_ref().is_some_and(|s| {
+                                                crate::scope_matches_effective(&r.scope, s)
+                                            })
+                                    })
+                            })
+                    })
+                    .collect()
+            };
             let mut tokens = st.table.active_remote_tokens();
             tokens.extend(std::mem::take(&mut st.volume_tokens));
             if let Some(old) = st.cloud_session.take()
@@ -2067,7 +2098,11 @@ impl Kernel {
             }
             st.clear_all_remote_cred_tracking();
             for token in tokens {
-                st.retire_revoked_remote_token(&token);
+                if revoke_all_holders {
+                    st.retire_revoked_remote_token(&token);
+                } else {
+                    st.retire_session_remote_token(&token, &preserve_cloud_access_pids);
+                }
                 if !st.pending_revocations.contains(&token) {
                     st.pending_revocations.push(token);
                 }
@@ -16008,5 +16043,195 @@ mod stage1_validation_tests {
             ),
             crate::ServiceMintKind::CloudControl
         ));
+    }
+
+    #[test]
+    fn issue_155_voluntary_sign_out_preserves_settings_cloud_access_while_revoking_narrowed() {
+        use abi::contract::InstanceIdentity;
+        use kernel::proc_table::{LocalCred, LocalProcessTable, RemoteCredRef, SpawnSpec};
+        use kernel::init::Init;
+        use kernel::login::Session as LoginSession;
+        use os_core::permissions::Identity;
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+        let now = 1_700_000_000;
+        let root_id = Identity::root();
+        let account = LocalAccount {
+            user: "root".into(),
+            group: "root".into(),
+            uid: 0,
+            gid: 0,
+            groups: vec![0],
+            home: "/root".into(),
+            shell: "/usr/bin/dash".into(),
+            signed_in: true,
+        };
+        let session_scope = RemoteScope {
+            cloud_fs: false,
+            devices: vec!["archive".into()],
+            ..RemoteScope::default()
+        };
+        let cs = CloudSession {
+            cloud_user: "louis".into(),
+            cloud_uid: 1001,
+            cloud_gid: 1001,
+            cloud_groups: vec![1001],
+            local_uid: 0,
+            login_generation: 1,
+            scope: session_scope.clone(),
+            page_token: "tok-page".into(),
+            signed_in_at: now,
+            revoked: false,
+        };
+        let mut table = LocalProcessTable::new(
+            InstanceIdentity {
+                instance: "inst-155".into(),
+                host: "browser".into(),
+            },
+            now,
+        );
+        table.boot_init("browser", now).unwrap();
+        let spawn_proc = |table: &mut LocalProcessTable, path: &str, cloud_access: bool, cap: Option<RemoteScope>| {
+            table
+                .spawn(
+                    SpawnSpec::new(
+                        path,
+                        LocalCred {
+                            identity: root_id.clone(),
+                            umask: 0o022,
+                            remote: None,
+                            cloud_access,
+                            allowed_remote_scope: cap,
+                        },
+                        "browser",
+                    ),
+                    now,
+                )
+                .unwrap()
+                .pid
+        };
+        let settings_pid = spawn_proc(&mut table, "/usr/bin/settings", true, None);
+        let stripped_pid = spawn_proc(&mut table, "/usr/bin/settings-ctrl", true, None);
+        let narrowed_pid = spawn_proc(&mut table, "/usr/bin/narrow", true, None);
+        let ceiling_pid = spawn_proc(&mut table, "/usr/bin/ceiling", true, None);
+        let nocloud_pid = spawn_proc(&mut table, "/usr/bin/nocloud", false, None);
+
+        let mut st = crate::State {
+            instance_id: "inst-155".into(),
+            host_proof: "proof-155".into(),
+            boot: "boot-155".into(),
+            namespace: "ns-155".into(),
+            table,
+            account,
+            account_epoch: 1,
+            proc_account_epoch: HashMap::new(),
+            cloud_session: Some(cs),
+            cloud_session_gen: 1,
+            attachment_lock: Default::default(),
+            cloud_root_active: false,
+            sudo_timestamps: BTreeMap::new(),
+            remote_attached: true,
+            pending_detach: false,
+            host_epoch: 1,
+            pending_revocations: Vec::new(),
+            volume_tokens: Default::default(),
+            stripped_control_tokens: Default::default(),
+            explicit_proc_scope_ceilings: BTreeMap::new(),
+            next_proc_cred_gen: 1,
+            proc_cred_gen: BTreeMap::new(),
+            attached_devices: BTreeMap::new(),
+            init_state: Init::new("boot-155".into(), now),
+            login_session: LoginSession::new("ls-155".into(), 0, now + 3600, now),
+            login_profiles: BTreeMap::new(),
+            seat_policies: BTreeMap::new(),
+            boot_seq: 1,
+            session_seq: 1,
+        };
+        let mk_cred = |tok: &str, scope: RemoteScope| RemoteCredRef {
+            token: tok.into(),
+            uid: 1001,
+            gid: 1001,
+            groups: vec![1001],
+            instance_id: "inst-155".into(),
+            lineage: "lin-155".into(),
+            cloud_access: false,
+            scope,
+        };
+
+        // 1. Settings holds a normal full-session portal token.
+        let g_settings = st.bump_proc_cred_gen(settings_pid);
+        st.bind_minted_remote_checked(
+            "browser",
+            settings_pid,
+            g_settings,
+            mk_cred("tok-settings-full", session_scope.clone()),
+            false,
+        )
+        .unwrap();
+
+        // 2. Another unattenuated process holds a stripped CloudControl portal token.
+        let g_stripped = st.bump_proc_cred_gen(stripped_pid);
+        st.bind_minted_remote_checked(
+            "browser",
+            stripped_pid,
+            g_stripped,
+            mk_cred("tok-settings-stripped", RemoteScope::default()),
+            true,
+        )
+        .unwrap();
+
+        // 3. Narrowed process holds an unstripped narrower token.
+        let g_narrowed = st.bump_proc_cred_gen(narrowed_pid);
+        st.bind_minted_remote_checked(
+            "browser",
+            narrowed_pid,
+            g_narrowed,
+            mk_cred("tok-narrow", RemoteScope::default()),
+            false,
+        )
+        .unwrap();
+
+        // 4. Ceilinged process has an explicit scope ceiling.
+        st.narrow_explicit_proc_scope_ceiling(ceiling_pid, session_scope.clone());
+
+        // Simulate voluntary sign-out preserve set + credential teardown.
+        let old_scope = st.cloud_session.as_ref().map(|cs| cs.scope.clone());
+        let preserve: BTreeSet<u32> = st
+            .table
+            .all_pids()
+            .into_iter()
+            .filter(|&pid| {
+                !st.explicit_proc_scope_ceilings.contains_key(&pid)
+                    && !st.table.is_refresh_pending(pid)
+                    && st.table.proc(pid).is_some_and(|p| {
+                        p.cred.cloud_access
+                            && p.cred.allowed_remote_scope.is_none()
+                            && p.cred.remote.as_ref().is_none_or(|r| {
+                                st.stripped_control_tokens.contains(&r.token)
+                                    || old_scope
+                                        .as_ref()
+                                        .is_some_and(|s| crate::scope_matches_effective(&r.scope, s))
+                            })
+                    })
+            })
+            .collect();
+        let tokens = st.table.active_remote_tokens();
+        st.cloud_session = None;
+        st.clear_all_remote_cred_tracking();
+        for tok in tokens {
+            st.retire_session_remote_token(&tok, &preserve);
+        }
+
+        // Unattenuated Settings PIDs drop their remote bearer AND retain `cloud_access == true`.
+        assert!(st.table.proc(settings_pid).unwrap().cred.remote.is_none());
+        assert!(st.table.proc(settings_pid).unwrap().cred.cloud_access);
+        assert!(st.table.proc(stripped_pid).unwrap().cred.remote.is_none());
+        assert!(st.table.proc(stripped_pid).unwrap().cred.cloud_access);
+
+        // Narrowed, explicit-ceiling, and `--no-cloud` PIDs MUST have `cloud_access == false`.
+        assert!(st.table.proc(narrowed_pid).unwrap().cred.remote.is_none());
+        assert!(!st.table.proc(narrowed_pid).unwrap().cred.cloud_access);
+        assert!(!st.table.proc(ceiling_pid).unwrap().cred.cloud_access);
+        assert!(!st.table.proc(nocloud_pid).unwrap().cred.cloud_access);
     }
 }

@@ -566,6 +566,112 @@ pub fn cookie(https: bool, token: &str, age: u64) -> String {
         if https { "; Secure" } else { "" }
     )
 }
+
+/// Return `true` when TLS-terminating proxy/tunnel headers (`CF-Visitor` or `X-Forwarded-Proto`)
+/// report that the external client connected over HTTPS.
+pub fn forwarded_https(cf_visitor: Option<&str>, x_forwarded_proto: Option<&str>) -> bool {
+    if let Some(raw) = cf_visitor
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+        && val
+            .get("scheme")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    if let Some(raw) = x_forwarded_proto
+        && let Some(first) = raw.split(',').next()
+        && first.trim().eq_ignore_ascii_case("https")
+    {
+        return true;
+    }
+    false
+}
+
+/// Resolve the canonical client-facing `(origin, is_https)` for `url` and forwarded-proto headers.
+/// Never downgrades an `https://` URL to `http://` and never alters hostname/authority; strictly
+/// upgrades `http://<host>` -> `https://<host>` when behind a TLS-terminating tunnel/proxy (e.g.
+/// `cloudflared` -> local `wrangler dev`, `#157`).
+pub fn effective_origin_parts(
+    url: &Url,
+    cf_visitor: Option<&str>,
+    x_forwarded_proto: Option<&str>,
+) -> (String, bool) {
+    if url.scheme() == "https" {
+        return (url.origin().ascii_serialization(), true);
+    }
+    if url.scheme() == "http" && forwarded_https(cf_visitor, x_forwarded_proto) {
+        let mut upgraded = url.clone();
+        if upgraded.port() == Some(80) {
+            let _ = upgraded.set_port(None);
+        }
+        if upgraded.set_scheme("https").is_ok() {
+            return (upgraded.origin().ascii_serialization(), true);
+        }
+    }
+    (url.origin().ascii_serialization(), false)
+}
+
+/// Verify that a present `Origin` header matches the target request origin.
+/// On production `https://` and direct `http://`, requires exact byte equality with `url.origin()`.
+/// When `url.scheme() == "http"` is upgraded to `https://` via forwarded-HTTPS headers, accepts
+/// either the canonical `https://<host>` origin OR Wrangler `ProxyWorker`'s same-host `http://<host>`
+/// rewrite (`#157`), while still rejecting missing origins or any different host/port.
+pub fn origin_header_matches(
+    origin_hdr: Option<&str>,
+    url: &Url,
+    cf_visitor: Option<&str>,
+    x_forwarded_proto: Option<&str>,
+) -> bool {
+    let Some(hdr) = origin_hdr else {
+        return false;
+    };
+    let (effective, is_https) = effective_origin_parts(url, cf_visitor, x_forwarded_proto);
+    if hdr == effective {
+        return true;
+    }
+    url.scheme() == "http" && is_https && hdr == url.origin().ascii_serialization()
+}
+
+pub fn effective_request_origin(req: &Request, url: &Url) -> Result<(String, bool)> {
+    let cf_visitor = req.headers().get("CF-Visitor")?;
+    let x_forwarded_proto = req.headers().get("X-Forwarded-Proto")?;
+    Ok(effective_origin_parts(
+        url,
+        cf_visitor.as_deref(),
+        x_forwarded_proto.as_deref(),
+    ))
+}
+
+pub fn is_https_request(req: &Request, url: &Url) -> Result<bool> {
+    Ok(effective_request_origin(req, url)?.1)
+}
+
+pub fn origin_matches_request(req: &Request, url: &Url) -> Result<bool> {
+    let origin_hdr = req.headers().get("Origin")?;
+    let cf_visitor = req.headers().get("CF-Visitor")?;
+    let x_forwarded_proto = req.headers().get("X-Forwarded-Proto")?;
+    Ok(origin_header_matches(
+        origin_hdr.as_deref(),
+        url,
+        cf_visitor.as_deref(),
+        x_forwarded_proto.as_deref(),
+    ))
+}
+
+pub fn optional_origin_matches_request(req: &Request, url: &Url) -> Result<bool> {
+    let Some(origin_hdr) = req.headers().get("Origin")? else {
+        return Ok(true);
+    };
+    let cf_visitor = req.headers().get("CF-Visitor")?;
+    let x_forwarded_proto = req.headers().get("X-Forwarded-Proto")?;
+    Ok(origin_header_matches(
+        Some(origin_hdr.as_str()),
+        url,
+        cf_visitor.as_deref(),
+        x_forwarded_proto.as_deref(),
+    ))
+}
 pub fn session_view(c: &impl Store, key: Option<&str>) -> Value {
     let who = identity(c, key);
     let home = c
@@ -1271,6 +1377,97 @@ mod tests {
         let signed_out = check_expected_uid_session(&store, None, Some(1001), true).unwrap_err();
         assert_eq!(signed_out.status, 409);
         assert_eq!(signed_out.body, json!({ "error": "cloud_session_changed" }));
+    }
+
+    #[test]
+    fn issue_157_effective_origin_and_csrf_handle_https_tunnels_safely() {
+        // 1. Direct local HTTP without proxy headers stays plain HTTP.
+        let local = Url::parse("http://127.0.0.1:8787/api/cloud-auth/login").unwrap();
+        assert_eq!(
+            effective_origin_parts(&local, None, None),
+            ("http://127.0.0.1:8787".to_string(), false)
+        );
+        assert!(origin_header_matches(
+            Some("http://127.0.0.1:8787"),
+            &local,
+            None,
+            None
+        ));
+        assert!(!origin_header_matches(
+            Some("https://127.0.0.1:8787"),
+            &local,
+            None,
+            None
+        ));
+
+        // 2. HTTPS tunnel -> local wrangler dev (`http://pubdev.louisfly.icu/...` + CF-Visitor / X-Forwarded-Proto).
+        let tunneled = Url::parse("http://pubdev.louisfly.icu/api/cloud-auth/login").unwrap();
+        let cf_https = Some(r#"{"scheme":"https"}"#);
+        assert_eq!(
+            effective_origin_parts(&tunneled, cf_https, None),
+            ("https://pubdev.louisfly.icu".to_string(), true)
+        );
+        assert_eq!(
+            effective_origin_parts(&tunneled, None, Some("https, http")),
+            ("https://pubdev.louisfly.icu".to_string(), true)
+        );
+        // Accepts canonical external https:// Origin AND Wrangler ProxyWorker's same-host http:// rewrite.
+        assert!(origin_header_matches(
+            Some("https://pubdev.louisfly.icu"),
+            &tunneled,
+            cf_https,
+            Some("https"),
+        ));
+        assert!(origin_header_matches(
+            Some("http://pubdev.louisfly.icu"),
+            &tunneled,
+            cf_https,
+            Some("https"),
+        ));
+        // Still rejects missing Origin, cross-site hosts, and mismatched ports.
+        assert!(!origin_header_matches(None, &tunneled, cf_https, Some("https")));
+        assert!(!origin_header_matches(
+            Some("https://evil.example"),
+            &tunneled,
+            cf_https,
+            Some("https"),
+        ));
+        assert!(!origin_header_matches(
+            Some("http://pubdev.louisfly.icu:8787"),
+            &tunneled,
+            cf_https,
+            Some("https"),
+        ));
+
+        // 3. Explicit :80 on tunneled HTTP URL is stripped when upgrading to HTTPS.
+        let tunneled_port80 = Url::parse("http://pubdev.louisfly.icu:80/api/cloud-auth/challenge").unwrap();
+        assert_eq!(
+            effective_origin_parts(&tunneled_port80, None, Some("https")),
+            ("https://pubdev.louisfly.icu".to_string(), true)
+        );
+
+        // 4. Production HTTPS NEVER downgrades and strictly requires exact https:// Origin.
+        let prod = Url::parse("https://pubdev.louisfly.icu/api/cloud-auth/login").unwrap();
+        assert_eq!(
+            effective_origin_parts(&prod, Some(r#"{"scheme":"http"}"#), Some("http")),
+            ("https://pubdev.louisfly.icu".to_string(), true)
+        );
+        assert!(origin_header_matches(
+            Some("https://pubdev.louisfly.icu"),
+            &prod,
+            None,
+            Some("http"),
+        ));
+        assert!(!origin_header_matches(
+            Some("http://pubdev.louisfly.icu"),
+            &prod,
+            None,
+            Some("http"),
+        ));
+
+        // 5. Malformed or non-https forwarded headers never upgrade.
+        assert!(!forwarded_https(Some("not-json"), Some("http")));
+        assert!(!forwarded_https(Some(r#"{"scheme":"http"}"#), None));
     }
 }
 

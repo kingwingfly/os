@@ -288,7 +288,7 @@ export function mountPageRequest(type, args, { registry, kernel, proxyPid, socke
 
 // One AF_UNIX stream per backend operation. The kernel-side holder owns
 // every SCM_RIGHTS reference it receives and closes it after one bounded primitive.
-export async function serveMountBackend({ kernel, table, registry, pid, sockId, socketOp, exportsFor, isMountService, signal }) {
+export async function serveMountBackend({ kernel, table, registry, pid, sockId, socketOp, exportsFor, ensureSession, isMountService, signal }) {
   const sock = args => socketOp({ pid, args: { sockId, ...args } });
   const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true });
   const deadline = performance.now() + 45000;
@@ -300,7 +300,11 @@ export async function serveMountBackend({ kernel, table, registry, pid, sockId, 
   const adapter = ({ pid: caller, uid, sessionId, loginEpoch, operation }) => {
     if (operation.op === 'exports') return exportsFor ? exportsFor(uid) : [];
     if (!sessionId || uid !== registry.session?.uid || sessionId !== registry.session.id ||
-        loginEpoch !== registry.session.loginEpoch) throw cancelled();
+        loginEpoch !== registry.session.loginEpoch) {
+      throw operation.op === 'refresh_sources'
+        ? fail('ECANCELED', 'Session changed. Refresh to view its mounts.')
+        : cancelled();
+    }
     switch (operation.op) {
       case 'refresh_sources': return registry.list(loginEpoch).then(() => null);
       case 'attach': return registry.attach({ ...operation, pid: caller }, loginEpoch, kernel);
@@ -339,6 +343,9 @@ export async function serveMountBackend({ kernel, table, registry, pid, sockId, 
       let reply;
       try {
         if (!isMountService(daemon.pid)) throw fail('EACCES', 'Mount service exited.');
+        if (!registry.session && typeof ensureSession === 'function') {
+          await ensureSession().catch(() => {});
+        }
         reply = { Ok: await kernel.mount_backend_call(pid, sockId, accepted, decoder.decode(buffer.subarray(0, length)), table, adapter) };
       } catch (e) {
         const errno = e?.errno ?? 'EIO';

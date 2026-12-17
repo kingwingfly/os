@@ -54,6 +54,7 @@ function setPendingCloudAttach(payload, scope) {
       cloudUid: uid,
       cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : uid,
       cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
+      ...(typeof payload.user_id === 'string' && payload.user_id ? { userId: payload.user_id } : {}),
       scope,
     }));
   } catch { /* ignore storage restrictions */ }
@@ -170,6 +171,7 @@ async function greeterCall(op, args, scope) {
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
+      user_id: body.user_id,
     }, scope);
     return body;
   }
@@ -240,6 +242,7 @@ async function greeterCall(op, args, scope) {
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
+      user_id: body.user_id,
     }, scope);
     return body;
   }

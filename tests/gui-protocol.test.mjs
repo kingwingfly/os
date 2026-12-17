@@ -1819,7 +1819,7 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
     assert.ok(clientSrc.includes('if (portalCloudMint.getSessionGen() !== signOutSessionGen) return;'), 'R7 H3: superseded sign-out must skip driveCloudOnlineTarget(stop)');
     assert.ok(clientSrc.includes('if (!invalidated) portalCloudMint.invalidate();'), 'R6 H3: single invalidate on normal sign-out return');
     assert.ok(clientSrc.includes('const isSignInOrRegister ='), 'R6 M5: vault_action must enforce cloudSessionGen check');
-    assert.ok(clientSrc.includes('canceledPortalResponse(portal.kind, sessionChanged)'), 'R6 M6: stale portal during guiInput backoff must deliver sanitized cancel');
+    assert.ok(clientSrc.includes('canceledPortalResponse(portal.kind, sessionChanged, portal.action)'), 'R6 M6: stale portal during guiInput backoff must deliver sanitized cancel');
     assert.ok(clientSrc.includes('response: redactAccountPortalResponse(portal, response)'));
     assert.ok(clientSrc.includes('keyless: _kl'));
 

@@ -1485,7 +1485,7 @@ pub async fn handle_top_route(
     };
     let method = req.method();
     let url = req.url()?;
-    let https = url.scheme() == "https";
+    let https = auth::is_https_request(req, &url)?;
 
     match (method, segs) {
         // POST /api/cloud/auth/sa-token — RFC 9964 ML-DSA-87 JWT assertion -> short-lived ServiceAuth v2 token

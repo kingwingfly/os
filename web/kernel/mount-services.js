@@ -266,6 +266,7 @@ function ensureRegistry() {
 export function ensureMountHost() {
   ensureRegistry();
   starting ??= startMountHost({ kernel: globalThis.kernel, registry, table, socketOp: mountSocketOp, exportsFor,
+    ensureSession: () => syncMountSession(),
     isMountService: pid => globalThis.kernel.is_service_image(pid, 'mountd') }).catch(e => { starting = null; throw e; });
   return starting;
 }

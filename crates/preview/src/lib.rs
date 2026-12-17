@@ -19,6 +19,8 @@
 pub mod archive;
 #[cfg(feature = "code")]
 pub mod code;
+#[cfg(feature = "code")]
+mod php_scanner;
 #[cfg(feature = "diagram")]
 pub mod diagram;
 pub mod language;

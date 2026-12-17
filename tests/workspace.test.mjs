@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -11,7 +11,7 @@ import { currentWorkspace, mountRequest, endWorkspace } from '../web/kernel/work
 import { localImage } from '../web/kernel/local-mounts.js';
 import { NativeMount } from '../web/kernel/native-mount.js';
 import { serviceHost } from './mount-service-host.mjs';
-import { SourceRegistry, mountPageRequest } from '../web/kernel/source-registry.js';
+import { SourceRegistry, mountPageRequest, serveMountBackend } from '../web/kernel/source-registry.js';
 
 const LOCAL_FD = CLIENT_PAGE_FD_BASE;
 const OS_FD_ROOT = 0x7ffffffd;
@@ -3067,4 +3067,88 @@ test('WASI process.js resolves /dev/{stdin,stdout,stderr} and symlinks to /proc/
     await worker.terminate();
     ws.close();
   }
+});
+
+test('#154: serveMountBackend lazily synchronizes uninitialized SourceRegistry before mount_backend_call and avoids folder-picker error copy on refresh_sources', async () => {
+  const table = new wasm_bindgen.HostSourceTable(0, 0);
+  const registry = new SourceRegistry({ table, store: { list: async () => [] } });
+  let ensured = 0;
+  let capturedAdapter = null;
+  let replied = '';
+  let received = false;
+
+  const socketOp = async ({ args }) => {
+    if (args.op === 'peercred') return { pid: 42, uid: 0, gid: 0 };
+    if (args.op === 'recvmsg') {
+      if (received) return { data: '', fds: [] };
+      received = true;
+      return {
+        data: Buffer.from('{"op":"sources"}\n').toString('base64'),
+        fds: [{ kind: 'unix_sock', sockId: 99 }],
+      };
+    }
+    if (args.op === 'sendmsg') {
+      replied += Buffer.from(args.data, 'base64').toString('utf8');
+      return { sent: Buffer.from(args.data, 'base64').length };
+    }
+    if (args.op === 'close') return {};
+    throw new Error(`unexpected socketOp ${args.op}`);
+  };
+
+  const kernel = {
+    async mount_backend_call(_pid, _sockId, _accepted, _frame, tbl, adapter) {
+      capturedAdapter = adapter;
+      assert.ok(registry.session, '#154: ensureSession must initialize registry.session before mount_backend_call');
+      assert.equal(registry.session.uid, 0);
+      assert.equal(registry.session.id, 'sess-root-1');
+      assert.equal(registry.session.loginEpoch, 1);
+      assert.equal(tbl, table);
+      // Matching session succeeds without error.
+      const res = await adapter({
+        pid: 77,
+        uid: 0,
+        sessionId: 'sess-root-1',
+        loginEpoch: 1,
+        operation: { op: 'refresh_sources' },
+      });
+      assert.equal(res, null);
+      // Genuine mismatch on refresh_sources uses refresh copy rather than folder-picker copy.
+      await assert.rejects(
+        async () => adapter({
+          pid: 77,
+          uid: 0,
+          sessionId: 'sess-other',
+          loginEpoch: 1,
+          operation: { op: 'refresh_sources' },
+        }),
+        err => err?.errno === 'ECANCELED' && err?.message === 'Session changed. Refresh to view its mounts.',
+      );
+      return { sources: [] };
+    },
+  };
+
+  await serveMountBackend({
+    kernel,
+    table,
+    registry,
+    pid: 1,
+    sockId: 10,
+    socketOp,
+    exportsFor: async () => [],
+    ensureSession: async () => {
+      ensured += 1;
+      await registry.beginSession({ uid: 0, id: 'sess-root-1', volume: null, loginEpoch: 1 });
+    },
+    isMountService: pid => pid === 42,
+  });
+
+  assert.equal(ensured, 1);
+  assert.ok(capturedAdapter);
+  assert.deepEqual(JSON.parse(replied.trim()), { Ok: { sources: [] } });
+
+  // Static wiring guard: client.js must sync mount session on graphical desktop/mounts launch
+  // and must not attach folder-picker error copy to canceled non-mutating capabilities probes.
+  const clientSrc = readFileSync(join(repoRoot, 'web/kernel/client.js'), 'utf8');
+  assert.ok(clientSrc.includes('await guiExecutor.syncMountSession?.(workspace)'));
+  assert.ok(clientSrc.includes("const isCapabilities = action?.action === 'capabilities';"));
 });

@@ -501,12 +501,11 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         return with_security_headers(resp);
     }
     if path == "/api/varlink/authorize" {
+        let req_url = req.url()?;
         let origin = req.headers().get("Origin")?;
         let has_cookie = auth::cookie_token(&req, auth::COOKIE).is_some()
             || auth::cookie_token(&req, auth::GUEST_COOKIE).is_some();
-        if (origin.is_some() || has_cookie)
-            && origin.as_deref() != Some(req.url()?.origin().ascii_serialization().as_str())
-        {
+        if (origin.is_some() || has_cookie) && !auth::origin_matches_request(&req, &req_url)? {
             return error_response("Write requests must originate from this site", 403);
         }
         let resp = env
@@ -545,9 +544,8 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
         || cookieless_fs
         || cookieless_cloud_exchange
     {
-        if let Some(origin) = req.headers().get("Origin")?
-            && origin != req.url()?.origin().ascii_serialization()
-        {
+        let req_url = req.url()?;
+        if !auth::optional_origin_matches_request(&req, &req_url)? {
             return error_response("Write requests must originate from this site", 403);
         }
         let resp = match (req.method(), path.as_str()) {
@@ -585,11 +583,9 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .headers()
             .get("Upgrade")?
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        let req_url = req.url()?;
         let needs_origin = is_upgrade || !matches!(req.method(), Method::Get | Method::Head);
-        if needs_origin
-            && req.headers().get("Origin")?.as_deref()
-                != Some(req.url()?.origin().ascii_serialization().as_str())
-        {
+        if needs_origin && !auth::origin_matches_request(&req, &req_url)? {
             return error_response("WebSocket/channel requests must originate from this site", 403);
         }
         if is_upgrade || path == "/api/events" {
@@ -601,7 +597,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 .await;
         }
         let (req, guest) = with_guest_cookie(req)?;
-        let https = req.url()?.scheme() == "https";
+        let https = auth::is_https_request(&req, &req_url)?;
         let resp = env
             .durable_object("AUTHORITY")?
             .id_from_name("filesystem")?
@@ -619,11 +615,11 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // A browser signed out is a session of its own, by a cookie it is given at once, so that
     // what it opens is its own (fds.rs).
     let (req, guest) = with_guest_cookie(req)?;
-    let https = req.url()?.scheme() == "https";
+    let req_url = req.url()?;
+    let https = auth::is_https_request(&req, &req_url)?;
     let result = async {
         if !matches!(req.method(), Method::Get | Method::Head)
-            && req.headers().get("Origin")?.as_deref()
-                != Some(req.url()?.origin().ascii_serialization().as_str())
+            && !auth::origin_matches_request(&req, &req_url)?
         {
             return error_response("Write requests must originate from this site", 403);
         }

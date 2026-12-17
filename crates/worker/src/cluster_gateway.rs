@@ -111,8 +111,9 @@ fn check_origin(req: &Request, url: &Url) -> std::result::Result<(), ClusterErro
     let origin_hdr = header(req, "Origin")?;
     let has_cookie = header(req, "Cookie")?.is_some_and(|c| !c.trim().is_empty());
     if origin_hdr.is_some() || has_cookie {
-        let expected = url.origin().ascii_serialization();
-        if origin_hdr.as_deref() != Some(expected.as_str()) {
+        if !crate::auth::origin_matches_request(req, url)
+            .map_err(|e| ClusterError::because(Errno::EIO, e.to_string()))?
+        {
             return Err(ClusterError::because(
                 Errno::EACCES,
                 "cluster requests with browser origin or cookie must originate from this site",
