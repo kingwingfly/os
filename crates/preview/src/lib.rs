@@ -23,7 +23,7 @@ pub mod code;
 mod php_scanner;
 #[cfg(feature = "diagram")]
 pub mod diagram;
-pub mod language;
+pub use os_preview_language as language;
 #[cfg(feature = "pdf")]
 pub mod pdf;
 #[cfg(feature = "worker")]

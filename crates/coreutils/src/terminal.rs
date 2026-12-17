@@ -23,7 +23,7 @@ struct SttyArgs<'a> {
     settings: Vec<&'a str>,
 }
 
-/// `stty`'s arguments, as `os_core::cli::terminal::Stty` defines them and clap parsed them:
+/// `stty`'s arguments, as `os_cli::terminal::Stty` defines them and clap parsed them:
 /// `-a`/`--all` (repeatable, as `-aa`) and `--` count only before the first SETTING; from
 /// there on everything is a SETTING (`allow_hyphen_values`), as are words starting with `-`
 /// that are not `-a` (`-echo`) or that clap did not know (`--al`).
@@ -248,17 +248,17 @@ mod tests {
         assert_eq!(stty(["stty", "--help"].into_iter().map(OsString::from)), 0);
     }
 
-    /// The help is `os_core::cli`'s for stty, written out so that `coreutils.wasm` does not link
+    /// The help is `os_cli`'s for stty, written out so that `coreutils.wasm` does not link
     /// every command's clap definition for it; the tests (not the binary) check they agree.
     #[test]
     fn stty_help_is_the_manuals() {
-        assert_eq!(Some(STTY_HELP.to_string()), os_core::cli::help("stty"));
+        assert_eq!(Some(STTY_HELP.to_string()), os_cli::help("stty"));
     }
 
     /// And the parser accepts what clap did, as the definition says.
     #[test]
     fn stty_parses_as_clap_did() {
-        use os_core::cli::{parse, terminal::Stty};
+        use os_cli::{parse, terminal::Stty};
         for line in [
             &[][..],
             &["-a"],

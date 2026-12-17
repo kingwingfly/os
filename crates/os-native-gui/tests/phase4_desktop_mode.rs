@@ -22,7 +22,7 @@
 //! Run with a freshly assembled dev bundle:
 //! ```bash
 //! OS_NATIVE_TEST_BUNDLE=/path/to/release-bundle \
-//!   cargo test -p os-native-gui --test phase4_desktop_mode -- --ignored --test-threads=1
+//!   cargo test -p os-native-gui --features bundle-tests --test phase4_desktop_mode -- --ignored --test-threads=1
 //! ```
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -144,7 +144,7 @@ fn pump_until(
 }
 
 #[test]
-#[ignore = "requires OS_NATIVE_TEST_BUNDLE pointing to an assembled Release bundle"]
+#[ignore = "requires OS_NATIVE_TEST_BUNDLE pointing to an assembled Release bundle; run with --features bundle-tests"]
 fn live_desktop_mode_shell_drag_greeter_user_switch_and_soft_reboot() {
     let bundle_dir = PathBuf::from(
         std::env::var("OS_NATIVE_TEST_BUNDLE")

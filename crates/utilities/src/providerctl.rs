@@ -2,7 +2,7 @@ use abi::{
     Call,
     accelerator::{self, ProviderPolicy},
 };
-use os_core::cli::{self, system::ProviderCtl};
+use os_cli::{self as cli, system::ProviderCtl};
 use serde_json::{Value, json};
 fn call(call: Call) -> Result<Value, String> {
     os_posix::batch(&[call])

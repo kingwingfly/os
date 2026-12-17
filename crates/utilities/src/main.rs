@@ -1,6 +1,8 @@
 //! Installed WASI programs for operations not supplied by the coreutils WASI build.
 //! The shell and dash execute these same bytes, with normal process credentials and stdio.
-use os_core::{bin, cli, text};
+use os_cli as cli;
+use os_core::bin;
+use os_text::text;
 use os_userland::{Io, Sys};
 use std::io::{self, BufRead, Write};
 mod accelerator;
@@ -299,7 +301,7 @@ fn main() {
     }
     let fd_exec = (args[0] == "fd")
         .then(|| {
-            os_core::find::parse(&args[1..])
+            os_text::find::parse(&args[1..])
                 .ok()
                 .and_then(|find| find.exec)
         })
@@ -332,7 +334,7 @@ fn main() {
     };
     let mut status = futures::executor::block_on(os_userland::run(&Os, &mut state)).unwrap_or(127);
     if let Some((all, template)) = fd_exec {
-        use os_core::shell::{exec_all, exec_one};
+        use os_cli::shell::{exec_all, exec_one};
         use os_posix::process::{Stdin, spawn};
         let commands = if state.found.is_empty() {
             Vec::new()

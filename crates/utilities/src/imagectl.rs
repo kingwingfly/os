@@ -11,8 +11,8 @@ fn call(call: Call) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 pub fn run(args: &[String]) -> Result<(), String> {
-    use os_core::cli::{
-        self,
+    use os_cli::{
+        self as cli,
         system::{ImageAction, ImageCtl},
     };
     let parsed = cli::parse::<ImageCtl>(args)?;

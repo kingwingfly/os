@@ -1,5 +1,5 @@
 //! `findmnt` utility and shared `/proc/self/mountinfo` parser.
-use os_core::cli::{parse, system::Findmnt};
+use os_cli::{parse, system::Findmnt};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};

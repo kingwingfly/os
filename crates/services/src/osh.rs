@@ -7,12 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use os_core::{
-    Entry, cli,
+use os_cli::{
+    self as cli,
     completion::{self, Candidate, Query},
     glob,
     shell::Word,
 };
+use os_core::Entry;
 
 /// Builtin commands executed directly inside `/usr/bin/osh`.
 pub const BUILTINS: &[&str] = &[
@@ -711,7 +712,7 @@ pub fn parse_line_with_subst(
     Ok(items)
 }
 
-/// Expand a word's glob pattern against the local filesystem using `os_core::glob::matches`.
+/// Expand a word's glob pattern against the local filesystem using `os_cli::glob::matches`.
 /// If the word has no unquoted wildcard or matches nothing, returns `[word.text]`.
 pub fn expand_word_glob(word: &Word, read_dir: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
     let Some(pattern) = &word.pattern else {
@@ -810,7 +811,7 @@ pub fn fs_read_entries(dir: &str) -> Vec<Entry> {
     out
 }
 
-/// Collect completion candidates for `input` at byte offset `cursor`, combining `os_core::completion`,
+/// Collect completion candidates for `input` at byte offset `cursor`, combining `os_cli::completion`,
 /// local VFS entries, `$PATH` executables, shell builtins, and CLI flags.
 pub fn complete_input(
     input: &str,

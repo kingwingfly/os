@@ -7,8 +7,11 @@
 
 pub mod accounts;
 pub mod archives;
+pub mod completion;
 pub mod files;
+pub mod glob;
 pub mod permissions;
+pub mod shell;
 pub mod system;
 pub mod terminal;
 pub mod text;
@@ -595,7 +598,7 @@ pub fn commands() -> String {
     }
     // /usr/bin's programs the shell has no command of its own for: uutils'.
     let names = names();
-    let bin: Vec<&str> = crate::bin::PROGRAMS
+    let bin: Vec<&str> = os_core::bin::PROGRAMS
         .iter()
         .copied()
         .filter(|program| !names.iter().any(|name| name == program))
@@ -759,5 +762,25 @@ mod tests {
             error.starts_with("tar: missing one of --create, --extract, --list;"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn rm_requires_an_explicit_path_and_known_options() {
+        let parse_rm = |command: &str| {
+            parse::<files::Rm>(&os_core::split_command(command).unwrap())
+                .map(|r| (r.paths, r.recursive, r.force))
+        };
+        assert_eq!(
+            parse_rm("-r 'Directory with spaces'"),
+            Ok((vec!["Directory with spaces".into()], true, false))
+        );
+        assert_eq!(parse_rm("-- -r"), Ok((vec!["-r".into()], false, false)));
+        assert_eq!(
+            parse_rm("-Rf a 'b c'"),
+            Ok((vec!["a".into(), "b c".into()], true, true))
+        );
+        for command in ["", "-r", "--", "-rx a", "--all a"] {
+            assert!(parse_rm(command).is_err(), "{command}");
+        }
     }
 }

@@ -93,7 +93,20 @@ uu_yes = "=0.12.0"
 uu_nproc = "=0.12.0"
 
 [dev-dependencies]
-os-core = { path = "../core" }
+os-cli = { path = "../os-cli" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.debugging]
+inherits = "dev"
+debug = 2
+incremental = true
 
 [profile.release]
 opt-level = "s"

@@ -10,7 +10,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use abi::Errno;
-use os_core::{Entry, completion::runnable, parent, resolve};
+use os_cli::completion::runnable;
+use os_core::{Entry, parent, resolve};
 use serde::{Deserialize, Serialize};
 
 /// Relative path under `$HOME` where `/usr/bin/files` persists its last directory.

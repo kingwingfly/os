@@ -30,7 +30,7 @@ use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SO
 use abi::{Call, Errno, FdRef, Stat};
 use os_posix::process::getuid;
 use os_posix::socket::{UnixListener, UnixStream};
-use os_preview::language;
+use os_preview_language as language;
 use os_services::associations::load_effective_associations;
 use os_services::editor::export_filename;
 use os_services::gui_doc::{DocChunkAssembler, chunk_document_message};
@@ -801,7 +801,7 @@ impl PreviewApp {
 
     fn open_manual(&mut self, command: Option<&str>) -> Result<(), String> {
         let text = match command {
-            Some(cmd) => match os_core::cli::page(cmd) {
+            Some(cmd) => match os_cli::page(cmd) {
                 Some(p) => p,
                 None if os_core::bin::program(cmd).is_some() => {
                     return Err(format!(
@@ -814,7 +814,7 @@ impl PreviewApp {
                     ));
                 }
             },
-            None => os_core::cli::index(),
+            None => os_cli::index(),
         };
         self.trail.clear();
         self.cleanup_current_view();
@@ -2134,7 +2134,7 @@ fn run() -> Result<(), Errno> {
     // Pre-validate `man <cmd>` before mapping a window.
     if manual_mode
         && let Some(ref cmd) = manual_cmd
-        && os_core::cli::page(cmd).is_none()
+        && os_cli::page(cmd).is_none()
     {
         if os_core::bin::program(cmd).is_some() {
             eprintln!("{cmd} is /bin's (uutils): {cmd} --help says how to use it");

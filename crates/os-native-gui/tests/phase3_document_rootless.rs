@@ -114,7 +114,7 @@ impl WindowHostBackend for RecordingDocumentBackend {
 }
 
 #[test]
-#[ignore = "requires Release v4 bundle; run with OS_NATIVE_TEST_BUNDLE=<dir> cargo test -p os-native-gui --test phase3_document_rootless -- --ignored --test-threads=1"]
+#[ignore = "requires Release v4 bundle; run with OS_NATIVE_TEST_BUNDLE=<dir> cargo test -p os-native-gui --features bundle-tests --test phase3_document_rootless -- --ignored --test-threads=1"]
 fn phase3_all_8_builtin_apps_and_sample_doc_run_sandboxed_in_rootless_mode() {
     let bundle = PathBuf::from(
         std::env::var("OS_NATIVE_TEST_BUNDLE").expect("OS_NATIVE_TEST_BUNDLE must be set"),

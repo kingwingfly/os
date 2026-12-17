@@ -9,8 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+ml-dsa.workspace = true
 pqc-common = { path = "../pqc-common" }
-sha2 = "0.11"
-slh-dsa = { version = "0.2.0" }
+sha2 = { workspace = true, default-features = true }
+slh-dsa.workspace = true
 wasm-bindgen = { workspace = true }

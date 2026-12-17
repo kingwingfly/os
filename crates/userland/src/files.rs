@@ -3,7 +3,7 @@ use crate::io::{Io, basename, joined, quote};
 use crate::sys::{Sys, calls, done, getdents, lstat, stat};
 use crate::{time, walk};
 use abi::{Call, Errno, Error, MAXSYMLINKS, R_OK, Stat, X_OK};
-use os_core::cli::{files as args, parse};
+use os_cli::{files as args, parse};
 use os_core::permissions::type_mode_text;
 use os_core::{Entry, kind, resolve};
 use serde_json::Value;

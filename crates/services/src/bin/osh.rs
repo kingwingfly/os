@@ -13,7 +13,7 @@ use std::time::Duration;
 #[cfg(target_os = "wasi")]
 use std::os::wasi::io::{AsRawFd, FromRawFd};
 
-use os_core::cli;
+use os_cli as cli;
 #[cfg(target_os = "wasi")]
 use os_posix::process::open_raw;
 use os_posix::process::{
@@ -715,7 +715,7 @@ impl Shell {
     fn builtin_export(&mut self, args: &[String], out: &mut String) -> i32 {
         if args.is_empty() || (args.len() == 1 && args[0] == "-p") {
             for (k, v) in &self.env {
-                out.push_str(&format!("{k}={}\n", os_core::completion::escape_path(v)));
+                out.push_str(&format!("{k}={}\n", os_cli::completion::escape_path(v)));
             }
             return 0;
         }

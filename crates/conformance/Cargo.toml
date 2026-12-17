@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 serde_json.workspace = true
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 abi = { package = "os-abi", path = "../abi" }

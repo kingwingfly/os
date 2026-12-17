@@ -8,10 +8,10 @@ default = ["signing"]
 signing = ["ml-dsa/zeroize", "slh-dsa/zeroize"]
 
 [dependencies]
-base64 = "0.23"
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+base64.workspace = true
+ml-dsa.workspace = true
 pqc-common = { path = "../pqc-common" }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
-slh-dsa = { version = "0.2.0" }
+sha2 = { workspace = true, default-features = true }
+slh-dsa.workspace = true

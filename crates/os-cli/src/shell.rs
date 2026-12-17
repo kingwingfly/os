@@ -19,7 +19,7 @@ pub fn background(line: &str) -> Option<&str> {
 }
 
 /// The stages of the pipeline `input`, each its words with their patterns, quoted as
-/// [`crate::split_command`] quotes them. An unquoted `|` separates stages; the shell's other
+/// [`os_core::split_command`] quotes them. An unquoted `|` separates stages; the shell's other
 /// operators are refused rather than taken as words.
 pub fn words(input: &str) -> Result<Vec<Vec<Word>>, String> {
     let mut stages = Vec::new();
@@ -56,7 +56,7 @@ pub fn words(input: &str) -> Result<Vec<Vec<Word>>, String> {
             escaped = false;
             continue;
         }
-        if c == '\\' && crate::escapes(quote, chars.peek().copied()) {
+        if c == '\\' && os_core::escapes(quote, chars.peek().copied()) {
             escaped = true;
             continue;
         }

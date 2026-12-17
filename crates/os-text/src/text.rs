@@ -11,7 +11,7 @@ pub struct Grep {
 }
 
 pub fn grep(args: &[String]) -> Result<Grep, String> {
-    let grep = crate::cli::parse::<crate::cli::text::Grep>(args)?;
+    let grep = os_cli::parse::<os_cli::text::Grep>(args)?;
     let mut files = grep.operands;
     let patterns = if !grep.patterns.is_empty() {
         grep.patterns

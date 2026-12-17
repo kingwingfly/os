@@ -6,7 +6,7 @@ mod notify;
 use journal::{Journals, Output};
 
 use notify::Notification;
-use os_core::cli::{self, terminal::Supervise};
+use os_cli::{self as cli, terminal::Supervise};
 use os_posix::process::{
     Child, ServiceBindMount, ServiceGrant, SpawnOptions, Stdin, reap, spawn_configured,
 };

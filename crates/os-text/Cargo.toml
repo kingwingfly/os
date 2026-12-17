@@ -1,0 +1,10 @@
+[package]
+name = "os-text"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+os-cli = { path = "../os-cli" }
+# grep and fd patterns; Unicode-aware case folding, since paths are often not ASCII.
+regex.workspace = true

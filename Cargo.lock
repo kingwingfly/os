@@ -4263,7 +4263,6 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.3",
- "hkdf",
  "hmac",
  "js-sys",
  "os-abi",
@@ -4280,7 +4279,6 @@ dependencies = [
  "pqc-auth",
  "pqc-common",
  "pqc-verify",
- "regex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4297,6 +4295,21 @@ dependencies = [
  "os-sha256",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "os-ansi"
+version = "0.1.0"
+dependencies = [
+ "unicode-width",
+]
+
+[[package]]
+name = "os-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "os-core",
 ]
 
 [[package]]
@@ -4373,12 +4386,9 @@ dependencies = [
 name = "os-core"
 version = "0.1.0"
 dependencies = [
- "clap",
  "os-abi",
  "os-sha256",
- "regex",
  "serde",
- "unicode-width",
 ]
 
 [[package]]
@@ -4388,14 +4398,12 @@ dependencies = [
  "base64 0.23.1",
  "flate2",
  "libc",
- "ml-dsa",
  "os-abi",
  "os-core",
  "os-cowtree",
  "os-image",
  "os-oci",
  "os-vfs",
- "pqc-common",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4432,12 +4440,10 @@ dependencies = [
  "os-cowtree",
  "os-nbd",
  "os-vfs",
- "pqc-auth",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
- "zeroize",
 ]
 
 [[package]]
@@ -4501,7 +4507,6 @@ dependencies = [
 name = "os-local-helper"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
  "hmac",
  "libc",
  "os-abi",
@@ -4612,7 +4617,6 @@ dependencies = [
  "os-abi",
  "os-sha256",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4683,6 +4687,7 @@ dependencies = [
  "hayro",
  "js-sys",
  "merman",
+ "os-preview-language",
  "serde_json",
  "tar",
  "tree-sitter-language",
@@ -4692,17 +4697,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-preview-language"
+version = "0.1.0"
+
+[[package]]
 name = "os-services"
 version = "0.1.0"
 dependencies = [
  "ammonia",
  "csv",
  "os-abi",
+ "os-ansi",
+ "os-cli",
  "os-core",
  "os-gui-proto",
  "os-net-policy",
  "os-posix",
- "os-preview",
+ "os-preview-language",
  "os-varlink",
  "pqc-auth",
  "pulldown-cmark",
@@ -4731,6 +4742,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-text"
+version = "0.1.0"
+dependencies = [
+ "os-cli",
+ "regex",
+]
+
+[[package]]
 name = "os-tpm2"
 version = "0.1.0"
 dependencies = [
@@ -4755,6 +4774,7 @@ dependencies = [
  "js-sys",
  "leptos",
  "os-abi",
+ "os-ansi",
  "os-core",
  "os-gui-proto",
  "serde",
@@ -4771,8 +4791,10 @@ name = "os-userland"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-cli",
  "os-core",
  "os-kernel",
+ "os-text",
  "regex",
  "serde",
  "serde_json",
@@ -4786,6 +4808,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "os-abi",
+ "os-cli",
  "os-cloud-iam",
  "os-core",
  "os-cowfs",
@@ -4793,6 +4816,7 @@ dependencies = [
  "os-luks2",
  "os-posix",
  "os-sha256",
+ "os-text",
  "os-userland",
  "os-varlink",
  "os-vfs",

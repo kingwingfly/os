@@ -1,6 +1,6 @@
 //! A PTY screen for attached commands and standalone installed-shell sessions.
 use leptos::prelude::*;
-use os_core::ansi::screen::Screen;
+use os_ansi::screen::Screen;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 

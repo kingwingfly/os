@@ -14,22 +14,22 @@ wasm = ["dep:wasm-bindgen", "dep:js-sys"]
 fast-test-kdf = []
 
 [dependencies]
-aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
-argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
-base64 = "0.23"
-getrandom = "0.4"
-hmac = "0.13"
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+aes-gcm.workspace = true
+argon2 = { workspace = true, features = ["alloc"] }
+base64.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+ml-dsa = { workspace = true, features = ["zeroize"] }
+ml-kem.workspace = true
 pqc-common = { path = "../pqc-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.11"
-slh-dsa = { version = "0.2.0", features = ["zeroize"] }
-subtle = "2.6"
+sha2 = { workspace = true, default-features = true }
+slh-dsa = { workspace = true, features = ["zeroize"] }
+subtle.workspace = true
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-zeroize = { version = "1.9", features = ["derive"] }
+zeroize.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom = { workspace = true, features = ["wasm_js"] }
