@@ -36,6 +36,26 @@ const workerName = 'overlay-e2e-test';
 const sha = bytes => createHash('sha256').update(bytes).digest();
 const OVERLAY_FRAME_L3_PACKET = 0x01;
 
+let cachedCargoTargetDir;
+function resolveCargoTargetDir() {
+  if (cachedCargoTargetDir !== undefined) return cachedCargoTargetDir;
+  try {
+    const dir = JSON.parse(
+      execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).target_directory;
+    if (typeof dir === 'string' && dir.length > 0) {
+      cachedCargoTargetDir = dir;
+      return cachedCargoTargetDir;
+    }
+  } catch {}
+  cachedCargoTargetDir = null;
+  return cachedCargoTargetDir;
+}
+
 function findBin(name) {
   const dirs = [];
   const seen = new Set();
@@ -46,6 +66,7 @@ function findBin(name) {
     seen.add(resolved);
     dirs.push(resolved);
   };
+  add(resolveCargoTargetDir());
   add(process.env.CARGO_TARGET_DIR);
   add(join(homedir(), 'target'));
   add('/home/ai/target');

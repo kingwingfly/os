@@ -147,9 +147,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             if !status.success() {
                 return Err("failed to build release os-native binary".into());
             }
-            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| repo_root.join("target"));
+            let target_dir = resolve_cargo_target_dir(&repo_root);
             target_dir.join("release/os-native")
         }
     };
@@ -336,6 +334,25 @@ fn stage_host_lib(rootfs: &Path, abs_path: &Path) -> Result<()> {
     .into())
 }
 
+fn resolve_cargo_target_dir(repo_root: &Path) -> PathBuf {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    if let Ok(output) = Command::new(cargo)
+        .current_dir(repo_root)
+        .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
+        .output()
+        && output.status.success()
+        && let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        && let Some(dir) = meta.get("target_directory").and_then(|v| v.as_str())
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("target"))
+}
+
 fn stage_minimal_bundle(
     src: &Path,
     dst: &Path,
@@ -383,4 +400,19 @@ fn stage_minimal_bundle(
         fs::copy(src.join(&rel), dst.join(&rel))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_cargo_target_dir;
+    use std::path::Path;
+
+    #[test]
+    fn resolve_cargo_target_dir_matches_cargo_metadata() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives under workspace root");
+        let dir = resolve_cargo_target_dir(repo_root);
+        assert!(dir.is_absolute(), "expected absolute target dir, got {}", dir.display());
+    }
 }

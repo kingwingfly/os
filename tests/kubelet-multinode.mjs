@@ -41,8 +41,22 @@ const FULL_CLUSTER_AND_OCI = {
   volumes_ro: false,
 };
 
+function resolveCargoTargetDir() {
+  try {
+    const dir = JSON.parse(
+      execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).target_directory;
+    if (typeof dir === 'string' && dir.length > 0) return dir;
+  } catch {}
+  return process.env.CARGO_TARGET_DIR ? resolve(ROOT, process.env.CARGO_TARGET_DIR) : join(ROOT, 'target');
+}
+
 function findOsNativeBin() {
-  const targetDir = process.env.CARGO_TARGET_DIR || join(ROOT, 'target');
+  const targetDir = resolveCargoTargetDir();
   for (const profile of ['debug', 'release']) {
     const p = join(targetDir, profile, 'os-native');
     if (existsSync(p)) return p;
