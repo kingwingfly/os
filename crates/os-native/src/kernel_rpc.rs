@@ -535,6 +535,48 @@ pub enum KernelCmd {
         password: String,
         reply: oneshot::Sender<Result<crate::gui_host::NativeLocalAccountSummary, Errno>>,
     },
+    GuiUnpinAsset {
+        pin_id: u64,
+        reply: oneshot::Sender<()>,
+    },
+    GuiStagePickedFile {
+        request_id: u64,
+        index: u32,
+        total: u32,
+        data: Vec<u8>,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    GuiCleanupPickedFiles {
+        request_id: u64,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    GuiRegisterHostFolder {
+        host_path: std::path::PathBuf,
+        writable: bool,
+        execute: bool,
+        owner_uid: u32,
+        reply: oneshot::Sender<Result<(String, String, bool), Errno>>,
+    },
+    GuiRenewHostFolder {
+        source_id: String,
+        writable: bool,
+        owner_uid: u32,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    GuiLocalIdentity {
+        active_uid: u32,
+        reply: oneshot::Sender<Result<os_gui_proto::LocalIdentitySummary, Errno>>,
+    },
+    GuiReadUserSettings {
+        uid: u32,
+        reply: oneshot::Sender<Result<Option<String>, Errno>>,
+    },
+    GuiWriteUserSettings {
+        uid: u32,
+        theme: String,
+        dock_autohide: bool,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
     TunPoll {
         pid: u32,
         kfd: u32,

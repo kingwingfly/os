@@ -21,6 +21,7 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 3. **Wayland-Style GUI & Portals** ([docs/architecture/gui-and-present.md](docs/architecture/gui-and-present.md))
    - All **8** built-in apps (`terminal`, `files`, `mounts`, `editor`, `preview`, `settings`, `present-app`, `sysmon`) run as unprivileged WASI processes talking to `/usr/bin/compositor` over `Boundary::Gui` v1 (`crates/gui-proto`).
    - UI bundles render inside opaque-origin `<iframe sandbox="allow-scripts">` (`Document`) or `OffscreenCanvas` (`Pixel`); `SurfaceKind::Host` is forbidden (`EPERM`) for ordinary apps. Privileged actions go through typed Portal IPC with user-activation checks; vault secret seeds never cross to the main page or untrusted iframes.
+   - Native Linux desktop windowing lives strictly in `crates/os-native-gui` (`--mode desktop|rootless`, `tao` + `wry` + `wgpu`/`Software2d`, native portals, offline `os-preview`) while headless `crates/os-native` stays zero-GUI-deps.
 
 4. **Frozen ABI, Varlink Authz, & Honest TPM2 Boundary** ([docs/architecture/cluster-and-network.md](docs/architecture/cluster-and-network.md))
    - `abi::Call` is frozen at **74** variants (enforced by `scripts/conformance/check-abi.mjs`). Add new kernel control planes via typed JSON ioctls on `/dev/*-ctl` or local `AF_UNIX` Varlink sockets.
@@ -30,7 +31,7 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 ## Crate & Build Boundaries
 
 - Keep pure protocol/policy logic in lightweight Rust crates (`os-abi`, `os-core`, `os-gui-proto`, `os-net-policy`, `os-oci`, `os-cloud-iam`, `os-varlink`, `pqc-*`) rather than duplicating rules in JS.
-- Respect browser WASM isolation (`scripts/conformance/check-browser.mjs`): zero `aws-lc-sys` or TPM2 crates on `wasm32*`; keep `ml-kem`, `pqc-auth`, `slh-dsa` signing, and `os-image/signing` out of `os-client-kernel` (they stay in lazy `dist/pqc_*_bg.wasm`); keep every raw `dist/*.wasm <= 25 MiB`.
+- Respect browser WASM isolation (`scripts/conformance/check-browser.mjs`): zero `aws-lc-sys`, native GUI (`os-native-gui`/`tao`/`wry`/`wgpu`/`softbuffer`), or TPM2 crates on `wasm32*`; zero native GUI crates in headless `os-native`; keep `ml-kem`, `pqc-auth`, `slh-dsa` signing, and `os-image/signing` out of `os-client-kernel` (they stay in lazy `dist/pqc_*_bg.wasm`); keep every raw `dist/*.wasm <= 25 MiB`.
 - Keep `Kind::RootTemplate` path rules synchronized between `crates/image/src/lib.rs` and `web/kernel/offline-installer.js`.
 - Never hand-edit `docs/compat/matrix.md` — regenerate it with `cargo xtask conformance --report`.
 - Do not weaken `deny_unknown_fields`, monotonic scope attenuation, `SO_PEERCRED`, or `LockedBootPolicy` immutability checks.

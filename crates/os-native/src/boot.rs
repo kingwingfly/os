@@ -984,6 +984,103 @@ impl NativeOsHost {
         })
     }
 
+    /// Release a single kernel-pinned GUI asset FD (`PIN_FD`) after export or preview consumption.
+    pub fn unpin_gui_asset(&self, pin_id: u64) {
+        let _ = self
+            .kernel
+            .try_call_sync(|reply| KernelCmd::GuiUnpinAsset { pin_id, reply });
+    }
+
+    /// Stage a host-picked file under `/run/gui/pick-<request_id>[-<index>]` (`0600`, uid 0) so
+    /// `/usr/bin/compositor` can open, unlink, `ARM_PICK`, and deliver it via `SCM_RIGHTS`.
+    pub fn stage_gui_picked_file(
+        &self,
+        request_id: u64,
+        index: u32,
+        total: u32,
+        data: Vec<u8>,
+    ) -> Result<(), Errno> {
+        self.kernel.call_sync(|reply| KernelCmd::GuiStagePickedFile {
+            request_id,
+            index,
+            total,
+            data,
+            reply,
+        })
+    }
+
+    /// Clean up any leftover staged `/run/gui/pick-<request_id>*` files on picker cancel/delivery.
+    pub fn cleanup_gui_picked_files(&self, request_id: u64) -> Result<(), Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiCleanupPickedFiles { request_id, reply })
+    }
+
+    /// Register a consented host Linux directory as a `hostfs` mount source on `/run/mount/host.sock`.
+    pub fn register_host_folder_source(
+        &self,
+        host_path: PathBuf,
+        writable: bool,
+        execute: bool,
+        owner_uid: u32,
+    ) -> Result<(String, String, bool), Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiRegisterHostFolder {
+                host_path,
+                writable,
+                execute,
+                owner_uid,
+                reply,
+            })
+    }
+
+    /// Verify and renew a previously registered host Linux directory mount source.
+    pub fn renew_host_folder_source(
+        &self,
+        source_id: &str,
+        writable: bool,
+        owner_uid: u32,
+    ) -> Result<(), Errno> {
+        self.kernel.call_sync(|reply| KernelCmd::GuiRenewHostFolder {
+            source_id: source_id.to_string(),
+            writable,
+            owner_uid,
+            reply,
+        })
+    }
+
+    /// Return the local POSIX + CowFS identity summary for `AccountPortalAction::Status`.
+    pub fn local_identity_summary(
+        &self,
+        active_uid: u32,
+    ) -> Result<os_gui_proto::LocalIdentitySummary, Errno> {
+        self.kernel.call_sync(|reply| KernelCmd::GuiLocalIdentity {
+            active_uid,
+            reply,
+        })
+    }
+
+    /// Read `$HOME/.config/os/settings.json` for `uid` (returns `Ok(None)` if not yet persisted).
+    pub fn read_user_gui_settings(&self, uid: u32) -> Result<Option<String>, Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiReadUserSettings { uid, reply })
+    }
+
+    /// Atomically persist `$HOME/.config/os/settings.json` (`0700` dirs, `0600` file) for `uid`.
+    pub fn write_user_gui_settings(
+        &self,
+        uid: u32,
+        theme: &str,
+        dock_autohide: bool,
+    ) -> Result<(), Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiWriteUserSettings {
+                uid,
+                theme: theme.to_string(),
+                dock_autohide,
+                reply,
+            })
+    }
+
     /// Async wrapper around `exec_command_blocking` for Tokio handlers.
     pub async fn exec_command(
         self: &Arc<Self>,

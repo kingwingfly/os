@@ -67,6 +67,7 @@ os-csi --mode all --endpoint unix:///run/os-csi/csi.sock --cluster-endpoint http
 | --- | --- | --- |
 | `aws-lc-sys` = 0 | `--workspace` on `wasm32-unknown-unknown` & `wasm32-wasip1` | Zero native TLS/C crypto enters any browser or WASI build. |
 | Native TPM2 = 0 | `--workspace` + all browser/WASI crates on `wasm32*` | Zero `os-tpm2`, `tss-esapi*`, `tpm2*`, `tpm-protocol*`, or `tcti*` edges in Wasm. |
+| Native GUI = 0 | `wasm32*` workspace & headless `os-native` | Zero `os-native-gui`, `tao`, `wry`, `wgpu`, `softbuffer`, or GTK/WebKit edges in Wasm or headless `os-native`. |
 | Slim kernel | `os-client-kernel` (`wasm32-unknown-unknown`) | `ml-kem` = 0, normal `pqc-auth` = 0, `os-image/signing` = 0; no dual publisher keygen/signing exports in `dist/client_kernel.js`. |
 | Lazy PQC signing | `pqc-auth` (`wasm32-unknown-unknown`) | `slh-dsa` dual publisher signing lives strictly in lazy `dist/pqc_auth_bg.wasm`. |
 | Pure-PQC lockfile | `Cargo.lock` | Zero `ed25519` crates anywhere in the graph. |

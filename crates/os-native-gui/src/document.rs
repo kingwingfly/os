@@ -470,6 +470,17 @@ pub fn build_window_gui_bridge_js(ipc_token: &str, dispatch_hook: &str) -> Strin
           mime: msg.mime || '',
           size: Number(msg.size || 0),
         }});
+        return;
+      }}
+      if (msg.kind === 'pdf-frame') {{
+        enqueueIncoming({{
+          type: 'pdf-frame',
+          doc_id: msg.doc_id,
+          page: msg.page,
+          width: msg.width,
+          height: msg.height,
+          pixels: decodeBase64(msg.pixels_b64 || ''),
+        }});
       }}
     }},
   }});
@@ -845,6 +856,27 @@ pub fn build_dispatch_asset_ready_js(
             "asset_id": asset_id,
             "mime": mime,
             "size": size,
+        }),
+    )
+}
+
+pub fn build_dispatch_pdf_frame_js(
+    dispatch_hook: &str,
+    doc_id: u32,
+    page: u32,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> String {
+    build_dispatch_call(
+        dispatch_hook,
+        &serde_json::json!({
+            "kind": "pdf-frame",
+            "doc_id": doc_id,
+            "page": page,
+            "width": width,
+            "height": height,
+            "pixels_b64": base64_encode(pixels),
         }),
     )
 }

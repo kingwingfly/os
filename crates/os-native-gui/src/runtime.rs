@@ -30,7 +30,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tao::keyboard::ModifiersState;
 #[cfg(target_os = "linux")]
 use tao::platform::unix::WindowExtUnix;
-use tao::window::{Window, WindowBuilder, WindowId};
+use tao::window::{Fullscreen, Window, WindowBuilder, WindowId};
 use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
@@ -464,6 +464,30 @@ impl WindowHostBackend for TaoWindowBackend {
         {
             eprintln!("os-native-gui: desktop shell evaluate_script failed: {err}");
         }
+    }
+
+    fn set_window_fullscreen(
+        &mut self,
+        handle: Option<PixelSurfaceHandle>,
+        active: bool,
+    ) -> Result<bool, String> {
+        let win = if let Some(h) = handle {
+            self.windows.get(&h).map(|e| Arc::clone(&e.window))
+        } else {
+            self.desktop_window
+                .as_ref()
+                .map(|(_, w)| Arc::clone(w))
+                .or_else(|| self.windows.values().next().map(|e| Arc::clone(&e.window)))
+        };
+        let Some(window) = win else {
+            return Err("no native window available for fullscreen".into());
+        };
+        window.set_fullscreen(if active {
+            Some(Fullscreen::Borderless(None))
+        } else {
+            None
+        });
+        Ok(window.fullscreen().is_some())
     }
 }
 

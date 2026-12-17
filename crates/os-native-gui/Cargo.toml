@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 os-native = { path = "../os-native" }
+os-preview = { path = "../preview", features = ["pdf", "archive", "diagram", "code"] }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tao = "0.38"
 wry = "0.58"

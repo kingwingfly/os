@@ -1766,6 +1766,22 @@ fn build_desktop_shell_js(ipc_token: &str, dispatch_hook: &str, initial_user: &s
           if (s) postToApp(s, {{ type: 'asset-range', req_id: cmd.req_id, bytes: cmd.error ? null : decodeBase64(cmd.bytes_b64 || ''), error: cmd.error || undefined }});
           break;
         }}
+        case 'doc-pdf-frame': {{
+          const s = surfaces.get(cmd.surface_id);
+          if (s) postToApp(s, {{
+            type: 'pdf-frame',
+            doc_id: cmd.doc_id,
+            page: cmd.page,
+            width: cmd.width,
+            height: cmd.height,
+            pixels: decodeBase64(cmd.pixels_b64 || ''),
+          }});
+          break;
+        }}
+        case 'dock-autohide': {{
+          document.documentElement.dataset.dockAutohide = cmd.enabled ? 'true' : 'false';
+          break;
+        }}
         case 'set-drag-mode': {{
           dragMode = cmd.mode === 'roundtrip' ? 'roundtrip' : 'local_lease';
           break;
