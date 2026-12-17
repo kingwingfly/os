@@ -1,7 +1,7 @@
 //! `mount` and `umount` utilities.
 use crate::findmnt::parse_mountinfo;
 use abi::{mount_flags, umount_flags};
-use os_core::cli::{
+use os_cli::{
     parse,
     system::{Mount, Umount},
 };

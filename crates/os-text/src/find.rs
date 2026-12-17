@@ -59,9 +59,9 @@ fn glob(pattern: &str) -> String {
     out
 }
 
-/// Parse `fd`'s arguments, as its definition in [`crate::cli::files`] reads them.
+/// Parse `fd`'s arguments, as its definition in [`os_cli::files`] reads them.
 pub fn parse(args: &[String]) -> Result<Find, String> {
-    let fd = crate::cli::parse::<crate::cli::files::Fd>(args)?;
+    let fd = os_cli::parse::<os_cli::files::Fd>(args)?;
     let mut find = Find {
         full_path: fd.full_path,
         hidden: fd.hidden,

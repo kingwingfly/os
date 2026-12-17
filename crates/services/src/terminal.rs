@@ -1,11 +1,11 @@
 //! Portable Terminal emulator state machine for `/usr/bin/terminal`.
 //!
-//! Manages multiple PTY-backed tabs, `os_core::ansi::screen::Screen` grids, OSC 0/2/7
+//! Manages multiple PTY-backed tabs, `os_ansi::screen::Screen` grids, OSC 0/2/7
 //! title/cwd extraction, dirty-row hashing/diffing, and UTF-8-safe `<= 4096`-byte
 //! `DocumentReply` chunking so the core logic is fully unit-tested on host and WASI.
 
 pub use crate::gui_doc::{MAX_CHUNK_WIRE_BYTES, chunk_document_message};
-use os_core::ansi::screen::Screen;
+use os_ansi::screen::Screen;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

@@ -221,8 +221,30 @@ pub fn image(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regex::Regex;
     use std::collections::BTreeSet;
+
+    fn is_applet_name(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+            })
+    }
+
+    fn quoted_names(mut text: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        while let Some(start) = text.find('"') {
+            let rest = &text[start + 1..];
+            let Some(end) = rest.find('"') else {
+                break;
+            };
+            let inner = &rest[..end];
+            if is_applet_name(inner) {
+                out.push(inner);
+            }
+            text = &rest[end + 1..];
+        }
+        out
+    }
 
     #[test]
     fn release_multicall_links_match_the_built_applets() {
@@ -231,11 +253,7 @@ mod tests {
             .split_once("pub const UTILITIES: &[&str] = &[")
             .unwrap();
         let (table, _) = table.split_once("];").unwrap();
-        let quoted = Regex::new(r#""([a-z0-9_.-]+)""#).unwrap();
-        let built: Vec<_> = quoted
-            .captures_iter(table)
-            .map(|c| c.get(1).unwrap().as_str())
-            .collect();
+        let built = quoted_names(table);
         assert_eq!(built, PROGRAMS);
 
         // Release packaging links every entry in UTILITIES. Compare it with the names
@@ -243,22 +261,49 @@ mod tests {
         let main = include_str!("../../utilities/src/main.rs");
         let userland = include_str!("../../userland/src/lib.rs");
         let mut dispatched = BTreeSet::new();
-        for (source, pattern) in [
-            (main, r#"if args\[0\] == ("[^"]+")"#),
-            (
-                main,
-                r#"matches!\(\s*args\[0\]\.as_str\(\),\s*((?:"[^"]+"(?:\s*\|\s*)?)+)"#,
-            ),
-            (userland, r#"(?m)^\s*("[^"]+") => [a-z]+::"#),
-        ] {
-            for arm in Regex::new(pattern).unwrap().captures_iter(source) {
-                dispatched.extend(
-                    quoted
-                        .captures_iter(arm.get(1).unwrap().as_str())
-                        .map(|c| c.get(1).unwrap().as_str()),
-                );
+
+        // `if args[0] == "<name>"`
+        let mut rest = main;
+        while let Some(pos) = rest.find("if args[0] == \"") {
+            let after = &rest[pos + "if args[0] == \"".len()..];
+            if let Some(end) = after.find('"') {
+                let name = &after[..end];
+                if is_applet_name(name) {
+                    dispatched.insert(name);
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
             }
         }
+
+        // `matches!(args[0].as_str(), "<name>" | ...)`
+        let mut rest = main;
+        while let Some(pos) = rest.find("matches!(") {
+            let after = &rest[pos + "matches!(".len()..];
+            let trimmed = after.trim_start();
+            if let Some(after_arg) = trimmed.strip_prefix("args[0].as_str(),")
+                && let Some(close) = after_arg.find(')')
+            {
+                dispatched.extend(quoted_names(&after_arg[..close]));
+            }
+            rest = after;
+        }
+
+        // `^\s*"<name>" => [a-z]+::` in userland/src/lib.rs
+        for line in userland.lines() {
+            let trimmed = line.trim_start();
+            if let Some(after_quote) = trimmed.strip_prefix('"')
+                && let Some((name, rhs)) = after_quote.split_once("\" => ")
+                && is_applet_name(name)
+                && let Some((module, _)) = rhs.split_once("::")
+                && !module.is_empty()
+                && module.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                dispatched.insert(name);
+            }
+        }
+
         assert_eq!(dispatched, UTILITIES.iter().copied().collect());
         assert_eq!(dispatched.len(), UTILITIES.len(), "duplicate release link");
         for name in dispatched {

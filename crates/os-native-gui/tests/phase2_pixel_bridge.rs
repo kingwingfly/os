@@ -105,7 +105,7 @@ impl WindowHostBackend for RecordingPixelBackend {
 }
 
 #[test]
-#[ignore = "requires signed Release v4 bundle; run with OS_NATIVE_TEST_BUNDLE=<dir> OS_NATIVE_TEST_TRUST=<file> cargo test -p os-native-gui --test phase2_pixel_bridge -- --ignored --test-threads=1"]
+#[ignore = "requires signed Release v4 bundle; run with OS_NATIVE_TEST_BUNDLE=<dir> OS_NATIVE_TEST_TRUST=<file> cargo test -p os-native-gui --features bundle-tests --test phase2_pixel_bridge -- --ignored --test-threads=1"]
 fn phase2_window_manager_drives_real_gui_sample_pixel_through_loss_and_close() {
     let bundle = PathBuf::from(
         std::env::var("OS_NATIVE_TEST_BUNDLE").expect("OS_NATIVE_TEST_BUNDLE must be set"),

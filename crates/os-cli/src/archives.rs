@@ -155,7 +155,7 @@ pub struct Tar {
 }
 impl Manual for Tar {
     fn check(args: &[String]) -> Result<(), String> {
-        crate::archive::tar_args(args).map(drop)
+        tar_args(args).map(drop)
     }
     const SECTION: Section = Section::Archives;
     const NEEDS: &'static str = "r on what is archived and on the archive; w and x where files go.";
@@ -305,4 +305,287 @@ impl Manual for Kill {
         ("kill -l", "the signals"),
     ];
     const SEE: &'static [&'static str] = &["ps", "jobs", "fg", "bg"];
+}
+
+/// `faststart [--] FILE`
+pub fn faststart_args(args: &[String]) -> Result<os_core::archive::Job, String> {
+    let faststart = super::parse::<Faststart>(args)?;
+    Ok(os_core::archive::Job::Faststart {
+        file: faststart.file,
+    })
+}
+
+/// zip's arguments: `zip [-r] [-y] [-q] [--] ARCHIVE PATH...`. As Info-ZIP does, a name without
+/// an extension gets .zip.
+pub fn zip_args(args: &[String]) -> Result<os_core::archive::Job, String> {
+    let zip = super::parse::<Zip>(args)?;
+    let mut archive = zip.archive;
+    if !archive.rsplit('/').next().unwrap_or_default().contains('.') {
+        archive.push_str(".zip");
+    }
+    Ok(os_core::archive::Job::Create {
+        format: os_core::archive::Format::Zip,
+        archive,
+        paths: zip.paths,
+        recursive: zip.recursive,
+        verbose: !zip.quiet,
+        directory: None,
+        links: zip.links,
+    })
+}
+
+/// unzip's arguments: `unzip [-l] [-o|-n] [-q] [-d DIR] [--] ARCHIVE [MEMBER...]`.
+pub fn unzip_args(args: &[String]) -> Result<os_core::archive::Job, String> {
+    let unzip = super::parse::<Unzip>(args)?;
+    Ok(if unzip.list {
+        os_core::archive::Job::List {
+            zip: true,
+            archive: unzip.archive,
+            verbose: true,
+        }
+    } else {
+        os_core::archive::Job::Extract {
+            zip: true,
+            archive: unzip.archive,
+            directory: unzip.directory,
+            existing: if unzip.overwrite {
+                os_core::archive::Existing::Replace
+            } else if unzip.never {
+                os_core::archive::Existing::Skip
+            } else {
+                os_core::archive::Existing::Ask
+            },
+            members: unzip.members,
+            verbose: !unzip.quiet,
+        }
+    })
+}
+
+/// tar's arguments, as GNU tar takes them: bundled (`-czf a.tgz`), long (`--file=a.tgz`), or old
+/// style (`czf a.tgz`), whose options' values follow it in order (`cfC a.tar dir`).
+pub fn tar_args(args: &[String]) -> Result<os_core::archive::Job, String> {
+    let mut spelled = Vec::new();
+    let mut rest = args.iter();
+    if let Some(first) = args
+        .first()
+        .filter(|a| !a.starts_with('-') && !a.is_empty())
+    {
+        rest.next();
+        for letter in first.chars() {
+            spelled.push(format!("-{letter}"));
+            if matches!(letter, 'f' | 'C') {
+                spelled.push(
+                    rest.next()
+                        .cloned()
+                        .ok_or(format!("tar: -{letter} needs a value"))?,
+                );
+            }
+        }
+    }
+    spelled.extend(rest.cloned());
+    let tar = super::parse::<Tar>(&spelled)?;
+    let archive = tar.file.ok_or_else(|| {
+        "tar: name the archive with -f; this terminal has no tape drive".to_string()
+    })?;
+    if tar.create {
+        if tar.paths.is_empty() {
+            return Err("tar: refusing to create an empty archive; name what to put in it".into());
+        }
+        // -C is where the paths are found, and what their names are relative to, as GNU tar
+        // works in it.
+        return Ok(os_core::archive::Job::Create {
+            format: tar_format(&archive, tar.gzip),
+            archive,
+            paths: tar.paths,
+            recursive: true,
+            verbose: tar.verbose,
+            directory: tar.directory,
+            links: !tar.dereference,
+        });
+    }
+    if tar.extract {
+        return Ok(os_core::archive::Job::Extract {
+            zip: false,
+            archive,
+            directory: tar.directory,
+            existing: if tar.keep_old_files {
+                os_core::archive::Existing::Keep
+            } else if tar.skip_old_files {
+                os_core::archive::Existing::Skip
+            } else {
+                os_core::archive::Existing::Replace
+            },
+            members: tar.paths,
+            verbose: tar.verbose,
+        });
+    }
+    Ok(os_core::archive::Job::List {
+        zip: false,
+        archive,
+        verbose: tar.verbose,
+    })
+}
+
+/// The format a new archive named `name` gets: gzipped tar for .tgz and .tar.gz names.
+fn tar_format(name: &str, gzip: bool) -> os_core::archive::Format {
+    let lower = name.to_lowercase();
+    if gzip || lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
+        os_core::archive::Format::Tgz
+    } else {
+        os_core::archive::Format::Tar
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use os_core::archive::{Existing, Format, Job};
+
+    fn args(line: &str) -> Vec<String> {
+        os_core::split_command(line).unwrap()
+    }
+
+    #[test]
+    fn faststart_takes_one_file() {
+        assert_eq!(
+            faststart_args(&args("clip.mp4")).unwrap(),
+            Job::Faststart {
+                file: "clip.mp4".into()
+            }
+        );
+        assert_eq!(
+            faststart_args(&args("-- -odd.mp4")).unwrap(),
+            Job::Faststart {
+                file: "-odd.mp4".into()
+            }
+        );
+        for bad in ["", "a.mp4 b.mp4", "-v a.mp4"] {
+            assert!(faststart_args(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn zip_and_unzip_arguments() {
+        assert_eq!(
+            zip_args(&args("-rq notes docs 'a b.md'")).unwrap(),
+            Job::Create {
+                format: Format::Zip,
+                archive: "notes.zip".into(),
+                paths: vec!["docs".into(), "a b.md".into()],
+                recursive: true,
+                verbose: false,
+                directory: None,
+                links: false,
+            }
+        );
+        assert!(matches!(
+            zip_args(&args("-ry site site")).unwrap(),
+            Job::Create { links: true, .. }
+        ));
+        assert!(matches!(
+            tar_args(&args("-chf a.tar docs")).unwrap(),
+            Job::Create { links: false, .. }
+        ));
+        assert!(zip_args(&args("only.zip")).is_err());
+        assert!(zip_args(&args("-x a.zip b")).is_err());
+        assert_eq!(
+            unzip_args(&args("-o -d out a.zip one.txt")).unwrap(),
+            Job::Extract {
+                zip: true,
+                archive: "a.zip".into(),
+                directory: Some("out".into()),
+                existing: Existing::Replace,
+                members: vec!["one.txt".into()],
+                verbose: true,
+            }
+        );
+        assert!(matches!(
+            unzip_args(&args("-l a.zip")).unwrap(),
+            Job::List { zip: true, .. }
+        ));
+        assert!(matches!(
+            unzip_args(&args("-nq a.zip")).unwrap(),
+            Job::Extract {
+                existing: Existing::Skip,
+                verbose: false,
+                ..
+            }
+        ));
+        assert!(unzip_args(&args("-d")).is_err());
+    }
+
+    #[test]
+    fn tar_takes_bundled_old_style_and_long_options() {
+        for line in [
+            "-czf a.tgz docs",
+            "czf a.tgz docs",
+            "-c -z -f a.tgz docs",
+            "--create --gzip --file=a.tgz docs",
+            "-cf a.tar.gz docs",
+        ] {
+            assert_eq!(
+                tar_args(&args(line)).unwrap(),
+                Job::Create {
+                    format: Format::Tgz,
+                    archive: if line.contains("tar.gz") {
+                        "a.tar.gz"
+                    } else {
+                        "a.tgz"
+                    }
+                    .into(),
+                    paths: vec!["docs".into()],
+                    recursive: true,
+                    verbose: false,
+                    directory: None,
+                    links: true,
+                },
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tar_args(&args("-xvkf a.tar -C 'out dir' one")).unwrap(),
+            Job::Extract {
+                zip: false,
+                archive: "a.tar".into(),
+                directory: Some("out dir".into()),
+                existing: Existing::Keep,
+                members: vec!["one".into()],
+                verbose: true,
+            }
+        );
+        assert!(matches!(
+            tar_args(&args("-xf a.tar --skip-old-files")).unwrap(),
+            Job::Extract {
+                existing: Existing::Skip,
+                ..
+            }
+        ));
+        assert!(matches!(
+            tar_args(&args("tf a.tar")).unwrap(),
+            Job::List { verbose: false, .. }
+        ));
+        assert_eq!(
+            tar_args(&args("-cf a.tar -C src x /abs")).unwrap(),
+            Job::Create {
+                format: Format::Tar,
+                archive: "a.tar".into(),
+                paths: vec!["x".into(), "/abs".into()],
+                recursive: true,
+                verbose: false,
+                directory: Some("src".into()),
+                links: true,
+            }
+        );
+        for bad in [
+            "-cx -f a",
+            "-c docs",
+            "-cf",
+            "-cf a.tar",
+            "-q -f a",
+            "--nope -f a",
+            "docs",
+        ] {
+            assert!(tar_args(&args(bad)).is_err(), "{bad}");
+        }
+    }
 }

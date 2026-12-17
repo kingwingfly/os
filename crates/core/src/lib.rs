@@ -1,16 +1,9 @@
 pub mod acl;
-pub mod ansi;
 pub mod archive;
 pub mod bin;
-pub mod cli;
-pub mod completion;
 pub mod devices;
-pub mod find;
-pub mod glob;
 pub mod inode;
 pub mod permissions;
-pub mod shell;
-pub mod text;
 pub mod userdb;
 pub mod xattr;
 
@@ -214,7 +207,7 @@ pub fn parent(path: &str) -> &str {
 /// Whether a backslash escapes `next`, the character after it, within `quote`, as bash reads a
 /// line: outside quotes it escapes anything; within double quotes only `$`, `` ` ``, `"`, `\`
 /// and a newline, and is itself before anything else; within single quotes nothing.
-pub(crate) fn escapes(quote: Option<char>, next: Option<char>) -> bool {
+pub fn escapes(quote: Option<char>, next: Option<char>) -> bool {
     match quote {
         None => true,
         Some('"') => matches!(next, Some('$' | '`' | '"' | '\\' | '\n')),
@@ -385,25 +378,6 @@ mod tests {
         }
         assert!(split_command(r#""a\"#).is_err());
         assert!(split_command("a\\").is_err());
-    }
-    #[test]
-    fn rm_requires_an_explicit_path_and_known_options() {
-        let parse = |command: &str| {
-            cli::parse::<cli::files::Rm>(&split_command(command).unwrap())
-                .map(|r| (r.paths, r.recursive, r.force))
-        };
-        assert_eq!(
-            parse("-r 'Directory with spaces'"),
-            Ok((vec!["Directory with spaces".into()], true, false))
-        );
-        assert_eq!(parse("-- -r"), Ok((vec!["-r".into()], false, false)));
-        assert_eq!(
-            parse("-Rf a 'b c'"),
-            Ok((vec!["a".into(), "b c".into()], true, true))
-        );
-        for command in ["", "-r", "--", "-rx a", "--all a"] {
-            assert!(parse(command).is_err(), "{command}");
-        }
     }
     #[test]
     fn media_ranges_handle_suffixes_and_eof() {

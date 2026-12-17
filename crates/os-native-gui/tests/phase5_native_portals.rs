@@ -23,7 +23,7 @@
 //! Run with a freshly assembled dev bundle:
 //! ```bash
 //! OS_NATIVE_TEST_BUNDLE=/path/to/release-bundle \
-//!   cargo test -p os-native-gui --test phase5_native_portals -- --ignored --test-threads=1
+//!   cargo test -p os-native-gui --features bundle-tests --test phase5_native_portals -- --ignored --test-threads=1
 //! ```
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -298,7 +298,7 @@ fn find_window_surface(
 }
 
 #[test]
-#[ignore = "requires OS_NATIVE_TEST_BUNDLE pointing to an assembled Release bundle"]
+#[ignore = "requires OS_NATIVE_TEST_BUNDLE pointing to an assembled Release bundle; run with --features bundle-tests"]
 fn phase5_native_portals_mounts_picker_export_settings_and_preview_e2e() {
     let bundle_dir = std::env::var("OS_NATIVE_TEST_BUNDLE")
         .map(PathBuf::from)

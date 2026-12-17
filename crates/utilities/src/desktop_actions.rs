@@ -13,7 +13,7 @@ use std::time::Duration;
 use abi::Errno;
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL};
 use abi::ws_ctl::valid_channel_name;
-use os_core::cli::{self, files, terminal};
+use os_cli::{self as cli, files, terminal};
 use os_posix::process::{getuid, ioctl};
 use os_posix::socket::UnixStream;
 use os_posix::ws::ws_http;

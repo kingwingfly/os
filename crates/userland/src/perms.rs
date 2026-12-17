@@ -8,7 +8,7 @@ use crate::sys::{Sys, calls, lstat, stat};
 use crate::walk;
 use abi::{ACL_ACCESS, ACL_DEFAULT, Call, Errno, Error, Stat};
 use os_core::acl::{self, Entries, Spec};
-use os_core::cli::{parse, permissions as args};
+use os_cli::{parse, permissions as args};
 use os_core::permissions::change_mode;
 use os_core::xattr;
 use serde_json::Value;

@@ -1562,22 +1562,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "os-core"
+name = "os-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "os-core",
+]
+
+[[package]]
+name = "os-core"
+version = "0.1.0"
+dependencies = [
  "os-abi",
  "os-sha256",
- "regex",
  "serde",
- "unicode-width",
 ]
 
 [[package]]
 name = "os-coreutils"
 version = "0.1.0"
 dependencies = [
- "os-core",
+ "os-cli",
  "os-posix",
  "serde_json",
  "uu_arch",

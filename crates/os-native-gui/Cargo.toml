@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Native desktop windowing host for os-native (Wayland/X11 tao event loop, wgpu/Software2d Pixel surfaces, and Desktop/Rootless modes)"
 
+[features]
+bundle-tests = []
+
 [lib]
 name = "os_native_gui"
 path = "src/lib.rs"
@@ -21,8 +24,24 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 os-native = { path = "../os-native" }
 os-preview = { path = "../preview", features = ["pdf", "archive", "diagram", "code"] }
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tao = "0.38"
 wry = "0.58"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+
+[[test]]
+name = "phase2_pixel_bridge"
+required-features = ["bundle-tests"]
+
+[[test]]
+name = "phase3_document_rootless"
+required-features = ["bundle-tests"]
+
+[[test]]
+name = "phase4_desktop_mode"
+required-features = ["bundle-tests"]
+
+[[test]]
+name = "phase5_native_portals"
+required-features = ["bundle-tests"]

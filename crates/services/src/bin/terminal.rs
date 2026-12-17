@@ -2,7 +2,7 @@
 //!
 //! Connects to `/run/gui/seat0.sock` over `AF_UNIX`, opens `/dev/ptmx` + `/dev/pts/<N>` pairs
 //! for each tab, spawns `/usr/bin/osh` (with `setsid: true` and `ctty_fd: Some(0)`), runs the
-//! ANSI VT grid (`os_core::ansi::screen::Screen`), and streams chunked `<= 4096`-byte
+//! ANSI VT grid (`os_ansi::screen::Screen`), and streams chunked `<= 4096`-byte
 //! `DocumentReply` frames to its sealed Document surface. Imports ZERO `gui_*` Wasm functions.
 
 use std::collections::VecDeque;

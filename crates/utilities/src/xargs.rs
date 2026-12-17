@@ -1,5 +1,5 @@
 //! Bounded, streaming argument construction. Children use the generic process adapter.
-use os_core::cli::{self, text::Xargs};
+use os_cli::{self as cli, text::Xargs};
 use os_posix::process::{Stdin, spawn};
 use std::io::{self, BufRead};
 

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use os_gui_proto::{ArchiveMember, PdfPageSize};
 use ammonia::{UrlRelative, UrlRelativeEvaluate};
-use os_preview::language::{self, Group, Language};
+use os_preview_language::{self as language, Group, Language};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use pulldown_latex::{RenderConfig, Storage, config::DisplayMode};
 use serde::{Deserialize, Serialize};

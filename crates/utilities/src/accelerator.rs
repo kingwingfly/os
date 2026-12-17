@@ -243,10 +243,10 @@ fn decide(paths: Vec<String>) -> Result<BTreeMap<String, bool>, String> {
 
 pub fn run(name: &str, args: &[String]) -> Result<i32, String> {
     let parsed = match name {
-        "zip" => archive::zip_args(args),
-        "unzip" => archive::unzip_args(args),
-        "tar" => archive::tar_args(args),
-        "faststart" => archive::faststart_args(args),
+        "zip" => os_cli::archives::zip_args(args),
+        "unzip" => os_cli::archives::unzip_args(args),
+        "tar" => os_cli::archives::tar_args(args),
+        "faststart" => os_cli::archives::faststart_args(args),
         _ => return Err("unsupported client".into()),
     }?;
     let mut handles = Handles::default();

@@ -19,10 +19,12 @@ path = "src/bin/early_init.rs"
 [[bin]]
 name = "mountd"
 path = "src/bin/mountd.rs"
+test = false
 
 [[bin]]
 name = "exportd"
 path = "src/bin/exportd.rs"
+test = false
 
 [dependencies]
 os-gui-proto = { path = "../gui-proto" }
@@ -30,9 +32,11 @@ os-net-policy = { path = "../net-policy" }
 abi = { package = "os-abi", path = "../abi" }
 ammonia = "4.2"
 csv = "1.4"
+os-ansi = { path = "../os-ansi" }
+os-cli = { path = "../os-cli" }
 os-core = { path = "../core" }
 os-posix = { path = "../posix" }
-os-preview = { path = "../preview" }
+os-preview-language = { path = "../preview-language" }
 os-varlink = { path = "../varlink" }
 pqc-auth = { path = "../pqc-auth", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
@@ -47,22 +51,27 @@ path = "src/bin/compositor.rs"
 [[bin]]
 name = "desktop-shell"
 path = "src/bin/desktop_shell.rs"
+test = false
 
 [[bin]]
 name = "greeter"
 path = "src/bin/greeter.rs"
+test = false
 
 [[bin]]
 name = "gui-sample-doc"
 path = "src/bin/gui_sample_doc.rs"
+test = false
 
 [[bin]]
 name = "gui-sample-pixel"
 path = "src/bin/gui_sample_pixel.rs"
+test = false
 
 [[bin]]
 name = "osh"
 path = "src/bin/osh.rs"
+test = false
 
 [[bin]]
 name = "terminal"
@@ -79,10 +88,12 @@ path = "src/bin/netd.rs"
 [[bin]]
 name = "files"
 path = "src/bin/files.rs"
+test = false
 
 [[bin]]
 name = "mounts"
 path = "src/bin/mounts.rs"
+test = false
 
 [[bin]]
 name = "settings"
@@ -91,10 +102,12 @@ path = "src/bin/settings.rs"
 [[bin]]
 name = "editor"
 path = "src/bin/editor.rs"
+test = false
 
 [[bin]]
 name = "preview"
 path = "src/bin/preview.rs"
+test = false
 
 [[bin]]
 name = "present-app"

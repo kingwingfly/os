@@ -7,8 +7,10 @@ edition = "2024"
 serde.workspace = true
 serde_json.workspace = true
 abi = { package = "os-abi", path = "../abi" }
+os-cli = { path = "../os-cli" }
 os-core = { path = "../core" }
-regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+os-text = { path = "../os-text" }
+regex.workspace = true
 
 [dev-dependencies]
 kernel = { package = "os-kernel", path = "../kernel" }

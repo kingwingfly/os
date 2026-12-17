@@ -18,10 +18,10 @@ os-gui-proto = { path = "../gui-proto" }
 os-net-policy = { path = "../net-policy" }
 os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
-base64 = "0.23"
+base64.workspace = true
 cowtree = { package = "os-cowtree", path = "../cowtree" }
-libc = "0.2"
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+libc.workspace = true
+ml-dsa = { workspace = true, features = ["zeroize"] }
 os-cloud-iam = { path = "../cloud-iam" }
 os-cluster-state = { path = "../cluster-state" }
 os-core = { path = "../core" }
@@ -36,12 +36,12 @@ pqc-common = { path = "../pqc-common" }
 pqc-tunnel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
-slh-dsa = { version = "0.2.0", features = ["zeroize"] }
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "signal", "macros"] }
+sha2 = { workspace = true, default-features = true }
+slh-dsa = { workspace = true, features = ["zeroize"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "io-util", "signal", "macros"] }
 vfs = { package = "os-vfs", path = "../vfs" }
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "threads", "std"] }
-zeroize = { version = "1.9", features = ["derive"] }
+zeroize.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 os-tpm2 = { path = "../os-tpm2" }

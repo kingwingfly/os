@@ -1,5 +1,5 @@
 //! `chroot` utility: `chroot NEWROOT [COMMAND [ARG]...]`.
-use os_core::cli;
+use os_cli as cli;
 use std::io;
 use std::path::Path;
 

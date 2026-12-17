@@ -1,7 +1,7 @@
 //! Completion matching and tolerant parsing, independent of the browser.
 use clap::{Arg, Command, ValueHint};
 
-use crate::Entry;
+use os_core::Entry;
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -55,7 +55,7 @@ pub fn token_span(input: &str, cursor: usize) -> (usize, usize) {
     for (i, c) in input.char_indices() {
         if escaped {
             escaped = false;
-        } else if c == '\\' && crate::escapes(quote, input[i + 1..].chars().next()) {
+        } else if c == '\\' && os_core::escapes(quote, input[i + 1..].chars().next()) {
             escaped = true;
         } else if let Some(q) = quote {
             if c == q {
@@ -164,7 +164,7 @@ fn partial_words(input: &str) -> (Vec<String>, Vec<String>) {
             active = true;
             continue;
         }
-        if c == '\\' && crate::escapes(quote, input[i + 1..].chars().next()) {
+        if c == '\\' && os_core::escapes(quote, input[i + 1..].chars().next()) {
             escaped = true;
             active = true;
             continue;
@@ -218,7 +218,7 @@ fn path_operand(words: &[String]) -> Option<bool> {
     let (last, before) = words[1..].split_last()?;
     // External executables need no browser CLI definition. Like a shell without a custom
     // completion script, offer paths for their operands, including an empty one after a space.
-    let Some(definition) = crate::cli::definition(&words[0]) else {
+    let Some(definition) = crate::definition(&words[0]) else {
         return (!last.starts_with('-') || before.iter().any(|word| word == "--")).then_some(false);
     };
     let mut command = definition.command();
@@ -384,12 +384,12 @@ fn query_words(context: &str, words: &[String], typed: &[String], first: bool) -
     if words.len() == 1 {
         // Every command defined, as help lists them, and /bin's programs the shell has none
         // of its own for.
-        let names = crate::cli::names();
+        let names = crate::names();
         let mut commands: Vec<_> = names
             .iter()
             .map(String::as_str)
             .chain(
-                crate::bin::PROGRAMS
+                os_core::bin::PROGRAMS
                     .iter()
                     .copied()
                     .filter(|program| !names.iter().any(|name| name == program)),
@@ -524,7 +524,7 @@ pub fn path_candidates(query: &PathQuery, entries: &[Entry]) -> Vec<Candidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::split_command;
+    use os_core::split_command;
     fn entry(name: &str, directory: bool) -> Entry {
         Entry {
             name: name.into(),

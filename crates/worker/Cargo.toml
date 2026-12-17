@@ -14,20 +14,17 @@ serde.workspace = true
 serde_json.workspace = true
 os-core = { path = "../core" }
 os-image = { path = "../image" }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util.workspace = true
 # The system-call interface, and the kernel's file system (owner's design, 2026-10-29).
 abi = { package = "os-abi", path = "../abi" }
 kernel = { package = "os-kernel", path = "../kernel" }
-# getfattr -m patterns, with the regular expressions fd takes.
-regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
-hmac = "0.13"
-hkdf = "0.13"
-sha2 = "0.11"
+hmac.workspace = true
+sha2 = { workspace = true, default-features = true }
 pqc-common = { path = "../pqc-common" }
 pqc-verify = { path = "../pqc-verify" }
 pqc-auth = { path = "../pqc-auth", default-features = false }
-getrandom = { version = "0.4", features = ["wasm_js"] }
-base64 = "0.23"
+getrandom = { workspace = true, features = ["wasm_js"] }
+base64.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 
