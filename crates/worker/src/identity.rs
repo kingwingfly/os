@@ -300,25 +300,6 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
-    crate::db::ensure_column(
-        sql,
-        "service_account_keys",
-        "kem_public_key_b64",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    crate::db::ensure_column(sql, "service_account_keys", "label", "TEXT")?;
-    crate::db::ensure_column(
-        sql,
-        "workload_identity_bindings",
-        "allow_classical_rsa",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "org_oidc_providers",
-        "allow_classical_rsa",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
     Ok(())
 }
 

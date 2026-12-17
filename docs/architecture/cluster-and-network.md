@@ -34,9 +34,9 @@ Shared `AttestationBackend` (`crates/abi/src/tpm_ctl.rs`, `/dev/tpm-ctl` `0x5457
 
 ## 4. Cloud Volumes, OCI v1.1 Registry, `ClusterState`, & `kubelet`
 
-- **`StorageVolume` DO (`VOLUME_VERSION = 2`, `STORAGE_SCHEMA_VERSION = 4`)**: Triple-fenced single-writer remote `os-cowfs` v2 storage (`fence_epoch` CAS, `ESTALE` fencing), default client-side ZK encryption (`COWE`/`COWP`/`COWK` v2, `412 rekey_required`, `Op::Fork`, `Op::FactoryResetVolume`, `pending_volume_revocations`; wire details in [storage.md](storage.md)).
-- **OCI v1.1 Registry (`/v2/*`, `crates/oci`)**: Content-addressed blobs, manifests, dual-signed referrers (`os.oci.artifact.v4`), and Wasm/WASIX layers using wire-mandated `OciSha256([u8; 32])` at the OCI boundary and monotonic `ServiceAuth v2` scopes. Plaintext tar export from `Encrypted` mounts fails `EACCES`.
-- **`ClusterState` (`CLUSTER_SCHEMA_VERSION = 2`) & `kubelet` (`crates/cluster-state`, `crates/task-sdk`)**: Tenant-prefixed (`/t/<tenant>/...`) transactional KV/watch/lease control plane reconciling Wasm/WASIX tasks into cgroup-bounded `SandboxKernel`s. Browser `KubeletAgent` verifies `ML-DSA-87` `DekWrapV2` signatures, refuses plaintext `dek_b64`, and chunks `key_custody > 200 KiB` with a SHA-384 manifest. Native `os-native kubelet` forwards `--tls-profile` and `--ca-cert`.
+- **`StorageVolume` DO**: Triple-fenced single-writer remote `os-cowfs` storage (`fence_epoch` CAS, `ESTALE` fencing), default client-side ZK encryption (`COWE`/`COWP`/`COWK`, `412 rekey_required`, `Op::Fork`, `Op::FactoryResetVolume`, `pending_volume_revocations`; wire details in [storage.md](storage.md)).
+- **OCI v1.1 Registry (`/v2/*`, `crates/oci`)**: Content-addressed blobs, manifests, dual-signed referrers, and Wasm/WASIX layers using wire-mandated `OciSha256([u8; 32])` at the OCI boundary and monotonic `ServiceAuth` scopes. Plaintext tar export from `Encrypted` mounts fails `EACCES`.
+- **`ClusterState` & `kubelet` (`crates/cluster-state`, `crates/task-sdk`)**: Tenant-prefixed (`/t/<tenant>/...`) transactional KV/watch/lease control plane reconciling Wasm/WASIX tasks into cgroup-bounded `SandboxKernel`s. Browser `KubeletAgent` verifies `ML-DSA-87` recipient DEK wrap signatures, refuses plaintext `dek_b64`, and chunks `key_custody > 200 KiB` with a SHA-384 manifest. Native `os-native kubelet` forwards `--tls-profile` and `--ca-cert`.
 
 ## 5. CSI v1.9, NBD, & `containerd-shim-os-v1`
 
@@ -54,7 +54,7 @@ os-csi --mode all --endpoint unix:///run/os-csi/csi.sock --cluster-endpoint http
 ## 6. Outbound Gateway (`netd`), Pure-PQC E2EE Transports, L3 Overlay, & Native TLS 1.3
 
 - **`netd` (`crates/net-policy/src/egress.rs`, `/usr/bin/netctl`)**: Default-deny egress with CIDR/domain allowlists, SSRF & DNS-rebinding defenses, `SO_PEERCRED` attribution, and native TLS 1.3 (`TlsMode::StartTls` → `EOPNOTSUPP`).
-- **`pqc-tunnel` v2 (`crates/pqc-tunnel`, lazy `dist/pqc_tunnel_bg.wasm`)**: `ML-KEM-1024 + ML-DSA-87 + HKDF-SHA-384 + HMAC-SHA-384 + AES-256-GCM`, 3-flight handshake, stream + 256-packet sliding datagram anti-replay (zeroizes after 64 auth failures), and in-band rekey. Powers `ShareFs` (`exportd`), `os-native attach`, Browser Remote Varlink, and the L3 overlay.
+- **`pqc-tunnel` (`crates/pqc-tunnel`, lazy `dist/pqc_tunnel_bg.wasm`)**: `ML-KEM-1024 + ML-DSA-87 + HKDF-SHA-384 + HMAC-SHA-384 + AES-256-GCM`, 3-flight handshake, stream + 256-packet sliding datagram anti-replay (zeroizes after 64 auth failures), and in-band rekey. Powers `ShareFs` (`exportd`), `os-native attach`, Browser Remote Varlink, and the L3 overlay.
 - **L3 Overlay & `os-cni` (`/dev/net/tun` `0x5457_0301..=0x5457_0303`, `/usr/bin/tunctl`)**: Deterministic IPAM, stateful `OverlayFirewall`, WebRTC/relay (`OverlayRelay` DO, `ConnOrderQueue`), standard CNI plugin (`ADD`/`DEL`/`CHECK`/`VERSION`), wrapping datagrams in `[0x02]` `pqc-tunnel` envelopes (`1280..=1500` B inner IPv6 MTU, `2048` B outer cap).
 - **Live Audio SFrame E2EE (`/dev/snd`)**: Mandatory RFC 9605 SFrame `0x0005` (`AES_256_GCM_SHA512_128`) via `RTCRtpScriptTransform` (strips `audio/red`, fails closed if unsupported) with `ML-KEM-1024 + ML-DSA-87` key grants, `required_key_epoch`, `stream_instance_id`, and `sframe_revoke_ack`.
 - **Native TLS 1.3 (`rustls 0.23.48` + `aws-lc-rs 1.19.0`, TLS 1.2 compiled out)**:
@@ -75,7 +75,7 @@ os-csi --mode all --endpoint unix:///run/os-csi/csi.sock --cluster-endpoint http
 
 ## 8. Planned Cluster Roadmap
 
-- **Phase 9.2**: Multi-node placement scheduler, constraints, and rescheduling on node lease expiry.
-- **Phase 9.2-Q**: QUIC / WebTransport overlay & storage dataplane.
-- **Phase 9.3**: Cluster service discovery (DNS/VIP), rolling updates, and health-gated traffic shifting.
-- **Phase 9.4**: Multi-region `os-cowfs` async snapshot replication and failover.
+- **Multi-node scheduling**: Placement scheduler, constraints, and rescheduling on node lease expiry.
+- **QUIC / WebTransport dataplane**: High-throughput overlay & storage transport.
+- **Cluster service discovery**: DNS/VIP service discovery, rolling updates, and health-gated traffic shifting.
+- **Multi-region replication**: `os-cowfs` async snapshot replication and failover.

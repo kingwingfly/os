@@ -62,24 +62,10 @@ const APPROVING_STALE_SECS: u64 = 30;
 const MAX_DEK_APPROVE_BODY_BYTES: usize = 64 * 1024;
 const MAX_DEK_META_BODY_BYTES: usize = 8 * 1024;
 
-/// Idempotently create `volume_dek_requests` tables (matches `db::create(sql)` style).
+/// Idempotently create `volume_dek_requests` tables.
 pub(crate) fn schema(sql: &SqlStorage) -> worker::Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
-    }
-    #[derive(Deserialize)]
-    struct Col {
-        name: String,
-    }
-    let cols: Vec<Col> = sql
-        .exec("PRAGMA table_info(volume_dek_requests)", None)?
-        .to_array()
-        .unwrap_or_default();
-    if !cols.iter().any(|c| c.name == "attempt_seq") {
-        let _ = sql.exec(
-            "ALTER TABLE volume_dek_requests ADD COLUMN attempt_seq INTEGER NOT NULL DEFAULT 0",
-            None,
-        );
     }
     Ok(())
 }
@@ -88,17 +74,6 @@ pub(crate) fn schema(sql: &SqlStorage) -> worker::Result<()> {
 pub(crate) fn ensure_schema(db: &mut Db) {
     for &stmt in SCHEMA {
         db.run(stmt, vec![]);
-    }
-    #[derive(Deserialize)]
-    struct Col {
-        name: String,
-    }
-    let cols = db.rows::<Col>("PRAGMA table_info(volume_dek_requests)", vec![]);
-    if !cols.iter().any(|c| c.name == "attempt_seq") {
-        db.run(
-            "ALTER TABLE volume_dek_requests ADD COLUMN attempt_seq INTEGER NOT NULL DEFAULT 0",
-            vec![],
-        );
     }
 }
 

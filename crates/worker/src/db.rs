@@ -211,21 +211,6 @@ pub(crate) fn take_failed_transaction_for_test() -> Option<String> {
     FAILED.with(|f| f.borrow_mut().take())
 }
 
-/// Idempotently add `column` (`decl`) to `table` if it does not already exist.
-pub(crate) fn ensure_column(sql: &SqlStorage, table: &str, column: &str, decl: &str) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Col {
-        name: String,
-    }
-    let cols: Vec<Col> = sql
-        .exec(&format!("PRAGMA table_info({table})"), None)?
-        .to_array()?;
-    if !cols.iter().any(|c| c.name == column) {
-        sql.exec(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), None)?;
-    }
-    Ok(())
-}
-
 /// Create the tables, if they do not exist yet; refuse tables an older version made, which
 /// nothing migrates, as nothing is deployed.
 pub fn create(sql: &SqlStorage) -> Result<()> {
@@ -255,11 +240,6 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     for &statement in SCHEMA {
         sql.exec(statement, None)?;
     }
-    ensure_column(sql, "sessions", "unlock_share", "TEXT")?;
-    ensure_column(sql, "sessions", "oidc_provider_id", "TEXT")?;
-    ensure_column(sql, "sessions", "strict_volatile", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(sql, "sessions", "strict_volatile_ver", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(sql, "user_pqc_keys", "recovery_salt_b64", "TEXT")?;
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
     crate::system::schema(sql)?;
@@ -1036,36 +1016,6 @@ impl Db {
             "INSERT INTO fd_numbers(sid, next) VALUES(?, ?) ON CONFLICT(sid) DO UPDATE SET next = excluded.next",
             vec![text(sid), int(fd.saturating_add(1))],
         );
-        fd
-    }
-    /// A new descriptor of the process `proc` ("ns pid"), open for reading the executable `file`
-    /// execve(2) found (fds::open_exec): its read token, stored hashed, revalidates with the X
-    /// rule, so an x-only file runs; the page cannot name it.
-    #[allow(dead_code)]
-    pub fn add_exec_fd(
-        &mut self,
-        sid: &str,
-        file: &str,
-        path: &str,
-        proc: &str,
-        token_hash: &str,
-        now: u64,
-    ) -> u32 {
-        let fd = self.next_fd(sid);
-        self.run(
-            "INSERT INTO fds(sid, fd, file, path, flags, created, leased, token, proc, exec) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?, 1)",
-            vec![
-                text(sid),
-                int(fd),
-                text(file),
-                text(path),
-                int(abi::O_RDONLY),
-                int(now),
-                text(token_hash),
-                text(proc),
-            ],
-        );
-        self.set_expiry("fd", &fd_key(sid, fd), now + crate::fds::IDLE);
         fd
     }
     /// Keep the credentials `cred` the descriptor `fd` of `sid` was opened with.

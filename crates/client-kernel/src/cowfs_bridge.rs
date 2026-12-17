@@ -1629,18 +1629,6 @@ pub(crate) fn bind_dirty_flush_timer<H: HeadStore + 'static, P: PackStore + 'sta
     (config, DirtyFlushBinder { timer, fs_slot })
 }
 
-/// Attach a dirty-flush timer directly to an already-open [`CowFs`] (arms immediately if dirty;
-/// prefer [`bind_dirty_flush_timer`] prior to `CowFs::open` so future clean->dirty transitions arm
-/// automatically).
-#[allow(dead_code)]
-pub(crate) fn attach_dirty_flush_timer<H: HeadStore + 'static, P: PackStore + 'static>(
-    fs: &Rc<CowFs<H, P>>,
-) -> DirtyFlushGuard {
-    let timer = Rc::new(RefCell::new(DirtyFlushTimer::default()));
-    arm_dirty_timer(fs, &timer);
-    DirtyFlushGuard { timer }
-}
-
 // -----------------------------------------------------------------------------
 // Exported `wasm-bindgen` CowFs volume handle & helpers
 // -----------------------------------------------------------------------------

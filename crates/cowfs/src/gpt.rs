@@ -96,35 +96,9 @@ pub const GPT_TYPE_LINUX_GENERIC: GptGuid = GptGuid([
     0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
 ]);
 
-/// Precomputed IEEE 802.3 CRC-32 lookup table (reflected polynomial `0xEDB8_8320`).
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-/// Compute pure-Rust IEEE 802.3 CRC-32 (used by UEFI GPT headers and partition arrays).
+/// Compute IEEE 802.3 CRC-32 (used by UEFI GPT headers and partition arrays).
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 /// RFC 4122 / UEFI GPT GUID stored in canonical big-endian RFC 4122 byte order, with explicit

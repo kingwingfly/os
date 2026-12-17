@@ -7,7 +7,6 @@ use crate::accounts::{VfsAccountFs, random_salt, read_vfs_file_as_root};
 use crate::dev_backend::{
     NativeDevBackend, build_native_dev_backend_with_vblk_and_dm, try_new_uuid_v4,
 };
-use crate::errno::wasi_filetype_from_mode;
 use crate::export_host::{NativeExportBridge, NativeExportGrant};
 use crate::kernel_rpc::{
     GuestFdEntry, GuestFdKind, HostInspect, KAnchor, KernelCmd, LoadedImage, OpenFileReply,
@@ -26,8 +25,8 @@ use abi::contract::{
     mount_flags, unshare_flags,
 };
 use abi::overlay::{TUN_RDEV, tun_ioctl};
-use abi::socket::{MSG_DONTWAIT, PeerCred, SOCK_STREAM};
-use abi::{Call, Creds, Errno, Error, FdRef, ProcState, Target};
+use abi::socket::PeerCred;
+use abi::{Call, Creds, Errno, Error, FdRef, Target};
 use cowtree::{COWFS_FORMAT_VERSION, HeadStore, VolumeId, WriterMode};
 use os_core::permissions::Identity;
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
@@ -14475,17 +14474,6 @@ impl KernelActor {
             }
         }
     }
-}
-
-// Keep unused imports silent if feature flags differ.
-#[allow(dead_code)]
-fn _touch_imports() {
-    let _ = (
-        MSG_DONTWAIT,
-        SOCK_STREAM,
-        ProcState::Running,
-        wasi_filetype_from_mode(0),
-    );
 }
 
 async fn rebind_vblk_slot<B: vfs::devfs::DeviceBackend + 'static>(

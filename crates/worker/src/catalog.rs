@@ -176,58 +176,6 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
-    crate::db::ensure_column(
-        sql,
-        "cold_root_trust_state",
-        "anchor_trust_sha384",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "cold_root_trust_state",
-        "trust_epoch",
-        "INTEGER NOT NULL DEFAULT 1",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "cold_root_trust_state",
-        "rotations_json",
-        "TEXT NOT NULL DEFAULT '[]'",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "cold_root_trust_state",
-        "trusted_anchors_json",
-        "TEXT NOT NULL DEFAULT '[]'",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "catalog_official_staging",
-        "revision",
-        "INTEGER NOT NULL DEFAULT 1",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "catalog_official_staging",
-        "consumed_at_ms",
-        "INTEGER",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "catalog_official_staging",
-        "consumed_ddi_id",
-        "TEXT",
-    )?;
-    // Phase 3 R7 (`R6-H7`): Explicit signature version (default 0 for pre-R6 unsigned rows);
-    // only dual-signed `os.catalog.official.stage.v4` writes set `sig_version = 4`.
-    crate::db::ensure_column(
-        sql,
-        "catalog_official_staging",
-        "sig_version",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    // Phase 5 (`#136`): Optional monotonic release_seq bound into signed manifest_json.
-    crate::db::ensure_column(sql, "catalog_ddis", "release_seq", "INTEGER")?;
     Ok(())
 }
 
@@ -10246,7 +10194,7 @@ pub(super) mod tests {
         // Seed a legacy pre-existing cross-org row to verify metadata masking & grant denial.
         db.run(
             "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, labels_json, created_by, created_at, state, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
-             VALUES('sr:beta:default:shared-dt', 'org:beta', 'ns:beta:default', 'shared-dt', 'shared-dt', 'oci', NULL, NULL, ?, '{}', ?, ?, 'ready', 'legacy-gen', 'ddi:acme:devtools:2.1.0', ?, 1)",
+             VALUES('sr:beta:default:shared-dt', 'org:beta', 'ns:beta:default', 'shared-dt', 'shared-dt', 'oci', NULL, NULL, ?, '{}', ?, ?, 'ready', '0123456789abcdef0123456789abcdef', 'ddi:acme:devtools:2.1.0', ?, 1)",
             vec![
                 text(&format!("registry.internal/acme/devtools@sha256:{good_sha}")),
                 int(alice.uid),

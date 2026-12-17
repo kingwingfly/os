@@ -155,7 +155,6 @@ pub static DEFINITIONS: &[&dyn Definition] = &[
     &Def::<system::Umount>::NEW,
     &Def::<system::Findmnt>::NEW,
     &Def::<system::Bootctl>::NEW,
-    &Def::<system::OsStrap>::NEW,
     &Def::<system::Genfstab>::NEW,
     &Def::<system::Reboot>::NEW,
     &Def::<system::Poweroff>::NEW,

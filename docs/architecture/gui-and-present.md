@@ -1,6 +1,6 @@
 # GUI, Desktop Apps, Greeter, & Live Present
 
-## 1. Wayland-Style Compositor (`Boundary::Gui` v1)
+## 1. Wayland-Style Compositor (`Boundary::Gui`)
 
 GUI applications are unprivileged WASI processes that never access the browser DOM directly:
 
@@ -38,7 +38,7 @@ Supervised by `/usr/bin/compositor` and `/usr/bin/desktop-shell` with a Liquid G
 | **Mounts** | `/usr/bin/mounts` | 3-tab UI (**Mounts**, **Add / Connect**, **Sharing**): OPFS, Host Folder (with browser blocked-path guidance), opt-in **Local helper** toggle with copyable `os-local-helper` command, WebRTC Shared Folders, inline RO/RW remount, floating toasts. |
 | **Editor** | `/usr/bin/editor` | CodeMirror 6 syntax highlighting, draft recovery, conflict detection, read-only guards. |
 | **Preview** | `/usr/bin/preview` | Images, audio, video, Markdown, `*.slides.md`, range-pull PDFs, scroll persistence across close/reopen. |
-| **Settings** | `/usr/bin/settings` | 6 tabs (`web/gui/settings/`): **Accounts & Cloud** (Sign in / Create Account, Cloud Storage Claims & Sysroots), **Security** (Recovery Key, rotation + spot-check, `pqcSudo`), **Cloud IAM** ([cloud-iam.md](cloud-iam.md)), **Image Catalog** (v4 DDI browser/import/publish), **Local User & System** (`/boot`, `/etc/fstab`, `/etc/crypttab`), and **Appearance & Dock** (`~/.config/os/settings.json` `0600`). |
+| **Settings** | `/usr/bin/settings` | 6 tabs (`web/gui/settings/`): **Accounts & Cloud** (Sign in / Create Account, Cloud Storage Claims & Sysroots), **Security** (Recovery Key, rotation + spot-check, `pqcSudo`), **Cloud IAM** ([cloud-iam.md](cloud-iam.md)), **Image Catalog** (dual-signed DDI browser/import/publish), **Local User & System** (`/boot`, `/etc/fstab`, `/etc/crypttab`), and **Appearance & Dock** (`~/.config/os/settings.json` `0600`). |
 | **Present** | `/usr/bin/present-app` (+ `present` CLI) | Collaborative slide/PDF presentation app over pure WebSocket control channels and `cloudfs` deck staging. |
 | **System Monitor** | `/usr/bin/sysmon` | 5-tab live Varlink control-plane UI (**Overview**, **Services**, **Extensions & Updates**, **Storage & Homes**, **API / Varlink**) talking to all 8 `/run/systemd/io.systemd.*` sockets with `SO_PEERCRED` separation, single-instance `/run/user/<uid>/sysmon.sock`, and `.varlink` / OpenAPI 3.1.0 inspection. |
 

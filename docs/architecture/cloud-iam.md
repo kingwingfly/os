@@ -1,6 +1,6 @@
 # Multi-Sysroot Cloud, Publisher Keys, & GCP-Style Cloud IAM
 
-Cloud features are strictly opt-in via explicit **Cloud Sign-In** (`ML-DSA-87` challenge-response via `crates/pqc-auth`, `ServiceAuth v2`; zero raw-password login). Local OS accounts (`/etc/passwd`, `/etc/shadow` strict `$argon2id$v=19$`, `systemd-homed` `60001..=60513`) and local `root` (`uid 0`) are never mutated or trusted as remote admins.
+Cloud features are strictly opt-in via explicit **Cloud Sign-In** (`ML-DSA-87` challenge-response via `crates/pqc-auth`; zero raw-password login). Local OS accounts (`/etc/passwd`, `/etc/shadow` strict `$argon2id$v=19$`, `systemd-homed` `60001..=60513`) and local `root` (`uid 0`) are never mutated or trusted as remote admins.
 
 ## 1. Equal Cloud Accounts, Personal Workspaces, & Multi-Sysroot Isolation
 
@@ -29,11 +29,11 @@ org:<org_slug>  ──▶  ns:<org_slug>:<ns_slug>  ──▶  sr:<org_slug>:<ns
   - Org members explicitly apply via `/api/volumes/:vol/dek-requests`, approved/denied by existing keyholders; `GET /api/volumes/members-keys?volume=<vol>` returns strictly approved active keyholders.
   - Member/key revocations set `rekey_required = true` and advance `min_write_epoch = key_epoch + 1`; stale commits and approvals fail `412 rekey_required` until a keyholder rotates the DEK across approved recipients only.
 
-## 3. Dual Publisher Keypairs, Cold-Root Delegation, & v4 Catalog
+## 3. Dual Publisher Keypairs, Cold-Root Delegation, & DDI Catalog
 
-- **Publisher Keypairs (`crates/pqc-auth/src/publisher_key.rs`, `/api/cloud/orgs/:org/publisher-keys`)**: Dual `ML-DSA-87 + SLH-DSA-SHA2-256s` keys generated and signed strictly in lazy `dist/pqc_auth_bg.wasm`. Supports `wrapped` (per-owner ZK `PublisherKeyWrapV1`: `ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM`, signed under `os.pub-key-wrap-sig.v1`) and `offline_ci` (pubkey-only) custody.
+- **Publisher Keypairs (`crates/pqc-auth/src/publisher_key.rs`, `/api/cloud/orgs/:org/publisher-keys`)**: Dual `ML-DSA-87 + SLH-DSA-SHA2-256s` keys generated and signed strictly in lazy `dist/pqc_auth_bg.wasm`. Supports `wrapped` (per-owner ZK `ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM`, signed by publisher key) and `offline_ci` (pubkey-only) custody.
 - **Independent Publisher Trust Pins**: `/api/cloud/trust/publisher-pins` (`pinned_publisher_keys`) keeps trust pins isolated from untrusted catalog metadata.
-- **v4 Catalog & Delegations (`/api/cloud/catalog*`, `/api/cloud/trust/delegations*`)**: `official_public` DDIs (`public_unencrypted`) require an offline `ColdRootDelegationV4` rooted in `OS_IMAGE_TRUST_SHA384` + dual-signed `os.catalog.ddi.v4`. `private` and `org` DDIs require ZK `encrypted` backing and active org `publisher_keys`; third-party public scopes return `403`. Feeds enforce `OFFLINE_METADATA_TTL_SECS` (`60..=2_592_000` s, default `86_400` s).
+- **DDI Catalog & Delegations (`/api/cloud/catalog*`, `/api/cloud/trust/delegations*`)**: `official_public` DDIs (`public_unencrypted`) require an offline cold-root delegation rooted in `OS_IMAGE_TRUST_SHA384` + dual-signed catalog DDI manifest. `private` and `org` DDIs require ZK `encrypted` backing and active org `publisher_keys`; third-party public scopes return `403`. Feeds enforce `OFFLINE_METADATA_TTL_SECS` (`60..=2_592_000` s, default `86_400` s).
 
 ## 4. IAM Policy Engine & Remote Varlink RBAC
 
@@ -49,7 +49,7 @@ Implemented in `crates/cloud-iam/src/{iam,identity}.rs` and `crates/worker/src/v
 ## 5. Pure-PQC Identity, Vault Custody, Service Accounts, OIDC/SSO, & Audit
 
 - **Worker Vault Custody (`crates/pqc-auth`, `web/kernel/vault-{host,worker}.js`)**: Unwrapped 96-byte `UserSecretBundle` (`64B ML-KEM-1024 || 32B ML-DSA-87` seeds) stays strictly as a `Uint8Array` inside the kernel/vault Worker, zeroized on overwrite, lock, logout, poweroff, or revocation. Reload survival uses a session-bound split-share IDB wrap (`/api/cloud-auth/unlock-share`), with opt-in `sessions.strict_volatile` (`409` CAS via `strict_volatile_ver`).
-- **Lifecycle & Rotation**: Root bootstrap (`POST /api/cloud-auth/bootstrap-root`) is gated by `ADMIN_PASSWORD` (kept distinct from root vault passphrase). OIDC/admin-created accounts start `keyless` until enrollment. Recovery verifies `recovery_sig_b64` PoP. PAT CRUD (`/api/cloud-auth/pats`) requires an interactive browser cookie. Rotation archives outgoing backups in `user_pqc_prior_keys`, supports pre-staged `/api/cloud-auth/rotation-handoffs` bound under `os.pqc.rotate-payload-bound.v3\0`, and drains via `pending_volume_revocations`.
+- **Lifecycle & Rotation**: Root bootstrap (`POST /api/cloud-auth/bootstrap-root`) is gated by `ADMIN_PASSWORD` (kept distinct from root vault passphrase). OIDC/admin-created accounts start `keyless` until enrollment. Recovery verifies `recovery_sig_b64` PoP. PAT CRUD (`/api/cloud-auth/pats`) requires an interactive browser cookie. Rotation archives outgoing backups in `user_pqc_prior_keys`, supports pre-staged `/api/cloud-auth/rotation-handoffs` bound to the rotation payload, and drains via `pending_volume_revocations`.
 - **OS Login NSS**: Maps cloud principals to remote POSIX IDs (`OSLOGIN_UID_BASE = 100_000`, `GROUP_GID_BASE = 150_000`, `SA_UID_BASE = 200_000`, `NOBODY_UID = 65_534`) with `root_squash` and `read_only` enforcement.
 - **Service Accounts, Workload Identity, & OIDC/SSO**: Client-generated RFC 9964 `AKP` `ML-DSA-87` (+ `ML-KEM-1024`) keys (server never sees private keys; `disable_sa_key_creation` guardrail; `SA_TOKEN_AUDIENCE` required or `503`), single-use `jti` Workload Identity exchange (±60 s skew), HTTPS-only OIDC/SSO verifying `ML-DSA-87` by default (optional `allow_classical_rsa` for `PS384`/`RS384`/`RS256`, `MIN_RSA_MODULUS_BITS = 2048`; all classical ECC and `none`/HS* forbidden; `MAX_JWKS_BYTES = 128 KiB`), optional `sso_only`, and immutable `iam_audit_events`.
 

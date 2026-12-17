@@ -577,7 +577,7 @@ impl CloudMountDriver {
         active_pid: Rc<Cell<Option<u32>>>,
         page_sudo: Rc<Cell<bool>>,
     ) -> Self {
-        let root_gen = connector.claim_generation().unwrap_or(1).max(1);
+        let root_gen = connector.claim_generation().unwrap_or(0);
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
@@ -606,7 +606,7 @@ impl CloudMountDriver {
         sysroot_id: String,
         claim_generation: u64,
     ) -> Rc<Self> {
-        let root_gen = claim_generation.max(1);
+        let root_gen = claim_generation;
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
@@ -683,7 +683,7 @@ impl CloudMountDriver {
 
     pub(crate) fn clear_cached_state(&self) {
         self.opens.borrow_mut().clear();
-        let root_gen = self.connector.claim_generation().unwrap_or(1).max(1);
+        let root_gen = self.connector.claim_generation().unwrap_or(0);
         let mut paths = self.paths.borrow_mut();
         paths.clear();
         paths.insert(
@@ -1090,7 +1090,7 @@ impl Filesystem for CloudMountDriver {
             fs: self.fs_id.clone(),
             node: NodeId {
                 ino: 1,
-                generation: self.connector.claim_generation().unwrap_or(1).max(1),
+                generation: self.connector.claim_generation().unwrap_or(0),
             },
             proof: String::new(),
         }
@@ -1906,5 +1906,13 @@ mod tests {
         // Revoking cloud access on another PID after spawn MUST also deny it on spawned drivers.
         driver.set_cloud_access(42, false);
         assert!(child.is_pid_cloud_denied(42));
+
+        // Base unattached driver and zero-generation driver MUST NOT synthesize generation 1.
+        assert_eq!(driver.connector().claim_generation(), None);
+        assert_eq!(driver.root().node.generation, 0);
+        let zero_child = driver.spawn_sysroot_driver("sr:acme:prod:zero".into(), 0);
+        assert_eq!(zero_child.connector().claim_generation(), None);
+        assert_eq!(zero_child.root().node.generation, 0);
+        assert_eq!(child.root().node.generation, 3);
     }
 }

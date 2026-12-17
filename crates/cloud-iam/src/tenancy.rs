@@ -1,8 +1,7 @@
 //! Cloud Tenancy control-plane REST DTOs, canonical resource/DO naming, label validation,
 //! and OrgRole policy helpers (`#116` Track B).
 use abi::sysroot::{
-    DEFAULT_NS_SLUG, DEFAULT_ORG_SLUG, DEFAULT_SYSROOT_ID, OrgRecord, OrgRole, SysrootBacking,
-    SysrootRecord,
+    DEFAULT_NS_SLUG, DEFAULT_ORG_SLUG, OrgRecord, OrgRole, SysrootBacking, SysrootRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -134,13 +133,8 @@ pub fn cowfs_volume_id_for(org_slug: &str, ns_slug: &str, sr_slug: &str) -> Stri
 }
 
 /// Canonical `OsAuthority` Durable Object shard name for a `cloudfs`-backed cloud sysroot.
-/// The seeded default sysroot maps to the legacy `"filesystem"` DO for 100% backward compatibility.
 pub fn cloudfs_do_name(sysroot_id: &str) -> String {
-    if sysroot_id == DEFAULT_SYSROOT_ID {
-        "filesystem".to_owned()
-    } else {
-        format!("sysroot:{sysroot_id}")
-    }
+    format!("sysroot:{sysroot_id}")
 }
 
 /// Baseline policy helpers for Phase B1 `OrgRole` values.
@@ -278,6 +272,7 @@ pub struct BreakGlassReq {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abi::sysroot::DEFAULT_SYSROOT_ID;
 
     #[test]
     fn label_validation_is_strict() {
@@ -307,7 +302,11 @@ mod tests {
         assert!(abi::auth_v2::valid_id(&cowfs_volume_id_for(
             &max, &max, &max
         )));
-        assert_eq!(cloudfs_do_name(DEFAULT_SYSROOT_ID), "filesystem");
+        assert_eq!(
+            cloudfs_do_name(DEFAULT_SYSROOT_ID),
+            format!("sysroot:{DEFAULT_SYSROOT_ID}")
+        );
+        assert_ne!(cloudfs_do_name(DEFAULT_SYSROOT_ID), "filesystem");
         assert_eq!(
             cloudfs_do_name("sr:acme:prod:shared"),
             "sysroot:sr:acme:prod:shared"

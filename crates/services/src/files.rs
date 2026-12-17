@@ -40,6 +40,8 @@ pub struct FilesEntryView {
     pub denied: bool,
     #[serde(default)]
     pub refusal: Option<String>,
+    #[serde(default)]
+    pub size: u64,
     pub size_label: String,
     pub title: String,
 }
@@ -253,6 +255,7 @@ pub fn entry_view(entry: &Entry) -> FilesEntryView {
         link: entry.link.clone(),
         denied,
         refusal,
+        size: entry.size,
         size_label,
         title,
     }
@@ -575,7 +578,13 @@ mod tests {
             Some("Permission denied: secret.txt is -rw------- root:root")
         );
         assert!(v.title.ends_with(" · permission denied"));
+        assert_eq!(v.size, 1500);
         assert_eq!(v.size_label, "1.5 KB");
+
+        let mut tiny = sample_entry("tiny.txt", false, 0o644, false);
+        tiny.size = 42;
+        let v_tiny = entry_view(&tiny);
+        assert_eq!(v_tiny.size, 42);
 
         // Execute-only .wasm file (`denied == true`, `runnable == true`) remains clickable!
         let exec_wasm = sample_entry("execute-only.wasm", false, 0o111, true);

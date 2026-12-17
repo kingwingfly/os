@@ -50,20 +50,8 @@ pub fn schema(sql: &SqlStorage) -> worker::Result<()> {
     for &statement in SCHEMA {
         sql.exec(statement, None)?;
     }
-    crate::db::ensure_column(
-        sql,
-        "vfs_sessions",
-        "claim_generation",
-        "INTEGER NOT NULL DEFAULT 1",
-    )?;
-    crate::db::ensure_column(
-        sql,
-        "vfs_opens",
-        "claim_generation",
-        "INTEGER NOT NULL DEFAULT 1",
-    )?;
-    // The filesystem's identity exists before any call reports it: v1 stat's `dev` and the
-    // v2 handles' `fs` must agree from the first request.
+    // The filesystem's identity exists before any call reports it so stat `dev` and handles' `fs`
+    // agree from the first request.
     sql.exec(
         &format!(
             "INSERT OR IGNORE INTO meta(k, v) VALUES('{FS_ID_KEY}', lower(hex(randomblob(32))))"
@@ -368,7 +356,7 @@ pub(crate) fn opened_in_namespace(
             return Err(Errno::EACCES);
         }
     }
-    let claim_generation = crate::store::active_claim_generation(db);
+    let claim_generation = crate::store::active_claim_generation(db).ok_or(Errno::ESTALE)?;
     let session = authenticate_fs_session(db, ns, fs_auth, claim_generation)?;
     if open.node.generation != claim_generation {
         return Err(Errno::ESTALE);
@@ -407,7 +395,7 @@ pub(crate) fn verify_handle(
             return Err(Errno::EACCES);
         }
     }
-    let claim_generation = crate::store::active_claim_generation(db);
+    let claim_generation = crate::store::active_claim_generation(db).ok_or(Errno::ESTALE)?;
     let session = authenticate_fs_session(db, ns, fs_auth, claim_generation)?;
     let (fs, key) = stored_identity(db).ok_or(Errno::EACCES)?;
     verify_handle_proof_for_session(&key, &fs, claim_generation, &session.id, handle)?;
@@ -429,7 +417,7 @@ pub(super) fn caller(
     instance_id: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
 ) -> Result<Caller> {
-    let claim_generation = crate::store::active_claim_generation(db);
+    let claim_generation = crate::store::active_claim_generation(db).ok_or(Errno::ESTALE)?;
     let row = db
         .rows::<SessionRow>(
             "SELECT id, secret, ns, expires, claim_generation FROM vfs_sessions WHERE id = ?",
@@ -843,7 +831,7 @@ fn dispatch_with_claim_gen(
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    let claim_generation = crate::store::active_claim_generation(db);
+    let claim_generation = crate::store::active_claim_generation(db).ok_or(Errno::ESTALE)?;
     if matches!(request.call, Call::Connect) {
         if request.session.is_some() {
             return Err(Errno::EINVAL);
@@ -1713,7 +1701,9 @@ impl Db {
     fn cloud_granted(&self, open: u64, ns: &str) -> bool {
         if self.meta("sysroot_id").is_some() {
             if self.has_revoked_tokens_table() {
-                let active_gen = crate::store::active_claim_generation(self);
+                let Some(active_gen) = crate::store::active_claim_generation(self) else {
+                    return false;
+                };
                 return !self
                     .rows::<Value>(
                         "SELECT 1 FROM vfs_open_grants g \

@@ -36,7 +36,7 @@ use abi::ext_ctl::{
     ExtUnmergeResp, ExtensionClass, ExtensionRelease, ExtensionScope, MAX_OS_RELEASE_BYTES,
     OsRelease, parse_vpick_filename,
 };
-use abi::fs::{FileType, FsId, OpenOptions, SetAttr};
+use abi::fs::{FileType, FsId, OpenOptions};
 use abi::{Errno, Error, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use cowfs::CowFsConfig;
 use cowtree::ArenaConfig;
@@ -4605,23 +4605,6 @@ pub async fn lookup_base_dir_layer(
 ) -> vfs::Result<Option<OverlayLayer>> {
     let root = fs.root();
     lookup_base_dir_layer_at(fs, &root, sub_dir).await
-}
-
-/// Set mode/owner metadata helper kept minimal for Stage 1 `/.extra/` setup.
-#[allow(dead_code)]
-pub(crate) async fn seal_dir_mode(mem: &MemFs, handle: &Handle, mode: u16) {
-    let _ = mem
-        .setattr(
-            &Cred::root(),
-            handle,
-            &SetAttr {
-                mode: Some(mode),
-                uid: Some(0),
-                gid: Some(0),
-                ..SetAttr::default()
-            },
-        )
-        .await;
 }
 
 pub(crate) fn is_ext_ioctl(request: u32) -> bool {

@@ -429,33 +429,6 @@ impl Manual for Cryptsetup {
     const SEE: &'static [&'static str] = &["mount", "findmnt", "bootctl"];
 }
 
-/// initialize a mounted local volume or Cloud sysroot as a bootable OS root
-///
-/// Mirrors Arch Linux's `pacstrap` workflow for an immutable `/usr` DDI OS: writes the base
-/// Linux FHS hierarchy, usr-merge symlinks (`/bin -> usr/bin`), `/etc/{passwd,group,shadow,
-/// sudoers,os-release,hostname,fstab,crypttab}`, and optionally installs a BLS entry into `/boot`.
-#[derive(Parser, Debug)]
-#[command(
-    name = "os-strap",
-    override_usage = "os-strap TARGET_DIR [--root SPEC] [--subvol NAME] [--usr SPEC|none] [--boot-entry ID] [--set-default]"
-)]
-pub struct OsStrap {
-    #[arg(
-        value_name = "ARGS",
-        trailing_var_arg = true,
-        allow_hyphen_values = true
-    )]
-    pub args: Vec<String>,
-}
-impl Manual for OsStrap {
-    const SECTION: Section = Section::Files;
-    const NEEDS: &'static str = "Write access to TARGET_DIR (and root for writing /boot entries).";
-    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
-        ("sudo os-strap /mnt/alt --root cowfs:UUID=vol-1 --subvol @alt --boot-entry os-alt.conf", "bootstrap an alternate subvolume and add a BLS entry"),
-    ];
-    const SEE: &'static [&'static str] = &["genfstab", "bootctl", "mount", "sysrootctl"];
-}
-
 /// generate /etc/fstab entries from active mounts under a target directory
 #[derive(Parser, Debug)]
 #[command(name = "genfstab", override_usage = "genfstab [-U] TARGET_DIR")]
@@ -473,7 +446,7 @@ impl Manual for Genfstab {
     const EXAMPLES: &'static [(&'static str, &'static str)] = &[
         ("genfstab -U /mnt/alt >> /mnt/alt/etc/fstab", "generate fstab entries for /mnt/alt"),
     ];
-    const SEE: &'static [&'static str] = &["os-strap", "findmnt", "mount"];
+    const SEE: &'static [&'static str] = &["sysrootctl", "findmnt", "mount"];
 }
 
 /// cleanly shut down services, unmount filesystems, and reboot the system

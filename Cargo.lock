@@ -4396,6 +4396,7 @@ name = "os-cowfs"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "crc32fast",
  "flate2",
  "libc",
  "os-abi",
@@ -4805,6 +4806,7 @@ name = "os-utilities"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "os-abi",
@@ -4824,6 +4826,7 @@ dependencies = [
  "pqc-tunnel",
  "serde",
  "serde_json",
+ "tar",
  "zeroize",
 ]
 

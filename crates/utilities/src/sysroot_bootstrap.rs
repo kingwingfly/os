@@ -1,13 +1,11 @@
-//! `os-strap` & `genfstab` — Linux-style explicit sysroot bootstrapper and fstab generator (`#128`).
+//! Root-only DDI sysroot layout initializer used internally by `sysrootctl bootstrap` and
+//! `sysrootctl init-root`.
 //!
-//! Mirrors Arch Linux's `pacstrap` + `genfstab` workflow for an immutable `/usr` DDI OS:
-//! - A freshly formatted local `os-cowfs` volume/subvolume or Cloud sysroot is a plain data disk
-//!   until explicitly bootstrapped with an OS layout (`/etc/*`, `/bin -> usr/bin`, `/etc/fstab`
-//!   declaring `/boot` ESP + immutable `/usr` DDI) or a native `/usr/bin/init`.
-//! - `os-strap <target-dir> ...` initializes `<target-dir>` cleanly and non-destructively (unless
-//!   `--force`), and can optionally write a BLS Type #1 entry into `/boot/loader/entries/`.
-//! - `genfstab [-U] <target-dir>` inspects `/proc/self/mountinfo` for mounts rooted at
-//!   `<target-dir>` and emits standard 6-column `fstab(5)` lines.
+//! Initializes a mounted writable volume/subvolume or Cloud sysroot with the standard FHS
+//! hierarchy, usr-merge symlinks (`/bin -> usr/bin`), root-only `/etc/{passwd,group,shadow,sudoers}`
+//! (zero pre-seeded UID 1000 accounts and zero `NOPASSWD` sudoers — human accounts live in
+//! `systemd-homed` `60001..=60513`), `/etc/fstab` declaring `/boot` ESP + immutable `/usr` DDI,
+//! and an optional BLS Type #1 entry under `/boot/loader/entries/`.
 
 use abi::boot::{
     BOOT_DEFAULT_INITRD_PATH, BOOT_DEFAULT_KERNEL_PATH, BlsEntry, BlsEntrySource, ESP_VOLUME_ID,
@@ -18,51 +16,42 @@ use abi::boot::{
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::{fs, io};
+#[cfg(any(not(target_os = "wasi"), test))]
+use std::fs;
+use std::io;
 
-const OS_STRAP_USAGE: &str = "\
-Usage:
-  os-strap <TARGET_DIR> [OPTIONS]
+const ROOT_ONLY_PASSWD: &str = "\
+root:x:0:0:root:/root:/bin/sh
+exportd:x:998:998:Export service:/nonexistent:/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin
+";
 
-Initialize a mounted local volume/subvolume or Cloud sysroot as a bootable OS root.
+const ROOT_ONLY_GROUP: &str = "\
+root:x:0:
+wheel:x:10:
+exportd:x:998:
+nogroup:x:65534:
+";
 
-Options:
-  --root <SPEC>          Root spec for /etc/fstab and optional BLS entry
-                         (e.g. cowfs:UUID=..., cloudfs:sr:org:ns:slug, cowfs:sr:org:ns:slug)
-  --fstype <TYPE>        Root filesystem type in /etc/fstab (auto-detected from --root; default cowfs)
-  --subvol <NAME>        Subvolume name for cowfs root (default: @)
-  --usr <SPEC|none>      Immutable /usr DDI selector (default: current; 'none' omits /usr fstab entry)
-  --hostname <NAME>      Hostname written to /etc/hostname (default: os)
-  --user <NAME>          Initial local user in /etc/passwd & wheel (default: user)
-  --boot-entry <ID>      Also create /boot/loader/entries/<ID> (e.g. os-alt.conf)
-  --title <TITLE>        BLS title for --boot-entry
-  --set-default          Set --boot-entry as default in /boot/loader/loader.conf
-  --esp-path <PATH>      ESP mountpoint for --boot-entry (default: /boot)
-  --ro                   Mark root as read-only in /etc/fstab & BLS options
-  --force                Overwrite existing /etc/fstab and /etc/os-release
-  --verify-bootable      Verify installed /etc/fstab /usr DDI or native /usr/bin/init before succeeding
-  -h, --help             Show this help";
+const ROOT_ONLY_SHADOW: &str = "\
+root::0:0:99999:7:::
+exportd:*:0:0:99999:7:::
+nobody:*:0:0:99999:7:::
+";
 
-const GENFSTAB_USAGE: &str = "\
-Usage:
-  genfstab [-U] [-f <MOUNTINFO>] <TARGET_DIR>
-
-Generate Linux /etc/fstab entries from active mounts rooted under <TARGET_DIR>.
-
-Options:
-  -U                     Prefer UUID=<id> specs for cowfs volumes when available
-  -f <MOUNTINFO>         Alternate mountinfo source (default: /proc/self/mountinfo)
-  -h, --help             Show this help";
+const ROOT_ONLY_SUDOERS: &str = "\
+root ALL=(ALL:ALL) ALL
+%wheel ALL=(ALL:ALL) ALL
+";
 
 #[derive(Clone, Debug)]
-pub struct StrapOptions {
+pub(super) struct BootstrapOptions {
     pub target_dir: PathBuf,
     pub root_spec: Option<String>,
     pub fstype: Option<String>,
     pub subvol: String,
     pub usr_spec: Option<String>,
     pub hostname: String,
-    pub user: String,
     pub boot_entry: Option<String>,
     pub title: Option<String>,
     pub set_default: bool,
@@ -72,7 +61,7 @@ pub struct StrapOptions {
     pub verify_bootable: bool,
 }
 
-impl Default for StrapOptions {
+impl Default for BootstrapOptions {
     fn default() -> Self {
         Self {
             target_dir: PathBuf::new(),
@@ -81,7 +70,6 @@ impl Default for StrapOptions {
             subvol: "@".into(),
             usr_spec: Some(OS_USR_IMAGE_CURRENT.into()),
             hostname: "os".into(),
-            user: "user".into(),
             boot_entry: None,
             title: None,
             set_default: false,
@@ -115,23 +103,8 @@ pub(super) fn validate_usr_spec(usr: &str) -> Result<(), String> {
     }
 }
 
-impl StrapOptions {
+impl BootstrapOptions {
     fn validate(&self) -> Result<Option<String>, String> {
-        let user = self.user.as_str();
-        if user.is_empty()
-            || user.len() > 32
-            || !user.as_bytes()[0].is_ascii_lowercase()
-            || !user
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-            || matches!(
-                user,
-                "root" | "nobody" | "exportd" | "wheel" | "users" | "nogroup" | "guest"
-            )
-            || user.starts_with("guest-")
-        {
-            return Err("invalid or reserved local username".into());
-        }
         if self.hostname.len() > 253
             || !self.hostname.split('.').all(|label| {
                 !label.is_empty()
@@ -221,7 +194,7 @@ mod anchored {
     use std::ffi::{CString, c_char, c_int};
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::{PermissionsExt, fchown};
+    use std::os::unix::fs::PermissionsExt;
 
     #[cfg(any(
         target_vendor = "apple",
@@ -237,8 +210,6 @@ mod anchored {
     type NativeMode = u32;
 
     unsafe extern "C" {
-        #[cfg(test)]
-        fn geteuid() -> u32;
         fn openat(fd: c_int, name: *const c_char, flags: c_int, ...) -> c_int;
         fn mkdirat(fd: c_int, name: *const c_char, mode: NativeMode) -> c_int;
         fn symlinkat(target: *const c_char, fd: c_int, name: *const c_char) -> c_int;
@@ -331,24 +302,6 @@ mod anchored {
         pub(super) fn chmod(&self, mode: u16) -> io::Result<()> {
             self.0
                 .set_permissions(fs::Permissions::from_mode(u32::from(mode)))
-        }
-        pub(super) fn chown_home(&self) -> io::Result<()> {
-            let result = fchown(&self.0, Some(1000), Some(1000));
-            // Native unit tests construct guest trees without CAP_CHOWN (or inside a single-UID
-            // user namespace where uid 1000 is unmapped and Linux returns EINVAL).
-            #[cfg(test)]
-            if result.as_ref().is_err_and(|e| {
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
-                )
-            })
-                // SAFETY: geteuid takes no arguments and cannot fail.
-                && unsafe { geteuid() } != 0
-            {
-                return Ok(());
-            }
-            result
         }
         pub(super) fn symlink(&self, child: &str, target: &str) -> io::Result<()> {
             let (child, target) = (name(child.as_ref())?, name(target.as_ref())?);
@@ -471,19 +424,6 @@ mod anchored {
         pub(super) fn chmod(&self, mode: u16) -> io::Result<()> {
             os_posix::fchmod(self.0, mode.into())
         }
-        pub(super) fn chown_home(&self) -> io::Result<()> {
-            // Chown has no dirfd operand. Pin cwd for this call and restore it even on error.
-            let saved = Self::anchor(false)?;
-            call(Call::Fchdir { fd: self.0.into() })?;
-            let owned = call(Call::Chown {
-                path: "/proc/self/cwd/.".into(),
-                uid: Some(1000),
-                gid: Some(1000),
-                nofollow: true,
-            });
-            call(Call::Fchdir { fd: saved.0.into() })?;
-            owned.map(|_| ())
-        }
         pub(super) fn symlink(&self, name: &str, target: &str) -> io::Result<()> {
             let (name, target) = (Path::new(name), Path::new(target));
             match os_posix::symlinkat(target, Some(self.0), name) {
@@ -590,7 +530,7 @@ fn write_if_needed(
     // Publish a fresh inode so a forced overwrite cannot modify an external hard link.
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let (tmp, file) = loop {
-        let tmp = format!(".os-strap-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let tmp = format!(".sysroot-bootstrap-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         match dir.open(tmp.as_ref(), Open::Create(mode)) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -632,14 +572,10 @@ struct RootFstabSpec {
 }
 
 fn format_sr_fstab_spec(org_slug: &str, namespace_slug: &str, slug: &str) -> String {
-    if org_slug == "default" && namespace_slug == "default" && slug == "default" {
-        "default".to_string()
-    } else {
-        format!("sr:{org_slug}:{namespace_slug}:{slug}")
-    }
+    format!("sr:{org_slug}:{namespace_slug}:{slug}")
 }
 
-fn infer_fstype_and_fstab_spec(opts: &StrapOptions) -> RootFstabSpec {
+fn infer_fstype_and_fstab_spec(opts: &BootstrapOptions) -> RootFstabSpec {
     let raw = opts.root_spec.as_deref().unwrap_or("cowfs:UUID=auto");
     let parsed = parse_root_target_from_cmdline(&format!("root={raw}")).ok();
     match &parsed {
@@ -716,19 +652,19 @@ fn infer_fstype_and_fstab_spec(opts: &StrapOptions) -> RootFstabSpec {
     }
 }
 
-/// Core reusable `os-strap` routine (also called by `sysrootctl bootstrap`).
-pub fn bootstrap_sysroot(opts: &StrapOptions) -> Result<Vec<String>, String> {
+/// Core root-only sysroot bootstrap routine.
+pub(super) fn bootstrap_sysroot(opts: &BootstrapOptions) -> Result<Vec<String>, String> {
     bootstrap_layout(opts, opts.validate()?, opts.verify_bootable)
         .map_err(|e| format!("bootstrap {}: {e}", opts.target_dir.display()))
 }
 
-pub(super) fn bootstrap_bootable_sysroot(opts: &StrapOptions) -> Result<Vec<String>, String> {
+pub(super) fn bootstrap_bootable_sysroot(opts: &BootstrapOptions) -> Result<Vec<String>, String> {
     bootstrap_layout(opts, opts.validate()?, true)
         .map_err(|e| format!("bootstrap {}: {e}", opts.target_dir.display()))
 }
 
 fn bootstrap_layout(
-    opts: &StrapOptions,
+    opts: &BootstrapOptions,
     boot_entry: Option<String>,
     verify_bootable: bool,
 ) -> io::Result<Vec<String>> {
@@ -779,35 +715,19 @@ fn bootstrap_layout(
         root.symlink(name, target)?;
     }
 
-    // 3. Base `/etc` files (accounts, sudoers, os-release, hostname, fuse.conf, crypttab).
+    // 3. Base root-only `/etc` files (no pre-seeded UID 1000 user or NOPASSWD sudoers).
     let etc = root.open("etc".as_ref(), Open::Directory)?;
-    let user = &opts.user;
-    let user_home = format!("/home/{user}");
-    let home = root.open("home".as_ref(), Open::Directory)?;
-    ensure_dir(&home, user, 0o750)?.chown_home()?;
-
-    let passwd_text = format!(
-        "root:x:0:0:root:/root:/bin/sh\n{user}:x:1000:1000:{user}:{user_home}:/bin/sh\nexportd:x:998:998:Export service:/nonexistent:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n"
-    );
-    let group_text = format!(
-        "root:x:0:\nwheel:x:10:root,{user}\nusers:x:100:{user}\n{user}:x:1000:\nexportd:x:998:\nnogroup:x:65534:\n"
-    );
-    let shadow_text = format!(
-        "root:!:19000:0:99999:7:::\n{user}:!:19000:0:99999:7:::\nexportd:*:19000:0:99999:7:::\nnobody:!:19000:0:99999:7:::\n"
-    );
-    let sudoers_text = "root ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n";
-    let os_release_text =
-        "NAME=\"OS\"\nID=os\nVERSION=\"2.0\"\nPRETTY_NAME=\"OS 2.0 (Bootstrapped Sysroot)\"\n";
+    let os_release_text = "NAME=\"OS\"\nID=os\nPRETTY_NAME=\"OS (Bootstrapped Sysroot)\"\n";
     let hostname_text = format!("{}\n", opts.hostname);
     let fuse_conf_text =
         "# Allow non-root shared FUSE mounts when explicitly configured.\n# user_allow_other\n";
 
     write_if_needed(&etc, "os-release", os_release_text, 0o644, opts.force)?;
     write_if_needed(&etc, "hostname", &hostname_text, 0o644, opts.force)?;
-    write_if_needed(&etc, "passwd", &passwd_text, 0o644, false)?;
-    write_if_needed(&etc, "group", &group_text, 0o644, false)?;
-    write_if_needed(&etc, "shadow", &shadow_text, 0o600, false)?;
-    write_if_needed(&etc, "sudoers", sudoers_text, 0o440, false)?;
+    write_if_needed(&etc, "passwd", ROOT_ONLY_PASSWD, 0o644, false)?;
+    write_if_needed(&etc, "group", ROOT_ONLY_GROUP, 0o644, false)?;
+    write_if_needed(&etc, "shadow", ROOT_ONLY_SHADOW, 0o600, false)?;
+    write_if_needed(&etc, "sudoers", ROOT_ONLY_SUDOERS, 0o440, false)?;
     write_if_needed(&etc, "fuse.conf", fuse_conf_text, 0o644, false)?;
     write_if_needed(&etc, "crypttab", &default_crypttab(), 0o600, false)?;
 
@@ -923,7 +843,7 @@ fn bootstrap_layout(
                 .title
                 .clone()
                 .unwrap_or_else(|| format!("OS ({})", id.trim_end_matches(".conf"))),
-            version: Some("2.0.0-os".into()),
+            version: None,
             machine_id: None,
             sort_key: Some(
                 if matches!(
@@ -983,85 +903,50 @@ fn bootstrap_layout(
     Ok(summary)
 }
 
-pub fn run_os_strap(args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{OS_STRAP_USAGE}");
-        return 0;
-    }
-    let mut opts = StrapOptions::default();
+/// Parse `sysrootctl init-root <TARGET_DIR> [OPTIONS]` and initialize the mounted directory.
+pub(super) fn run_init_root(args: &[String]) -> Result<Vec<String>, String> {
+    let mut opts = BootstrapOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--root" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --root requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--root requires a value")?;
                 opts.root_spec = Some(v.clone());
             }
             "--fstype" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --fstype requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--fstype requires a value")?;
                 opts.fstype = Some(v.clone());
             }
             "--subvol" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --subvol requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--subvol requires a value")?;
                 opts.subvol = v.clone();
             }
             "--usr" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --usr requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--usr requires a value")?;
                 opts.usr_spec = if v == "none" { None } else { Some(v.clone()) };
             }
             "--hostname" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --hostname requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--hostname requires a value")?;
                 opts.hostname = v.clone();
-            }
-            "--user" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --user requires a value");
-                    return 2;
-                };
-                opts.user = v.clone();
             }
             "--boot-entry" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --boot-entry requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--boot-entry requires a value")?;
                 opts.boot_entry = Some(v.clone());
             }
             "--title" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --title requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--title requires a value")?;
                 opts.title = Some(v.clone());
             }
             "--esp-path" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("os-strap: --esp-path requires a value");
-                    return 2;
-                };
+                let v = args.get(i).ok_or("--esp-path requires a value")?;
                 opts.esp_path = PathBuf::from(v);
             }
             "--set-default" => opts.set_default = true,
@@ -1069,398 +954,22 @@ pub fn run_os_strap(args: &[String]) -> i32 {
             "--force" => opts.force = true,
             "--verify-bootable" => opts.verify_bootable = true,
             other if other.starts_with('-') => {
-                eprintln!("os-strap: unknown option '{other}'");
-                return 2;
+                return Err(format!("init-root: unknown option '{other}'"));
             }
             pos => {
                 if opts.target_dir.as_os_str().is_empty() {
                     opts.target_dir = PathBuf::from(pos);
                 } else {
-                    eprintln!("os-strap: unexpected positional argument '{pos}'");
-                    return 2;
+                    return Err(format!("init-root: unexpected positional argument '{pos}'"));
                 }
             }
         }
         i += 1;
     }
     if opts.target_dir.as_os_str().is_empty() {
-        eprintln!("os-strap: missing <TARGET_DIR>\n{OS_STRAP_USAGE}");
-        return 2;
+        return Err("usage: sysrootctl init-root <TARGET_DIR> [--root <SPEC>] [--hostname <NAME>] [--usr <SPEC|none>] [--verify-bootable]".into());
     }
-    match bootstrap_sysroot(&opts) {
-        Ok(lines) => {
-            for line in lines {
-                println!("{line}");
-            }
-            0
-        }
-        Err(err) => {
-            eprintln!("os-strap: {err}");
-            1
-        }
-    }
-}
-
-fn normalize_abs_path(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{trimmed}")
-    }
-}
-
-fn strip_mount_root_prefix<'a>(path: &'a str, base: &str) -> Option<&'a str> {
-    if base == "/" {
-        return Some(path.trim_start_matches('/'));
-    }
-    if path == base {
-        return Some("");
-    }
-    path.strip_prefix(base)
-        .and_then(|rest| rest.strip_prefix('/'))
-}
-
-fn join_abs_path(base: &str, suffix: &str) -> String {
-    let suffix = suffix.trim_start_matches('/');
-    if suffix.is_empty() {
-        normalize_abs_path(base)
-    } else if base == "/" {
-        format!("/{suffix}")
-    } else {
-        format!("{}/{suffix}", base.trim_end_matches('/'))
-    }
-}
-
-fn option_key(opt: &str) -> &str {
-    opt.split_once('=').map(|(k, _)| k).unwrap_or(opt)
-}
-
-fn merge_mount_and_super_opts(mount_opts: &str, super_opts: &str) -> Vec<String> {
-    let mount_toks: Vec<&str> = mount_opts
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let super_toks: Vec<&str> = super_opts
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let is_ro = mount_toks.contains(&"ro") || super_toks.contains(&"ro");
-    let is_rw = !is_ro && (mount_toks.contains(&"rw") || super_toks.contains(&"rw"));
-
-    let mut merged = Vec::new();
-    if is_ro {
-        merged.push("ro".to_string());
-    } else if is_rw {
-        merged.push("rw".to_string());
-    }
-
-    for tok in mount_toks.into_iter().chain(super_toks) {
-        if tok == "ro" || tok == "rw" {
-            continue;
-        }
-        let key = option_key(tok);
-        let duplicate = if tok.contains('=') {
-            merged.iter().any(|existing| option_key(existing) == key)
-        } else {
-            merged.iter().any(|existing| existing == tok)
-        };
-        if !duplicate {
-            merged.push(tok.to_string());
-        }
-    }
-    merged
-}
-
-struct ParsedMountinfo {
-    dev: String,
-    mount_root: String,
-    target: String,
-    mount_opts: String,
-    fstype: String,
-    source: String,
-    super_opts: String,
-    rel_target: Option<String>,
-}
-
-fn is_pseudo_fstype(fstype: &str) -> bool {
-    matches!(
-        fstype,
-        "proc"
-            | "sysfs"
-            | "devtmpfs"
-            | "devpts"
-            | "cgroup2"
-            | "securityfs"
-            | "debugfs"
-            | "mqueue"
-    )
-}
-
-/// Generate Linux `fstab(5)` text from a `mountinfo` snapshot rooted at `target_root`.
-pub fn generate_fstab_from_mountinfo(
-    mountinfo: &str,
-    target_root: &str,
-    prefer_uuid: bool,
-) -> String {
-    let norm_root = normalize_abs_path(target_root);
-    let mut all_mounts = Vec::new();
-    for line in mountinfo.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        let Some(sep) = cols.iter().position(|c| *c == "-") else {
-            continue;
-        };
-        if cols.len() < sep + 4 || sep < 6 {
-            continue;
-        }
-        let dev = cols[2].to_string();
-        let mount_root = normalize_abs_path(&abi::mount_ctl::unescape_mountinfo(cols[3]));
-        let target = normalize_abs_path(&abi::mount_ctl::unescape_mountinfo(cols[4]));
-        let mount_opts = cols[5].to_string();
-        let fstype = cols[sep + 1].to_string();
-        let source = abi::mount_ctl::unescape_mountinfo(cols[sep + 2]);
-        let super_opts = cols[sep + 3].to_string();
-
-        let rel_target = if norm_root == "/" {
-            Some(target.clone())
-        } else if target == norm_root {
-            Some("/".to_string())
-        } else {
-            target
-                .strip_prefix(&format!("{norm_root}/"))
-                .map(|rest| format!("/{rest}"))
-        };
-
-        all_mounts.push(ParsedMountinfo {
-            dev,
-            mount_root,
-            target,
-            mount_opts,
-            fstype,
-            source,
-            super_opts,
-            rel_target,
-        });
-    }
-
-    let mut entries = Vec::new();
-    let mut notes = Vec::new();
-
-    for (idx, m) in all_mounts.iter().enumerate() {
-        let Some(ref rel_target) = m.rel_target else {
-            continue;
-        };
-        if is_pseudo_fstype(&m.fstype) {
-            continue;
-        }
-
-        let super_subvol = m
-            .super_opts
-            .split(',')
-            .find_map(|tok| tok.trim().strip_prefix("subvol="))
-            .map(|sv| sv.trim_start_matches('/'))
-            .filter(|sv| !sv.is_empty());
-
-        let is_cowfs_subvol_root = if m.fstype == "cowfs" && m.mount_root != "/" {
-            let trimmed = m.mount_root.trim_start_matches('/');
-            if let Some(sv) = super_subvol {
-                trimmed == sv
-            } else {
-                !trimmed.contains('/') && trimmed.starts_with('@')
-            }
-        } else {
-            false
-        };
-
-        let is_bind = m.mount_root != "/" && !is_cowfs_subvol_root;
-        if is_bind {
-            let mut best: Option<(usize, bool, String, String)> = None;
-            for (bidx, base) in all_mounts.iter().enumerate() {
-                if bidx == idx
-                    || base.dev != m.dev
-                    || base.fstype != m.fstype
-                    || base.target == m.target
-                {
-                    continue;
-                }
-                let Some(ref base_rel) = base.rel_target else {
-                    continue;
-                };
-                if let Some(suffix) = strip_mount_root_prefix(&m.mount_root, &base.mount_root) {
-                    let score = base.mount_root.len();
-                    let same_src = base.source == m.source;
-                    let replace = match &best {
-                        None => true,
-                        Some((best_score, best_same, _, _)) => {
-                            (same_src, score) > (*best_same, *best_score)
-                        }
-                    };
-                    if replace {
-                        best = Some((score, same_src, base_rel.clone(), suffix.to_string()));
-                    }
-                }
-            }
-
-            if let Some((_, _, base_rel, suffix)) = best {
-                let bind_spec = join_abs_path(&base_rel, &suffix);
-                let super_ro = m
-                    .super_opts
-                    .split(',')
-                    .map(str::trim)
-                    .any(|tok| tok == "ro");
-                let mut bind_opts =
-                    merge_mount_and_super_opts(&m.mount_opts, if super_ro { "ro" } else { "" });
-                if !bind_opts.iter().any(|o| o == "bind" || o == "rbind") {
-                    bind_opts.push("bind".into());
-                }
-                entries.push(FstabEntry {
-                    spec: bind_spec,
-                    file: rel_target.clone(),
-                    vfstype: "none".into(),
-                    options: bind_opts.join(","),
-                    freq: 0,
-                    passno: 0,
-                });
-            } else {
-                notes.push(format!(
-                    "# genfstab: skipped unresolvable bind mount {rel_target} (root={}, source={}, type={})\n",
-                    m.mount_root, m.source, m.fstype
-                ));
-            }
-            continue;
-        }
-
-        let spec = if prefer_uuid {
-            if let Some(rest) = m
-                .source
-                .strip_prefix("cowfs:")
-                .or_else(|| m.source.strip_prefix("volume:"))
-            {
-                if rest.starts_with("sr:") {
-                    rest.to_string()
-                } else {
-                    let base_uuid = rest.split(':').next().unwrap_or(rest);
-                    format!("UUID={base_uuid}")
-                }
-            } else {
-                m.source.clone()
-            }
-        } else {
-            m.source.clone()
-        };
-
-        let passno = if rel_target == "/" {
-            1
-        } else if rel_target == "/boot" {
-            2
-        } else {
-            0
-        };
-
-        let mut opts_list = merge_mount_and_super_opts(&m.mount_opts, &m.super_opts);
-
-        if m.fstype == "cowfs" && !opts_list.iter().any(|o| o.starts_with("subvol=")) {
-            if is_cowfs_subvol_root {
-                opts_list.push(format!("subvol={}", m.mount_root.trim_start_matches('/')));
-            } else if let Some(rest) = m.source.strip_prefix("cowfs:")
-                && !rest.starts_with("sr:")
-                && let Some((_, sv)) = rest.split_once(':')
-                && !sv.is_empty()
-            {
-                opts_list.push(format!("subvol={}", sv.trim_start_matches('/')));
-            }
-        }
-
-        if (m.fstype == "cloud"
-            || m.fstype == "cloudfs"
-            || m.source.starts_with("cloud")
-            || m.source.starts_with("cowfs:sr:")
-            || m.source.starts_with("sr:"))
-            && !opts_list.iter().any(|o| o == "_netdev")
-        {
-            opts_list.push("_netdev".into());
-        }
-        if m.fstype == "image"
-            && rel_target == "/usr"
-            && !opts_list.iter().any(|o| o.starts_with("os.usr="))
-        {
-            opts_list.push(format!("os.usr={OS_USR_IMAGE_CURRENT}"));
-        }
-
-        entries.push(FstabEntry {
-            spec,
-            file: rel_target.clone(),
-            vfstype: if m.fstype == "cloud" {
-                "cloudfs".into()
-            } else {
-                m.fstype.clone()
-            },
-            options: opts_list.join(","),
-            freq: 0,
-            passno,
-        });
-    }
-
-    let mut out = format_fstab(&entries);
-    for note in notes {
-        out.push_str(&note);
-    }
-    out
-}
-
-pub fn run_genfstab(args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{GENFSTAB_USAGE}");
-        return 0;
-    }
-    let mut prefer_uuid = false;
-    let mut mountinfo_path = "/proc/self/mountinfo".to_string();
-    let mut target: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-U" => prefer_uuid = true,
-            "-f" => {
-                i += 1;
-                let Some(p) = args.get(i) else {
-                    eprintln!("genfstab: -f requires a path");
-                    return 2;
-                };
-                mountinfo_path = p.clone();
-            }
-            other if other.starts_with('-') => {
-                eprintln!("genfstab: unknown option '{other}'");
-                return 2;
-            }
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_string());
-                } else {
-                    eprintln!("genfstab: unexpected argument '{pos}'");
-                    return 2;
-                }
-            }
-        }
-        i += 1;
-    }
-    let Some(target) = target else {
-        eprintln!("genfstab: missing <TARGET_DIR>\n{GENFSTAB_USAGE}");
-        return 2;
-    };
-    let raw = match fs::read_to_string(&mountinfo_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("genfstab: read {mountinfo_path}: {e}");
-            return 1;
-        }
-    };
-    print!("{}", generate_fstab_from_mountinfo(&raw, &target, prefer_uuid));
-    0
+    bootstrap_sysroot(&opts)
 }
 
 #[cfg(test)]
@@ -1468,25 +977,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn os_strap_creates_bootable_fhs_fstab_and_bls_entry() {
+    fn bootstrap_creates_root_only_fhs_fstab_and_bls_entry() {
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("os-strap-test-{}", std::process::id()));
+            .join(format!("sysroot-bootstrap-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let target = base.join("mnt-root");
         let esp = base.join("esp");
         fs::create_dir_all(&target).unwrap();
         fs::create_dir_all(&esp).unwrap();
 
-        let opts = StrapOptions {
+        let opts = BootstrapOptions {
             target_dir: target.clone(),
             root_spec: Some("cloudfs:sr:acme:prod:app".into()),
             fstype: None,
             subvol: "@".into(),
             usr_spec: Some("current".into()),
             hostname: "acme-app".into(),
-            user: "alice".into(),
             boot_entry: Some("os-cloud-acme-prod-app.conf".into()),
             title: Some("Acme Prod App".into()),
             set_default: true,
@@ -1499,7 +1007,19 @@ mod tests {
         assert!(lines.len() >= 3);
 
         assert!(target.join("etc/os-release").is_file());
-        assert_eq!(fs::read_to_string(target.join("etc/hostname")).unwrap(), "acme-app\n");
+        assert_eq!(
+            fs::read_to_string(target.join("etc/hostname")).unwrap(),
+            "acme-app\n"
+        );
+        // Core Invariant #1: root-only /etc accounts (no UID 1000 user, no /home/user, no NOPASSWD).
+        let passwd = fs::read_to_string(target.join("etc/passwd")).unwrap();
+        assert!(!passwd.contains(":1000:"));
+        assert!(!target.join("home/user").exists());
+        let group = fs::read_to_string(target.join("etc/group")).unwrap();
+        assert!(group.contains("wheel:x:10:\n"));
+        let sudoers = fs::read_to_string(target.join("etc/sudoers")).unwrap();
+        assert!(!sudoers.contains("NOPASSWD"));
+
         let fstab = fs::read_to_string(target.join("etc/fstab")).unwrap();
         assert!(fstab.contains("sr:acme:prod:app"));
         assert!(fstab.contains("UUID=os-esp-boot-v1"));
@@ -1514,13 +1034,15 @@ mod tests {
             Some("usr/bin")
         );
 
-        let bls_text = fs::read_to_string(esp.join("loader/entries/os-cloud-acme-prod-app.conf")).unwrap();
+        let bls_text =
+            fs::read_to_string(esp.join("loader/entries/os-cloud-acme-prod-app.conf")).unwrap();
         let bls = abi::boot::parse_bls_entry("os-cloud-acme-prod-app.conf", &bls_text).unwrap();
         assert_eq!(bls.title, "Acme Prod App");
         assert!(bls.cmdline().contains("root=cloudfs:sr:acme:prod:app"));
         assert!(bls.cmdline().contains("os.usr=current"));
 
-        let loader = parse_loader_conf(&fs::read_to_string(esp.join("loader/loader.conf")).unwrap());
+        let loader =
+            parse_loader_conf(&fs::read_to_string(esp.join("loader/loader.conf")).unwrap());
         assert_eq!(loader.default.as_deref(), Some("os-cloud-acme-prod-app.conf"));
 
         let _ = fs::remove_dir_all(&base);
@@ -1531,10 +1053,10 @@ mod tests {
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("os-strap-invalid-{}", std::process::id()));
+            .join(format!("sysroot-bootstrap-invalid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
-        let base = StrapOptions {
+        let base = BootstrapOptions {
             target_dir: dir.clone(),
             ..Default::default()
         };
@@ -1548,23 +1070,19 @@ mod tests {
             "a\0b",
         ] {
             for opts in [
-                StrapOptions {
-                    user: bad.into(),
-                    ..base.clone()
-                },
-                StrapOptions {
+                BootstrapOptions {
                     hostname: bad.into(),
                     ..base.clone()
                 },
-                StrapOptions {
+                BootstrapOptions {
                     subvol: bad.into(),
                     ..base.clone()
                 },
-                StrapOptions {
+                BootstrapOptions {
                     root_spec: Some(format!("cowfs:UUID={bad}")),
                     ..base.clone()
                 },
-                StrapOptions {
+                BootstrapOptions {
                     usr_spec: Some(bad.into()),
                     ..base.clone()
                 },
@@ -1572,32 +1090,15 @@ mod tests {
                 assert!(bootstrap_sysroot(&opts).is_err(), "{opts:?}");
             }
         }
-        for user in [
-            "root",
-            "wheel",
-            "exportd",
-            "nobody",
-            "guest-one",
-            "Alice",
-            "-uid",
-        ] {
-            assert!(
-                bootstrap_sysroot(&StrapOptions {
-                    user: user.into(),
-                    ..base.clone()
-                })
-                .is_err()
-            );
-        }
         assert!(
-            bootstrap_sysroot(&StrapOptions {
+            bootstrap_sysroot(&BootstrapOptions {
                 boot_entry: Some("../x".into()),
                 ..base.clone()
             })
             .is_err()
         );
         assert!(
-            bootstrap_sysroot(&StrapOptions {
+            bootstrap_sysroot(&BootstrapOptions {
                 title: Some("x\noptions init=bad".into()),
                 ..base
             })
@@ -1614,10 +1115,10 @@ mod tests {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("os-strap-init-{}", std::process::id()));
+            .join(format!("sysroot-bootstrap-init-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
-        let opts = StrapOptions {
+        let opts = BootstrapOptions {
             target_dir: root.clone(),
             usr_spec: None,
             ..Default::default()
@@ -1640,13 +1141,13 @@ mod tests {
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("os-strap-links-{}", std::process::id()));
+            .join(format!("sysroot-bootstrap-links-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("root");
         let outside = base.join("outside");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir(&outside).unwrap();
-        let opts = StrapOptions {
+        let opts = BootstrapOptions {
             target_dir: root.clone(),
             force: true,
             ..Default::default()
@@ -1655,10 +1156,7 @@ mod tests {
         assert!(bootstrap_sysroot(&opts).is_err());
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         fs::remove_file(root.join("etc")).unwrap();
-        fs::create_dir(root.join("home")).unwrap();
-        symlink(&outside, root.join("home/user")).unwrap();
-        assert!(bootstrap_sysroot(&opts).is_err());
-        fs::remove_file(root.join("home/user")).unwrap();
+        fs::create_dir(root.join("etc")).unwrap();
         let sentinel = outside.join("sentinel");
         fs::write(&sentinel, "outside").unwrap();
         for name in ["shadow", "fstab"] {
@@ -1683,7 +1181,7 @@ mod tests {
         let esp = base.join("esp");
         fs::create_dir(&esp).unwrap();
         symlink(&outside, esp.join("loader")).unwrap();
-        let opts = StrapOptions {
+        let opts = BootstrapOptions {
             esp_path: esp,
             boot_entry: Some("local".into()),
             root_spec: Some("UUID=data".into()),
@@ -1695,33 +1193,9 @@ mod tests {
     }
 
     #[test]
-    fn genfstab_filters_pseudo_fs_and_rebases_mountpoints() {
-        let mi = "\
-1 1 0:1 / / rw - cowfs cowfs:vol-main rw
-2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw
-3 1 0:3 / /mnt/newroot rw,relatime - cowfs cowfs:vol-alt rw
-4 3 0:4 / /mnt/newroot/boot rw,relatime - cowfs cowfs:os-esp-boot-v1 rw
-5 3 0:5 / /mnt/newroot/usr ro,nodev - image usr ro
-6 3 0:6 / /mnt/newroot/proc rw - proc proc rw
-";
-        let out = generate_fstab_from_mountinfo(mi, "/mnt/newroot", true);
-        let parsed = abi::boot::parse_fstab(&out);
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].spec, "UUID=vol-alt");
-        assert_eq!(parsed[0].file, "/");
-        assert_eq!(parsed[0].passno, 1);
-        assert_eq!(parsed[1].spec, "UUID=os-esp-boot-v1");
-        assert_eq!(parsed[1].file, "/boot");
-        assert_eq!(parsed[1].passno, 2);
-        assert_eq!(parsed[2].file, "/usr");
-        assert_eq!(parsed[2].vfstype, "image");
-        assert!(parsed[2].options.contains("os.usr=current"));
-    }
-
-    #[test]
-    fn run_os_strap_verify_bootable_enforces_fstab_usr_and_native_init() {
+    fn run_init_root_verify_bootable_enforces_fstab_usr_and_native_init() {
         let base = std::env::temp_dir().join(format!(
-            "os-strap-verify-{}",
+            "sysroot-init-root-verify-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1729,12 +1203,12 @@ mod tests {
         fs::create_dir_all(&good).unwrap();
 
         // 1. Fresh dir with `--verify-bootable` succeeds (writes /etc/fstab with os.usr=current).
-        assert_eq!(
-            run_os_strap(&[
+        assert!(
+            run_init_root(&[
                 good.to_string_lossy().into_owned(),
                 "--verify-bootable".into(),
-            ]),
-            0
+            ])
+            .is_ok()
         );
 
         // 2. Pre-existing `/etc/fstab` without `/usr` DDI fails `--verify-bootable` (without --force).
@@ -1745,43 +1219,43 @@ mod tests {
             "UUID=auto / cowfs rw,subvol=@ 0 1\n",
         )
         .unwrap();
-        assert_ne!(
-            run_os_strap(&[
+        assert!(
+            run_init_root(&[
                 stale.to_string_lossy().into_owned(),
                 "--verify-bootable".into(),
-            ]),
-            0
+            ])
+            .is_err()
         );
 
         // 3. `--usr none --verify-bootable` without native `/usr/bin/init` fails!
         let no_init = base.join("no-init");
         fs::create_dir_all(&no_init).unwrap();
-        assert_ne!(
-            run_os_strap(&[
+        assert!(
+            run_init_root(&[
                 no_init.to_string_lossy().into_owned(),
                 "--usr".into(),
                 "none".into(),
                 "--verify-bootable".into(),
-            ]),
-            0
+            ])
+            .is_err()
         );
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn os_strap_maps_tmpfs_ephemeral_root_without_cowfs_or_subvol() {
+    fn bootstrap_maps_tmpfs_ephemeral_root_without_cowfs_or_subvol() {
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("os-strap-ephemeral-{}", std::process::id()));
+            .join(format!("sysroot-bootstrap-ephemeral-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let target = base.join("root");
         let esp = base.join("esp");
         fs::create_dir_all(&target).unwrap();
         fs::create_dir_all(&esp).unwrap();
 
-        let opts = StrapOptions {
+        let opts = BootstrapOptions {
             target_dir: target.clone(),
             root_spec: Some("tmpfs:ephemeral".into()),
             boot_entry: Some("os-ephemeral.conf".into()),
@@ -1805,59 +1279,5 @@ mod tests {
         assert!(!bls.cmdline().contains("rootflags=subvol="));
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn genfstab_preserves_mount_root_super_options_and_bind_mounts() {
-        let mi = "\
-1 1 0:1 / / rw,relatime - cowfs cowfs:vol-host rw,subvol=@
-2 1 0:9 / /outside rw - tmpfs tmpfs rw
-3 1 0:3 /@alt /mnt/newroot rw,relatime - cowfs cowfs:vol-alt rw,subvol=@alt
-4 3 0:4 / /mnt/newroot/boot rw,relatime - cowfs cowfs:os-esp-boot-v1:@boot ro
-5 3 0:5 / /mnt/newroot/usr ro,nodev - image os-base ro,os.usr=release:2.1
-6 3 0:6 / /mnt/newroot/tmp rw,nosuid,nodev - tmpfs tmpfs rw,mode=1777
-7 3 0:3 /@alt/srv/data /mnt/newroot/var/data ro,nosuid - cowfs cowfs:vol-alt rw,subvol=@alt
-8 3 0:9 /secret /mnt/newroot/var/unresolvable rw - tmpfs tmpfs rw
-";
-        let out = generate_fstab_from_mountinfo(mi, "/mnt/newroot", true);
-        let parsed = abi::boot::parse_fstab(&out);
-        assert_eq!(parsed.len(), 5, "out=\n{out}");
-
-        // Root preserves subvol=@alt from mount_root/super_opts.
-        assert_eq!(parsed[0].spec, "UUID=vol-alt");
-        assert_eq!(parsed[0].file, "/");
-        assert_eq!(parsed[0].vfstype, "cowfs");
-        assert!(parsed[0].options.contains("subvol=@alt"));
-
-        // /boot respects superblock `ro` ceiling AND preserves subvol=@boot from source!
-        assert_eq!(parsed[1].spec, "UUID=os-esp-boot-v1");
-        assert_eq!(parsed[1].file, "/boot");
-        assert!(parsed[1].options.split(',').any(|o| o == "ro"));
-        assert!(!parsed[1].options.split(',').any(|o| o == "rw"));
-        assert!(parsed[1].options.contains("subvol=@boot"));
-
-        // /usr preserves os.usr=release:2.1 from super_opts (never overwritten with current).
-        assert_eq!(parsed[2].file, "/usr");
-        assert!(parsed[2].options.contains("os.usr=release:2.1"));
-        assert!(!parsed[2].options.contains("os.usr=current"));
-
-        // /tmp preserves mode=1777 from super_opts without duplicating rw.
-        assert_eq!(parsed[3].file, "/tmp");
-        assert!(parsed[3].options.contains("mode=1777"));
-        assert_eq!(
-            parsed[3].options.split(',').filter(|o| *o == "rw").count(),
-            1
-        );
-
-        // Bind mount /@alt/srv/data -> /var/data reconstructed as none + bind from /srv/data!
-        assert_eq!(parsed[4].spec, "/srv/data");
-        assert_eq!(parsed[4].file, "/var/data");
-        assert_eq!(parsed[4].vfstype, "none");
-        assert!(parsed[4].options.split(',').any(|o| o == "bind"));
-        assert!(parsed[4].options.split(',').any(|o| o == "ro"));
-        assert!(!parsed[4].options.split(',').any(|o| o == "rw"));
-
-        // Unresolvable cross-root bind mount is commented instead of emitted as bogus whole-fs mount.
-        assert!(out.contains("skipped unresolvable bind mount /var/unresolvable"));
     }
 }

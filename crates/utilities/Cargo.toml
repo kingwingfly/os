@@ -13,6 +13,7 @@ abi = { package = "os-abi", path = "../abi" }
 base64.workspace = true
 cowfs = { package = "os-cowfs", path = "../cowfs" }
 cowtree = { package = "os-cowtree", path = "../cowtree" }
+flate2.workspace = true
 getrandom.workspace = true
 os-cloud-iam = { path = "../cloud-iam" }
 os-luks2 = { path = "../luks2" }
@@ -27,6 +28,7 @@ pqc-auth = { path = "../pqc-auth", default-features = false }
 pqc-tunnel = { path = "../pqc-tunnel", default-features = false }
 serde_json.workspace = true
 serde.workspace = true
+tar.workspace = true
 futures = { version = "0.3", features = ["executor"] }
 vfs = { package = "os-vfs", path = "../vfs" }
 zeroize.workspace = true
