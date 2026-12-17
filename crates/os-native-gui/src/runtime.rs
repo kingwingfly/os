@@ -1,19 +1,25 @@
 //! Live Wayland/X11 `tao` + `wry`/WebKitGTK + `wgpu`/`Software2d` runtime connecting
-//! `NativeOsHost` to [`NativeWindowManager`] (#148 Phases 2 & 3).
+//! `NativeOsHost` to [`NativeWindowManager`] (#148 Phases 2–4).
 
 use crate::config::{NativeGuiCliConfig, WindowingMode};
+use crate::desktop_shell::{
+    DESKTOP_SHELL_CSP, DESKTOP_SHELL_SCHEME, PreparedDesktopShellBundle,
+    is_allowed_desktop_shell_navigation,
+};
 use crate::document::{
     DOCUMENT_CSP, DOCUMENT_URI_SCHEME, PreparedDocumentBundle, is_allowed_surface_navigation,
 };
 use crate::host::{
-    NativeHostKernelBridge, NativeWindowManager, PixelSurfaceHandle, WindowHostBackend,
+    NativeHostKernelBridge, NativeWindowManager, PixelSurfaceHandle, SOFT_REBOOT_RESTART_DEADLINE,
+    WindowHostBackend, attach_desktop_seat, recover_desktop_after_soft_reboot,
+    start_desktop_graphical_session,
 };
 use crate::input::{mouse_button_code, now_ms, translate_key_input};
 use crate::pixel::{NativePixelSurface, PixelPresentError};
 use os_gui_proto::{
     DragMode, InputEvent, PixelBackend, Rect, SurfaceId, WindowChromeSpec, WindowState,
 };
-use os_native::{NativeGuiEvent, NativeOsHost};
+use os_native::{NativeGuiEvent, NativeOsHost, NativeSystemLifecycleEvent};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +44,8 @@ enum NativeGuiWake {
         handle: PixelSurfaceHandle,
         raw: String,
     },
+    DesktopShellIpc(String),
+    SoftRebootRecovered(Result<(), String>),
     KernelChannelClosed,
 }
 
@@ -57,6 +65,8 @@ struct TaoWindowBackend {
     proxy: EventLoopProxy<NativeGuiWake>,
     next_handle: u64,
     desktop_window: Option<(PixelSurfaceHandle, Arc<Window>)>,
+    desktop_shell_webview: Option<WebView>,
+    desktop_shell_auth: Option<(String, String)>,
     windows: HashMap<PixelSurfaceHandle, LiveNativeWindow>,
     window_id_to_handle: HashMap<WindowId, PixelSurfaceHandle>,
 }
@@ -67,12 +77,15 @@ impl TaoWindowBackend {
         proxy: EventLoopProxy<NativeGuiWake>,
         mode: WindowingMode,
         viewport: Rect,
+        active_user: &str,
     ) -> Result<Self, String> {
         let mut backend = Self {
             target: target as *const _,
             proxy,
             next_handle: 1,
             desktop_window: None,
+            desktop_shell_webview: None,
+            desktop_shell_auth: None,
             windows: HashMap::new(),
             window_id_to_handle: HashMap::new(),
         };
@@ -84,6 +97,12 @@ impl TaoWindowBackend {
                     .build(target)
                     .map_err(|e| format!("create desktop tao window: {e}"))?,
             );
+            let shell_bundle = PreparedDesktopShellBundle::prepare("light", active_user)?;
+            let shell_auth = (
+                shell_bundle.ipc_token.clone(),
+                shell_bundle.dispatch_hook.clone(),
+            );
+            let shell_wv = backend.build_desktop_shell_webview(&win, shell_bundle)?;
             let handle = PixelSurfaceHandle(backend.next_handle);
             backend.next_handle += 1;
             backend.window_id_to_handle.insert(win.id(), handle);
@@ -96,8 +115,71 @@ impl TaoWindowBackend {
                 },
             );
             backend.desktop_window = Some((handle, win));
+            backend.desktop_shell_webview = Some(shell_wv);
+            backend.desktop_shell_auth = Some(shell_auth);
         }
         Ok(backend)
+    }
+
+    fn take_desktop_shell_auth(&mut self) -> Option<(String, String)> {
+        self.desktop_shell_auth.take()
+    }
+
+    fn build_desktop_shell_webview(
+        &self,
+        window: &Window,
+        bundle: PreparedDesktopShellBundle,
+    ) -> Result<WebView, String> {
+        let entry_url = bundle.entry_url();
+        let nav_origin = bundle.origin_host.clone();
+        let proto_bundle = Arc::new(bundle);
+        let ipc_proxy = self.proxy.clone();
+
+        let builder = WebViewBuilder::new()
+            .with_incognito(true)
+            .with_devtools(false)
+            .with_custom_protocol(DESKTOP_SHELL_SCHEME.to_string(), move |_id, req| {
+                let uri = req.uri().to_string();
+                let (status, content_type, body) = proto_bundle.serve_request(&uri);
+                wry::http::Response::builder()
+                    .status(status)
+                    .header("Content-Type", content_type)
+                    .header("Content-Security-Policy", DESKTOP_SHELL_CSP)
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Referrer-Policy", "no-referrer")
+                    .header("Cache-Control", "no-store")
+                    .body(Cow::Owned(body))
+                    .unwrap_or_else(|_| {
+                        wry::http::Response::builder()
+                            .status(500)
+                            .body(Cow::Borrowed(&b"Internal Error"[..]))
+                            .unwrap()
+                    })
+            })
+            .with_navigation_handler(move |url| {
+                is_allowed_desktop_shell_navigation(&nav_origin, &url)
+            })
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .with_ipc_handler(move |req| {
+                let _ = ipc_proxy.send_event(NativeGuiWake::DesktopShellIpc(req.into_body()));
+            })
+            .with_url(&entry_url);
+
+        #[cfg(target_os = "linux")]
+        {
+            let vbox = window
+                .default_vbox()
+                .ok_or_else(|| "tao window missing default GTK vbox".to_string())?;
+            builder
+                .build_gtk(vbox)
+                .map_err(|e| format!("wry desktop shell build_gtk: {e}"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            builder
+                .build(window)
+                .map_err(|e| format!("wry desktop shell build: {e}"))
+        }
     }
 
     fn handle_for_window_id(&self, id: WindowId) -> Option<PixelSurfaceHandle> {
@@ -375,62 +457,103 @@ impl WindowHostBackend for TaoWindowBackend {
             self.window_id_to_handle.remove(&entry.window.id());
         }
     }
+
+    fn eval_desktop_shell_script(&mut self, script: &str) {
+        if let Some(webview) = self.desktop_shell_webview.as_ref()
+            && let Err(err) = webview.evaluate_script(script)
+        {
+            eprintln!("os-native-gui: desktop shell evaluate_script failed: {err}");
+        }
+    }
 }
 
-/// Boot `os-native`, start `/usr/bin/compositor`, launch any requested guest GUI apps, and run
-/// the native Wayland/X11 `tao` + `wry` event loop until cleanly closed.
+/// Boot `os-native`, start `/usr/bin/compositor` (plus `graphical.target` & `/usr/bin/desktop-shell`
+/// in Desktop mode), launch initial guest GUI apps, and run the native Wayland/X11 `tao` + `wry`
+/// event loop until cleanly closed.
 pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
     let (gui_tx, mut gui_rx) = mpsc::unbounded_channel::<NativeGuiEvent>();
     let boot_cfg = cfg.to_boot_config(gui_tx);
     let host = Arc::new(NativeOsHost::boot(boot_cfg)?);
 
-    // Start the supervised userspace compositor via PID 1 (`service start compositor.service`).
-    let start_out = host
-        .exec_command_blocking(
-            0,
-            vec![
-                "/usr/bin/service".into(),
-                "start".into(),
-                "compositor.service".into(),
-            ],
-            Vec::new(),
-            Some("/".into()),
-            &[],
-            Duration::from_secs(15),
-        )
-        .map_err(|e| format!("failed to start compositor.service: {e:?}"))?;
-    if start_out.exit_code != 0 {
-        let _ = host.shutdown_blocking();
-        return Err(format!(
-            "compositor.service failed (code {}): {}",
-            start_out.exit_code,
-            String::from_utf8_lossy(&start_out.stderr)
-        ));
-    }
-
-    // Wait for compositor to claim `/dev/display` + `/dev/input`, then send initial Viewport.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match host.inject_gui_input(InputEvent::Viewport {
-            bounds: cfg.viewport,
-            mode: DragMode::LocalLease,
-        }) {
-            Ok(()) => break,
-            Err(os_abi::Errno::ENODEV) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
+    // Resolve initial active local user UID from booted `/etc/passwd` + `systemd-homed`.
+    let (initial_uid, initial_user) = match host.local_greeter_status(0) {
+        Ok(status) => {
+            if let Some(matched) = status
+                .accounts
+                .into_iter()
+                .find(|a| a.username == cfg.default_user || a.uid.to_string() == cfg.default_user)
+            {
+                (matched.uid, matched.username)
+            } else {
+                (0, "root".to_string())
             }
-            Err(e) => {
-                let _ = host.shutdown_blocking();
-                return Err(format!(
-                    "compositor did not claim /dev/display within 10s ({e:?})"
-                ));
+        }
+        Err(_) => (0, "root".to_string()),
+    };
+
+    let initial_launches: Vec<Vec<String>> = if cfg.launch_commands.is_empty()
+        && cfg.mode == WindowingMode::Desktop
+    {
+        vec![vec!["/usr/bin/terminal".into()], vec!["/usr/bin/files".into()]]
+    } else {
+        cfg.launch_commands.clone()
+    };
+
+    if cfg.mode == WindowingMode::Desktop {
+        if let Err(err) = start_desktop_graphical_session(&host, initial_uid)
+            .and_then(|()| attach_desktop_seat(&host, cfg.viewport, Duration::from_secs(10)))
+        {
+            let _ = host.shutdown_blocking();
+            return Err(err);
+        }
+    } else {
+        // Rootless mode: start compositor.service directly and send initial Viewport.
+        let start_out = host
+            .exec_command_blocking(
+                0,
+                vec![
+                    "/usr/bin/service".into(),
+                    "start".into(),
+                    "compositor.service".into(),
+                ],
+                Vec::new(),
+                Some("/".into()),
+                &[],
+                Duration::from_secs(15),
+            )
+            .map_err(|e| format!("failed to start compositor.service: {e:?}"))?;
+        if start_out.exit_code != 0 {
+            let _ = host.shutdown_blocking();
+            return Err(format!(
+                "compositor.service failed (code {}): {}",
+                start_out.exit_code,
+                String::from_utf8_lossy(&start_out.stderr)
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match host.inject_gui_input(InputEvent::Viewport {
+                bounds: cfg.viewport,
+                mode: DragMode::LocalLease,
+            }) {
+                Ok(()) => break,
+                Err(os_abi::Errno::ENODEV) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = host.shutdown_blocking();
+                    return Err(format!(
+                        "compositor did not claim /dev/display within 10s ({e:?})"
+                    ));
+                }
             }
         }
     }
 
-    // Launch initial guest GUI processes (e.g. `/usr/bin/terminal`, `/usr/bin/files`, etc.).
-    for argv in &cfg.launch_commands {
-        if let Err(e) = host.spawn_detached_command(0, argv.clone(), Vec::new(), Some("/".into())) {
+    // Launch initial guest GUI processes under the active local UID.
+    for argv in &initial_launches {
+        if let Err(e) = host.spawn_detached_command(initial_uid, argv.clone(), Vec::new(), None) {
             eprintln!("os-native-gui: warning: failed to launch {:?}: {e:?}", argv);
         }
     }
@@ -438,6 +561,7 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<NativeGuiWake>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let proxy_for_backend = event_loop.create_proxy();
+    let proxy_for_soft_reboot = event_loop.create_proxy();
 
     // Background pump forwarding `NativeGuiEvent`s onto the `tao` event loop with zero busy polling.
     std::thread::Builder::new()
@@ -458,6 +582,7 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
     let preferred_backend = cfg.pixel_backend;
     let viewport = cfg.viewport;
     let exit_on_last = cfg.exit_on_last_window;
+    let default_desktop_apps = initial_launches;
 
     let mut manager: Option<NativeWindowManager<TaoWindowBackend, NativeHostKernelBridge>> = None;
     let mut modifiers = ModifiersState::empty();
@@ -468,17 +593,30 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
         *control_flow = ControlFlow::Wait;
 
         if manager.is_none() {
-            match TaoWindowBackend::new(target, proxy_for_backend.clone(), mode, viewport) {
-                Ok(backend) => {
+            match TaoWindowBackend::new(
+                target,
+                proxy_for_backend.clone(),
+                mode,
+                viewport,
+                &initial_user,
+            ) {
+                Ok(mut backend) => {
+                    let shell_auth = backend.take_desktop_shell_auth();
                     let bridge = NativeHostKernelBridge::new(Arc::clone(&host_for_loop));
-                    manager = Some(NativeWindowManager::new(
+                    let mut wm = NativeWindowManager::new(
                         mode,
                         preferred_backend,
                         viewport,
                         exit_on_last,
                         backend,
                         bridge,
-                    ));
+                    );
+                    if let Some((token, hook)) = shell_auth {
+                        wm.attach_desktop_shell(token, hook);
+                    }
+                    wm.set_active_user(initial_uid, initial_user.clone());
+                    wm.set_default_desktop_apps(default_desktop_apps.clone());
+                    manager = Some(wm);
                 }
                 Err(e) => {
                     eprintln!("os-native-gui: fatal window backend init error: {e}");
@@ -494,10 +632,42 @@ pub fn run_native_gui(cfg: NativeGuiCliConfig) -> Result<(), String> {
 
         match event {
             Event::UserEvent(NativeGuiWake::KernelEvent(ev)) => {
-                wm.handle_kernel_event(ev);
+                if let NativeGuiEvent::System(NativeSystemLifecycleEvent::SoftReboot {
+                    soft_reboot_count,
+                    ..
+                }) = &ev
+                {
+                    wm.on_soft_reboot_started(*soft_reboot_count);
+                    if wm.mode == WindowingMode::Desktop {
+                        let recovery_host = Arc::clone(&host_for_loop);
+                        let recovery_uid = wm.active_uid();
+                        let recovery_vp = wm.viewport;
+                        let recovery_proxy = proxy_for_soft_reboot.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("os-native-gui-soft-reboot".to_string())
+                            .spawn(move || {
+                                let res = recover_desktop_after_soft_reboot(
+                                    &recovery_host,
+                                    recovery_uid,
+                                    recovery_vp,
+                                    SOFT_REBOOT_RESTART_DEADLINE,
+                                );
+                                let _ = recovery_proxy
+                                    .send_event(NativeGuiWake::SoftRebootRecovered(res));
+                            });
+                    }
+                } else {
+                    wm.handle_kernel_event(ev);
+                }
             }
             Event::UserEvent(NativeGuiWake::DocumentIpc { handle, raw }) => {
                 wm.on_document_ipc(handle, &raw);
+            }
+            Event::UserEvent(NativeGuiWake::DesktopShellIpc(raw)) => {
+                wm.on_desktop_shell_ipc(&raw);
+            }
+            Event::UserEvent(NativeGuiWake::SoftRebootRecovered(res)) => {
+                wm.on_soft_reboot_finished(res);
             }
             Event::UserEvent(NativeGuiWake::KernelChannelClosed) => {
                 wm.request_exit();

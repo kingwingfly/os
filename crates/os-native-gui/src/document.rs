@@ -96,7 +96,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Constant-time string comparison for per-surface IPC capability tokens.
-fn ct_eq_str(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if ab.len() != bb.len() {

@@ -521,6 +521,20 @@ pub enum KernelCmd {
         pid: u32,
         op: crate::gui_host::NativePixelOp,
     },
+    GuiLocalGreeterStatus {
+        active_uid: u32,
+        reply: oneshot::Sender<Result<crate::gui_host::NativeGreeterStatus, Errno>>,
+    },
+    GuiLocalUnlockVerify {
+        uid: u32,
+        password: String,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    GuiLocalSwitchAuth {
+        username: String,
+        password: String,
+        reply: oneshot::Sender<Result<crate::gui_host::NativeLocalAccountSummary, Errno>>,
+    },
     TunPoll {
         pid: u32,
         kfd: u32,

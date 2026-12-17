@@ -481,6 +481,18 @@ impl NativeOsHost {
         text.trim().parse::<u64>().map_err(|_| Errno::EINVAL)
     }
 
+    /// Read the active locked BLS entry `qualified_id` from `/run/os/boot-policy.json` (if any).
+    pub fn active_boot_qualified_id(&self) -> Option<String> {
+        let bytes = self
+            .read_file_bytes_as_root(abi::boot::BOOT_POLICY_PATH)
+            .ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        val.get("qualified_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
     /// Async inspection snapshot of the live OS instance.
     pub async fn inspect(&self) -> HostInspect {
         self.kernel
@@ -921,6 +933,53 @@ impl NativeOsHost {
             surface_id,
             offset,
             length,
+            reply,
+        })
+    }
+
+    /// Snapshot the active local user and all login-eligible local POSIX + `systemd-homed`
+    /// accounts (`60001..=60513`) for the native Desktop Greeter / Lock Screen (100% offline).
+    pub fn local_greeter_status(
+        &self,
+        active_uid: u32,
+    ) -> Result<crate::gui_host::NativeGreeterStatus, Errno> {
+        self.kernel
+            .call_sync(|reply| KernelCmd::GuiLocalGreeterStatus { active_uid, reply })
+    }
+
+    /// Verify `password` against local `/etc/shadow` or `systemd-homed` before unlocking the
+    /// native Desktop seat (`EACCES` on mismatch; passwordless strictly for `uid 0` without hash).
+    pub fn local_unlock_verify(&self, uid: u32, password: &str) -> Result<(), Errno> {
+        self.kernel.call_sync(|reply| KernelCmd::GuiLocalUnlockVerify {
+            uid,
+            password: password.to_string(),
+            reply,
+        })
+    }
+
+    /// Authenticate a target local POSIX or `systemd-homed` account (activating an inactive
+    /// LUKS2 `systemd-homed` home on valid passphrase) for in-session Desktop user switching.
+    pub fn local_authenticate_switch(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<crate::gui_host::NativeLocalAccountSummary, Errno> {
+        self.kernel.call_sync(|reply| KernelCmd::GuiLocalSwitchAuth {
+            username: username.to_string(),
+            password: password.to_string(),
+            reply,
+        })
+    }
+
+    /// Deliver a POSIX signal (e.g. `SIGTERM` = 15) to a GUI client process during user switch.
+    pub fn kill_gui_process(&self, pid: u32, signal: u8) -> Result<(), Errno> {
+        if pid <= 1 {
+            return Err(Errno::EPERM);
+        }
+        self.kernel.call_sync(|reply| KernelCmd::Kill {
+            pid: 1,
+            target: pid.to_string(),
+            signal,
             reply,
         })
     }

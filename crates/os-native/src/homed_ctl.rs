@@ -2019,7 +2019,7 @@ impl NativeHomedController {
         }
     }
 
-    async fn list_all_users(&self, vfs: &Vfs) -> Vec<HomedUserSummary> {
+    pub(crate) async fn list_all_users(&self, vfs: &Vfs) -> Vec<HomedUserSummary> {
         let mut by_name: BTreeMap<String, HomedUserSummary> = BTreeMap::new();
         for summary in self.registry.list_summaries() {
             by_name.insert(summary.user_name.clone(), summary);
@@ -2479,7 +2479,7 @@ impl NativeHomedController {
         Ok((summary, mount_path))
     }
 
-    async fn op_activate(
+    pub(crate) async fn op_activate(
         &mut self,
         vfs: &Vfs,
         dm_reg: &Arc<DmCryptRegistry>,
