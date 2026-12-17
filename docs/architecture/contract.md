@@ -124,7 +124,7 @@ Virtual devices (`/dev/vdN`, `/dev/loop-control`/`loopN`, `/dev/mapper/control`,
 | `Export` (`exportd` / `ShareFs`) / `pqc-tunnel` | `1` ctl / `2` `osfs` / `2` tunnel | `crates/abi/src/export_ctl.rs`, `crates/pqc-tunnel/src/primitives.rs` |
 | `Volume` (`StorageVolume` DO) | `2` (`STORAGE_SCHEMA_VERSION = 4`) | `crates/abi/src/{contract,remote_volume}.rs`, `crates/worker/src/storage_do.rs` |
 | `os-cowfs` format / `BlockStore` | `2` (`COWE`/`COWP`/`COWK` v2) / `OSCOWB1\0` v1 | `crates/abi/src/contract.rs`, `crates/cowtree`, `crates/cowfs/src/block_store.rs` |
-| `Release` / `Image` / `Trust` / `Catalog DDI` / `Delegation` | `2` wire / `4` manifest (`ROTATION_VERSION = 3`, `os.boot` `SCHEMA = 10`) | `crates/abi/src/contract.rs`, `crates/image/src/lib.rs` |
+| `Release` / `Image` / `Trust` / `Catalog DDI` / `Delegation` | `2` wire / `4` manifest (`ROTATION_VERSION = 3`, `os.boot` `SCHEMA = 11`) | `crates/abi/src/contract.rs`, `crates/image/src/lib.rs` |
 | `KernelBoot` (UKI + `LockedBootPolicy`) | `1` (`os.wasm.uki`, `os.kernel.v4`) | `crates/abi/src/boot.rs` |
 | `BootState` / `SecurityState` | `1` / `1` (IDB `BOOT_PROFILE_DB_VERSION = 2`) | `crates/abi/src/boot_ctl.rs`, `web/kernel/boot-profile.js` |
 | `HomedRecord` / `OSCR` / `OSTC1` | `1` / `OSCR` v1 / `OSTC1\0` | `crates/abi/src/homed.rs`, `crates/pqc-auth/src/creds.rs`, `crates/utilities/src/systemd_creds.rs` |

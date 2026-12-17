@@ -1,7 +1,7 @@
 // Build everything, then deploy. `wrangler deploy` builds only the Worker ([build] in
 // wrangler.toml, which `wrangler dev` reruns on every Worker or core change, so it is kept to the
 // Worker) and uploads `dist/` as it is; the page in it, the terminal and its preview workers,
-// comes from scripts/build.mjs, which this runs first, so that a deploy never ships a stale page.
+// comes from `cargo xtask build`, which this runs first, so that a deploy never ships a stale page.
 // The job container's image is built and pushed by wrangler too: where Docker is absent and
 // Podman present, through scripts/podman-docker.sh. Arguments go to wrangler deploy:
 //

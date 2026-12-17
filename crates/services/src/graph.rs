@@ -846,7 +846,7 @@ pub fn default_system_units() -> Vec<UnitSpec> {
             version: UNIT_MANIFEST_VERSION,
             name: "cloud.mount".into(),
             kind: UnitKind::Mount,
-            description: "Optional feature-frozen CloudFs mount at /mnt/cloud".into(),
+            description: "Optional CloudFS mount anchor for cloud-online.target".into(),
             after: vec!["local-fs.target".into(), "multi-user.target".into()],
             wants: Vec::new(),
             requires: vec!["local-fs.target".into()],

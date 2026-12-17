@@ -1291,15 +1291,75 @@ fn date(value: &str) -> String {
     }
 }
 
-/// Strip `/mnt/cloud` prefix to canonical cloud-relative path.
+/// Strip `/mnt/cloud` or `/mnt/sysroots/<org>/<ns>/<slug>` prefix to canonical cloud-relative path.
 pub fn to_cloud_path(path: &str) -> String {
     if path == "/mnt/cloud" {
-        "/".into()
-    } else if let Some(rest) = path.strip_prefix("/mnt/cloud/") {
-        format!("/{rest}")
-    } else {
-        path.to_owned()
+        return "/".into();
     }
+    if let Some(rest) = path.strip_prefix("/mnt/cloud/") {
+        return format!("/{rest}");
+    }
+    if let Some(rest) = path.strip_prefix("/mnt/sysroots/") {
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(org), Some(ns), Some(slug)) = (parts.next(), parts.next(), parts.next())
+            && !org.is_empty()
+            && !ns.is_empty()
+            && !slug.is_empty()
+        {
+            return match parts.next() {
+                None | Some("") => "/".into(),
+                Some(tail) => format!("/{tail}"),
+            };
+        }
+    }
+    path.to_owned()
+}
+
+/// Parse `/proc/mounts` for active explicit `cloudfs` (`fstype == "cloud"`) mountpoints
+/// (excluding retired `sr:default:default:default` and `/mnt/public`), ordered `/mnt/cloud`,
+/// then `/mnt/sysroots/...`, then `/`.
+pub fn parse_mounted_cloudfs_paths(mounts: &str) -> Vec<String> {
+    let mut by_mp: BTreeMap<String, ()> = BTreeMap::new();
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if fstype != "cloud" {
+            continue;
+        }
+        let eligible_target = target == "/mnt/cloud"
+            || target.starts_with("/mnt/sysroots/")
+            || target == "/";
+        if !eligible_target {
+            continue;
+        }
+        let Some(sr) = source.strip_prefix("cloud:") else {
+            continue;
+        };
+        let sr = sr.split_once('@').map_or(sr, |(base, _)| base);
+        if sr.starts_with("sr:") && sr != abi::sysroot::DEFAULT_SYSROOT_ID {
+            by_mp.insert(target.to_owned(), ());
+        } else {
+            by_mp.remove(target);
+        }
+    }
+    let mut out: Vec<String> = by_mp.into_keys().collect();
+    out.sort_by(|a, b| {
+        let rank = |mp: &str| {
+            if mp == "/mnt/cloud" {
+                0u8
+            } else if mp.starts_with("/mnt/sysroots/") {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    out
 }
 
 /// Persistent reading places & UI preferences (`~/.local/state/os/preview/places.json`, Contract §2.12).
@@ -1854,5 +1914,31 @@ mod tests {
         assert_eq!(load_places_file(&path), PlacesLoadOutcome::ResetOlder(0));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_path_and_mount_discovery_cover_sysroot_claims() {
+        assert_eq!(to_cloud_path("/mnt/cloud"), "/");
+        assert_eq!(to_cloud_path("/mnt/cloud/docs/deck.pdf"), "/docs/deck.pdf");
+        assert_eq!(to_cloud_path("/mnt/sysroots/acme/default/decks"), "/");
+        assert_eq!(
+            to_cloud_path("/mnt/sysroots/acme/default/decks/srv/present/q4/deck.pdf"),
+            "/srv/present/q4/deck.pdf"
+        );
+        assert_eq!(to_cloud_path("/home/alice/notes.md"), "/home/alice/notes.md");
+
+        let mounts = "\
+cloud:sr:default:default:default /mnt/cloud cloud rw 0 0
+cloud:sr:acme:default:decks@2 /mnt/sysroots/acme/default/decks cloud rw 0 0
+cloud:sr:personal-1:default:main@1 /mnt/sysroots/personal-1/default/main cloud ro 0 0
+public:srv /mnt/public cloud ro 0 0
+";
+        assert_eq!(
+            parse_mounted_cloudfs_paths(mounts),
+            vec![
+                "/mnt/sysroots/acme/default/decks".to_string(),
+                "/mnt/sysroots/personal-1/default/main".to_string(),
+            ]
+        );
     }
 }

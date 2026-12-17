@@ -443,10 +443,7 @@ pub fn run(name: &str, args: &[String]) -> i32 {
                 }
                 return match ws_http("DELETE", &format!("/api/ws/channels/{room}"), None) {
                     Ok((200, _)) => {
-                        let dir = format!("/mnt/cloud/srv/present/{room}");
-                        let _ = std::fs::remove_file(format!("{dir}/deck.pdf"));
-                        let _ = std::fs::remove_file(format!("{dir}/deck.slides.md"));
-                        let _ = std::fs::remove_dir(&dir);
+                        cleanup_staged_present_room(room);
                         println!("Stopped presentation room '{room}'");
                         0
                     }
@@ -722,6 +719,62 @@ pub fn run(name: &str, args: &[String]) -> i32 {
     }
 }
 
+fn present_stop_cleanup_dirs(mounts: &str, room: &str) -> Vec<String> {
+    let mut by_mp = std::collections::BTreeMap::<String, bool>::new();
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype), opts) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if fstype != "cloud" {
+            continue;
+        }
+        let eligible_target =
+            target == "/mnt/cloud" || target.starts_with("/mnt/sysroots/") || target == "/";
+        if !eligible_target {
+            continue;
+        }
+        let Some(sr) = source.strip_prefix("cloud:") else {
+            continue;
+        };
+        let sr = sr.split_once('@').map_or(sr, |(base, _)| base);
+        if sr.starts_with("sr:") && sr != abi::sysroot::DEFAULT_SYSROOT_ID {
+            let read_only = opts.is_some_and(|o| o.split(',').any(|flag| flag == "ro"));
+            by_mp.insert(target.to_owned(), !read_only);
+        } else {
+            by_mp.remove(target);
+        }
+    }
+    let mut dirs: Vec<String> = by_mp
+        .into_iter()
+        .filter_map(|(mp, writable)| {
+            if !writable {
+                return None;
+            }
+            Some(if mp == "/" {
+                format!("/srv/present/{room}")
+            } else {
+                format!("{mp}/srv/present/{room}")
+            })
+        })
+        .collect();
+    if dirs.is_empty() {
+        dirs.push(format!("/mnt/cloud/srv/present/{room}"));
+    }
+    dirs
+}
+
+fn cleanup_staged_present_room(room: &str) {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    for dir in present_stop_cleanup_dirs(&mounts, room) {
+        let _ = std::fs::remove_file(format!("{dir}/deck.pdf"));
+        let _ = std::fs::remove_file(format!("{dir}/deck.slides.md"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +828,22 @@ mod tests {
         assert!(validate_device_name("..", "/dev/snd").is_err());
         assert!(validate_device_name("a/b", "/dev/snd").is_err());
         assert!(validate_device_name("", "/dev/snd").is_err());
+    }
+
+    #[test]
+    fn present_stop_cleanup_discovers_writable_sysroot_claims() {
+        let mounts = "\
+cloud:sr:default:default:default /mnt/cloud cloud rw 0 0
+cloud:sr:acme:default:decks@2 /mnt/sysroots/acme/default/decks cloud rw 0 0
+cloud:sr:acme:default:readonly@1 /mnt/sysroots/acme/default/readonly cloud ro 0 0
+";
+        assert_eq!(
+            present_stop_cleanup_dirs(mounts, "q4"),
+            vec!["/mnt/sysroots/acme/default/decks/srv/present/q4".to_string()]
+        );
+        assert_eq!(
+            present_stop_cleanup_dirs("", "q4"),
+            vec!["/mnt/cloud/srv/present/q4".to_string()]
+        );
     }
 }

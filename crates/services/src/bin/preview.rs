@@ -39,8 +39,9 @@ use os_services::preview::{
     MAX_PREVIEW_ASSEMBLED_BYTES, MAX_PREVIEW_CHUNKS, PDF_MAX, PLACES_REL_PATH, PlacesFile,
     PlacesLoadOutcome, PreviewControlReply, PreviewControlReq,
     PreviewHostMsg, PreviewUiMsg, PreviewViewPayload, SystemOsConfig, TEXT_MAX, group_name,
-    load_places_file, load_system_os_config, media_mime_from_name, sanitize_highlight_html,
-    sanitize_svg, save_places_file_atomic, to_cloud_path, validate_game_manifest,
+    load_places_file, load_system_os_config, media_mime_from_name, parse_mounted_cloudfs_paths,
+    sanitize_highlight_html, sanitize_svg, save_places_file_atomic, to_cloud_path,
+    validate_game_manifest,
 };
 use serde_json::{Value, json};
 
@@ -175,11 +176,26 @@ fn lookup_passwd_by_uid(uid: u32) -> Option<(String, String)> {
     os_services::userdb::lookup_passwd_by_uid(uid)
 }
 
+fn is_cloudfs_mount(path: &str) -> bool {
+    os_posix::statfs(Path::new(path))
+        .is_ok_and(|sfs| sfs.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC)
+}
+
+fn has_live_cloudfs_mount() -> bool {
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        let candidates = parse_mounted_cloudfs_paths(&mounts);
+        if candidates.iter().any(|mp| is_cloudfs_mount(mp)) {
+            return true;
+        }
+    }
+    is_cloudfs_mount("/mnt/cloud")
+}
+
 fn is_cloud_signed_in_and_user(uid: u32) -> Option<(String, u32)> {
-    // Check that /mnt/cloud is mounted (`OS_CLOUD_MAGIC`) and read Cloud identity from
-    // `/run/user/<local_uid>/cloud-creds.json` (written `0600` on explicit `cloud_sign_in`).
-    let sfs = os_posix::statfs(Path::new("/mnt/cloud")).ok()?;
-    if sfs.f_type != abi::contract::fs_magic::OS_CLOUD_MAGIC {
+    // Require an active `cloudfs` mount (`/mnt/sysroots/...`, `/mnt/cloud`, or `/` CloudFS root)
+    // and read Cloud identity from `/run/user/<local_uid>/cloud-creds.json` (written `0600` on
+    // explicit `cloud_sign_in`).
+    if !has_live_cloudfs_mount() {
         return None;
     }
     let raw = std::fs::read_to_string(format!("/run/user/{uid}/cloud-creds.json")).ok()?;
@@ -1805,7 +1821,10 @@ impl PreviewApp {
         self.heard.insert(cloud.clone(), [column, row]);
         self.heard.insert(mounted.clone(), [column, row]);
         let mapped = match self.current_path.as_deref() {
-            Some(cur) if to_cloud_path(cur) == cloud => cur.to_owned(),
+            Some(cur) if to_cloud_path(cur) == cloud => {
+                self.heard.insert(cur.to_owned(), [column, row]);
+                cur.to_owned()
+            }
             _ => path.to_owned(),
         };
         self.send_doc_msg(&PreviewHostMsg::PresentUpdate {

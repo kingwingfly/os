@@ -123,7 +123,7 @@ export const SIGNATURE_VERSION = 4;
 export const DELEGATION_VERSION = 4;
 export const ROTATION_VERSION = 3;
 const PROTOCOL_VERSION = 2;
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 const HOST_ADAPTER_VERSION = 2;
 
 const PQC_VERIFY_JS_V = typeof __OS_PQC_VERIFY_JS_V__ === 'string' && __OS_PQC_VERIFY_JS_V__ ? `?v=${__OS_PQC_VERIFY_JS_V__}` : '';

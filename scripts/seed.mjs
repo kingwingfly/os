@@ -158,6 +158,87 @@ export async function seedAuthenticate({
   return auth;
 }
 
+const RETIRED_DEFAULT_SYSROOT = 'sr:default:default:default';
+
+/**
+ * Resolve or provision an explicit generation-bound `cloudfs` claim so `scripts/seed.mjs`
+ * never writes into the retired implicit default authority (`sr:default:default:default`).
+ */
+export async function resolveSeedSysroot({
+  origin,
+  headers,
+  requestedSysroot = '',
+  slug = 'seed',
+  fetchFn = fetch,
+  log = console.log,
+} = {}) {
+  const wanted = String(requestedSysroot || '').trim();
+  if (wanted === RETIRED_DEFAULT_SYSROOT) {
+    throw new Error(`Sysroot ${RETIRED_DEFAULT_SYSROOT} is retired; choose an explicit cloudfs claim.`);
+  }
+  const ctxRes = await fetchFn(`${origin}/api/cloud/context`, { method: 'GET', headers });
+  if (!ctxRes.ok) {
+    throw new Error(`/api/cloud/context: ${ctxRes.status} ${await ctxRes.text()}`);
+  }
+  const ctx = await ctxRes.json();
+  const sysroots = Array.isArray(ctx?.sysroots) ? ctx.sysroots : [];
+
+  const validCloudfs = sr => (
+    sr
+    && sr.backing === 'cloudfs'
+    && typeof sr.id === 'string'
+    && sr.id !== RETIRED_DEFAULT_SYSROOT
+    && Number.isInteger(sr.claim_generation)
+    && sr.claim_generation >= 1
+  );
+
+  if (wanted) {
+    const match = sysroots.find(sr => sr?.id === wanted);
+    if (!match) {
+      throw new Error(`Requested sysroot not found or inaccessible: ${wanted}`);
+    }
+    if (!validCloudfs(match)) {
+      throw new Error(`Requested sysroot ${wanted} is not an active cloudfs claim (backing=${match.backing ?? 'unknown'}).`);
+    }
+    return { sysrootId: match.id, claimGeneration: match.claim_generation };
+  }
+
+  const orgId = String(ctx?.default_org_id || '');
+  const nsId = String(ctx?.default_namespace_id || '');
+  const orgSlug = orgId.startsWith('org:') ? orgId.slice(4) : '';
+  const nsParts = nsId.startsWith('ns:') ? nsId.slice(3).split(':') : [];
+  const nsSlug = nsParts.length === 2 ? nsParts[1] : '';
+  if (!orgSlug || !nsSlug) {
+    throw new Error('Signed-in account has no personal workspace; pass --sysroot <sr:org:ns:slug>.');
+  }
+  const cleanSlug = String(slug || 'seed').trim() || 'seed';
+  const expectedId = `sr:${orgSlug}:${nsSlug}:${cleanSlug}`;
+  const existing = sysroots.find(sr => sr?.id === expectedId && validCloudfs(sr));
+  if (existing) {
+    return { sysrootId: existing.id, claimGeneration: existing.claim_generation };
+  }
+
+  const createUrl = `${origin}/api/cloud/orgs/${encodeURIComponent(orgSlug)}/namespaces/${encodeURIComponent(nsSlug)}/sysroots`;
+  const createRes = await fetchFn(createUrl, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      slug: cleanSlug,
+      display_name: 'Seed Examples',
+      backing: 'cloudfs',
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`Create cloudfs claim ${expectedId} failed: ${createRes.status} ${await createRes.text()}`);
+  }
+  const created = (await createRes.json())?.sysroot;
+  if (!validCloudfs(created)) {
+    throw new Error(`Created sysroot ${expectedId} did not return a valid cloudfs claim generation.`);
+  }
+  log(`Created cloudfs claim ${created.id} (generation ${created.claim_generation}).`);
+  return { sysrootId: created.id, claimGeneration: created.claim_generation };
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -166,6 +247,8 @@ async function main() {
       'root-password': { type: 'string' },
       'recovery-out': { type: 'string' },
       'allow-stdout-recovery-key': { type: 'boolean', default: false },
+      sysroot: { type: 'string' },
+      slug: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
@@ -197,7 +280,19 @@ async function main() {
 
   const cookie = auth.response.headers.getSetCookie().map(set => set.split(';')[0]).find(set => set.startsWith('os_session='));
   if (!cookie) throw new Error('Local login failed: missing os_session cookie');
-  const headers = { Origin: origin, Cookie: cookie };
+  const baseHeaders = { Origin: origin, Cookie: cookie };
+  const { sysrootId, claimGeneration } = await resolveSeedSysroot({
+    origin,
+    headers: baseHeaders,
+    requestedSysroot: values.sysroot || process.env.OS_SYSROOT || '',
+    slug: values.slug || 'seed',
+  });
+  console.log(`Seeding cloudfs claim ${sysrootId} (generation ${claimGeneration})...`);
+  const headers = {
+    ...baseHeaders,
+    'X-OS-Sysroot': sysrootId,
+    'X-OS-Sysroot-Generation': String(claimGeneration),
+  };
   // System calls, as a page makes them: each call's `{ok}` or `{err}`.
   async function sys(calls) {
     const response = await fetch(origin + '/api/sys', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ calls }) });

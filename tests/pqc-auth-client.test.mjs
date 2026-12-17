@@ -84,6 +84,7 @@ import {
 import {
   maskRecoveryKey,
   resolveSeedCredentials,
+  resolveSeedSysroot,
   seedAuthenticate,
 } from '../scripts/seed.mjs';
 
@@ -2010,6 +2011,70 @@ test('B2 & M3 seed.mjs enforces independent root passphrase, exclusive 0600 --re
       false,
       'EEXIST on --recovery-out must fail BEFORE sending /bootstrap-root',
     );
+
+    // Explicit cloudfs claim resolution: rejects retired default, reuses existing claim, or creates personal seed claim.
+    await assert.rejects(
+      () => resolveSeedSysroot({
+        origin: 'http://127.0.0.1:8787',
+        headers: {},
+        requestedSysroot: 'sr:default:default:default',
+        fetchFn: async () => { throw new Error('must not fetch for retired default'); },
+      }),
+      /retired/i,
+    );
+    const createdCalls = [];
+    const mockClaimFetch = async (url, init = {}) => {
+      const p = new URL(url).pathname;
+      if (p === '/api/cloud/context') {
+        return new Response(JSON.stringify({
+          default_org_id: 'org:personal-0',
+          default_namespace_id: 'ns:personal-0:default',
+          sysroots: [
+            { id: 'sr:acme:default:docs', backing: 'cloudfs', claim_generation: 3 },
+            { id: 'sr:acme:default:vol', backing: 'cowfs', claim_generation: 0 },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (p === '/api/cloud/orgs/personal-0/namespaces/default/sysroots' && init.method === 'POST') {
+        createdCalls.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({
+          sysroot: { id: 'sr:personal-0:default:seed', backing: 'cloudfs', claim_generation: 1 },
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    assert.deepEqual(
+      await resolveSeedSysroot({
+        origin: 'http://127.0.0.1:8787',
+        headers: { Origin: 'http://127.0.0.1:8787' },
+        requestedSysroot: 'sr:acme:default:docs',
+        fetchFn: mockClaimFetch,
+        log: () => {},
+      }),
+      { sysrootId: 'sr:acme:default:docs', claimGeneration: 3 },
+    );
+    await assert.rejects(
+      () => resolveSeedSysroot({
+        origin: 'http://127.0.0.1:8787',
+        headers: {},
+        requestedSysroot: 'sr:acme:default:vol',
+        fetchFn: mockClaimFetch,
+        log: () => {},
+      }),
+      /not an active cloudfs claim/i,
+    );
+    assert.deepEqual(
+      await resolveSeedSysroot({
+        origin: 'http://127.0.0.1:8787',
+        headers: { Origin: 'http://127.0.0.1:8787' },
+        fetchFn: mockClaimFetch,
+        log: () => {},
+      }),
+      { sysrootId: 'sr:personal-0:default:seed', claimGeneration: 1 },
+    );
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0].backing, 'cloudfs');
+    assert.equal(createdCalls[0].slug, 'seed');
 
     // Fresh `--recovery-out` writes & fsyncs exact recovery key with mode 0600 BEFORE
     // sending `POST /api/cloud-auth/bootstrap-root`, and redacts stdout!
