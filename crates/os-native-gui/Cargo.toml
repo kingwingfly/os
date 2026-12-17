@@ -1,0 +1,26 @@
+[package]
+name = "os-native-gui"
+version = "0.1.0"
+edition = "2024"
+description = "Native desktop windowing host for os-native (Wayland/X11 tao event loop, wgpu/Software2d Pixel surfaces, and Desktop/Rootless modes)"
+
+[lib]
+name = "os_native_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "os-native-gui"
+path = "src/main.rs"
+
+[dependencies]
+os-abi = { path = "../abi" }
+os-gui-proto = { path = "../gui-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+os-native = { path = "../os-native" }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tao = "0.38"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
