@@ -169,21 +169,33 @@ code {
 
 .settings-main {
   overflow-y: auto;
-  padding: 18px 22px 24px;
+  padding: 18px 22px 72px;
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
+.form-inline-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
 .toast-stack {
   position: fixed;
-  top: 12px;
-  right: 12px;
+  top: auto;
+  bottom: 16px;
+  right: 16px;
   z-index: 9999;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(350px, calc(100vw - 24px));
+  width: min(350px, calc(100vw - 32px));
   pointer-events: none;
 }
 

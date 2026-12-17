@@ -182,11 +182,56 @@ export function installDesktopCompatBridge({
     files: 'Opening Files…',
     mounts: 'Opening Mounts…',
     settings: 'Opening Settings…',
+    sysmon: 'Opening System Monitor…',
     editor: 'Opening Editor…',
     preview: 'Opening Preview…',
     present: 'Opening Present…',
     manual: 'Opening Manual…',
   };
+  let loadingPillEl = null;
+
+  function syncLoadingPill(label) {
+    if (typeof document === 'undefined' || !document.body) return;
+    if (!label) {
+      if (loadingPillEl) {
+        loadingPillEl.hidden = true;
+        loadingPillEl.textContent = '';
+      }
+      return;
+    }
+    if (!loadingPillEl || !loadingPillEl.isConnected) {
+      loadingPillEl = document.createElement('div');
+      loadingPillEl.className = 'desktop-loading-pill';
+      loadingPillEl.dataset.desktopLoadingPill = '1';
+      loadingPillEl.setAttribute('role', 'status');
+      loadingPillEl.setAttribute('aria-live', 'polite');
+      const host = document.querySelector('.topbar-center')
+        || document.querySelector('.topbar')
+        || document.body;
+      host.appendChild(loadingPillEl);
+    }
+    loadingPillEl.textContent = label;
+    loadingPillEl.hidden = false;
+  }
+
+  function withEditorLauncherItem(shellState) {
+    if (!shellState || typeof shellState !== 'object' || !Array.isArray(shellState.launcher_items)) {
+      return shellState;
+    }
+    if (shellState.launcher_items.some(item => item?.app_id === 'editor')) {
+      return shellState;
+    }
+    const items = [...shellState.launcher_items];
+    const filesIdx = items.findIndex(item => item?.app_id === 'files');
+    const editorItem = {
+      app_id: 'editor',
+      label: 'Editor',
+      description: 'Write and edit text files',
+    };
+    if (filesIdx >= 0) items.splice(filesIdx + 1, 0, editorItem);
+    else items.push(editorItem);
+    return { ...shellState, launcher_items: items };
+  }
   let initialTerminalMapped = false;
   let initialFilesMapped = false;
   let preferredBootFocusApp = null;
@@ -314,6 +359,7 @@ export function installDesktopCompatBridge({
       }
     }
     const primary = items.length ? items[items.length - 1].label : null;
+    syncLoadingPill(primary);
     callbacks.onLoading?.({
       label: primary,
       launchingApps: [...launchingApps],
@@ -502,6 +548,43 @@ export function installDesktopCompatBridge({
         mountsRefreshInFlight = false;
       }
     })();
+  }
+
+  function makePrivateUntitledPath() {
+    const now = new Date();
+    const pad2 = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    const rand = Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0');
+    return `~/untitled-${stamp}-${rand}.txt`;
+  }
+
+  async function openEditor(path = null) {
+    if (!desktopActive) await waitDesktopReady();
+    if (!supported || !desktopActive || !port) return null;
+    if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = 'editor';
+    const explicitPath = typeof path === 'string' && path.trim() ? path.trim() : null;
+    const existingId = nativeAppToSurface.get('editor');
+    if (existingId != null && !explicitPath) {
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: existingId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: existingId }).catch(() => {});
+      focusNativeSurface(existingId);
+      return existingId;
+    }
+    const targetPath = explicitPath || makePrivateUntitledPath();
+    const res = await startTrackedAppLaunch('editor', () =>
+      port.request('gui_start', {
+        program: 'editor',
+        argv: ['--', targetPath],
+      }),
+      { force: existingId != null },
+    );
+    const nativeId = nativeAppToSurface.get('editor') ?? await waitForNativeSurface('editor', 5000);
+    if (nativeId != null) {
+      await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
+      await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
+      focusNativeSurface(nativeId);
+    }
+    return res;
   }
 
   async function openPreviewRequest(req, { speaker = false } = {}) {
@@ -1156,7 +1239,9 @@ export function installDesktopCompatBridge({
             status: 'state',
             local,
             cloud,
-            notice: 'Signed out of Cloud.',
+            notice: status?.pending_logout
+              ? 'Signed out locally — remote revocation will retry when online.'
+              : 'Signed out of Cloud.',
           });
         } catch (err) {
           await sendOutcome({
@@ -1788,21 +1873,23 @@ export function installDesktopCompatBridge({
   async function showApp(appId) {
     if (!desktopActive) await waitDesktopReady();
     if (!supported || !desktopActive || !port) return;
-    if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = appId;
-    const nativeId = nativeAppToSurface.get(appId);
+    const normalizedAppId = appId === 'present-app' ? 'present' : appId;
+    if (!initialTerminalMapped || !initialFilesMapped) preferredBootFocusApp = normalizedAppId;
+    const nativeId = nativeAppToSurface.get(normalizedAppId);
     if (nativeId != null) {
       await sendHostInput({ op: 'shell_input', action: { action: 'focus', surface_id: nativeId } }).catch(() => {});
       await sendHostInput({ op: 'focus_request', surface_id: nativeId }).catch(() => {});
       focusNativeSurface(nativeId);
       return;
     }
-    if (appId === 'terminal') await launchTerminal();
-    else if (appId === 'files') await launchFiles();
-    else if (appId === 'mounts') await openMounts('mounted');
-    else if (appId === 'settings') await openSettings('accounts');
-    else if (appId === 'sysmon') await openSysmon('overview');
-    else if (appId === 'present') await openPresent();
-    else if (appId === 'manual') await openManual(null);
+    if (normalizedAppId === 'terminal') await launchTerminal();
+    else if (normalizedAppId === 'files') await launchFiles();
+    else if (normalizedAppId === 'mounts') await openMounts('mounted');
+    else if (normalizedAppId === 'settings') await openSettings('accounts');
+    else if (normalizedAppId === 'sysmon') await openSysmon('overview');
+    else if (normalizedAppId === 'editor') await openEditor();
+    else if (normalizedAppId === 'present') await openPresent();
+    else if (normalizedAppId === 'manual') await openManual(null);
   }
 
   function handleDisplayCmd(cmd) {
@@ -1837,7 +1924,7 @@ export function installDesktopCompatBridge({
       return;
     }
     if (cmd.op === 'shell_state') {
-      callbacks.onShellState?.(cmd.state);
+      callbacks.onShellState?.(withEditorLauncherItem(cmd.state));
       return;
     }
     if (cmd.op === 'launch_app') {
@@ -1852,6 +1939,8 @@ export function installDesktopCompatBridge({
         void openSettings('accounts');
       } else if (id === 'sysmon') {
         void openSysmon('overview');
+      } else if (id === 'editor') {
+        void openEditor();
       } else if (id === 'present') {
         void openPresent();
       } else if (id === 'terminal' || id === 'files') {
@@ -2485,7 +2574,8 @@ export function installDesktopCompatBridge({
     },
     focusApp(appId) {
       if (!supported || !desktopActive) return;
-      const nativeId = nativeAppToSurface.get(appId);
+      const normalizedAppId = appId === 'present-app' ? 'present' : appId;
+      const nativeId = nativeAppToSurface.get(normalizedAppId);
       if (nativeId != null) {
         void sendHostInput({ op: 'focus_request', surface_id: nativeId });
         focusNativeSurface(nativeId);
@@ -2522,6 +2612,7 @@ export function installDesktopCompatBridge({
     refreshSettings() { refreshSettings(); },
     openSysmon(tab = 'overview') { return openSysmon(tab); },
     refreshSysmon() { refreshSysmon(); },
+    openEditor(path = null) { return openEditor(path); },
     openPreview(path) { return openPreview(path); },
     openManual(command = null) { return openManual(command); },
     openSpeaker(path) { return openSpeaker(path); },

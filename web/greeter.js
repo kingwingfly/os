@@ -5,6 +5,12 @@ import './gui/tooltip.js';
 import { kernelCall, kernelPort } from './kernel/protocol.js';
 import { enterSession, sessionTarget } from './session-targets.js';
 import {
+  PENDING_CLOUD_ATTACH_KEY,
+  validateExplicitCloudScope,
+  clearPendingCloudHandoff,
+  renderBootErrorCard,
+} from './cloud-session-binding.js';
+import {
   CLOUD_USERNAME_RE,
   pqcCloudLogin,
   pqcCloudRegister,
@@ -38,26 +44,36 @@ function parseScope(scopeJson, mode) {
     if (['devices', 'volume_ids', 'ro_volume_ids'].includes(key) && Array.isArray(value) && value.every(v => typeof v === 'string')) continue;
     throw new TypeError(`Invalid requested Cloud scope field "${key}".`);
   }
-  return scope;
+  return validateExplicitCloudScope(scope);
 }
 
-function setPendingCloudAttach(payload, scope) {
+function setPendingCloudAttach(payload, scope, localUid = null) {
   try {
     if (!payload) {
-      sessionStorage.removeItem('os-cloud-pending-attach');
+      clearPendingCloudHandoff(sessionStorage);
       return;
     }
     const uid = payload.uid;
     if (typeof uid !== 'number' || !Number.isInteger(uid) || uid < 0) return;
-    sessionStorage.setItem('os-cloud-pending-attach', JSON.stringify({
+    sessionStorage.setItem(PENDING_CLOUD_ATTACH_KEY, JSON.stringify({
       cloudUser: payload.username ?? payload.user ?? 'root',
       cloudUid: uid,
       cloudGid: typeof payload.gid === 'number' && Number.isInteger(payload.gid) ? payload.gid : uid,
       cloudGroups: Array.isArray(payload.groups) ? payload.groups : [],
       ...(typeof payload.user_id === 'string' && payload.user_id ? { userId: payload.user_id } : {}),
+      ...(typeof localUid === 'number' && Number.isInteger(localUid) && localUid >= 0 ? { localUid } : {}),
       scope,
     }));
   } catch { /* ignore storage restrictions */ }
+}
+
+async function currentLocalUidBestEffort() {
+  try {
+    const who = await localAccount();
+    return Number.isInteger(who?.uid) && who.uid >= 0 ? who.uid : null;
+  } catch {
+    return null;
+  }
 }
 
 async function greeterCall(op, args, scope) {
@@ -69,7 +85,7 @@ async function greeterCall(op, args, scope) {
     if (expected?.signed_in) {
       const cloud = await cloudAccount();
       if (!cloud || cloud.uid !== expected.uid) throw new Error('The Cloud account changed. Refresh to try again.');
-      setPendingCloudAttach(cloud, scope);
+      setPendingCloudAttach(cloud, scope, await currentLocalUidBestEffort());
       return cloud;
     }
     const local = await localAccount();
@@ -109,7 +125,7 @@ async function greeterCall(op, args, scope) {
           title: 'Save Your One-Time Root Recovery Key',
           subtitle: 'Root account ready. Save this one-time recovery key offline — it will not be shown again.',
           badgeLabel: 'PQC',
-          badgeTooltip: '256-bit CNSA 2.0 recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
+          badgeTooltip: '256-bit post-quantum recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
           secretText: recovery_key_display,
           filename: 'os-root-recovery-key.txt',
           username: 'root',
@@ -156,7 +172,7 @@ async function greeterCall(op, args, scope) {
           title: 'Save Your Account Recovery Key',
           subtitle: 'Your encrypted vault is ready. Save this one-time recovery key offline before continuing — it will not be shown again.',
           badgeLabel: 'PQC',
-          badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
+          badgeTooltip: 'Encrypted on this device · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
           secretText: formatRecoveryKeyDisplay(enrolled.recovery_key_display),
           filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
           username: body.username ?? body.user ?? username,
@@ -172,7 +188,7 @@ async function greeterCall(op, args, scope) {
       gid: body.gid,
       groups: body.groups,
       user_id: body.user_id,
-    }, scope);
+    }, scope, await currentLocalUidBestEffort());
     return body;
   }
   if (op === 'register') {
@@ -205,7 +221,7 @@ async function greeterCall(op, args, scope) {
           title: 'Save & Verify Your One-Time Recovery Key',
           subtitle: 'Account created. Copy or download this recovery key offline and verify two groups below — it will not be shown again.',
           badgeLabel: 'PQC',
-          badgeTooltip: 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
+          badgeTooltip: 'Encrypted on this device · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM',
           secretText: displayKey,
           filename: `os-recovery-key-${user_id || cleanUser}.txt`,
           username: regBody?.username ?? cleanUser,
@@ -243,7 +259,7 @@ async function greeterCall(op, args, scope) {
       gid: body.gid,
       groups: body.groups,
       user_id: body.user_id,
-    }, scope);
+    }, scope, await currentLocalUidBestEffort());
     return body;
   }
   if (op === 'logout') {
@@ -312,10 +328,13 @@ window.osGreeter = {
     has_password: false,
     accounts: [],
   })),
-  switchLocalUser: async (username, password = '') => kernelCall('gui_greeter_switch_user', {
-    username: String(username ?? ''),
-    password: typeof password === 'string' ? password : '',
-  }),
+  switchLocalUser: async (username, password = '') => {
+    setPendingCloudAttach(null);
+    return kernelCall('gui_greeter_switch_user', {
+      username: String(username ?? ''),
+      password: typeof password === 'string' ? password : '',
+    });
+  },
   pqcCloudLogin: (username, password, opts = {}) => pqcCloudLogin(username, password, { origin: location.origin, ...opts }),
   pqcCloudRegister: (username, password, opts = {}) => pqcCloudRegister(username, password, { origin: location.origin, ...opts }),
   cloudRegister: (username, password, scope, opts = {}) => greeterCall('register', { username, password, ...opts }, scope),
@@ -343,6 +362,7 @@ window.osGreeter = {
   },
   lifecycle: async operation => {
     if (!['end', 'reboot'].includes(operation)) throw new TypeError('Unknown session operation.');
+    setPendingCloudAttach(null);
     if (operation === 'end') {
       if (!session?.id) await inspectControls();
       if (!session?.id) throw new Error('Refresh the account before ending its session.');
@@ -396,6 +416,18 @@ window.osGreeter = {
     });
   },
 };
-verifyRelease().then(() => init()).catch(() => {
-  document.getElementById('app').textContent = 'Sign-in could not load. Refresh to try again.';
+function renderGreeterLoadError(error) {
+  renderBootErrorCard(document.getElementById('app'), {
+    title: 'Sign-in could not load',
+    message: navigator.onLine === false
+      ? 'You appear to be offline and the sign-in assets are not cached. Reconnect and retry, or open the Boot & Recovery Menu.'
+      : 'A required system asset failed verification or could not be loaded. Retry, open the local desktop, or use the Boot & Recovery Menu.',
+    error,
+    includeDesktopLink: true,
+  });
+}
+
+verifyRelease().then(() => init()).catch(error => {
+  console.error(error);
+  renderGreeterLoadError(error);
 });

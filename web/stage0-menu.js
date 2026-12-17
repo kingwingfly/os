@@ -189,7 +189,7 @@ function buildCloudPresetEntry(sr) {
     title: sr.display_name
       ? `${sr.display_name} (${sr.org_slug}/${sr.namespace_slug}/${sr.slug})`
       : `OS Cloud (${sr.org_slug}/${sr.namespace_slug}/${sr.slug})`,
-    version: '2.0.0-os',
+    version: '1.0.0',
     machine_id: null,
     sort_key: 'os-cloud',
     linux: '/vmlinuz-os-wasm',
@@ -214,15 +214,15 @@ function failureHeading(failureOrKind) {
     return failureHeading(failureOrKind.kind);
   }
   switch (failureOrKind) {
-    case 'amutable_legacy_etc_reset_required': return 'Legacy Root Format Requires Reset';
-    case 'legacy_profile': return 'Legacy Pre-PQC Profile Detected';
+    case 'amutable_legacy_etc_reset_required': return 'Incompatible Root Format — Reset Required';
+    case 'legacy_profile': return 'Incompatible Boot Profile — Reset Required';
     case 'cloud_auth_required': return 'Cloud Sign-In Required';
     case 'cloud_offline': return 'Cloud Sysroot Unreachable';
     case 'not_bootable': return 'Root Filesystem Is Not Bootable';
     case 'subvol_missing': return 'Subvolume Not Found';
     case 'volume_missing': return 'Volume Not Found';
     case 'stage0_inspect_failed': return 'Boot Menu Inspection Failed';
-    default: return 'Stage 1 Boot Halted';
+    default: return 'Boot Halted';
   }
 }
 
@@ -287,6 +287,28 @@ export function installStage0BootMenu() {
   let factoryResetCloudTenantDraft = '';
   let factoryResetCloudVolumeDraft = '';
   let factoryResetError = null;
+  let pendingStorageReset = null; // null | 'legacy_profile' | 'legacy_root'
+  let pendingStorageResetKey = null;
+  let storageResetAckChecked = false;
+
+  function storageResetTargetKey(kind, failure) {
+    if (!kind || !failure) return null;
+    if (kind === 'legacy_root' && failure.kind !== 'amutable_legacy_etc_reset_required') return null;
+    if (kind === 'legacy_profile' && failure.kind !== 'legacy_profile') return null;
+    return JSON.stringify([
+      kind,
+      failure.kind || '',
+      typeof failure.volume_uuid === 'string' ? failure.volume_uuid : '',
+      typeof failure.entry_id === 'string' ? failure.entry_id : '',
+      typeof failure.detail === 'string' ? failure.detail : '',
+    ]);
+  }
+
+  function clearPendingStorageReset() {
+    pendingStorageReset = null;
+    pendingStorageResetKey = null;
+    storageResetAckChecked = false;
+  }
   let activeCrypttabPrompt = null;
   let crypttabSubmitting = false;
   let crypttabBackdropEl = null;
@@ -654,7 +676,7 @@ export function installStage0BootMenu() {
     if (!host) {
       crypttabStandaloneEl = document.createElement('section');
       crypttabStandaloneEl.className = 'stage0-menu-overlay stage0-crypttab-standalone';
-      crypttabStandaloneEl.setAttribute('aria-label', 'Stage 1 Encrypted Volume Prompt');
+      crypttabStandaloneEl.setAttribute('aria-label', 'Encrypted Volume Prompt');
       document.body.appendChild(crypttabStandaloneEl);
       host = crypttabStandaloneEl;
     }
@@ -677,7 +699,7 @@ export function installStage0BootMenu() {
     title.id = titleId;
     title.className = 'stage0-crypttab-title';
     title.textContent = 'Unlock Encrypted Volume';
-    title.setAttribute('data-tooltip', 'Stage 1 crypttab volume unlock');
+    title.setAttribute('data-tooltip', 'Encrypted volume unlock (crypttab)');
     title.setAttribute('data-tooltip-align', 'start');
     head.appendChild(title);
     if (prompt.readonly) {
@@ -1124,7 +1146,8 @@ export function installStage0BootMenu() {
     if (busy || !state) return;
     stopCountdown();
     busy = true;
-    statusNote = 'Resetting legacy pre-PQC profile…';
+    clearPendingStorageReset();
+    statusNote = 'Resetting incompatible boot profile…';
     render();
     try {
       await kernelPort().request('stage0_reset_legacy_profile', {});
@@ -1133,11 +1156,11 @@ export function installStage0BootMenu() {
       if (Array.isArray(fresh?.cloudEntries)) state.cloudEntries = fresh.cloudEntries;
       state.failure = fresh?.failure ?? null;
       busy = false;
-      statusNote = 'Legacy pre-PQC profile reset. Select a boot entry to continue.';
+      statusNote = 'Boot profile reset. Select a boot entry to continue.';
       render();
     } catch (err) {
       busy = false;
-      statusNote = `Failed to reset legacy profile: ${err?.detail || err?.message || err}`;
+      statusNote = `Failed to reset boot profile: ${err?.detail || err?.message || err}`;
       render();
     }
   }
@@ -1146,7 +1169,8 @@ export function installStage0BootMenu() {
     if (busy || !state) return;
     stopCountdown();
     busy = true;
-    statusNote = 'Resetting legacy root volume…';
+    clearPendingStorageReset();
+    statusNote = 'Resetting incompatible root volume…';
     render();
     try {
       const volumeUuid = typeof state.failure?.volume_uuid === 'string' ? state.failure.volume_uuid : '';
@@ -1156,11 +1180,11 @@ export function installStage0BootMenu() {
       if (Array.isArray(fresh?.cloudEntries)) state.cloudEntries = fresh.cloudEntries;
       state.failure = fresh?.failure ?? null;
       busy = false;
-      statusNote = 'Legacy root reset. Select a boot entry to initialize a clean system root.';
+      statusNote = 'Root volume reset. Select a boot entry to initialize a clean system root.';
       render();
     } catch (err) {
       busy = false;
-      statusNote = `Failed to reset legacy root volume: ${err?.detail || err?.message || err}`;
+      statusNote = `Failed to reset root volume: ${err?.detail || err?.message || err}`;
       render();
     }
   }
@@ -1230,7 +1254,7 @@ export function installStage0BootMenu() {
             title: 'Save Your One-Time Root Recovery Key',
             subtitle: 'Root account ready. Save this one-time recovery key offline — it will not be shown again.',
             badgeLabel: 'PQC',
-            badgeTooltip: '256-bit CNSA 2.0 recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
+            badgeTooltip: '256-bit post-quantum recovery key (ML-KEM-1024 + ML-DSA-87). Deployment bootstrap secret is now disabled.',
             secretText: recovery_key_display,
             filename: 'os-root-recovery-key.txt',
             requireAck: true,
@@ -1320,8 +1344,12 @@ export function installStage0BootMenu() {
         editorOpen = false;
         showSignIn = false;
         showCloudEspPanel = false;
+        showFactoryResetModal = false;
+        factoryResetConfirmDraft = '';
+        factoryResetError = null;
+        clearPendingStorageReset();
         render();
-      } else if (e.key === 'Enter' && e.target?.dataset?.stage0CmdlineInput) {
+      } else if (e.key === 'Enter' && Object.hasOwn(e.target?.dataset || {}, 'stage0CmdlineInput')) {
         e.preventDefault();
         void bootSelected();
       }
@@ -1332,13 +1360,20 @@ export function installStage0BootMenu() {
       return;
     }
     if (e.key === 'Escape') {
-      if (editorOpen || showSignIn || showCloudEspPanel) {
+      if (editorOpen || showSignIn || showCloudEspPanel || showFactoryResetModal || pendingStorageReset) {
         e.preventDefault();
         editorOpen = false;
         showSignIn = false;
         showCloudEspPanel = false;
+        showFactoryResetModal = false;
+        factoryResetConfirmDraft = '';
+        factoryResetError = null;
+        clearPendingStorageReset();
         render();
       }
+      return;
+    }
+    if (showFactoryResetModal || pendingStorageReset) {
       return;
     }
     const entries = combinedEntries();
@@ -1357,6 +1392,9 @@ export function installStage0BootMenu() {
         render();
       }
     } else if (e.key === 'Enter') {
+      if ((tag === 'button' || tag === 'a') && !Object.hasOwn(e.target?.dataset || {}, 'stage0EntryIdx')) {
+        return;
+      }
       e.preventDefault();
       void bootSelected();
     } else if (e.key === 'e' || e.key === 'E') {
@@ -1385,7 +1423,7 @@ export function installStage0BootMenu() {
       rootEl.dataset.stage0Menu = '1';
       rootEl.setAttribute('role', 'dialog');
       rootEl.setAttribute('aria-modal', 'true');
-      rootEl.setAttribute('aria-label', 'Stage 0 Boot Menu');
+      rootEl.setAttribute('aria-label', 'Boot Menu');
       document.body.appendChild(rootEl);
       rootEl.addEventListener('pointerdown', onRootPointerDown, true);
       document.addEventListener('keydown', onKeyDown, true);
@@ -1424,11 +1462,20 @@ export function installStage0BootMenu() {
       /^(?:ephemeral|tmpfs:ephemeral|(?:cowfs:)?UUID=[A-Za-z0-9_.:-]{1,128})$/.test(parseBootCmdline(entryOptionsString(e)).root));
     const localEntry = localEntries.find(e => e.id === 'os-local.conf') ?? localEntries[0];
 
+    if (pendingStorageReset) {
+      const currentKey = storageResetTargetKey(pendingStorageReset, state.failure);
+      if (!currentKey || currentKey !== pendingStorageResetKey) {
+        clearPendingStorageReset();
+      }
+    }
+    const modalOpen = showFactoryResetModal || Boolean(pendingStorageReset);
+    const bgDisabled = busy || modalOpen;
+
     let failureHtml = '';
     if (failure) {
       const enoexecHint = failureIsEnoexec
         && !/native ELF/i.test(`${failure.message ?? ''} ${failure.detail ?? ''}`)
-        ? '<div class="stage0-alert-detail">Native ELF binaries cannot execute as WebAssembly Stage 2 init. Select a valid wasm32 boot entry or edit the kernel command line.</div>'
+        ? '<div class="stage0-alert-detail">Native ELF binaries cannot execute as WebAssembly init. Select a valid wasm32 boot entry or edit the kernel command line.</div>'
         : '';
       const errnoAttr = failureIsEnoexec
         ? ' data-stage0-failure-errno="ENOEXEC"'
@@ -1440,12 +1487,12 @@ export function installStage0BootMenu() {
           ${failure.detail ? `<div class="stage0-alert-detail">${escHtml(failure.detail)}</div>` : ''}
           ${enoexecHint}
           <div class="stage0-alert-actions">
-            ${failure.kind === 'amutable_legacy_etc_reset_required' ? `<button type="button" class="primary" data-stage0-reset-legacy-root ${busy ? 'disabled' : ''}>Reset Legacy Root Volume</button>` : ''}
-            ${failure.kind === 'legacy_profile' ? `<button type="button" class="primary" data-stage0-reset-legacy-profile ${busy ? 'disabled' : ''}>Reset Legacy Profile</button>` : ''}
-            ${failure.kind === 'cloud_auth_required' ? `<button type="button" class="primary" data-stage0-toggle-signin>Sign in to Cloud</button>` : ''}
-            <button type="button" data-stage0-retry ${busy ? 'disabled' : ''}>Retry Selected</button>
-            ${localEntry ? `<button type="button" data-stage0-boot-local ${busy ? 'disabled' : ''}>Boot Local OS (${escHtml(entryQualifiedId(localEntry))})</button>` : ''}
-            ${localEntry && localDefaultQid !== entryQualifiedId(localEntry) ? `<button type="button" data-stage0-reset-local-default ${busy ? 'disabled' : ''}>Set Local as Default</button>` : ''}
+            ${failure.kind === 'amutable_legacy_etc_reset_required' ? `<button type="button" class="primary" data-stage0-reset-legacy-root ${bgDisabled ? 'disabled' : ''}>Reset Root Volume…</button>` : ''}
+            ${failure.kind === 'legacy_profile' ? `<button type="button" class="primary" data-stage0-reset-legacy-profile ${bgDisabled ? 'disabled' : ''}>Reset Boot Profile…</button>` : ''}
+            ${failure.kind === 'cloud_auth_required' ? `<button type="button" class="primary" data-stage0-toggle-signin ${bgDisabled ? 'disabled' : ''}>Sign in to Cloud</button>` : ''}
+            <button type="button" data-stage0-retry ${bgDisabled ? 'disabled' : ''}>Retry Selected</button>
+            ${localEntry ? `<button type="button" data-stage0-boot-local ${bgDisabled ? 'disabled' : ''}>Boot Local OS (${escHtml(entryQualifiedId(localEntry))})</button>` : ''}
+            ${localEntry && localDefaultQid !== entryQualifiedId(localEntry) ? `<button type="button" data-stage0-reset-local-default ${bgDisabled ? 'disabled' : ''}>Set Local as Default</button>` : ''}
           </div>
         </div>
       `;
@@ -1453,7 +1500,7 @@ export function installStage0BootMenu() {
 
     const signInHtml = showSignIn ? `
       <form class="stage0-signin" data-stage0-signin-form>
-        <div class="stage0-signin-title">Cloud Sign-In <span class="pqc-badge" tabindex="0" data-tooltip="Post-quantum authentication (CNSA 2.0: ML-KEM-1024 + ML-DSA-87)">PQC</span></div>
+        <div class="stage0-signin-title">Cloud Sign-In <span class="pqc-badge" tabindex="0" data-tooltip="Post-quantum authentication (ML-KEM-1024 + ML-DSA-87)">PQC</span></div>
         <div class="stage0-signin-fields">
           <input type="text" name="username" placeholder="Username (e.g. root)" autocomplete="username" required data-stage0-user>
           <input type="password" name="password" placeholder="Password" autocomplete="current-password" required data-stage0-pass>
@@ -1548,6 +1595,27 @@ export function installStage0BootMenu() {
       </form>
     ` : '';
 
+    const storageResetModalHtml = pendingStorageReset ? `
+      <form class="stage0-factory-reset-modal stage0-storage-reset-modal" role="dialog" aria-modal="true" aria-label="Confirm Storage Reset" data-stage0-storage-reset-dialog="1" data-stage0-storage-reset-kind="${escHtml(pendingStorageReset)}">
+        <div class="stage0-factory-reset-title">${pendingStorageReset === 'legacy_root' ? 'Confirm Root Volume Reset' : 'Confirm Boot Profile Reset'}</div>
+        <div class="stage0-factory-reset-desc">
+          ${pendingStorageReset === 'legacy_root'
+            ? 'This permanently erases the incompatible local root volume so a clean system root can be initialized.'
+            : 'This permanently clears cached offline boot profile metadata so you can start fresh with verified releases.'}
+        </div>
+        <div class="stage0-factory-reset-cloud-row">
+          <label>
+            <input type="checkbox" data-stage0-storage-reset-ack ${storageResetAckChecked ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+            I understand this permanently erases the affected local storage.
+          </label>
+        </div>
+        <div class="stage0-factory-reset-actions">
+          <button type="submit" class="stage0-danger-btn" data-stage0-storage-reset-confirm ${busy || !storageResetAckChecked ? 'disabled' : ''}>Confirm Reset</button>
+          <button type="button" data-stage0-storage-reset-cancel ${busy ? 'disabled' : ''}>Cancel</button>
+        </div>
+      </form>
+    ` : '';
+
     const bootAttemptsMap = state.esp?.boot_attempts && typeof state.esp.boot_attempts === 'object'
       ? state.esp.boot_attempts
       : {};
@@ -1583,7 +1651,7 @@ export function installStage0BootMenu() {
         }
       }
       return `
-        <button type="button" role="option" aria-selected="${isSel ? 'true' : 'false'}" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(qid)}" data-stage0-entry-bare-id="${escHtml(entry.id)}" data-stage0-entry-source="${escHtml(sourceKind)}" ${busy ? 'disabled' : ''}>
+        <button type="button" role="option" aria-selected="${isSel ? 'true' : 'false'}" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(qid)}" data-stage0-entry-bare-id="${escHtml(entry.id)}" data-stage0-entry-source="${escHtml(sourceKind)}" ${bgDisabled ? 'disabled' : ''}>
           <div class="stage0-entry-main">
             <span class="stage0-entry-cursor">${isSel ? '▶' : ''}</span>
             <span class="stage0-entry-title">${escHtml(entry.title || entry.id)}</span>
@@ -1622,7 +1690,7 @@ export function installStage0BootMenu() {
       <div class="stage0-card">
         <header class="stage0-header">
           <div>
-            <div class="stage0-eyebrow" tabindex="0" data-tooltip="Stage 0 systemd-boot (BLS Type #1) · Local /boot ESP primary" data-tooltip-align="start">OS BOOT LOADER</div>
+            <div class="stage0-eyebrow" tabindex="0" data-tooltip="Boot loader (BLS Type #1) · Local /boot ESP primary" data-tooltip-align="start">OS BOOT LOADER</div>
             <h1>Select Boot Entry</h1>
           </div>
           <div class="stage0-meta">
@@ -1631,10 +1699,10 @@ export function installStage0BootMenu() {
             ${loadedCloudEspPills}
             ${cloudContextUser
               ? `<span class="stage0-pill cloud">Cloud: ${escHtml(cloudContextUser)}</span>`
-              : `<button type="button" class="stage0-link-btn" data-stage0-load-cloud-presets data-tooltip="Load Cloud boot presets" ${busy ? 'disabled' : ''}>Cloud Presets</button>
-                 <button type="button" class="stage0-link-btn" data-stage0-toggle-signin data-tooltip="Sign in to Cloud for remote boot presets">Sign in…</button>`}
-            <button type="button" class="stage0-link-btn stage0-cloud-esp-toggle" data-stage0-toggle-cloud-esp data-tooltip="Load a read-only Cloud /boot volume" aria-expanded="${showCloudEspPanel ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${escHtml(cloudEspToggleLabel)}</button>
-            <button type="button" class="stage0-theme-btn" data-stage0-theme-toggle aria-label="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" aria-pressed="${currentTheme === 'dark' ? 'true' : 'false'}" data-tooltip="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" data-tooltip-align="end">
+              : `<button type="button" class="stage0-link-btn" data-stage0-load-cloud-presets data-tooltip="Load Cloud boot presets" ${bgDisabled ? 'disabled' : ''}>Cloud Presets</button>
+                 <button type="button" class="stage0-link-btn" data-stage0-toggle-signin data-tooltip="Sign in to Cloud for remote boot presets" ${bgDisabled ? 'disabled' : ''}>Sign in…</button>`}
+            <button type="button" class="stage0-link-btn stage0-cloud-esp-toggle" data-stage0-toggle-cloud-esp data-tooltip="Load a read-only Cloud /boot volume" aria-expanded="${showCloudEspPanel ? 'true' : 'false'}" ${bgDisabled ? 'disabled' : ''}>${escHtml(cloudEspToggleLabel)}</button>
+            <button type="button" class="stage0-theme-btn" data-stage0-theme-toggle aria-label="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" aria-pressed="${currentTheme === 'dark' ? 'true' : 'false'}" data-tooltip="Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme" data-tooltip-align="end" ${bgDisabled ? 'disabled' : ''}>
               ${themeToggleIconSvg(currentTheme)}
               <span>${currentTheme === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
@@ -1646,6 +1714,7 @@ export function installStage0BootMenu() {
         ${signInHtml}
         ${cloudEspPanelHtml}
         ${factoryResetModalHtml}
+        ${storageResetModalHtml}
 
         <div class="stage0-list" role="listbox" aria-label="Boot entries">
           ${listHtml || '<div class="stage0-empty">No boot entries found in /boot/loader/entries/.</div>'}
@@ -1658,11 +1727,11 @@ export function installStage0BootMenu() {
 
         <footer class="stage0-footer">
           <div class="stage0-actions">
-            <button type="button" class="primary" data-stage0-boot-btn data-tooltip="Boot selected entry (Enter)" ${busy || !active ? 'disabled' : ''}>Boot</button>
-            ${state.esp?.loader?.editor !== false ? `<button type="button" data-stage0-edit-btn data-tooltip="Edit kernel options (e)" ${busy || !active ? 'disabled' : ''}>${editorOpen ? 'Close Editor' : 'Edit Options'}</button>` : ''}
-            <button type="button" data-stage0-default-btn ${busy || !active || activeIsCloudEsp ? 'disabled' : ''} data-tooltip="${activeIsCloudEsp ? 'Local /boot ESP default only accepts local entries' : 'Set as default boot entry (d)'}">Set Default</button>
-            ${active?._source === 'cloud-preset' ? `<button type="button" data-stage0-save-btn data-tooltip="Save Cloud preset to /boot (s)" ${busy ? 'disabled' : ''}>Save to /boot</button>` : ''}
-            <button type="button" class="stage0-danger-btn" data-stage0-factory-reset data-tooltip="Erase local /var data and keys" ${busy ? 'disabled' : ''}>Factory Reset…</button>
+            <button type="button" class="primary" data-stage0-boot-btn data-tooltip="Boot selected entry (Enter)" ${bgDisabled || !active ? 'disabled' : ''}>Boot</button>
+            ${state.esp?.loader?.editor !== false ? `<button type="button" data-stage0-edit-btn data-tooltip="Edit kernel options (e)" ${bgDisabled || !active ? 'disabled' : ''}>${editorOpen ? 'Close Editor' : 'Edit Options'}</button>` : ''}
+            <button type="button" data-stage0-default-btn ${bgDisabled || !active || activeIsCloudEsp ? 'disabled' : ''} data-tooltip="${activeIsCloudEsp ? 'Local /boot ESP default only accepts local entries' : 'Set as default boot entry (d)'}">Set Default</button>
+            ${active?._source === 'cloud-preset' ? `<button type="button" data-stage0-save-btn data-tooltip="Save Cloud preset to /boot (s)" ${bgDisabled ? 'disabled' : ''}>Save to /boot</button>` : ''}
+            <button type="button" class="stage0-danger-btn" data-stage0-factory-reset data-tooltip="Erase local /var data and keys" ${bgDisabled ? 'disabled' : ''}>Factory Reset…</button>
           </div>
           <div class="stage0-hints">↑/↓ select · Enter boot · e edit · d default (local only) · s save preset</div>
         </footer>
@@ -1698,8 +1767,50 @@ export function installStage0BootMenu() {
     });
     rootEl.querySelector('[data-stage0-boot-btn]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-retry]')?.addEventListener('click', () => void bootSelected());
-    rootEl.querySelector('[data-stage0-reset-legacy-profile]')?.addEventListener('click', () => void resetLegacyProfile());
-    rootEl.querySelector('[data-stage0-reset-legacy-root]')?.addEventListener('click', () => void resetLegacyRootVolume());
+    rootEl.querySelector('[data-stage0-reset-legacy-profile]')?.addEventListener('click', () => {
+      const targetKey = storageResetTargetKey('legacy_profile', state?.failure);
+      if (!targetKey) return;
+      pauseCountdown({ updateDom: false });
+      showFactoryResetModal = false;
+      pendingStorageReset = 'legacy_profile';
+      pendingStorageResetKey = targetKey;
+      storageResetAckChecked = false;
+      render();
+      rootEl.querySelector('[data-stage0-storage-reset-ack]')?.focus();
+    });
+    rootEl.querySelector('[data-stage0-reset-legacy-root]')?.addEventListener('click', () => {
+      const targetKey = storageResetTargetKey('legacy_root', state?.failure);
+      if (!targetKey) return;
+      pauseCountdown({ updateDom: false });
+      showFactoryResetModal = false;
+      pendingStorageReset = 'legacy_root';
+      pendingStorageResetKey = targetKey;
+      storageResetAckChecked = false;
+      render();
+      rootEl.querySelector('[data-stage0-storage-reset-ack]')?.focus();
+    });
+    rootEl.querySelector('[data-stage0-storage-reset-ack]')?.addEventListener('change', e => {
+      storageResetAckChecked = Boolean(e.target.checked);
+      const btn = rootEl?.querySelector('[data-stage0-storage-reset-confirm]');
+      if (btn) btn.disabled = busy || !storageResetAckChecked;
+    });
+    rootEl.querySelector('[data-stage0-storage-reset-cancel]')?.addEventListener('click', () => {
+      clearPendingStorageReset();
+      render();
+    });
+    rootEl.querySelector('[data-stage0-storage-reset-dialog]')?.addEventListener('submit', e => {
+      e.preventDefault();
+      if (busy || !storageResetAckChecked) return;
+      const kind = pendingStorageReset;
+      const currentKey = storageResetTargetKey(kind, state?.failure);
+      if (!currentKey || currentKey !== pendingStorageResetKey) {
+        clearPendingStorageReset();
+        render();
+        return;
+      }
+      if (kind === 'legacy_profile') void resetLegacyProfile();
+      else if (kind === 'legacy_root') void resetLegacyRootVolume();
+    });
     rootEl.querySelector('[data-stage0-boot-local]')?.addEventListener('click', () => {
       if (localEntry) void bootSelected(localEntry);
     });
@@ -1872,6 +1983,10 @@ export function installStage0BootMenu() {
     if (!state.cloudSignedIn) clearCloudPresets();
     busy = false;
     statusNote = '';
+    showFactoryResetModal = false;
+    factoryResetConfirmDraft = '';
+    factoryResetError = null;
+    clearPendingStorageReset();
     showSignIn = state.failure?.kind === 'cloud_auth_required';
 
     const entries = combinedEntries();

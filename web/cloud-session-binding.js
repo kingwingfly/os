@@ -11,7 +11,317 @@
 //   or server session expiry/mismatch.
 
 export const CLOUD_SESSION_BINDING_KEY = 'os-cloud-session-binding-v1';
+export const PENDING_CLOUD_ATTACH_KEY = 'os-cloud-pending-attach';
 const MAX_BINDINGS = 16;
+
+export function validateExplicitCloudScope(scope) {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope) || Object.getPrototypeOf(scope) !== Object.prototype) {
+    throw new TypeError('Explicit Cloud scope object is required.');
+  }
+  const hasVolumeIds = scope.volume_ids !== undefined;
+  if (hasVolumeIds && !Array.isArray(scope.volume_ids)) {
+    throw new TypeError('Cloud volume_ids must be an array of strings.');
+  }
+  const normalizedVolumeIds = hasVolumeIds
+    ? scope.volume_ids.map(v => {
+        if (typeof v !== 'string') throw new TypeError('Cloud volume_ids entries must be strings.');
+        return v.trim();
+      }).filter(Boolean)
+    : [];
+  if (scope.volumes !== true && normalizedVolumeIds.length > 0) {
+    throw new TypeError('Cloud volume_ids require Cloud volume access to be enabled.');
+  }
+  if (scope.ro_volume_ids !== undefined) {
+    if (!Array.isArray(scope.ro_volume_ids) || !scope.ro_volume_ids.every(v => typeof v === 'string')) {
+      throw new TypeError('Cloud ro_volume_ids must be an array of strings.');
+    }
+  }
+  if (
+    (scope.registry_pull === true || scope.registry_push === true)
+    && (!Array.isArray(scope.registry_repos) || scope.registry_repos.filter(r => typeof r === 'string' && r.trim()).length === 0)
+  ) {
+    throw new TypeError('Cloud registry access requires explicit registry_repos.');
+  }
+  if (scope.volumes === true) {
+    const unchanged = Array.isArray(scope.volume_ids)
+      && scope.volume_ids.length === normalizedVolumeIds.length
+      && scope.volume_ids.every((v, i) => v === normalizedVolumeIds[i]);
+    return unchanged ? scope : { ...scope, volume_ids: normalizedVolumeIds };
+  }
+  return scope;
+}
+
+export function clearPendingCloudHandoff(storage = globalThis.sessionStorage) {
+  if (!storage || typeof storage.removeItem !== 'function') return false;
+  try {
+    storage.removeItem(PENDING_CLOUD_ATTACH_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearCloudAttachBanner(doc = globalThis.document) {
+  try {
+    doc?.querySelector?.('[data-cloud-attach-banner]')?.remove();
+  } catch { /* ignore */ }
+}
+
+export function renderCloudAttachBanner({
+  doc = globalThis.document,
+  state = 'info',
+  message = '',
+  onRetry = null,
+  onOpenSettings = null,
+  onDismiss = null,
+} = {}) {
+  if (!doc || !doc.body) return null;
+  clearCloudAttachBanner(doc);
+  const banner = doc.createElement('aside');
+  banner.className = `cloud-attach-banner cloud-attach-banner-${state}`;
+  banner.dataset.cloudAttachBanner = state;
+  banner.setAttribute('role', state === 'error' ? 'alert' : 'status');
+
+  const text = doc.createElement('span');
+  text.className = 'cloud-attach-banner-text';
+  text.textContent = message;
+  banner.append(text);
+
+  const actions = doc.createElement('div');
+  actions.className = 'cloud-attach-banner-actions';
+  if (typeof onRetry === 'function') {
+    const retryBtn = doc.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'cloud-attach-btn cloud-attach-btn-primary';
+    retryBtn.dataset.cloudAttachRetry = '1';
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', () => { void onRetry(); });
+    actions.append(retryBtn);
+  }
+  if (typeof onOpenSettings === 'function') {
+    const settingsBtn = doc.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'cloud-attach-btn';
+    settingsBtn.dataset.cloudAttachSettings = '1';
+    settingsBtn.textContent = 'Open Settings';
+    settingsBtn.addEventListener('click', () => { void onOpenSettings(); });
+    actions.append(settingsBtn);
+  }
+  if (typeof onDismiss === 'function') {
+    const dismissBtn = doc.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'cloud-attach-btn';
+    dismissBtn.dataset.cloudAttachDismiss = '1';
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', () => {
+      onDismiss();
+      clearCloudAttachBanner(doc);
+    });
+    actions.append(dismissBtn);
+  }
+  if (actions.childNodes.length > 0) banner.append(actions);
+
+  const topbar = doc.querySelector('.topbar');
+  if (topbar?.parentNode) topbar.after(banner);
+  else doc.body.prepend(banner);
+  return banner;
+}
+
+export function renderBootErrorCard(root, {
+  doc = globalThis.document,
+  title = 'System could not start',
+  message = 'Retry or open the Boot & Recovery Menu to inspect your system.',
+  error = null,
+  includeDesktopLink = true,
+  onRetry = () => globalThis.location?.reload?.(),
+} = {}) {
+  if (!root || !doc) return null;
+  root.replaceChildren();
+  const card = doc.createElement('section');
+  card.className = 'boot-error-card';
+  card.setAttribute('role', 'alert');
+
+  const h1 = doc.createElement('h1');
+  h1.textContent = title;
+  const msg = doc.createElement('p');
+  msg.textContent = message;
+
+  const actions = doc.createElement('div');
+  actions.className = 'boot-error-actions';
+  const retryBtn = doc.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'primary';
+  retryBtn.textContent = 'Retry';
+  retryBtn.addEventListener('click', () => { onRetry?.(); });
+  actions.append(retryBtn);
+  if (includeDesktopLink) {
+    const desktopLink = doc.createElement('a');
+    desktopLink.className = 'boot-error-link';
+    desktopLink.href = '/';
+    desktopLink.textContent = 'Open Desktop';
+    actions.append(desktopLink);
+  }
+  const recoveryLink = doc.createElement('a');
+  recoveryLink.className = 'boot-error-link';
+  recoveryLink.href = '/?boot_menu=1&recovery=1';
+  recoveryLink.textContent = 'Open Boot & Recovery Menu';
+  actions.append(recoveryLink);
+  card.append(h1, msg, actions);
+
+  const detailText = error?.message || (error ? String(error) : '');
+  if (detailText) {
+    const details = doc.createElement('details');
+    details.className = 'boot-error-details';
+    const summary = doc.createElement('summary');
+    summary.textContent = 'Technical details';
+    const pre = doc.createElement('pre');
+    pre.textContent = detailText;
+    details.append(summary, pre);
+    card.append(details);
+  }
+  root.append(card);
+  return card;
+}
+
+function normalizeIdentitySnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const localUid = typeof raw.localUid === 'number' && Number.isInteger(raw.localUid) && raw.localUid >= 0
+    ? raw.localUid
+    : null;
+  const volumeUuid = normalizePersistentVolumeUuid(raw.volumeUuid);
+  const lockEpoch = typeof raw.lockEpoch === 'number' && Number.isInteger(raw.lockEpoch) && raw.lockEpoch >= 0
+    ? raw.lockEpoch
+    : null;
+  return { localUid, volumeUuid, lockEpoch };
+}
+
+function pendingIdentityMismatchReason(pending, current) {
+  if (!current) return null;
+  const boundUid = typeof pending?.localUid === 'number' && Number.isInteger(pending.localUid) && pending.localUid >= 0
+    ? pending.localUid
+    : null;
+  if (boundUid !== null && current.localUid !== null && boundUid !== current.localUid) {
+    return 'local_user_changed';
+  }
+  const boundVol = normalizePersistentVolumeUuid(pending?.volumeUuid);
+  if (boundVol && current.volumeUuid && boundVol !== current.volumeUuid) {
+    return 'volume_changed';
+  }
+  const boundEpoch = typeof pending?.lockEpoch === 'number' && Number.isInteger(pending.lockEpoch) && pending.lockEpoch >= 0
+    ? pending.lockEpoch
+    : null;
+  if (boundEpoch !== null && current.lockEpoch !== null && boundEpoch !== current.lockEpoch) {
+    return 'vault_locked';
+  }
+  return null;
+}
+
+export async function attachPendingCloudHandoff({
+  storage = globalThis.sessionStorage,
+  validateScope = validateExplicitCloudScope,
+  getIdentity = null,
+  attachCloudKernel,
+  onConnecting = null,
+  onSuccess = null,
+  onError = null,
+  onIdentityMismatch = null,
+} = {}) {
+  let raw = null;
+  try {
+    raw = storage?.getItem?.(PENDING_CLOUD_ATTACH_KEY) ?? null;
+  } catch {
+    return { handled: false, attached: false };
+  }
+  if (!raw) return { handled: false, attached: false };
+
+  const clearPending = () => {
+    clearPendingCloudHandoff(storage);
+  };
+
+  let pending;
+  try {
+    pending = JSON.parse(raw);
+  } catch {
+    clearPending();
+    const err = new Error('Saved Cloud sign-in handoff was malformed. Sign in again from Settings.');
+    onError?.(err, { retryable: false, attached: false, dismiss: clearPending });
+    return { handled: true, attached: false, error: err };
+  }
+  if (!pending || typeof pending.cloudUid !== 'number' || !Number.isInteger(pending.cloudUid) || pending.cloudUid < 0) {
+    clearPending();
+    const err = new Error('Saved Cloud sign-in handoff had an invalid account ID. Sign in again from Settings.');
+    onError?.(err, { retryable: false, attached: false, dismiss: clearPending });
+    return { handled: true, attached: false, error: err };
+  }
+
+  const currentIdentity = typeof getIdentity === 'function'
+    ? normalizeIdentitySnapshot(await Promise.resolve().then(() => getIdentity()).catch(() => null))
+    : null;
+  const mismatch = pendingIdentityMismatchReason(pending, currentIdentity);
+  if (mismatch) {
+    clearPending();
+    onIdentityMismatch?.(mismatch, pending);
+    return { handled: false, attached: false, reason: mismatch };
+  }
+
+  let checkedScope;
+  try {
+    checkedScope = validateScope(pending.scope);
+  } catch (err) {
+    clearPending();
+    onError?.(err, { retryable: false, attached: false, pending, dismiss: clearPending });
+    return { handled: true, attached: false, pending, error: err };
+  }
+
+  // Bind the pending record to the initiating local identity before attempting/retaining for retry,
+  // so a local account switch, factory reset, or vault lock can NEVER reuse another user's handoff.
+  const stampedPending = {
+    ...pending,
+    ...(currentIdentity?.localUid !== null && currentIdentity?.localUid !== undefined && pending.localUid == null
+      ? { localUid: currentIdentity.localUid }
+      : {}),
+    ...(currentIdentity?.volumeUuid && !pending.volumeUuid
+      ? { volumeUuid: currentIdentity.volumeUuid }
+      : {}),
+    ...(currentIdentity?.lockEpoch !== null && currentIdentity?.lockEpoch !== undefined && pending.lockEpoch == null
+      ? { lockEpoch: currentIdentity.lockEpoch }
+      : {}),
+  };
+
+  onConnecting?.(stampedPending);
+  let status;
+  try {
+    status = await attachCloudKernel({
+      cloudUser: String(stampedPending.cloudUser || 'root'),
+      cloudUid: stampedPending.cloudUid,
+      cloudGid: typeof stampedPending.cloudGid === 'number' && Number.isInteger(stampedPending.cloudGid)
+        ? stampedPending.cloudGid
+        : stampedPending.cloudUid,
+      cloudGroups: Array.isArray(stampedPending.cloudGroups) ? stampedPending.cloudGroups : [],
+      scope: checkedScope,
+    });
+    if (!status?.signed_in) {
+      throw new Error('Cloud credentials could not be attached to this session.');
+    }
+  } catch (err) {
+    try {
+      storage?.setItem?.(PENDING_CLOUD_ATTACH_KEY, JSON.stringify(stampedPending));
+    } catch { /* ignore storage restrictions */ }
+    onError?.(err, { retryable: true, attached: false, pending: stampedPending, dismiss: clearPending });
+    return { handled: true, attached: false, pending: stampedPending, error: err };
+  }
+
+  // Kernel attachment succeeded; remove pending handoff immediately so it cannot replay.
+  clearPending();
+  try {
+    await onSuccess?.(stampedPending, status, checkedScope);
+  } catch (postErr) {
+    // Kernel is already attached and pending storage is cleared; report non-retryable post-attach error.
+    onError?.(postErr, { retryable: false, attached: true, pending: stampedPending, status, dismiss: clearPending });
+    return { handled: true, attached: true, pending: stampedPending, status, scope: checkedScope, error: postErr };
+  }
+  return { handled: true, attached: true, pending: stampedPending, status, scope: checkedScope };
+}
 
 export function normalizePersistentVolumeUuid(volumeUuid) {
   if (typeof volumeUuid !== 'string') return null;

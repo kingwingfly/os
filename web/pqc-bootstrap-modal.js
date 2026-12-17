@@ -144,7 +144,7 @@ export function promptRootBootstrapCredentials({
   heading = 'Set Up Root Account',
   subtitle = 'Enter your one-time deployment bootstrap secret and choose an independent root passphrase.',
   badgeLabel = 'PQC',
-  badgeTooltip = 'CNSA 2.0 post-quantum authentication & vault keys (ML-KEM-1024 + ML-DSA-87 + Argon2id + AES-256-GCM)',
+  badgeTooltip = 'Post-quantum authentication and vault keys (ML-KEM-1024 + ML-DSA-87 + Argon2id + AES-256-GCM)',
 } = {}) {
   if (typeof document === 'undefined' || !document.body) {
     return Promise.reject(new Error('Root bootstrap requires both a deployment bootstrap secret and an independent new root passphrase.'));
@@ -422,7 +422,7 @@ export function showOneTimeSecretDialog({
         ? 'ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle'
         : kind === 'sa-key'
           ? 'ML-DSA-87 + ML-KEM-1024 generated locally; only public keys uploaded'
-          : 'Zero-knowledge CNSA 2.0 vault · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM'
+          : 'Encrypted on this device · ML-KEM-1024 + ML-DSA-87 + AES-256-GCM'
     );
     if (resolvedBadgeLabel) {
       const badge = document.createElement('span');
@@ -458,10 +458,46 @@ export function showOneTimeSecretDialog({
     }
 
     let hasSavedSecret = false;
+    let savedMethod = null;
     let spotCheckBox = null;
     let spotCheckSavedHint = null;
     let spotCheckErr = null;
+    let manualCopyWrap = null;
+    let manualCopyMsg = null;
+    let manualCopyConfirmBtn = null;
     const spotCheckFields = [];
+
+    const createManualCopyFallback = () => {
+      manualCopyWrap = document.createElement('div');
+      manualCopyWrap.className = 'pqc-manual-copy-box';
+      manualCopyWrap.dataset.pqcManualCopyBox = '1';
+      manualCopyWrap.setAttribute('data-pqc-manual-copy-box', '1');
+      manualCopyWrap.hidden = true;
+
+      manualCopyMsg = document.createElement('div');
+      manualCopyMsg.className = 'pqc-manual-copy-msg';
+      manualCopyMsg.setAttribute('role', 'status');
+      manualCopyMsg.dataset.pqcManualCopyMsg = '1';
+
+      manualCopyConfirmBtn = document.createElement('button');
+      manualCopyConfirmBtn.type = 'button';
+      manualCopyConfirmBtn.className = 'pqc-modal-btn';
+      manualCopyConfirmBtn.dataset.pqcManualCopyConfirm = '1';
+      manualCopyConfirmBtn.setAttribute('data-pqc-manual-copy-confirm', '1');
+      manualCopyConfirmBtn.textContent = 'I copied this key manually';
+      manualCopyConfirmBtn.onclick = () => {
+        if (settled || !secretValue) return;
+        manualCopyWrap.hidden = true;
+        copyBtn.textContent = 'Copied manually';
+        if (spotCheckErr && spotCheckErr.textContent === manualCopyMsg?.textContent) {
+          spotCheckErr.textContent = '';
+        }
+        markSecretSaved('manual');
+      };
+
+      manualCopyWrap.append(manualCopyMsg, manualCopyConfirmBtn);
+    };
+    createManualCopyFallback();
 
     if (requireSpotCheck) {
       spotCheckBox = document.createElement('div');
@@ -559,7 +595,11 @@ export function showOneTimeSecretDialog({
       const allNonEmpty = spotCheckFields.every(f => String(f.input.value ?? '').replace(/[-\s]+/g, '').length > 0);
       if (spotCheckSavedHint) {
         if (hasSavedSecret) {
-          spotCheckSavedHint.textContent = 'Step 1 complete: recovery key copied or downloaded.';
+          spotCheckSavedHint.textContent = savedMethod === 'downloaded'
+            ? 'Step 1 complete: recovery key downloaded.'
+            : savedMethod === 'manual'
+              ? 'Step 1 complete: manual copy confirmed.'
+              : 'Step 1 complete: recovery key copied to clipboard.';
           spotCheckSavedHint.dataset.state = 'done';
         } else {
           spotCheckSavedHint.textContent = 'Step 1: Click Copy or Download to save your recovery key offline.';
@@ -579,9 +619,36 @@ export function showOneTimeSecretDialog({
       closeBtn.disabled = !(ackOk && hasSavedSecret && allNonEmpty);
     };
 
-    const markSecretSaved = () => {
+    const markSecretSaved = (method = 'copied') => {
       hasSavedSecret = true;
+      savedMethod = method;
       updateContinueEnabled();
+    };
+
+    const selectSecretText = () => {
+      try {
+        if (typeof document.createRange === 'function' && typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          const sel = window.getSelection();
+          sel?.removeAllRanges?.();
+          sel?.addRange?.(range);
+        }
+      } catch { /* best-effort selection */ }
+    };
+
+    const showManualCopyFallback = reason => {
+      selectSecretText();
+      copyBtn.textContent = 'Select Key';
+      if (manualCopyMsg) {
+        manualCopyMsg.textContent = reason;
+      }
+      if (manualCopyWrap) {
+        manualCopyWrap.hidden = false;
+      }
+      if (spotCheckErr && !hasSavedSecret) {
+        spotCheckErr.textContent = reason;
+      }
     };
 
     for (const f of spotCheckFields) {
@@ -596,15 +663,31 @@ export function showOneTimeSecretDialog({
     copyBtn.dataset.pqcSecretCopy = '1';
     copyBtn.textContent = 'Copy';
     copyBtn.onclick = () => {
-      if (!secretValue) return;
-      markSecretSaved();
+      if (!secretValue || settled) return;
       const clip = typeof navigator !== 'undefined' ? navigator.clipboard : null;
       if (clip && typeof clip.writeText === 'function') {
-        void clip.writeText(secretValue).then(() => { copyBtn.textContent = 'Copied'; }).catch(() => {
-          copyBtn.textContent = 'Copy (manual)';
-        });
+        copyBtn.textContent = 'Copying…';
+        void Promise.resolve()
+          .then(() => clip.writeText(secretValue))
+          .then(() => {
+            if (settled || !secretValue) return;
+            copyBtn.textContent = 'Copied';
+            if (manualCopyWrap) manualCopyWrap.hidden = true;
+            if (spotCheckErr && spotCheckErr.textContent === manualCopyMsg?.textContent) {
+              spotCheckErr.textContent = '';
+            }
+            markSecretSaved('copied');
+          })
+          .catch(() => {
+            if (settled) return;
+            showManualCopyFallback(
+              'Clipboard copy failed or was blocked. Select the key above and press Ctrl/Cmd+C, or click Download.',
+            );
+          });
       } else {
-        copyBtn.textContent = 'Copied';
+        showManualCopyFallback(
+          'Automatic clipboard copy is unavailable here. Select the key above and press Ctrl/Cmd+C, or click Download.',
+        );
       }
     };
 
@@ -614,19 +697,33 @@ export function showOneTimeSecretDialog({
     dlBtn.dataset.pqcSecretDownload = '1';
     dlBtn.textContent = 'Download';
     dlBtn.onclick = () => {
-      if (!secretValue) return;
-      markSecretSaved();
-      const blob = new Blob([secretValue + '\n'], { type: filename.endsWith('.json') ? 'application/json' : 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.click();
-      const t = setTimeout(() => {
-        activeBlobUrls.delete(url);
-        try { URL.revokeObjectURL(url); } catch {}
-      }, 1000);
-      activeBlobUrls.set(url, t);
+      if (!secretValue || settled) return;
+      let url = null;
+      try {
+        const blob = new Blob([secretValue + '\n'], { type: filename.endsWith('.json') ? 'application/json' : 'text/plain' });
+        url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        const t = setTimeout(() => {
+          activeBlobUrls.delete(url);
+          try { URL.revokeObjectURL(url); } catch {}
+        }, 1000);
+        activeBlobUrls.set(url, t);
+        dlBtn.textContent = 'Downloaded';
+        if (manualCopyWrap) manualCopyWrap.hidden = true;
+        if (spotCheckErr && spotCheckErr.textContent === manualCopyMsg?.textContent) {
+          spotCheckErr.textContent = '';
+        }
+        markSecretSaved('downloaded');
+      } catch {
+        if (url) revokeBlob(url);
+        dlBtn.textContent = 'Download failed';
+        showManualCopyFallback(
+          'File download could not start. Select the key above and press Ctrl/Cmd+C to copy it manually.',
+        );
+      }
     };
 
     let printBtn = null;
@@ -797,6 +894,7 @@ export function showOneTimeSecretDialog({
     if (printBtn) bar.append(copyBtn, dlBtn, printBtn, closeBtn);
     else bar.append(copyBtn, dlBtn, closeBtn);
     overlay.append(headRow, desc, pre);
+    if (manualCopyWrap) overlay.append(manualCopyWrap);
     if (groupsGrid) overlay.append(groupsGrid);
     if (spotCheckBox) overlay.append(spotCheckBox);
     if (ackWrap) overlay.append(ackWrap);

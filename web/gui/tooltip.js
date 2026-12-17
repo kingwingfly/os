@@ -1,6 +1,168 @@
-// Delegated viewport-clamped hover & focus tooltip portal.
+// Delegated viewport-clamped hover & focus tooltip portal + shared UTF-8 chunked GUI transport.
 // Pure DOM (createElement/textContent only), classic-script & ES-module safe.
 (function () {
+  if (typeof globalThis !== 'undefined' && !globalThis.__osGuiTransport) {
+    const utf8 = new TextEncoder();
+    const MAX_FRAME_BYTES = 4096;
+
+    function utf8ByteLength(str) {
+      return utf8.encode(String(str ?? '')).byteLength;
+    }
+
+    function jsonEscapedCodePointBytes(cp) {
+      if (cp === 0x22 || cp === 0x5c || cp === 0x08 || cp === 0x0c || cp === 0x0a || cp === 0x0d || cp === 0x09) return 2;
+      if (cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) return 6;
+      if (cp < 0x80) return 1;
+      if (cp < 0x800) return 2;
+      if (cp < 0x10000) return 3;
+      return 4;
+    }
+
+    function splitChunkFrames(seq, payload, maxFrameBytes = MAX_FRAME_BYTES) {
+      const cap = Number.isInteger(maxFrameBytes) && maxFrameBytes >= 256 ? maxFrameBytes : MAX_FRAME_BYTES;
+      const text = String(payload ?? '');
+      if (utf8.encode(text).byteLength <= cap) {
+        return [text];
+      }
+      const id = Number.isSafeInteger(seq) && seq >= 0 ? seq : 1;
+      const targetSliceBytes = Math.max(64, cap - 96);
+      const slices = [];
+      let start = 0;
+      while (start < text.length) {
+        let end = start;
+        let est = 0;
+        while (end < text.length) {
+          const cp = text.codePointAt(end);
+          const step = cp > 0xffff ? 2 : 1;
+          const b = jsonEscapedCodePointBytes(cp);
+          if (est + b > targetSliceBytes && end > start) break;
+          est += b;
+          end += step;
+        }
+        // Verify exact serialized UTF-8 byte length including envelope overhead.
+        while (end > start) {
+          const candidate = text.slice(start, end);
+          const probe = JSON.stringify({ t: 'chunk', id, i: slices.length, n: 999999, d: candidate });
+          if (utf8.encode(probe).byteLength <= cap) break;
+          // Back up by whole code point (never split a valid surrogate pair).
+          end -= 1;
+          if (end > start) {
+            const hi = text.charCodeAt(end - 1);
+            const lo = text.charCodeAt(end);
+            if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) end -= 1;
+          }
+        }
+        if (end <= start) {
+          // Always make forward progress by at least one code point.
+          const cp = text.codePointAt(start);
+          end = start + (cp > 0xffff ? 2 : 1);
+        }
+        slices.push(text.slice(start, end));
+        start = end;
+      }
+      const n = slices.length;
+      return slices.map((d, i) => JSON.stringify({ t: 'chunk', id, i, n, d }));
+    }
+
+    function createJsonSender({
+      sendFn = null,
+      onError = null,
+      maxFrameBytes = MAX_FRAME_BYTES,
+      maxQueue = 1024,
+      maxRetries = 250,
+      retryDelayMs = 8,
+    } = {}) {
+      let outSeq = 0;
+      const queue = [];
+      let timer = null;
+      let retryCount = 0;
+
+      const deliverFrame = frame => {
+        if (typeof sendFn === 'function') return sendFn(frame);
+        if (typeof window !== 'undefined' && typeof window.gui?.send === 'function') {
+          return window.gui.send(frame);
+        }
+        return 'ENOTCONN';
+      };
+
+      const dropBatch = batchId => {
+        while (queue.length > 0 && queue[0].batchId === batchId) {
+          queue.shift();
+        }
+      };
+
+      const flush = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        while (queue.length > 0) {
+          const entry = queue[0];
+          const err = deliverFrame(entry.frame);
+          if (err === 'EAGAIN') {
+            retryCount += 1;
+            if (retryCount > maxRetries) {
+              retryCount = 0;
+              dropBatch(entry.batchId);
+              onError?.('Application transport busy — please try again.', 'EAGAIN');
+              continue;
+            }
+            timer = setTimeout(flush, retryDelayMs);
+            return;
+          }
+          retryCount = 0;
+          if (err) {
+            dropBatch(entry.batchId);
+            const msg = err === 'E2BIG'
+              ? 'Message exceeded the 4096-byte transport frame limit.'
+              : `Could not deliver request to application (${err}).`;
+            onError?.(msg, err);
+            continue;
+          }
+          queue.shift();
+        }
+      };
+
+      const send = msg => {
+        let raw;
+        try {
+          raw = JSON.stringify(msg);
+        } catch {
+          onError?.('Could not serialize request payload.', 'EINVAL');
+          return 'EINVAL';
+        }
+        if (typeof raw !== 'string') {
+          onError?.('Could not serialize request payload.', 'EINVAL');
+          return 'EINVAL';
+        }
+        const batchId = ++outSeq;
+        const frames = splitChunkFrames(batchId, raw, maxFrameBytes);
+        if (queue.length + frames.length > maxQueue) {
+          onError?.('Too many pending requests — please wait a moment and retry.', 'EAGAIN');
+          return 'EAGAIN';
+        }
+        for (const frame of frames) {
+          queue.push({ batchId, frame });
+        }
+        if (timer === null) flush();
+        return null;
+      };
+
+      return Object.freeze({
+        send,
+        flush,
+        pendingCount: () => queue.length,
+      });
+    }
+
+    globalThis.__osGuiTransport = Object.freeze({
+      MAX_FRAME_BYTES,
+      utf8ByteLength,
+      splitChunkFrames,
+      createJsonSender,
+    });
+  }
+
   if (typeof document === 'undefined' || !document.documentElement) return;
   if (document.documentElement.dataset.osTooltipsJs === '1') return;
   document.documentElement.dataset.osTooltipsJs = '1';

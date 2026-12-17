@@ -81,6 +81,10 @@
     if (!btn || (typeof filesEl.contains === 'function' && !filesEl.contains(btn))) return;
     const action = rowActions.get(btn);
     if (!action) return;
+    if (action.denied || btn.getAttribute('aria-disabled') === 'true') {
+      setNotice(action.title || `Permission denied: ${action.name || ''}`.trim());
+      return;
+    }
     if (action.up) send({ t: 'up' });
     else send({ t: 'open', name: action.name });
   });
@@ -88,9 +92,75 @@
   // Bounded chunk reassembler matching gui_doc::chunk_document_message.
   const chunks = new Map();
   let chunkBytes = 0;
+  const utf8 = new TextEncoder();
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '';
+    if (n < 1024) return `${Math.round(n)} B`;
+    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+    let v = n / 1024;
+    let idx = 0;
+    while (v >= 1024 && idx < units.length - 1) {
+      v /= 1024;
+      idx += 1;
+    }
+    return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function formatDecimalKbLabel(kb) {
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = kb;
+    let idx = 0;
+    while (v >= 1000 && idx < units.length - 1) {
+      v /= 1000;
+      idx += 1;
+    }
+    return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function formatEntrySize(entry) {
+    if (!entry || entry.directory) return '';
+    if (typeof entry.size === 'number' && Number.isFinite(entry.size) && entry.size >= 0) {
+      return formatByteSize(entry.size);
+    }
+    const raw = typeof entry.size_label === 'string' ? entry.size_label.trim() : '';
+    if (!raw) return '';
+    const kbMatch = /^(\d+(?:\.\d+)?)\s*KB$/i.exec(raw);
+    if (kbMatch) {
+      const kb = Number(kbMatch[1]);
+      // Only upscale >= 1000 KB; keep sub-1000 KB labels verbatim so rounded "0.0 KB"
+      // (e.g. a 49-byte file from Rust) is never fabricated as "0 B".
+      if (Number.isFinite(kb) && kb >= 1000) {
+        return formatDecimalKbLabel(kb);
+      }
+      return raw;
+    }
+    return raw;
+  }
+
+  function isLikelyReadOnlyPath(path) {
+    const p = typeof path === 'string' ? path.replace(/\/+$/, '') || '/' : '/';
+    return p === '/usr' || p.startsWith('/usr/')
+      || p === '/etc' || p.startsWith('/etc/')
+      || p === '/opt' || p.startsWith('/opt/')
+      || p === '/proc' || p.startsWith('/proc/')
+      || p === '/sys' || p.startsWith('/sys/')
+      || p === '/dev' || p.startsWith('/dev/');
+  }
+
+  const guiSender = globalThis.__osGuiTransport?.createJsonSender({
+    onError: msg => setNotice(msg),
+  }) ?? null;
 
   function send(msg) {
-    window.gui?.send(JSON.stringify(msg));
+    if (guiSender) {
+      guiSender.send(msg);
+      return;
+    }
+    const raw = JSON.stringify(msg);
+    const err = window.gui?.send(raw);
+    if (err) setNotice(`Could not send request (${err}).`);
   }
 
   function measureNames() {
@@ -259,10 +329,10 @@
 
       const sizeEl = document.createElement('span');
       sizeEl.className = 'file-size';
-      sizeEl.textContent = entry.size_label || '';
+      sizeEl.textContent = formatEntrySize(entry);
 
       btn.append(iconWrap, nameWrap, sizeEl);
-      rowActions.set(btn, { up: false, name: entry.name });
+      rowActions.set(btn, { up: false, name: entry.name, denied: Boolean(entry.denied), title: entry.title || '' });
       frag.appendChild(btn);
     }
 
@@ -275,7 +345,9 @@
     if (entries.length === 0 && !errText) {
       const emptyEl = document.createElement('p');
       emptyEl.className = 'empty';
-      emptyEl.textContent = 'This directory is empty. Drop files here, or upload some.';
+      emptyEl.textContent = isLikelyReadOnlyPath(nextCwd)
+        ? 'This directory is empty.'
+        : 'This directory is empty. Drop files here, or upload some.';
       frag.appendChild(emptyEl);
     }
 
@@ -302,15 +374,16 @@
         chunks.set(id, bucket);
       }
       if (bucket.parts[i] !== null) return;
-      if (chunkBytes + d.length > MAX_ASSEMBLED_BYTES) {
+      const dBytes = utf8.encode(d).byteLength;
+      if (chunkBytes + dBytes > MAX_ASSEMBLED_BYTES) {
         chunks.clear();
         chunkBytes = 0;
         return;
       }
       bucket.parts[i] = d;
       bucket.received += 1;
-      bucket.bytes += d.length;
-      chunkBytes += d.length;
+      bucket.bytes += dBytes;
+      chunkBytes += dBytes;
       if (bucket.received === n) {
         chunks.delete(id);
         chunkBytes = Math.max(0, chunkBytes - bucket.bytes);
@@ -449,6 +522,25 @@
           readyRetryTimer = null;
           if (!receivedState) send({ t: 'ready' });
         }, 150);
+      } else if (!receivedState && readyRetries >= 30) {
+        setNotice('Could not connect to Files service. Click Refresh to retry.');
+        if (filesEl.childNodes.length === 0) {
+          const wrap = document.createElement('div');
+          wrap.className = 'directory-error';
+          wrap.setAttribute('role', 'alert');
+          const p = document.createElement('p');
+          p.textContent = 'Could not load directory listing.';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Retry';
+          btn.addEventListener('click', () => {
+            readyRetries = 0;
+            setNotice('');
+            send({ t: 'ready' });
+          });
+          wrap.append(p, btn);
+          filesEl.replaceChildren(wrap);
+        }
       }
       return;
     }
