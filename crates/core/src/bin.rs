@@ -166,6 +166,8 @@ pub const UTILITIES: &[&str] = &[
     "mountctl",
     "bootctl",
     "genfstab",
+    "pacstrap",
+    "pacman",
     "reboot",
     "poweroff",
     "cryptsetup",

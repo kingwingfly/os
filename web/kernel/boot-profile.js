@@ -310,6 +310,29 @@ export function validateSecurityState(input) {
     }
     out.committed_trust_sha384 = input.committed_trust_sha384;
   }
+  if (input.min_repo_generation !== undefined && input.min_repo_generation !== null) {
+    if (typeof input.min_repo_generation !== 'object' || Array.isArray(input.min_repo_generation)) {
+      throw new Error('Security state min_repo_generation must be an object map.');
+    }
+    const entries = Object.entries(input.min_repo_generation).sort(([k1], [k2]) => k1.localeCompare(k2));
+    if (entries.length > 256) {
+      throw new Error('Security state min_repo_generation exceeds 256 entries.');
+    }
+    const repoMap = {};
+    for (const [repoId, gen] of entries) {
+      if (!/^[a-z0-9][a-z0-9_:-]{0,127}$/.test(repoId) || repoId.includes('..')) {
+        throw new Error(`Invalid min_repo_generation repo_id: ${repoId}`);
+      }
+      const n = nonNegInt(gen, `min_repo_generation[${repoId}]`);
+      if (n < 1) {
+        throw new Error(`Security state min_repo_generation[${repoId}] must be >= 1.`);
+      }
+      repoMap[repoId] = n;
+    }
+    if (entries.length > 0) {
+      out.min_repo_generation = repoMap;
+    }
+  }
   return out;
 }
 
@@ -335,7 +358,22 @@ export function mergeSecurityStateMonotonic(current, incoming) {
   } else if (a.committed_trust_sha384) {
     merged.committed_trust_sha384 = a.committed_trust_sha384;
   }
-  return merged;
+  const aMap = a.min_repo_generation ?? {};
+  const bMap = b.min_repo_generation ?? {};
+  const repoKeys = [...new Set([
+    ...Object.keys(aMap),
+    ...Object.keys(bMap),
+  ])].sort();
+  if (repoKeys.length > 0) {
+    const repoMap = {};
+    for (const k of repoKeys) {
+      const aVal = Object.hasOwn(aMap, k) ? aMap[k] : 0;
+      const bVal = Object.hasOwn(bMap, k) ? bMap[k] : 0;
+      repoMap[k] = Math.max(aVal, bVal);
+    }
+    merged.min_repo_generation = repoMap;
+  }
+  return validateSecurityState(merged);
 }
 
 function openProfileDb(idbFactory, dbName) {

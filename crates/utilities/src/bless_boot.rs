@@ -8,12 +8,13 @@
 
 use abi::Errno;
 use abi::boot_ctl::{
-    BOOT_CTL_DEVICE, BOOT_IOC_BLESS, BOOT_IOC_FACTORY_RESET, BOOT_IOC_GET_SECURITY_STATE,
-    BOOT_IOC_REGISTER_TRIES, BOOT_IOC_SOFT_REBOOT_CHECK, BOOT_IOC_SOFT_REBOOT_PREPARE,
-    BOOT_IOC_STATUS, BOOT_IOC_SYNC_SECURITY_STATE, BootBlessAction, BootBlessReq, BootBlessResp,
-    BootEntryAttemptRecord, BootFactoryResetReq, BootFactoryResetResp, BootRegisterTriesReq,
-    BootSoftRebootCheckReq, BootSoftRebootCheckResp, BootSoftRebootPrepareReq,
-    BootSoftRebootPrepareResp, BootStatusResp, BootSyncSecurityStateReq, SecurityStateRecord,
+    BOOT_CTL_DEVICE, BOOT_IOC_ADVANCE_REPO_GENERATION, BOOT_IOC_BLESS, BOOT_IOC_FACTORY_RESET,
+    BOOT_IOC_GET_SECURITY_STATE, BOOT_IOC_REGISTER_TRIES, BOOT_IOC_SOFT_REBOOT_CHECK,
+    BOOT_IOC_SOFT_REBOOT_PREPARE, BOOT_IOC_STATUS, BOOT_IOC_SYNC_SECURITY_STATE,
+    BootAdvanceRepoGenReq, BootBlessAction, BootBlessReq, BootBlessResp, BootEntryAttemptRecord,
+    BootFactoryResetReq, BootFactoryResetResp, BootRegisterTriesReq, BootSoftRebootCheckReq,
+    BootSoftRebootCheckResp, BootSoftRebootPrepareReq, BootSoftRebootPrepareResp, BootStatusResp,
+    BootSyncSecurityStateReq, SecurityStateRecord,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -126,6 +127,15 @@ pub trait BootCtlBackend {
         &mut self,
         req: &BootSoftRebootPrepareReq,
     ) -> io::Result<BootSoftRebootPrepareResp>;
+    fn advance_repo_generation(
+        &mut self,
+        req: &BootAdvanceRepoGenReq,
+    ) -> io::Result<SecurityStateRecord> {
+        let mut sec = self.get_security_state()?;
+        sec.advance_repo_generation(&req.repo_id, req.repo_generation, sec.updated_at_sec)
+            .map_err(|e| errno_io(Errno::EPERM, &e))?;
+        Ok(sec)
+    }
 }
 
 /// Concrete `/dev/boot-ctl` ioctl client backed by `os_posix::batch`.
@@ -270,6 +280,15 @@ impl BootCtlBackend for OsBootCtlBackend<'_> {
         req.validate()
             .map_err(|e| errno_io(Errno::EINVAL, &e))?;
         self.call_ioctl(true, BOOT_IOC_SOFT_REBOOT_PREPARE, req)
+    }
+
+    fn advance_repo_generation(
+        &mut self,
+        req: &BootAdvanceRepoGenReq,
+    ) -> io::Result<SecurityStateRecord> {
+        req.validate()
+            .map_err(|e| errno_io(Errno::EINVAL, &e))?;
+        self.call_ioctl(true, BOOT_IOC_ADVANCE_REPO_GENERATION, req)
     }
 }
 

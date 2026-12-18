@@ -20,29 +20,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::fs;
 use std::io;
 
-const ROOT_ONLY_PASSWD: &str = "\
-root:x:0:0:root:/root:/bin/sh
-exportd:x:998:998:Export service:/nonexistent:/sbin/nologin
-nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin
-";
-
-const ROOT_ONLY_GROUP: &str = "\
-root:x:0:
-wheel:x:10:
-exportd:x:998:
-nogroup:x:65534:
-";
-
-const ROOT_ONLY_SHADOW: &str = "\
-root::0:0:99999:7:::
-exportd:*:0:0:99999:7:::
-nobody:*:0:0:99999:7:::
-";
-
-const ROOT_ONLY_SUDOERS: &str = "\
-root ALL=(ALL:ALL) ALL
-%wheel ALL=(ALL:ALL) ALL
-";
+use os_core::bootstrap::{
+    ROOT_ONLY_GROUP, ROOT_ONLY_PASSWD, ROOT_ONLY_SHADOW, ROOT_ONLY_SUDOERS,
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct BootstrapOptions {

@@ -4044,6 +4044,7 @@ fn default_writable_store_dir(class: DdiKind) -> &'static str {
         DdiKind::Confext => CONFEXT_LOCAL_DIR,
         DdiKind::Rootfs => ROOTFS_LOCAL_DIR,
         DdiKind::Boot => BOOT_LOCAL_DIR,
+        DdiKind::App => abi::ext_ctl::APPS_SYSTEM_DIR,
         DdiKind::Home => HOME_LOCAL_DIR,
     }
 }
@@ -4054,6 +4055,7 @@ fn search_dirs_for_class(class: DdiKind) -> &'static [&'static str] {
         DdiKind::Confext => CONFEXT_SEARCH_DIRS,
         DdiKind::Rootfs => &[ROOTFS_LOCAL_DIR],
         DdiKind::Boot => &[BOOT_LOCAL_DIR],
+        DdiKind::App => &[abi::ext_ctl::APPS_SYSTEM_DIR],
         DdiKind::Home => &[HOME_LOCAL_DIR],
     }
 }
@@ -5959,6 +5961,7 @@ fn cmd_list_images(args: &[String], as_json: bool) -> Result<String, String> {
         None => vec![
             DdiKind::Sysext,
             DdiKind::Confext,
+            DdiKind::App,
             DdiKind::Rootfs,
             DdiKind::Boot,
             DdiKind::Home,

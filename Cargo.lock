@@ -4761,6 +4761,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-package"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-image",
+ "pqc-common",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "slh-dsa",
+]
+
+[[package]]
 name = "os-posix"
 version = "0.1.0"
 dependencies = [
@@ -4945,7 +4958,9 @@ dependencies = [
  "os-core",
  "os-cowfs",
  "os-cowtree",
+ "os-image",
  "os-luks2",
+ "os-package",
  "os-posix",
  "os-sha256",
  "os-text",
@@ -4957,6 +4972,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "slh-dsa",
  "tar",
  "zeroize",
 ]

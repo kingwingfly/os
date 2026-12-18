@@ -33,6 +33,8 @@ pub const MAX_BOOT_TRIES: u32 = 64;
 pub const MAX_BOOT_ENTRIES_TRACKED: usize = 256;
 /// Maximum number of revoked key or delegation IDs accepted in [`SecurityStateRecord`].
 pub const MAX_REVOKED_IDS: usize = 4096;
+/// Maximum number of tracked package repository anti-rollback floors in [`SecurityStateRecord`].
+pub const MAX_REPO_GENERATIONS: usize = 256;
 /// Required explicit confirmation string for [`BootFactoryResetReq::confirm`].
 pub const FACTORY_RESET_CONFIRM: &str = "FACTORY-RESET";
 
@@ -72,6 +74,9 @@ pub const BOOT_IOC_SOFT_REBOOT_PREPARE: u32 = 0x5457_0608;
 /// Execute the atomic Stage 2 PID 1 root-switch cutover and return the new init re-exec plan
 /// (RW, strictly `pid == 1 && uid == 0`).
 pub const BOOT_IOC_SOFT_REBOOT_EXEC: u32 = 0x5457_0609;
+/// Monotonically advance out-of-`/var` per-repository `min_repo_generation` anti-rollback floor
+/// after verifying a dual-PQC-signed package repository index (RW, `uid == 0`).
+pub const BOOT_IOC_ADVANCE_REPO_GENERATION: u32 = 0x5457_060a;
 
 /// Returns `true` if `request` is a defined `/dev/boot-ctl` ioctl command code.
 pub const fn is_boot_ctl_ioctl(request: u32) -> bool {
@@ -86,6 +91,7 @@ pub const fn is_boot_ctl_ioctl(request: u32) -> bool {
             | BOOT_IOC_SOFT_REBOOT_CHECK
             | BOOT_IOC_SOFT_REBOOT_PREPARE
             | BOOT_IOC_SOFT_REBOOT_EXEC
+            | BOOT_IOC_ADVANCE_REPO_GENERATION
     )
 }
 
@@ -99,9 +105,21 @@ pub const fn boot_ctl_ioctl_mutates(request: u32) -> Option<bool> {
         | BOOT_IOC_SYNC_SECURITY_STATE
         | BOOT_IOC_FACTORY_RESET
         | BOOT_IOC_SOFT_REBOOT_PREPARE
-        | BOOT_IOC_SOFT_REBOOT_EXEC => Some(true),
+        | BOOT_IOC_SOFT_REBOOT_EXEC
+        | BOOT_IOC_ADVANCE_REPO_GENERATION => Some(true),
         _ => None,
     }
+}
+
+/// Validate a canonical package repository identifier (e.g. `"core"`, `"extra"`, `"apps"`, `"org:acme"`).
+pub fn valid_repo_id(repo_id: &str) -> bool {
+    let b = repo_id.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && !repo_id.contains("..")
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(*c, b'-' | b'_' | b':'))
 }
 
 fn default_true() -> bool {
@@ -761,7 +779,8 @@ impl BootStateStore {
 // ============================================================================
 
 /// Monotonic security floor and revocation record persisted strictly outside resettable `/var`
-/// so factory resets can never roll back `min_release_seq` or re-enable revoked keys/delegations.
+/// so factory resets can never roll back `min_release_seq`, `min_repo_generation`, or re-enable
+/// revoked keys/delegations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityStateRecord {
@@ -780,6 +799,9 @@ pub struct SecurityStateRecord {
     pub committed_trust_sha384: Option<String>,
     #[serde(default)]
     pub updated_at_sec: u64,
+    /// Monotonic per-repository `repo_generation` anti-rollback floors persisted outside `/var`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub min_repo_generation: BTreeMap<String, u64>,
 }
 
 impl Default for SecurityStateRecord {
@@ -799,6 +821,7 @@ impl SecurityStateRecord {
             revoked_delegations: BTreeSet::new(),
             committed_trust_sha384: None,
             updated_at_sec: 0,
+            min_repo_generation: BTreeMap::new(),
         }
     }
 
@@ -840,11 +863,29 @@ impl SecurityStateRecord {
                 "security state committed_trust_sha384 must be a 96-hex SHA-384 digest".into(),
             );
         }
+        if self.min_repo_generation.len() > MAX_REPO_GENERATIONS {
+            return Err(format!(
+                "security state min_repo_generation exceeds max {MAX_REPO_GENERATIONS}"
+            ));
+        }
+        for (repo_id, &repo_gen) in &self.min_repo_generation {
+            if !valid_repo_id(repo_id) {
+                return Err(format!(
+                    "security state min_repo_generation repo_id '{repo_id}' is invalid"
+                ));
+            }
+            if repo_gen == 0 {
+                return Err(format!(
+                    "security state min_repo_generation for '{repo_id}' must be >= 1"
+                ));
+            }
+        }
         Ok(())
     }
 
     /// Monotonically merge `other` into `self`:
-    /// - `min_release_seq`, `min_delegation_revocation_seq`, `trust_epoch` take the maximum,
+    /// - `min_release_seq`, `min_delegation_revocation_seq`, `trust_epoch`, and each per-repo
+    ///   `min_repo_generation` entry take the maximum,
     /// - `revoked_keys` and `revoked_delegations` take the set union,
     /// - `committed_trust_sha384` advances when `other` has a strictly newer `trust_epoch` (or
     ///   equal epoch when `self` lacks one or `other.updated_at_sec >= self.updated_at_sec`),
@@ -869,6 +910,12 @@ impl SecurityStateRecord {
             self.committed_trust_sha384 = other.committed_trust_sha384.clone();
         }
         self.updated_at_sec = self.updated_at_sec.max(other.updated_at_sec);
+        for (repo_id, &repo_gen) in &other.min_repo_generation {
+            if repo_gen > 0 && valid_repo_id(repo_id) {
+                let entry = self.min_repo_generation.entry(repo_id.clone()).or_insert(0);
+                *entry = (*entry).max(repo_gen);
+            }
+        }
     }
 
     pub fn is_key_revoked(&self, kid_hex: &str) -> bool {
@@ -885,6 +932,48 @@ impl SecurityStateRecord {
         } else {
             matches!(release_seq, Some(seq) if seq >= self.min_release_seq)
         }
+    }
+
+    /// Return the persisted monotonic `min_repo_generation` floor for `repo_id` (`0` if unseen).
+    pub fn min_repo_generation_for(&self, repo_id: &str) -> u64 {
+        self.min_repo_generation.get(repo_id).copied().unwrap_or(0)
+    }
+
+    /// Return `true` iff `repo_generation` is >= 1 and does not regress behind the persisted floor.
+    pub fn allows_repo_generation(&self, repo_id: &str, repo_generation: u64) -> bool {
+        repo_generation >= 1 && repo_generation >= self.min_repo_generation_for(repo_id)
+    }
+
+    /// Monotonically advance `min_repo_generation` for `repo_id`, rejecting rollbacks or invalid IDs.
+    pub fn advance_repo_generation(
+        &mut self,
+        repo_id: &str,
+        repo_generation: u64,
+        now_sec: u64,
+    ) -> Result<(), String> {
+        if !valid_repo_id(repo_id) {
+            return Err(format!("invalid repo_id '{repo_id}'"));
+        }
+        if repo_generation == 0 {
+            return Err("repo_generation must be >= 1".into());
+        }
+        let current = self.min_repo_generation_for(repo_id);
+        if repo_generation < current {
+            return Err(format!(
+                "repository '{repo_id}' rollback rejected: generation {repo_generation} < persisted floor {current}"
+            ));
+        }
+        if !self.min_repo_generation.contains_key(repo_id)
+            && self.min_repo_generation.len() >= MAX_REPO_GENERATIONS
+        {
+            return Err(format!(
+                "security state min_repo_generation limit ({MAX_REPO_GENERATIONS}) reached"
+            ));
+        }
+        self.min_repo_generation
+            .insert(repo_id.to_string(), repo_generation);
+        self.updated_at_sec = self.updated_at_sec.max(now_sec);
+        Ok(())
     }
 }
 
@@ -1160,6 +1249,33 @@ pub struct BootSoftRebootExecResp {
     pub attempt_id: u64,
 }
 
+/// Request payload for [`BOOT_IOC_ADVANCE_REPO_GENERATION`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootAdvanceRepoGenReq {
+    pub repo_id: String,
+    pub repo_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_sha384: Option<String>,
+}
+
+impl BootAdvanceRepoGenReq {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_repo_id(&self.repo_id) {
+            return Err(format!("invalid repo_id '{}'", self.repo_id));
+        }
+        if self.repo_generation == 0 {
+            return Err("repo_generation must be >= 1".into());
+        }
+        if let Some(ref sha) = self.index_sha384
+            && !is_lower_hex_sha384(sha)
+        {
+            return Err("index_sha384 must be a 96-hex SHA-384 digest".into());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1327,7 @@ mod tests {
         assert_eq!(BOOT_IOC_SOFT_REBOOT_CHECK, 0x5457_0607);
         assert_eq!(BOOT_IOC_SOFT_REBOOT_PREPARE, 0x5457_0608);
         assert_eq!(BOOT_IOC_SOFT_REBOOT_EXEC, 0x5457_0609);
+        assert_eq!(BOOT_IOC_ADVANCE_REPO_GENERATION, 0x5457_060a);
 
         for ro in [
             BOOT_IOC_STATUS,
@@ -1227,13 +1344,14 @@ mod tests {
             BOOT_IOC_FACTORY_RESET,
             BOOT_IOC_SOFT_REBOOT_PREPARE,
             BOOT_IOC_SOFT_REBOOT_EXEC,
+            BOOT_IOC_ADVANCE_REPO_GENERATION,
         ] {
             assert!(is_boot_ctl_ioctl(rw));
             assert_eq!(boot_ctl_ioctl_mutates(rw), Some(true));
         }
         assert!(!is_boot_ctl_ioctl(0x5457_0600));
-        assert!(!is_boot_ctl_ioctl(0x5457_060a));
-        assert_eq!(boot_ctl_ioctl_mutates(0x5457_060a), None);
+        assert!(!is_boot_ctl_ioctl(0x5457_060b));
+        assert_eq!(boot_ctl_ioctl_mutates(0x5457_060b), None);
     }
 
     #[test]
@@ -1410,6 +1528,7 @@ mod tests {
             revoked_delegations: BTreeSet::from(["del-1".to_string()]),
             committed_trust_sha384: Some(t1.clone()),
             updated_at_sec: 1000,
+            min_repo_generation: BTreeMap::from([("core".to_string(), 4)]),
         };
         host.validate().unwrap();
 
@@ -1423,12 +1542,20 @@ mod tests {
             revoked_delegations: BTreeSet::from(["del-2".to_string()]),
             committed_trust_sha384: Some(t2.clone()),
             updated_at_sec: 900,
+            min_repo_generation: BTreeMap::from([("core".to_string(), 2), ("extra".to_string(), 3)]),
         };
         host.merge_monotonic(&older);
         assert_eq!(host.min_release_seq, 5);
         assert_eq!(host.min_delegation_revocation_seq, 3);
         assert_eq!(host.trust_epoch, 2);
         assert_eq!(host.committed_trust_sha384.as_deref(), Some(t1.as_str()));
+        assert_eq!(host.min_repo_generation_for("core"), 4);
+        assert_eq!(host.min_repo_generation_for("extra"), 3);
+        assert!(!host.allows_repo_generation("core", 3));
+        assert!(host.allows_repo_generation("core", 4));
+        assert!(host.advance_repo_generation("core", 3, 1001).is_err());
+        assert!(host.advance_repo_generation("core", 5, 1001).is_ok());
+        assert_eq!(host.min_repo_generation_for("core"), 5);
         assert!(host.is_key_revoked(&k1));
         assert!(host.is_key_revoked(&k2));
         assert!(host.is_delegation_revoked("del-1"));
@@ -1447,12 +1574,15 @@ mod tests {
             revoked_delegations: BTreeSet::new(),
             committed_trust_sha384: Some(t2.clone()),
             updated_at_sec: 2000,
+            min_repo_generation: BTreeMap::from([("core".to_string(), 7)]),
         };
         host.merge_monotonic(&newer);
         assert_eq!(host.min_release_seq, 8);
         assert_eq!(host.min_delegation_revocation_seq, 4);
         assert_eq!(host.trust_epoch, 3);
         assert_eq!(host.committed_trust_sha384.as_deref(), Some(t2.as_str()));
+        assert_eq!(host.min_repo_generation_for("core"), 7);
+        assert_eq!(host.min_repo_generation_for("extra"), 3);
         assert!(host.is_key_revoked(&k1));
         assert!(host.is_key_revoked(&k2));
         assert_eq!(host.updated_at_sec, 2000);

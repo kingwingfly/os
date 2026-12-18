@@ -2244,3 +2244,38 @@ test('Phase 6 R3 (#1597): compat-bridge bootInitialWithRetry preserves full 12s 
     }
   }
 });
+
+test('Phase 2B: mergeSecurityStateMonotonic enforces own-property lookup and 256-entry cap on min_repo_generation', () => {
+  const a = {
+    ...defaultSecurityState(),
+    min_repo_generation: { core: 3, constructor: 2 },
+  };
+  const b = {
+    ...defaultSecurityState(),
+    min_repo_generation: { core: 1, extra: 4 },
+  };
+  const merged = mergeSecurityStateMonotonic(a, b);
+  assert.deepEqual(merged.min_repo_generation, { constructor: 2, core: 3, extra: 4 });
+
+  // Prototype-key only present on `b` MUST NOT read Object.prototype.constructor on `a` (NaN)!
+  const mergedProto = mergeSecurityStateMonotonic(
+    defaultSecurityState(),
+    { ...defaultSecurityState(), min_repo_generation: { constructor: 5 } },
+  );
+  assert.deepEqual(mergedProto.min_repo_generation, { constructor: 5 });
+
+  // Merging two valid maps whose union exceeds 256 repos MUST fail closed!
+  const mapA = {};
+  const mapB = {};
+  for (let i = 0; i < 200; i += 1) {
+    mapA[`repo-a-${i}`] = 1;
+    mapB[`repo-b-${i}`] = 1;
+  }
+  assert.throws(
+    () => mergeSecurityStateMonotonic(
+      { ...defaultSecurityState(), min_repo_generation: mapA },
+      { ...defaultSecurityState(), min_repo_generation: mapB },
+    ),
+    /exceeds 256 entries/,
+  );
+});
